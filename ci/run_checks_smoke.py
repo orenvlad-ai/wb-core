@@ -95,7 +95,7 @@ class WorkerTests(unittest.TestCase):
                     patch.object(runner,"execute",return_value="passed") as execute:
                 for role in roles:
                     output.write_text("")
-                    args = ["--root",d,"--lane",role,"--expected-proof",fields[role]]
+                    args = ["--root",d,"--lane",role,"--mode","parallel","--expected-proof",fields[role]]
                     self.assertEqual(invoke(args),0)
                     self.assertIn("proof="+fields[role],output.read_text())
                     self.assertEqual(execute.call_count,len(roles[role]))

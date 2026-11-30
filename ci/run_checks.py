@@ -156,6 +156,7 @@ def main() -> int:
     parser.add_argument("--describe", action="store_true")
     parser.add_argument("--lane", choices=("checks", "core"))
     parser.add_argument("--expected-proof")
+    parser.add_argument("--mode", choices=("serial", "parallel"))
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
     plan = json.loads(args.plan.read_bytes())
@@ -164,9 +165,10 @@ def main() -> int:
     if plan.get("check_map_sha256") != map_hash:
         raise PlanError("trusted check map differs from the plan")
     roles, prerequisites = layout(plan, mapping)
+    mode = "parallel" if roles["core"] else "serial"
     if args.describe:
         fields = {role: proof(plan, role, indices) for role, indices in roles.items()}
-        fields["mode"] = "parallel" if roles["core"] else "serial"
+        fields["mode"] = mode
         write_outputs(args.github_output, fields)
         return 0
     if args.root is None:
@@ -177,7 +179,7 @@ def main() -> int:
         raise PlanError(f"candidate SHA mismatch: expected {plan['head_sha']}, got {actual}")
     validate_formats(root, plan["changed_paths"])
     indices = list(range(len(plan["commands"]))) if args.lane is None else roles[args.lane]
-    if args.lane and proof(plan, args.lane, indices) != args.expected_proof:
+    if args.lane and (args.mode != mode or proof(plan, args.lane, indices) != args.expected_proof):
         raise PlanError("worker assignment does not match the trusted plan")
     passed, problems = run_commands(root, plan["commands"], indices, prerequisites)
     fields = {"report": json.dumps({"assigned": len(indices), "passed": len(passed),
