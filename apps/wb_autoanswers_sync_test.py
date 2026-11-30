@@ -224,6 +224,34 @@ class SyncTest(unittest.TestCase):
         status = self.service.unanswered_reconciliation_status()
         self.assertTrue(status["matches"])
 
+    def test_completed_inventory_reserves_last_slot_for_existing_failed_review(self) -> None:
+        self.repo.update_settings(master_enabled=True, mode="auto_all", max_materialized_processing_jobs=1, actor_id="admin")
+        old = feedback("old-failed")
+        self.repo.upsert_feedback(old, source_stream="unanswered", run_kind="steady")
+        job = self.repo.enqueue_processing("old-failed", trigger_source="steady_sync", actor_id="sync")
+        self.repo.claim_processing_job(worker_id="ai")
+        self.repo.record_processing_terminal(job["processing_key"], error_code="NODE_BOUNDARY_ERROR", worker_id="ai")
+
+        self.source.remote_unanswered = 2
+        self.source.pages = [[feedback("fresh"), old]]
+        result = self.service.full_unanswered_inventory_tick()
+        self.assertEqual(result["inventory_recovery"]["technical_recovered"], 1)
+        self.assertEqual(result["enqueued"], 0)
+        self.assertEqual(self.repo.get_feedback("fresh")["ai_jobs"], [])
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["processing_key"], job["processing_key"])
+
+    def test_unconfirmed_inventory_preserves_fresh_work_for_next_verified_pass(self) -> None:
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        self.source.pages = [[feedback("fresh")], [feedback("fresh")]]
+        self.source.remote_unanswered = 2
+        first = self.service.full_unanswered_inventory_tick()
+        self.assertFalse(first["cursor"]["coverage_confirmed"])
+        self.assertEqual(first["enqueued"], 0)
+        self.source.remote_unanswered = 1
+        second = self.service.full_unanswered_inventory_tick()
+        self.assertTrue(second["cursor"]["coverage_confirmed"])
+        self.assertEqual(second["enqueued"], 1)
+
     def test_full_unanswered_inventory_has_no_history_floor_and_materializes_old_rows(self) -> None:
         self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
         old = feedback("old-unanswered")
