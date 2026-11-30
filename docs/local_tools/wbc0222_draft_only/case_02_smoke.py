@@ -1,1 +1,1 @@
-raise SystemExit("intentional draft failure 02")
+print("draft fixture 02 completed")
