@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_gate
 import run_checks as runner
 from check_execution import layout, proof
 from select_checks import PlanError, PLAN_SCHEMA, canonical_bytes, digest, load_map
@@ -61,15 +62,20 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([p["outcome"] for p in problems],["failed","blocked","blocked","failed"])
         self.assertEqual(problems[2]["blocked_by"],[1])
 
-    def test_budgets_and_independent_timeout(self):
+    def test_budgets_and_uncertain_timeout_stops_worker(self):
         native = ["python3","apps/operator_supplier_history_smoke.py"]
         commands = [native, native + ["Tests"], ["python3","./" + native[1]], ["node","fixture.js"]]
-        with patch.object(runner,"execute",side_effect=["timed_out","passed","passed","passed"]) as execute, \
+        with patch.object(runner,"execute",side_effect=["passed","passed","passed","passed"]) as execute, \
                 contextlib.redirect_stdout(io.StringIO()):
             passed, problems = runner.run_commands(Path("."), commands, range(4), {})
         self.assertEqual([call.args[2] for call in execute.call_args_list],[1800,900,900,900])
-        self.assertEqual(passed,[1,2,3])
-        self.assertEqual(problems[0]["outcome"],"timed_out")
+        self.assertEqual(passed, [0, 1, 2, 3])
+        self.assertEqual(problems, [])
+        with patch.object(runner, "execute", return_value="timed_out") as execute, contextlib.redirect_stdout(io.StringIO()):
+            passed, problems = runner.run_commands(Path("."), commands, range(4), {})
+        self.assertEqual(execute.call_count, 1)
+        self.assertEqual([p["outcome"] for p in problems], ["timed_out", "blocked", "blocked", "blocked"])
+        self.assertEqual(problems[-1]["blocked_by"], [1])
 
     def test_cli_ownership_and_receipts(self):
         plan = plan_for([["node",f"{i}.js"] for i in range(25)])
@@ -106,6 +112,33 @@ class WorkerTests(unittest.TestCase):
                 with patch.object(runner.subprocess,"check_output",return_value="f"*40), self.assertRaises(PlanError):
                     invoke(args)
                 execute.assert_not_called()
+
+    def test_gate_requires_both_bound_receipts(self):
+        env = {"PLAN_STATUS": "success"}
+        for role, marker, count in (("CORE", "a", 0), ("CHECKS", "b", 12)):
+            env.update({role + "_STATUS": "success", role + "_EXPECTED": marker * 64,
+                        role + "_PROOF": marker * 64,
+                        role + "_REPORT": json.dumps({"assigned": count, "passed": count, "problems": []})})
+        self.assertTrue(check_gate.finish(env, io.StringIO()))
+        for key, value in (("PLAN_STATUS", "cancelled"), ("CORE_STATUS", "skipped"),
+                           ("CORE_PROOF", ""), ("CORE_PROOF", "b" * 64),
+                           ("CHECKS_EXPECTED", ""), ("CHECKS_REPORT", "{}"),
+                           ("CORE_REPORT", '{"passed":0,"assigned":1,"problems":[]}')):
+            self.assertFalse(check_gate.finish({**env, key: value}, io.StringIO()), key)
+
+    def test_detached_session_stops_worker_on_timeout(self):
+        # The detached sleeper is intentionally short-lived and uses no shared state.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = ("import sys,subprocess,time; "
+                      "subprocess.Popen([sys.executable,'-c','import time; time.sleep(.8)'],start_new_session=True); "
+                      "time.sleep(30)")
+            cmd = ["python3", "-c", source]
+            commands = [cmd, ["python3", "-c", "from pathlib import Path; Path('next').touch()"]]
+            with patch.dict(runner.COMMAND_TIMEOUT_SECONDS, {tuple(cmd): .3}), contextlib.redirect_stdout(io.StringIO()):
+                _, problems = runner.run_commands(root, commands, [0, 1], {})
+            self.assertEqual([p["outcome"] for p in problems], ["timed_out", "blocked"])
+            self.assertFalse((root / "next").exists())
 
     def test_real_timeout_and_termination(self):
         with tempfile.TemporaryDirectory() as d:

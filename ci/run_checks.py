@@ -109,15 +109,22 @@ def run_commands(root, commands, indices, prerequisites):
     outcomes = {}
     timings = []
     problems = []
+    timed_out = None
     for i in indices:
         command = commands[i]
         blockers = sorted(j for j in prerequisites.get(i, ()) if outcomes.get(j) != "passed")
+        if timed_out is not None:
+            # A native fixture may have started a detached session. A terminated
+            # process group alone cannot establish that the worker is clean.
+            blockers = [timed_out]
         started = time.monotonic()
         if blockers:
             outcome = "blocked"
         else:
             print("check:", " ".join(command), flush=True)
             outcome = execute(root, command, COMMAND_TIMEOUT_SECONDS.get(tuple(command), 900))
+        if outcome == "timed_out":
+            timed_out = i
         elapsed = round(time.monotonic() - started, 3)
         outcomes[i] = outcome
         event = {"check_seconds": elapsed, "command": command, "outcome": outcome}
