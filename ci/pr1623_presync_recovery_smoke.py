@@ -379,9 +379,19 @@ class Pr1648StorageRefusalTests(Pr1626StorageRefusalTests):
              patch.object(subprocess, 'run', side_effect=show):
             old_hashes = c.source_proof(release_run_id=self.RUN)
             self.assertEqual(old_hashes[path], fixture_case['SOURCE_CHANGES'][path]['previous'])
-            blobs['merge'] = b'unreviewed candidate'
-            with self.assertRaises(r.RecoveryError): c.source_proof(release_run_id=self.RUN)
+            for name in ('previous', 'merge'):
+                previous = blobs[name]
+                blobs[name] = b'unreviewed source'
+                with self.subTest(source=name), self.assertRaises(r.RecoveryError):
+                    c.source_proof(release_run_id=self.RUN)
+                blobs[name] = previous
         with patch.object(r, '_git', return_value=SimpleNamespace(stdout=path + '\napps/root_storage_policy.py\n')):
+            with self.assertRaises(r.RecoveryError): c.source_proof(release_run_id=self.RUN)
+        forbidden_case = deepcopy(case)
+        forbidden = r.RUNTIME_GUARD_PATHS[0]
+        forbidden_case['SOURCE_CHANGES'] = {forbidden: transition}
+        with patch.dict(c.PRESYNC_PROFILES, {self.RUN: forbidden_case}), \
+             patch.object(r, '_git', return_value=SimpleNamespace(stdout=forbidden + '\n')):
             with self.assertRaises(r.RecoveryError): c.source_proof(release_run_id=self.RUN)
         target = SimpleNamespace(target_dir='/app', runtime_env={'REGISTRY_UPLOAD_RUNTIME_DIR': '/state'}, environment_file='/env')
         with patch.object(c, 'owner_script', side_effect=lambda value: value), patch.object(r, '_run_remote_json', side_effect=lambda target, value: value):
