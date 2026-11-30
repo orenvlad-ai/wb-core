@@ -1,2 +1,1 @@
-"""Synthetic draft check 03; close without merging."""
-print("draft fixture 03 completed")
+raise SystemExit("intentional draft failure 03")
