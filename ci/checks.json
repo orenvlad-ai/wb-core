@@ -1734,6 +1734,8 @@
     },
     "card_rating": {
       "patterns": [
+        "apps/rating_star_history*.py",
+        "packages/application/rating_star_history*.py",
         "packages/adapters/card_rating.py",
         "packages/application/card_rating.py",
         "packages/contracts/card_rating.py",
@@ -1748,6 +1750,8 @@
         "packages/application/web_vitrina_view_model.py"
       ],
       "commands": [
+        ["python3", "apps/rating_star_history_projection_smoke.py"],
+        ["python3", "apps/rating_star_history_apply_smoke.py"],
         ["python3", "apps/sheet_vitrina_v1_card_rating_smoke.py"],
         ["python3", "apps/sheet_vitrina_v1_card_rating_history_smoke.py"]
       ],

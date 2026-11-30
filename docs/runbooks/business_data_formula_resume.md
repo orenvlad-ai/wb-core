@@ -167,6 +167,13 @@ The older installation retains its original exact source-hash receipt. For an
 admitted CLI the journal records its result. A timer denied during maintenance
 has only the ordinary systemd start/skip/deactivate/finish evidence.
 
+The rating-history release retains the previous journaled admission hash and
+adds only the exact reviewed admission source with its default-false
+`held_rating_history` lease. The registered rating owner must hold the actual
+window/restore/barrier locks; ordinary timer guards cannot request it. Both
+ordinary precheck and post-lock checks are regression-tested. The existing
+legacy admission hash and other guarded source pins remain unchanged.
+
 Complaints has explicit runtime argv. Health omits it, so its stronger no-effects
 argument also uses the pinned CLI control flow: before `_execute_health_tick`,
 environment/cookie loading and runtime construction only read/compute; once its

@@ -303,7 +303,8 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
 
 
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
-                       runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None):
+                       runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None,
+                       rating_results=None):
     totals = [row for row in rows if row.scope_kind == 'TOTAL']
     # Replace any pre-existing legacy GROUP projections with this single path.
     result = [row for row in rows if row.scope_kind != 'GROUP']
@@ -349,6 +350,13 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
             metric = total.metric_key
             values, presentation = {}, {}
             for day in dates:
+                if metric == RATING_TOTAL and day in (rating_results or {}):
+                    from packages.application.rating_star_history import rating_presentation
+                    proof = rating_results[day].get(key)
+                    value, details = proof if proof is not None else rating_presentation(day, "", None)
+                    values[day] = "" if value is None else value
+                    presentation[day] = {**details, 'group_key': key}
+                    continue
                 evaluator.visited_operands.clear()
                 operand_key = metric.removeprefix('total_')
                 operands = [r for r in group_rows if r.metric_key == operand_key]

@@ -327,6 +327,9 @@ class LiveNativeAdapter:
                 current_headers, planning_day = self._current_evidence(conn, tables)
                 supplier = _current_supplier_certification_material(conn, tables,
                     business_date=business_day, dates=self.days)
+                from packages.application.rating_star_history import history_days
+                for day, rating in history_days(self.runtime_dir, self.days).items():
+                    per_day[day]["rating_star_history"] = digest(rating)
                 for day in self.days:
                     age = (date.fromisoformat(business_day) - date.fromisoformat(day)).days
                     per_day[day]["clock"] = {"current": age == 0, "yesterday": age == 1, "mature": age >= 6}
