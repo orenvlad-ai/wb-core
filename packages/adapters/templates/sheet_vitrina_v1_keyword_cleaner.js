@@ -146,7 +146,7 @@
     async function kcLoadBadge(){try{const data=await kcGet('/summary');document.querySelector('[data-kc-indicator]').hidden=!data.indicator;}catch(_){document.querySelector('[data-kc-indicator]').hidden=false;}}
     document.querySelectorAll('[data-ads-section]').forEach(button=>button.addEventListener('click',()=>activateAdsSection(button.dataset.adsSection)));
     function kcPage(name,persist=true){kc.page=['history','profiles'].includes(name)?name:'overview';kcRoot.querySelectorAll('[data-kc-page]').forEach(node=>node.hidden=node.dataset.kcPage!==kc.page);if(persist){const url=new URL(location.href);if(kc.page==='overview')url.searchParams.delete('cleaner_view');else url.searchParams.set('cleaner_view',kc.page);history.replaceState({},'',url);}if(kc.page==='history')kcLoadHistory();if(kc.page==='profiles')kcRenderProfiles();if(kc.page==='overview'&&kcMode==='scheduled')kcScheduledLoad();}
-    let kcMode='manual',kcScheduledTimer=null;
+    let kcMode='manual',kcScheduledTimer=null,kcScheduledLoading=false;
     let kcScheduleStatusAt=0,kcScheduleStatusLoading=false;
     async function kcScheduleStatus(force=false){if(kcScheduleStatusLoading||!kcVisible()||!force&&Date.now()-kcScheduleStatusAt<30000)return;kcScheduleStatusLoading=true;try{const data=await kcGet('/daily-schedules');const active=data.schedules.filter(row=>row.enabled).map(row=>row.time);kcText('schedule-label',active.length?'Расписание: '+active.join(', ')+' · '+data.timezone:'Расписание выключено');kcScheduleStatusAt=Date.now();}catch(_){kcText('schedule-label','Статус расписания недоступен');}finally{kcScheduleStatusLoading=false;}}
     function kcSetMode(mode){kcMode=mode==='scheduled'?'scheduled':'manual';kcNode('manual-mode').hidden=kcMode!=='manual';kcNode('scheduled-mode').hidden=kcMode!=='scheduled';kcRoot.querySelectorAll('[data-kc-mode-tab]').forEach(button=>button.setAttribute('aria-pressed',button.dataset.kcModeTab===kcMode?'true':'false'));if(kcMode==='scheduled')kcScheduledLoad();else{clearTimeout(kcScheduledTimer);kcScheduleStatus(true);}}
@@ -187,13 +187,17 @@
     }
     async function kcScheduledLoad(){
       clearTimeout(kcScheduledTimer);
-      if(!kcVisible()||kcMode!=='scheduled')return;
+      if(!kcVisible()||kcMode!=='scheduled'||kcScheduledLoading)return;
+      kcScheduledLoading=true;
+      const list=kcNode('scheduled-history');
       let needsRefresh=true;
       try{
-        const [settings,result]=await Promise.all([kcGet('/daily-schedules'),kcGet('/daily-schedules/history')]);
-        const active=settings.schedules.filter(row=>row.enabled).map(row=>row.time).join(', ');
-        kcText('scheduled-state',active?'Включено: '+active+' · '+settings.timezone+(settings.pause_reason?' · '+settings.pause_reason:''):'Расписание выключено. Время по умолчанию: 03:45 · '+settings.timezone);
-        const list=kcNode('scheduled-history');list.replaceChildren();
+        kcGet('/daily-schedules').then(settings=>{
+          const active=settings.schedules.filter(row=>row.enabled).map(row=>row.time).join(', ');
+          kcText('scheduled-state',active?'Включено: '+active+' · '+settings.timezone+(settings.pause_reason?' · '+settings.pause_reason:''):'Расписание выключено. Время по умолчанию: 03:45 · '+settings.timezone);
+        }).catch(()=>kcText('scheduled-state','Статус расписания недоступен.'));
+        const result=await kcGet('/daily-schedules/history?view=list');
+        list.replaceChildren();
         kcText('scheduled-timezone','Даты и время запусков — по часовому поясу браузера: '+Intl.DateTimeFormat().resolvedOptions().timeZone+'.');
         const number=value=>value==null?'—':new Intl.NumberFormat('ru-RU').format(value);
         if(!result.items.length){list.append(kcMake('p','kc-note kc-empty','Запусков по расписанию пока нет.'));}
@@ -246,8 +250,12 @@
           table.append(body);wrap.append(table);list.append(wrap);
         }
         needsRefresh=result.items.some(item=>['deployment_blocked','start_wait','pending','catalog_wait','queued','running','retry_wait','attention_required'].includes(item.state));
-      }catch(error){kcText('scheduled-state',error.message||'Не удалось загрузить расписание. Повторяем чтение.');}
-      finally{if(needsRefresh&&kcVisible()&&kcMode==='scheduled')kcScheduledTimer=setTimeout(kcScheduledLoad,10000);}
+      }catch(error){
+        const message=error.status===403?'Нет доступа к истории чисток.':error.status===401?'Сессия закончилась. Войдите заново.':
+          list.querySelector('table')?'Не удалось обновить историю. Показан предыдущий список.':'Не удалось загрузить историю чисток.';
+        kcText('scheduled-timezone',message);
+      }
+      finally{kcScheduledLoading=false;if(needsRefresh&&kcVisible()&&kcMode==='scheduled')kcScheduledTimer=setTimeout(kcScheduledLoad,10000);}
     }
     kcRoot.querySelectorAll('[data-kc-mode-tab]').forEach(button=>button.addEventListener('click',()=>kcSetMode(button.dataset.kcModeTab)));
     kcNode('scheduled-refresh').addEventListener('click',kcScheduledLoad);
@@ -284,7 +292,7 @@
         }
         if(summary.last_manual_batch){const remote=summary.last_manual_batch,current=kc.batch.job;if(!current||current.batch_id!==remote.batch_id){kc.batch.job=remote;kc.batch.startedAt=Date.parse(remote.created_at||remote.updated_at)||Date.now();kc.batch.details.clear();kc.batch.expanded=null;kc.batch.page=0;kcBatchSave();}if(!kc.batch.job.items||new Date(remote.updated_at||0)>new Date(kc.batch.job.updated_at||0))kcBatchPoll();}
         if(!kc.manual.targets&&!kc.manual.targetError)kcManualTargets();
-      }catch(error){kc.stale=true;kcMessage(error.status===403?'Нет доступа к чистке ключей.':error.status===401?'Сессия закончилась. Войдите заново.':'Не удалось обновить данные. Показан последний сохранённый результат.');}finally{kc.loading=false;kcRender();kcSchedule();kcManualSchedule();kcBatchSchedule();}if(kc.pending&&!kc.busy)await kcRecover();}
+      }catch(error){kc.stale=true;kcMessage(error.status===403?'Нет доступа к чистке ключей.':error.status===401?'Сессия закончилась. Войдите заново.':'Не удалось обновить данные.');}finally{kc.loading=false;kcRender();kcSchedule();kcManualSchedule();kcBatchSchedule();}if(kc.pending&&!kc.busy)await kcRecover();}
     function kcSchedule(){clearTimeout(kc.timer);if(!kcVisible())return;const data=kc.summary;const active=data&&(data.current_work||data.queued.length||data.unresolved_count);if(active||kc.stale){kc.timer=setTimeout(()=>kcLoad(),kc.delay);kc.delay=Math.min(30000,Math.round(kc.delay*1.6));}else kc.delay=1500;}
     function kcClearPending(){if(kc.storageKey)sessionStorage.removeItem(kc.storageKey);kc.pending=null;}
     function kcShowReceipt(result){if(!result||!OperatorAcceptance.acceptedOperation(result.acceptance))return;let box=kcRoot.querySelector('[data-kc-operation-receipt]');if(!box){box=kcMake('div','');box.dataset.kcOperationReceipt='';kcRoot.append(box);}OperatorAcceptance.renderReceipt(box,result.acceptance,{onClose:()=>box.replaceChildren()});}

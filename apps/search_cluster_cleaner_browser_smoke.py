@@ -41,7 +41,8 @@ def daily_register_browser(output):
      browser=p.chromium.launch()
      page=browser.new_page(viewport={'width':1440,'height':1080},timezone_id='Asia/Tbilisi');errors=[]
      page.on('pageerror',lambda e:errors.append(str(e)))
-     page.route('**'+PREFIX+'/daily-schedules/history',lambda r:r.fulfill(json={'items':rows}))
+     page.route('**'+PREFIX+'/daily-schedules/history?view=list',lambda r:r.fulfill(json={'items':rows}))
+     page.route('**'+PREFIX+'/daily-schedules',lambda r:r.fulfill(status=503,json={'error':'settings unavailable'}))
      page.route('**'+PREFIX+'/manual-batches/daily-test',lambda r:r.fulfill(json={'items':[dict(index=0,advert_id=12,nm_id=101,state='partial',checked_total=4,confirmed_excluded=1,returned=1,error='statistics_missing')]}))
      page.route('**'+PREFIX+'/manual-batches/daily-test/items/0',lambda r:r.fulfill(json={'job':{'scan_decisions':[dict(query='стекло с автоустановкой',technical_reason='statistics_missing',state='pending_exclude',verdict='exclude')]},'run':None}))
      browser_login(page,f);page.locator('[data-kc-mode-tab="scheduled"]').click()
@@ -64,6 +65,13 @@ def daily_register_browser(output):
      page.set_viewport_size({'width':390,'height':844})
      assert page.locator('[data-keyword-cleaner]').evaluate('(n)=>n.scrollWidth<=n.clientWidth+1')
      page.screenshot(path=str(output/'daily-register-mobile.png'),full_page=True)
+     page.route('**'+PREFIX+'/daily-schedules/history?view=list',lambda r:r.fulfill(status=503,json={}))
+     page.locator('[data-kc-scheduled-refresh]').click()
+     expect(page.locator('[data-kc-scheduled-timezone]')).to_contain_text('Показан предыдущий список')
+     expect(table).to_be_visible()
+     page.reload()
+     page.locator('[data-kc-mode-tab="scheduled"]').click()
+     expect(page.locator('[data-kc-scheduled-timezone]')).to_have_text('Не удалось загрузить историю чисток.')
      assert not errors,errors
      browser.close()
 

@@ -64,7 +64,7 @@ def dispatch(handler, parsed, web, *, auth_config, authenticated_user, has_ads, 
                 result = schedules(web.require_service(),principal,web.generation)
             elif path == '/daily-schedules/history':
                 from packages.application.search_cluster_cleaner_daily import history
-                result = history(web.require_service(),principal)
+                result = history(web.require_service(),principal,saved_only=query.get('view')==['list'])
             elif match := re.fullmatch(r"/manual-batches/([A-Za-z0-9_.:-]{8,120})/items/([0-9]{1,5})", path):
                 from packages.application.search_cluster_cleaner_batch import batch_item_detail
                 result = batch_item_detail(web.require_service(),match[1],int(match[2]),principal)
