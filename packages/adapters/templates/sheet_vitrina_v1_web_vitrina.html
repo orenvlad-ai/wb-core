@@ -19339,7 +19339,9 @@
           ? '<div class="autoanswers-answer-box">' + escapeHtml(systemReply) + '<button class="autoanswers-answer-copy" type="button" data-autoanswers-copy="' + escapeHtml(row.id) + '">' + copyLabel + '</button></div>'
           : '<span class="autoanswers-answer-empty">Ответ ещё не создан</span>';
         const mediaLabel = [row.has_photo ? "Фото" : "", row.has_video ? "Видео" : ""].filter(Boolean).join(" · ") || "Нет";
-        return '<tr><td>' + escapeHtml(row.createdDate || "—") + '</td><td>' + escapeHtml(row.productValuation || "—") + '</td><td>' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен")) + '</td><td>' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td>' + escapeHtml(mediaLabel) + '</td><td><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (row.error ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(row.error)) + '</small>' : '') + '</td><td>' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
+        const priority = row.priority_unanswered ? '<strong>Приоритет · без ответа WB</strong><br>' : '';
+        const reason = row.error || (row.review_reasons || [])[0];
+        return '<tr><td>' + escapeHtml(row.createdDate || "—") + '</td><td>' + escapeHtml(row.productValuation || "—") + '</td><td>' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен")) + '</td><td>' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td>' + escapeHtml(mediaLabel) + '</td><td>' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td>' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
       }).join("") + '</tbody></table>';
     }
 
@@ -19360,6 +19362,11 @@
         retryable_error: "Повторим позже",
         terminal_error: "Нужна ручная проверка ошибки",
         fetch_failed: "Медиа временно недоступно",
+        media_uncertain: "Не удалось проверить вложение",
+        fallback_used: "Основной ответ не прошёл проверку",
+        owner_policy_unsafe_public_reply: "Формулировка заблокирована правилами ответа",
+        readback_answer_missing: "WB пока не подтвердил отправку. Повторяем сверку",
+        wb_readback_identity_mismatch: "WB вернул другой отзыв",
         frames_extracted: "Видео подготовлено",
         downloaded: "Медиа подготовлено",
         regeneration_required: "Нужно перегенерировать с учётом медиа",

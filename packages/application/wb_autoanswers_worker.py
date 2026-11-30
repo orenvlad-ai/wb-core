@@ -17,6 +17,7 @@ from packages.application.wb_autoanswers_node_bridge import (
 )
 from packages.application.wb_autoanswers_runtime import AutoanswersRepository, AutoanswersRuntimeError
 from packages.contracts.wb_autoanswers import (
+    PROCESSING_KIND_INSTALLATION_RETURN,
     PROCESSING_KIND_RATING_ONLY_TEMPLATE,
     PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE,
 )
@@ -62,7 +63,7 @@ class AutoanswersProcessingWorker:
                     "model_calls": 0,
                     "processing_kind": PROCESSING_KIND_RATING_ONLY_TEMPLATE,
                 }
-            if str(claimed.get("processing_kind") or "") == PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE:
+            if str(claimed.get("processing_kind") or "") in {PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE, PROCESSING_KIND_INSTALLATION_RETURN}:
                 stored = self.repository.complete_safe_public_template(
                     key,
                     worker_id=self.worker_id,
@@ -73,7 +74,7 @@ class AutoanswersProcessingWorker:
                     "route": stored["final_route"],
                     "cost_usd": 0.0,
                     "model_calls": 0,
-                    "processing_kind": PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE,
+                    "processing_kind": claimed["processing_kind"],
                 }
             media = self.media_processor.process(
                 feedback_id=str(claimed["feedback_id"]),

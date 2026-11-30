@@ -40,6 +40,7 @@ from packages.contracts.wb_autoanswers import (
     MODE_DRAFT_ONLY,
     MODE_MANUAL,
     NODE_BOUNDARY_VERSION,
+    PROCESSING_KIND_INSTALLATION_RETURN,
     PROCESSING_KIND_FROZEN_AI,
     PROCESSING_KIND_RATING_ONLY_TEMPLATE,
     PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE,
@@ -76,6 +77,7 @@ from packages.application.wb_autoanswers_owner_policy import (
     OWNER_POLICY_VERSION,
     OwnerPolicyUnsafePublicReplyError,
     apply_owner_policy,
+    classify_return_guard,
 )
 from packages.application.wb_autoanswers_chat_public import (
     has_chat_public_evidence,
@@ -189,9 +191,14 @@ def _automatic_priority_order_sql(
         "p.request_source='manual'",
     }:
         raise ValueError("invalid manual priority SQL predicate")
+    retry_order = {
+        "j.trigger_source='manual_generate'": "j.attempts>0",
+        "p.request_source='manual'": "j.attempts>1 OR p.last_error_code IS NOT NULL",
+    }.get(manual_predicate)
     manual_prefix = (
         f"""
         CASE WHEN {manual_predicate} THEN 0 ELSE 1 END,
+        CASE WHEN {manual_predicate} OR {retry_order} THEN 0 ELSE 1 END,
         CASE WHEN {manual_predicate} THEN 0 ELSE
           CASE {alias}.content_classification
             WHEN '{CONTENT_CLASS_CONTENT_BEARING}' THEN 0
@@ -4604,6 +4611,7 @@ class AutoanswersRepository:
         trigger_source: str,
         actor_id: str,
         allow_history: bool = False,
+        respect_capacity: bool = False,
     ) -> dict[str, Any]:
         settings = self.assert_effective_on(operation="AI enqueue")
         now = self._now()
@@ -4659,6 +4667,12 @@ class AutoanswersRepository:
                 (key,),
             ).fetchone()
             if existing is None:
+                if respect_capacity:
+                    depth = conn.execute(
+                        "SELECT COUNT(*) FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE state IN ('queued','processing','retryable_error')",
+                    ).fetchone()[0]
+                    if depth >= settings.max_materialized_processing_jobs:
+                        raise AutoanswersRuntimeError("processing queue at capacity", code="processing_queue_depth_limit")
                 processing_kind = (
                     PROCESSING_KIND_RATING_ONLY_TEMPLATE
                     if str(feedback["content_classification"]) == CONTENT_CLASS_RATING_ONLY
@@ -6380,6 +6394,7 @@ class AutoanswersRepository:
                   AND (j.trigger_source='manual_generate' OR ?='' OR j.transition_run_id=?)
                   AND (
                     j.trigger_source='manual_generate'
+                    OR j.attempts>0
                     OR ?=''
                     OR ?=1
                     OR (
@@ -6665,11 +6680,150 @@ class AutoanswersRepository:
                       AND (f.error_code LIKE 'OPENAI_HTTP_4%' OR f.error_code IN ('OPENAI_INSUFFICIENT_QUOTA','OPENAI_OUTPUT_NOT_JSON','OPENAI_OUTPUT_MISSING')))
                 LIMIT 1""", (iso_utc(now), iso_utc(now))).fetchone())
 
+    @staticmethod
+    def _priority_recovery_kind(conn: sqlite3.Connection, job: sqlite3.Row, feedback: Mapping[str, Any], now: datetime) -> str | None:
+        """Select a new safe action; never approve a previously rejected reply."""
+        key = job["processing_key"]
+        if (job["manual_started"] or job["manual_edit_revision"] or job["approved_by"]
+                or job["manual_reply"] or job["lease_owner"] or job["trigger_source"] == "manual_generate"):
+            return None
+        if conn.execute(
+            """SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs
+               WHERE feedback_id=? AND (processing_key=? OR write_started_at IS NOT NULL OR attempts>0) LIMIT 1""",
+            (job["feedback_id"], key),
+        ).fetchone():
+            return None
+        reservation = conn.execute(
+            "SELECT * FROM sheet_vitrina_v1_wb_autoanswers_budget_reservations WHERE processing_key=?", (key,),
+        ).fetchone()
+        if reservation is None or reservation["status"] == "reserved":
+            return None
+        if job["media_uncertain"] or job["regeneration_required"]:
+            if (job["state"] != STATE_NEEDS_REVIEW or job["final_reply"] or not job["media_uncertain"]
+                    or reservation["status"] != "released" or reservation["provider_call_started_at"]):
+                return None
+            evidence = conn.execute(
+                """SELECT details_json FROM sheet_vitrina_v1_wb_autoanswers_audit_events
+                   WHERE aggregate_id=? AND event_type='media_uncertainty_blocked_ai'
+                   ORDER BY created_at DESC LIMIT 1""", (key,),
+            ).fetchone()
+            codes = set(json.loads(evidence[0]).get("uncertainty_codes") or []) if evidence else set()
+            if not codes or not codes <= {"media_fetch_failed", "media_timeout", "media_url_expired"}:
+                return None
+            # Each unsuccessful download is a pre-provider attempt. Space later
+            # probes progressively, including across worker or host restarts.
+            delays = (300, 1800, 21600, 86400)
+            prior_probes = conn.execute(
+                """SELECT COUNT(*) FROM sheet_vitrina_v1_wb_autoanswer_job_revisions
+                   WHERE processing_key=? AND reason='priority_unanswered_recovery' AND media_uncertain=1""", (key,),
+            ).fetchone()[0]
+            if prior_probes >= len(delays):
+                return None
+            delay = delays[prior_probes]
+            finished = parse_timestamp(job["completed_at"] or job["updated_at"])
+            if finished and now >= finished + timedelta(seconds=delay):
+                return PROCESSING_KIND_FROZEN_AI
+            return None
+        if reservation["status"] != "settled" or job["processing_kind"] != PROCESSING_KIND_FROZEN_AI:
+            return None
+        refusal = job["state"] == STATE_TERMINAL_ERROR and job["last_error_code"] == "owner_policy_unsafe_public_reply"
+        fallback = (job["state"] == STATE_NEEDS_REVIEW and job["final_route"] == "public_only"
+                    and job["hard_gates_passed"] and job["node_contract_valid"] and job["fallback_used"]
+                    and not job["case_code"] and not job["last_error_code"]
+                    and json.loads(job["review_reasons_json"] or "[]") == ["fallback_used"])
+        if not refusal and not fallback:
+            return None
+        source_hash = job["final_reply_sha256"]
+        if refusal:
+            refusal_evidence = conn.execute(
+                """SELECT json_extract(details_json,'$.source_evidence.source_reply_sha256') FROM sheet_vitrina_v1_wb_autoanswers_audit_events
+               WHERE aggregate_id=? AND event_type='owner_policy_unsafe_public_reply_terminalized'
+               AND json_extract(details_json,'$.source')='primary_completion'
+               AND json_extract(details_json,'$.semantic_error.source_route')='public_only'
+               AND json_extract(details_json,'$.semantic_error.publication_route')='public_only' ORDER BY rowid DESC LIMIT 1""", (key,),
+            ).fetchone()
+            source_hash = refusal_evidence[0] if refusal_evidence else None
+        if not source_hash:
+            return None
+        # Bind the classifier to the most recent completed invocation. Never
+        # infer a safe route from rating, an error label, or a missing audit.
+        completed = conn.execute(
+            """SELECT json_extract(details_json,'$.invocation_id'),json_extract(details_json,'$.event.payload.final_reply'),
+                      json_extract(details_json,'$.event.payload.outcome')
+               FROM sheet_vitrina_v1_wb_autoanswers_audit_events
+               WHERE aggregate_id=? AND event_type='frozen_node_event' AND json_extract(details_json,'$.event.type')='job_complete'
+               ORDER BY rowid DESC LIMIT 1""", (key,),
+        ).fetchone()
+        if (not completed or not completed[0] or not completed[1] or final_reply_hash(completed[1]) != source_hash
+                or completed[2] != ("ready" if refusal else "fallback")):
+            return None
+        evidence = conn.execute(
+            """SELECT json_extract(details_json,'$.event.payload.output') FROM sheet_vitrina_v1_wb_autoanswers_audit_events
+               WHERE aggregate_id=? AND event_type='frozen_node_event'
+                 AND json_extract(details_json,'$.event.type')='role_call'
+                 AND json_extract(details_json,'$.event.payload.role')='classifier'
+                 AND json_extract(details_json,'$.invocation_id')=? ORDER BY rowid DESC LIMIT 1""",
+            (key, completed[0]),
+        ).fetchone()
+        classification = json.loads(evidence[0]) if evidence and evidence[0] else {}
+        if not isinstance(classification, dict):
+            return None
+        has_media = bool(feedback["has_photo"] or feedback["has_video"])
+        if (classification.get("review_id") != job["feedback_id"]
+                or str(classification.get("review_version")) != str(job["content_version"])
+                or classification.get("risk_flags") != [] or classification.get("seller_investigation_subject") is not False
+                or classification.get("publication_action") != "reply"
+                or classification.get("media_status") != ("analyzed" if has_media else "none")
+                or classification.get("text_image_consistency") not in {"consistent", "unknown", "not_applicable"}):
+            return None
+        items = classification.get("issues")
+        if not isinstance(items, list) or any(not isinstance(item, dict) or not item.get("code") for item in items):
+            return None
+        issues = {item["code"] for item in items}
+        reasons = classify_return_guard(feedback["content_json"])["hard_return_reasons"]
+        if (fallback and classification.get("route") == "wb_return" and classification.get("primary_issue") == "BUBBLES_DUST"
+                and classification.get("review_mode") == "negative"
+                and issues <= {"BUBBLES_DUST", "ADHESION"} and has_media
+                and reasons == ["failed_installation_remedy"]):
+            return PROCESSING_KIND_INSTALLATION_RETURN
+        if (classification.get("route") == "public_only" and not reasons and classification.get("required_evidence") == []
+                and issues <= {"IMPACT_BREAKAGE", "SCRATCH_WEAR", "POSITIVE_NO_PROBLEM", "VAGUE_QUALITY",
+                               "INSTALL_GENERAL", "BUBBLES_DUST", "ADHESION", "CASE_CONFLICT", "OLEOPHOBIC"}):
+            return PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE
+        return None
+
+    @staticmethod
+    def _requeue_priority_job(conn: sqlite3.Connection, job: sqlite3.Row, kind: str,
+                              settings: AutoanswersSettings, run_id: str | None, now: datetime) -> None:
+        # The original settled reservation remains charged. Replacement uses
+        # zero provider calls; media retries are eligible only before provider I/O.
+        revision = int(job["media_processing_version"] or 1)
+        conn.execute(
+            """INSERT INTO sheet_vitrina_v1_wb_autoanswer_job_revisions(
+               revision_id,processing_key,media_processing_version,previous_state,result_json,final_route,
+               final_reply,final_reply_sha256,media_uncertain,actual_cost_usd,reason,archived_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (uuid4().hex, job["processing_key"], revision, job["state"], job["result_json"], job["final_route"],
+             job["final_reply"], job["final_reply_sha256"], job["media_uncertain"], job["actual_cost_usd"],
+             "priority_unanswered_recovery", iso_utc(now)),
+        )
+        conn.execute(
+            """UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state='queued',processing_kind=?,
+               enable_epoch=?,policy_epoch=?,policy_version=?,transition_run_id=?,media_processing_version=?,
+               completed_at=NULL,available_at=?,updated_at=?,review_reasons_json=NULL,last_error_code=NULL,
+               hard_gates_passed=NULL,node_contract_valid=NULL,fallback_used=NULL,case_code=NULL,final_route=NULL,
+               final_reply=NULL,final_reply_sha256=NULL,result_json=NULL,media_uncertain=NULL,
+               regeneration_required=0,regeneration_reason=NULL,retry_stage=NULL,lease_owner=NULL,lease_until=NULL
+               WHERE processing_key=?""",
+            (kind, settings.enable_epoch, settings.policy_epoch, settings.policy_version, run_id, revision + 1,
+             iso_utc(now), iso_utc(now), job["processing_key"]),
+        )
+
     def recover_unanswered_inventory(self, *, actor_id: str) -> dict[str, Any]:
         """Admit/recover bounded work exclusively from a fresh official inventory.
 
         OFF/manual observations may be admitted by current automatic intent.
-        Manual jobs, semantic refusals and every publication aggregate survive.
+        Only evidenced public-only refusals get a new, independently guarded template.
         Historical technical dead ends use the existing zero-cost policy.
         """
         settings = self.settings()
@@ -6701,7 +6855,7 @@ class AutoanswersRepository:
                 batch = ids[offset:offset + 500]
                 candidates.extend(dict(row) for row in conn.execute(
                     f"""SELECT f.*,j.processing_key,j.state AS job_state,j.last_error_code,
-                           j.manual_started,j.final_reply,j.media_uncertain,j.regeneration_required,j.lease_until,j.policy_epoch AS job_policy_epoch,j.enable_epoch AS job_enable_epoch
+                           j.attempts,j.manual_started,j.final_reply,j.media_uncertain,j.regeneration_required,j.lease_until,j.content_version_hash AS job_hash,j.policy_epoch AS job_policy_epoch,j.enable_epoch AS job_enable_epoch
                         FROM sheet_vitrina_v1_wb_feedbacks f
                         LEFT JOIN sheet_vitrina_v1_wb_autoanswer_jobs j
                           ON j.feedback_id=f.feedback_id AND j.content_version=f.content_version AND j.bundle_version=?
@@ -6709,6 +6863,7 @@ class AutoanswersRepository:
                     (PROMPT_BUNDLE_VERSION, *batch),
                 ).fetchall())
             candidates.sort(key=lambda row: (
+                0 if row["attempts"] else 1,
                 int(row["rating"]) if row["content_classification"] == CONTENT_CLASS_CONTENT_BEARING and row["rating"] in range(1, 6)
                 else AUTOMATIC_PRIORITY_RATING_ONLY if row["content_classification"] == CONTENT_CLASS_RATING_ONLY else AUTOMATIC_PRIORITY_INDETERMINATE,
                 str(row["created_at_wb"] or row["first_seen_at"]), row["feedback_id"],
@@ -6724,12 +6879,24 @@ class AutoanswersRepository:
                     continue
                 key = row["processing_key"]
                 consumes_capacity = True
+                priority_kind = None
                 if key:
-                    if row["manual_started"] or row["final_reply"] or row["media_uncertain"] or row["regeneration_required"] or settings.policy_version != DEFAULT_POLICY_VERSION:
+                    if row["job_hash"] != row["content_version_hash"] or settings.policy_version != DEFAULT_POLICY_VERSION:
+                        continue
+                    job = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (key,)).fetchone()
+                    if row["job_state"] in (STATE_NEEDS_REVIEW, STATE_TERMINAL_ERROR):
+                        priority_kind = self._priority_recovery_kind(conn, job, row, now)
+                if priority_kind:
+                    if capacity <= 0:
+                        continue
+                    self._requeue_priority_job(conn, job, priority_kind, settings, run_id, now)
+                    result["priority_recovered"] = result.get("priority_recovered", 0) + 1
+                    event = "priority_unanswered_recovered"
+                elif key:
+                    if row["manual_started"] or row["final_reply"] or row["media_uncertain"] or row["regeneration_required"]:
                         continue
                     if conn.execute("SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs WHERE processing_key=?", (key,)).fetchone():
                         continue
-                    job = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (key,)).fetchone()
                     if str(job["trigger_source"]) == "manual_generate":
                         continue
                     state = str(row["job_state"] or "")
@@ -7420,7 +7587,8 @@ class AutoanswersRepository:
                 "safe-public job is not claimed",
                 code="job_not_processing",
             )
-        if str(job["processing_kind"] or "") != PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE:
+        recovery_kind = str(job["processing_kind"] or "")
+        if recovery_kind not in {PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE, PROCESSING_KIND_INSTALLATION_RETURN}:
             raise AutoanswersRuntimeError(
                 "job is not a safe-public recovery",
                 code="processing_kind_mismatch",
@@ -7435,10 +7603,16 @@ class AutoanswersRepository:
                 "safe-public input is stale",
                 code="stale_content_version",
             )
-        selected = safe_public_template(
-            str(job["feedback_id"]),
-            int(feedback["rating"] or 0),
-        )
+        if recovery_kind == PROCESSING_KIND_INSTALLATION_RETURN:
+            if classify_return_guard(feedback["content_json"])["hard_return_reasons"] != ["failed_installation_remedy"]:
+                raise AutoanswersRuntimeError("installation evidence changed", code="stale_content_version")
+            examples = Path(__file__).resolve().parents[1] / "node/wb_autoanswers_v1_4_2/make_mvp/frozen_bundle/contracts/approved_examples.json"
+            approved = next(item for item in json.loads(examples.read_text())["examples"] if item["case_id"] == "C04" and item["route"] == "wb_return")
+            selected = {"route": approved["route"], "reply": approved["approved_reply"], "template_id": "C04"}
+            contract = "wb_autoanswers_failed_installation_recovery_v1"
+        else:
+            selected = safe_public_template(str(job["feedback_id"]), int(feedback["rating"] or 0))
+            contract = "wb_autoanswers_safe_public_policy_v1"
         stored = self.complete_generation(
             processing_key_value,
             result={
@@ -7450,7 +7624,7 @@ class AutoanswersRepository:
                     "template_id": selected["template_id"],
                     "publication_action": "draft",
                     "deterministic": True,
-                    "server_policy_contract": "wb_autoanswers_safe_public_policy_v1",
+                    "server_policy_contract": contract,
                     "model_calls": 0,
                 },
                 "usage": {},
@@ -7467,7 +7641,7 @@ class AutoanswersRepository:
                 conn,
                 aggregate_type="processing_job",
                 aggregate_id=processing_key_value,
-                event_type="safe_public_template_completed",
+                event_type="installation_return_template_completed" if recovery_kind == PROCESSING_KIND_INSTALLATION_RETURN else "safe_public_template_completed",
                 actor_type="deterministic_policy",
                 actor_id=DEFAULT_POLICY_VERSION,
                 details={
@@ -8262,6 +8436,7 @@ class AutoanswersRepository:
                     not active_run_id
                     or str(job["transition_run_id"] or "") != active_run_id
                     or priority_bucket is None
+                    or int(job["attempts"]) > 1
                     or feedback_bucket == priority_bucket
                 )
                 if enqueue_now:
@@ -8629,6 +8804,28 @@ class AutoanswersRepository:
                 ).fetchone()
             )
 
+    def claim_missing_readback(self, *, worker_id: str) -> dict[str, Any] | None:
+        """Lease one outstanding WB verification without consuming the normal publication slot."""
+        now = self._now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                """SELECT p.* FROM sheet_vitrina_v1_wb_publication_jobs p
+                   WHERE p.state='needs_review' AND p.last_error_code='readback_answer_missing'
+                     AND p.write_started_at IS NOT NULL AND p.attempts>0 AND p.available_at<=?
+                     AND EXISTS(SELECT 1 FROM sheet_vitrina_v1_wb_publication_attempts a
+                                WHERE a.publication_key=p.publication_key)
+                   ORDER BY p.available_at,p.publication_key LIMIT 1""", (iso_utc(now),),
+            ).fetchone()
+            if row is None:
+                return None
+            until = iso_utc(now + timedelta(seconds=DEFAULT_LEASE_SECONDS))
+            conn.execute(
+                """UPDATE sheet_vitrina_v1_wb_publication_jobs SET state='publish_pending_readback',
+                   lease_owner=?,lease_until=?,available_at=?,updated_at=? WHERE publication_key=?""",
+                (worker_id, until, until, iso_utc(now), row["publication_key"]),
+            )
+            return dict(row)
+
     def claim_publication_job(self, *, worker_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> dict[str, Any] | None:
         """Allow mandatory GET readback while OFF, but never claim a new write."""
 
@@ -8785,6 +8982,7 @@ class AutoanswersRepository:
                 row = conn.execute(
                     f"""
                     SELECT p.* FROM sheet_vitrina_v1_wb_publication_jobs p
+                    JOIN sheet_vitrina_v1_wb_autoanswer_jobs j ON j.processing_key=p.processing_key
                     JOIN sheet_vitrina_v1_wb_feedbacks f
                       ON f.feedback_id=p.feedback_id AND f.content_version=p.content_version
                     WHERE (
@@ -8797,6 +8995,7 @@ class AutoanswersRepository:
                       AND (p.request_source='manual' OR ?='' OR p.transition_run_id=?)
                       AND (
                         p.request_source='manual'
+                        OR j.attempts>1 OR p.last_error_code IS NOT NULL
                         OR ?=''
                         OR (
                             CASE f.content_classification
@@ -9201,14 +9400,19 @@ class AutoanswersRepository:
                 state = STATE_NEEDS_REVIEW
                 error_code = "readback_answer_missing"
                 event = "publication_readback_missing"
+            next_check = iso_utc(now)
+            if error_code == "readback_answer_missing":
+                age = now - (parse_timestamp(row["write_started_at"]) or now)
+                delay = timedelta(minutes=5) if age < timedelta(hours=1) else timedelta(hours=6)
+                next_check = iso_utc(now + delay)
             conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_wb_publication_jobs
                 SET state=?, readback_answer=?, readback_hash=?, last_error_code=?,
-                    lease_owner=NULL, lease_until=NULL, retry_stage=NULL, updated_at=?
+                    lease_owner=NULL, lease_until=NULL, retry_stage=NULL, available_at=?, updated_at=?
                 WHERE publication_key=?
                 """,
-                (state, observed, observed_hash, error_code, iso_utc(now), publication_key_value),
+                (state, observed, observed_hash, error_code, next_check, iso_utc(now), publication_key_value),
             )
             conn.execute(
                 "UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=?, last_error_code=?, updated_at=? WHERE processing_key=?",
@@ -9244,7 +9448,7 @@ class AutoanswersRepository:
                     """,
                     (iso_utc(now), iso_utc(now)),
                 )
-            if observed:
+            if observed or error_code == "wb_processed_without_answer":
                 feedback = conn.execute(
                     "SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?",
                     (row["feedback_id"],),
@@ -9264,6 +9468,8 @@ class AutoanswersRepository:
                 answer_record = dict(answer) if isinstance(answer, Mapping) else {}
                 answer_record["text"] = observed
                 raw["answer"] = answer_record
+                if error_code == "wb_processed_without_answer":
+                    raw["state"] = "wbRu"
                 observation = observation_projection(raw)
                 observation_json = canonical_json(observation)
                 observation_hash = sha256_text(observation_json)
@@ -11085,13 +11291,25 @@ class AutoanswersRepository:
                 SELECT f.*, j.processing_key, j.state AS processing_state,
                        j.final_route, j.final_reply, j.actual_cost_usd,
                        j.attempts AS processing_attempts, j.last_error_code,
-                       p.state AS publication_state, p.attempts AS publication_attempts
+                       p.state AS publication_state, p.attempts AS publication_attempts,
+                       j.review_reasons_json,
+                       CASE WHEN COALESCE(f.answer_text,'')='' AND COALESCE(json_extract(f.raw_json,'$.state'),'')<>'wbRu'
+                            AND j.content_version=f.content_version AND j.content_version_hash=f.content_version_hash
+                            AND (j.state IN ('needs_review','terminal_error','retryable_error','skipped')
+                                 OR (j.state='queued' AND j.attempts>0) OR j.attempts>1
+                                 OR (p.content_version=f.content_version AND p.last_error_code IS NOT NULL))
+                            AND f.feedback_id IN (
+                                SELECT value FROM json_each((SELECT cursor_json FROM sheet_vitrina_v1_wb_sync_state
+                                  WHERE stream_key='wb_feedback_full_unanswered_inventory'
+                                    AND json_extract(cursor_json,'$.coverage_confirmed')=1
+                                    AND julianday(json_extract(cursor_json,'$.completed_at'))>=julianday(?)),'$.feedback_ids'))
+                         THEN 1 ELSE 0 END AS priority_unanswered
                 FROM sheet_vitrina_v1_wb_feedbacks f
                 {join} {where}
-                ORDER BY COALESCE(f.created_at_wb,f.first_seen_at) DESC, f.feedback_id DESC
+                ORDER BY priority_unanswered DESC, COALESCE(f.created_at_wb,f.first_seen_at) DESC, f.feedback_id DESC
                 LIMIT ? OFFSET ?
                 """,
-                [*params, size, (page_number - 1) * size],
+                [iso_utc(self._now() - timedelta(minutes=15)), *params, size, (page_number - 1) * size],
             ).fetchall()
         items = [self._feedback_list_item(dict(row)) for row in rows]
         return {
@@ -11136,6 +11354,8 @@ class AutoanswersRepository:
             "cost_usd": float(row.get("actual_cost_usd") or 0),
             "attempts": int(row.get("processing_attempts") or 0),
             "publication_attempts": int(row.get("publication_attempts") or 0),
+            "priority_unanswered": bool(row.get("priority_unanswered")),
+            "review_reasons": json.loads(row.get("review_reasons_json") or "[]"),
             "error": row.get("last_error_code"),
         }
 

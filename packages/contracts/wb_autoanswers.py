@@ -35,6 +35,7 @@ REVIEW_ONLY_ROUTES: Final = frozenset({"seller_chat"})
 ROUTE_RATING_ONLY_TEMPLATE: Final = "rating_only_template"
 PROCESSING_KIND_FROZEN_AI: Final = "frozen_ai"
 PROCESSING_KIND_RATING_ONLY_TEMPLATE: Final = "rating_only_template"
+PROCESSING_KIND_INSTALLATION_RETURN: Final = "priority_installation_return"
 PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE: Final = "safe_public_template"
 
 AUTOMATIC_PRIORITY_RATING_ONLY: Final = 7

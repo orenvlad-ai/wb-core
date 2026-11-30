@@ -159,6 +159,20 @@ class WbFeedbackSyncService:
             )
             raise error from exc
 
+    def _enqueue_if_possible(self, outcome: dict[str, Any], trigger: str, actor: str) -> int:
+        if not outcome["auto_enqueue"]:
+            return 0
+        try:
+            self.repository.enqueue_processing(
+                outcome["feedback_id"], content_version=outcome["content_version"],
+                trigger_source=trigger, actor_id=actor, respect_capacity=True,
+            )
+        except AutoanswersRuntimeError as exc:
+            if exc.code not in {"master_switch_off", "emergency_force_off", "processing_queue_depth_limit"}:
+                raise
+            return 0
+        return 1
+
     def steady_sync_tick(self, *, is_answered: bool) -> dict[str, Any]:
         """Fetch one resumable page from an overlapping steady-state window."""
 
@@ -200,18 +214,7 @@ class WbFeedbackSyncService:
                     sync_run_id=run_id,
                 )
                 upserted += int(outcome["is_new"] or outcome["content_changed"] or outcome["observation_changed"])
-                if outcome["auto_enqueue"]:
-                    try:
-                        self.repository.enqueue_processing(
-                            outcome["feedback_id"],
-                            content_version=outcome["content_version"],
-                            trigger_source="steady_sync",
-                            actor_id="wb-feedback-sync",
-                        )
-                        enqueued += 1
-                    except AutoanswersRuntimeError as enqueue_error:
-                        if enqueue_error.code not in {"master_switch_off", "emergency_force_off"}:
-                            raise
+                enqueued += self._enqueue_if_possible(outcome, "steady_sync", "wb-feedback-sync")
             completed_window = not page.has_more
             if completed_window:
                 next_cursor: dict[str, Any] = {}
@@ -311,14 +314,7 @@ class WbFeedbackSyncService:
                     or outcome["content_changed"]
                     or outcome["observation_changed"]
                 )
-                if outcome["auto_enqueue"]:
-                    self.repository.enqueue_processing(
-                        outcome["feedback_id"],
-                        content_version=outcome["content_version"],
-                        trigger_source="full_unanswered_inventory",
-                        actor_id="wb-full-unanswered-inventory",
-                    )
-                    enqueued += 1
+                enqueued += self._enqueue_if_possible(outcome, "full_unanswered_inventory", "wb-full-unanswered-inventory")
             if page.has_more:
                 next_cursor = {
                     **cursor,

@@ -216,7 +216,9 @@ class HttpMediaFetcher:
                 temporary.unlink()
             if exc.code in {401, 403, 404, 410}:
                 raise MediaProcessingError("media URL expired or unavailable", code="media_url_expired", retryable=True) from exc
-            raise MediaProcessingError("media HTTP download failed", code="media_fetch_failed", retryable=exc.code >= 500) from exc
+            retryable = exc.code in {408, 425, 429} or exc.code >= 500
+            code = "media_fetch_failed" if retryable else f"media_http_{exc.code}"
+            raise MediaProcessingError("media HTTP download failed", code=code, retryable=retryable) from exc
         except MediaProcessingError:
             if temporary.exists():
                 temporary.unlink()
