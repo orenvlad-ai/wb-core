@@ -1587,6 +1587,8 @@
         "artifacts/registry_upload_http_entrypoint/systemd/wb-core-registry-http.service",
         "apps/web_vitrina_history_candidate_build.py",
         "apps/web_vitrina_history_activation_smoke.py",
+        "packages/application/card_rating.py",
+        "packages/application/rating_star_history.py",
         "packages/application/web_vitrina_history_compiler.py",
         "packages/application/sheet_vitrina_v1_web_vitrina.py",
         "packages/application/sheet_vitrina_v1_inventory_planning.py",
