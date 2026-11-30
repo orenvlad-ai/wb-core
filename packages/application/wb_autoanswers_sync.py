@@ -299,7 +299,6 @@ class WbFeedbackSyncService:
                 skip=int(cursor.get("skip") or 0),
             )
             upserted = 0
-            enqueued = 0
             observed_ids = list(cursor.get("observed_ids") or [])
             for row in page.rows:
                 outcome = self.repository.upsert_feedback(
@@ -314,7 +313,6 @@ class WbFeedbackSyncService:
                     or outcome["content_changed"]
                     or outcome["observation_changed"]
                 )
-                enqueued += self._enqueue_if_possible(outcome, "full_unanswered_inventory", "wb-full-unanswered-inventory")
             if page.has_more:
                 next_cursor = {
                     **cursor,
@@ -351,11 +349,11 @@ class WbFeedbackSyncService:
                 upserted_count=upserted,
                 cursor=next_cursor,
             )
-            return {
+            report = {
                 "run_id": run_id,
                 "rows": len(page.rows),
                 "upserted": upserted,
-                "enqueued": enqueued,
+                "enqueued": 0,
                 "window_complete": successful,
                 "cursor": next_cursor,
             }
@@ -370,6 +368,14 @@ class WbFeedbackSyncService:
                 error_code=error.code,
             )
             raise error from exc
+
+        # The WB page is newest-first. Admit from the confirmed snapshot so
+        # an incoming review cannot take the last slot ahead of a due retry.
+        if next_cursor.get("coverage_confirmed"):
+            recovery = self.repository.recover_unanswered_inventory(actor_id="wb-full-unanswered-inventory")
+            report["inventory_recovery"] = recovery
+            report["enqueued"] = recovery["admitted"]
+        return report
 
     def reconcile_absent_unanswered_tick(self, *, batch_size: int = 2) -> dict[str, Any]:
         """Resolve a bounded local tail by detail GET, never by list absence."""

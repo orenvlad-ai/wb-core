@@ -137,7 +137,11 @@ class AutoanswersCoordinator:
         except Exception as exc:
             report["errors"].append(_error_evidence("absent_unanswered_reconciliation", exc))
         try:
-            report["inventory_recovery"] = self.repository.recover_unanswered_inventory(actor_id=self.worker_id)
+            inventory = report["full_unanswered_inventory"] or {}
+            if "inventory_recovery" in inventory:
+                report["inventory_recovery"] = inventory["inventory_recovery"]
+            else:
+                report["inventory_recovery"] = self.repository.recover_unanswered_inventory(actor_id=self.worker_id)
         except Exception as exc:
             report["errors"].append(_error_evidence("inventory_recovery", exc))
         try:
