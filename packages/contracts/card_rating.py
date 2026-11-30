@@ -6,6 +6,7 @@ from dataclasses import dataclass
 class CardRatingRequest:
     snapshot_date: str
     nm_ids: list[int]
+    nm_ids_by_group: dict[str, list[int]] | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,9 @@ class CardRatingSnapshot:
     source_endpoint: str | None = None
     source_field: str | None = None
     detail: str = "WB item-rating report feedbackRating.current; dated report observation"
+    rating_star_groups: dict[str, dict] | None = None
+    rating_report_end: str | None = None
+    rating_requested_groups: dict[str, list[int]] | None = None
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,7 @@ from packages.adapters.fin_report_daily_block import HttpBackedFinReportDailySou
 from packages.adapters.wb_finance_api import FinanceApiError, FinanceRateLimited
 from packages.adapters.onec_stocks_block import HttpBackedOnecStocksSource
 from packages.adapters.card_rating import HttpBackedCardRatingSource
-from packages.application.card_rating import CardRatingBlock
+from packages.application.card_rating import CardRatingBlock, normalize_rating_star_groups, fold_rating_star_groups, rating_from_stars
 from packages.contracts.card_rating import CardRatingRequest
 from packages.application.sheet_vitrina_v1_card_rating import extend_metrics_with_card_rating, card_rating_presentation
 from packages.adapters.prices_snapshot_block import HttpBackedPricesSnapshotSource
@@ -480,6 +480,9 @@ class SlotLookups:
     card_rating_observed_at: str = ""
     card_rating_requested_count: int | None = None
     card_rating_covered_count: int | None = None
+    rating_star_groups: dict[str, dict] = field(default_factory=dict)
+    rating_report_end: str | None = None
+    rating_requested_groups: dict[str, list[int]] = field(default_factory=dict)
     spp_proxy_lookup: dict[int, Any] = field(default_factory=dict)
     authenticated_buyer_lookup: dict[int, Any] = field(default_factory=dict)
     our_wb_cost_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -1738,6 +1741,18 @@ class SheetVitrinaV1LivePlanBlock:
         )
         requested_nm_ids = [item.nm_id for item in enabled_config]
         requested_groups = sorted({item.group for item in enabled_config})
+        card_rating_groups = {group: [item.nm_id for item in enabled_config if item.group == group]
+                              for group in requested_groups}
+        from packages.application.vitrina_economics import EFFECTIVE_DATE
+        if current_business_date_iso(self.now_factory()) >= EFFECTIVE_DATE and (
+                not selected_source_keys or "card_rating" in selected_source_keys):
+            # Other metrics keep their current display groups. Rating evidence
+            # uses nomenclature identities so dated groups survive relabelling.
+            catalog = require_stock_catalog_scope(self.runtime.db_path)
+            canonical = {item["nm_id"]: item.get("product_type") or "other" for item in catalog["items"]}
+            card_rating_groups = {}
+            for item in enabled_config:
+                card_rating_groups.setdefault(canonical.get(item.nm_id, f"legacy_nm:{item.nm_id}"), []).append(item.nm_id)
         if _collection is None or _collect_only:
             own_product_capital_block = OwnProductCapitalBlock(runtime=self.runtime)
             if _collection is not None:
@@ -1825,7 +1840,8 @@ class SheetVitrinaV1LivePlanBlock:
                 (
                     "card_rating",
                     lambda slot=slot: self.card_rating_block.execute(
-                        CardRatingRequest(snapshot_date=slot.column_date, nm_ids=requested_nm_ids)
+                        CardRatingRequest(snapshot_date=slot.column_date, nm_ids=requested_nm_ids,
+                            nm_ids_by_group=card_rating_groups)
                     ).result,
                 ),
                 (
@@ -2087,6 +2103,11 @@ class SheetVitrinaV1LivePlanBlock:
                     current_lookups.card_rating_request_period_policy = getattr(payload, "request_period_policy", None)
                     current_lookups.card_rating_requested_count = getattr(payload, "requested_count", None)
                     current_lookups.card_rating_covered_count = getattr(payload, "covered_count", None)
+                    current_lookups.rating_star_groups = normalize_rating_star_groups(getattr(payload, "rating_star_groups", None))
+                    current_lookups.rating_report_end = getattr(payload, "rating_report_end", None)
+                    raw_requested_groups = getattr(payload, "rating_requested_groups", None)
+                    current_lookups.rating_requested_groups = dict(raw_requested_groups if isinstance(raw_requested_groups, dict)
+                                                                  else vars(raw_requested_groups) if raw_requested_groups else {})
                 elif source_key == "prices_snapshot":
                     current_lookups.prices_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "sf_period":
@@ -4192,6 +4213,14 @@ class _MetricEvaluator:
         config_items: Iterable[ConfigV2Item],
         temporal_slot: str,
     ) -> float | None:
+        if metric_key == "card_rating":
+            lookup = self._slot_lookups(temporal_slot)
+            # Legacy SKU-only snapshots remain readable, but cannot prove a
+            # review-weighted aggregate. The dated roster must match exactly.
+            if lookup.rating_report_end != (date.fromisoformat(lookup.column_date) - timedelta(days=1)).isoformat():
+                return None
+            return rating_from_stars(fold_rating_star_groups(
+                lookup.rating_star_groups, [item.nm_id for item in config_items]))
         values = [self.resolve_sku(metric_key, item.nm_id, temporal_slot) for item in config_items]
         numeric = [value for value in values if value is not None]
         return float(sum(numeric)) / len(numeric) if numeric else None

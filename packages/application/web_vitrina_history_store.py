@@ -478,6 +478,11 @@ class HistoryStore:
                 if retained:
                     edition["group_repair"] = deepcopy(old["group_repair"])
                     edition["group_repair_retained_days"] = retained
+            if old and "rating_repair" in old:
+                retained = {day: deepcopy(claim) for day, claim in old["rating_repair"].items()
+                            if refs.get(day) == claim.get("object_id")}
+                if retained:
+                    edition["rating_repair"] = retained
             if old and "source_repair" in old:
                 # A source repair attests exact saved cells, not a new native
                 # compilation. Retain each dated claim only with its object.

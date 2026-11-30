@@ -22,6 +22,7 @@ def extend_metrics_with_card_rating(metrics):
 
 def card_rating_presentation(*, rows, slots, live_sources):
     """Explain missing and preserved observations without inventing a rating."""
+    from packages.application.card_rating import normalize_rating_star_groups, fold_rating_star_groups, rating_from_stars
     statuses = {status.temporal_slot: status for status in live_sources.statuses
                 if status.source_key == SOURCE_KEY}
     result = {}
@@ -31,6 +32,10 @@ def card_rating_presentation(*, rows, slots, live_sources):
             continue
         stale = "preserved_after_invalid_attempt" in status.note
         source = live_sources.slot_lookups[slot.slot_key]
+        star_groups = normalize_rating_star_groups(getattr(source, "rating_star_groups", None))
+        report_end = getattr(source, "rating_report_end", None)
+        requested_groups = getattr(source, "rating_requested_groups", {})
+        requested_groups = requested_groups if isinstance(requested_groups, dict) else vars(requested_groups) if requested_groups else {}
         lookup = source.card_rating_lookup
         measured = source.card_rating_observed_at or max((getattr(item, "observed_at", "") for item in lookup.values()), default="")
         period = source.card_rating_request_period
@@ -39,7 +44,13 @@ def card_rating_presentation(*, rows, slots, live_sources):
         if period and source.card_rating_request_period_policy == "last_7_completed_business_days_v1":
             provenance += "Последние 7 завершённых дней на момент наблюдения. "
         provenance += f"Наблюдение источника: {measured}. " if measured else "Время наблюдения источника неизвестно. "
-        for row in rows:
+        presentation_rows = list(rows)
+        if not any(row[1] == "TOTAL|" + TOTAL_METRIC_KEY for row in presentation_rows):
+            stars = fold_rating_star_groups(star_groups, [nm for ids in requested_groups.values() for nm in ids])
+            # Keep evidence available to filtered consumers which omit TOTAL.
+            presentation_rows.append(["TOTAL", "TOTAL|" + TOTAL_METRIC_KEY] +
+                                     [rating_from_stars(stars)] * len(slots))
+        for row in presentation_rows:
             if row[1].split("|", 1)[-1] not in {SKU_METRIC_KEY, TOTAL_METRIC_KEY}:
                 continue
             value = row[2 + list(slots).index(slot)]
@@ -47,18 +58,26 @@ def card_rating_presentation(*, rows, slots, live_sources):
             reason = ("Рейтинг по отзывам из отчёта WB «Оценка товара», из 5. " + provenance +
                 ("Последнее подтверждённое наблюдение; текущее обновление не удалось. " if stale else "") +
                 ("Рейтинг для этой даты не подтверждён; отсутствие не равно нулю." if missing else
-                 "TOTAL — арифметическое среднее SKU с доступным рейтингом." if row[1].startswith("TOTAL|") else
+                 "TOTAL — среднее по всем оценкам: сумма (звёзды × число оценок) / число оценок." if row[1].startswith("TOTAL|") else
                  "Исходное значение рейтинга из отчёта WB."))
             requested = getattr(source, "card_rating_requested_count", None)
             covered = getattr(source, "card_rating_covered_count", None)
             if row[1].startswith("TOTAL|") and type(requested) is int and type(covered) is int and 0 <= covered <= requested:
                 reason += f" В ответе WB доступен рейтинг {covered} из {requested} запрошенных SKU."
+            if row[1].startswith("TOTAL|") and report_end:
+                reason += f" Накопленные оценки за всё время по состоянию на {report_end}."
             result.setdefault(row[1], {})[slot.column_date] = {
                 "source": SOURCE_KEY, "source_as_of_date": slot.column_date,
                 "source_observed_at": measured, "source_request_period": period,
                 "quality_state": "missing" if missing else "stale" if stale else "exact",
                 "quality_reason": reason, "reason": reason,
             }
+            if row[1].startswith("TOTAL|"):
+                result[row[1]][slot.column_date].update({
+                    "rating_star_groups": star_groups, "rating_report_end": report_end,
+                    "rating_requested_groups": requested_groups,
+                    "rating_stale": stale,
+                })
     return result
 
 

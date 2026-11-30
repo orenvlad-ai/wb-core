@@ -483,7 +483,7 @@ WEB_VITRINA_ACTIVITY_TONE_RANK = {
     "neutral": 3,
 }
 WEB_VITRINA_ACTIVITY_ITEM_COPY = {
-    "card_rating": {"label_ru": "Рейтинг карточки", "description_ru": "Текущий рейтинг по отзывам WB из 5; TOTAL — среднее доступных рейтингов SKU."},
+    "card_rating": {"label_ru": "Рейтинг карточки", "description_ru": "Рейтинг SKU из отчёта WB, из 5; TOTAL и группы — среднее по всем накопленным оценкам на D−1 с учётом числа оценок каждой звёздности."},
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: {
         "label_ru": "WebCore",
         "description_ru": "Наш оплаченный товарный капитал по пяти физическим стадиям.",

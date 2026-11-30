@@ -590,6 +590,8 @@ def command_dependency_checks():
         selected = {tuple(command) for command in rating["commands"]
                     if len(command) > 1 and command[1].endswith("_smoke.py")}
         assert selected == {
+            ("python3", "apps/rating_star_history_projection_smoke.py"),
+            ("python3", "apps/rating_star_history_apply_smoke.py"),
             ("python3", "apps/sheet_vitrina_v1_card_rating_smoke.py"),
             ("python3", history_script),
         }, rating

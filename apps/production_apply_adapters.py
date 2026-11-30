@@ -60,6 +60,9 @@ _ADAPTER_TYPES: dict[str, tuple[str, str]] = {
     "web_source_publication_v1": (
         "apps.web_vitrina_web_source_publication", "WebSourcePublicationAdapter",
     ),
+    "rating_star_history_v1": (
+        "apps.rating_star_history_apply", "RatingStarHistoryAdapter",
+    ),
     "web_source_history_repair_v1": (
         "apps.web_vitrina_source_history_repair", "WebSourceHistoryRepairAdapter",
     ),

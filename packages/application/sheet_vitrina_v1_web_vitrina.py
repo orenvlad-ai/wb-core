@@ -664,6 +664,12 @@ class SheetVitrinaV1WebVitrinaBlock:
             metric=metrics_by_key[AVG_EFFECTIVE_DISCOUNT_METRIC_KEY],
             window_operands=window_operands,
         )
+        from packages.application.rating_star_history import TOTAL_ROW, apply_rating_total, dated_rating_results
+        rating_results = {}
+        if output_row_ids is None or any(r.endswith("|avg_card_rating") for r in output_row_ids):
+            rating_results = dated_rating_results(self.runtime.runtime_dir, snapshot.date_columns,
+                (dict(snapshot.metadata or {}).get("server_cell_presentation") or {}).get(TOTAL_ROW, {}))
+            rows = apply_rating_total(rows, snapshot.date_columns, rating_results)
         if self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_group_blocks import include_group_rows, accepted_source_statuses, accepted_cost_basis
             from packages.application.calculation_parameters import CalculationParametersBlock
@@ -674,6 +680,7 @@ class SheetVitrinaV1WebVitrinaBlock:
                 parameters3=CalculationParametersBlock(runtime=self.runtime).parameters_for_date,
                 parameters4=self.proxy_v4_parameters_resolver, quality_resolver=lifecycle_quality_resolver,
                 cost_basis=accepted_cost_basis(self.runtime, dict(snapshot.metadata or {}), snapshot.date_columns),
+                rating_results=rating_results,
                 source_statuses=(dict(snapshot.metadata or {}).get('group_source_statuses', [])
                     if date_from and date_to else [status for day in snapshot.date_columns
                         for status in accepted_source_statuses(snapshot, column_date=day)]))
@@ -1164,6 +1171,8 @@ def _window_source_row_ids(
     contract rows. Aggregators continue to see every enabled SKU operand.
     """
     included = set(output_row_ids)
+    if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
+        included.add("TOTAL|avg_card_rating")
     parsed = [row_id.split("|", 1) for row_id in output_row_ids if "|" in row_id]
     selected_proxy = [(scope, metric) for scope, metric in parsed if "proxy_" in metric]
     all_proxy_scopes = any(scope == "TOTAL" or scope.startswith("GROUP:")
@@ -1222,6 +1231,8 @@ def _window_source_row_ids(
 def _window_normalized_row_ids(output_row_ids: frozenset[str]) -> frozenset[str]:
     """Only displayed rows and same-scope CTR operands become contract rows."""
     included = set(output_row_ids)
+    if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
+        included.add("TOTAL|avg_card_rating")
     from packages.application.vitrina_economics import METRICS as PROXY_METRICS
     for row_id in output_row_ids:
         if "|" not in row_id:

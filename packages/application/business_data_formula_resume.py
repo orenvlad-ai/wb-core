@@ -55,7 +55,12 @@ BUYER_GUARD_SOURCES = {
 # The optional held web-source owner is never selected by these timer commands.
 ADMISSION_SOURCE = 'packages/application/business_data_procedure_admission.py'
 JOURNALED_GUARD_SOURCES = {
-    ADMISSION_SOURCE: '72d59fa7f9700b7103f76ccac1deb5a5ca46be2e64f6dde52e9afe14c77332f6',
+    # Preserve the previous journaled installation and this exact reviewed
+    # optional rating-history lease. Default timer guards are unchanged.
+    ADMISSION_SOURCE: (
+        '72d59fa7f9700b7103f76ccac1deb5a5ca46be2e64f6dde52e9afe14c77332f6',
+        '2c30ae8ed018cf5f719bc9e14c43b097d66f2fb085d67f64a62c489b8190d864',
+    ),
     # Both reviewed serializers emit only bounded procedure diagnostics.
     # The latter adds the source-watch event classes.
     'packages/procedure_journal.py': (
@@ -565,7 +570,7 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
     app, directory = Path(plan['app_dir']), Path(plan['unit_directory'])
     if _bytes(directory / unit) != _bytes(app / ('artifacts/registry_upload_http_entrypoint/systemd/' + unit)):
         raise RuntimeError('formula resume guarded service fragment is not canonical')
-    if _hash(_bytes(app / ADMISSION_SOURCE, 16 * 1024 * 1024)) == JOURNALED_GUARD_SOURCES[ADMISSION_SOURCE]:
+    if _hash(_bytes(app / ADMISSION_SOURCE, 16 * 1024 * 1024)) in JOURNALED_GUARD_SOURCES[ADMISSION_SOURCE]:
         sources = {**sources, **JOURNALED_GUARD_SOURCES}
     verified_hashes = {}
     for path, expected in sources.items():

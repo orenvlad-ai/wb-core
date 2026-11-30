@@ -619,6 +619,11 @@ def _input_material(
     )
     for name in (".auto-updates-policy.json", ".web-vitrina-fbs-lifecycle-last-good.json"):
         context.read_file_once(runtime_dir / name)
+    from packages.application.rating_star_history import FIRST_DAY, rating_star_history_path
+    if any(day >= FIRST_DAY for day in dates):
+        # Pin the same bytes used by the dated rating reader before computing
+        # the session token, including the absence of an uninstalled archive.
+        context.read_file_once(rating_star_history_path(runtime_dir))
     from packages.application.inventory_planning_read_model import InventoryPlanningReadModel
     from packages.application.web_vitrina_fbs_lifecycle_last_good import load_owner_paused_fallback
     fallback = load_owner_paused_fallback(runtime_dir)
