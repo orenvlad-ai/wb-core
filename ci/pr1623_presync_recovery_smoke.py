@@ -27,7 +27,7 @@ def failure_log(release_run_id=c.RUN):
     command = 'python3 ci/github_release_runner.py run --workflow-run-id "$GATE_RUN_ID" --output "$RUNNER_TEMP/release-receipt.json"'
     return ('##[group]Run ' + command + '\n' + command + '\nshell: /usr/bin/bash -e {0}\nenv:\n'
         f'  GATE_RUN_ID: {profile["gate_run_id"]}\n##[endgroup]\n'
-        'line 1208, in deploy_current_checkout\n'
+        f'line {case.get("ADAPTER_LINE", 1208)}, in deploy_current_checkout\n'
         'run_stage("root-storage-preflight", root_storage_commands["preflight"],\n'
         'allow_transport_reconciliation=False)\n'
         + json.dumps(dict(stage='root-storage-preflight',ok=False,alerts=[dict(available_bytes=case['AVAILABLE'],
@@ -346,6 +346,59 @@ class Pr1635StorageRefusalTests(Pr1626StorageRefusalTests):
             gate = c._profile(target)['PROFILE']['gate_run_id']
             with self.subTest(source=source, target=target), self.assertRaises(r.RecoveryError):
                 r._prove_failed_stage(failure_log(source), gate, 'job', release_run_id=target)
+
+
+class Pr1648StorageRefusalTests(Pr1626StorageRefusalTests):
+    RUN = 46407514675
+    PR = 1648
+
+    def test_profile_is_closed_to_old_cases_and_exact_adapter_line(self):
+        case = c._profile(self.RUN)
+        gate = case['PROFILE']['gate_run_id']
+        raw = failure_log(self.RUN)
+        for prior in (c.RUN, Pr1626StorageRefusalTests.RUN, Pr1635StorageRefusalTests.RUN):
+            with self.subTest(prior=prior), self.assertRaises(r.RecoveryError):
+                r._prove_failed_stage(failure_log(prior), gate, 'job', release_run_id=self.RUN)
+        with self.assertRaises(r.RecoveryError):
+            c.prove_failure(raw.replace(b'line 1209', b'line 1208'), gate, 'job', release_run_id=self.RUN)
+
+    def test_exact_source_transition_and_final_owner_hashes(self):
+        case = c._profile(self.RUN)
+        path, transition = next(iter(case['SOURCE_CHANGES'].items()))
+        adapter = (ROOT / c.CODE_PATHS[0]).read_text()
+        def git(args):
+            return SimpleNamespace(stdout=path + '\n' if args[0] == 'diff' else adapter)
+        blobs = {'previous': b'reviewed previous', 'merge': b'reviewed merge'}
+        fixture_case = deepcopy(case)
+        fixture_case['SOURCE_CHANGES'][path] = {name: r.digest(blob) for name, blob in blobs.items()}
+        def show(args, **kwargs):
+            revision, file = args[2].split(':', 1)
+            return SimpleNamespace(stdout=blobs['merge' if revision == case['PROFILE']['merge_sha'] else 'previous']
+                                   if file == path else b'unchanged')
+        with patch.dict(c.PRESYNC_PROFILES, {self.RUN: fixture_case}), patch.object(r, '_git', side_effect=git), \
+             patch.object(subprocess, 'run', side_effect=show):
+            old_hashes = c.source_proof(release_run_id=self.RUN)
+            self.assertEqual(old_hashes[path], fixture_case['SOURCE_CHANGES'][path]['previous'])
+            for name in ('previous', 'merge'):
+                previous = blobs[name]
+                blobs[name] = b'unreviewed source'
+                with self.subTest(source=name), self.assertRaises(r.RecoveryError):
+                    c.source_proof(release_run_id=self.RUN)
+                blobs[name] = previous
+        with patch.object(r, '_git', return_value=SimpleNamespace(stdout=path + '\napps/root_storage_policy.py\n')):
+            with self.assertRaises(r.RecoveryError): c.source_proof(release_run_id=self.RUN)
+        forbidden_case = deepcopy(case)
+        forbidden = r.RUNTIME_GUARD_PATHS[0]
+        forbidden_case['SOURCE_CHANGES'] = {forbidden: transition}
+        with patch.dict(c.PRESYNC_PROFILES, {self.RUN: forbidden_case}), \
+             patch.object(r, '_git', return_value=SimpleNamespace(stdout=forbidden + '\n')):
+            with self.assertRaises(r.RecoveryError): c.source_proof(release_run_id=self.RUN)
+        target = SimpleNamespace(target_dir='/app', runtime_env={'REGISTRY_UPLOAD_RUNTIME_DIR': '/state'}, environment_file='/env')
+        with patch.object(c, 'owner_script', side_effect=lambda value: value), patch.object(r, '_run_remote_json', side_effect=lambda target, value: value):
+            for complete, finishing in ((False, False), (True, False), (False, True)):
+                owner = c.collect_owner(target, {path: transition['previous']}, complete=complete,
+                                        finishing=finishing, release_run_id=self.RUN)
+                self.assertEqual(owner['code_hashes'][path], transition['merge' if complete or finishing else 'previous'])
 
 
 class NestedCleanerTests(unittest.TestCase):

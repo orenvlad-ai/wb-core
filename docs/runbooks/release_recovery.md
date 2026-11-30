@@ -364,6 +364,44 @@ This case shares the existing pre-sync implementation; unknown runs, other
 failure stages, mutation_started owners and unreviewed source drift refuse.
 Recovery neither cleans files nor resumes the window nor starts a business cycle.
 
+## PR1648 rating history release
+
+Release Runner `46407514675`, Gate `46402175817`, stopped at adapter line1209
+in `root-storage-preflight`, before owner start and sync. Its immutable failed
+job and blocked receipt bind merge `b9a71dca5e5aae8e012341d45f1f040017cfe898`,
+head `1b5f78f12113e8ba0669d08bd6c0b9a44973ca27`, operation
+`release-v3-e729c660c32cbf1b8b8d3bc6dceabe29` and plan
+`62971ce0188c9e5e5065e4194375ea275b05a7da96c1697975daceeb75715920`.
+The backup role had 61,575,442,432 bytes available against the unchanged native
+reserve of 61,892,595,712 bytes. `deployed_sha` is null; merge is not deployment.
+
+After independent capacity recovery, use the same Post-merge Release Recovery
+workflow with `release_run_id=46407514675`, first preview. The complete old
+runtime must remain `23caaed75571774164110b43dc81a39aa4b9b4c1`; the original
+PREPARED owner must have empty expected SHA, fingerprint
+`sha256:eb5b993b62f3f72d979556b81858f97db2a0f647fe1b00bc0a86a697f3267471`,
+window `wbc0224-rating-20261130` and baseline
+`sha256:d356205c4ee705cd1d29c5b43a2f59c673635cf6f9d742d10e4497e6d0d42112`.
+Storage, Finance, authentication, quiet/idle and native held-formula checks must
+all pass freshly. No reserve, owner or barrier policy is relaxed by this lane.
+
+The deploy adapter, target, storage policy and owner/barrier helpers are
+byte-identical between old runtime and exact merge. One already reviewed
+feature change in `business_data_formula_resume.py` adds the optional rating
+history admission digest: the profile pins both immutable blobs, old SHA256
+`9b53bb74f3cea64e52253354ee65650ff4059cee2b7226c9d42c5cf2011f4543` and new
+`c797e47c8eeb88f3c249d192a6aac90ade833d7429317b34c587c5413b92ce26`.
+Pre-deploy owner proof requires the old blob; final owner proof requires the
+new blob. Any other source difference or either hash mismatch refuses recovery.
+
+Review the preview fingerprint before apply. The unchanged canonical deploy
+runs the original merge once under its original PR/head/operation identity,
+then requires complete runtime, Finance and same-owner terminal readback.
+A durable existing claim prohibits replay, including after another refusal or
+indeterminate result; only the existing readback/finish path is permitted.
+This recovery does not install rating evidence, rebuild history, resume the
+held window, or start a business cycle. Those remain separate approved work.
+
 ## PR1635 history publication release
 
 Release Runner `45797154129` stopped at the same storage preflight before owner

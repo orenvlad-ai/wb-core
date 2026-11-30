@@ -75,6 +75,24 @@ PRESYNC_PROFILES = {
         CASE='pr1635-proven-unentered-presync',
         PLAN='0ea16772665218453671aeada850f7cf86009ba27cb832800d759d10bac27ee4',
         AVAILABLE=60424671232, RESERVE=60811292672, ROLE='backup'),
+    46407514675: dict(RUN=46407514675,
+        PREVIOUS='23caaed75571774164110b43dc81a39aa4b9b4c1',
+        PROFILE=dict(pull_request=1648, gate_run_id=46402175817,
+            base_sha='c056da7d4789591c6be591bcc8a2ec3f25ed6295',
+            head_sha='1b5f78f12113e8ba0669d08bd6c0b9a44973ca27',
+            merge_sha='b9a71dca5e5aae8e012341d45f1f040017cfe898',
+            operation_id='release-v3-e729c660c32cbf1b8b8d3bc6dceabe29'),
+        WINDOW='wbc0224-rating-20261130',
+        BASELINE='sha256:d356205c4ee705cd1d29c5b43a2f59c673635cf6f9d742d10e4497e6d0d42112',
+        OWNER='sha256:eb5b993b62f3f72d979556b81858f97db2a0f647fe1b00bc0a86a697f3267471',
+        CASE='pr1648-proven-unentered-presync',
+        PLAN='62971ce0188c9e5e5065e4194375ea275b05a7da96c1697975daceeb75715920',
+        AVAILABLE=61575442432, RESERVE=61892595712, ROLE='backup', ADAPTER_LINE=1209,
+        # Only the already merged exact optional rating-history admission proof
+        # changes. Deploy/preflight/owner/barrier sources remain byte-identical.
+        SOURCE_CHANGES={'packages/application/business_data_formula_resume.py': {
+            'previous': '9b53bb74f3cea64e52253354ee65650ff4059cee2b7226c9d42c5cf2011f4543',
+            'merge': 'c797e47c8eeb88f3c249d192a6aac90ade833d7429317b34c587c5413b92ce26'}}),
 }
 
 
@@ -86,7 +104,7 @@ def _profile(release_run_id):
 def prove_failure(raw, gate, job, *, release_run_id=RUN):
     case = _profile(release_run_id)
     text = raw.decode('utf-8', errors='replace')
-    required = ('line 1208, in deploy_current_checkout',
+    required = (f'line {case.get("ADAPTER_LINE", 1208)}, in deploy_current_checkout',
         'run_stage("root-storage-preflight", root_storage_commands["preflight"],',
         'allow_transport_reconciliation=False)',
         '"stage": "root-storage-preflight", "ok": false',
@@ -114,9 +132,17 @@ def evidence(client, *, release_run_id=RUN):
 
 def source_proof(*, release_run_id=RUN):
     case = _profile(release_run_id)
-    # The installed guard and canonical preflight are byte-identical to the
-    # candidate. Prove source ordering as well as the immutable traceback.
-    require(not r._git(['diff', '--name-only', case['PREVIOUS'], case['PROFILE']['merge_sha'], '--', *CODE_PATHS]).stdout.strip(), 'guard-source-drift')
+    # The canonical deploy/preflight is unchanged. Any helper transition must
+    # be explicitly closed over both immutable old/new blobs in this profile.
+    changes = case.get('SOURCE_CHANGES', {})
+    changed = r._git(['diff', '--name-only', case['PREVIOUS'], case['PROFILE']['merge_sha'], '--', *CODE_PATHS]).stdout.splitlines()
+    require(sorted(changed) == sorted(changes), 'guard-source-drift')
+    for path, hashes in changes.items():
+        require(path in CODE_PATHS and path not in r.RUNTIME_GUARD_PATHS, 'guard-transition-path')
+        for name, revision in [('previous', case['PREVIOUS']), ('merge', case['PROFILE']['merge_sha'])]:
+            blob = subprocess.run(['git', 'show', revision + ':' + path], cwd=r.ROOT,
+                                  capture_output=True, check=True).stdout
+            require(r.digest(blob) == hashes[name], 'guard-transition-blob')
     adapter = r._git(['show', case['PROFILE']['merge_sha'] + ':' + CODE_PATHS[0]]).stdout
     anchors = ['run_stage("auth-preflight", auth_env_preflight_command)',
         'run_stage("root-storage-preflight", root_storage_commands["preflight"],',
@@ -159,6 +185,9 @@ def owner_script(expected):
 
 def collect_owner(target, hashes, *, complete=False, finishing=False, release_run_id=RUN):
     case = _profile(release_run_id)
+    if complete or finishing:
+        hashes = {**hashes, **{path: transition['merge']
+                              for path, transition in case.get('SOURCE_CHANGES', {}).items()}}
     expected = dict(app_dir=target.target_dir,
         runtime_dir=target.runtime_env['REGISTRY_UPLOAD_RUNTIME_DIR'], env_file=target.environment_file,
         operation=case['PROFILE']['operation_id'], expected_sha=case['PROFILE']['merge_sha'] if complete or finishing else '',
