@@ -5,34 +5,22 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened]
 
+concurrency:
+  group: wbc-pr-gate-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  core:
-    name: Core
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout exact candidate
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check exact diff and workflow syntax
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
-          git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
-          ruby -e 'require "yaml"; Dir[".github/workflows/*.yml"].each { |p| YAML.parse_file(p) }'
-
   plan:
     name: Plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      core: ${{ steps.routing.outputs.core }}
+      checks: ${{ steps.routing.outputs.checks }}
+      mode: ${{ steps.routing.outputs.mode }}
       artifact: ${{ steps.meta.outputs.artifact }}
       base: ${{ steps.meta.outputs.base }}
       head: ${{ steps.meta.outputs.head }}
@@ -64,6 +52,11 @@ jobs:
           --base "${{ steps.meta.outputs.base }}"
           --head "${{ steps.meta.outputs.head }}"
           --output "$RUNNER_TEMP/check-plan.json"
+      - name: Bind both worker assignments
+        id: routing
+        run: >-
+          python3 -I ci/run_checks.py --describe
+          --plan "$RUNNER_TEMP/check-plan.json" --github-output "$GITHUB_OUTPUT"
       - name: Upload bound plan
         uses: actions/upload-artifact@v4
         with:
@@ -72,32 +65,52 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  checks:
-    name: Checks
-    needs: [plan]
+  core:
+    name: Core
+    needs: plan
     runs-on: ubuntu-24.04
-    # A cross-cutting plan can contain over 300 serial checks. Individual
-    # command deadlines remain enforced by the trusted harness.
     timeout-minutes: 150
+    env:
+      LANE: core
+      MODE: ${{ needs.plan.outputs.mode }}
+      EXPECTED: ${{ needs.plan.outputs.core }}
+    outputs: &worker_outputs
+      proof: ${{ steps.worker.outputs.proof }}
+      report: ${{ steps.worker.outputs.report }}
     steps:
-      - name: Checkout trusted harness
+      - &trusted
+        name: Checkout trusted harness
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.plan.outputs.base }}
           path: trusted-base
           persist-credentials: false
-      - name: Checkout exact candidate
+      - name: Checkout candidate and exact diff
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.plan.outputs.head }}
           path: candidate
+          fetch-depth: 0
           persist-credentials: false
-      - name: Download bound plan
+      - name: Check exact diff and workflow syntax
+        working-directory: candidate
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+          HEAD: ${{ needs.plan.outputs.head }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD"
+          git diff --check "$BASE...$HEAD"
+          ruby -e 'require "yaml"; Dir[".github/workflows/*.yml"].each { |p| YAML.parse_file(p) }'
+      - &download
+        name: Download bound plan
         uses: actions/download-artifact@v5
         with:
           name: ${{ needs.plan.outputs.artifact }}
           path: plan
-      - name: Install only selected dependencies
+      - &dependencies
+        name: Install selected dependencies on active workers
+        if: env.LANE == 'checks' || env.MODE == 'parallel'
         shell: bash
         run: |
           set -euo pipefail
@@ -108,11 +121,36 @@ jobs:
             "$check_venv/bin/python" -m pip install --disable-pip-version-check $packages
           fi
           echo "$check_venv/bin" >> "$GITHUB_PATH"
-      - name: Run selected checks with trusted harness
+      - &run_worker
+        name: Run selected checks with trusted harness
+        id: worker
         run: >-
           python3 trusted-base/ci/run_checks.py
-          --root candidate
-          --plan plan/check-plan.json
+          --root candidate --plan plan/check-plan.json
+          --lane "$LANE" --mode "$MODE" --expected-proof "$EXPECTED"
+          --github-output "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      LANE: checks
+      MODE: ${{ needs.plan.outputs.mode }}
+      EXPECTED: ${{ needs.plan.outputs.checks }}
+    outputs: *worker_outputs
+    steps:
+      - *trusted
+      - name: Checkout exact candidate
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          path: candidate
+          persist-credentials: false
+      - *download
+      - *dependencies
+      - *run_worker
 
   gate:
     name: pr-gate
@@ -120,12 +158,21 @@ jobs:
     needs: [core, plan, checks]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every part
+      - name: Require a bound plan
         env:
-          CORE: ${{ needs.core.result }}
-          PLAN: ${{ needs.plan.result }}
-          CHECKS: ${{ needs.checks.result }}
-        run: |
-          test "$CORE" = success
-          test "$PLAN" = success
-          test "$CHECKS" = success
+          PLAN_STATUS: ${{ needs.plan.result }}
+          BASE: ${{ needs.plan.outputs.base }}
+        run: test "$PLAN_STATUS" = success && [[ "$BASE" =~ ^[a-f0-9]{40}$ ]]
+      - *trusted
+      - name: Summarize failures and verify both worker receipts
+        env:
+          PLAN_STATUS: ${{ needs.plan.result }}
+          CORE_STATUS: ${{ needs.core.result }}
+          CORE_EXPECTED: ${{ needs.plan.outputs.core }}
+          CORE_PROOF: ${{ needs.core.outputs.proof }}
+          CORE_REPORT: ${{ needs.core.outputs.report }}
+          CHECKS_STATUS: ${{ needs.checks.result }}
+          CHECKS_EXPECTED: ${{ needs.plan.outputs.checks }}
+          CHECKS_PROOF: ${{ needs.checks.outputs.proof }}
+          CHECKS_REPORT: ${{ needs.checks.outputs.report }}
+        run: python3 -I trusted-base/ci/check_gate.py

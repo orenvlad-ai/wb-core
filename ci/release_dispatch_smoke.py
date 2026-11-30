@@ -180,8 +180,31 @@ def admission_checks() -> None:
 def workflow_checks() -> None:
     # Ruby is already required by PR Gate's workflow syntax check.
     paths = [".github/workflows/pr-gate.yml", ".github/workflows/release-runner.yml"]
-    source = 'require "yaml"; require "json"; puts JSON.generate(ARGV.map { |p| YAML.load_file(p) })'
+    source = 'require "yaml"; require "json"; puts JSON.generate(ARGV.map { |p| YAML.safe_load(File.read(p), aliases: true) })'
     gate, release = json.loads(subprocess.check_output(["ruby", "-e", source, *paths], cwd=ROOT, text=True))
+    jobs = gate["jobs"]
+    assert set(jobs) == {"plan", "core", "checks", "gate"}
+    assert [jobs[k]["name"] for k in ("plan","core","checks","gate")] == ["Plan","Core","Checks","pr-gate"]
+    assert gate["concurrency"]["cancel-in-progress"] is True
+    assert "github.workflow" in gate["concurrency"]["group"]
+    assert "github.event.pull_request.number" in gate["concurrency"]["group"]
+    assert jobs["gate"]["if"] == "always()" and set(jobs["gate"]["needs"]) == {"plan", "core", "checks"}
+    for role in ("core", "checks"):
+        worker = jobs[role]
+        assert worker["needs"] == "plan" and worker["runs-on"] == "ubuntu-24.04"
+        assert worker["timeout-minutes"] == 150 and worker["env"]["LANE"] == role
+        assert "needs.plan.outputs." + role in worker["env"]["EXPECTED"]
+        step = next(s for s in worker["steps"] if s.get("id") == "worker")
+        assert "if" not in step and "--expected-proof" in step["run"]
+        assert "--lane" in step["run"] and "--mode" in step["run"]
+        assert "steps.worker.outputs.proof" in worker["outputs"]["proof"]
+        assert worker["steps"][0]["with"]["ref"] == "${{ needs.plan.outputs.base }}"
+    final = jobs["gate"]["steps"][-1]
+    assert "trusted-base/ci/check_gate.py" in final["run"]
+    for role in ("core","checks"):
+        assert final["env"][role.upper()+"_STATUS"] == "${{ needs." + role + ".result }}"
+        assert final["env"][role.upper()+"_PROOF"] == "${{ needs." + role + ".outputs.proof }}"
+        assert final["env"][role.upper()+"_EXPECTED"] == "${{ needs.plan.outputs." + role + " }}"
     assert "ready_for_review" not in gate["true"]["pull_request"]["types"]
     assert release["true"]["workflow_run"]["types"] == ["completed"]
     assert release["true"]["workflow_dispatch"]["inputs"]["workflow_run_id"]["required"] is True
