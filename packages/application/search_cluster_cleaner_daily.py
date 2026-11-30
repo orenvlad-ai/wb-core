@@ -532,7 +532,9 @@ class DailyCleanerScheduler:
                                           daily_occurrence=(item['schedule_id'],item['local_date']),
                                           daily_deployment_check=self.deployment_check)
         self._finish(item,'batch_queued',discovered=discovered,
-                     details=dict(discovered_pairs=len(active),eligible_pairs=len(selected),selected_campaigns=len({r['advert_id'] for r in selected})))
+                     details=dict(discovered_pairs=len(active),eligible_pairs=len(selected),
+                                  ineligible_campaign_ids=sorted({row['advert_id'] for row in rows if not row['eligible']}),
+                                  selected_campaigns=len({r['advert_id'] for r in selected})))
         return result
 
     def reconcile_finished(self) -> dict | None:
@@ -558,7 +560,7 @@ class DailyCleanerScheduler:
                       batch_state=batch['state'],selected_count=len(items),partial_count=batch['partial_count'],
                       failed_count=batch['failed_count'],skipped_count=batch['skipped_count'],
                       error=batch.get('error'),error_code=batch.get('error_code'))
-        detail.update(result_summary(cleaner,batch,detail))
+        detail.update(result_summary(cleaner,batch,{**detail,'discovered_count':pending['discovered_count']}))
         incomplete=detail.get('discovered_pairs',0)>detail.get('eligible_pairs',0)
         final='partial' if incomplete and batch['state']=='complete' else batch['state']
         reason='; '.join(part for part in (batch.get('error') or '',
@@ -615,7 +617,16 @@ def result_summary(cleaner, batch: dict, occurrence: dict | None=None) -> dict:
                       or item.get('write_run_id') and item.get('delivery_state') not in {'confirmed','not_sent'})
     occurrence=occurrence or {}
     unknown+=max(0,occurrence.get('discovered_pairs',0)-occurrence.get('eligible_pairs',0))
-    return dict(report_version=1,summary_available=True,
+    completed={item['advert_id'] for item in items if item.get('state') in {'complete','no_change'}}
+    incomplete={item['advert_id'] for item in items if item.get('state') not in {'complete','no_change'}
+                or item.get('can_recheck') or item.get('review_required') or item.get('checked_total') is None
+                or item.get('write_run_id') and item.get('delivery_state')!='confirmed'}
+    blocked=occurrence.get('ineligible_campaign_ids')
+    fully_known=(blocked is not None or occurrence.get('discovered_pairs')==occurrence.get('eligible_pairs')
+                 or occurrence.get('discovered_count')==occurrence.get('discovered_pairs'))
+    return dict(checked_campaigns=len({item['advert_id'] for item in items if item.get('checked_total') is not None}),
+                completed_campaigns=len(completed-incomplete-set(blocked or [])) if fully_known else None,
+                campaign_count_version=2,report_version=1,summary_available=True,
                 confirmed_excluded=sum(excluded) if excluded else None,
                 archived_retired=sum(archived) if returned else None,
                 confirmed_returned=sum(returned) if returned else None,
@@ -668,6 +679,11 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
             runs={r['run_id']:dict(r) for r in c.execute(
                 "SELECT run_id,state,kind,reason,summary,targets FROM cleaner_runs WHERE account=? AND run_id IN (SELECT value FROM json_each(?))",
                 (cleaner.key,json.dumps(run_ids)))}
+            recovered={key for key,run in runs.items() if run['kind']=='scan' and run['state']=='complete'
+                       and json.loads(run['summary']).get('recovered_manual') and json.loads(run['summary']).get('checked_total') is None}
+            target_counts={(r['run_id'],r['target']):json.loads(r['counters']) for r in c.execute(
+                "SELECT run_id,target,counters FROM cleaner_run_targets WHERE run_id IN (SELECT value FROM json_each(?)) AND state='done' AND complete=1 AND reason=''",
+                (json.dumps(sorted(recovered)),))} if recovered else {}
             operations={}
             for row in c.execute("""SELECT o.run_id,o.target,o.state,
                     json_group_array(json_object('query_hash',i.query_hash,'decision_id',i.decision_id)) AS refs,
@@ -693,6 +709,9 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
                     scan=runs.get(job.get('scan_run_id'))
                     if scan and scan['state']=='complete':
                         counts=json.loads(scan['summary'])
+                        if counts.get('checked_total') is None:
+                            saved_counts=target_counts.get((scan['run_id'],f"{frozen['advert_id']}:{frozen['nm_id']}"),{})
+                            counts['checked_total']=saved_counts.get('checked_total')
                         item.update(checked_total=counts.get('checked_total'),deferred_count=counts.get('excluded_not_executed'))
                     write_id=job.get('write_run_id')
                     if write_id:
@@ -721,6 +740,31 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
     return result_summary(cleaner,batch,occurrence)
 
 
+def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None,repair_id=None):
+    """Refresh coverage of one terminal occurrence. The saved business receipt is retained."""
+    with cleaner.store.read() as c:
+        row=c.execute("SELECT * FROM cleaner_daily_occurrences WHERE account=? AND batch_id=? AND state IN ('complete','partial','failed')",
+                      (cleaner.key,batch_id)).fetchone()
+    if not row:raise CleanerError('occurrence_missing','Нет итоговой квитанции',404)
+    detail=json.loads(row['details'])
+    if detail.get('campaign_count_version')==2:
+        return dict(state='current',checked=detail.get('checked_campaigns'),completed=detail.get('completed_campaigns'))
+    report=historical_summary(cleaner,batch_id,{**detail,'discovered_count':row['discovered_count']})
+    if not report.get('finished_at') or report.get('campaign_count_version')!=2:raise CleanerError('receipt_unavailable','Нет подтверждённого реестра',409)
+    fields={k:report[k] for k in ('checked_campaigns','completed_campaigns','campaign_count_version')}
+    fingerprint=digest([cleaner.key,batch_id,row['state'],row['details'],row['checked_campaign_count'],fields])
+    if expected_digest is not None:
+        if expected_digest!=fingerprint:raise CleanerError('receipt_changed','Состояние квитанции изменилось',409)
+        with cleaner.store.transaction() as c:
+            changed=c.execute("UPDATE cleaner_daily_occurrences SET details=? WHERE account=? AND batch_id=? AND state=? AND details=? AND checked_campaign_count IS ?",
+                              (json.dumps({**detail,**fields},ensure_ascii=False),cleaner.key,batch_id,row['state'],row['details'],row['checked_campaign_count']))
+            if changed.rowcount!=1:raise CleanerError('receipt_changed','Квитанция изменилась',409)
+            cleaner._event(c,'daily_campaign_counts_reconciled',dict(batch_id=batch_id,previous_checked=row['checked_campaign_count'],
+                           fingerprint=fingerprint,repair_id=repair_id,**fields))
+    return dict(state='applied' if expected_digest is not None else 'preview',fingerprint=fingerprint,
+                checked=fields['checked_campaigns'],completed=fields['completed_campaigns'])
+
+
 def history(cleaner,principal:Principal,*,limit:int=30,saved_only:bool=False) -> dict:
     principal.require_read()
     if not schema_ready(cleaner):return dict(items=[],timezone='Asia/Yekaterinburg',available=False)
@@ -747,11 +791,14 @@ def history(cleaner,principal:Principal,*,limit:int=30,saved_only:bool=False) ->
         summary=item['details'] if item['details'].get('report_version')==1 else {}
         if (not saved_only and (not summary or summary.get('unknown_pairs',0)>0)
                 and row['state'] in {'complete','partial','failed'} and row['batch_id']):
-            try:summary=historical_summary(cleaner,row['batch_id'],item['details'])
+            try:summary=historical_summary(cleaner,row['batch_id'],{**item['details'],'discovered_count':row['discovered_count']})
             except CleanerError:summary={}
         for name in ('confirmed_excluded','archived_retired','confirmed_returned','deferred_count',
                      'failed_count','held_count','unknown_pairs','started_at','finished_at'):
             item[name]=summary.get(name)
+        coverage=summary if summary.get('campaign_count_version')==2 else item['details']
+        item['checked_campaigns']=coverage.get('checked_campaigns',item['checked_campaigns'])
+        item['completed_campaigns']=coverage.get('completed_campaigns')
         item['summary_available']=summary.get('summary_available',False)
         result.append(item)
     return dict(items=result,timezone='Asia/Yekaterinburg')

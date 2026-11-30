@@ -345,6 +345,13 @@ def batch_write_deadlines():
                         assert status['items'][1]['state']=='skipped' and status['items'][1]['stage']=='not_started',status
                         assert status['items'][1]['job_id'] is None and status['not_started_count']==1,status
                         assert status['items'][0]['can_recheck'] and len(fake.writes)==1
+                        # An explicit read after the automatic deadline must reach the adapter.
+                        service.recheck_manual_job(job_id,dict(request_id='exact-read-after-deadline'),owner)
+                        with patch('packages.application.search_cluster_cleaner_self_service.time.time',return_value=old_claim_deadline+10), \
+                             patch.object(adapter,'readback',wraps=adapter.readback) as reads:
+                            checked=child.tick()
+                        assert reads.call_count==1 and reads.call_args.args[1]==child.operation_id(job_id,'write')
+                        assert checked['state']=='partial' and checked['can_recheck'] and len(fake.writes)==1,checked
                     else:
                         original_claim=KeywordCleaner.claim_exact_manual_run
                         blocked=[]

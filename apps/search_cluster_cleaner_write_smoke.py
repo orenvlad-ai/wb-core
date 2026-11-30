@@ -115,6 +115,55 @@ class WriteTests(unittest.TestCase):
                 with f.worker() as (worker,_,__):worker.tick()
                 self.assertEqual(len(f.fake.writes),1)
 
+    def test_only_the_matching_confirmed_drift_hold_is_released(self):
+        for replaced in (False,True):
+            with self.subTest(replaced=replaced),fixture() as f:
+                f.fake.mode='extra';f.start()
+                with f.worker() as (worker,_,__):worker.tick()
+                op=f.rows('cleaner_write_operations')[0]
+                self.assertEqual(f.count('cleaner_target_holds'),1)
+                f.clock.advance(400)
+                if replaced:
+                    with f.store.transaction() as c:
+                        c.execute("UPDATE cleaner_target_holds SET created_at=?",(f.clock(),))
+                f.fake.targets[11]['minus']=json.loads(op['expected_json'])
+                result=CleanerReadback(f.app,f.source,generation='g1').tick(operation_id=op['operation_id'])
+                self.assertEqual(result['state'],'confirmed')
+                self.assertEqual(f.count('cleaner_target_holds'),int(replaced))
+                self.assertEqual(len(f.fake.writes),1)
+
+    def test_legacy_drift_needs_fresh_full_set_and_exact_provenance(self):
+        from packages.contracts.search_cluster_cleaner import Target
+        with fixture() as f:
+            f.fake.mode='extra';f.start()
+            original=f.app._event
+            def old_event(c,kind,facts,**kwargs):
+                if kind!='readback_drift_hold_created':return original(c,kind,facts,**kwargs)
+            with patch.object(f.app,'_event',side_effect=old_event),f.worker() as (worker,_,__):worker.tick()
+            op=f.rows('cleaner_write_operations')[0];created=f.rows('cleaner_target_holds')[0]['created_at']
+            rb=CleanerReadback(f.app,f.source,generation='g1')
+            args=(Target(11,101),op['operation_id'],created)
+            self.assertFalse(rb.reconcile_legacy_drift(*args,apply=True))
+            f.clock.advance(400);f.fake.targets[11]['minus']=json.loads(op['expected_json'])
+            self.assertEqual(rb.tick(operation_id=op['operation_id'])['state'],'confirmed')
+            self.assertTrue(rb.reconcile_legacy_drift(*args));self.assertEqual(f.count('cleaner_target_holds'),1)
+            f.fake.targets[11]['minus'].append('another phrase')
+            self.assertFalse(rb.reconcile_legacy_drift(*args,apply=True))
+            f.fake.targets[11]['minus'].pop()
+            from packages.application.search_cluster_cleaner_receipt_repair import execute as repair
+            from packages.contracts.search_cluster_cleaner import digest
+            request=dict(mode='reconcile_drift_hold',targets=[dict(advert_id=11,nm_id=101)],
+                         write_operation_id=op['operation_id'],hold_created_at=created)
+            envelope=dict(operation_id='cleaner-repair-'+digest([f.app.key,'g1',request]),action='preview')
+            with patch.object(CleanerWbSource,'from_env',return_value=f.source):
+                preview=repair(f.app,'g1',request,envelope,target=args[0])
+                self.assertEqual(repair(f.app,'g1',request,dict(envelope,action='readback'),target=args[0])['state'],'not_submitted')
+                submit=dict(envelope,action='apply',expected_prestate=preview['prestate_sha256'],expected_candidate=preview['candidate_sha256'])
+                self.assertEqual(repair(f.app,'g1',request,submit,target=args[0])['disposition'],'submitted')
+                self.assertEqual(repair(f.app,'g1',request,dict(envelope,action='readback'),target=args[0])['state'],'applied')
+            self.assertFalse(rb.reconcile_legacy_drift(*args,apply=True))
+            self.assertEqual(len(f.fake.writes),1)
+
     def test_http_errors_no_write_retry_redirect(self):
         for mode in ['429','500','401','403','302']:
             with self.subTest(mode=mode),fixture() as f:

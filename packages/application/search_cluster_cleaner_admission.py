@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import uuid
-from packages.contracts.search_cluster_cleaner import CleanerError, canonical
+from packages.contracts.search_cluster_cleaner import CleanerError, canonical, RETRYABLE_READ_CODES
 
 
 def process_identity(pid=None):
@@ -202,11 +202,27 @@ class AdmissionGuard:
                     # cancellation were durably recorded after the prior exact
                     # recovery. The seal/readback/dispatch checks above still
                     # apply to every operation in this run.
-                    events=c.execute("SELECT sequence,kind FROM cleaner_events WHERE account=? AND run_id=? AND operation_id=? AND kind IN('candidate_prepared','candidate_cancelled') ORDER BY sequence",
+                    events=c.execute("SELECT sequence,kind,facts FROM cleaner_events WHERE account=? AND run_id=? AND operation_id=? AND kind IN('candidate_prepared','candidate_cancelled') ORDER BY sequence",
                                      (account.key,run_id,row['operation_id'])).fetchall()
                     prepared=next((event['sequence'] for event in events if event['kind']=='candidate_prepared' and event['sequence']>latest_recovery),None)
                     cancelled=next((event['sequence'] for event in events if event['kind']=='candidate_cancelled' and prepared and event['sequence']>prepared),None)
-                    if not matching_recovery or not prepared or not cancelled:
+                    if not matching_recovery:
+                        # A timeout on the first preflight can also cancel the
+                        # candidate before admission. Prove its exact scope and
+                        # the ordering under the same worker's immutable claim.
+                        binding=c.execute("SELECT max(sequence) FROM cleaner_events WHERE account=? AND run_id=? AND kind='stage_e_manual_binding' AND json_extract(facts,'$.operation_id')=?",
+                                          (account.key,run_id,production_operation_id)).fetchone()[0]
+                        wanted={(v['target'],v['query_hash'],v['decision_id']) for v in json.loads(run['targets'])} if run['kind']=='manual_apply' else set()
+                        items=c.execute("SELECT query_hash,decision_id,state,confirmed_at,registry_item_id FROM cleaner_write_items WHERE operation_id=?",
+                                        (row['operation_id'],)).fetchall()
+                        if (len(operations)!=1 or len(events)!=2 or not binding or not prepared or binding>=prepared
+                                or row['worker_token']!=run['worker_token'] or row['worker_generation']!=generation
+                                or json.loads(events[0]['facts']).get('target')!=row['target']
+                                or json.loads(events[-1]['facts']).get('reason') not in RETRYABLE_READ_CODES
+                                or not wanted or wanted!={(row['target'],i['query_hash'],i['decision_id']) for i in items}
+                                or any(i['state']!='cancelled_before_send' or i['confirmed_at'] or i['registry_item_id'] for i in items)):
+                            raise CleanerError('manual_recovery_scope_mismatch','Нет доказательства отмены первой подготовки до отправки',409)
+                    if not prepared or not cancelled:
                         raise CleanerError('manual_recovery_scope_mismatch','История подготовленной записи не подтверждена',409)
                     newly_cancelled.append(row['operation_id'])
                 certified_ids=recovered_ids|set(newly_cancelled)

@@ -230,7 +230,7 @@
               const cell=kcMake('td','kc-daily-metric'),amount=kcMake('span',warning?'kc-daily-value kc-daily-wait':'kc-daily-value',value);
               cell.append(amount,kcMake('div','kc-note',note));row.append(cell);
             };
-            metric(number(item.checked_campaigns)+' / '+number(item.discovered_campaigns),'проверено / найдено');
+            metric(number(item.completed_campaigns)+' / '+number(item.discovered_campaigns),'завершено / найдено · проверено '+number(item.checked_campaigns));
             metric(number(item.checked_keys),'проверено');
             metric(number(item.confirmed_excluded),item.confirmed_excluded==null?'нет данных':'WB подтвердил');
             metric(number(item.archived_retired),item.archived_retired==null?'нет данных':'WB подтвердил');
