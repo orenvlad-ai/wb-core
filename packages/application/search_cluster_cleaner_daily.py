@@ -721,7 +721,7 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
     return result_summary(cleaner,batch,occurrence)
 
 
-def history(cleaner,principal:Principal,*,limit:int=30) -> dict:
+def history(cleaner,principal:Principal,*,limit:int=30,saved_only:bool=False) -> dict:
     principal.require_read()
     if not schema_ready(cleaner):return dict(items=[],timezone='Asia/Yekaterinburg',available=False)
     with cleaner.store.read() as c:
@@ -729,11 +729,11 @@ def history(cleaner,principal:Principal,*,limit:int=30) -> dict:
                        (cleaner.key,min(max(limit,1),100))).fetchall()
         queued=[row['batch_id'] for row in rows if row['state']=='batch_queued']
         batch_states={}
-        if queued:
-            for event in c.execute("""SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%'
-                    AND json_extract(facts,'$.batch_id') IN (SELECT value FROM json_each(?)) ORDER BY sequence""",
-                    (cleaner.key,json.dumps(queued))):
-                facts=json.loads(event['facts']);batch_states[facts['batch_id']]=facts.get('state','queued')
+        for batch_id in queued:
+            latest=c.execute("""SELECT json_extract(facts,'$.state') FROM cleaner_events
+                WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_extract(facts,'$.batch_id')=?
+                ORDER BY sequence DESC LIMIT 1""",(cleaner.key,batch_id)).fetchone()
+            if latest:batch_states[batch_id]=latest[0] or 'queued'
     result=[]
     for row in rows:
         item=dict(schedule_id=row['schedule_id'],local_date=row['local_date'],due_at=row['due_at'],
@@ -745,7 +745,8 @@ def history(cleaner,principal:Principal,*,limit:int=30) -> dict:
         item['excluded']=item['details'].get('excluded')
         item['returned']=item['details'].get('returned')
         summary=item['details'] if item['details'].get('report_version')==1 else {}
-        if (not summary or summary.get('unknown_pairs',0)>0) and row['state'] in {'complete','partial','failed'} and row['batch_id']:
+        if (not saved_only and (not summary or summary.get('unknown_pairs',0)>0)
+                and row['state'] in {'complete','partial','failed'} and row['batch_id']):
             try:summary=historical_summary(cleaner,row['batch_id'],item['details'])
             except CleanerError:summary={}
         for name in ('confirmed_excluded','archived_retired','confirmed_returned','deferred_count',

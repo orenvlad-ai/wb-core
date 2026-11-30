@@ -610,6 +610,10 @@ def integrated_flow() -> None:
             frozen=json.dumps(legacy,ensure_ascii=False)
             c.execute('UPDATE cleaner_daily_occurrences SET details=? WHERE account=? AND batch_id=?',
                       (frozen,cleaner.key,result['batch_id']))
+        status,listed,_=fixture.request('/daily-schedules/history?view=list',opener=reader)
+        item=listed['items'][0]
+        assert status==200 and item['checked_keys']==5 and not item['summary_available']
+        assert item['confirmed_excluded'] is None
         old=history(cleaner,Principal('reader',True,True,True))['items'][0]
         assert old['confirmed_excluded']==2 and old['confirmed_returned']==1 and old['summary_available'],old
         with cleaner.store.read() as c:
