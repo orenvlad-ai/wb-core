@@ -25,7 +25,7 @@ from packages.application.sheet_vitrina_v1_web_vitrina import _effective_web_vit
 from packages.application.web_vitrina_view_model import _resolve_cell_kind_and_formatter, _FORMATTER_LIBRARY
 from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint, _metric_keys_for_source_keys, _merge_source_group_ready_snapshot
 from packages.application.sheet_vitrina_v1_auto_refresh import SheetVitrinaV1AutoRefreshSchedulesBlock
-from packages.application.web_vitrina_window_v3 import _HeaderScan, _catalog_core_rows, _catalog_finalize_rows, WindowV3Service
+from packages.application.web_vitrina_window_v3 import _HeaderScan, _catalog_core_rows, _catalog_finalize_rows, WindowV3Service, WindowV3Error, _input_material
 from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock
 from packages.application.sheet_vitrina_v1_live_plan import bind_local_derive_publication
 from packages.application.web_vitrina_history_compiler import NativeDatedCompiler, digest
@@ -356,6 +356,53 @@ class CardRatingTests(unittest.TestCase):
 
             self.assertEqual(read_rows[f'SKU:{nm}|card_rating'].values_by_date['2026-10-04'], 4.75123456789123)
             self.assertEqual(read_rows['TOTAL|avg_card_rating'].values_by_date['2026-10-03'], '')
+            # A newly installed/replaced/removed archive participates in V3
+            # identity before rendering, and one pinned read retains its bytes.
+            from packages.application.rating_star_history import FIRST_DAY, history_days, rating_star_history_path
+            history_path = rating_star_history_path(runtime.runtime_dir)
+            archive = {'contract': 'rating_star_history_v1', 'days': {FIRST_DAY: {
+                'report_end': '2026-10-04', 'observed_at': '2026-10-05T12:00:00Z',
+                'groups': {'clean': {'nm_ids': [nm], 'stars': [1, 0, 0, 0, 9]}},
+                'account_stars': [1, 0, 0, 0, 9]}}}
+            archive_service = WindowV3Service(reader)
+            archive_dates = ['2026-10-04', FIRST_DAY]
+            try:
+                archive_owner = archive_service._owner_key({'username': 'rating-archive-fixture'})
+                absent_manifest = archive_service._build_manifest(archive_dates, archive_owner, Event())
+                absent_session = archive_service._sessions[absent_manifest.session_id]
+                with window_read_context(runtime.db_path, runtime_dir=runtime.runtime_dir) as context:
+                    pinned, _, _, _ = _input_material(context.borrow(runtime.db_path), runtime.runtime_dir,
+                        archive_dates, business_date='2026-10-04', default_as_of_date='2026-10-03', context=context)
+                    self.assertEqual(pinned['files'][str(history_path.resolve())], 'missing')
+                    history_path.write_text(json.dumps(archive))
+                    self.assertEqual(history_days(runtime.runtime_dir, [FIRST_DAY]), {})
+                    self.assertEqual(context.file_content_digests()[str(history_path.resolve())], 'missing')
+                with self.assertRaises(WindowV3Error) as changed:
+                    archive_service._build_chunk(absent_session,
+                        {'d': 0, 'r': absent_session.row_ids.index('TOTAL|avg_card_rating'), 'n': 1, 'i': [], 'g': ''}, Event())
+                self.assertEqual(changed.exception.code, 'window_version_stale')
+                installed = archive_service._build_manifest(archive_dates, archive_owner, Event())
+                installed_session = archive_service._sessions[installed.session_id]
+                self.assertNotEqual(installed_session.content_token, absent_session.content_token)
+                with window_read_context(runtime.db_path, runtime_dir=runtime.runtime_dir) as context:
+                    material, _, _, _ = _input_material(context.borrow(runtime.db_path), runtime.runtime_dir,
+                        archive_dates, business_date='2026-10-04', default_as_of_date='2026-10-03', context=context)
+                    pinned_bytes = context.read_file_once(history_path)
+                    history_path.unlink()
+                    self.assertEqual(context.read_file_once(history_path), pinned_bytes)
+                    self.assertEqual(history_days(runtime.runtime_dir, [FIRST_DAY])[FIRST_DAY]['account_stars'], [1, 0, 0, 0, 9])
+                    self.assertEqual(context.file_content_digests(), material['files'])
+                with self.assertRaises(WindowV3Error) as removed:
+                    archive_service._build_chunk(installed_session,
+                        {'d': 0, 'r': installed_session.row_ids.index('TOTAL|avg_card_rating'), 'n': 1, 'i': [], 'g': ''}, Event())
+                self.assertEqual(removed.exception.code, 'window_version_stale')
+                rebuilt = archive_service._build_manifest(archive_dates, archive_owner, Event())
+                rebuilt_session = archive_service._sessions[rebuilt.session_id]
+                self.assertEqual(rebuilt_session.content_token, absent_session.content_token)
+                archive_service._check_input_version(rebuilt_session)
+            finally:
+                history_path.unlink(missing_ok=True)
+                archive_service.close()
             service = WindowV3Service(reader)
             try:
                 owner = service._owner_key({'username': 'fixture'})
