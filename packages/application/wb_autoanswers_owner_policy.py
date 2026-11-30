@@ -276,6 +276,11 @@ def _failed_installation_remedy(text: str, signals: Mapping[str, Any]) -> bool:
         r"(?:\s+(?:приподнимат|разглаживат|протират|очищат|выдавливат|убират)\w*)?",
         " ", concessive,
     )
+    if re.search(
+        r"(?:пытал|пробовал)\w* (?:поддеть и |снять и )?переклеить.{0,110}"
+        r"пузыр\w* (?:выгнать|убрать|разгладить) не (?:могу|получилось)", attempts,
+    ):
+        return True
     if re.search(r"сколько\s+ни\s+пытайся.{0,100}(?:не\s+прикле|не\s+фиксир|ничего\s+не\s+получ)", attempts):
         return True
     return bool(re.search(

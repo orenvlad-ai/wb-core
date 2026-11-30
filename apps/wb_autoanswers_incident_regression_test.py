@@ -825,6 +825,9 @@ class IncidentRegressionTest(unittest.TestCase):
             def sync_cursor(_self, _name: str) -> dict:
                 return {"cursor": {"tick": 7}}
 
+            def claim_missing_readback(_self, *, worker_id: str) -> None:
+                return None
+
             def claim_sync_command(_self, *, worker_id: str) -> None:
                 self.assertEqual(worker_id, "coordinator-test")
                 return None

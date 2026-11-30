@@ -111,6 +111,87 @@ class RecoveryTest(unittest.TestCase):
         live = self.repo.progress_status()["live_backlog"]
         self.assertEqual(live["unresolved"], 4)
         self.assertEqual(live["policy_error"], 2)
+    def generate_exception(self, name, text, *, unsafe=False, high_risk=False):
+        raw = feedback(name, text=text)
+        raw["productValuation"] = 5 if unsafe else 1
+        self.repo.upsert_feedback(raw, source_stream="unanswered", run_kind="steady")
+        key = self.repo.enqueue_processing(name, trigger_source="steady_sync", actor_id="sync")["processing_key"]
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["processing_key"], key)
+        self.repo.mark_provider_call_started(key, worker_id="ai")
+        self.repo.settle_budget(key, actual_cost_usd="0.03")
+        route = "public_only" if unsafe else "wb_return"
+        issue = "IMPACT_BREAKAGE" if unsafe else "BUBBLES_DUST"
+        classification = {"review_id": name, "review_version": "1", "publication_action": "reply", "route": route,
+                          "risk_flags": ["possible_injury"] if high_risk else [], "seller_investigation_subject": False,
+                          "required_evidence": [] if unsafe else ["result_photo"], "issues": [{"code": issue}],
+                          "review_mode": "mixed" if unsafe else "negative", "primary_issue": issue, "media_status": "analyzed", "text_image_consistency": "consistent"}
+        reply = "Рады, что экран остался целым." if unsafe else "Попробуйте приподнять край."
+        self.repo.append_node_audit(key, [
+            {"type": "role_call", "payload": {"role": "classifier", "output": classification}},
+            {"type": "job_complete", "payload": {"outcome": "ready" if unsafe else "fallback", "final_reply": reply}},
+        ])
+        self.repo.complete_generation(key, worker_id="ai", result=successful_result(final_reply=reply, fallback_used=not unsafe))
+        return key, reply
+
+    def test_semantic_recovery_replaces_draft_preserves_spend_and_route(self):
+        self.enable()
+        for name, text, unsafe, expected in (
+                ("praise", "Уронил телефон. Экран целый.", True, "public_only"),
+                ("bubbles", "Пыталась поддеть и переклеить, но отошел клеевой слой, пузыри выгнать не могу.", False, "wb_return")):
+            with self.subTest(name=name):
+                key, rejected = self.generate_exception(name, text, unsafe=unsafe)
+                self.inventory([name])
+                self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="tick")["priority_recovered"], 1)
+                self.assertNotIn("priority_recovered", self.repo.recover_unanswered_inventory(actor_id="tick"))
+                worker = AutoanswersProcessingWorker(repository=self.repo, bridge=FailBridge("unused"), media_processor=NoopMedia(), worker_id="ai")
+                result = worker.run_once()
+                self.assertEqual((result["state"], result["route"], result["model_calls"]), ("approved", expected, 0))
+                detail = self.repo.get_feedback(name)
+                self.assertNotEqual(detail["generated_reply"], rejected)
+                self.assertEqual(detail["ai_jobs"][0]["processing_key"], key)
+                self.assertAlmostEqual(float(detail["ai_jobs"][0]["actual_cost_usd"]), 0.03)
+                self.assertEqual(len(detail["publications"]), 1)
+                if expected == "wb_return":
+                    self.assertIn("заявку на возврат", detail["generated_reply"])
+
+    def test_risky_content_or_classifier_cannot_be_replaced_by_neutral_template(self):
+        self.enable()
+        for name, text, risk in (("injury", "Стекло повредило телефон, порезал руку", False),
+                                 ("classifier-flag", "На фото повреждение", True)):
+            self.generate_exception(name, text, unsafe=True, high_risk=risk)
+            self.inventory([name])
+            self.assertNotIn("priority_recovered", self.repo.recover_unanswered_inventory(actor_id="tick"))
+            item = self.repo.list_feedbacks(page_size=1)["items"][0]
+            self.assertEqual((item["id"], item["priority_unanswered"]), (name, True))
+            self.assertIsNone(self.repo.claim_processing_job(worker_id="ai"))
+
+    def test_transient_media_resumes_before_new_low_rating_without_paid_replay(self):
+        self.enable()
+        self.insert("old-photo")
+        key = self.repo.enqueue_processing("old-photo", trigger_source="steady_sync", actor_id="sync")["processing_key"]
+        self.repo.claim_processing_job(worker_id="ai")
+        self.repo.complete_media_uncertainty(key, uncertainty=["media_fetch_failed"], worker_id="ai")
+        new = feedback("new")
+        new.update(productValuation=1, createdDate="2026-07-20T11:59:00Z")
+        self.repo.upsert_feedback(new, source_stream="unanswered", run_kind="steady")
+        self.repo.enqueue_processing("new", trigger_source="steady_sync", actor_id="sync")
+        for expected_delay in (300, 1800, 21600, 86400):
+            self.clock.advance(expected_delay - 1)
+            self.inventory(["new", "old-photo"])
+            self.assertNotIn("priority_recovered", self.repo.recover_unanswered_inventory(actor_id="tick"))
+            self.clock.advance(1)
+            self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="tick")["priority_recovered"], 1)
+            first = self.repo.list_feedbacks(page_size=1)["items"][0]
+            self.assertEqual((first["id"], first["priority_unanswered"]), ("old-photo", True))
+            self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["processing_key"], key)
+            self.repo.complete_media_uncertainty(key, uncertainty=["media_fetch_failed"], worker_id="ai")
+        self.clock.advance(86400)
+        self.inventory(["new", "old-photo"])
+        self.assertNotIn("priority_recovered", self.repo.recover_unanswered_inventory(actor_id="tick"))
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["feedback_id"], "new")
+        self.clock.advance(901)
+        self.assertFalse(any(row["priority_unanswered"] for row in self.repo.list_feedbacks()["items"]))
+
     def test_queued_and_retry_jobs_rebind_after_off_on_without_new_key(self):
         self.enable()
         self.insert("queued-before-off")

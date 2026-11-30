@@ -36,7 +36,7 @@ class FakeWbTransport:
         value = self.readbacks.pop(0) if self.readbacks else None
         if isinstance(value, Exception):
             raise value
-        return value
+        return {"id": feedback_id, **value} if isinstance(value, dict) else value
 
 
 class PublicationTest(unittest.TestCase):
@@ -276,6 +276,31 @@ class PublicationTest(unittest.TestCase):
         self.worker.run_once()
         self.assertEqual(len(self.transport.write_calls), 1)
         self.assertEqual(self.repo.get_feedback("publish")["processing_status"], "published")
+
+    def test_missing_readback_reconciles_original_post_without_holding_new_work(self) -> None:
+        self.approved("lost")
+        reply = self.repo.get_feedback("lost")["generated_reply"]
+        self.transport.status = WbAutoanswersTransportError("timeout")
+        self.worker.run_once()
+        self.assertEqual(self.worker.run_once()["state"], "needs_review")
+        self.assertIsNone(self.repo.claim_missing_readback(worker_id="recheck"))
+        self.clock.advance(301)
+        missing = self.repo.claim_missing_readback(worker_id="recheck")
+        self.assertIsNone(self.repo.claim_missing_readback(worker_id="another"))
+        self.approved("new")
+        self.transport.status = 204
+        self.assertTrue(self.worker.run_once()["write_attempted"])
+        self.transport.readbacks = [feedback("lost", answer=reply)]
+        self.assertEqual(self.worker.readback(missing)["state"], "published")
+        self.assertEqual([fid for fid, _ in self.transport.write_calls], ["lost", "new"])
+
+    def test_readback_cannot_confirm_an_answer_on_another_review(self) -> None:
+        self.approved()
+        reply = self.repo.get_feedback("publish")["generated_reply"]
+        self.worker.run_once()
+        self.transport.readbacks = [feedback("other", answer=reply)]
+        self.assertEqual(self.worker.run_once()["state"], "needs_review")
+        self.assertEqual(self.repo.get_feedback("publish")["ai_jobs"][0]["last_error_code"], "wb_readback_identity_mismatch")
 
     def test_readback_429_reconciles_get_only_while_master_off(self) -> None:
         self.approved()

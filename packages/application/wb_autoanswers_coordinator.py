@@ -84,31 +84,8 @@ class AutoanswersCoordinator:
             command = self.repository.claim_sync_command(
                 worker_id=self.worker_id
             )
-            # Two steady pages plus one rotating reconciliation/backfill page
-            # keep the official GET request rate bounded per scheduler tick.
-            for answered in (False, True):
-                report["sync"].append(self.sync_service.steady_sync_tick(is_answered=answered))
-            if tick % 12 == 0:
-                report["sync"].append(self.sync_service.reconcile_archive_tick())
-            else:
-                report["sync"].append(self.sync_service.initial_backfill_tick(is_answered=bool(tick % 2)))
-            if command:
-                self.repository.finish_sync_command(str(command["command_id"]), result={"sync": report["sync"]})
-        except FeedbackSyncError as exc:
-            report["errors"].append({"stage": "sync", "code": exc.code, "retryable": exc.retryable})
-            if command:
-                try:
-                    self.repository.finish_sync_command(
-                        str(command["command_id"]),
-                        error_code=exc.code,
-                        retry_after_seconds=60 if exc.retryable else None,
-                    )
-                except Exception as finish_exc:
-                    report["errors"].append(
-                        _error_evidence("sync_command_finish", finish_exc)
-                    )
         except Exception as exc:
-            report["errors"].append(_error_evidence("sync", exc))
+            report["errors"].append(_error_evidence("sync_command_claim", exc))
         try:
             inventory_cursor = self.repository.sync_cursor(
                 "wb_feedback_full_unanswered_inventory"
@@ -164,6 +141,32 @@ class AutoanswersCoordinator:
         except Exception as exc:
             report["errors"].append(_error_evidence("inventory_recovery", exc))
         try:
+            # Two steady pages plus one rotating reconciliation/backfill page
+            # keep the official GET request rate bounded per scheduler tick.
+            for answered in (False, True):
+                report["sync"].append(self.sync_service.steady_sync_tick(is_answered=answered))
+            if tick % 12 == 0:
+                report["sync"].append(self.sync_service.reconcile_archive_tick())
+            else:
+                report["sync"].append(self.sync_service.initial_backfill_tick(is_answered=bool(tick % 2)))
+            if command:
+                self.repository.finish_sync_command(str(command["command_id"]), result={"sync": report["sync"]})
+        except FeedbackSyncError as exc:
+            report["errors"].append({"stage": "sync", "code": exc.code, "retryable": exc.retryable})
+            if command:
+                try:
+                    self.repository.finish_sync_command(
+                        str(command["command_id"]),
+                        error_code=exc.code,
+                        retry_after_seconds=60 if exc.retryable else None,
+                    )
+                except Exception as finish_exc:
+                    report["errors"].append(
+                        _error_evidence("sync_command_finish", finish_exc)
+                    )
+        except Exception as exc:
+            report["errors"].append(_error_evidence("sync", exc))
+        try:
             report["rolling_admission"] = self.repository.refresh_rolling_admissions(
                 actor_id=self.worker_id,
                 batch_size=250,
@@ -199,6 +202,12 @@ class AutoanswersCoordinator:
                 report["errors"].append({"stage": "processing", "code": exc.code})
         except Exception as exc:
             report["errors"].append(_error_evidence("processing", exc))
+        try:
+            missing = self.repository.claim_missing_readback(worker_id=self.worker_id)
+            if missing:
+                report["missing_publication_readback"] = self.publication_worker.readback(missing)
+        except Exception as exc:
+            report["errors"].append(_error_evidence("missing_publication_readback", exc))
         try:
             report["publication"] = self.publication_worker.run_once()
         except AutoanswersRuntimeError as exc:

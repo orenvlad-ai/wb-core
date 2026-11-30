@@ -39,7 +39,7 @@ class AutoanswersPublicationWorker:
             return None
         key = str(claimed["publication_key"])
         if claimed["action"] == "readback":
-            return self._readback(claimed)
+            return self.readback(claimed)
 
         # The local unanswered observation can be old (or an operator can have
         # answered since sync). Fail closed on a fresh official detail GET.
@@ -92,7 +92,7 @@ class AutoanswersPublicationWorker:
         )
         return {"publication_key": key, "state": "publish_pending_readback", "write_attempted": True}
 
-    def _readback(self, claimed: Mapping[str, Any]) -> dict[str, Any]:
+    def readback(self, claimed: Mapping[str, Any]) -> dict[str, Any]:
         key = str(claimed["publication_key"])
         try:
             detail = self.transport.fetch_detail(str(claimed["feedback_id"]))
@@ -116,9 +116,15 @@ class AutoanswersPublicationWorker:
                 retry_after_seconds=300,
                 worker_id=self.worker_id,
             )
+        failure = None
+        if detail and str(detail.get("id") or "") != str(claimed["feedback_id"]):
+            failure = "wb_readback_identity_mismatch"
+        elif detail and detail.get("state") == "wbRu" and not _readback_answer(detail):
+            failure = "wb_processed_without_answer"
         stored = self.repository.record_publication_readback(
             key,
-            answer_text=_readback_answer(detail),
+            answer_text=None if failure else _readback_answer(detail),
+            failure_code=failure,
             worker_id=self.worker_id,
         )
         return {"publication_key": key, "state": stored["state"], "write_attempted": False}
