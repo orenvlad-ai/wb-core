@@ -457,7 +457,7 @@ class CleanerReadback:
             return dict(operation_id=op['operation_id'],state=state,confirmed=len(present),returned=len(returned),newly_confirmed=len(newly),late=late,missing_old=missing_old,extra=extra)
 
 
-    def _release_matching_drift(self,c,op,observed,*,legacy_created_at=None,apply=True):
+    def _release_matching_drift(self,c,op,observed,*,legacy_created_at=None,apply=True,repair_id=None):
         app=self.app
         hold=c.execute("SELECT created_at FROM cleaner_target_holds WHERE account=? AND target=? AND reason='readback_drift'",
                        (app.key,op['target'])).fetchone()
@@ -497,11 +497,11 @@ class CleanerReadback:
                               (app.key,op['target'],created))
             if cleared.rowcount!=1:return False
             app._event(c,'readback_drift_hold_reconciled',dict(target=op['target'],hold_created_at=created,observed_at=observed,
-                       expected_sha256=digest(sorted(json.loads(op['expected_json']))),legacy=not owners),
+                       expected_sha256=digest(sorted(json.loads(op['expected_json']))),legacy=not owners,repair_id=repair_id),
                        run_id=op['run_id'],operation_id=op['operation_id'])
         return True
 
-    def reconcile_legacy_drift(self,target,operation_id,hold_created_at,*,apply=False):
+    def reconcile_legacy_drift(self,target,operation_id,hold_created_at,*,apply=False,repair_id=None,expected_digest=None):
         """Reconcile one exact hold using a fresh read of the full official minus list."""
         minus,observed=self.source.read_minus(target)
         app=self.app
@@ -511,4 +511,8 @@ class CleanerReadback:
             age=(timestamp(app.clock())-timestamp(observed)).total_seconds()
             if (not op or not 0<=age<=60 or app._settings(c)['generation']!=self.generation
                     or len(minus)!=len(set(minus)) or set(minus)!=set(json.loads(op['expected_json']))):return False
-            return self._release_matching_drift(c,op,observed,legacy_created_at=hold_created_at,apply=apply)
+            expected=sorted(minus)
+            recorded=json.loads(op['evidence']).get('readback') or {}
+            if (recorded.get('status')!='read' or recorded.get('minus')!=expected
+                    or expected_digest is not None and digest(expected)!=expected_digest):return False
+            return self._release_matching_drift(c,op,observed,legacy_created_at=hold_created_at,apply=apply,repair_id=repair_id)

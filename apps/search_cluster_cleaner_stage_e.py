@@ -388,11 +388,17 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
     mode=request.get('mode')
     allowed={'bootstrap':{'mode'},'bootstrap_recover':{'mode','original_operation_id'},'manual':{'mode','run_id','targets'},'manual_prepare':{'mode','scan_run_id','targets'},
              'initial_empty':{'mode','evidence_id','evidence_sha256'},
+             'reconcile_drift_hold':{'mode','targets','write_operation_id','hold_created_at'},
+             'repair_daily_coverage':{'mode','batch_id'},
              'admit_profiles':{'mode','extension_id','extension_sha256'},
              'admit_profiles_recover':{'mode','extension_id','extension_sha256','original_operation_id'}}
     if mode not in allowed or set(request)!=allowed[mode]:_fail('request_invalid')
     registry,account,generation,owner,package_path=_config(runtime_dir,bootstrap=mode in {'bootstrap','bootstrap_recover'},admission_dir=admission_dir)
     service=KeywordCleaner(CleanerStore(registry),account,owner_username=owner)
+    if mode in {'reconcile_drift_hold','repair_daily_coverage'}:
+        from packages.application.search_cluster_cleaner_receipt_repair import execute as repair
+        return repair(service,generation,request,envelope,
+                      target=_targets(request)[0] if mode=='reconcile_drift_hold' else None)
     if mode=='initial_empty':
         from packages.application.search_cluster_cleaner_initial_empty import execute as install_initial
         return install_initial(action=action,operation_id=operation_id,request=request,cleaner=service,

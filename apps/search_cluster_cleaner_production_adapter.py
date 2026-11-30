@@ -21,6 +21,8 @@ class SearchClusterCleanerProductionAdapter:
         if not isinstance(request,Mapping):raise AdapterError('cleaner-manual-request-invalid')
         mode=request.get('mode');allowed={'bootstrap':{'mode'},'bootstrap_recover':{'mode','original_operation_id'},'manual':{'mode','run_id','targets'},'manual_prepare':{'mode','scan_run_id','targets'},
                                         'initial_empty':{'mode','evidence_id','evidence_sha256'},
+             'reconcile_drift_hold':{'mode','targets','write_operation_id','hold_created_at'},
+             'repair_daily_coverage':{'mode','batch_id'},
              'admit_profiles':{'mode','extension_id','extension_sha256'},
                                         'admit_profiles_recover':{'mode','extension_id','extension_sha256','original_operation_id'}}
         if mode not in allowed or set(request)!=allowed[mode]:raise AdapterError('cleaner-manual-request-invalid')

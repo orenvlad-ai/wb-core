@@ -150,7 +150,17 @@ class WriteTests(unittest.TestCase):
             f.fake.targets[11]['minus'].append('another phrase')
             self.assertFalse(rb.reconcile_legacy_drift(*args,apply=True))
             f.fake.targets[11]['minus'].pop()
-            self.assertTrue(rb.reconcile_legacy_drift(*args,apply=True))
+            from packages.application.search_cluster_cleaner_receipt_repair import execute as repair
+            from packages.contracts.search_cluster_cleaner import digest
+            request=dict(mode='reconcile_drift_hold',targets=[dict(advert_id=11,nm_id=101)],
+                         write_operation_id=op['operation_id'],hold_created_at=created)
+            envelope=dict(operation_id='cleaner-repair-'+digest([f.app.key,'g1',request]),action='preview')
+            with patch.object(CleanerWbSource,'from_env',return_value=f.source):
+                preview=repair(f.app,'g1',request,envelope,target=args[0])
+                self.assertEqual(repair(f.app,'g1',request,dict(envelope,action='readback'),target=args[0])['state'],'not_submitted')
+                submit=dict(envelope,action='apply',expected_prestate=preview['prestate_sha256'],expected_candidate=preview['candidate_sha256'])
+                self.assertEqual(repair(f.app,'g1',request,submit,target=args[0])['disposition'],'submitted')
+                self.assertEqual(repair(f.app,'g1',request,dict(envelope,action='readback'),target=args[0])['state'],'applied')
             self.assertFalse(rb.reconcile_legacy_drift(*args,apply=True))
             self.assertEqual(len(f.fake.writes),1)
 

@@ -644,8 +644,15 @@ def integrated_flow() -> None:
         plan=repair_campaign_counts(cleaner,result['batch_id'])
         assert plan['checked']==1 and plan['completed']==1,plan
         assert history(cleaner,owner,saved_only=True)['items'][0]['checked_campaigns']==0
-        repaired=repair_campaign_counts(cleaner,result['batch_id'],expected_digest=plan['fingerprint'])
-        assert repaired['state']=='applied' and repair_campaign_counts(cleaner,result['batch_id'])['state']=='current'
+        from packages.application.search_cluster_cleaner_receipt_repair import execute as repair
+        from packages.contracts.search_cluster_cleaner import digest
+        request=dict(mode='repair_daily_coverage',batch_id=result['batch_id'])
+        envelope=dict(action='preview',operation_id='cleaner-repair-'+digest([cleaner.key,'monolith',request]))
+        preview=repair(cleaner,'monolith',request,envelope,target=None)
+        apply=dict(envelope,action='apply',expected_prestate=preview['prestate_sha256'],expected_candidate=preview['candidate_sha256'])
+        assert repair(cleaner,'monolith',request,apply,target=None)['disposition']=='submitted'
+        assert repair(cleaner,'monolith',request,dict(envelope,action='readback'),target=None)['state']=='applied'
+        assert repair_campaign_counts(cleaner,result['batch_id'])['state']=='current'
         saved=history(cleaner,owner,saved_only=True)['items'][0]
         assert saved['checked_campaigns']==saved['completed_campaigns']==1 and saved['checked_keys']==5
         with cleaner.store.read() as c:

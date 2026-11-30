@@ -740,7 +740,7 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
     return result_summary(cleaner,batch,occurrence)
 
 
-def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None):
+def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None,repair_id=None):
     """Refresh coverage of one terminal occurrence. The saved business receipt is retained."""
     with cleaner.store.read() as c:
         row=c.execute("SELECT * FROM cleaner_daily_occurrences WHERE account=? AND batch_id=? AND state IN ('complete','partial','failed')",
@@ -760,7 +760,7 @@ def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None):
                               (json.dumps({**detail,**fields},ensure_ascii=False),cleaner.key,batch_id,row['state'],row['details'],row['checked_campaign_count']))
             if changed.rowcount!=1:raise CleanerError('receipt_changed','Квитанция изменилась',409)
             cleaner._event(c,'daily_campaign_counts_reconciled',dict(batch_id=batch_id,previous_checked=row['checked_campaign_count'],
-                           fingerprint=fingerprint,**fields))
+                           fingerprint=fingerprint,repair_id=repair_id,**fields))
     return dict(state='applied' if expected_digest is not None else 'preview',fingerprint=fingerprint,
                 checked=fields['checked_campaigns'],completed=fields['completed_campaigns'])
 
