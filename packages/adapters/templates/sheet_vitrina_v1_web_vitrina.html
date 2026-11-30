@@ -17914,9 +17914,9 @@
       const metricExplanation = column.id === "metric_label" && metricKey === "ctr"
         ? webVitrinaMetricExplanation(metricKey) : "";
       const title = metricExplanation
-        ? webVitrinaMetricCaption(metricKey, formatCellValue(cell)) + ". " + metricExplanation
+        ? webVitrinaMetricCaption(metricKey, formatCellValue(cell, row)) + ". " + metricExplanation
         : formatCellTitle(column, row, cell);
-      const ariaLabel = title || formatCellValue(cell);
+      const ariaLabel = title || formatCellValue(cell, row);
       return (
         '<td class="' +
         classes.join(" ") +
@@ -18015,7 +18015,7 @@
         const scopeId = rowMetricPresentationScopeId(row);
         const metricKey = String(cellValue(row, "metric_key") || "");
         const explanation = webVitrinaMetricExplanation(metricKey);
-        const caption = webVitrinaMetricCaption(metricKey,formatCellValue(cell));
+        const caption = webVitrinaMetricCaption(metricKey,formatCellValue(cell, row));
         const content = '<span class="metric-label-text"' + (explanation ? ' title="' + escapeHtml(explanation) + '"' : '') + '>' + escapeHtml(caption) + '</span>';
         const collapsedMetricKeys = metricAnchorCollapsedMetricKeys(scopeId, metricKey, row.row_kind);
         const hiddenCount = collapsedMetricKeys.length;
@@ -18050,16 +18050,16 @@
         );
       }
       if (cell.cell_kind === "badge") {
-        return '<span class="cell-badge">' + escapeHtml(formatCellValue(cell)) + "</span>";
+        return '<span class="cell-badge">' + escapeHtml(formatCellValue(cell, row)) + "</span>";
       }
-      const formatted = escapeHtml(formatCellValue(cell));
+      const formatted = escapeHtml(formatCellValue(cell, row));
       if (String(cell.quality_state || "") === "inventory_history_partial" && !completenessMarker(column, row, cell)) {
         return formatted + '<span class="inventory-partial-marker" aria-hidden="true">◐</span>';
       }
       return formatted;
     }
 
-    function formatCellValue(cell) {
+    function formatCellValue(cell, row) {
       if (cell.ui_load_state === "not_loaded" || cell.ui_load_state === "error") {
         return String(cell.display_text || "");
       }
@@ -18079,6 +18079,9 @@
         if (numberValue === null) {
           return String(cell.display_text || cell.value);
         }
+        if (cell.formatter_id === "rating" && cellValue(row, "metric_key") === "avg_card_rating") {
+          return formatNumber(numberValue, 5, false);
+        }
         const decimals = formatter && typeof formatter.decimals === "number" ? formatter.decimals : 0;
         const suffix = formatter && formatter.suffix ? formatter.suffix : "";
         const valueMultiplier = formatter && typeof formatter.value_multiplier === "number" ? formatter.value_multiplier : 1;
@@ -18091,7 +18094,7 @@
       if (column.id === "scope_kind") {
         return scopeKindLabel(String(row.row_kind || ""));
       }
-      const value = formatCellValue(cell);
+      const value = formatCellValue(cell, row);
       const marker = completenessMarker(column, row, cell);
       const reasons = [
         marker ? (marker === "?" ? "Число SKU с неполной метрикой неизвестно" : "SKU с отсутствующей или неполной метрикой: " + marker) : "",
