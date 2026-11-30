@@ -315,17 +315,30 @@ def http_recovery_with_guarded_worker(failed_stage,status):
                 child=ManualCleanerCoordinator(service,adapter)
                 parent.tick();job_id=batch_child_id(batch_id,0)
                 for _ in range(12):
-                    if service.manual_job(job_id,owner)['stage']==failed_stage:break
+                    if service.manual_job(job_id,owner)['stage']==('write_ready' if failed_stage=='preflight' else failed_stage):break
                     child.tick()
                 else:raise AssertionError(failed_stage)
                 if failed_stage=='prepare_ready':
                     from packages.adapters.wb_content import WbContentHttpStatusError
                     with patch.object(stage_e,'fetch_current_card',side_effect=WbContentHttpStatusError(status,'')):
                         failed=child.tick()
+                elif failed_stage=='preflight':
+                    from packages.application.search_cluster_cleaner_writer import CleanerWriter
+                    original_prepare=CleanerWriter.prepare
+                    def arm_after_prepare(writer,*args):
+                        op=original_prepare(writer,*args)
+                        fake.armed=True
+                        return op
+                    with patch.object(CleanerWriter,'prepare',arm_after_prepare):
+                        pending=child.tick()
+                    assert pending['stage']=='write_apply_claimed' and pending['state']=='ambiguous',pending
+                    wb_clock.advance(200)
+                    service.record_manual_job(job_id,next_readback_at=0)
+                    failed=child.tick()
                 else:
                     fake.armed=True
                     failed=child.tick()
-                assert failed['state']=='failed' and (failed.get('retry_cause') or failed['error_code'])=='source_temporarily_unavailable',failed
+                assert failed['state']=='failed' and (failed.get('retry_cause') or failed['error_code'])==('local_not_submitted_retry' if failed_stage=='preflight' else 'source_temporarily_unavailable'),failed
                 deferred=parent.tick()
                 assert deferred['items'][0]['state']=='retry_wait' and deferred['current_index']==1,deferred
                 assert not fake.writes and fake.stats_failures==int(failed_stage!='prepare_ready')
@@ -419,6 +432,6 @@ if __name__=='__main__':
     recover_after_restart()
     exhausted_and_auth_stop()
     read_http_diagnostics_and_write_budget()
-    for phase,status in [('fetching',504),('prepare_ready',408),('write_previewing',408)]:
+    for phase,status in [('fetching',504),('prepare_ready',408),('write_previewing',408),('preflight',408)]:
         http_recovery_with_guarded_worker(phase,status)
     print('search cluster cleaner resilient batch smoke: ok')

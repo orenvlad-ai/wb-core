@@ -547,6 +547,12 @@ def summary_regressions() -> None:
         result=result_summary(cleaner,batch)
         assert (result['confirmed_excluded'],result['archived_retired'],result['confirmed_returned'],
                 result['deferred_count'],result['unknown_pairs'])==(7,0,0,1,0),result
+        measured=dict(good,checked_total=0)
+        for rows,blocked,checked,completed in (
+                ([measured,deferred],[],2,1),([measured,dict(deferred,advert_id=11)],[],1,0),
+                ([measured,deferred],[11],2,0),([dict(measured,checked_total=None)],[],0,0)):
+            metrics=result_summary(cleaner,dict(batch,items=rows),{'ineligible_campaign_ids':blocked})
+            assert (metrics['checked_campaigns'],metrics['completed_campaigns'])==(checked,completed),metrics
         gap=result_summary(cleaner,batch,dict(discovered_pairs=3,eligible_pairs=2))
         assert gap['unknown_pairs']==1,gap
         uncertain=dict(deferred,error_code='transport_ambiguous',checked_total=None,deferred_count=None)
@@ -624,6 +630,26 @@ def integrated_flow() -> None:
         status,public_history,_=fixture.request('/daily-schedules/history',opener=reader)
         assert status==200 and public_history['items'][0]['checked_keys']==5
         assert scheduler.tick() is None
+        # Simulate a legacy recovered scan that lost the rollup but retained exact target counters.
+        from packages.application.search_cluster_cleaner_daily import repair_campaign_counts
+        with cleaner.store.transaction() as c:
+            for key in ('completed_campaigns','checked_campaigns','campaign_count_version'):legacy.pop(key,None)
+            legacy_text=json.dumps(legacy)
+            c.execute("UPDATE cleaner_daily_occurrences SET details=?, checked_campaign_count=0 WHERE batch_id=?",
+                      (legacy_text,result['batch_id']))
+            c.execute("UPDATE cleaner_runs SET summary=json_set(json_remove(summary,'$.checked_total'),'$.recovered_manual',json('true')) WHERE kind='scan' AND state='complete'")
+        from packages.application.search_cluster_cleaner_batch import batch_status
+        projection=batch_status(cleaner,result['batch_id'],owner)
+        assert projection['items'][0]['checked_total']==5
+        plan=repair_campaign_counts(cleaner,result['batch_id'])
+        assert plan['checked']==1 and plan['completed']==1,plan
+        assert history(cleaner,owner,saved_only=True)['items'][0]['checked_campaigns']==0
+        repaired=repair_campaign_counts(cleaner,result['batch_id'],expected_digest=plan['fingerprint'])
+        assert repaired['state']=='applied' and repair_campaign_counts(cleaner,result['batch_id'])['state']=='current'
+        saved=history(cleaner,owner,saved_only=True)['items'][0]
+        assert saved['checked_campaigns']==saved['completed_campaigns']==1 and saved['checked_keys']==5
+        with cleaner.store.read() as c:
+            assert c.execute('SELECT checked_campaign_count FROM cleaner_daily_occurrences WHERE batch_id=?',(result['batch_id'],)).fetchone()[0]==0
 
 
 if __name__=='__main__':

@@ -151,10 +151,10 @@ class ManualCleanerCoordinator:
             job=self._job(job_id)
             if job.get('stage','').endswith('_apply_claimed'):
                 self._settle(job_id,job['stage'].split('_')[0],'ambiguous',{})
-            elif (exc.code in RETRYABLE_READ_CODES and job.get('stage') in {'write_previewing','prepare_ready'}
-                  and self._retry_unclaimed(job_id,'write' if job['stage']=='write_previewing' else 'prepare',
-                                            {'state':'not_submitted','read_error':exc.code})):
-                pass
+            elif exc.code in RETRYABLE_READ_CODES and job.get('stage') in {'write_previewing','prepare_ready'}:
+                phase='write' if job['stage']=='write_previewing' else 'prepare'
+                if not self._retry_unclaimed(job_id,phase,{'state':'not_submitted','read_error':exc.code}):
+                    self._settle(job_id,phase,'ambiguous',{})
             else:
                 self._release_unsubmitted(job)
                 self._save(job_id,state='failed',stage='finished',error_code=exc.code,error=str(exc))
@@ -283,7 +283,19 @@ class ManualCleanerCoordinator:
                 started=datetime.fromisoformat(first['created_at']).timestamp()
             write_deadline=float(job.get('batch_write_deadline_at') or 0) or started+self.BATCH_WRITE_DEADLINE_SECONDS
         if phase=='write' and job.get('batch_id') and write_deadline and time.time()>write_deadline:
-            self._save(job_id,state='partial',stage=phase+'_apply_claimed',can_recheck=True,
+            if job.get('expired_write_readback'):
+                # Explicit owner recheck after the automatic window. Only a
+                # read of the original claim is allowed, including after restart.
+                receipt=self._launch('readback',operation_id,request)
+                if receipt['state'] in {'applied','failed','no_change'}:
+                    self._settle(job_id,phase,receipt['state'],receipt)
+                    return
+                if receipt['state']=='not_submitted' and self.cleaner.stop_unsubmitted_manual_run(
+                        job['write_run_id'],operation_id=operation_id,target=stage_e.Target(job['advert_id'],job['nm_id'])):
+                    self._save(job_id,state='partial',stage='finished',can_recheck=False,expired_write_readback=False,
+                               error_code='write_retry_exhausted',error='Сверка подтвердила отсутствие отправки')
+                    return
+            self._save(job_id,state='partial',stage=phase+'_apply_claimed',can_recheck=True,expired_write_readback=False,
                        error_code='readback_unresolved',error='Срок автоматического уточнения операции истёк; возможную отправку можно проверять только чтением.')
             return
         if int(job.get('readback_attempts') or 0)>=20 and not (phase=='write' and job.get('batch_id')):
@@ -330,7 +342,7 @@ class ManualCleanerCoordinator:
         if phase=='write':
             detail=self.cleaner.run_detail(self._job(job_id)['write_run_id'],self.owner)
             final='complete' if state=='applied' and detail['effective_state']=='complete' else 'partial'
-            self._save(job_id,state=final,stage='finished',result=state,write_run_id=detail['run_id'])
+            self._save(job_id,state=final,stage='finished',result=state,write_run_id=detail['run_id'],expired_write_readback=False,can_recheck=False)
 
     def _retry_unclaimed(self,job_id:str,phase:str,receipt:dict) -> bool:
         """Resume only an exact operation whose local claim never committed."""

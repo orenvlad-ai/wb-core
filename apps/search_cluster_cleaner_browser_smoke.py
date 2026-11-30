@@ -35,7 +35,7 @@ def dismiss_acceptance(page):
 
 
 def daily_register_browser(output):
-    base=dict(batch_id='daily-test',state='partial',local_date='2026-11-01',due_at='2026-10-31T22:45:00Z',started_at='2026-10-31T22:45:00Z',finished_at='2026-11-01T00:01:00Z',checked_campaigns=61,discovered_campaigns=61,checked_keys=9158,confirmed_excluded=7,archived_retired=44,confirmed_returned=2,deferred_count=1,failed_count=0,held_count=0,unknown_pairs=0,summary_available=True)
+    base=dict(batch_id='daily-test',state='partial',local_date='2026-11-01',due_at='2026-10-31T22:45:00Z',started_at='2026-10-31T22:45:00Z',finished_at='2026-11-01T00:01:00Z',checked_campaigns=61,completed_campaigns=59,discovered_campaigns=61,checked_keys=9158,confirmed_excluded=7,archived_retired=44,confirmed_returned=2,deferred_count=1,failed_count=0,held_count=0,unknown_pairs=0,summary_available=True)
     rows=[base,dict(base,state='complete',confirmed_excluded=0,archived_retired=0,deferred_count=0),dict(base,state='complete',unknown_pairs=1),dict(base,state='partial',held_count=1),dict(base,state='failed',failed_count=1),dict(base,state='partial',summary_available=False,confirmed_excluded=None,archived_retired=None,deferred_count=None,failed_count=None,held_count=None,unknown_pairs=None)]
     with sync_playwright() as p, running_fixture() as f:
      browser=p.chromium.launch()
@@ -49,6 +49,8 @@ def daily_register_browser(output):
      table=page.locator('.kc-daily-table');expect(table).to_be_visible()
      expect(table.locator('th')).to_have_text(['Запуск / статус','Кампании','Ключи','Исключено','Убран архив','Отложено','Подробнее'])
      first=table.locator('tbody>tr').nth(0)
+     expect(first.locator('td').nth(1)).to_contain_text('59 / 61')
+     expect(first.locator('td').nth(1)).to_contain_text('проверено 61')
      expect(first).to_contain_text('02:45–04:01');expect(first).to_contain_text('Завершено с замечанием')
      expect(first.locator('td').nth(3)).to_contain_text('7');expect(first.locator('td').nth(4)).to_contain_text('44')
      expect(page.locator('[data-kc-scheduled-timezone]')).to_contain_text('Asia/Tbilisi')

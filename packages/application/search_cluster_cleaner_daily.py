@@ -708,8 +708,10 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
                 if job:
                     scan=runs.get(job.get('scan_run_id'))
                     if scan and scan['state']=='complete':
-                        counts=dict(target_counts.get((scan['run_id'],f"{frozen['advert_id']}:{frozen['nm_id']}"),{}),
-                                    **json.loads(scan['summary']))
+                        counts=json.loads(scan['summary'])
+                        if counts.get('checked_total') is None:
+                            saved_counts=target_counts.get((scan['run_id'],f"{frozen['advert_id']}:{frozen['nm_id']}"),{})
+                            counts['checked_total']=saved_counts.get('checked_total')
                         item.update(checked_total=counts.get('checked_total'),deferred_count=counts.get('excluded_not_executed'))
                     write_id=job.get('write_run_id')
                     if write_id:
@@ -740,7 +742,6 @@ def historical_summary(cleaner, batch_id: str, occurrence: dict) -> dict:
 
 def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None):
     """Refresh coverage of one terminal occurrence. The saved business receipt is retained."""
-    from packages.contracts.search_cluster_cleaner import digest
     with cleaner.store.read() as c:
         row=c.execute("SELECT * FROM cleaner_daily_occurrences WHERE account=? AND batch_id=? AND state IN ('complete','partial','failed')",
                       (cleaner.key,batch_id)).fetchone()
@@ -749,7 +750,7 @@ def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None):
     if detail.get('campaign_count_version')==2:
         return dict(state='current',checked=detail.get('checked_campaigns'),completed=detail.get('completed_campaigns'))
     report=historical_summary(cleaner,batch_id,{**detail,'discovered_count':row['discovered_count']})
-    if report.get('campaign_count_version')!=2:raise CleanerError('receipt_unavailable','Нет подтверждённого реестра',409)
+    if not report.get('finished_at') or report.get('campaign_count_version')!=2:raise CleanerError('receipt_unavailable','Нет подтверждённого реестра',409)
     fields={k:report[k] for k in ('checked_campaigns','completed_campaigns','campaign_count_version')}
     fingerprint=digest([cleaner.key,batch_id,row['state'],row['details'],row['checked_campaign_count'],fields])
     if expected_digest is not None:
