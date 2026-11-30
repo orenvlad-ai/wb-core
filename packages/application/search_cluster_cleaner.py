@@ -558,16 +558,23 @@ class KeywordCleaner:
             target=Target(job['advert_id'],job['nm_id'])
             declared=[dict(target=target.key,advert_id=target.advert_id,nm_id=target.nm_id)]
             old=c.execute('SELECT state,kind,trigger,targets FROM cleaner_runs WHERE account=? AND run_id=?',(self.key,job['scan_run_id'])).fetchone()
-            if (not old or old['state'] not in {'stopped','partial','failed'} or old['kind']!='scan'
+            prepare=job.get('local_retry_phase')=='prepare'
+            if (not old or old['state'] not in ({'complete'} if prepare else {'stopped','partial','failed'}) or old['kind']!='scan'
                     or old['trigger']!='manual_exact' or json.loads(old['targets'])!=declared or c.execute(
                     'SELECT 1 FROM cleaner_write_operations WHERE account=? AND run_id=? LIMIT 1',(self.key,job['scan_run_id'])).fetchone()):
                 raise CleanerError('batch_retry_unavailable','Прежняя операция не доказана как чтение',409)
             if c.execute("SELECT 1 FROM cleaner_runs WHERE account=? AND state IN('queued','accepted','running') LIMIT 1",(self.key,)).fetchone():
                 raise CleanerError('manual_queue_blocked','Есть другое незавершённое задание',409)
-            run_id=self._new_run(c,'scan','manual_exact',request_id=f'{job_id}-read-{attempt}',
-                                 targets=declared)
-            rearmed=dict(job,state='queued',stage='fetching',scan_run_id=run_id,scan_attempt=attempt,
-                         error=None,error_code=None,next_readback_at=0)
+            if prepare:
+                run_id=job['scan_run_id']
+                if c.execute("SELECT 1 FROM cleaner_events WHERE account=? AND kind='manual_apply_prepared' AND json_extract(facts,'$.scan_run_id')=? LIMIT 1",
+                             (self.key,run_id)).fetchone():
+                    raise CleanerError('batch_retry_unavailable','Точная запись уже подготовлена',409)
+                rearmed=dict(job,state='running',stage='prepare_ready',local_retry_phase=None)
+            else:
+                run_id=self._new_run(c,'scan','manual_exact',request_id=f'{job_id}-read-{attempt}',targets=declared)
+                rearmed=dict(job,state='queued',stage='fetching',scan_run_id=run_id,scan_attempt=attempt)
+            rearmed.update(error=None,error_code=None,next_readback_at=0)
             self._event(c,'self_service_stage',rearmed,run_id=run_id)
             updates=dict(parent['item_updates']);updates.pop(str(index))
             self._event(c,'self_service_batch_stage',dict(parent,state='running',stage='retrying',
@@ -1293,6 +1300,8 @@ class KeywordCleaner:
                                        excluded_not_executed=0,confirmed_automatic=0,confirmed_manual=0,
                                        unresolved_operations=0,requires_review_operations=0,rejected_not_executed=0,
                                        dry_run=True,pairs=len(targets),campaigns=len({item['target'].split(':')[0] for item in targets}))
+                        for key in ('checked_total','would_return','controversial'):
+                            if all(type(json.loads(t['counters']).get(key)) is int for t in targets):summary[key]=0
                         for target in targets:
                             for key,value in json.loads(target['counters']).items():
                                 if key in summary:summary[key]+=value

@@ -7,6 +7,8 @@ import hashlib
 import json
 from typing import Any, Mapping, Protocol
 
+RETRYABLE_READ_CODES={'source_temporarily_unavailable','rate_limited','read_budget','target_budget','local_not_submitted_retry'}
+
 RULES_VERSION = "1.0.0"
 COVERAGE_NOTICE = "Проверены ключи, доступные через WB API; полный охват WB не подтверждён"
 # Only identities present in the approved, restored profile corpus. A future

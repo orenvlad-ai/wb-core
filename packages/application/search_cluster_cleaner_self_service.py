@@ -17,7 +17,7 @@ from apps.production_apply_launcher import execute as production_apply
 from packages.application.search_cluster_cleaner import KeywordCleaner
 from packages.application.search_cluster_cleaner_store import CleanerTransactionRolledBack,is_proven_local_contention
 from packages.application.storage_registry import StorageRegistryError
-from packages.contracts.search_cluster_cleaner import CleanerError, Principal
+from packages.contracts.search_cluster_cleaner import CleanerError, Principal, RETRYABLE_READ_CODES
 
 
 ADAPTER_NAME='search_cluster_cleaner_manual_v1'
@@ -151,6 +151,10 @@ class ManualCleanerCoordinator:
             job=self._job(job_id)
             if job.get('stage','').endswith('_apply_claimed'):
                 self._settle(job_id,job['stage'].split('_')[0],'ambiguous',{})
+            elif (exc.code in RETRYABLE_READ_CODES and job.get('stage') in {'write_previewing','prepare_ready'}
+                  and self._retry_unclaimed(job_id,'write' if job['stage']=='write_previewing' else 'prepare',
+                                            {'state':'not_submitted','read_error':exc.code})):
+                pass
             else:
                 self._release_unsubmitted(job)
                 self._save(job_id,state='failed',stage='finished',error_code=exc.code,error=str(exc))
@@ -344,6 +348,11 @@ class ManualCleanerCoordinator:
                 return False
             preview_stage='fetching' if phase=='scan' else 'write_previewing'
         else:return False
+        if phase=='prepare' and job.get('batch_id'):
+            self._save(job_id,state='failed',stage='finished',can_recheck=False,local_retry_phase='prepare',
+                       error_code=receipt.get('read_error') or 'local_not_submitted_retry',
+                       error='Подготовка временно недоступна; проверка ключей сохранена')
+            return True
         if phase=='scan' and job.get('batch_id'):
             # The parent owns the long retry window. Release this proven
             # unclaimed scan on its next tick. Save the terminal child first:
@@ -356,7 +365,8 @@ class ManualCleanerCoordinator:
             # The parent parks the same write run and owns the long retry
             # window. Only the exact unclaimed proof permits a fresh preview.
             self._save(job_id,state='failed',stage='finished',can_recheck=False,
-                       local_retry_phase='write',error_code='local_not_submitted_retry',
+                       local_retry_phase='write',retry_cause=receipt.get('read_error') or 'local_not_submitted_retry',
+                       error_code='local_not_submitted_retry',
                        error='Локальная запись не отправлена; пара отложена')
             return True
         attempts=(int(job.get('local_retry_attempts') or 0) if job.get('local_retry_phase')==phase else 0)+1

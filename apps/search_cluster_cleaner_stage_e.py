@@ -23,7 +23,7 @@ ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 
 from apps.wb_fbs_warehouse_registry import _load_env_file
-from packages.adapters.wb_content import HttpBackedWbContentSource, _extract_cards, _extract_cursor
+from packages.adapters.wb_content import HttpBackedWbContentSource, WbContentHttpStatusError, WbContentTransportError, _extract_cards, _extract_cursor
 from packages.adapters.official_api_runtime import load_runtime_config
 from packages.adapters.search_cluster_cleaner_wb import CleanerWbSource
 from packages.application.search_cluster_cleaner import KeywordCleaner
@@ -242,6 +242,13 @@ def _verify_fresh_card(package:dict,target:Target,admission_dir:Path,service:Key
         admitted=_admitted_targets(package,[target],admission_dir,context=context)[0]
         if not approved or approved.get('card_digest')!=admitted['card_digest']:_fail('approved_card_source_mismatch')
         fresh=fetch_current_card(target.nm_id)
+    except WbContentHttpStatusError as exc:
+        if exc.status_code in {401,403,408,429} or 500<=exc.status_code<=599:
+            code={401:'unauthorized',403:'forbidden',429:'rate_limited'}.get(exc.status_code,'source_temporarily_unavailable')
+            raise CleanerError(code,'WB временно не вернул карточку' if code in {'rate_limited','source_temporarily_unavailable'} else 'Доступ к карточкам WB запрещён',exc.status_code) from exc
+        raise CleanerError('current_card_unavailable','Не удалось получить карточку WB',409) from exc
+    except (WbContentTransportError,TimeoutError,ConnectionError) as exc:
+        raise CleanerError('source_temporarily_unavailable','Не удалось прочитать карточку WB',503) from exc
     except CleanerError:raise
     except Exception as exc:raise CleanerError('current_card_unavailable','Не удалось проверить актуальную карточку WB',409) from exc
     def business_fields(card:dict) -> dict:

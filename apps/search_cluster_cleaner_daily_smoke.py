@@ -594,6 +594,7 @@ def integrated_flow() -> None:
         else:raise AssertionError(f'scheduled batch did not finish: {result}; worker errors={errors}')
         assert scheduler.reconcile_finished()['state']=='complete'
         result=history(cleaner,owner)['items'][0]
+        assert result['completed_campaigns']==1,result
         assert (result['discovered_campaigns'],result['checked_campaigns'],result['checked_keys'],
                 result['excluded'],result['returned'])==(1,1,5,2,1),result
         assert (result['confirmed_excluded'],result['archived_retired'],result['confirmed_returned'],

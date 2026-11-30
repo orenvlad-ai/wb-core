@@ -430,7 +430,12 @@ class CleanerReadback:
                 c.execute("UPDATE cleaner_observations SET state=?,observed_state=? WHERE account=? AND target=? AND query_hash=?",
                           ('returned' if qh in returned_hashes else 'confirmed','not_excluded' if qh in returned_hashes else 'excluded',app.key,op['target'],qh))
             if missing_old or extra:
-                c.execute('INSERT OR IGNORE INTO cleaner_target_holds VALUES(?,?,?,?)',(app.key,op['target'],'readback_drift',app.clock()))
+                created=app.clock()
+                inserted=c.execute('INSERT OR IGNORE INTO cleaner_target_holds VALUES(?,?,?,?)',
+                                   (app.key,op['target'],'readback_drift',created))
+                if inserted.rowcount:
+                    app._event(c,'readback_drift_hold_created',dict(target=op['target'],hold_created_at=created),
+                               run_id=op['run_id'],operation_id=op['operation_id'])
             complete=actual==expected and not (missing_old or extra)
             if validation_rejected and not complete:
                 # A 400 remains diagnostic evidence, but a readback that differs
@@ -446,6 +451,64 @@ class CleanerReadback:
                         confirmed_pilot=new_additions if source=='manual_rules_pilot' else 0,returned=new_returns)
             app._event(c,'late_confirmation' if late else 'readback_result',dict(target=op['target'],state=state,late=late,**counts,missing=len(missing),still_excluded=len(still_excluded),missing_old=len(missing_old),extra=len(extra)),run_id=op['run_id'],operation_id=op['operation_id'])
             if complete:
+                self._release_matching_drift(c,op,observed)
                 unsettled=c.execute("SELECT 1 FROM cleaner_write_operations WHERE run_id=? AND state IN('prepared','dispatching','submitted','unresolved','validation_rejected','rate_limited','unauthorized','forbidden','transport_ambiguous','http_error','requires_review')",(op['run_id'],)).fetchone()
                 if not unsettled and late:c.execute('UPDATE cleaner_runs SET settled_at=coalesce(settled_at,?) WHERE run_id=?',(app.clock(),op['run_id']))
             return dict(operation_id=op['operation_id'],state=state,confirmed=len(present),returned=len(returned),newly_confirmed=len(newly),late=late,missing_old=missing_old,extra=extra)
+
+
+    def _release_matching_drift(self,c,op,observed,*,legacy_created_at=None,apply=True):
+        app=self.app
+        hold=c.execute("SELECT created_at FROM cleaner_target_holds WHERE account=? AND target=? AND reason='readback_drift'",
+                       (app.key,op['target'])).fetchone()
+        if not hold:return False
+        created=hold['created_at']
+        if legacy_created_at is not None and legacy_created_at!=created:return False
+        if (op['worker_generation']!=self.generation or op['dispatch_count']!=1 or not op['preflight_at']
+                or not timestamp(op['preflight_at'])<=timestamp(created)<=timestamp(observed)):return False
+        if c.execute("""SELECT 1 FROM cleaner_write_operations WHERE account=? AND target=? AND operation_id<>?
+                        AND (created_at>=? OR updated_at>=?) LIMIT 1""",
+                     (app.key,op['target'],op['operation_id'],op['created_at'],op['preflight_at'])).fetchone():return False
+        if not c.execute("""SELECT 1 FROM cleaner_write_operations o JOIN cleaner_readback_jobs j USING(operation_id)
+                            WHERE o.operation_id=? AND o.state='confirmed' AND j.account=o.account AND j.state='done'""",
+                         (op['operation_id'],)).fetchone():return False
+        items=c.execute('SELECT query,state,confirmed_at FROM cleaner_write_items WHERE operation_id=?',(op['operation_id'],)).fetchall()
+        changed=set(json.loads(op['additions']))|set(json.loads(op['versions']).get('removals',[]))
+        if not changed or changed!={i['query'] for i in items if i['state']=='confirmed' and i['confirmed_at']} or len(changed)!=len(items):return False
+        events=c.execute("""SELECT kind,facts,created_at FROM cleaner_events WHERE account=? AND run_id=? AND operation_id=?
+                            AND kind IN ('readback_drift_hold_created','readback_result','late_confirmation')
+                            ORDER BY sequence""",(app.key,op['run_id'],op['operation_id'])).fetchall()
+        owners=[json.loads(e['facts']) for e in events if e['kind']=='readback_drift_hold_created']
+        if owners:
+            if owners!=[dict(target=op['target'],hold_created_at=created)]:return False
+        elif legacy_created_at is not None:
+            # Old versions inserted the hold immediately before the first drift
+            # receipt in one SQLite transaction. An ambiguous lineage stays held.
+            drift=[e for e in events if e['kind'] in {'readback_result','late_confirmation'}
+                   and (json.loads(e['facts']).get('extra') or json.loads(e['facts']).get('missing_old'))]
+            if not drift or not 0<=(timestamp(drift[0]['created_at'])-timestamp(created)).total_seconds()<=1:return False
+            if json.loads(drift[0]['facts']).get('target')!=op['target']:return False
+            last=json.loads(events[-1]['facts'])
+            if (events[-1]['kind']!='late_confirmation' or last.get('target')!=op['target'] or last.get('state')!='confirmed'
+                    or any(last.get(k)!=0 for k in ('extra','missing','missing_old','still_excluded'))):return False
+        else:return False
+        if apply:
+            cleared=c.execute("DELETE FROM cleaner_target_holds WHERE account=? AND target=? AND reason='readback_drift' AND created_at=?",
+                              (app.key,op['target'],created))
+            if cleared.rowcount!=1:return False
+            app._event(c,'readback_drift_hold_reconciled',dict(target=op['target'],hold_created_at=created,observed_at=observed,
+                       expected_sha256=digest(sorted(json.loads(op['expected_json']))),legacy=not owners),
+                       run_id=op['run_id'],operation_id=op['operation_id'])
+        return True
+
+    def reconcile_legacy_drift(self,target,operation_id,hold_created_at,*,apply=False):
+        """Reconcile one exact hold using a fresh read of the full official minus list."""
+        minus,observed=self.source.read_minus(target)
+        app=self.app
+        with (app.store.transaction() if apply else app.store.read()) as c:
+            op=c.execute('SELECT * FROM cleaner_write_operations WHERE account=? AND target=? AND operation_id=?',
+                         (app.key,target.key,operation_id)).fetchone()
+            age=(timestamp(app.clock())-timestamp(observed)).total_seconds()
+            if (not op or not 0<=age<=60 or app._settings(c)['generation']!=self.generation
+                    or len(minus)!=len(set(minus)) or set(minus)!=set(json.loads(op['expected_json']))):return False
+            return self._release_matching_drift(c,op,observed,legacy_created_at=hold_created_at,apply=apply)
