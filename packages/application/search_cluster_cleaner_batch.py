@@ -280,9 +280,9 @@ def _batch_status(cleaner,batch_id,principal,conn,*,prefetch=True):
                     target=conn.execute("SELECT counters FROM cleaner_run_targets WHERE run_id=? AND target=? AND state='done' AND complete=1 AND reason=''",
                                         (job['scan_run_id'],f"{frozen['advert_id']}:{frozen['nm_id']}")).fetchone()
                     if target:
-                        saved=json.loads(target['counters'])
+                        target_counters=json.loads(target['counters'])
                         for key in ('checked_total','would_return','controversial'):
-                            if counts.get(key) is None and type(saved.get(key)) is int:counts[key]=saved[key]
+                            if counts.get(key) is None and type(target_counters.get(key)) is int:counts[key]=target_counters[key]
                 row['new_checked']=counts.get('new_checked')
                 row['checked_total']=counts.get('checked_total')
                 row['allowed']=counts.get('allow')
