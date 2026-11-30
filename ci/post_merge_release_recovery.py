@@ -88,6 +88,7 @@ CLEANER_RELEASE_RUN_ID = 39635174275
 CLEANER_BOUNDED_LISTENER_RUN_ID = 45429927905
 PR1628_CLEANER_RELEASE_RUN_ID = 45604611131
 PR1639_CLEANER_RELEASE_RUN_ID = 45890843119
+PR1651_CLEANER_RELEASE_RUN_ID = 46451169205
 PR1635_CLEANER_RECOVERY_RUN_ID = 45800208191
 CLEANER_PROFILE = {
     "pull_request": 1486, "gate_run_id": 39630567883,
@@ -133,6 +134,13 @@ CLEANER_PROFILES = {
         "head_sha": "7547039024d7155be47857e835093577e6de204b",
         "merge_sha": "fea41398877c6d9d0bf963c13c2a8b8482acc0ae",
         "operation_id": "release-v3-2b2f73f250d0f7d85617893111ce9c19",
+    },
+    PR1651_CLEANER_RELEASE_RUN_ID: {
+        "pull_request": 1651, "gate_run_id": 46428474303,
+        "base_sha": "0bd977044e3283710aaeb404c54b9c9e6c17687b",
+        "head_sha": "553cd90521a9727b5ff64fe914aa0ee6a5caa7fe",
+        "merge_sha": "ac0739edb953c82c9df244e2d44e97ca49cd5f81",
+        "operation_id": "release-v3-a8e6bf48873f9ba255cae8b0f09c0eca",
     },
 }
 
@@ -541,11 +549,16 @@ def _prove_failed_stage(
         from ci.pr1623_presync_recovery import prove_failure
         return prove_failure(raw_log, gate_run_id, job_name, release_run_id=release_run_id)
     if cleaner_completion_case(case, release_run_id):
-        bounded_listener = release_run_id in {
-            CLEANER_BOUNDED_LISTENER_RUN_ID, PR1628_CLEANER_RELEASE_RUN_ID, PR1639_CLEANER_RELEASE_RUN_ID,
+        bounded_deploy_lines = {
+            CLEANER_BOUNDED_LISTENER_RUN_ID: 1285,
+            PR1628_CLEANER_RELEASE_RUN_ID: 1285,
+            PR1639_CLEANER_RELEASE_RUN_ID: 1285,
+            PR1651_CLEANER_RELEASE_RUN_ID: 1286,
         }
+        bounded_listener = release_run_id in bounded_deploy_lines
+        deploy_line = bounded_deploy_lines.get(release_run_id, 1282)
         required = (
-            "line 1285, in deploy_current_checkout" if bounded_listener else "line 1282, in deploy_current_checkout",
+            f"line {deploy_line}, in deploy_current_checkout",
             'run_stage("readback",cleaner_precomplete_probe_command,allow_transport_reconciliation=False)',
             "apps/search_cluster_cleaner_release_probe.py --phase before_complete",
             "--expected-sha " + CLEANER_PROFILES[release_run_id]["merge_sha"],
