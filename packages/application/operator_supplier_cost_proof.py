@@ -61,7 +61,7 @@ def validate_wb_projection(conn, queue_ref):
     block = native.OurWbCostBlock(runtime=None)  # Pure payload builder; no runtime reader.
     for row in conn.execute("SELECT * FROM sheet_vitrina_v1_wb_supplies WHERE COALESCE(supply_date,fact_date,updated_date,'')>=? ORDER BY supply_id", (native.OUR_WB_COST_OPENING_DATE,)):
         supply = native._wb_supply_row_to_dict(row)
-        goods = native._parse_wb_goods(supply.get("raw_goods_json"))
+        goods = native._cost_goods(supply)
         if not any(int(item.get("nmID") or item.get("nmId") or item.get("nm_id") or 0) in ids for item in goods):
             continue
         enrichment = enrichments.get(str(supply["supply_id"]))

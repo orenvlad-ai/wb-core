@@ -35,7 +35,9 @@ def require(value,reason):stages.require(value,'temporary_fbs_repair_'+reason)
 def supplier_source_query(nms):
     marks=','.join('?' for _ in nms)
     return ('SELECT s.* FROM sheet_vitrina_v1_wb_supplies s WHERE EXISTS(SELECT 1 FROM json_each(s.raw_goods_json) g '
-        f"WHERE CAST(coalesce(json_extract(g.value,'$.nmID'),json_extract(g.value,'$.nmId')) AS INTEGER) IN ({marks})) ORDER BY s.supply_id",list(nms))
+        f"WHERE CAST(coalesce(json_extract(g.value,'$.nmID'),json_extract(g.value,'$.nmId')) AS INTEGER) IN ({marks})) "
+        "OR EXISTS(SELECT 1 FROM json_each(normalized_row_json,'$.wb_goods_identity_confirmations.lines') proof "
+        f"WHERE json_extract(proof.value,'$.nmID') IN ({marks})) ORDER BY s.supply_id", [*nms, *nms])
 
 
 def is_unshipped_supplier_draft(row):

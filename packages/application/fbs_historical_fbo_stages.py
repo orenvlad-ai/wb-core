@@ -128,10 +128,11 @@ def _sources(capture):
 def _acceptance_audit(capture):
     """Preserve headline/identified goods differences without SKU attribution."""
     from packages.application.warehouse_stocks import _normalized_wb_record
+    from packages.application.wb_goods_identity import resolved_goods
     result=[]
     for supplied in capture['supplies'].values():
         raw=supplied['rawsource'];record=_normalized_wb_record(raw)
-        goods=record['raw_goods']
+        goods=resolved_goods(record,record['raw_goods'],strict=True)
         known=sum((_decimal(g.get('acceptedQuantity') if g.get('acceptedQuantity') is not None else g.get('accepted_quantity')) for g in goods),ZERO)
         headline=record.get('accepted_quantity')
         remainder=None if headline is None else _decimal(headline)-known

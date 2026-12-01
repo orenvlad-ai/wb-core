@@ -115,7 +115,8 @@ def prepare(conn, *, operation_id, facility_id, supply_ids, business_date):
         require(load_active_box_correction(conn, supply_id) is None, 'box_corrected_supply_separate_review')
         goods = record.get('raw_goods')
         require(isinstance(goods, list) and 0 < len(goods) <= 500, 'goods_scope')
-        lines, warnings = ledger._wb_supply_goods_lines(goods, nomenclature)
+        from packages.application.wb_goods_identity import resolved_goods
+        lines, warnings = ledger._wb_supply_goods_lines(resolved_goods(record, goods, strict=True), nomenclature)
         require(lines and not warnings, 'goods_canonical_identity')
         require(len(lines) <= 100, 'sku_scope')
         revision = ledger._wb_supply_revision(record, normalized)

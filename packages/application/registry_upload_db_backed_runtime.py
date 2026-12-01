@@ -4707,7 +4707,7 @@ class RegistryUploadDbBackedRuntime:
                     enrichment_status = excluded.enrichment_status,
                     enrichment_error = excluded.enrichment_error
                 """,
-                [_wb_supply_row_values(row, synced_at) for row in rows],
+                [_wb_supply_row_values(row, synced_at, connection=conn) for row in rows],
             )
             _upsert_wb_supplies_sync_state(
                 conn,
@@ -4822,7 +4822,7 @@ class RegistryUploadDbBackedRuntime:
                     enrichment_status = excluded.enrichment_status,
                     enrichment_error = excluded.enrichment_error
                 """,
-                [_wb_supply_row_values(row, synced_at) for row in rows],
+                [_wb_supply_row_values(row, synced_at, connection=conn) for row in rows],
             )
             conn.commit()
 
@@ -10909,7 +10909,9 @@ def _first_existing_value(mapping: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
-def _wb_supply_row_values(row: Mapping[str, Any], synced_at: str) -> tuple[Any, ...]:
+def _wb_supply_row_values(row: Mapping[str, Any], synced_at: str, *, connection: sqlite3.Connection) -> tuple[Any, ...]:
+    from packages.application.wb_goods_identity import retain_on_write
+    row = retain_on_write(connection, row)
     supply_id = str(row.get("supply_id") or "").strip()
     if not supply_id:
         raise ValueError("WB supply_id is required")
@@ -11885,6 +11887,7 @@ def _wb_supply_record_from_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _targeted_wb_supply_guard_from_row(row: sqlite3.Row | None) -> dict[str, Any]:
+    from packages.application.wb_goods_identity import CONFIRMATIONS
     if row is None:
         return {}
     normalized = _loads_json_object(row["normalized_row_json"])
@@ -11903,6 +11906,7 @@ def _targeted_wb_supply_guard_from_row(row: sqlite3.Row | None) -> dict[str, Any
         "supply_date": str(normalized.get("supply_date") or ""),
         "raw_goods": raw_goods,
         "raw_goods_hash": str(row["raw_goods_hash"] or normalized.get("raw_goods_hash") or ""),
+        **({CONFIRMATIONS: normalized[CONFIRMATIONS]} if CONFIRMATIONS in normalized else {}),
     }
 
 
