@@ -22,6 +22,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.page import PageMargins
 
+from packages.application.partner_report_tax import TaxCoverageError, week_tax
 from packages.application.wb_finance_weekly import (
     COST_METHOD_VERSION,
     COST_ECONOMIC_SIGNATURE_VERSION,
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
     from packages.application.shared_sku_cost import SharedSkuCostSnapshot
 
 
-PARTNER_REPORT_FORMULA_VERSION = "partner_report_profitability_ui_first_v4"
+PARTNER_REPORT_FORMULA_VERSION = "partner_report_profitability_dated_tax_v5"
 PARTNER_REPORT_SCHEMA_VERSION = "partner_report_v4"
 COMMON_EXPENSE_RULE = "net_revenue_share"
 ADS_SOURCE_ROLE = "accepted_closed_day_snapshot"
@@ -380,8 +381,24 @@ class PartnerReportBlock:
         self.ensure_schema()
         parameters = self._validate_parameters(payload)
         nm_id = parameters["nm_id"]
+        intent_parameters = dict(parameters)
+        change = payload.get("tax_change")
+        if change is not None:
+            if not isinstance(change, Mapping):
+                raise PartnerReportError("Некорректное изменение ставки", code="settings_invalid")
+            try:
+                effective = date.fromisoformat(str(change.get("effective_from") or "")).isoformat()
+            except ValueError as exc:
+                raise PartnerReportError("Укажите дату изменения ставки", code="settings_invalid") from exc
+            rate = _strict_decimal(change.get("rate_pct"), field="tax_change.rate_pct")
+            if not ZERO <= rate <= HUNDRED:
+                raise PartnerReportError("Ставка должна быть от 0 до 100%", code="settings_invalid")
+            change = {"effective_from": effective, "rate_pct": _decimal_text(rate)}
+            intent_parameters["tax_change"] = change
+        if change is not None or "base_settings_version_id" in payload:
+            intent_parameters["base_settings_version_id"] = str(payload.get("base_settings_version_id") or "")
         request = operator_receipt.intent(operation_id=operation_id, seller_id=self.seller_id,
-            actor=actor, parameters=parameters)
+            actor=actor, parameters=intent_parameters)
         with self._connect() as conn:
             operator_receipt.ensure_schema(conn)  # Explicit save bootstrap; journal/options do not create receipts.
             conn.execute("BEGIN IMMEDIATE")
@@ -396,6 +413,26 @@ class PartnerReportBlock:
                     code="nomenclature_missing",
                 )
             now = _now_iso(self.now_factory)
+            current = conn.execute(
+                """SELECT versions.* FROM partner_report_settings_current AS current
+                   JOIN partner_report_settings_versions AS versions
+                     ON versions.settings_version_id=current.settings_version_id
+                   WHERE current.seller_id=? AND current.nm_id=?""",
+                (self.seller_id, nm_id),
+            ).fetchone()
+            current_id = str(current["settings_version_id"]) if current else ""
+            if "base_settings_version_id" in intent_parameters and current_id != intent_parameters["base_settings_version_id"]:
+                raise PartnerReportError("Настройки изменились. Загрузите их заново.", code="settings_version_conflict")
+            saved = json.loads(current["parameters_json"]) if current else {}
+            changes = list(saved.get("tax_rate_changes", []))
+            if (changes or change) and saved and saved["tax_rate_pct"] != parameters["tax_rate_pct"]:
+                raise PartnerReportError("Исходная ставка уже сохранена. Добавьте ставку с датой.", code="settings_invalid")
+            if change:
+                if changes and change["effective_from"] <= changes[-1]["effective_from"]:
+                    raise PartnerReportError("Дата должна быть позже последнего изменения ставки", code="settings_invalid")
+                changes.append(change)
+            if changes:
+                parameters["tax_rate_changes"] = changes
             version_payload = {
                 "seller_id": self.seller_id,
                 "nm_id": nm_id,
@@ -404,14 +441,7 @@ class PartnerReportBlock:
                 "formula_version": PARTNER_REPORT_FORMULA_VERSION,
             }
             fingerprint = _sha256_json(version_payload)
-            current = conn.execute(
-                """SELECT versions.* FROM partner_report_settings_current AS current
-                   JOIN partner_report_settings_versions AS versions
-                     ON versions.settings_version_id=current.settings_version_id
-                   WHERE current.seller_id=? AND current.nm_id=?""",
-                (self.seller_id, nm_id),
-            ).fetchone()
-            if current is not None and str(current["fingerprint"]) == fingerprint:
+            if current is not None and json.loads(current["parameters_json"]) == parameters:
                 acceptance = operator_receipt.record(conn, request, current, accepted_at=now)
                 conn.commit()
                 return {**self._settings_payload(current), "acceptance": acceptance}
@@ -883,6 +913,7 @@ class PartnerReportBlock:
             )
             week_values = self._week_formulas(
                 components=selected_components,
+                tax=week_tax(params, selected_components, cogs_coverage, week_end)[0],
                 cogs=cogs,
                 ads=ads_value,
                 other_expense_categories=self._other_expense_categories(
@@ -1581,8 +1612,24 @@ class PartnerReportBlock:
                 period_other_expenses[category_key] += amount
                 if amount != ZERO:
                     visible_other_expense_keys.add(category_key)
+            tax_coverage = coverage
+            if params.get("tax_rate_changes") and coverage.get("daily_rows") is None:
+                # Read only this SKU and week and verify its raw row identity. The
+                # dated inputs must reconcile to the exact existing Partner base.
+                rebuilt, _, _ = self._rehydrate_legacy_cost(
+                    conn, sku_row=sku_row, week_start=week_start, week_end=week_end, nm_id=nm_id,
+                )
+                tax_coverage = rebuilt or {}
+            tax_parts = []
+            try:
+                tax, tax_parts = week_tax(params, metrics, tax_coverage, week_end)
+            except TaxCoverageError as exc:
+                tax = None
+                blockers.append({"code": "partner_tax_daily_coverage", "week_start": week_start_text,
+                                 "reason": str(exc)})
             week_values = self._week_formulas(
                 components=metrics,
+                tax=tax,
                 cogs=(
                     _decimal(metrics.get("cogs"))
                     if metrics.get("cogs") not in (None, "")
@@ -1600,6 +1647,7 @@ class PartnerReportBlock:
             week_record = {
                 "week_start": week_start_text,
                 "week_end": week_end.isoformat(),
+                "tax_breakdown": tax_parts,
                 "label": f"{week_start.strftime('%d.%m')}–{week_end.strftime('%d.%m')}",
                 "values": week_values,
                 "other_expense_breakdown": _display_breakdown(
@@ -1724,6 +1772,7 @@ class PartnerReportBlock:
                 for item in provenance_weeks
             ],
         }
+        source_manifest["tax"] = [{"week_start": week["week_start"], "parts": week["tax_breakdown"]} for week in week_records]
         if shared is not None:
             source_manifest["shared_cost"] = shared.metadata()
         source_digest = _sha256_json(source_manifest)
@@ -1923,6 +1972,7 @@ class PartnerReportBlock:
         cogs: Decimal | None,
         ads: Decimal | None,
         other_expense_categories: Mapping[str, Decimal],
+        tax: Decimal | None,
         allocated_main_expenses: Mapping[str, Decimal] | None = None,
         other_direct_and_allocated_total: Decimal | None = None,
         params: Mapping[str, str],
@@ -1982,13 +2032,12 @@ class PartnerReportBlock:
             else None
         )
         office = _decimal(params["weekly_office_expense_rub"])
-        tax = profit_revenue * _decimal(params["tax_rate_pct"]) / HUNDRED
         reserve = (
             max(margin, ZERO) * _decimal(params["replenishment_reserve_pct"]) / HUNDRED
             if margin is not None
             else None
         )
-        net_profit = margin - office - tax - reserve if margin is not None and reserve is not None else None
+        net_profit = margin - office - tax - reserve if margin is not None and reserve is not None and tax is not None else None
         dividends = (
             max(net_profit, ZERO) * _decimal(params["partner_share_pct"]) / HUNDRED
             if net_profit is not None
@@ -2486,7 +2535,9 @@ class PartnerReportBlock:
                 subordinate_rows.add(row_no)
             coefficient: float | None = None
             if key == "estimated_tax":
-                coefficient = float(_decimal(report["parameters"]["tax_rate_pct"]) / HUNDRED)
+                rates = {part["rate_pct"] for week in weeks for part in week["tax_breakdown"]}
+                if len(rates) == 1:
+                    coefficient = float(Decimal(next(iter(rates))) / HUNDRED)
             elif key == "replenishment_reserve":
                 coefficient = float(_decimal(report["parameters"]["replenishment_reserve_pct"]) / HUNDRED)
             elif key == "dividends":
@@ -2527,7 +2578,7 @@ class PartnerReportBlock:
             ("Вложенный капитал, ₽", str(report["parameters"]["invested_capital_rub"])),
             ("Пополнение товарных остатков, %", str(report["parameters"]["replenishment_reserve_pct"])),
             ("Офисные расходы, ₽/нед.", str(report["parameters"]["weekly_office_expense_rub"])),
-            ("Налоговая ставка, %", str(report["parameters"]["tax_rate_pct"])),
+            ("Исходная ставка налога, %", str(report["parameters"]["tax_rate_pct"])),
             ("Недели", ", ".join(str(item) for item in report["selected_weeks"])),
             ("Formula version", str(report["formula_version"])),
             ("Source digest", str(report["source_digest"])),
@@ -2535,6 +2586,12 @@ class PartnerReportBlock:
         ]
         for row in parameter_rows:
             parameters.append(row)
+        for week in weeks:
+            for part in week["tax_breakdown"]:
+                parameters.append([f"Налог за {week['label']}", part["label"], "База, ₽",
+                                   float(Decimal(part["base_rub"])), "Налог, ₽", float(Decimal(part["tax_rub"]))])
+        for column in ("C", "D", "E", "F"):
+            parameters.column_dimensions[column].width = 18
         parameters.column_dimensions["A"].width = 38
         parameters.column_dimensions["B"].width = 92
         for row in parameters.iter_rows():
@@ -2815,7 +2872,9 @@ class PartnerReportBlock:
             f"Вложенный капитал, ₽: {params['invested_capital_rub']}",
             f"Резерв ТО, %: {params['replenishment_reserve_pct']}",
             f"Офис, ₽/нед.: {params['weekly_office_expense_rub']}",
-            f"Расчётная ставка налога, %: {params['tax_rate_pct']}",
+            f"Исходная ставка налога, %: {params['tax_rate_pct']}",
+            *(f"С {change['effective_from']} ставка {change['rate_pct']}%"
+              for change in params.get("tax_rate_changes", [])),
             "Общие расходы WB: распределены по доле чистой выручки SKU; исходная account-level сумма не раскрывается.",
             "Реклама: persisted accepted closed-day ads_compact/fullstats, только выбранный nmId.",
             "Эквайринг не вычитается отдельно; он входит в комиссию WB.",

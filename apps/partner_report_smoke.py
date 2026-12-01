@@ -44,6 +44,7 @@ from packages.application.partner_report import (  # noqa: E402
     PartnerReportError,
     _display_breakdown,
 )
+from packages.application.partner_report_tax import TaxCoverageError, week_tax  # noqa: E402
 from packages.application.shared_sku_cost import build_shared_cost_day  # noqa: E402
 from packages.application.wb_finance_weekly import cost_economic_signature  # noqa: E402
 
@@ -80,6 +81,7 @@ def main() -> None:
         _assert_negative_profit_and_validation(block)
         performance = _assert_indexed_performance(block)
         _assert_removed_package_surface(block)
+    _assert_dated_tax()
     print(
         "partner_report: ok -> server-owned parameters, indexed UI preview, root/nested ads, "
         "blockers without zero masking, Finance formulas, dividends/annualized return, "
@@ -87,6 +89,65 @@ def main() -> None:
         f"raw_scan_ms={performance['raw_scan_ms']}, indexed_preview_ms={performance['indexed_preview_ms']}, "
         f"raw_rows={performance['raw_rows']}"
     )
+
+
+def _assert_dated_tax() -> None:
+    change = {"effective_from": "2026-12-01", "rate_pct": "8.0000"}
+    params = {**_settings(), "tax_rate_changes": [change]}
+    metrics = {"net_revenue": "900", "profit_revenue_covered": "50"}
+    coverage = {
+        "covered_sales_revenue_rub": "100", "covered_returns_revenue_rub": "50",
+        "daily_rows": [
+            {"operation_date": "2026-11-30", "covered_sales_revenue_rub": "100",
+             "covered_returns_revenue_rub": "0", "covered_net_revenue_rub": "100"},
+            {"operation_date": "2026-12-01", "covered_sales_revenue_rub": "0",
+             "covered_returns_revenue_rub": "50", "covered_net_revenue_rub": "-50"},
+        ],
+    }
+    for end in (date(2026, 12, 6), date(2026, 12, 13)):
+        tax, parts = week_tax(params, metrics, coverage, end)
+        assert tax == 2 and [Decimal(p["tax_rub"]) for p in parts] == [6, -4]
+    for invalid in ({}, {**coverage, "daily_rows": coverage["daily_rows"][:1]},
+                    {**coverage, "daily_rows": [{**coverage["daily_rows"][0], "operation_date": ""}]}):
+        try:
+            week_tax(params, metrics, invalid, date(2026, 12, 6))
+        except TaxCoverageError:
+            pass
+        else:
+            raise AssertionError("missing or inconsistent daily tax inputs were accepted")
+    with TemporaryDirectory(prefix="partner-dated-tax-") as tmp:
+        block = PartnerReportBlock(Path(tmp), seller_id="seller-1")
+        block.ensure_schema()
+        _seed_sources(block.db_path)
+        _seed_finance(block)
+        _seed_ads(block.db_path)
+        saved = block.save_settings(_settings(), actor="operator")
+        selection = {"nm_id": str(TARGET_NM), "selected_weeks": [WEEK_ONE.isoformat(), WEEK_TWO.isoformat()]}
+        before = block.preview(selection)
+        payload = {**_settings(), "base_settings_version_id": saved["settings_version_id"],
+                   "tax_change": {**change, "effective_from": WEEK_TWO.isoformat()}}
+        saved = block.save_settings(payload, actor="operator", operation_id="ops_partner_tax1")
+        replay = block.save_settings(payload, actor="operator", operation_id="ops_partner_tax1")
+        assert replay["settings_version_id"] == saved["settings_version_id"]
+        try:
+            block.save_settings(payload, actor="operator")
+        except PartnerReportError as exc:
+            assert exc.code == "settings_version_conflict"
+        else:
+            raise AssertionError("obsolete settings form accepted")
+        # An older client can edit an unrelated setting without dropping the dated tax.
+        assert block.save_settings(_settings(), actor="operator")["parameters"]["tax_rate_changes"] == saved["parameters"]["tax_rate_changes"]
+        after = block.preview(selection)
+        assert after["status"] == "ready" and after["source_digest"] != before["source_digest"]
+        assert after["weeks"][0]["values"] == before["weeks"][0]["values"]
+        assert after["weeks"][1]["values"]["estimated_tax"] == "16000.0000"
+        assert after["weeks"][1]["values"]["net_profit"] == "8000.0000"
+        assert after["weeks"][1]["values"]["dividends"] == "3200.0000"
+        content, _, _ = block.build_preview_workbook(selection, expected_source_digest=after["source_digest"])
+        workbook = load_workbook(BytesIO(content))
+        row = next(row for row in workbook.worksheets[0].values if row[1] == "Налог")
+        assert row[:4] == (None, "Налог", 28562.04, 16000)
+        assert any("8% с 13.07.2026" in str(row[1]) for row in workbook["Параметры"].values)
 
 
 def _assert_cost_signature_exact_precision() -> None:
@@ -505,6 +566,7 @@ def _assert_expense_category_math(block: PartnerReportBlock) -> None:
     ) != Decimal("15.5"):
         raise AssertionError("allocated account categories do not conserve without marketing")
     formula = block._week_formulas(  # noqa: SLF001
+        tax=Decimal("0"),
         components={
             "net_revenue": "100",
             "agent_remuneration": "1",

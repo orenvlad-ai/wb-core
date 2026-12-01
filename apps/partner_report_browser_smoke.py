@@ -44,6 +44,7 @@ def main() -> None:
     )
     requests: list[dict] = []
     preview_calls = {"count": 0}
+    first_loading_observed = threading.Event()
     workbook = _workbook_fixture()
 
     class Handler(BaseHTTPRequestHandler):
@@ -70,6 +71,7 @@ def main() -> None:
                         "acceptance": {"contract_name":"operator_operations_v1",
                             "operation_id":self.headers.get("X-Operator-Operation-Id"),
                             "domain":"partner_report_settings","durable_saved":True,
+                            "source_ref":{"domain":"partner_report_settings","entity_id":"101101","revision":"prs_fixture"},
                             "accepted_at":"2026-10-08T10:00:00Z","primary_effect":"source_saved",
                             "state":"completed","title_ru":"Настройки партнёрского отчёта",
                             "journal_path":"/sheet-vitrina-v1/operations"},
@@ -77,6 +79,8 @@ def main() -> None:
                 )
             elif self.path == DEFAULT_PARTNER_REPORT_PREVIEW_PATH:
                 preview_calls["count"] += 1
+                if preview_calls["count"] == 1:
+                    assert first_loading_observed.wait(10), "first preview loading state was not observed"
                 if preview_calls["count"] == 2:
                     time.sleep(0.6)
                 self._json(
@@ -163,6 +167,7 @@ def main() -> None:
 
             page.locator("#partnerReportGenerate").click()
             loading = page.locator("#partnerReportStatus").inner_text()
+            first_loading_observed.set()
             if "Формируем preview" not in loading:
                 raise AssertionError(f"visible loading state was not immediate: {loading}")
             page.locator("#partnerReportTableWrap table").wait_for(state="visible")
