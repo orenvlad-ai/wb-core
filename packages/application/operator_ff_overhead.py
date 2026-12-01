@@ -880,7 +880,7 @@ class _CompletionReadset:
         from functools import partial
         from packages.application.wb_finance_weekly import _detached_weekly_raw_rows
         pages = partial(_detached_weekly_raw_rows, self.connection, seller_id=seller_id,
-                        columns='week_start,week_end,raw_json', week_bounds=(start,end))
+                        columns='week_start,week_end,raw_json', original_sql=_WEEKLY_CANDIDATES_SQL, week_bounds=(start,end))
         self.queries[(_WEEKLY_CANDIDATES_SQL,(seller_id,start,end,end))] = pages
         return pages()
 

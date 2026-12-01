@@ -53,7 +53,7 @@ class CompletionReliabilityTests(unittest.TestCase):
                     self.assertEqual(list(current.weekly_candidates('one',start,end)), expected)
                     self.assertEqual(current.seal(), prior.seal())
                 native = 'SELECT report_id,rrd_id,week_start,raw_json FROM wb_finance_weekly_raw_rows WHERE seller_id=? ORDER BY week_start,report_id,rrd_id'
-                self.assertEqual(list(finance._detached_weekly_raw_rows(detached, seller_id='one', columns='report_id,rrd_id,week_start,raw_json')),
+                self.assertEqual(list(finance._detached_weekly_raw_rows(detached, seller_id='one', columns='report_id,rrd_id,week_start,raw_json', original_sql=native)),
                                  list(reader.execute(native, ('one',))))
                 proof = DependencyProof.capture(reader)
                 with proof.observe():
@@ -66,6 +66,40 @@ class CompletionReliabilityTests(unittest.TestCase):
                     list(pages)
                 with self.assertRaises(CompletionProofError):
                     proof.seal()
+
+
+    def test_overlapping_split_batches_preserve_distinct_payloads_in_native_order(self):
+        from packages.application.finance_raw_storage import ensure_raw_schema
+        from packages.application.dependency_proof import DetachedReadConnection
+        from packages.application import wb_finance_weekly as finance
+
+        with closing(sqlite3.connect(':memory:')) as conn:
+            conn.row_factory = sqlite3.Row
+            ensure_raw_schema(conn)
+            for batch, sequence, end in [('a', 1, '2026-11-30'), ('z', 2, '2026-11-29')]:
+                conn.execute("""INSERT INTO finance_raw_ingest_batches
+                    (batch_id,source_identity,source_sha256,report_period,seller_id,week_start,week_end,
+                     row_count,rows_digest,status,created_at,committed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (batch,batch,batch,batch,'one','2026-11-23',end,1,batch,'committed',str(sequence),str(sequence)))
+                conn.execute("""INSERT INTO finance_raw_rows
+                    (raw_row_id,batch_id,batch_sequence_no,seller_id,report_id,rrd_id,week_start,week_end,
+                     row_hash,raw_json,first_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (batch,batch,1,'one','B','2','2026-11-23',end,batch,json.dumps({'batch':batch}),str(sequence)))
+                conn.execute('INSERT INTO finance_raw_batch_rows VALUES(?,?,?)',(batch,1,batch))
+                conn.execute("""INSERT INTO finance_raw_outbox
+                    (event_id,batch_id,sequence_no,event_type,payload_json,payload_sha256,created_at)
+                    VALUES(?,?,?,?,?,?,?)""",(batch,batch,sequence,'test','{}',batch,str(sequence)))
+            conn.execute('CREATE TEMP VIEW wb_finance_weekly_raw_rows AS SELECT * FROM finance_raw_current_rows')
+            conn.commit()
+            conn.execute('PRAGMA query_only=ON')
+            detached = DetachedReadConnection(conn)
+            prior = operations._CompletionReadset(detached)
+            expected = list(prior.execute(operations._WEEKLY_CANDIDATES_SQL, ('one','2026-11-23',None,None)))
+            self.assertCountEqual([json.loads(r['raw_json'])['batch'] for r in expected], ['a','z'])
+            with patch.object(finance,'_RAW_PROOF_PAGE_KEYS',1):
+                current = operations._CompletionReadset(detached)
+                self.assertEqual(list(current.weekly_candidates('one','2026-11-23',None)), expected)
+                self.assertEqual(current.seal(), prior.seal())
 
 
     def fixture(self, *, mode='DELETE', split=False):

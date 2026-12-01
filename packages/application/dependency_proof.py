@@ -223,6 +223,13 @@ class DetachedReadConnection:
         cursor=self.connection.execute(sql,parameters)
         return _DetachedCursor(cursor) if cursor.description is not None else cursor
 
+    def fetch_window(self, sql, parameters, *, offset, count):
+        """Read an ordinal window with the original plan and release its reader."""
+        from contextlib import closing
+        from itertools import islice
+        with closing(self.connection.execute(sql,parameters)) as cursor:
+            return list(islice(cursor, offset, offset+count))
+
     def cursor(self, *args, **kwargs):
         raise CompletionProofError('dependency_detached_cursor_bypass_forbidden')
 

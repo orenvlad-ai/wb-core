@@ -805,7 +805,7 @@ class FinanceStaleCostHandoffError(ValueError):
 _RAW_PROOF_PAGE_KEYS = 1024
 
 
-def _detached_weekly_raw_rows(conn, *, seller_id, columns, week_bounds=None):
+def _detached_weekly_raw_rows(conn, *, seller_id, columns, original_sql, week_bounds=None):
     """Detach indexed pages of the canonical raw view in its original order.
 
     The caller's dependency proof spans both the boundary query and all pages.
@@ -819,7 +819,7 @@ def _detached_weekly_raw_rows(conn, *, seller_id, columns, week_bounds=None):
         predicate += " AND week_end>=? AND (? IS NULL OR week_start<=?)"
         params += (start, end, end)
     ranges = conn.execute(f"""
-        SELECT week_start,report_id,MIN(rrd_id),MAX(rrd_id)
+        SELECT week_start,report_id,MIN(rrd_id),MAX(rrd_id),COUNT(*),COUNT(DISTINCT rrd_id)
         FROM (
             SELECT week_start,report_id,rrd_id,
                    (DENSE_RANK() OVER (PARTITION BY week_start,report_id ORDER BY rrd_id)-1) / ? AS page
@@ -830,9 +830,20 @@ def _detached_weekly_raw_rows(conn, *, seller_id, columns, week_bounds=None):
     page_sql = f"""SELECT {columns} FROM wb_finance_weekly_raw_rows
                    WHERE {predicate} AND week_start=? AND report_id=? AND rrd_id BETWEEN ? AND ?
                    ORDER BY rrd_id"""
-    for week, report, first_id, last_id in ranges:
+    offset = 0
+    for week, report, first_id, last_id, count, distinct_ids in ranges:
         check_deadline()
-        yield from conn.execute(page_sql, (*params, week, report, first_id, last_id))
+        if count == distinct_ids:
+            yield from conn.execute(page_sql, (*params, week, report, first_id, last_id))
+        else:
+            # Overlapping source batches can expose different rows with the
+            # same sort key. An indexed range (even with the same ORDER BY)
+            # may reverse them. Reuse the original plan for this range only.
+            for start in range(offset, offset+count, _RAW_PROOF_PAGE_KEYS):
+                check_deadline()
+                size = min(_RAW_PROOF_PAGE_KEYS, offset+count-start)
+                yield from conn.fetch_window(original_sql, params, offset=start, count=size)
+        offset += count
 
 
 class WbFinanceWeeklyBlock:
@@ -2515,16 +2526,14 @@ class WbFinanceWeeklyBlock:
             self._nomenclature_identity_index(conn)
         )
         candidates: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        raw_sql = f"""SELECT report_id,rrd_id,week_start,raw_json
+               FROM {raw_table} WHERE seller_id=?
+               ORDER BY week_start,report_id,rrd_id"""
         if isinstance(conn, DetachedReadConnection) and raw_table == "wb_finance_weekly_raw_rows":
             raw_rows = _detached_weekly_raw_rows(
-                conn, seller_id=self.seller_id, columns="report_id,rrd_id,week_start,raw_json")
+                conn, seller_id=self.seller_id, columns="report_id,rrd_id,week_start,raw_json", original_sql=raw_sql)
         else:
-            raw_rows = conn.execute(
-                f"""SELECT report_id,rrd_id,week_start,raw_json
-                   FROM {raw_table} WHERE seller_id=?
-                   ORDER BY week_start,report_id,rrd_id""",
-                (self.seller_id,),
-            )
+            raw_rows = conn.execute(raw_sql, (self.seller_id,))
         for stored in raw_rows:
             raw = json.loads(str(stored["raw_json"] or "{}"))
             nm_id, identity_method, identity_problem = _resolve_finance_nm_id(
