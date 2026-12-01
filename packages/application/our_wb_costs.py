@@ -471,7 +471,7 @@ class OurWbCostBlock:
                             ).strip(":"),
                         }
                     )
-                goods = _parse_wb_goods(supply.get("raw_goods_json"))
+                goods = _cost_goods(supply)
                 if not goods:
                     continue
                 overlay = ff_overlays.get(supply_id)
@@ -1722,6 +1722,11 @@ def _normalized_wb_row(supply: Mapping[str, Any]) -> dict[str, Any]:
     else:
         merged = dict(supply)
     return merged
+
+
+def _cost_goods(supply: Mapping[str, Any]) -> list[dict[str, Any]]:
+    from packages.application.wb_goods_identity import resolved_goods
+    return resolved_goods(supply, _parse_wb_goods(supply.get("raw_goods_json")), strict=True)
 
 
 def _parse_wb_goods(raw_goods_json: Any) -> list[dict[str, Any]]:

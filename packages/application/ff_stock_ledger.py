@@ -13,6 +13,7 @@ from uuid import uuid4
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
 from packages.application.simple_xlsx import build_single_sheet_workbook_bytes, read_first_sheet_rows
 from packages.application.sqlite_contention import connect_sqlite
+from packages.application.wb_goods_identity import CONFIRMATIONS, resolved_goods
 from packages.application.warehouse_recovery_policy import (
     RecoveryState,
     WarehouseRecoveryRegistry,
@@ -1347,6 +1348,7 @@ class FfStockLedgerBlock:
             raw_goods = normalized.get("raw_goods")
         if not isinstance(raw_goods, list) or not raw_goods:
             return {"skip_reason": "wb_supply_goods_missing", "supply_id": supply_id, "source_key": source_key}
+        raw_goods = resolved_goods(record, raw_goods)
         with sqlite3.connect(self.runtime.db_path) as box_conn:
             box_conn.row_factory = sqlite3.Row
             box_correction = load_active_box_correction(box_conn, supply_id)
@@ -2013,7 +2015,7 @@ class FfStockLedgerBlock:
             raw_goods = normalized.get("raw_goods")
         if not isinstance(raw_goods, list) or not raw_goods:
             return {"status": "blocked", "reason": "wb_supply_goods_missing"}
-        sent, accepted, problems = _wb_capital_quantities(raw_goods)
+        sent, accepted, problems = _wb_capital_quantities(resolved_goods(record, raw_goods))
         if problems:
             return {"status": "blocked", "reason": "wb_supply_goods_atomic_matching_blocked", "problem_rows": problems}
         supply_id = str(_first_present(normalized, "supply_id", "wb_supply_id", "preorder_id") or "").strip()
@@ -2119,7 +2121,7 @@ class FfStockLedgerBlock:
         raw_goods = record.get("raw_goods")
         if not isinstance(raw_goods, list):
             raw_goods = normalized.get("raw_goods")
-        sent, accepted, problems = _wb_capital_quantities(raw_goods if isinstance(raw_goods, list) else [])
+        sent, accepted, problems = _wb_capital_quantities(resolved_goods(record, raw_goods if isinstance(raw_goods, list) else []))
         quantities = accepted or sent
         if problems or not quantities:
             return {
@@ -2442,7 +2444,7 @@ class FfStockLedgerBlock:
             raw_goods = []
         else:
             operation_lines, goods_warnings, goods_errors = _targeted_wb_supply_goods_lines(
-                raw_goods,
+                resolved_goods(record, raw_goods),
                 nomenclature_by_nm,
             )
             blockers.extend(goods_errors)
@@ -3223,6 +3225,7 @@ def _targeted_supply_guard(*, record: Mapping[str, Any], normalized: Mapping[str
         "supply_date": str(normalized.get("supply_date") or ""),
         "raw_goods": raw_goods,
         "raw_goods_hash": str(record.get("raw_goods_hash") or normalized.get("raw_goods_hash") or ""),
+        **({CONFIRMATIONS: normalized[CONFIRMATIONS]} if CONFIRMATIONS in normalized else {}),
     }
 
 
@@ -3337,6 +3340,7 @@ def _wb_supply_revision(
             "updated_date": _first_present(normalized, "updated_date", "updatedDate"),
             "raw_goods_hash": record.get("raw_goods_hash") or normalized.get("raw_goods_hash"),
             "raw_goods": record.get("raw_goods") or normalized.get("raw_goods") or [],
+            **({CONFIRMATIONS: normalized[CONFIRMATIONS]} if CONFIRMATIONS in normalized else {}),
         }
     )
 
@@ -3650,7 +3654,7 @@ def _accepted_quantities_by_nm(record: Mapping[str, Any]) -> dict[int, Decimal]:
     if not isinstance(raw_goods, list):
         raise ValueError("WB supply goods are missing for return")
     _sent, accepted, problems = _wb_capital_quantities(
-        [dict(item) for item in raw_goods if isinstance(item, Mapping)]
+        [dict(item) for item in resolved_goods(record, raw_goods) if isinstance(item, Mapping)]
     )
     if problems:
         raise ValueError("WB supply accepted quantities are invalid: " + "; ".join(problems[:10]))

@@ -6628,6 +6628,7 @@ class WarehouseFunctionalBlock:
                     "status_id": status_id,
                     "packed_quantity": _text(packed),
                     "accepted_quantity": _text(accepted),
+                    **({"wb_identity_confirmation": good["wb_identity_confirmation"]} if "wb_identity_confirmation" in good else {}),
                 }
                 business_date = _supply_business_date(record, raw)
                 before_boundary = bool(
@@ -8606,7 +8607,8 @@ def _functional_local_source_view(sources: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(supply.get("raw_goods"), list)
                 else _loads(supply.get("raw_goods_json"), [])
             )
-            adjusted = corrected_goods(goods, composition)
+            from packages.application.wb_goods_identity import resolved_goods
+            adjusted = corrected_goods(goods, composition, identified_goods=resolved_goods(supply, goods, strict=True))
             supply["raw_goods"] = adjusted
             supply["raw_goods_json"] = _json(adjusted)
             supply["box_correction"] = {

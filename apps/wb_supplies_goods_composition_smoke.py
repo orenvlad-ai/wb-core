@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sys
 from tempfile import TemporaryDirectory
 
@@ -13,6 +14,7 @@ if str(ROOT) not in sys.path:
 from packages.adapters.wb_supplies import WbSuppliesListResult  # noqa: E402
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime  # noqa: E402
 from packages.application.wb_supplies import WbSuppliesBlock  # noqa: E402
+from packages.application.wb_goods_identity import CONFIRMATIONS, goods_hash, previous_confirmations, resolved_goods  # noqa: E402
 
 
 class LazyGoodsSource:
@@ -91,7 +93,72 @@ class LazyGoodsSource:
         return [{"packageCode": "WB_1", "quantity": 2, "barcodes": [{"barcode": "460000000001", "quantity": 1}]}]
 
 
+def check_redacted_identities():
+    from packages.application.our_wb_costs import _cost_goods
+    from packages.application.warehouse_stocks import _normalized_wb_record, _validated_wb_goods
+
+    def record(goods, minute, supply="42"):
+        return dict(supply_id=supply, wb_supply_id=supply, cache_key="supply:"+supply,
+                    last_enriched_at=f"2026-06-01T10:{minute:02}:00Z", status_id=5,
+                    raw_goods=goods, raw_goods_hash=goods_hash(goods))
+
+    a = dict(nmID=101, barcode="0123", vendorCode="A", quantity=10, acceptedQuantity=6)
+    b = dict(nmID=202, barcode="0456", vendorCode="B", quantity=5, acceptedQuantity=5)
+    fresh = [{**b, "quantity": 7}, {**a, "nmID": 0, "quantity": 9, "acceptedQuantity": 0}]
+    with TemporaryDirectory(prefix="wb-goods-identity-") as tmp:
+        runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(tmp))
+
+        def save(goods, minute):
+            observation = record(goods, minute)
+            runtime.save_wb_supply_rows(rows=[observation], warehouses=[], synced_at=observation["last_enriched_at"])
+            return runtime.load_wb_supply_record("42")
+
+        first = save([a, b], 1)
+        assert CONFIRMATIONS not in first["normalized"]
+        changed = save(fresh, 2)
+        proof = changed["normalized"][CONFIRMATIONS]
+        assert proof["lines"][0]["nmID"] == 101 and proof["lines"][0]["source_row_index"] == 0
+        assert proof["lines"][0]["source_goods_hash"] == first["raw_goods_hash"]
+        assert changed["raw_goods"] == fresh and changed["raw_goods_hash"] == goods_hash(fresh)
+        projected = _validated_wb_goods(_normalized_wb_record(changed))
+        assert [(x["nm_id"], x["quantity"], x["accepted_quantity"]) for x in projected] == [(202, 7, 5), (101, 9, 0)]
+        cost_goods = _cost_goods({**changed, "raw_goods_json": json.dumps(fresh)})
+        assert cost_goods[1]["nmID"] == 101 and cost_goods[1]["acceptedQuantity"] == 0
+        assert save(fresh, 3)["normalized"][CONFIRMATIONS] == proof
+        assert CONFIRMATIONS not in save([{**a, "nmID": 303}], 4)["normalized"]
+        changed = save([{**a, "nmID": 0}], 5)
+        assert _validated_wb_goods(_normalized_wb_record(changed))[0]["nm_id"] == 303
+        try:
+            save([a], 1)
+        except ValueError as exc:
+            assert "predates" in str(exc)
+        else:
+            raise AssertionError("stale positive response replaced the latest official observation")
+        no_goods = {**record([], 1), "raw_goods": None, "raw_goods_hash": None}
+        runtime.save_wb_supply_rows(rows=[no_goods], warehouses=[], synced_at=no_goods["last_enriched_at"])
+        kept = runtime.load_wb_supply_record("42")
+        assert kept["last_enriched_at"] == changed["last_enriched_at"]
+        assert kept["normalized"][CONFIRMATIONS] == changed["normalized"][CONFIRMATIONS]
+        assert not previous_confirmations(record(fresh, 4, supply="43"), fresh, first)
+        assert not previous_confirmations(record(fresh, 0), fresh, first)
+        assert not previous_confirmations(record(fresh, 5), fresh, {**first, "raw_goods_hash": "incorrect"})
+        for malformed in ([{**a, "nmID": 0, "vendorCode": "C"}], [{**a, "nmID": 0}]*2, [{**a, "nmID": 0, "nmId": 77}]):
+            try:
+                resolved_goods(changed, malformed, strict=True)
+            except ValueError as exc:
+                assert "42" in str(exc) and "0123" in str(exc)
+            else:
+                raise AssertionError("ambiguous or changed identity accepted")
+        repeated = save([{**a, "nmID": 0, "vendorCode": "C"}], 6)
+        assert repeated["normalized"][CONFIRMATIONS]["lines"] == []
+        save([b], 7)
+        assert save(fresh, 8)["normalized"][CONFIRMATIONS]["lines"] == []
+        duplicates = [a, {**a, "nmID": 302}]
+        assert not previous_confirmations(record(fresh, 5), fresh, record(duplicates, 1))
+
+
 def main() -> None:
+    check_redacted_identities()
     with TemporaryDirectory(prefix="wb-supplies-goods-") as tmp:
         runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(tmp) / "runtime")
         source = LazyGoodsSource()

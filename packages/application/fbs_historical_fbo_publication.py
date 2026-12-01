@@ -575,7 +575,7 @@ def prepare_cost_layer_materialization(binding, *, runtime, now, ordinary_refres
             stages.require(row and str(row['supply_id'])==supply_id and str(row['wb_supply_id'])==supply_id
                            and row['cache_key']=='supply:'+supply_id,'historical_fbo_cost_supply_alias_changed')
             supply=costs._wb_supply_row_to_dict(row)
-            goods=costs._parse_wb_goods(supply.get('raw_goods_json'))
+            goods=costs._cost_goods(supply)
             native={l['nm_id']:l for l in effect['aggregate_movements']}
             observed={}
             for good in goods:

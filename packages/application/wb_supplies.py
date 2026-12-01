@@ -401,7 +401,9 @@ class WbSuppliesBlock:
             return self._sync_supplies_admitted(request, record_ff_movements=record_ff_movements)
 
     def _sync_supplies_admitted(self, request, *, record_ff_movements):
+        from packages.application.wb_goods_checkpoint import recover_legacy_goods_identities
         require_heavy_owner(self.runtime.runtime_dir)
+        identity_recovery = recover_legacy_goods_identities(self.runtime)
         synced_at = self.timestamp_factory()
         warnings: list[str] = []
         run_id = _new_run_id()
@@ -658,6 +660,8 @@ class WbSuppliesBlock:
             "mutates_wb": False,
         }
         response["sync"]["fbs_orders_collection"] = fbs_collection
+        if identity_recovery:
+            response["sync"]["goods_identity_recovery"] = identity_recovery
         return response
 
     @_heavy_supplies_method
@@ -669,6 +673,7 @@ class WbSuppliesBlock:
         the completeness gate.
         """
 
+        from packages.application.wb_goods_checkpoint import validate_cached_goods_identities
         response = self.sync_supplies(
             {
                 "mode": SYNC_MODE_INCREMENTAL_REFRESH,
@@ -679,6 +684,7 @@ class WbSuppliesBlock:
         )
         sync = dict(response.get("sync") or {})
         validate_functional_supply_sync(sync)
+        validate_cached_goods_identities(self.runtime)
         ff_stock_debits: dict[str, Any] = {
             "status": "skipped",
             "reason": "disposable_read_only_supply_capture",
@@ -1510,6 +1516,10 @@ class WbSuppliesBlock:
         }
         if fetched_any or _normalized_row_public_fingerprint(normalized) != _normalized_row_public_fingerprint(next_normalized):
             self.runtime.save_wb_supply_rows(rows=[next_normalized], warehouses=[], synced_at=synced_at)
+        from packages.application.wb_goods_identity import has_redacted_id
+        if has_redacted_id(raw_goods):
+            # The transactional cache writer bound the identity to these actual raw goods.
+            next_record = self.runtime.load_wb_supply_record(str(next_normalized["supply_id"])) or next_record
         self._ensure_ff_stock_wb_auto_writeoff_checkpoint(reason="wb_supply_detail_enrichment")
         self.ff_stock_ledger.record_wb_supply_debit(next_record)
         return next_record

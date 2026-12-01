@@ -207,6 +207,16 @@ class BacklogTests(unittest.TestCase):
             with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
                 conn.execute("UPDATE temporal_source_slot_snapshots SET captured_at=? WHERE source_key='seller_funnel_snapshot' AND snapshot_date=? AND snapshot_role='accepted_closed_day_snapshot'", (original, DAYS[0]))
             stable = footprint()
+            # Restoring the timestamp advances the dated source revision again.
+            # The published edition still attests to the revision before both writes.
+            previous_proof = store.day_proofs(store.edition())[DAYS[0]]
+            with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_native_publication_pending:' + DAYS[0]):
+                self.backlog.acknowledge(adapter=adapter, store=store, history_config=config)
+            self.assertEqual(self.backlog.path.read_bytes(), pending)
+            result = update_live_history(adapter=adapter, runtime=self.runtime, store=store,
+                rolling14=True, backfill_dates=DAYS)
+            self.assertEqual(result['status'], 'published', result)
+            self.assertNotEqual(store.day_proofs(store.edition())[DAYS[0]]['token'], previous_proof['token'])
             acknowledged = self.backlog.acknowledge(adapter=adapter, store=store, history_config=config)
             self.assertEqual(footprint(), stable)
         self.assertTrue(all(v['state'] == 'acknowledged' for v in acknowledged['dates'].values()))

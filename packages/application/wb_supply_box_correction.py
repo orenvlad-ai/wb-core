@@ -237,14 +237,16 @@ def solve_unique_box_correction(
 def corrected_goods(
     goods: Iterable[Mapping[str, Any]],
     corrected_composition: Mapping[int, int],
+    *, identified_goods: Iterable[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     result = [dict(item) for item in goods if isinstance(item, Mapping)]
     index: dict[int, dict[str, Any]] = {}
-    for item in result:
+    identities = result if identified_goods is None else [row for row in identified_goods if isinstance(row, Mapping)]
+    for item, identity in zip(result, identities, strict=True):
         nm_id = int(
-            item.get("nmID")
-            or item.get("nmId")
-            or item.get("nm_id")
+            identity.get("nmID")
+            or identity.get("nmId")
+            or identity.get("nm_id")
             or 0
         )
         if nm_id > 0:

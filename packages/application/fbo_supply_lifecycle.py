@@ -135,7 +135,8 @@ def _legacy(conn, sid):
 
 def _goods(conn, record):
     from packages.application.wb_supply_box_correction import BOX_CORRECTION_TABLE, corrected_goods
-    raw = record.get('raw_goods') or []
+    from packages.application.wb_goods_identity import resolved_goods
+    raw = resolved_goods(record, record.get('raw_goods') or [])
     correction = conn.execute(f"SELECT corrected_composition_json FROM {BOX_CORRECTION_TABLE} WHERE supply_id=? AND status='applied' ORDER BY applied_at DESC,created_at DESC LIMIT 1", (str(record.get('wb_supply_id') or record['supply_id']),)).fetchone() if BOX_CORRECTION_TABLE in _tables(conn) else None
     if correction:
         raw = corrected_goods(raw, {int(k): int(v) for k,v in json.loads(correction[0]).items()})

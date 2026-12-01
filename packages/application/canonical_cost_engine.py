@@ -29,6 +29,7 @@ from packages.application.supplier_financial_document_exact_policy import (
 from packages.application.supplier_shipment_status import (
     HISTORICAL_STATUS_EXCEPTION_LEGACY_FF_ACCEPTED_WITHOUT_DATE,
 )
+from packages.application.wb_goods_identity import resolved_goods
 from packages.application.warehouse_event_order import ff_operation_replay_sort_key
 
 
@@ -3970,7 +3971,7 @@ def _source_anomaly_preflight_conn(
             continue
         normalized = _json_loads(supply.get("normalized_row_json"))
         accepted_by_nm: dict[int, Decimal] = defaultdict(Decimal)
-        goods = _goods(supply.get("raw_goods_json"))
+        goods = resolved_goods(supply, _goods(supply.get("raw_goods_json")), strict=True)
         status_id = int(
             normalized.get("status_id")
             or normalized.get("statusID")
@@ -5589,7 +5590,7 @@ def _wb_movement_evidence(
             warehouse = str(normalized.get("warehouse_name") or normalized.get("warehouseName") or supply["warehouse_id"] or "")
             destination = str(normalized.get("destination_name") or normalized.get("target_warehouse_name") or warehouse)
             if accepted_date and accepted_date <= as_of_date:
-                for item in _goods(supply["raw_goods_json"]):
+                for item in resolved_goods(dict(supply), _goods(supply["raw_goods_json"]), strict=True):
                     nm_id = int(item.get("nmID") or item.get("nmId") or item.get("nm_id") or 0)
                     qty = _decimal(item.get("acceptedQuantity") or item.get("accepted_quantity") or 0)
                     if nm_id > 0:
@@ -5749,7 +5750,8 @@ def _wb_supply_cache_evidence(conn: sqlite3.Connection, *, date_to: str) -> list
         warehouse = str(normalized.get("warehouse_name") or normalized.get("warehouseName") or row["warehouse_id"] or "")
         destination = str(normalized.get("destination_name") or normalized.get("target_warehouse_name") or warehouse)
         original = str(normalized.get("original_supply_id") or normalized.get("originalSupplyID") or normalized.get("parent_supply_id") or "")
-        for item in _goods(row["raw_goods_json"]):
+        raw_lines = _goods(row["raw_goods_json"])
+        for original_line, item in zip(raw_lines, resolved_goods(raw_row, raw_lines, strict=True)):
             nm_id = int(item.get("nmID") or item.get("nmId") or item.get("nm_id") or 0)
             accepted = _decimal(item.get("acceptedQuantity") or item.get("accepted_quantity") or (item.get("quantity") if is_doprinato else 0))
             if nm_id <= 0 or accepted < ZERO:
@@ -5763,8 +5765,10 @@ def _wb_supply_cache_evidence(conn: sqlite3.Connection, *, date_to: str) -> list
                 "source_identity": str(row["cache_key"]),
             }
             fact.update(
-                _wb_supply_raw_row_line_fingerprints(raw_row, dict(item))
+                _wb_supply_raw_row_line_fingerprints(raw_row, original_line)
             )
+            if original_line is not item:
+                fact["wb_identity_confirmation"] = item["wb_identity_confirmation"]
             fact["semantic_evidence_fingerprint"] = (
                 "sha256:" + _stable_hash(_doprinato_fact_fingerprint_payload(fact))
             )

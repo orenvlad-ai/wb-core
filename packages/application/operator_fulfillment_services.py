@@ -212,7 +212,7 @@ def _overlay_evidence(conn: sqlite3.Connection, request: dict[str, Any]) -> dict
     from math import isclose
     from packages.application.fulfillment_services import FulfillmentServicesBlock
     from packages.application.our_wb_costs import (
-        _parse_wb_goods, _wb_supply_row_to_dict, _wb_good_packed_quantity,
+        _cost_goods, _wb_supply_row_to_dict, _wb_good_packed_quantity,
         _wb_good_accepted_quantity, _wb_good_quantity_is_final_accepted,
         _selected_wb_supply_inputs, _stable_hash, _normalized_wb_row, wb_supply_acceptance_cost,
     )
@@ -228,7 +228,7 @@ def _overlay_evidence(conn: sqlite3.Connection, request: dict[str, Any]) -> dict
             raise ValueError("fulfillment_scope_pending")
         supply = _wb_supply_row_to_dict(source)
         supply_id = str(supply["supply_id"])
-        goods = _parse_wb_goods(supply.get("raw_goods_json"))
+        goods = _cost_goods(supply)
         operands, denominator = {}, 0.0
         for good in goods:
             try:

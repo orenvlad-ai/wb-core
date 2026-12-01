@@ -15,6 +15,7 @@ from packages.adapters.stocks_block import HttpBackedStocksSource
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
 from packages.application.sqlite_contention import connect_sqlite
 from packages.application.ff_stock_ledger import FfStockLedgerBlock
+from packages.application.wb_goods_identity import resolved_goods
 from packages.application.stocks_block import StocksBlock, transform_legacy_payload
 from packages.application.stock_catalog_scope import require_stock_catalog_scope
 from packages.application.supplier_shipment_status import resolve_supplier_shipment_status
@@ -1621,8 +1622,12 @@ def _validated_wb_goods(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 f"WB supply {record.get('supply_id')} has no traceable goods composition"
             )
         return []
+    try:
+        goods = resolved_goods(record, raw_goods, strict=True)
+    except ValueError as exc:
+        raise WarehouseOpeningSnapshotError(str(exc)) from exc
     result = []
-    for raw_index, raw in enumerate(raw_goods):
+    for raw_index, raw in enumerate(goods):
         if not isinstance(raw, Mapping):
             continue
         nm_id = _positive_int_or_none(_first(raw, "nmID", "nmId", "nm_id"))
@@ -1639,6 +1644,7 @@ def _validated_wb_goods(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "quantity": _first(raw, "quantity", "qty"),
                 "accepted_quantity": _first(raw, "acceptedQuantity", "accepted_quantity"),
                 "raw_index": raw_index,
+                **({"wb_identity_confirmation": raw["wb_identity_confirmation"]} if raw is not raw_goods[raw_index] else {}),
             }
         )
     return result
@@ -1661,6 +1667,7 @@ def _wb_goods_provenance(
         "type_label": str(record.get("type_label") or ""),
         "goods_raw_index": int(good.get("raw_index") or 0),
         "goods_hash": str(record.get("raw_goods_hash") or ""),
+        **({"wb_identity_confirmation": good["wb_identity_confirmation"]} if "wb_identity_confirmation" in good else {}),
         "quantity_field": quantity_field,
         "last_list_synced_at": str(record.get("last_list_synced_at") or ""),
         "last_enriched_at": str(record.get("last_enriched_at") or ""),
