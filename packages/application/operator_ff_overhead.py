@@ -861,6 +861,9 @@ def _completion_split_tokens(observer, identity):
             for name,_ in identity if name!='main'}
 
 
+_WEEKLY_CANDIDATES_SQL = "SELECT week_start,week_end,raw_json FROM wb_finance_weekly_raw_rows WHERE seller_id=? AND week_end>=? AND (? IS NULL OR week_start<=?) ORDER BY week_start,report_id,rrd_id"
+
+
 class _CompletionReadset:
     """Exact native SELECTs for this cohort; stream their bytes without rebuilding Finance."""
     def __init__(self, connection):
@@ -873,16 +876,26 @@ class _CompletionReadset:
             self.queries[(sql,tuple(parameters))]=None
         return cursor
 
+    def weekly_candidates(self, seller_id, start, end):
+        from functools import partial
+        from packages.application.wb_finance_weekly import _detached_weekly_raw_rows
+        pages = partial(_detached_weekly_raw_rows, self.connection, seller_id=seller_id,
+                        columns='week_start,week_end,raw_json', week_bounds=(start,end))
+        self.queries[(_WEEKLY_CANDIDATES_SQL,(seller_id,start,end,end))] = pages
+        return pages()
+
     def seal(self):
         from packages.application.dependency_proof import check_deadline
         import hashlib
         digest=hashlib.sha256()
         rows=0;size=0
-        for sql,parameters in self.queries:
-            cursor=self.connection.execute(sql,parameters)
+        for (sql,parameters),pages in self.queries.items():
+            # Seal the original statement, description and row bytes in the
+            # same order. The paged statement needs only its header here.
+            cursor=self.connection.execute(sql if pages is None else sql+' LIMIT 0',parameters)
             encoded=json.dumps([sql,parameters,cursor.description],default=lambda value:{'sqlite_blob_hex':value.hex()},separators=(',',':')).encode()
             digest.update(encoded);size+=len(encoded)
-            for row in cursor:
+            for row in (cursor if pages is None else pages()):
                 check_deadline()
                 encoded=json.dumps(list(row),ensure_ascii=False,default=lambda value:{'sqlite_blob_hex':value.hex()},separators=(',',':')).encode()+b'\n'
                 digest.update(encoded);size+=len(encoded);rows+=1
@@ -1026,10 +1039,8 @@ def _complete_cohort_proof(runtime, captured, *, finance_block, finance_receipt,
         date_from,date_to=plan['date_from'],plan['date_to']
         # All candidate rows use the native Python resolver. SQL casts/trim must
         # never suppress noncanonical IDs or rows whose aliases can change.
-        candidates=reads.execute("SELECT week_start,week_end,raw_json FROM wb_finance_weekly_raw_rows WHERE seller_id=? AND week_end>=? AND (? IS NULL OR week_start<=?) ORDER BY week_start,report_id,rrd_id",
-            (finance_block.seller_id,date_from,date_to,date_to))
         keys=set()
-        for row in candidates:
+        for row in reads.weekly_candidates(finance_block.seller_id,date_from,date_to):
             check_deadline()
             operation=json.loads(row['raw_json'])
             nm,_,problem=_resolve_finance_nm_id(operation,alias_to_nm=aliases,ambiguous_aliases=ambiguous)

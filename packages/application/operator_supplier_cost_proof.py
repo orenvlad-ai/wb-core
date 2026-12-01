@@ -319,11 +319,13 @@ class FinanceProofCohort:
 
     def read(self, *, queue_ref, shared_version, handoff):
         if self.sealed:raise ValueError('supplier_finance_cohort_already_sealed')
-        if self.open_error is not None:raise self.open_error
+        self._check_open_error()
         if self.conn is None:
             try:self._open()
             except (ValueError, sqlite3.OperationalError) as exc:
-                self.open_error = exc
+                # Preserve the original refusal for the cohort without retaining
+                # the failing operation's traceback and its native proof operands.
+                self.open_error = type(exc), exc.args
                 raise
         # The full native connection, including its capitalization cache, is
         # pinned for this preparation. A scope key never crosses a commit.
@@ -347,8 +349,13 @@ class FinanceProofCohort:
                 if self.conn.execute('PRAGMA '+schema+'.data_version').fetchone()[0] != self.expected[0][schema]:
                     raise ValueError('supplier_completion_handoff_changed')
 
+    def _check_open_error(self):
+        if self.open_error is not None:
+            error_type, args = self.open_error
+            raise error_type(*args)
+
     def seal(self):
-        if self.open_error is not None:raise self.open_error
+        self._check_open_error()
         if self.conn is not None:
             self.conn.commit()
             if self._observe(self.conn) != self.expected:

@@ -260,8 +260,26 @@ def large_proof_cases():
 
 def failed_preparation_cases():
     import gc, sqlite3, time
+    import weakref
     from contextlib import ExitStack
     from packages.application import operator_supplier_cost_proof as cost, fbs_accounting_runtime as accounting
+
+    def check_proof_lifetime(reader):
+        class ProofOperand:
+            pass
+        previous_operand = None
+
+        def checked_read(*args, **kwargs):
+            nonlocal previous_operand
+            if previous_operand is not None:
+                gc.collect()
+                assert previous_operand() is None, 'a failed supplier proof retained its operands for the next operation'
+            operand = ProofOperand()
+            previous_operand = weakref.ref(operand)
+            return reader(*args, **kwargs)
+
+        return checked_read
+
     # Real native projection failures occur after the per-source RO BEGIN.
     # DELETE journal must still retain attempts and complete valid siblings.
     for failure in ('dated_all', 'source_sql', 'target_sql'):
@@ -287,7 +305,7 @@ def failed_preparation_cases():
                     observer.execute('SELECT * FROM missing_supplier_fixture_operand')
                 return native(*args, **kwargs)
             started = time.perf_counter()
-            with patch.object(cost, 'read_native_proof', read):result = _reconcile(rt)
+            with patch.object(cost, 'read_native_proof', check_proof_lifetime(read)):result = _reconcile(rt)
             elapsed = (time.perf_counter()-started)*1000
             states = {item['operation_id']: item for item in result['operations']}
             assert set(states) == set(identities) and result['status'] == 'pending', result
@@ -335,7 +353,7 @@ def failed_preparation_cases():
             payload['manifest_sha256'] = _sha256(payload)
             atomic_write_manifest(registry.manifest_path, parse_manifest(payload))
             return conn
-        with patch.object(WbFinanceWeeklyBlock, '_connect_stale_cost_plan', changed_open):
+        with patch.object(WbFinanceWeeklyBlock, '_connect_stale_cost_plan', changed_open), patch.object(cost, 'read_native_proof', check_proof_lifetime(cost.read_native_proof)):
             result = _reconcile(rt)
         assert len(opened) == 1 and not any(item['complete'] for item in result['operations']), result
         try:opened[0].execute('SELECT 1')

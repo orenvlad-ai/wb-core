@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from packages.application.shared_sku_cost import SharedSkuCostSnapshot
 
 from packages.application.business_data_heavy_admission import heavy_admitted
-from packages.application.dependency_proof import check_deadline
+from packages.application.dependency_proof import DetachedReadConnection, check_deadline
 
 from packages.adapters.wb_finance_api import (
     FINANCE_URL,
@@ -800,6 +800,39 @@ class FinanceStaleCostHandoffError(ValueError):
             reason = 'finance_raw_handoff_changed'
         return cls(reason, phase=phase, classification='unclassified_commit',
             attempt=attempt, before=before, after=after)
+
+
+_RAW_PROOF_PAGE_KEYS = 1024
+
+
+def _detached_weekly_raw_rows(conn, *, seller_id, columns, week_bounds=None):
+    """Detach indexed pages of the canonical raw view in its original order.
+
+    The caller's dependency proof spans both the boundary query and all pages.
+    Only keys enter the window sort. Including ties in a single page preserves
+    every source row if the view returns the same business key more than once.
+    """
+    predicate = "seller_id=?"
+    params = (seller_id,)
+    if week_bounds is not None:
+        start, end = week_bounds
+        predicate += " AND week_end>=? AND (? IS NULL OR week_start<=?)"
+        params += (start, end, end)
+    ranges = conn.execute(f"""
+        SELECT week_start,report_id,MIN(rrd_id),MAX(rrd_id)
+        FROM (
+            SELECT week_start,report_id,rrd_id,
+                   (DENSE_RANK() OVER (PARTITION BY week_start,report_id ORDER BY rrd_id)-1) / ? AS page
+            FROM wb_finance_weekly_raw_rows WHERE {predicate}
+        )
+        GROUP BY week_start,report_id,page ORDER BY week_start,report_id,page
+        """, (_RAW_PROOF_PAGE_KEYS, *params))
+    page_sql = f"""SELECT {columns} FROM wb_finance_weekly_raw_rows
+                   WHERE {predicate} AND week_start=? AND report_id=? AND rrd_id BETWEEN ? AND ?
+                   ORDER BY rrd_id"""
+    for week, report, first_id, last_id in ranges:
+        check_deadline()
+        yield from conn.execute(page_sql, (*params, week, report, first_id, last_id))
 
 
 class WbFinanceWeeklyBlock:
@@ -2482,12 +2515,16 @@ class WbFinanceWeeklyBlock:
             self._nomenclature_identity_index(conn)
         )
         candidates: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        raw_rows = conn.execute(
-            f"""SELECT report_id,rrd_id,week_start,raw_json
-               FROM {raw_table} WHERE seller_id=?
-               ORDER BY week_start,report_id,rrd_id""",
-            (self.seller_id,),
-        )
+        if isinstance(conn, DetachedReadConnection) and raw_table == "wb_finance_weekly_raw_rows":
+            raw_rows = _detached_weekly_raw_rows(
+                conn, seller_id=self.seller_id, columns="report_id,rrd_id,week_start,raw_json")
+        else:
+            raw_rows = conn.execute(
+                f"""SELECT report_id,rrd_id,week_start,raw_json
+                   FROM {raw_table} WHERE seller_id=?
+                   ORDER BY week_start,report_id,rrd_id""",
+                (self.seller_id,),
+            )
         for stored in raw_rows:
             raw = json.loads(str(stored["raw_json"] or "{}"))
             nm_id, identity_method, identity_problem = _resolve_finance_nm_id(
