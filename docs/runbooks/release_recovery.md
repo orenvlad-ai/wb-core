@@ -374,6 +374,19 @@ This case shares the existing pre-sync implementation; unknown runs, other
 failure stages, mutation_started owners and unreviewed source drift refuse.
 Recovery neither cleans files nor resumes the window nor starts a business cycle.
 
+## PR1656 partner tax release
+
+Release Runner `46611740739` for Gate `46610160995` stopped at the read-only
+root storage preflight. It recorded 26,787,061,760 bytes available against the
+26,843,545,600-byte reserve. Operation `release-v3-70d8880d672edcfde9eeb09baa53ebc4`
+was prepared in window `wbc0212-fbw-identity-20261201` before sync.
+
+After restoring the reserve, preview that run through Post-merge Release Recovery.
+The profile requires the previous complete runtime `22ad56909a5fbca9cbdbec625d558a440f0b9def`,
+the prepared owner, its original baseline and byte-identical guard sources.
+Apply the reviewed preview fingerprint to install `eb9e823578992d9bc266342c08114bf3ead1656b`
+under the original operation. WBC 0212 owns the window and the subsequent cycle.
+
 ## PR1648 rating history release
 
 Release Runner `46407514675`, Gate `46402175817`, stopped at adapter line1209

@@ -270,12 +270,12 @@ class Pr1626StorageRefusalTests(unittest.TestCase):
     def fixture(self,stack):
         return RecoveryTests.fixture(self,stack,release_run_id=self.RUN)
 
-    def test_exact_backup_failure_cannot_admit_other_run_role_or_owner(self):
+    def test_exact_failure_cannot_admit_other_run_role_or_owner(self):
         case=c._profile(self.RUN);profile=case['PROFILE'];raw=failure_log(self.RUN)
         self.assertEqual(c.prove_failure(raw,profile['gate_run_id'],'job',release_run_id=self.RUN)['exit_status'],3)
         self.assertEqual(r._prove_failed_stage(raw,profile['gate_run_id'],'job',release_run_id=self.RUN)['stage'],
             'root-storage-preflight-before-owner-start')
-        for before,after in [(b'"backup"',b'"root"'),(str(case['RESERVE']).encode(),b'1'),
+        for before,after in [(json.dumps(case['ROLE']).encode(), b'"unexpected-role"'),(str(case['RESERVE']).encode(),b'1'),
                 (str(case['AVAILABLE']).encode(),b'2'),
                 (case['OWNER'].encode(),c.OWNER.encode()),(case['BASELINE'].encode(),c.BASELINE.encode()),
                 (b'prepared',b'mutation_started'),(b'exit status 3',b'exit status 255'),
@@ -346,6 +346,21 @@ class Pr1635StorageRefusalTests(Pr1626StorageRefusalTests):
             gate = c._profile(target)['PROFILE']['gate_run_id']
             with self.subTest(source=source, target=target), self.assertRaises(r.RecoveryError):
                 r._prove_failed_stage(failure_log(source), gate, 'job', release_run_id=target)
+
+
+class Pr1656StorageRefusalTests(Pr1626StorageRefusalTests):
+    RUN = 46611740739
+    PR = 1656
+
+    def test_root_failure_at_exact_stage_only(self):
+        case = c._profile(self.RUN)
+        self.assertEqual(case['ROLE'], 'root')
+        self.assertNotIn('SOURCE_CHANGES', case)
+        gate = case['PROFILE']['gate_run_id']
+        raw = failure_log(self.RUN)
+        for before, after in [(b'line 1209', b'line 1208'), (b'"root"', b'"backup"')]:
+            with self.subTest(after=after), self.assertRaises(r.RecoveryError):
+                c.prove_failure(raw.replace(before, after), gate, 'job', release_run_id=self.RUN)
 
 
 class Pr1648StorageRefusalTests(Pr1626StorageRefusalTests):
