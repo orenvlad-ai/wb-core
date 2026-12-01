@@ -128,6 +128,17 @@ def check_redacted_identities():
         assert CONFIRMATIONS not in save([{**a, "nmID": 303}], 4)["normalized"]
         changed = save([{**a, "nmID": 0}], 5)
         assert _validated_wb_goods(_normalized_wb_record(changed))[0]["nm_id"] == 303
+        try:
+            save([a], 1)
+        except ValueError as exc:
+            assert "predates" in str(exc)
+        else:
+            raise AssertionError("stale positive response replaced the latest official observation")
+        no_goods = {**record([], 1), "raw_goods": None, "raw_goods_hash": None}
+        runtime.save_wb_supply_rows(rows=[no_goods], warehouses=[], synced_at=no_goods["last_enriched_at"])
+        kept = runtime.load_wb_supply_record("42")
+        assert kept["last_enriched_at"] == changed["last_enriched_at"]
+        assert kept["normalized"][CONFIRMATIONS] == changed["normalized"][CONFIRMATIONS]
         assert not previous_confirmations(record(fresh, 4, supply="43"), fresh, first)
         assert not previous_confirmations(record(fresh, 0), fresh, first)
         assert not previous_confirmations(record(fresh, 5), fresh, {**first, "raw_goods_hash": "incorrect"})
