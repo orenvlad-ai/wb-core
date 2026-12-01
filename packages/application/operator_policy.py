@@ -117,6 +117,13 @@ def proof_valid(conn,row,native,proof):
     if proof.get('consumer')=='operator_policy_dated_publication_v1':
         from packages.application.operator_policy_history import publication_proof_valid
         return publication_proof_valid(conn,native,proof,operation_id=row['operation_id'] if 'operation_id' in row.keys() else None)
+    if proof.get('consumer')=='current_catalog_proxy_ready_v1':
+        from packages.application.operator_policy_current_proxy import VERSIONS, valid
+        if row['kind'] not in VERSIONS:
+            return False
+        current=conn.execute(f'SELECT * FROM {table} WHERE version_id=?',(native['identity'],)).fetchone()
+        return bool(current and digest(dict(current))==digest(native['row']) and
+                    valid(conn,row['operation_id'],native,proof))
     if row['kind']=='wb_incident_policy':
         current=conn.execute(f'SELECT * FROM {table} WHERE seller_id=? AND revision=?',(native['row']['seller_id'],int(native['identity']))).fetchone()
         if proof.get('consumer')!='native_vitrina_incident_rematerialization' or proof.get('non_target_invariant')!='unchanged' or type(proof.get('readback_changed_cells')) is not int or proof['readback_changed_cells']!=0 or not proof.get('snapshots'):return False
@@ -321,6 +328,11 @@ def _publish_economics(entry,command):
     from packages.business_time import current_business_date_iso
     if command.source['effective_date']<current_business_date_iso(entry.now_factory()):
         progress(entry.runtime,command.operation_id,state='needs_attention',reason='policy_historical_authority_required',data={'effective_date':command.source['effective_date'],'uncovered_dates':[command.source['effective_date']]});return
+    from packages.application.vitrina_economics import EFFECTIVE_DATE
+    if command.source['effective_date'] >= EFFECTIVE_DATE:
+        # The ordinary current-day Ready writer publishes catalog economics from
+        # the bound versions, including when today's column is in yesterday's row.
+        return
     result=entry.calculation_parameters_block.publish_current_functional_economics(
         verified_backup=entry.calculation_parameters_block.prepare_functional_economics_backup(),include_history=True)
     with closing(readonly(entry.runtime.db_path)) as conn:native=actual_bound(conn,command)
@@ -353,17 +365,23 @@ def finish_publication(entry,command,proof):
             for snapshot in proof.get('snapshots',[]):
                 ready=conn.execute('SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots WHERE bundle_version=? AND as_of_date=?',(snapshot['bundle_version'],snapshot['as_of_date'])).fetchone()
                 if not ready or _sheet_vitrina_plan_digest(_deserialize_sheet_vitrina_plan(ready['plan_json']))!=snapshot['after_plan_digest']:raise RuntimeError('native_ready_changed_during_policy_ack')
-        if not proof_valid(conn,{'kind':command.kind},native,proof):raise ValueError('operator_policy_publication_proof_incomplete')
-        old=binding(conn,command.operation_id,'publication',command.attempt)
-        if old and old!=proof:raise ValueError('operator_policy_publication_proof_conflict')
-        if not old:add_binding(conn,command,'publication',proof)
-        if native.get('queue_id'):
-            # Completion and the exact existing native queue acknowledgement
-            # commit together; a lost response cannot leave a second proof attempt.
-            matched=conn.execute("UPDATE sheet_vitrina_v1_proxy_targeted_recalc_queue SET status='complete',completed_at=?,error=NULL WHERE request_id=? AND settings_version_id=?",
-                (entry.activated_at_factory(),native['queue_id'],native['identity'])).rowcount
-            if matched!=1:raise ValueError('operator_policy_exact_native_queue_missing')
-        conn.execute(f"UPDATE {TABLE} SET state='completed',reason_code='',progress_json='{{}}' WHERE operation_id=?",(command.operation_id,));conn.commit()
+        _record_publication(conn,command,native,proof,entry.activated_at_factory())
+        conn.commit()
+
+
+def _record_publication(conn,command,native,proof,completed_at):
+    if not proof_valid(conn,{'kind':command.kind,'operation_id':command.operation_id},native,proof):raise ValueError('operator_policy_publication_proof_incomplete')
+    old=binding(conn,command.operation_id,'publication',command.attempt)
+    if old and old!=proof:raise ValueError('operator_policy_publication_proof_conflict')
+    if not old:add_binding(conn,command,'publication',proof)
+    if native.get('queue_id'):
+        # Completion and the exact existing native queue acknowledgement
+        # commit together; a lost response cannot leave a second proof attempt.
+        matched=conn.execute("UPDATE sheet_vitrina_v1_proxy_targeted_recalc_queue SET status='complete',completed_at=?,error=NULL WHERE request_id=? AND settings_version_id=?",
+            (completed_at,native['queue_id'],native['identity'])).rowcount
+        if matched!=1:raise ValueError('operator_policy_exact_native_queue_missing')
+    conn.execute(f"UPDATE {TABLE} SET state='completed',reason_code='',progress_json='{{}}' WHERE operation_id=?",(command.operation_id,))
+
 
 def incident_audit_proves(runtime,plan):
     from packages.application.registry_upload_db_backed_runtime import _deserialize_sheet_vitrina_plan,_sheet_vitrina_plan_digest

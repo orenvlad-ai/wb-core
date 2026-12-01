@@ -609,6 +609,9 @@ class RegistryUploadDbBackedRuntime:
         plan = replace(plan, metadata={**dict(plan.metadata or {}), "ready_publication_target": {
             "bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date}})
         serialized_plan = _serialize_sheet_vitrina_plan(plan)
+        from packages.application import operator_policy_current_proxy
+        current_proxy = [] if _retained_closed_replay else operator_policy_current_proxy.prepare(
+            self.db_path, serialized_plan, day=publication_date, date_columns=plan.date_columns)
         operation_id, attempt_id = "ready-" + uuid4().hex, "1"
         from packages.application.warehouse_business_projection import materialize_warehouse_business_projection_reconciliation
         with warehouse_functional_write_lock(self.runtime_dir, timeout_seconds=5), writer_lock(self.runtime_dir), _connect(self.db_path) as conn:
@@ -676,8 +679,12 @@ class RegistryUploadDbBackedRuntime:
                     materialized_at=refreshed_at,
                     prepared_result=reconciliation,
                 )
+            ready_digest = digest(serialized_plan)
             complete_publication(conn, operation_id=operation_id, attempt_id=attempt_id,
-                book_version=book_version, after_digest=digest(serialized_plan), finished_at=refreshed_at)
+                book_version=book_version, after_digest=ready_digest, finished_at=refreshed_at)
+            operator_policy_current_proxy.acknowledge(conn, current_proxy, bundle=current_state.bundle_version,
+                as_of_date=plan.as_of_date, operation_id=operation_id, attempt_id=attempt_id,
+                ready_digest=ready_digest, finished_at=refreshed_at)
             check_pinned_authority(conn, expected.authority)
             conn.commit()
 

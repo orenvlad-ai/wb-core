@@ -478,6 +478,13 @@ class CalculationParametersBlock:
                 """SELECT * FROM sheet_vitrina_v1_proxy_targeted_recalc_queue
                    WHERE status IN ('pending','failed') ORDER BY effective_date,created_at,request_id"""
             ).fetchall()]
+            if pending:
+                from packages.application.operator_policy_current_proxy import owned_queue_rows
+                owned = owned_queue_rows(conn)
+                unowned = [item for item in pending if (item["request_id"], item["settings_version_id"]) not in owned]
+                if not unowned:
+                    return {"status": "deferred", "request_count": 0, "deferred_request_count": len(pending)}
+                pending = unowned
         if not pending:
             return {"status": "idle", "request_count": 0}
         request_ids = [str(item["request_id"]) for item in pending]
