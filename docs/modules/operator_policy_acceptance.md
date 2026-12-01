@@ -60,6 +60,8 @@ publication не откатывает успешно опубликованны�
 | `proxy_v4_tax` | Только business date final confirm; UI не задаёт дату | При отложенном apply сохраняется исходная дата и automatic operands исходной версии; исторический эффект требует exact typed History proof |
 | `wb_incident_policy` | Native ISO dates `warehouse_entries[].effective_from`, `effective_from`, `change_effective_from`, optional `effective_to`; native interval/identity guards сохранены | Current native rematerializer; исторические даты, включая даты после закрытия интервала, — typed policy publication + exact History |
 
+С 8 сентября 2026 года ставки Proxy V3 и V4 для текущего дня применяет обычная публикация каталога. Склад сохраняет точную версию ставки. Публикация сверяет значения и датированные параметры всех затронутых ячеек SKU и итогов в видимой колонке дня. Колонка может находиться в снимке за вчера. Команда и связанная заявка V3 получают квитанцию в одной транзакции с готовым снимком. Пока подходящего снимка нет, команда ожидает публикацию.
+
 Даты источника не переносятся на сегодня. Future effect ожидает своей даты.
 До исторической публикации квитанция имеет точную причину
 `policy_historical_authority_required`; текущая дата не заменяет старый эффект.

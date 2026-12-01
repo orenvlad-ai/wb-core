@@ -40,6 +40,83 @@ class Tests(unittest.TestCase):
     def read(self,identity):return op.read(self.runtime.db_path,identity,actor='operator')
     def count(self,kind):
         with sqlite3.connect(self.runtime.db_path) as conn:return conn.execute('SELECT COUNT(*) FROM '+op.NATIVE[kind]).fetchone()[0]
+    def test_catalog_ready_consumes_both_bound_rates_once_for_todays_column(self):
+        from packages.application import operator_policy_current_proxy as current, ready_publication as ready
+        from packages.application import vitrina_economics as catalog
+        from packages.application.web_vitrina_management_history import dated_parameters
+
+        day, previous = '2026-12-01', '2026-11-30'
+        stamp = day + 'T10:00:00Z'
+        self.entry.now_factory = lambda: datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+        self.entry.activated_at_factory = lambda: stamp
+        self.entry.proxy_v4_parameters_block = ProxyV4ParametersBlock(runtime=self.runtime, now_factory=self.entry.now_factory)
+        v4 = self.accept('proxy_v4_tax', tax_rate='0.08')[2]
+        v3 = self.accept('legacy_proxy', effective_date=day, tax_rate='0.08')[2]
+        block = self.entry.calculation_parameters_block
+        with patch.object(block, 'publish_current_functional_economics', side_effect=AssertionError('full archive read')) as backfill:
+            self.drain()
+            self.drain()
+            queued = block.process_pending_targeted_recalculations()
+            self.assertEqual((queued['status'], queued['deferred_request_count']), ('deferred', 1))
+            backfill.assert_not_called()
+        self.assertEqual([self.read(i)['state'] for i in (v3, v4)], ['processing', 'processing'])
+
+        bundle = 'catalog-visible'
+        plan = {'date_columns': [previous, day], 'metadata': {}, 'sheets': [{
+            'sheet_name': 'DATA_VITRINA', 'header': ['label', 'key', previous, day],
+            'rows': [['SKU', 'SKU:101|' + k, n, n] for k, n in
+                     [('orderSum', 1000), ('orderCount', 2), ('ads_sum', 10), ('our_wb_unit_cost_rub', 100)]]
+                    + [['Итого', 'TOTAL|' + k, '', ''] for k in catalog.TOTALS]}]}
+        with closing(sqlite3.connect(self.runtime.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('INSERT OR REPLACE INTO registry_upload_current_state(slot,bundle_version,activated_at) VALUES(1,?,?)',
+                       (bundle, stamp))
+            ready.ensure_publication_schema(db)
+            prior = catalog.project_catalog_economics(plan, day=previous, parameters=dated_parameters(db, previous))
+            saved = catalog.project_catalog_economics(prior, day=day, parameters=dated_parameters(db, day))
+            db.commit()
+        encoded = op.canonical(saved)
+        candidates = current.prepare(self.runtime.db_path, encoded, day=day, date_columns=saved['date_columns'])
+        self.assertEqual({c.operation_id for c, _, _ in candidates}, {v3, v4})
+        self.assertEqual([row[2] for row in saved['sheets'][0]['rows']], [row[2] for row in prior['sheets'][0]['rows']])
+        corrupted = json.loads(encoded)
+        next(r for r in corrupted['sheets'][0]['rows'] if r[1] == 'SKU:101|proxy_profit_4_rub')[3] = -999
+        self.assertEqual([c.operation_id for c, _, _ in current.prepare(self.runtime.db_path, op.canonical(corrupted),
+                                                                        day=day, date_columns=plan['date_columns'])], [v3])
+        expected = ready.ExpectedReady(bundle, previous, None)
+        with closing(sqlite3.connect(self.runtime.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            for commit in (False, True):
+                db.execute('BEGIN IMMEDIATE')
+                ready.record_intent(db, operation_id='catalog-ready', attempt_id='1', kind='ready', expected=expected,
+                                    inputs={}, expected_book=None, book_required=False, ready_required=True, created_at=stamp)
+                ready.replace_ready(db, expected=expected, plan_json=encoded, activated_at=stamp, snapshot_id='catalog',
+                                    plan_version='v1', refreshed_at=stamp)
+                ready.complete_publication(db, operation_id='catalog-ready', attempt_id='1', book_version=None,
+                                           after_digest=ready.digest(encoded), finished_at=stamp)
+                if not commit:
+                    db.execute('SAVEPOINT exact_day')
+                    ready.replace_ready(db, expected=ready.ExpectedReady(bundle, day, None), plan_json=encoded,
+                                        activated_at=stamp, snapshot_id='exact', plan_version='v1', refreshed_at=stamp)
+                    current.acknowledge(db, candidates, bundle=bundle, as_of_date=previous, operation_id='catalog-ready',
+                                        attempt_id='1', ready_digest=ready.digest(encoded), finished_at=stamp)
+                    self.assertEqual(db.execute(f"SELECT count(*) FROM {op.BINDINGS} WHERE role='publication'").fetchone()[0], 0)
+                    db.execute('ROLLBACK TO exact_day')
+                    db.execute('RELEASE exact_day')
+                current.acknowledge(db, candidates, bundle=bundle, as_of_date=previous, operation_id='catalog-ready',
+                                    attempt_id='1', ready_digest=ready.digest(encoded), finished_at=stamp)
+                if commit:
+                    db.commit()
+                else:
+                    db.rollback()
+                    self.assertEqual([self.read(i)['state'] for i in (v3, v4)], ['processing', 'processing'])
+            self.assertEqual(db.execute("SELECT count(*) FROM sheet_vitrina_v1_proxy_targeted_recalc_queue WHERE status='complete'").fetchone()[0], 1)
+        for identity, cells in ((v3, 4), (v4, 6)):
+            result = self.read(identity)
+            self.assertEqual(result['state'], 'completed')
+            self.assertEqual(result['processing_receipt']['publication']['cell_count'], cells)
+        self.assertEqual(current.prepare(self.runtime.db_path, encoded, day=day, date_columns=plan['date_columns']), [])
+
     def test_busy_final_acceptance_has_no_native_or_heavy_effect_then_real_proof(self):
         before=self.count('legacy_proxy')
         with busy(self.runtime.runtime_dir),patch.object(self.entry.calculation_parameters_block,'process_pending_targeted_recalculations',side_effect=AssertionError('HTTP heavy')):
