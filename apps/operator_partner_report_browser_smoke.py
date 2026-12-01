@@ -50,14 +50,14 @@ def main():
                 with sync_playwright() as pw:
                     browser=pw.chromium.launch();context=browser.new_context();page=context.new_page()
                     base=f'http://127.0.0.1:{port}';url=base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=reports'
-                    posts=[];controls={'lost':False}
+                    posts=[];controls={'lost':False,'lost_reply':False}
                     def route(r):
                         path=urlparse(r.request.url).path
                         if path==http.DEFAULT_PARTNER_REPORT_SETTINGS_PATH and r.request.method=='POST':
                             response=r.fetch();payload=response.json();assert response.status==200,payload
                             identity=r.request.headers['x-operator-operation-id'];posts.append(identity)
                             assert payload['acceptance']['operation_id']==identity
-                            if controls['lost']:r.abort();return
+                            if controls['lost'] or controls['lost_reply']:r.abort();return
                             r.fulfill(response=response);return
                         if path.startswith('/v1/sheet-vitrina-v1/operations/') and controls['lost']:
                             r.abort();return
@@ -72,25 +72,34 @@ def main():
                     page.locator('#operatorSourceReceipt .ff-operation-check').wait_for()
                     assert 'Изменение сохранено.' in page.locator('#operatorSourceReceipt').inner_text()
                     page.locator('#operatorSourceReceipt').get_by_role('button',name='Закрыть',exact=True).click()
+                    controls['lost_reply'] = True
+                    page.locator('#partnerTaxNewRate').fill('8')
+                    page.locator('#partnerTaxEffectiveFrom').fill('2026-12-01')
+                    page.locator('#partnerReportSaveSettings').click()
+                    page.locator('#operatorSourceReceipt .ff-operation-check').wait_for()
+                    page.get_by_text('С 2026-12-01 — 8%', exact=True).wait_for(state='attached')
+                    assert page.locator('#partnerTaxNewRate').input_value() == ''
+                    page.locator('#operatorSourceReceipt').get_by_role('button',name='Закрыть',exact=True).click()
+                    controls['lost_reply'] = False
                     controls['lost']=True
                     page.locator('#partnerReportShare').fill('41');page.locator('#partnerReportSaveSettings').click()
                     page.locator('#operatorSourceReceipt').get_by_role('button',name='Проверить сохранение').wait_for()
-                    assert len(posts)==2
+                    assert len(posts)==3
                     page.close();controls['lost']=False;page=context.new_page();page.goto(url)
                     page.locator('#operatorSourceReceipt .ff-operation-check').wait_for()
-                    assert len(posts)==2
+                    assert len(posts)==3
                     assert page.locator('[data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt')==posts[-1]
                     page.locator('#operatorSourceReceipt').get_by_role('link',name='Журнал операций').click()
                     page.locator('#journal-detail .ff-operation-check').wait_for()
                     assert 'Настройки партнёрского отчёта' in page.locator('#journal-detail').inner_text()
                     api=base+'/v1/sheet-vitrina-v1/operations'
-                    listed=context.request.get(api+'?domain=all').json();assert listed['total']==2,listed
+                    listed=context.request.get(api+'?domain=all').json();assert listed['total']==3,listed
                     user['allowed_sections']=['supply']
                     assert context.request.get(api+'/'+posts[-1]).status==404
                     assert context.request.get(api+'?domain=all').json()['total']==0
                     with closing(sqlite3.connect(runtime.db_path)) as conn:
-                        assert conn.execute('SELECT count(*) FROM '+TABLE).fetchone()[0]==2
-                        assert conn.execute('SELECT count(*) FROM partner_report_settings_versions').fetchone()[0]==2
+                        assert conn.execute('SELECT count(*) FROM '+TABLE).fetchone()[0]==3
+                        assert conn.execute('SELECT count(*) FROM partner_report_settings_versions').fetchone()[0]==3
                     context.close();browser.close()
             finally:
                 server.shutdown();worker.join(timeout=5);server.server_close()

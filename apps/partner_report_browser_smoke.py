@@ -70,6 +70,7 @@ def main() -> None:
                         "acceptance": {"contract_name":"operator_operations_v1",
                             "operation_id":self.headers.get("X-Operator-Operation-Id"),
                             "domain":"partner_report_settings","durable_saved":True,
+                            "source_ref":{"domain":"partner_report_settings","entity_id":"101101","revision":"prs_fixture"},
                             "accepted_at":"2026-10-08T10:00:00Z","primary_effect":"source_saved",
                             "state":"completed","title_ru":"Настройки партнёрского отчёта",
                             "journal_path":"/sheet-vitrina-v1/operations"},

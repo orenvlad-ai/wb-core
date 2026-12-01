@@ -51,6 +51,8 @@ Required saved parameters are:
 
 There are no hidden business defaults. UI examples are placeholders only. Every changed settings save creates an immutable version with author, time and fingerprint; unchanged retry is idempotent. Invested capital must be positive, rates must be `0..100`, and office expense must be non-negative.
 
+The original card rate covers operations before the first dated revision. Settings can append a rate with an explicit effective date. The Finance SKU projection supplies signed daily covered revenue, including returns and late operations. A historical projection without daily rows uses the bounded source-verified reconstruction. Unreconciled coverage blocks the tax and its dependent rows. The UI and workbook show the rates and their effective dates.
+
 The week picker supports all/none/latest four/manual checkboxes. Preview may use any unique selected weeks. Current scope does not create a payout/finalization business record.
 
 # 3. Indexed sources and stale detection
@@ -110,7 +112,7 @@ calendar is retained in the source manifest with its timestamp and an explicit
 exclusion reason. Missing or invalid metadata blocks confirmation; a late
 evening of the target WB day is never excluded by the operator's timezone.
 
-Formula version is `partner_report_profitability_ui_first_v4` and schema version is `partner_report_v4`. The inherited Finance aggregate retains full `net_revenue`, but exposes `covered_net_revenue`, `sales_without_cost_rub`, `orders_without_cost`, optional `units_without_cost`, `profit_coverage_status` and reason evidence. Uncovered sales enter neither the margin/profit numerator nor the profitability-revenue denominator; a 500-ruble uncovered sale can never become 500 rubles of profit.
+Formula version is `partner_report_profitability_dated_tax_v5` and schema version is `partner_report_v4`. The inherited Finance aggregate retains full `net_revenue`, but exposes `covered_net_revenue`, `sales_without_cost_rub`, `orders_without_cost`, optional `units_without_cost`, `profit_coverage_status` and reason evidence. Uncovered sales enter neither the margin/profit numerator nor the profitability-revenue denominator; a 500-ruble uncovered sale can never become 500 rubles of profit.
 
 For each week:
 
@@ -129,7 +131,7 @@ finance_margin = profit_revenue
                  − penalties/corrections
                  − other attributable expenses
 
-tax = profit_revenue × tax_rate
+tax = sum(covered daily net revenue × rate effective on operation date)
 replenishment = MAX(finance_margin, 0) × replenishment_rate
 net_profit = finance_margin − office − tax − replenishment
 dividends = MAX(net_profit, 0) × investor_share

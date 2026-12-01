@@ -4202,13 +4202,20 @@
                   <label>Расходы на офис, ₽/нед.
                     <input id="partnerReportOffice" type="number" min="0" step="0.01" placeholder="например, 10000">
                   </label>
-                  <label>Расчётная ставка налога, %
+                  <label>Исходная ставка налога, %
                     <input id="partnerReportTax" type="number" min="0" max="100" step="0.01" placeholder="например, 6">
+                  </label>
+                  <label>Новая ставка налога, %
+                    <input id="partnerTaxNewRate" type="number" min="0" max="100" step="0.01">
+                  </label>
+                  <label>Дата начала новой ставки
+                    <input id="partnerTaxEffectiveFrom" type="date">
                   </label>
                   <label>Распределение общих расходов WB
                     <select id="partnerReportCommonRule"></select>
                   </label>
                 </div>
+                <p id="partnerTaxSchedule" hidden></p>
                 <details id="partnerReportWeekPicker" class="partner-report-week-picker">
                   <summary id="partnerReportWeekSummary">Выберите недели</summary>
                   <div class="partner-report-week-panel">
@@ -5751,6 +5758,9 @@
       const partnerReportCapital = document.getElementById("partnerReportCapital");
       const partnerReportReserve = document.getElementById("partnerReportReserve");
       const partnerReportOffice = document.getElementById("partnerReportOffice");
+      const partnerTaxNewRate = document.getElementById("partnerTaxNewRate");
+      const partnerTaxEffectiveFrom = document.getElementById("partnerTaxEffectiveFrom");
+      const partnerTaxSchedule = document.getElementById("partnerTaxSchedule");
       const partnerReportTax = document.getElementById("partnerReportTax");
       const partnerReportCommonRule = document.getElementById("partnerReportCommonRule");
       const partnerReportWeekSummary = document.getElementById("partnerReportWeekSummary");
@@ -7430,7 +7440,7 @@
       if (partnerReportNmId) {
         partnerReportNmId.addEventListener("change", applyPartnerSavedSettings);
       }
-      [partnerReportShare, partnerReportCapital, partnerReportReserve, partnerReportOffice, partnerReportTax, partnerReportCommonRule]
+      [partnerReportShare, partnerReportCapital, partnerReportReserve, partnerReportOffice, partnerReportTax, partnerTaxNewRate, partnerTaxEffectiveFrom, partnerReportCommonRule]
         .filter(Boolean)
         .forEach((control) => control.addEventListener("input", invalidatePartnerReportPreview));
       if (partnerReportWeekList) {
@@ -15013,6 +15023,15 @@
         updatePartnerWeekSummary();
       }
 
+      function renderPartnerTaxSchedule(params) {
+        const changes = params && params.tax_rate_changes || [];
+        partnerReportTax.readOnly = changes.length > 0;
+        partnerTaxSchedule.hidden = !changes.length;
+        partnerTaxSchedule.textContent = changes.map(change =>
+          "С " + change.effective_from + " — " + Number(change.rate_pct) + "%"
+        ).join(" · ");
+      }
+
       function applyPartnerSavedSettings() {
         const nmId = String(partnerReportNmId && partnerReportNmId.value || "");
         const card = (partnerReportOptions && partnerReportOptions.cards || []).find((item) => String(item.nm_id) === nmId);
@@ -15022,6 +15041,9 @@
         partnerReportReserve.value = params ? valueOrDash(params.replenishment_reserve_pct).replace("—", "") : "";
         partnerReportOffice.value = params ? valueOrDash(params.weekly_office_expense_rub).replace("—", "") : "";
         partnerReportTax.value = params ? valueOrDash(params.tax_rate_pct).replace("—", "") : "";
+        partnerTaxNewRate.value = "";
+        partnerTaxEffectiveFrom.value = "";
+        renderPartnerTaxSchedule(params);
         if (params && params.common_expense_rule) partnerReportCommonRule.value = params.common_expense_rule;
         invalidatePartnerReportPreview();
         partnerReportNotes.innerHTML = params
@@ -15068,7 +15090,13 @@
       }
 
       function partnerSettingsPayload() {
+        const card = partnerReportOptions.cards.find(item => String(item.nm_id) === partnerReportNmId.value);
+        const effective = partnerTaxEffectiveFrom.value;
+        const rate = partnerTaxNewRate.value;
+        if (Boolean(effective) !== Boolean(rate)) throw new Error("Для новой ставки заполните процент и дату начала.");
         return {
+          base_settings_version_id: card && card.settings ? card.settings.settings_version_id : "",
+          ...(effective ? {tax_change: {effective_from: effective, rate_pct: rate}} : {}),
           nm_id: String(partnerReportNmId.value || ""),
           partner_share_pct: partnerReportShare.value,
           invested_capital_rub: partnerReportCapital.value,
@@ -15088,6 +15116,7 @@
           ads_date_missing:"Нет принятого рекламного snapshot",
           ads_sku_coverage_missing:"Не подтверждена полнота расхода по карточке",
           ads_value_invalid:"Некорректное значение рекламы",
+          partner_tax_daily_coverage:"Нет подтверждённой дневной базы для налога",
           finance_week_missing:"Finance-неделя не загружена",
           finance_week_not_final:"Finance-неделя ещё не закрыта",
           finance_sku_aggregate_missing:"Нет рассчитанной Finance-проекции SKU",
@@ -15137,9 +15166,33 @@
         partnerReportStatus.textContent = "Сохраняем настройки…";
         try {
           const result = await submitSourceOperation(config.partner_report_settings_path,"POST",JSON.stringify(partnerSettingsPayload()));
-          const saved=result.payload;
-          const card = saved && (partnerReportOptions.cards || []).find((item) => String(item.nm_id) === String(saved.nm_id));
-          if (card)card.settings=saved;
+          const source = result.receipt.source_ref;
+          let saved = result.payload;
+          if (!saved || !saved.settings_version_id) {
+            const response = await fetch(config.partner_report_options_path, {cache:"no-store",headers:{Accept:"application/json"}});
+            if (!response.ok) throw new Error("Сохранение подтверждено. Перезагрузите страницу для получения версии.");
+            const options = await readJson(response);
+            saved = (options.cards || []).find(item => String(item.nm_id) === source.entity_id)?.settings;
+            if (!saved || saved.settings_version_id !== source.revision) {
+              throw new Error("После сохранения версия изменилась. Перезагрузите страницу.");
+            }
+          }
+          const card = partnerReportOptions.cards.find(item => String(item.nm_id) === String(source.entity_id));
+          if (card) {
+            card.settings = saved;
+            if (partnerReportNmId.value === String(source.entity_id)) {
+              if (result.pendingResolved) {
+                renderPartnerTaxSchedule(saved.parameters);
+                if ((saved.parameters.tax_rate_changes || []).some(change =>
+                    change.effective_from === partnerTaxEffectiveFrom.value && Number(change.rate_pct) === Number(partnerTaxNewRate.value))) {
+                  partnerTaxEffectiveFrom.value = "";
+                  partnerTaxNewRate.value = "";
+                }
+              } else {
+                applyPartnerSavedSettings();
+              }
+            }
+          }
           invalidatePartnerReportPreview();
           partnerReportStatus.textContent = result.pendingResolved?"Предыдущее изменение сохранено. Для новых настроек нажмите «Сохранить» ещё раз.":"Принято. Настройки сохранены.";
           partnerReportStatus.className = "section-message success";
@@ -15180,7 +15233,11 @@
         const head = "<thead><tr><th>Показатель</th>" + (report.weeks || []).map((week) => "<th>" + escapeHtml(week.label) + "</th>").join("") + "<th>Итого за период</th></tr></thead>";
         const body = rows.map((row) => {
           const key = row[0];
-          const values = (report.weeks || []).map((week) => "<td>" + escapeHtml(formatFinanceMetric(week.values[key], row[2])) + "</td>").join("");
+          const values = (report.weeks || []).map((week) => {
+            const value = escapeHtml(formatFinanceMetric(week.values[key], row[2]));
+            const rates = key === "estimated_tax" ? (week.tax_breakdown || []).map(part => part.label) : [];
+            return "<td>" + value + (rates.length ? "<br><small>" + escapeHtml(rates.join(" · ")) + "</small>" : "") + "</td>";
+          }).join("");
           const className = ["dividends","annualized_return_pct"].includes(key) ? " class=\"partner-report-payout-row\"" : "";
           const annualizedTitle = key === "annualized_return_pct" ? " title=\"" + escapeHtml(report.annualized_return_formula || "Средние недельные дивиденды × 52 / вложенный капитал × 100%. Расчётная, не гарантированная доходность.") + "\"" : "";
           const label = key === "other_direct_and_allocated_expenses"
