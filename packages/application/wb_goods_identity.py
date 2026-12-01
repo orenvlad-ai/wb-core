@@ -116,6 +116,10 @@ def retain_on_write(conn, incoming):
             row[CONFIRMATIONS] = {"supply": _scope(row), "lines": []}
         return row
     previous = dict(source)
+    old_time = _timestamp(previous["last_enriched_at"])
+    incoming_time = _timestamp(row.get("last_enriched_at"))
+    if goods is not None and old_time and incoming_time and incoming_time < old_time:
+        raise ValueError(f"WB supply {row['supply_id']} goods observation predates the stored response")
     if goods is None:  # the existing SQL upsert retains raw_goods via COALESCE
         goods = json.loads(previous["raw_goods_json"] or "null")
     metadata = previous_confirmations(

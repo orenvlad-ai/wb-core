@@ -88,8 +88,12 @@ def _read_confirmations(runtime, source, candidates):
     return updates
 
 
-def _redacted_supplies(conn):
-    for row in conn.execute(f"SELECT {_COLUMNS} FROM {_SUPPLIES} WHERE raw_goods_json IS NOT NULL ORDER BY supply_id"):
+def _redacted_supplies(conn, supply_ids=()):
+    where = "raw_goods_json IS NOT NULL"
+    if supply_ids:
+        where += " AND supply_id IN (SELECT value FROM json_each(?))"
+    args = (json.dumps(sorted(supply_ids)),) if supply_ids else ()
+    for row in conn.execute(f"SELECT {_COLUMNS} FROM {_SUPPLIES} WHERE {where} ORDER BY supply_id", args):
         goods = json.loads(row["raw_goods_json"])
         if has_redacted_id(goods):
             yield dict(row), goods
@@ -101,7 +105,7 @@ def validate_cached_goods_identities(runtime):
             resolved_goods(row, goods, strict=True)
 
 
-def recover_legacy_goods_identities(runtime):
+def recover_legacy_goods_identities(runtime, *, supply_ids=()):
     """Seed only proven legacy lines. The subsequent official refresh may restore missing IDs."""
     from packages.application.registry_upload_db_backed_runtime import _connect
     if not Path(runtime.db_path).is_file():
@@ -111,7 +115,7 @@ def recover_legacy_goods_identities(runtime):
         if not _table_exists(conn, _SUPPLIES):
             return {}
         candidates = []
-        for row, goods in _redacted_supplies(conn):
+        for row, goods in _redacted_supplies(conn, supply_ids):
             if CONFIRMATIONS not in json.loads(row["normalized_row_json"]):
                 if goods_hash(goods) != row["raw_goods_hash"]:
                     raise ValueError(f"WB supply {row['supply_id']} raw goods digest mismatch")
@@ -139,3 +143,11 @@ def recover_legacy_goods_identities(runtime):
                 raise ValueError(f"WB supply {current['supply_id']} changed during goods identity recovery")
     return {"checkpoint_operation": source["operation_id"], "checkpoint_sha256": source["digest"],
             "supplies": len(updates), "confirmed_lines": sum(count for _, _, count in updates)}
+
+
+def prepare_cache_write(runtime, rows):
+    # Lazy detail, complete backfill and the cache re-normalizer use the same writers.
+    candidates = {row["supply_id"] for row in rows if row.get("supply_id")
+                  and (row.get("raw_goods") is None or has_redacted_id(row["raw_goods"]))}
+    if candidates:
+        recover_legacy_goods_identities(runtime, supply_ids=candidates)

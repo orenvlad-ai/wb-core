@@ -4623,9 +4623,13 @@ class RegistryUploadDbBackedRuntime:
     ) -> None:
         _validate_timestamp(str(synced_at or ""), field_name="synced_at")
         _validate_timestamp(str(last_successful_sync_at or ""), field_name="last_successful_sync_at")
+        from packages.application.wb_goods_checkpoint import prepare_cache_write
+        prepare_cache_write(self, rows)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
+            if rows and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             conn.executemany(
                 """
                 INSERT INTO sheet_vitrina_v1_wb_supplies_warehouses(
@@ -4738,9 +4742,13 @@ class RegistryUploadDbBackedRuntime:
         synced_at: str,
     ) -> None:
         _validate_timestamp(str(synced_at or ""), field_name="synced_at")
+        from packages.application.wb_goods_checkpoint import prepare_cache_write
+        prepare_cache_write(self, rows)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
+            if rows and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             conn.executemany(
                 """
                 INSERT INTO sheet_vitrina_v1_wb_supplies_warehouses(
