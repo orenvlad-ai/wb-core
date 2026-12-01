@@ -1958,6 +1958,7 @@ def test_cleaner_completion_exact_evidence_and_no_replay(run_id=recovery.CLEANER
     bounded_listener = run_id in {
         recovery.CLEANER_BOUNDED_LISTENER_RUN_ID, recovery.PR1628_CLEANER_RELEASE_RUN_ID,
         recovery.PR1639_CLEANER_RELEASE_RUN_ID, recovery.PR1651_CLEANER_RELEASE_RUN_ID,
+        recovery.PR1660_CLEANER_RELEASE_RUN_ID,
     }
     assert recovery.recovery_case(run_id) is case
     assert recovery.recovery_case(run_id + 1) is recovery.RecoveryCase.STORAGE_TAIL
@@ -1970,7 +1971,7 @@ subprocess.CalledProcessError: Command ['ssh', '{profile['operation_id']}', 'app
 '''.encode()
     deploy_line = b'1282'
     if bounded_listener:
-        deploy_line = b'1286' if run_id == 46451169205 else b'1285'
+        deploy_line = b'1286' if run_id in {46451169205, 46675851230} else b'1285'
         expected = {45429927905: {
             'pull_request': 1621, 'gate_run_id': 45425668063,
             'base_sha': '62ef453c55f2faddc86c0661960d350084b9fbfd',
@@ -1995,6 +1996,12 @@ subprocess.CalledProcessError: Command ['ssh', '{profile['operation_id']}', 'app
             'head_sha': '553cd90521a9727b5ff64fe914aa0ee6a5caa7fe',
             'merge_sha': 'ac0739edb953c82c9df244e2d44e97ca49cd5f81',
             'operation_id': 'release-v3-a8e6bf48873f9ba255cae8b0f09c0eca',
+        }, 46675851230: {
+            'pull_request': 1660, 'gate_run_id': 46671851291,
+            'base_sha': 'e4d37dd5a2073fa315f009e3c82a4da73376438d',
+            'head_sha': 'c9db6d07266e5f8de0ecd43a33d839560cee6a53',
+            'merge_sha': '0670450e9db15b26c6902214905c47a9df8bced4',
+            'operation_id': 'release-v3-0670d75d6026b9f2a5a0f03072bcb904',
         }}
         assert profile == expected[run_id]
         command = 'python3 ci/github_release_runner.py run --workflow-run-id "$GATE_RUN_ID" --output "$RUNNER_TEMP/release-receipt.json"'
@@ -2018,7 +2025,7 @@ subprocess.CalledProcessError: Command ['ssh', '{profile['operation_id']}', 'app
                     raw.replace(f'  GATE_RUN_ID: {profile["gate_run_id"]}'.encode(),
                                 f'  GATE_RUN_ID: {profile["gate_run_id"] + 1}'.encode())):
             expect_reason('failed-stage-not-exact-cleaner-completion', lambda bad=bad: prove(bad))
-    if run_id == 46451169205:
+    if deploy_line == b'1286':
         expect_reason('failed-stage-not-exact-cleaner-completion', lambda: prove(raw.replace(b'line 1286,', b'line 1285,')))
     expect_reason('failed-stage-not-root-storage-readback-exit3', lambda: prove(raw, run_id + 1))
     receipt = {'schema': recovery.release.RECEIPT_SCHEMA, 'state': 'blocked', 'reason': 'CalledProcessError',
