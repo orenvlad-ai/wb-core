@@ -413,12 +413,16 @@ def reconcile(runtime, *, seller_id="canonical", now=None):
                         break
                     prepared[identity] = item;size += item.get('bytes', 0)
                 except (ValueError, sqlite3.OperationalError) as exc:
-                    failures[identity] = exc
+                    # The attempt writer needs only the reason. A traceback would
+                    # keep the failed proof's book and dated rows alive for its siblings.
+                    failures[identity] = str(exc)
                 order.append(identity);position += 1
             try:finance.seal()
             except (ValueError, sqlite3.OperationalError) as exc:
                 for identity, item in list(prepared.items()):
-                    if 'saved' not in item:failures[identity] = exc;del prepared[identity]
+                    if 'saved' not in item:
+                        failures[identity] = str(exc)
+                        del prepared[identity]
             if order:
                 values = {}
                 try:
@@ -431,7 +435,8 @@ def reconcile(runtime, *, seller_id="canonical", now=None):
                             if item is None:continue
                             if 'saved' in item:values[identity] = item['saved'];continue
                             try:_validate_completion(conn, identity, item['proof'], item['handoff'])
-                            except (ValueError, sqlite3.OperationalError) as exc:failures[identity] = exc
+                            except (ValueError, sqlite3.OperationalError) as exc:
+                                failures[identity] = str(exc)
                         for identity in order:
                             item = prepared.get(identity)
                             if identity in failures:

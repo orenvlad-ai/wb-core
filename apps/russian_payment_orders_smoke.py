@@ -8,11 +8,6 @@ import json
 from pathlib import Path
 import sys
 
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.pdfgen import canvas
-
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -233,6 +228,10 @@ def _fixture(name: str) -> str:
 
 
 def _render_pdf(text: str, *, title: str, x_offset: int) -> bytes:
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
     font_path = _font_path()
     font_name = "RussianPaymentOrderSynthetic"
     if font_name not in pdfmetrics.getRegisteredFontNames():
