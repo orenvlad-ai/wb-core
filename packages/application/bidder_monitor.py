@@ -156,6 +156,12 @@ class MonitorStore:
                 run = {key: row[key] for key in ("id","state","created","finished","day","message","done","total")}
                 run["settings"] = json.loads(row["settings"])
                 run["result"] = json.loads(row["result"]) if row["result"] else None
+                observations = [observation for point in (run["result"] or {}).get("points", {}).values()
+                                for observation in point.get("observations", {}).values()]
+                run["measured"] = sum(obs["state"] == "ok" for obs in observations)
+                run["errors"] = len(observations) - run["measured"]
+                finished_slots = run["done"] if run["state"] in ("queued", "running") else run["total"]
+                run["skipped"] = finished_slots - len(observations)
                 if not online and run["state"] in ("running", "queued"):
                     run["message"] = "Нет связи с исполнителем. Сохранённые результаты доступны."
             return {"online": online, "run": run}

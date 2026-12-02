@@ -10,7 +10,7 @@
       const basis = {search_impressions_with_known_position:'Показы с известной позицией',
         fullstats_search_direct_impressions:'Все поисковые показы'};
       let points = [], selected = new Set(), run = null, online = false, submitting = false, touched = false;
-      let timer, generation = 0, pending = null, restoredId = false;
+      let timer, generation = 0, pending = null, verifyingId = null, restoredId = false;
       const expanded = new Set();
       function element(tag, text, cls) {
         const out = document.createElement(tag);
@@ -34,10 +34,11 @@
         all.disabled = !points.length;
         all.checked = !!points.length && selected.size === points.length;
         all.indeterminate = selected.size > 0 && selected.size < points.length;
-        get('start').disabled = submitting || busy() || !online || !selected.size || !get('coverage').checkValidity();
+        const starting = submitting || verifyingId !== null;
+        get('start').disabled = starting || busy() || !online || !selected.size || !get('coverage').checkValidity();
         const progress = get('progress');
-        progress.hidden = !busy();
-        if (busy() && run.total) {progress.max = run.total; progress.value = run.done;}
+        progress.hidden = !starting && !busy();
+        if (!starting && busy() && run.total && run.done > 0) {progress.max = run.total; progress.value = run.done;}
         else progress.removeAttribute('value');
       }
       function options() {
@@ -145,42 +146,57 @@
         const end = run ? Date.parse(run.day + 'T12:00:00Z') : null;
         get('period').textContent = run ? 'Веса за ' + formatDate(end - 13*86400000) + ' – ' + formatDate(end) +
           ' · цель ' + run.settings.coverage + '% · запуск ' + new Date(run.created*1000).toLocaleString('ru-RU') + (run.finished ? ' · ' + Math.round(run.finished - run.created) + ' с' : '') : '';
-        get('status').textContent = run ? (run.message || labels[run.state]) + (busy() && run.total ? ' · ' + run.done + ' / ' + run.total : '') :
-          online ? 'Готов к ручному запуску' : 'Исполнитель Bidder не подключён';
+        let status = run ? (run.message || labels[run.state]) : (online ? 'Готов к ручному запуску' : 'Исполнитель Bidder не подключён');
+        if (run?.total) {
+          status += ' · Измерено ' + run.measured + ' из ' + run.total + ' · Пропущено ' + run.skipped;
+          if (run.errors) status += ' · С ошибкой ' + run.errors;
+        }
+        get('status').textContent = status;
         controls(); table();
       }
       async function refresh(token) {
-        if (panel.hidden || token !== generation) return;
+        if (submitting || panel.hidden || token !== generation) return;
         try {
           if (!points.length) {
             const data = await api('/pickups');
             if (token !== generation) return;
             points=data.pickups; if (points.length) selected.add(points[0].key); options(); table();
           }
-          const state = await api('/latest');
+          const state = await api(verifyingId ? '/runs/' + verifyingId : '/latest');
           if (token !== generation) return;
+          if (verifyingId) {verifyingId=null; pending=null;}
           show(state);
         } catch(e) {
           if (token !== generation) return;
-          online=false; get('status').textContent=e.message; controls();
+          if (verifyingId && e.status === 404) {
+            verifyingId=null; online=true;
+            get('status').textContent='Запуск не найден. Можно повторить замер.';
+          } else {
+            online=false;
+            get('status').textContent=verifyingId ? 'Проверяем, принят ли замер…' : e.message;
+          }
+          controls();
         }
         if (token === generation && visible() && (busy() || !online))
           timer = setTimeout(()=>refresh(token),online ? 1800 : 6000);
       }
       get('start').onclick = async () => {
-        if (submitting || !get('coverage').checkValidity()) return;
+        if (submitting || verifyingId || busy() || !get('coverage').checkValidity()) return;
         const args={coverage:Number(get('coverage').value),pickups:[...selected].sort()};
         if (!pending || JSON.stringify(args)!==JSON.stringify(pending.args)) pending={args,id:crypto.randomUUID()};
-        submitting=true; clearTimeout(timer); const token=++generation; controls();
+        submitting=true; clearTimeout(timer); ++generation; controls();
+        get('status').textContent='Запускаем замер…';
         try {
           const state=await api('/runs',{id:pending.id,...args}); pending=null;
-          if (token===generation) show(state);
+          if (!panel.hidden) show(state);
         } catch(e) {
-          if (e.status && e.status<500) pending=null;
-          if (token===generation) get('status').textContent=e.message;
+          if (e.status && e.status < 500) pending=null;
+          else verifyingId=pending.id;
+          if (!panel.hidden) get('status').textContent=verifyingId ? 'Проверяем, принят ли замер…' : e.message;
         } finally {
           submitting=false; controls();
-          if (token===generation && !panel.hidden) timer=setTimeout(()=>refresh(token),1800);
+          const token=generation;
+          if (!panel.hidden) timer=setTimeout(()=>refresh(token),1800);
         }
       };
       get('all').onchange = event => {
