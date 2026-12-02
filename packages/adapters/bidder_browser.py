@@ -47,6 +47,9 @@ def address_key(text):
 
 def matches_address(text, point):
     # WB uses both "г Санкт-Петербург" and "Москва, г Москва" in visible labels.
+    region = point.get("administrative_region")
+    if region:
+        text = re.sub(rf"^(?:Россия,\s*)?{re.escape(region)}\s*,\s*", "", text.strip(), flags=re.I)
     city = re.escape(point["city"]) if point.get("city") else ""
     if city:
         text = re.sub(rf"\bг\.?\s+(?={city}\b)", "", text, flags=re.I)

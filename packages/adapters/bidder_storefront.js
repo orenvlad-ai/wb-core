@@ -42,6 +42,10 @@
   }
   if (!el) return null;
   el.scrollIntoView({block:'nearest'});
-  const r = el.getBoundingClientRect(), x = r.x+r.width/2, y = r.y+r.height/2;
-  return el.contains(document.elementFromPoint(x,y)) ? [x,y] : null;
+  // An inline address can wrap. The center of its combined box can lie between lines.
+  for (const rect of el.getClientRects()) {
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (rect.width && rect.height && el.contains(document.elementFromPoint(x, y))) return [x, y];
+  }
+  return null;
 }

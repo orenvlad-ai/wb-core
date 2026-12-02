@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 import json
+import re
 import sys
 import tempfile
 from unittest.mock import patch
@@ -80,10 +81,25 @@ def run_ui(driver, folder):
         assert page.request.post(base + "/runs", data={"id": str(uuid4()), "coverage": 90,
                                   "pickups": [points[0]["key"]]}).status == 403
         with _launcher_lock(f.runtime_dir):
-            start.click()
+            held = []
+            page.route("**/ads/bidder/runs", lambda route: held.append(route), times=1)
+            with page.expect_request("**/ads/bidder/runs"):
+                start.click()
+            progress = page.get_by_role("progressbar", name="Ход замера")
+            expect(progress).to_be_visible()
+            expect(progress).not_to_have_attribute("value", re.compile(".*"))
+            expect(page.locator("[data-bidder-status]")).to_have_text("Запускаем замер…")
+            held.pop().continue_()
             expect(page.locator("[data-bidder-progress]")).to_be_visible()
+            expect(page.locator("[data-bidder-status]")).to_contain_text("В очереди")
             job = store.claim()
             assert job and len(job["settings"]["pickups"]) == 2
+            store.update(job["id"], "running", "Проверяем ПВЗ", 0, 4)
+            expect(page.locator("[data-bidder-status]")).to_contain_text("Измерено 0 из 4")
+            expect(progress).to_be_visible()
+            expect(progress).not_to_have_attribute("value", re.compile(".*"))
+            store.update(job["id"], "running", "Проверяем ПВЗ", 1, 4)
+            expect(progress).to_have_attribute("value", "1")
             assert store.submit(job["id"], "owner", [p["key"] for p in job["settings"]["pickups"]], 90) == job["id"]
             try:
                 store.submit(str(uuid4()), "owner", [points[0]["key"]], 90)
@@ -91,7 +107,7 @@ def run_ui(driver, folder):
             except BidderError as exc:
                 assert exc.status == 409
             perform(store, job, weights=weights, session=fixture_session)
-            expect(page.locator("[data-bidder-status]")).to_have_text("Замер завершён",timeout=9000)
+            expect(page.locator("[data-bidder-status]")).to_contain_text("Замер завершён · Измерено", timeout=9000)
         assert len(calls) == len(set(calls)) == 4
         expect(page.locator("[data-bidder-table]")).to_contain_text("Все доступные кластеры")
         expect(page.locator("[data-bidder-table]")).to_contain_text("4,4 место")
@@ -120,10 +136,11 @@ def run_ui(driver, folder):
             calls.clear()
             start.click()
             expect(page.locator("[data-bidder-progress]")).to_be_visible()
+            expect(page.locator("[data-bidder-status]")).to_contain_text("В очереди")
             job = store.claim()
             assert job and {p["key"] for p in job["settings"]["pickups"]} == expected_keys
             perform(store, job, weights=weights, session=fixture_session)
-            expect(page.locator("[data-bidder-status]")).to_have_text("Замер завершён",timeout=9000)
+            expect(page.locator("[data-bidder-status]")).to_contain_text("Замер завершён · Измерено", timeout=9000)
             assert Counter(calls) == Counter((key, phrase) for key in expected_keys for phrase in ("стекло", "плёнка"))
         page.reload(wait_until="domcontentloaded")
         page.locator(".bidder-points summary").click()
@@ -165,6 +182,7 @@ def run_ui(driver, folder):
     perform(store, store.claim(), weights=weights, session=missing)
     result = store.status(run_id)["run"]
     assert result["state"] == "partial"
+    assert (result["measured"], result["skipped"], result["errors"]) == (2, 2, 0)
     assert result["result"]["points"][points[1]["key"]]["summary"][str(TARGETS[0]["nm"])]["mean"] is None
     interrupted = str(uuid4())
     store.submit(interrupted, "owner", [points[0]["key"]], 90)
@@ -187,6 +205,7 @@ def run_ui(driver, folder):
     store.beat(recover=True)
     recovered = store.status(interrupted)["run"]
     assert recovered["state"] == "interrupted"
+    assert (recovered["measured"], recovered["skipped"], recovered["errors"]) == (1, 1, 0)
     assert recovered["result"]["points"][points[0]["key"]]["summary"][str(TARGETS[0]["nm"])]["mean"] == 7
 
 
@@ -305,6 +324,19 @@ def storefront(driver):
             raise AssertionError("persistent search document denial must stop the run")
         except StorefrontUnavailable as exc:
             assert "498" in str(exc)
+    # Two separate line fragments; the center of the union is blank.
+    page.set_content('<dialog role="dialog" open><div style="font:16px/48px sans-serif">'
+                     '<span class="address-item__name-text">Нижний Новгород,<br>улица Белинского, 55</span>'
+                     '</div></dialog>')
+    label = page.locator(".address-item__name-text")
+    assert label.evaluate("(e) => e.getClientRects().length") >= 2
+    assert not label.evaluate("(e) => { const r = e.getBoundingClientRect(); "
+                              "return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); }")
+    assert guest.click("point", label.inner_text())
+    nizhny = next(p for p in pickups() if p["key"] == "pfo_nizhny_belinskogo_55")
+    assert matches_address("Нижегородская область, Нижний Новгород, улица Белинского, д. 55", nizhny)
+    assert not matches_address("Свердловская область, Нижний Новгород, улица Белинского, д. 55", nizhny)
+    assert not matches_address("Нижегородская область, Нижний Новгород, улица Белинского, д. 55а", nizhny)
     spb = {"city":"Санкт-Петербург","address":"Санкт-Петербург, Чкаловский проспект, 8"}
     assert matches_address("г Санкт-Петербург, Чкаловский Проспект 8", spb)
     assert not matches_address("г Санкт-Петербург, Чкаловский Проспект 8К", spb)
