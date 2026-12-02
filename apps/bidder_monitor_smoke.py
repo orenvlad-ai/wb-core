@@ -134,7 +134,16 @@ def run_ui(driver, folder):
             expected_keys = {p["key"] for p in chosen}
             expect(page.locator("[data-bidder-count]")).to_have_text(str(len(chosen)))
             calls.clear()
+            if len(chosen) == 1:
+                # The server accepts the POST, but the browser loses the reply.
+                def lose_reply(route):
+                    assert route.fetch().status == 202
+                    route.abort("failed")
+                page.route("**/ads/bidder/runs", lose_reply, times=1)
             start.click()
+            if len(chosen) == 1:
+                expect(page.locator("[data-bidder-status]")).to_have_text("Проверяем, принят ли замер…")
+                expect(progress).to_be_visible()
             expect(page.locator("[data-bidder-progress]")).to_be_visible()
             expect(page.locator("[data-bidder-status]")).to_contain_text("В очереди")
             job = store.claim()

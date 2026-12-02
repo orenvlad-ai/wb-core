@@ -10,7 +10,7 @@
       const basis = {search_impressions_with_known_position:'Показы с известной позицией',
         fullstats_search_direct_impressions:'Все поисковые показы'};
       let points = [], selected = new Set(), run = null, online = false, submitting = false, touched = false;
-      let timer, generation = 0, pending = null, restoredId = false;
+      let timer, generation = 0, pending = null, verifyingId = null, restoredId = false;
       const expanded = new Set();
       function element(tag, text, cls) {
         const out = document.createElement(tag);
@@ -34,10 +34,11 @@
         all.disabled = !points.length;
         all.checked = !!points.length && selected.size === points.length;
         all.indeterminate = selected.size > 0 && selected.size < points.length;
-        get('start').disabled = submitting || busy() || !online || !selected.size || !get('coverage').checkValidity();
+        const starting = submitting || verifyingId !== null;
+        get('start').disabled = starting || busy() || !online || !selected.size || !get('coverage').checkValidity();
         const progress = get('progress');
-        progress.hidden = !submitting && !busy();
-        if (!submitting && busy() && run.total && run.done > 0) {progress.max = run.total; progress.value = run.done;}
+        progress.hidden = !starting && !busy();
+        if (!starting && busy() && run.total && run.done > 0) {progress.max = run.total; progress.value = run.done;}
         else progress.removeAttribute('value');
       }
       function options() {
@@ -161,18 +162,26 @@
             if (token !== generation) return;
             points=data.pickups; if (points.length) selected.add(points[0].key); options(); table();
           }
-          const state = await api('/latest');
+          const state = await api(verifyingId ? '/runs/' + verifyingId : '/latest');
           if (token !== generation) return;
+          if (verifyingId) {verifyingId=null; pending=null;}
           show(state);
         } catch(e) {
           if (token !== generation) return;
-          online=false; get('status').textContent=e.message; controls();
+          if (verifyingId && e.status === 404) {
+            verifyingId=null; online=true;
+            get('status').textContent='Запуск не найден. Можно повторить замер.';
+          } else {
+            online=false;
+            get('status').textContent=verifyingId ? 'Проверяем, принят ли замер…' : e.message;
+          }
+          controls();
         }
         if (token === generation && visible() && (busy() || !online))
           timer = setTimeout(()=>refresh(token),online ? 1800 : 6000);
       }
       get('start').onclick = async () => {
-        if (submitting || !get('coverage').checkValidity()) return;
+        if (submitting || verifyingId || busy() || !get('coverage').checkValidity()) return;
         const args={coverage:Number(get('coverage').value),pickups:[...selected].sort()};
         if (!pending || JSON.stringify(args)!==JSON.stringify(pending.args)) pending={args,id:crypto.randomUUID()};
         submitting=true; clearTimeout(timer); ++generation; controls();
@@ -181,8 +190,9 @@
           const state=await api('/runs',{id:pending.id,...args}); pending=null;
           if (!panel.hidden) show(state);
         } catch(e) {
-          if (e.status && e.status<500) pending=null;
-          if (!panel.hidden) get('status').textContent=e.message;
+          if (e.status && e.status < 500) pending=null;
+          else verifyingId=pending.id;
+          if (!panel.hidden) get('status').textContent=verifyingId ? 'Проверяем, принят ли замер…' : e.message;
         } finally {
           submitting=false; controls();
           const token=generation;
