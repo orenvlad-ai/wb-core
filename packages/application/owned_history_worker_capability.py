@@ -288,6 +288,12 @@ class HistoryDelegationError(RuntimeError):
         return result
 
 
+class OperationalReadbackConflict(HistoryDelegationError):
+    """A discarded verify with kernel evidence of ordinary operational writes."""
+    def __init__(self):
+        super().__init__("history_source_changed_during_readback")
+
+
 def history_result_error(code, result, *, mode):
     """Preserve a safe inner failure; transport ambiguity remains ambiguity."""
     unknown = result.get("status") == "outcome_unknown"
@@ -312,7 +318,10 @@ def history_child_failure(exc, *, mode, source_error=False):
             if source_reason in HISTORY_SOURCE_REASONS:
                 reason = source_reason
         diagnostic = HistoryDelegationError("history_worker_exception", mode=mode, reason_code=reason).diagnostic()
-    return {"status": "failed", "reason": diagnostic["reason_code"], "diagnostic": diagnostic}
+    failure = {"status": "failed", "reason": diagnostic["reason_code"], "diagnostic": diagnostic}
+    if mode == "verify" and isinstance(exc, OperationalReadbackConflict):
+        failure["verify_conflict"] = "existing_operational_file_modified"
+    return failure
 
 
 def linux_required():

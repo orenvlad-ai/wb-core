@@ -245,9 +245,7 @@ def execute(cap, channel=None):
             if adapter.capture() != anchor["vector"] or store._current() != observed["current"]:
                 raise HistoryDelegationError("history_readback_changed_during_verify")
             _bound(cap)
-            if source_stamp(runtime_dir, runtime.db_path) != stamp:
-                raise HistoryDelegationError("history_source_changed_during_readback")
-            watch.check()
+            watch.verify_final_stamp(stamp, source_stamp(runtime_dir, runtime.db_path))
             if phased and time.monotonic() >= deadline:
                 raise HistoryDelegationError("history_dated_readback_deadline")
             return {"status": "verified", "watch_directories": directories, "invocation": cap["invocation"], "source_stamp": stamp, **observed}

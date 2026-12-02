@@ -10,7 +10,7 @@ import sys
 
 from packages import procedure_journal as journal_log
 
-from packages.application.owned_history_worker_capability import HistoryDelegationError
+from packages.application.owned_history_worker_capability import HistoryDelegationError, OperationalReadbackConflict
 from packages.application.storage_registry import MANIFEST_FILENAME
 
 
@@ -43,6 +43,7 @@ class HistorySourceWatch:
         self.file_roles = {}
         self.invalid = False
         self.operational_revalidation_allowed = False
+        self.modified_operational_paths = set()
         self.fd = None
         # Native child delegation requires Linux. In-process portable readers
         # retain their existing stat, source revision and digest checks.
@@ -113,6 +114,7 @@ class HistorySourceWatch:
                     # to the existing operational DB/WAL. This does not clear
                     # the refusal; one new native verify may replace the proof.
                     source = "operational_database" if operational_roles == {0} else "operational_wal" if operational_roles == {1} else "operational_database_or_wal"
+                    self.modified_operational_paths = {str(self.paths[role]) for role in operational_roles}
                     self._refuse(error, source, "modified", revalidation_allowed=True)
                 return
             if not data:
@@ -148,6 +150,20 @@ class HistorySourceWatch:
                 event = "file_replaced_or_removed" if mask & (_PATH_CHANGES | _SELF_CHANGES | _IGNORED) else "attributes_changed" if mask & _ATTRIB else "modified" if mask == _MODIFY else "unknown"
                 self._refuse(error, source, event)
         self._refuse(error, "unknown", "queue_limit_or_unavailable")
+
+    def verify_final_stamp(self, before, after):
+        """A new verify may discard this one only if stat and the entire queue agree."""
+        try:
+            self.check()
+        except HistoryDelegationError:
+            if self.operational_revalidation_allowed and before.keys() == after.keys():
+                changed = {path for path in before if before[path] != after[path]}
+                if (changed and changed <= self.modified_operational_paths
+                        and all(before[p] and after[p] and before[p][:2] == after[p][:2] for p in changed)):
+                    raise OperationalReadbackConflict() from None
+            raise
+        if before != after:
+            raise HistoryDelegationError("history_source_changed_during_readback")
 
     def _refuse(self, error, source_class, event_class, *, revalidation_allowed=False):
         self.invalid = True

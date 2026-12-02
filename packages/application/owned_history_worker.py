@@ -330,6 +330,16 @@ class _OwnedHistoryWorker:
             progress = current
         raise HistoryDelegationError("history_completion_portion_limit")
 
+    def _retry_operational_verify(self, reason):
+        if (self.operation != "cycle" or self._handoff_revalidation_used or self._ack_started
+                or self._completion_deadline is None
+                or time.monotonic() + PARENT_GRACE_SECONDS >= self._completion_deadline):
+            return False
+        self._check()
+        self._handoff_revalidation_used = True
+        journal_log.event("history", "handoff_revalidation", "fresh_verify", reason_code=reason)
+        return True
+
     def _verified_state(self, anchor):
         from packages.application.owned_history_source_watch import HistorySourceWatch
         for _ in range(2):
@@ -339,7 +349,14 @@ class _OwnedHistoryWorker:
             result = self._invoke("verify", anchor["now"], anchor)
             if (result.get("status") != "complete" or result["result"].get("status") != "verified"
                     or result["result"].get("invocation") != result.get("invocation")):
-                raise history_result_error("history_completion_readback_unproven", result, mode="verify")
+                failure = history_result_error("history_completion_readback_unproven", result, mode="verify")
+                payload = result.get("result", {})
+                if (result.get("status") == "complete" and payload.get("status") == "failed"
+                        and payload.get("verify_conflict") == "existing_operational_file_modified"
+                        and failure.reason_code == "history_source_changed_during_readback"
+                        and self._retry_operational_verify(failure.reason_code)):
+                    continue
+                raise failure
             self._source_watch.bind_directories(result["result"].pop("watch_directories", None))
             # Resolve the inherited existing-inode watches locally. Replacement,
             # deletion and unknown old inodes remain strict refusals.
@@ -347,18 +364,11 @@ class _OwnedHistoryWorker:
             try:
                 self._check_verified_events()
             except HistoryDelegationError as exc:
-                if (str(exc) != "history_source_changed_after_readback" or self.operation != "cycle"
-                        or self._handoff_revalidation_used or self._ack_started
+                if (str(exc) != "history_source_changed_after_readback"
                         or not self._source_watch.operational_revalidation_allowed
-                        or self._completion_deadline is None
-                        or time.monotonic() + PARENT_GRACE_SECONDS >= self._completion_deadline):
+                        or not self._retry_operational_verify(str(exc))):
                     raise
-                self._check()
-                self._handoff_revalidation_used = True
-                journal_log.event("history", "handoff_revalidation", "fresh_verify",
-                                  reason_code="history_source_changed_after_readback")
-                # Same owner, descriptors, anchor, target and total deadline.
-                # Only a fresh native read is sent; no portion or ACK is retried.
+                # Same owner, FDs, anchor, target and deadline for either conflict.
                 continue
             return result["result"]
         raise HistoryDelegationError("history_source_changed_after_readback")

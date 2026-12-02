@@ -130,6 +130,30 @@ class HandoffTests(unittest.TestCase):
     def test_handoff_event_cannot_renew_completion_deadline(self):
         self._handoff_case('deadline')
 
+    def test_child_and_parent_conflicts_share_one_fresh_verify(self):
+        from packages.application.owned_history_worker_capability import OperationalReadbackConflict, history_child_failure
+        runtime, root, keeper = self.fixture()
+        keeper.execute('CREATE TABLE handoff_observation(value INTEGER)')
+        keeper.execute('INSERT INTO handoff_observation VALUES(0)'); keeper.commit()
+        with ownership(runtime, root, seconds=60) as worker:
+            invoke, calls = worker._invoke, []
+            def interfere(mode, now, anchor):
+                result = invoke(mode, now, anchor)
+                calls.append(mode)
+                if mode == 'verify':
+                    if calls.count('verify') == 1:
+                        result['result'] = history_child_failure(OperationalReadbackConflict(), mode='verify')
+                    else:
+                        keeper.execute('UPDATE handoff_observation SET value=1'); keeper.commit()
+                return result
+            with patch.object(worker, '_invoke', side_effect=interfere), \
+                    self.assertRaisesRegex(HistoryDelegationError, 'history_source_changed_after_readback'):
+                worker.complete(NOW, total_seconds=180)
+            self.assertEqual(calls, ['capture','verify','verify'])
+            self.assertTrue(worker._handoff_revalidation_used)
+            self.assertFalse(worker._ack_started)
+            self.assertFalse((root / 'history' / 'CURRENT.json').exists())
+
     def test_unknown_published_portion_and_handoff_event_never_resubmit_write(self):
         runtime, root, keeper = self.fixture()
         keeper.execute('CREATE TABLE handoff_observation(value INTEGER)')
