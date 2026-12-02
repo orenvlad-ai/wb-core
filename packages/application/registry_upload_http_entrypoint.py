@@ -7258,19 +7258,22 @@ class RegistryUploadHttpEntrypoint:
             actor=actor, request_scope=request_scope)
 
     def handle_wb_supplies_list_request(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        return self.wb_supplies_block.list_supplies(params)
+        from packages.application.wb_supply_late_fees import annotate_operator_page
+        return annotate_operator_page(self.runtime, self.wb_supplies_block.list_supplies(params))
 
     def handle_wb_supplies_sync_request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from packages.application.wb_supply_late_fees import annotate_operator_page
         from packages.application.wb_supplies import _normalize_sync_request, SYNC_MODE_FULL_BACKFILL
         request = _normalize_sync_request(payload)
         if request["mode"] == SYNC_MODE_FULL_BACKFILL:
             return self.wb_supplies_block._start_combined_full_backfill(request)
         with heavy_admitted(self.runtime.runtime_dir, operation="supplies"):
             result = self.wb_supplies_block.sync_supplies(payload)
-            return {
+            response = {
                 **result,
                 "transit_cost_collection": self.wb_supplies_block.collect_all_due_transit_costs(),
             }
+        return annotate_operator_page(self.runtime, response)
 
     def handle_wb_supplies_backfill_request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self.wb_supplies_block.start_full_backfill(payload)

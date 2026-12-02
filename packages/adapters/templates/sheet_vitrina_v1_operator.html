@@ -3729,6 +3729,11 @@
       line-height: 1.35;
     }
 
+    .wb-late-fee + .wb-late-fee, .wb-supplies-sub + .wb-late-fee { margin-top: 8px; }
+    .wb-late-fee summary { cursor: pointer; }
+    .wb-late-fee summary .wb-supplies-main { display: inline; }
+    .wb-late-fee .is-posted { color: var(--success-text); }
+
     .wb-supplies-status-pill {
       display: inline-flex;
       align-items: center;
@@ -6095,6 +6100,7 @@
         }
       };
       const numberFormatter = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+      const lateFeeMoney = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
       const integerFormatter = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 });
       const OPERATOR_UI_STORAGE_KEY = "wb-core:sheet-vitrina-v1:operator-ui-state:v1";
       const OPERATOR_UI_STORAGE_VERSION = 1;
@@ -13713,6 +13719,38 @@
         }
       }
 
+      function renderWbLateFee(fee, row) {
+        const amount = fee.amount == null ? "—" : lateFeeMoney.format(fee.amount);
+        const applied = fee.status === "posted";
+        const labels = {
+          posted: "Учтено в остатках WB",
+          partial: "Учтено " + lateFeeMoney.format(fee.posted) + " из " + amount,
+          pending: fee.payment_number ? "Оплачено · ожидает распределения" : "Ожидает распределения",
+          unallocated: "Сумма не распределена",
+          review: "Требует сверки"
+        };
+        const quantity = row.fulfillment_per_unit_denominator;
+        const estimate = quantity > 0 && fee.amount > 0 && fee.status !== "review"
+          ? "≈ " + numberFormatter.format(fee.amount / quantity) + " ₽/шт" : "";
+        const basis = {
+          accepted_quantity: "принято", quantity_for_size_filter: "количество по данным поставки",
+          quantity_added: "запланировано"
+        }[row.fulfillment_per_unit_denominator_source];
+        const description = [
+          fee.invoice ? "Счёт № " + fee.invoice : fee.filename,
+          fee.payment_number ? "Платёж № " + fee.payment_number + " от " + formatHumanDate(fee.payment_date) : "",
+          fee.posted_skus ? "Артикулов с распределением: " + fee.posted_skus + " · " + formatShortRuDate(fee.posted_at) : "",
+          estimate ? "Ориентир по поставке: " + amount + " ÷ " + formatWbNumber(quantity) + " шт. (" + basis + ")." : ""
+        ];
+        return '<details class="wb-late-fee"><summary>' +
+          '<span class="wb-supplies-main' + (applied ? ' is-posted' : '') + '">' +
+          (applied ? '✓ ' : '') + escapeHtml(amount) + '</span>' +
+          '<span class="wb-supplies-sub">' + escapeHtml(labels[fee.status]) + '</span>' +
+          (estimate ? '<span class="wb-supplies-sub">' + escapeHtml(estimate) + '</span>' : '') +
+          '</summary>' + description.filter(Boolean).map(text =>
+            '<span class="wb-supplies-sub">' + escapeHtml(text) + '</span>').join('') + '</details>';
+      }
+
       function renderWbSuppliesRows(rows) {
         if (!wbSuppliesTableBody) {
           return;
@@ -13746,13 +13784,16 @@
             ? "<span class=\"wb-supplies-sub\" title=\"" + escapeHtml(transitRecalculationError || transitRecalculationStatus) + "\">Пересчёт: " + escapeHtml(transitRecalculationStatus) + "</span>"
             : "";
           const fulfillmentValue = row.fulfillment_amount_with_vat_total;
+          const lateFees = row.late_fulfillment_fees === null
+            ? '<span class="wb-supplies-sub">Поздние расходы временно недоступны</span>'
+            : (row.late_fulfillment_fees || []).map(fee => renderWbLateFee(fee, row)).join("");
           const fulfillmentStorageValue = row.fulfillment_storage_allocated_amount_with_vat_total;
           const fulfillmentStorageSub = fulfillmentStorageValue !== null && fulfillmentStorageValue !== undefined && Number(fulfillmentStorageValue) > 0
             ? "<span class=\"wb-supplies-sub\">в т.ч. хранение: " + escapeHtml(row.fulfillment_storage_per_unit_display || "₽/шт —") + "</span>"
             : "";
           const fulfillmentCell = fulfillmentValue !== null && fulfillmentValue !== undefined
             ? "<span class=\"wb-supplies-main\">" + escapeHtml(formatWbRub(fulfillmentValue)) + "</span><span class=\"wb-supplies-sub\">" + escapeHtml(row.fulfillment_per_unit_display || "₽/шт —") + "</span>" + fulfillmentStorageSub
-            : "<span class=\"wb-supplies-main\">—</span>";
+            : lateFees ? "" : "<span class=\"wb-supplies-main\">—</span>";
           const warehouseFact = row.warehouse_fact_line
             ? "<span class=\"wb-supplies-sub\">" + escapeHtml(row.warehouse_fact_line) + "</span>"
             : "";
@@ -13765,7 +13806,7 @@
             "<td><span class=\"wb-supplies-main\">" + escapeHtml(formatWbNumber(row.quantity_added)) + "</span>" + quantitySub + "</td>",
             "<td><span class=\"wb-supplies-main\">" + escapeHtml(formatWbCoefficient(row.acceptance_coefficient)) + "</span></td>",
             "<td><span class=\"wb-supplies-main\">" + escapeHtml(formatWbRub(costValue)) + "</span>" + costSub + transitAttemptSub + transitRecalculationSub + "</td>",
-            "<td>" + fulfillmentCell + "</td>",
+            "<td>" + fulfillmentCell + lateFees + "</td>",
             "</tr>"
           ].join("");
         }).join("");
@@ -16750,6 +16791,7 @@
       });
       if (wbSuppliesTableBody) {
         wbSuppliesTableBody.addEventListener("click", (event) => {
+          if (event.target.closest(".wb-late-fee")) return;
           const row = event.target.closest("[data-wb-supply-id]");
           if (!row) {
             return;
