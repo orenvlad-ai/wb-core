@@ -1,9 +1,26 @@
 """Display late fulfillment charges for the visible WB supplies. SELECTs only."""
 
 from collections import defaultdict
+import sqlite3
 
 from packages.application import fbo_forward_costs as forward
 from packages.application import fulfillment_payment_proof as payment
+from packages.application.storage_registry import StorageRegistryError
+
+
+def annotate_operator_page(runtime, payload):
+    """Only the operator's list and manual refresh responses carry these fields."""
+    rows = [row for row in payload.get("rows", []) if row.get("wb_supply_id")]
+    if not rows:
+        return payload
+    try:
+        with runtime.store_registry.session("operational", mode="ro", operation="wb_supply_late_fees") as conn:
+            fees = by_supply(conn, {str(row["wb_supply_id"]) for row in rows})
+    except (sqlite3.OperationalError, StorageRegistryError):
+        fees = None
+    for row in rows:
+        row["late_fulfillment_fees"] = fees.get(str(row["wb_supply_id"]), []) if fees is not None else None
+    return payload
 
 
 def by_supply(conn, supply_ids):

@@ -38,9 +38,35 @@ def snapshot():
 
 
 def supply_display(rt, block):
+    from types import SimpleNamespace
+    from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
     supplies = WbSuppliesBlock(runtime=rt)
     supplies.fulfillment_overlay_provider = block.approved_overlay_by_supply
-    return {row['wb_supply_id']: row for row in supplies.list_supplies({'size_filter': 'all'})['rows']}
+    entry = SimpleNamespace(runtime=rt, wb_supplies_block=supplies)
+    page = RegistryUploadHttpEntrypoint.handle_wb_supplies_list_request(entry, {'size_filter': 'all'})
+    return {row['wb_supply_id']: row for row in page['rows']}
+
+
+def test_cycle_does_not_load_operator_fees():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from apps.wb_supplies_incremental_sync_smoke import IncrementalSource, _timestamp_factory
+    from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint as Entry
+
+    with TemporaryDirectory() as raw:
+        runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(raw))
+        block = WbSuppliesBlock(runtime=runtime, source=IncrementalSource(), timestamp_factory=_timestamp_factory())
+        entry = SimpleNamespace(runtime=runtime, wb_supplies_block=block)
+        with patch('packages.application.wb_supply_late_fees.by_supply', side_effect=sqlite3.OperationalError) as reader:
+            cycle = block.sync_functional_sources()
+            assert cycle['sync']['status'] == 'ok' and cycle['rows']
+            reader.assert_not_called()
+            assert all('late_fulfillment_fees' not in row for row in cycle['rows'])
+            with patch.object(block, 'collect_all_due_transit_costs', return_value={}):
+                page = Entry.handle_wb_supplies_sync_request(entry, {})
+            reader.assert_called_once()
+            assert page['rows'] and page['rows'][0]['late_fulfillment_fees'] is None
+
 
 def test_late_invoice():
     with TemporaryDirectory() as raw:
@@ -314,5 +340,6 @@ def test_real_warehouse_publication():
 
 
 if __name__=='__main__':
+    test_cycle_does_not_load_operator_fees()
     test_independent_known_fees();test_doprinato();test_frozen_selected_pool_chain();test_mixed_invoice();test_semantic_invoice_duplicate();test_posting_sequence();test_late_invoice();test_real_warehouse_publication()
     print('FBO forward costs: known fees independent; matched buffer capital; full invoice/current contour; zero stock terminal; repeat/corrections/legacy baseline protected: OK')
