@@ -16,7 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 from apps.bidder_monitor_worker import perform
 from apps.search_cluster_cleaner_web_fixture import PASSWORD, running_fixture
 from packages.adapters import bidder_http
-from packages.adapters.bidder_browser import GuestPage, ObservationError, StorefrontUnavailable, address_key
+from packages.adapters.bidder_browser import GuestPage, ObservationError, StorefrontUnavailable, address_key, matches_address
 from packages.adapters.bidder_weights import TARGETS
 from packages.application.bidder_monitor import BidderError, MonitorStore, pickups
 from packages.application.business_data_cycle_dispatch import _launcher_lock
@@ -275,6 +275,10 @@ def storefront(driver):
             raise AssertionError("persistent search document denial must stop the run")
         except StorefrontUnavailable as exc:
             assert "498" in str(exc)
+    spb = {"city":"Санкт-Петербург","address":"Санкт-Петербург, Чкаловский проспект, 8"}
+    assert matches_address("г Санкт-Петербург, Чкаловский Проспект 8", spb)
+    assert not matches_address("г Санкт-Петербург, Чкаловский Проспект 8К", spb)
+    assert not matches_address("г Москва, Чкаловский Проспект 8", spb)
     assert address_key("Москва 1-я улица 2") != address_key("Москва 2-я улица 1")
     browser.close()
 

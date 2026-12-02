@@ -46,10 +46,11 @@ def address_key(text):
 
 
 def matches_address(text, point):
-    # Guest headers may repeat the city as "Москва, г Москва, …".
+    # WB uses both "г Санкт-Петербург" and "Москва, г Москва" in visible labels.
     city = re.escape(point["city"]) if point.get("city") else ""
     if city:
-        text = re.sub(rf"^({city}),?\s+г\.?\s+{city}\b", r"\1", text, flags=re.I)
+        text = re.sub(rf"\bг\.?\s+(?={city}\b)", "", text, flags=re.I)
+        text = re.sub(rf"^({city}),?\s+{city}\b", r"\1", text, flags=re.I)
     return address_key(text) == address_key(point["address"])
 
 
