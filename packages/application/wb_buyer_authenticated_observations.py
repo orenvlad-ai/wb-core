@@ -6,15 +6,18 @@ non-wallet difference is not the separately identifiable WB discount (SPP).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import sqlite3
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from zoneinfo import ZoneInfo
 
-from packages.business_time import business_date_from_timestamp
+from packages.application.stock_catalog_scope import StockCatalogScopeError
+from packages.application.vitrina_catalog import reporting_config
+from packages.business_time import business_date_from_timestamp, current_business_date_iso
 
 
 SOURCE_KEY = "wb_buyer_authenticated"
@@ -23,26 +26,26 @@ MAX_SELLER_SKEW_SECONDS = 300
 BUSINESS_ZONE = ZoneInfo("Asia/Yekaterinburg")
 
 
-def _connect(runtime: Any, *, write: bool = False) -> sqlite3.Connection:
+@contextmanager
+def _connect(runtime: Any, *, write: bool = False) -> Iterator[sqlite3.Connection]:
     path = runtime.db_path
     connection = sqlite3.connect(f"file:{path}?mode={'rw' if write else 'ro'}", uri=True, timeout=15)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout=15000")
     if not write:
         connection.execute("PRAGMA query_only=ON")
-    return connection
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def load_active_requested_nm_ids(runtime: Any) -> list[int]:
-    """Read the collector roster without the runtime's schema-writing loader."""
-    with _connect(runtime) as connection:
-        rows = connection.execute("""
-            SELECT config.nm_id FROM registry_upload_config_v2 AS config
-            JOIN registry_upload_current_state AS current
-              ON current.bundle_version=config.bundle_version AND current.slot=1
-            WHERE config.enabled=1 ORDER BY config.nm_id
-        """).fetchall()
-    return [int(row[0]) for row in rows]
+    """Read the same nomenclature and enabled extras as the reporting table."""
+    configured = runtime.load_current_state(read_only=True).config_v2
+    items, _ = reporting_config(runtime.db_path, configured)
+    return sorted({item.nm_id for item in items})
 
 
 def load_source_requested_nm_ids(runtime: Any, business_date: str) -> tuple[list[int], str]:
@@ -53,7 +56,8 @@ def load_source_requested_nm_ids(runtime: Any, business_date: str) -> tuple[list
     denominator. The caller reports not_available/eligible_roster_unknown;
     an absence of rows can never become a 0/0 success.
     """
-    day_end = datetime.fromisoformat(business_date).replace(tzinfo=BUSINESS_ZONE) + timedelta(days=1)
+    day_start = datetime.fromisoformat(business_date).replace(tzinfo=BUSINESS_ZONE)
+    day_end = day_start + timedelta(days=1)
     with _connect(runtime) as connection:
         try:
             runs = connection.execute("""
@@ -69,6 +73,32 @@ def load_source_requested_nm_ids(runtime: Any, business_date: str) -> tuple[list
                 continue
             scope = [int(item) for item in json.loads(run["requested_nm_ids_json"])]
             return sorted(set(scope)), "frozen_collection_run"
+        has_batches = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_buyer_authenticated_catalog_batches'"
+        ).fetchone()
+        if has_batches:
+            # The browser can finish individual cards after the business midnight.
+            carried = connection.execute("""
+                SELECT r.requested_nm_ids_json FROM wb_buyer_authenticated_runs r
+                JOIN wb_buyer_authenticated_catalog_batches b USING(run_id)
+                WHERE r.business_date=? AND EXISTS (
+                    SELECT 1 FROM wb_buyer_authenticated_observations o
+                    WHERE o.run_id=r.run_id AND o.business_date=?
+                ) ORDER BY r.started_at DESC,r.run_id DESC LIMIT 1
+            """, ((day_start.date() - timedelta(days=1)).isoformat(), business_date)).fetchone()
+            if carried:
+                return sorted(json.loads(carried[0])), "frozen_collection_run"
+        if not runs and business_date == current_business_date_iso():
+            try:
+                return load_active_requested_nm_ids(runtime), "current_reporting_catalog"
+            except StockCatalogScopeError:
+                return [], "unknown_historical_roster"
+        if has_batches and connection.execute("""
+            SELECT 1 FROM wb_buyer_authenticated_runs r JOIN wb_buyer_authenticated_catalog_batches b
+            ON b.run_id=r.run_id WHERE r.business_date<=? LIMIT 1
+        """, (business_date,)).fetchone():
+            # No frozen roster for this historical day after catalog collection began.
+            return [], "unknown_historical_roster"
         # Single-card imports retain their original observation timestamp.
         # A bundle activated later that day cannot retroactively define their
         # eligible denominator. For an empty day, only describe the roster at
@@ -98,7 +128,7 @@ def load_source_requested_nm_ids(runtime: Any, business_date: str) -> tuple[list
 
 
 def ensure_schema(runtime: Any) -> None:
-    """Create only the two source-owned tables in the active operational store."""
+    """Create the source-owned observation, progress and publication tables."""
     with _connect(runtime, write=True) as connection:
         connection.executescript("""
             CREATE TABLE IF NOT EXISTS wb_buyer_authenticated_runs (
@@ -122,6 +152,15 @@ def ensure_schema(runtime: Any) -> None:
             );
             CREATE INDEX IF NOT EXISTS wb_buyer_authenticated_observations_nm_time
             ON wb_buyer_authenticated_observations(nm_id, measured_at);
+            CREATE INDEX IF NOT EXISTS wb_buyer_authenticated_observations_date_time
+            ON wb_buyer_authenticated_observations(business_date, measured_at, run_id);
+            CREATE TABLE IF NOT EXISTS wb_buyer_authenticated_catalog_batches (
+                slot_id TEXT NOT NULL,
+                tick INTEGER NOT NULL,
+                run_id TEXT NOT NULL UNIQUE REFERENCES wb_buyer_authenticated_runs(run_id),
+                remaining_nm_ids_json TEXT,
+                PRIMARY KEY(slot_id,tick)
+            );
             CREATE TABLE IF NOT EXISTS wb_buyer_authenticated_publications (
                 run_id TEXT NOT NULL,
                 business_date TEXT NOT NULL,
@@ -134,7 +173,53 @@ def ensure_schema(runtime: Any) -> None:
         """)
 
 
-def begin_run(runtime: Any, *, run_id: str, started_at: str, requested_nm_ids: list[int]) -> str:
+def plan_catalog_batch(
+    runtime: Any, slot_id: str, roster: list[int], started_at: str,
+) -> tuple[str, list[int], list[int] | None]:
+    """One bounded reader per timer tick. The first admitted batch freezes the roster."""
+    tick = int(_timestamp(started_at).timestamp()) // 600
+    with _connect(runtime) as conn:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('wb_buyer_authenticated_catalog_batches','wb_buyer_authenticated_runs')"
+        )}
+        if "wb_buyer_authenticated_runs" not in tables:
+            return slot_id, roster, sorted(roster)
+        prior = conn.execute("""
+            SELECT b.tick,b.remaining_nm_ids_json,b.run_id,r.requested_nm_ids_json
+            FROM wb_buyer_authenticated_catalog_batches b JOIN wb_buyer_authenticated_runs r USING(run_id)
+            WHERE b.slot_id=? ORDER BY b.tick DESC LIMIT 1
+        """, (slot_id,)).fetchone() if "wb_buyer_authenticated_catalog_batches" in tables else None
+        if prior:
+            frozen = json.loads(prior["requested_nm_ids_json"])
+            # A crashed/in-flight or deliberately stopped batch cannot authorize a retry.
+            if prior["remaining_nm_ids_json"] is None:
+                return prior["run_id"], frozen, None
+            remaining = json.loads(prior["remaining_nm_ids_json"])
+            if tick <= prior["tick"] or not remaining:
+                return prior["run_id"], frozen, []
+            return f"{slot_id}-part-{tick}", frozen, remaining
+        if conn.execute("SELECT 1 FROM wb_buyer_authenticated_runs WHERE run_id=?", (slot_id,)).fetchone():
+            return slot_id, roster, []  # Already consumed by the previous collector.
+
+        # Start the next slot with the least recently inspected cards. This also
+        # advances the tail when a busy cycle only leaves room for one batch.
+        day = _timestamp(started_at).astimezone(BUSINESS_ZONE).date()
+        seen = conn.execute("""
+            SELECT o.nm_id, max(julianday(o.measured_at)) AS last_seen
+            FROM wb_buyer_authenticated_runs r JOIN wb_buyer_authenticated_observations o USING(run_id)
+            WHERE r.business_date BETWEEN ? AND ? AND (
+                o.status='observed' OR json_extract(o.payload_json,'$.reason') IN
+                    ('authenticated_price_unavailable','authenticated_price_probe_failed')
+            )
+            GROUP BY o.nm_id
+        """, ((day - timedelta(days=1)).isoformat(), day.isoformat()))
+        last_seen = dict(seen)
+    return slot_id, roster, sorted(roster, key=lambda nm: (last_seen.get(nm, 0), nm))
+
+
+def begin_run(runtime: Any, *, run_id: str, started_at: str, requested_nm_ids: list[int],
+              catalog_slot_id: str | None = None) -> str:
     if not run_id or not 1 <= len(requested_nm_ids) <= MAX_REQUESTED or len(set(requested_nm_ids)) != len(requested_nm_ids):
         raise ValueError("invalid buyer observation run scope")
     if any(not isinstance(nm_id, int) or not 0 < nm_id < 1_000_000_000_000 for nm_id in requested_nm_ids):
@@ -146,11 +231,17 @@ def begin_run(runtime: Any, *, run_id: str, started_at: str, requested_nm_ids: l
             "INSERT INTO wb_buyer_authenticated_runs(run_id,business_date,started_at,status,requested_nm_ids_json) VALUES(?,?,?,?,?)",
             (run_id, business_date, started_at, "running", json.dumps(requested_nm_ids, separators=(",", ":"))),
         )
+        if catalog_slot_id is not None:
+            connection.execute(
+                "INSERT INTO wb_buyer_authenticated_catalog_batches(slot_id,tick,run_id) VALUES(?,?,?)",
+                (catalog_slot_id, int(_timestamp(started_at).timestamp()) // 600, run_id),
+            )
     return business_date
 
 
-def finish_run(runtime: Any, *, run_id: str, finished_at: str, status: str) -> None:
-    if status not in {"completed", "partial", "error", "auth_unavailable", "busy"}:
+def finish_run(runtime: Any, *, run_id: str, finished_at: str, status: str,
+               remaining_nm_ids: list[int] | None = None) -> None:
+    if status not in {"completed", "partial", "error", "auth_unavailable", "busy", "batch_completed"}:
         raise ValueError("invalid buyer observation run status")
     with _connect(runtime, write=True) as connection:
         result = connection.execute(
@@ -159,22 +250,11 @@ def finish_run(runtime: Any, *, run_id: str, finished_at: str, status: str) -> N
         )
         if result.rowcount != 1:
             raise ValueError("buyer observation run is not current")
-
-
-def run_ordinal(runtime: Any, run_id: str) -> int:
-    """Stable zero-based sequence for rotating the bounded browser start SKU."""
-    with _connect(runtime) as connection:
-        current = connection.execute(
-            "SELECT started_at FROM wb_buyer_authenticated_runs WHERE run_id=?", (run_id,),
-        ).fetchone()
-        if current is None:
-            raise ValueError("buyer observation run missing")
-        count = connection.execute(
-            "SELECT COUNT(*) FROM wb_buyer_authenticated_runs "
-            "WHERE started_at < ? OR (started_at = ? AND run_id <= ?)",
-            (current["started_at"], current["started_at"], run_id),
-        ).fetchone()[0]
-    return int(count) - 1
+        if remaining_nm_ids is not None:
+            connection.execute(
+                "UPDATE wb_buyer_authenticated_catalog_batches SET remaining_nm_ids_json=? WHERE run_id=?",
+                (json.dumps(remaining_nm_ids, separators=(",", ":")), run_id),
+            )
 
 
 def begin_publication(runtime: Any, *, run_id: str, business_date: str, requested_at: str) -> tuple[bool, str]:
@@ -443,7 +523,10 @@ def load_daily_projection(runtime: Any, business_date: str, requested_nm_ids: li
     items = [observed[nm_id] for nm_id in wanted if nm_id in observed]
     missing = [nm_id for nm_id in wanted if nm_id not in observed]
     latest_run_status = str(rows[0]["run_status"] or "") if rows else ""
-    return {"snapshot_date": business_date, "kind": "success" if items and not missing and latest_run_status == "completed" else "incomplete" if items else "empty",
+    healthy = latest_run_status == "completed" or (
+        latest_run_status == "batch_completed" and all(item.get("effective_nonwallet_discount") is not None for item in items)
+    )
+    return {"snapshot_date": business_date, "kind": "success" if items and not missing and healthy else "incomplete" if items else "empty",
             "requested_count": len(wanted), "covered_count": len(items), "missing_nm_ids": missing, "items": items,
             "diagnostics": {"first_observed_business_date": first_observed, "first_run_business_date": first_run,
                             "latest_run_status": latest_run_status,

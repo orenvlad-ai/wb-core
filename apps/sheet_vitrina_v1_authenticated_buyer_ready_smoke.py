@@ -24,6 +24,7 @@ from apps.sheet_vitrina_v1_spp_proxy_integration_smoke import (  # noqa: E402
     _data_rows,
     _today_value,
 )
+from apps.ff_stock_ledger_smoke import _seed_nomenclature  # noqa: E402
 from apps.wb_buyer_authenticated_collect import _requested_ids  # noqa: E402
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime  # noqa: E402
 from packages.application.sheet_vitrina_v1_live_plan import EXECUTION_MODE_AUTO_DAILY  # noqa: E402
@@ -108,7 +109,8 @@ def main() -> None:
         runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(directory) / "runtime")
         accepted = runtime.ingest_bundle(_bundle(), activated_at=ACTIVATED_AT)
         assert accepted.status == "accepted"
-        assert load_active_requested_nm_ids(runtime) == REQUESTED_NM_IDS
+        _seed_nomenclature(runtime, [REQUESTED_NM_IDS[1], EXTRA_REPORTING_NM_ID])
+        assert load_active_requested_nm_ids(runtime) == [*REQUESTED_NM_IDS, EXTRA_REPORTING_NM_ID]
         assert load_source_requested_nm_ids(runtime, CURRENT_DATE) == (
             REQUESTED_NM_IDS, "versioned_day_bundle",
         )
@@ -116,7 +118,7 @@ def main() -> None:
         # SQLite writer holds the operational store's write reservation.
         with sqlite3.connect(runtime.db_path) as writer:
             writer.execute("BEGIN IMMEDIATE")
-            assert _requested_ids(runtime) == REQUESTED_NM_IDS
+            assert _requested_ids(runtime) == [*REQUESTED_NM_IDS, EXTRA_REPORTING_NM_ID]
             writer.rollback()
         entrypoint = _build_entrypoint(
             runtime=runtime,
