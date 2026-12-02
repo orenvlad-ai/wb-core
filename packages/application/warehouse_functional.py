@@ -6609,6 +6609,7 @@ class WarehouseFunctionalBlock:
         transitional_unmatched: list[dict[str, Any]] = []
         new_events: list[dict[str, Any]] = []
         accepted_event_totals = self._accepted_event_totals()
+        pending_dispatches = capture.get("pending_fbo_dispatches", {})
         for raw in _wb_supplies_for_current_replay(capture):
             record = _normalized_wb_record(raw)
             supply_id = str(record.get("supply_id") or "")
@@ -6616,7 +6617,10 @@ class WarehouseFunctionalBlock:
             absorbed = cutover_revisions.get(supply_id) == revision
             status_id = int(record.get("status_id") or 0)
             is_doprinato = _is_doprinato(record)
-            for good in _validated_wb_goods(record):
+            goods = _validated_wb_goods(record)
+            if _awaits_fbo_dispatch(record, goods, pending_dispatches.get(supply_id)):
+                continue
+            for good in goods:
                 nm_id = int(good["nm_id"])
                 packed = _decimal(good.get("quantity"))
                 accepted = _decimal(good.get("accepted_quantity"))
@@ -8232,6 +8236,10 @@ def _source_rows(
     }
     from packages.application.fbo_dispatch_valuation import normalize_warehouse_lines
     result['ff_lines'] = normalize_warehouse_lines(conn, result['ff_lines'])
+    from packages.application.fbo_supply_lifecycle import pending_warehouse_dispatches
+    pending_dispatches = pending_warehouse_dispatches(conn)
+    if pending_dispatches:
+        result["pending_fbo_dispatches"] = pending_dispatches
     if "sheet_vitrina_v1_ff_pool_current_supply_close_receipts" in tables:
         from packages.application.current_fbo_supply_cost_source import capture_warehouse_closures
         closures=capture_warehouse_closures(conn)
@@ -8567,6 +8575,21 @@ def _coherent_historical_wb_quantity_evidence(
                 }
             )
     return result
+
+
+def _awaits_fbo_dispatch(record, goods, permission):
+    """A permission to ship enters transit only after a physical dispatch."""
+    if not permission or int(record["status_id"]) != 3 or record["cache_key"] != permission["cache_key"]:
+        return False
+    if _is_doprinato(record) or record.get("fact_date") or _decimal(record.get("accepted_quantity")) != ZERO:
+        return False
+    quantities = {}
+    for good in goods:
+        if good["accepted_quantity"] in (None, "") or _decimal(good["accepted_quantity"]) != ZERO:
+            return False
+        nm = str(good["nm_id"])
+        quantities[nm] = quantities.get(nm, ZERO) + _decimal(good["quantity"])
+    return bool(quantities) and quantities == permission["composition"]
 
 
 def _wb_supplies_for_current_replay(capture):
