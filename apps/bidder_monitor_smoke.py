@@ -279,10 +279,14 @@ def storefront(driver):
     guest.select(point)
     obs = guest.measure(point,"плёнка",[110,155,200,999],"88")
     assert obs["ranks"] == {"110":10,"155":55,"200":100} and obs["depth"] == 100
-    for phrase in ("перестановка", "короткий ответ"):
+    top = guest.measure(point,"перестановка",[110],"88")
+    assert top["ranks"] == {"110":10} and top["depth"] == 10 and top["limit"] == 100
+    short = guest.measure(point,"короткий ответ",[155],"88")
+    assert short["ranks"] == {"155":55} and short["depth"] == 55
+    for phrase, sku in (("перестановка", 999), ("перестановка", 200), ("короткий ответ", 999)):
         with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", 2):
             try:
-                guest.measure(point,phrase,[999],"88")
+                guest.measure(point,phrase,[sku],"88")
                 raise AssertionError("unfinished or mismatched top-100 produced a position")
             except ObservationError as exc:
                 assert "карточек" in str(exc)

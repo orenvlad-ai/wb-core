@@ -240,8 +240,13 @@ class GuestPage:
             raise ObservationError("Неизвестный формат ответа каталога WB")
         products = json.loads(raw["body"])["products"]
         ids = [str(p["id"]) for p in products[:DEPTH]]
-        if len(set(ids)) != DEPTH or not all(x.isdecimal() and int(x) > 0 for x in ids):
-            raise ObservationError(f"WB не подтвердил {DEPTH} уникальных карточек")
+        if not ids or len(set(ids)) != len(ids) or not all(x.isdecimal() and int(x) > 0 for x in ids):
+            raise ObservationError("WB не подтвердил уникальные карточки каталога")
+        ranks = {str(nm): ids.index(str(nm)) + 1 for nm in skus if str(nm) in ids}
+        # An exact rank requires the entire prefix through that SKU. Absence requires all 100.
+        required = max(ranks.values()) if ranks and len(ranks) == len(skus) else DEPTH
+        if len(ids) < required:
+            raise ObservationError(f"WB вернул меньше {DEPTH} карточек для проверки границы выдачи")
         revealed = 0
 
         def matches():
@@ -255,7 +260,7 @@ class GuestPage:
                     or parse_qs(urlsplit(shown["url"]).query).get("search") != [phrase]):
                 return False
             visible = shown["ids"]
-            if visible == ids:
+            if len(visible) >= required and visible[:required] == ids[:required]:
                 return shown
             # WB renders the first page in batches. Scroll only past a confirmed prefix.
             if revealed < len(visible) < DEPTH and visible == ids[:len(visible)]:
@@ -263,8 +268,8 @@ class GuestPage:
                 revealed = len(visible)
             return False
         verified = self.wait(matches, "WB не подтвердил порядок карточек на странице")
-        return {"state": "ok", "dest": dest, "confirmed_address": verified["address"], "depth": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "ranks": {str(nm): ids.index(str(nm)) + 1 for nm in skus if str(nm) in ids}}
+        return {"state": "ok", "dest": dest, "confirmed_address": verified["address"], "depth": required, "limit": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ranks": ranks}
 
 
 @contextmanager
