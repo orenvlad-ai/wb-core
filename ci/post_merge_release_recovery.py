@@ -90,6 +90,7 @@ PR1628_CLEANER_RELEASE_RUN_ID = 45604611131
 PR1639_CLEANER_RELEASE_RUN_ID = 45890843119
 PR1651_CLEANER_RELEASE_RUN_ID = 46451169205
 PR1660_CLEANER_RELEASE_RUN_ID = 46675851230
+PR1662_CLEANER_RELEASE_RUN_ID = 46820628028
 PR1635_CLEANER_RECOVERY_RUN_ID = 45800208191
 CLEANER_PROFILE = {
     "pull_request": 1486, "gate_run_id": 39630567883,
@@ -149,6 +150,13 @@ CLEANER_PROFILES = {
         "head_sha": "c9db6d07266e5f8de0ecd43a33d839560cee6a53",
         "merge_sha": "0670450e9db15b26c6902214905c47a9df8bced4",
         "operation_id": "release-v3-0670d75d6026b9f2a5a0f03072bcb904",
+    },
+    PR1662_CLEANER_RELEASE_RUN_ID: {
+        "pull_request": 1662, "gate_run_id": 46815111969,
+        "base_sha": "d50e11852bb7a638910ebb841e664c8ea8db564b",
+        "head_sha": "c3d9abed278062a400fdfe8180c5ae05ec8cf81b",
+        "merge_sha": "d5d0a4ad7d29aeef0a7e7591e261302fd3d0d6db",
+        "operation_id": "release-v3-0a7ba1ba642ade35595865412bad267e",
     },
 }
 
@@ -563,6 +571,7 @@ def _prove_failed_stage(
             PR1639_CLEANER_RELEASE_RUN_ID: 1285,
             PR1651_CLEANER_RELEASE_RUN_ID: 1286,
             PR1660_CLEANER_RELEASE_RUN_ID: 1286,
+            PR1662_CLEANER_RELEASE_RUN_ID: 1286,
         }
         bounded_listener = release_run_id in bounded_deploy_lines
         deploy_line = bounded_deploy_lines.get(release_run_id, 1282)
