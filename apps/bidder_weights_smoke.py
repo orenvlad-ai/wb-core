@@ -35,19 +35,16 @@ class WeightsSmoke(unittest.TestCase):
     def test_exact_window_and_bases(self):
         values=observations()
         rows=build_weights(values,DAY)
-        self.assertEqual([r['total'] for r in rows],[70]*3)
+        self.assertEqual([r['total'] for r in rows],[70])
         self.assertEqual(rows[0]['clusters'],{'glass':42})
         self.assertEqual(rows[0]['period_start'],DAYS[0])
         self.assertEqual(build_weights(values,DAY,total_source='flat')[0]['total'],84)
 
-    def test_bad_card_does_not_hide_good_cards(self):
+    def test_legacy_snapshot_ignores_unmonitored_card(self):
         values=observations()
-        values[0]['body']['items'][1]['dailyStats'][0]['stat']['views']=None
+        values[0]['body']['items'].append({'advertId':40748140, 'nmId':1235346302, 'dailyStats':None})
         rows=build_weights(values,DAY)
-        self.assertEqual(rows[0]['total'],70)
-        self.assertEqual(rows[1]['error']['code'],'invalid_impressions')
-        self.assertIsNone(rows[1]['total'])
-        self.assertEqual(rows[2]['total'],70)
+        self.assertEqual([(r['nm'],r['total']) for r in rows],[(210183919,70)])
 
     def test_missing_day_is_unknown(self):
         values=observations()
@@ -61,7 +58,7 @@ class WeightsSmoke(unittest.TestCase):
         values[0]['body']['items'][0]['dailyStats'][0]['stat']['views']=100
         rows=build_weights(values,DAY)
         self.assertEqual(rows[0]['error']['code'],'cluster_impressions_exceed_denominator')
-        self.assertEqual(rows[1]['total'],70)
+        self.assertIsNone(rows[0]['total'])
 
     def test_duplicate_cluster_rejected(self):
         values=observations()

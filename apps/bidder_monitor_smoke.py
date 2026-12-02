@@ -16,7 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 from apps.bidder_monitor_worker import perform
 from apps.search_cluster_cleaner_web_fixture import PASSWORD, running_fixture
 from packages.adapters import bidder_http
-from packages.adapters.bidder_browser import ObservationError, StorefrontUnavailable, address_key, measure, prepare_guest
+from packages.adapters.bidder_browser import GuestPage, ObservationError, StorefrontUnavailable, address_key
 from packages.adapters.bidder_weights import TARGETS
 from packages.application.bidder_monitor import BidderError, MonitorStore, pickups
 from packages.application.business_data_cycle_dispatch import _launcher_lock
@@ -98,8 +98,7 @@ def run_ui(driver, folder):
         expect(page.locator("[data-bidder-table]")).to_contain_text("10,4 место")
         page.get_by_role("button", name="Clean").click()
         expect(page.locator(".bidder-detail")).to_contain_text("стекло")
-        page.get_by_role("button", name="No Frame").click()
-        expect(page.locator(".bidder-detail").last).to_contain_text("За топ-40")
+        expect(page.get_by_role("button", name="No Frame")).to_have_count(0)
         page.reload(wait_until="domcontentloaded")
         expect(page.locator("[data-bidder-count]")).to_have_text("2")
         page.get_by_role("button",name="Рекламные ставки",exact=True).click()
@@ -191,6 +190,39 @@ def run_ui(driver, folder):
     assert recovered["result"]["points"][points[0]["key"]]["summary"][str(TARGETS[0]["nm"])]["mean"] == 7
 
 
+def document_identity():
+    """A previous page with the same query can finish after Page.navigate returns."""
+    url = "https://www.wildberries.ru/catalog/0/search.aspx?search=glass"
+    for requested_status, final_loader, accepted in (
+        (200, "old", False), (200, "new", True),
+        (498, "old", False), (498, "self-reload", True),
+    ):
+        guest = GuestPage()
+        guest.frame, guest.session = "frame", "session"
+        active = "old"
+
+        def reply(method, params=None):
+            nonlocal active
+            if method == "Page.getFrameTree":
+                return {"frameTree":{"frame":{"loaderId":active}}}
+            assert method == "Page.navigate"
+            for loader, status in (("new", requested_status), (final_loader, 200)):
+                guest.event({"method":"Network.responseReceived", "sessionId":"session",
+                             "params":{"frameId":"frame", "loaderId":loader, "type":"Document",
+                                       "response":{"status":status, "url":url}}})
+            active = final_loader
+            return {"loaderId":"new"}
+
+        guest.call = reply
+        guest.ui = lambda action: {"url":url, "address":"Москва", "guest":True}
+        with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", .02):
+            try:
+                guest.navigate(url, "glass")
+            except ObservationError:
+                assert not accepted, (requested_status, final_loader)
+            else:
+                assert accepted and guest.loader == final_loader
+
 def storefront(driver):
     # Serve only synthetic HTML inside a private browser; exercise the actual selection and rank parser.
     browser = driver.chromium.launch()
@@ -201,7 +233,7 @@ def storefront(driver):
         url = urlsplit(route.request.url)
         if url.path == "/search/exactmatch/ru/common/v18/search":
             route.fulfill(json={"products":[{"id":i} for i in range(101,141)]}); return
-        html = """<header><button class="menu--address"></button></header><dialog role="dialog">
+        html = """<header><button class="menu--address"></button><a>Войти</a></header><dialog role="dialog">
           <label><input type="radio" checked>Пункт выдачи</label><button id="point">Казань, улица Баумана, 12</button>
           <button id="confirm">Заберу отсюда</button></dialog><main></main><script>
           const addr=document.querySelector('header button'),d=document.querySelector('dialog');
@@ -217,26 +249,39 @@ def storefront(driver):
           </script>"""
         route.fulfill(content_type="text/html; charset=utf-8",body=html)
     page.route("**/*",respond)
-    prepare_guest(page,point)
-    obs = measure(page,point,"плёнка",[110,999],expected_dest="88")
+    # Drive the same CDP adapter as the server through the fixture browser.
+    cdp = page.context.new_cdp_session(page)
+    guest = GuestPage()
+    guest.call = lambda method, params=None: cdp.send(method, params or {})
+    guest.frame = guest.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+    guest.session = "fixture"
+    for method in ("Network.responseReceived", "Network.loadingFinished"):
+        cdp.on(method, lambda params, method=method: guest.event(
+            {"method":method, "sessionId":guest.session, "params":params}))
+    guest.call("Network.enable")
+    guest.navigate("https://www.wildberries.ru/")
+    guest.select(point)
+    obs = guest.measure(point,"плёнка",[110,999],"88")
     assert obs["ranks"] == {"110":10} and obs["depth"] == 40
     try:
-        measure(page,point,"плёнка",[110],expected_dest="77")
+        guest.measure(point,"плёнка",[110],"77")
         raise AssertionError("wrong delivery destination produced a ranking")
     except ObservationError as exc:
         assert "Регион" in str(exc)
     page.route("**/catalog/0/search.aspx?*", lambda r:r.fulfill(status=498, body="Restricted"))
-    try:
-        measure(page,point,"стекло",[110],expected_dest="88")
-        raise AssertionError("search document denial must stop the run")
-    except StorefrontUnavailable as exc:
-        assert "498" in str(exc) and "страницы поиска" in str(exc)
+    with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", .8):
+        try:
+            guest.measure(point,"стекло",[110],"88")
+            raise AssertionError("persistent search document denial must stop the run")
+        except StorefrontUnavailable as exc:
+            assert "498" in str(exc)
     assert address_key("Москва 1-я улица 2") != address_key("Москва 2-я улица 1")
     browser.close()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, sync_playwright() as driver:
+        document_identity()
         run_ui(driver, Path(directory))
         storefront(driver)
     print("Bidder UI, queue, cycle lock, pickup and weighted rankings OK")

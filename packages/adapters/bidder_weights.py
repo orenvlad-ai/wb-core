@@ -38,8 +38,6 @@ from zoneinfo import ZoneInfo
 
 TARGETS = (
     {"nm": 210183919, "campaign": 28158169, "name": "Clean"},
-    {"nm": 1235346302, "campaign": 40748140, "name": "No Frame"},
-    {"nm": 428854502, "campaign": 28241461, "name": "Matte"},
 )
 SCHEMA = "bidder_weights_v1"
 CLUSTERS_PATH = "/adv/v1/normquery/stats"
@@ -92,7 +90,7 @@ def _bounded_json(path: Path):
 
 
 def load_weights(root: Path, day: date) -> list[dict]:
-    """Return three independent cards; failed cards carry ``total=None,error``.
+    """Return the configured card; missing data carries ``total=None,error``.
 
     Complete rows have nm/campaign/name/total/clusters plus total_basis and
     period_start/period_end. A missing, corrupt, wrong-period, or identity-

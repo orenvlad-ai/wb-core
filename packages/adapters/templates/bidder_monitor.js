@@ -144,7 +144,7 @@
         }
         const end = run ? Date.parse(run.day + 'T12:00:00Z') : null;
         get('period').textContent = run ? 'Веса за ' + formatDate(end - 13*86400000) + ' – ' + formatDate(end) +
-          ' · цель ' + run.settings.coverage + '% · запуск ' + new Date(run.created*1000).toLocaleString('ru-RU') : '';
+          ' · цель ' + run.settings.coverage + '% · запуск ' + new Date(run.created*1000).toLocaleString('ru-RU') + (run.finished ? ' · ' + Math.round(run.finished - run.created) + ' с' : '') : '';
         get('status').textContent = run ? (run.message || labels[run.state]) + (busy() && run.total ? ' · ' + run.done + ' / ' + run.total : '') :
           online ? 'Готов к ручному запуску' : 'Исполнитель Bidder не подключён';
         controls(); table();

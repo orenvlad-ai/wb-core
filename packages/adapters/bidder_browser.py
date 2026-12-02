@@ -1,9 +1,13 @@
-"""Observe the ordinary Wildberries buyer storefront in an ephemeral guest Chromium context."""
+"""Measure a verified Wildberries search page in an isolated guest Chrome process."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import os
+import signal
+import subprocess
+import tempfile
 import re
 import ssl
 from pathlib import Path
@@ -22,6 +26,10 @@ class ObservationError(Exception):
     """Operator-safe description; never persist cookies, page text or raw URLs."""
 
 
+class PickupUnavailable(ObservationError):
+    """Guest setup failed for this pickup before any query could be measured."""
+
+
 class StorefrontUnavailable(ObservationError):
     """The storefront denied this browser, independent of the selected pickup."""
 
@@ -37,83 +45,12 @@ def address_key(text):
     return sorted(tokens), [part for part in tokens if any(c.isdigit() for c in part)]
 
 
-def header(page):
-    control = page.locator(ADDRESS).filter(visible=True)
-    control.first.wait_for()
-    return control.first
-
-
 def matches_address(text, point):
     # Guest headers may repeat the city as "Москва, г Москва, …".
     city = re.escape(point["city"]) if point.get("city") else ""
     if city:
         text = re.sub(rf"^({city}),?\s+г\.?\s+{city}\b", r"\1", text, flags=re.I)
     return address_key(text) == address_key(point["address"])
-
-
-def check_header(page, point):
-    if not matches_address(header(page).inner_text(), point):
-        raise ObservationError("WB не подтвердил адрес выбранного ПВЗ")
-
-
-def find_address_dialog_item(dialog, point, *, timeout=5):
-    # WB sometimes separates city, street and building with different punctuation.
-    # The complete normalized address must match before selecting the point.
-    limit = time.monotonic() + timeout
-    while time.monotonic() < limit:
-        texts = dialog.locator("span, label, li, button, div, p").evaluate_all("""els => els.filter(el =>
-          el.getClientRects().length && el.childElementCount === 0).map(el => el.textContent.trim())
-          .filter(t => t.length > 5 && t.length < 220)""")
-        for text in texts:
-            if matches_address(text, point):
-                item = dialog.get_by_text(text, exact=True).filter(visible=True)
-                if item.count() == 1:
-                    return item
-        time.sleep(.25)
-    return None
-
-
-def select_point(page, point):
-    address = header(page)
-    if matches_address(address.inner_text(), point):
-        return
-    address.click()
-    dialog = page.get_by_role("dialog").last
-    dialog.get_by_text("Пункт выдачи", exact=True).first.wait_for()
-    search_label = "Поиск мест и адресов"
-    search = dialog.get_by_role("textbox", name=search_label)
-    item = None if search.is_visible() else find_address_dialog_item(dialog, point, timeout=1)
-    if not item:
-        if not search.is_visible():
-            dialog.get_by_role("button", name="Добавить пункт выдачи или адрес").click()
-            dialog = page.get_by_role("dialog").last
-            search = dialog.get_by_role("textbox", name=search_label)
-        search.fill(point["address"])
-        dialog.get_by_role("button", name="Найти", exact=True).click()
-        item = find_address_dialog_item(dialog, point)
-    if not item:
-        raise ObservationError("WB не показал точный ПВЗ в гостевом выборе адреса")
-    item.click()
-    confirm = dialog.locator(".j-btn-select-poo").filter(visible=True)
-    if not confirm.count():
-        confirm = dialog.get_by_role("button", name=re.compile("Заберу отсюда|Выбрать пункт выдачи|Выбрать этот пункт", re.I))
-    confirm.click()
-    dialog.wait_for(state="hidden", timeout=8000)
-    check_access(page.reload(wait_until="domcontentloaded"), "проверке выбранного ПВЗ")
-    check_header(page, point)
-
-
-def check_pickup_mode(page, point):
-    check_header(page, point)
-    header(page).click()
-    dialog = page.get_by_role("dialog").last
-    radio = dialog.get_by_role("radio", name="Пункт выдачи", exact=True)
-    radio.wait_for()
-    if not radio.is_checked():
-        raise ObservationError("Для этого адреса WB не подтвердил доставку в пункт выдачи")
-    # A reload closes the chooser without confirming a change.
-    check_access(page.reload(wait_until="domcontentloaded"), "проверке выбранного ПВЗ")
-    check_header(page, point)
 
 
 def delivery_destination(point):
@@ -152,74 +89,233 @@ def catalog_destination(url, phrase):
     return dest[0] if len(dest) == 1 and re.fullmatch(r"-?\d+", dest[0]) else None
 
 
-def check_access(response, stage):
-    if response and response.status in (401, 403, 429, 498):
-        raise StorefrontUnavailable(f"WB ограничил гостевой доступ при {stage} (HTTP {response.status})")
+
+UI = Path(__file__).with_name("bidder_storefront.js").read_text(encoding="utf-8")
+SURFACE_SECONDS = 45
+PICKER_SECONDS = 65
 
 
-def measure(page, point, phrase, skus, *, expected_dest):
-    from playwright.sync_api import Error as PlaywrightError
-    try:
-        with page.expect_response(lambda response: catalog_destination(response.url, phrase) is not None,
-                                  timeout=16000) as pending:
-            check_access(page.goto(SEARCH + urlencode({"search": phrase}), wait_until="domcontentloaded"),
-                         "открытии страницы поиска")
-        response = pending.value
-        check_access(response, "получении списка товаров")
-        dest = catalog_destination(response.url, phrase)
-        if expected_dest and dest != expected_dest:
-            raise ObservationError("Регион выдачи WB не совпал с подтверждённым для ПВЗ")
-        if response.status != 200 or response.from_service_worker:
-            raise ObservationError("WB не отдал свежую поисковую выдачу")
-        payload = response.json()
-        products = payload.get("products")
-        if not isinstance(products, list):
-            raise ObservationError("Неизвестный формат каталога WB")
+class GuestPage:
+    """Read only the active guest tab. Associate catalog replies with its current navigation."""
+
+    def __init__(self):
+        self.session = self.frame = self.loader = self.phrase = ""
+        self.document_status = None
+        self.documents = {}
+        self.catalog = {}
+        self.finished = set()
+        self.pipe = None
+
+    def event(self, event):
+        if event.get("sessionId") != self.session or not self.session:
+            return
+        params = event.get("params", {})
+        method = event["method"]
+        rid = params.get("requestId")
+        if method == "Network.loadingFinished" and rid in self.catalog:
+            self.finished.add(rid)
+        if method != "Network.responseReceived" or params.get("frameId") != self.frame:
+            return
+        response = params["response"]
+        if params["type"] == "Document":
+            self.documents[params["loaderId"]] = (response["url"], int(response["status"]), time.monotonic_ns())
+        elif self.phrase:
+            dest = catalog_destination(response["url"], self.phrase)
+            if dest is not None:
+                self.catalog[rid] = (params["loaderId"], dest, int(response["status"]),
+                                     response.get("fromDiskCache") or response.get("fromServiceWorker") or response.get("fromPrefetchCache"))
+
+    def call(self, method, params=None):
+        return self.pipe.call(method, params or {}, session=self.session, timeout=25)
+
+    def ui(self, action, value=None):
+        expression = "(" + UI + ")(" + json.dumps(action) + "," + json.dumps(value) + ")"
+        reply = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        if reply.get("exceptionDetails"):
+            raise ObservationError("WB изменил интерфейс страницы")
+        return reply.get("result", {}).get("value")
+
+    def click(self, action, value=None):
+        coords = self.ui(action, value)
+        if not coords:
+            return False
+        for event in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", {"type": event, "x": coords[0], "y": coords[1],
+                                                  "button": "left", "clickCount": 1})
+        return True
+
+    def wait(self, predicate, message, timeout=None):
+        deadline = time.monotonic() + (SURFACE_SECONDS if timeout is None else timeout)
+        while time.monotonic() < deadline:
+            status = self.document_status
+            if status in (401, 403, 429):
+                raise StorefrontUnavailable(f"WB ограничил гостевой доступ (HTTP {status})")
+            result = predicate()
+            if result:
+                return result
+            time.sleep(.3)
+        if self.document_status == 498:
+            raise StorefrontUnavailable("WB ограничил гостевой доступ (HTTP 498)")
+        raise ObservationError(message)
+
+    def navigate(self, url, phrase=""):
+        previous = self.call("Page.getFrameTree")["frameTree"]["frame"]["loaderId"]
+        self.catalog.clear()
+        self.finished.clear()
+        self.documents.clear()
+        self.document_status = None
+        self.loader = ""
+        self.phrase = phrase
+        nav = self.call("Page.navigate", {"url": url})
+        requested = nav.get("loaderId")
+        if nav.get("errorText") or not requested:
+            raise ObservationError("WB не открыл новый документ поиска")
+
+        def same_url(candidate):
+            observed, expected = urlsplit(candidate), urlsplit(url)
+            return (observed.scheme, observed.netloc, observed.path, parse_qs(observed.query)) == (
+                expected.scheme, expected.netloc, expected.path, parse_qs(expected.query))
+
+        def ready():
+            # Events may precede the Page.navigate reply. Never adopt a previous document,
+            # even when its address and query are identical. WB can reload its own 498 page.
+            active = self.call("Page.getFrameTree")["frameTree"]["frame"]["loaderId"]
+            first = self.documents.get(requested)
+            current = self.documents.get(active)
+            if not first or not current:
+                return False
+            allowed_reload = (first[1] == 498 and same_url(first[0])
+                              and active != previous and current[2] > first[2])
+            if not same_url(current[0]) or (active != requested and not allowed_reload):
+                return False
+            self.document_status = current[1]
+            if self.document_status != 200:
+                return False
+            page = self.ui("page")
+            if not same_url(page["url"]) or not page["guest"] or not page["address"]:
+                return False
+            return active, page
+
+        self.loader, page = self.wait(ready, "WB не подтвердил гостевую страницу и адрес доставки")
+        return page
+
+    def select(self, point):
+        self.wait(lambda: self.click("address"), "WB не открыл выбор адреса")
+        self.wait(lambda: self.ui("page")["pickup"], "WB не подтвердил режим «Пункт выдачи»")
+        self.click("locate")
+        if self.click("field") or (self.click("add") and self.wait(lambda: self.click("field"), "WB не открыл поиск ПВЗ")):
+            self.call("Input.insertText", {"text": point["address"]})
+            self.wait(lambda: self.click("find"), "WB не показал поиск адреса")
+        def exact():
+            labels = [label for label in self.ui("addresses") if matches_address(label, point)]
+            return len(labels) == 1 and self.click("point", labels[0])
+        self.wait(exact, "WB не показал точный ПВЗ в списке", PICKER_SECONDS)
+        self.wait(lambda: self.click("confirm"), "WB не дал подтвердить выбранный ПВЗ")
+        self.wait(lambda: not self.ui("page")["dialog"], "WB не закрыл выбор ПВЗ после подтверждения")
+
+    def measure(self, point, phrase, skus, dest):
+        url = SEARCH + urlencode({"search": phrase})
+        page = self.navigate(url, phrase)
+        if not matches_address(page["address"], point):
+            raise ObservationError("Адрес ПВЗ изменился при открытии выдачи")
+        def catalog():
+            # The private CDP pipe delivers queued network events while reading a reply.
+            self.call("Page.getFrameTree")
+            for rid, (loader, region, status, cached) in self.catalog.items():
+                if loader != self.loader:
+                    continue
+                if status in (401, 403, 429, 498):
+                    raise StorefrontUnavailable(f"WB ограничил доступ к поисковой выдаче (HTTP {status})")
+                if region != dest:
+                    raise ObservationError("Регион выдачи WB не совпал с выбранным ПВЗ")
+                if status == 200 and not cached and rid in self.finished:
+                    return rid
+            return None
+        rid = self.wait(catalog, "WB не подтвердил свежий каталог по запросу")
+        raw = self.call("Network.getResponseBody", {"requestId": rid})
+        if raw.get("base64Encoded"):
+            raise ObservationError("Неизвестный формат ответа каталога WB")
+        products = json.loads(raw["body"])["products"]
         ids = [str(p["id"]) for p in products[:DEPTH]]
-        if len(ids) != DEPTH or len(set(ids)) != DEPTH:
-            raise ObservationError("WB не подтвердил первые 40 уникальных карточек")
-        page.get_by_role("heading", name=phrase, exact=True).wait_for()
-        page.get_by_role("button", name="По популярности", exact=True).wait_for()
-        page.wait_for_function("""expected => {
-          const cards = Array.from(document.querySelectorAll('article')).slice(0, expected.length);
-          return expected.length === cards.length && cards.every((card, i) =>
-            card.querySelector('a[href*="/catalog/"]')?.getAttribute('href')?.match(/\\/catalog\\/(\\d+)\\//)?.[1] === expected[i]);
-        }""", arg=ids, timeout=8000)
-        check_header(page, point)
-        return {"state": "ok", "dest": dest, "depth": len(ids),
-                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        if len(set(ids)) != DEPTH or not all(x.isdecimal() and int(x) > 0 for x in ids):
+            raise ObservationError("WB не подтвердил 40 уникальных карточек")
+        def matches():
+            active = self.call("Page.getFrameTree")["frameTree"]["frame"]["loaderId"]
+            if active != self.loader:
+                raise ObservationError("WB сменил страницу во время замера")
+            shown = self.ui("page")
+            return (shown["heading"].casefold() == phrase.casefold() and shown["popular"] and shown["guest"]
+                    and matches_address(shown["address"], point) and shown["ids"] == ids
+                    and parse_qs(urlsplit(shown["url"]).query).get("search") == [phrase] and shown)
+        verified = self.wait(matches, "WB не подтвердил порядок карточек на странице")
+        return {"state": "ok", "dest": dest, "confirmed_address": verified["address"], "depth": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "ranks": {str(nm): ids.index(str(nm)) + 1 for nm in skus if str(nm) in ids}}
-    except (PlaywrightError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise ObservationError("WB не подтвердил запрос, сортировку и первые 40 карточек") from exc
-
-
-def prepare_guest(page, point):
-    check_access(page.goto(HOME, wait_until="domcontentloaded"), "открытии главной страницы, до выбора ПВЗ")
-    select_point(page, point)
-    check_pickup_mode(page, point)
 
 
 @contextmanager
 def point_session(point):
-    """One anonymous browser per selected pickup; no login, disk profile or imported state."""
-    from playwright.sync_api import sync_playwright, Error as PlaywrightError
-    try:
-        dest = delivery_destination(point)
-        with sync_playwright() as driver:
-            browser = driver.chromium.launch()
-            try:
-                context = browser.new_context(
-                    locale="ru-RU", service_workers="block",
-                    geolocation={"latitude": point["lat"], "longitude": point["lon"]},
-                    permissions=["geolocation"], viewport={"width": 1500, "height": 900})
-                page = context.new_page()
-                page.set_default_timeout(9000)
-                page.set_default_navigation_timeout(15000)
-                # Routing disables the HTTP cache. Browser requests keep their original headers.
-                page.route("**/*", lambda route: route.continue_())
-                prepare_guest(page, point)
-                yield lambda phrase, skus: measure(page, point, phrase, skus, expected_dest=dest)
-            finally:
-                browser.close()
-    except (OSError, PlaywrightError) as exc:
-        raise ObservationError("Не удалось открыть или подтвердить гостевую выдачу WB") from exc
+    """Sandboxed system Chrome on its own display and profile, with a private debugging pipe."""
+    from apps.wb_buyer_chrome_auth import ChromePipe
+    from apps.wb_buyer_chrome_runtime import CHROME
+    chrome = Path(os.environ.get("BIDDER_CHROME", str(CHROME)))
+    if os.geteuid() == 0 or not chrome.is_file() or not os.environ.get("DISPLAY"):
+        raise ObservationError("Исполнителю Bidder нужен системный Chrome и графический экран")
+    dest = delivery_destination(point)
+    with tempfile.TemporaryDirectory(prefix="bidder-guest-") as tmp:
+        root = Path(tmp)
+        env = {k: os.environ[k] for k in ("PATH", "DISPLAY", "XAUTHORITY", "LANG") if k in os.environ}
+        env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CACHE_HOME=tmp)
+        page = GuestPage()
+        ipc = root / "ipc"
+        ipc.mkdir(mode=0o700)
+        pipe = ChromePipe(ipc, on_event=page.event)
+        page.pipe = pipe
+        browser = None
+        try:
+            # Chrome's local DevTools transport uses descriptors 3/4. No listener or login profile.
+            cmd = ["/bin/sh", "-c", 'exec 3<>"$1" 4<>"$2"; shift 2; exec "$@"',
+                   "bidder-chrome", str(pipe.input), str(pipe.output), str(chrome),
+                   "--user-data-dir=" + str(root / "profile"), "--no-first-run", "--remote-debugging-pipe",
+                   "--use-gl=angle", "--use-angle=swiftshader", "about:blank"]
+            browser = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            pipe.connect()
+            targets = pipe.call("Target.getTargets", timeout=20)["targetInfos"]
+            tab = next(t for t in targets if t["type"] == "page" and t["url"] == "about:blank")
+            page.session = pipe.call("Target.attachToTarget", {"targetId": tab["targetId"], "flatten": True})["sessionId"]
+            page.frame = page.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+            page.call("Network.enable")
+            page.call("Network.setCacheDisabled", {"cacheDisabled": True})
+            pipe.call("Browser.grantPermissions", {"origin": HOME.rstrip("/"), "permissions": ["geolocation"]})
+            page.call("Emulation.setGeolocationOverride", {"latitude": point["lat"], "longitude": point["lon"], "accuracy": 25})
+            prepared = False
+            def read(phrase, skus):
+                nonlocal prepared
+                try:
+                    if not prepared:
+                        try:
+                            page.navigate(SEARCH + urlencode({"search": phrase}), phrase)
+                            page.select(point)
+                        except StorefrontUnavailable:
+                            raise
+                        except ObservationError as exc:
+                            raise PickupUnavailable(str(exc)) from exc
+                        prepared = True
+                    return page.measure(point, phrase, skus, dest)
+                except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+                    raise ObservationError("Не удалось прочитать подтверждённую выдачу WB") from exc
+        except (StopIteration, ValueError, OSError, RuntimeError, KeyError) as exc:
+            raise ObservationError("Не удалось запустить гостевой Chrome Bidder") from exc
+        else:
+            yield read
+        finally:
+            if browser:
+                try:
+                    os.killpg(browser.pid, signal.SIGTERM)
+                    browser.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    os.killpg(browser.pid, signal.SIGKILL)
+                    browser.wait(timeout=5)
+                except ProcessLookupError:
+                    browser.wait(timeout=5)
+            pipe.close()

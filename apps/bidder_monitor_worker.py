@@ -12,7 +12,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from packages.adapters.bidder_browser import ObservationError, StorefrontUnavailable, point_session
+from packages.adapters.bidder_browser import ObservationError, PickupUnavailable, StorefrontUnavailable, point_session
 from packages.adapters.bidder_weights import load_weights
 from packages.application.bidder_monitor import BidderError, MonitorStore, plan, summarize
 
@@ -66,7 +66,7 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
                     try:
                         unit["observations"][phrase] = read(phrase, skus)
                         failures = 0
-                    except StorefrontUnavailable:
+                    except (PickupUnavailable, StorefrontUnavailable):
                         raise
                     except ObservationError as exc:
                         unit["observations"][phrase] = {"state": "error", "error": str(exc)}
