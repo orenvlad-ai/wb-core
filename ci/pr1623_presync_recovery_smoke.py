@@ -348,6 +348,19 @@ class Pr1635StorageRefusalTests(Pr1626StorageRefusalTests):
                 r._prove_failed_stage(failure_log(source), gate, 'job', release_run_id=target)
 
 
+class Pr1665StorageRefusalTests(Pr1635StorageRefusalTests):
+    RUN = 46873618315
+    PR = 1665
+
+    def test_immutable_backup_refusal_before_sync(self):
+        case = c._profile(self.RUN)
+        self.assertEqual(case['ROLE'], 'backup')
+        self.assertNotIn('SOURCE_CHANGES', case)
+        with self.assertRaises(r.RecoveryError):
+            c.prove_failure(failure_log(self.RUN).replace(b'line 1209', b'line 1208'),
+                            case['PROFILE']['gate_run_id'], 'job', release_run_id=self.RUN)
+
+
 class Pr1656StorageRefusalTests(Pr1626StorageRefusalTests):
     RUN = 46611740739
     PR = 1656

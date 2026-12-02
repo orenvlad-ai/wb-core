@@ -77,7 +77,7 @@ class AdmissionTests(unittest.TestCase):
                   for index, clock in enumerate(times)]}
         (self.root / "sheet_vitrina_v1_auto_refresh_schedules.json").write_text(json.dumps(value))
 
-    def invoke(self, moment, *, selected=True, reader=None, constructor=None, publisher=None):
+    def invoke(self, moment, *, selected=True, reader=None, constructor=None, publisher=None, roster=None):
         class Clock(datetime):
             @classmethod
             def now(cls, tz=None):
@@ -94,7 +94,7 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(collector, "datetime", Clock), patch.object(collector, "selected", return_value=selected), \
                 patch.object(collector, "_read_env_file", return_value={}), \
                 patch.object(collector, "RegistryUploadDbBackedRuntime", side_effect=constructor or construct), \
-                patch.object(collector, "_requested_ids", return_value=[1]), \
+                patch.object(collector, "_requested_ids", return_value=roster if roster is not None else [1]), \
                 patch.object(collector, "collect_once", side_effect=collect), \
                 patch.object(collector, "publish_once", side_effect=publisher or AssertionError("selected cycle legacy POST")), \
                 patch.object(collector, "_build_web_auth_cookie", side_effect=AssertionError("selected cycle auth")) if selected else patch.object(collector, "_build_web_auth_cookie", return_value="cookie"), \
@@ -137,6 +137,15 @@ class AdmissionTests(unittest.TestCase):
         with patch.object(collector, "selected", return_value=True):
             self.assertEqual(collector._recent_configured_slot(self.root, datetime(2026, 11, 9, 19, 50, tzinfo=timezone.utc)),
                              ("slot-1", "2026-11-09T19:45:00+00:00"))
+
+    def test_selected_yields_last_tick_to_next_cycle_including_midnight(self):
+        self.schedules("23:00", "02:00")
+        due = datetime(2026, 11, 9, 21, tzinfo=timezone.utc)
+        with patch.object(collector, "selected", return_value=True):
+            self.assertIsNotNone(collector._recent_configured_slot(self.root, due - timedelta(seconds=600)))
+            self.assertIsNone(collector._recent_configured_slot(self.root, due - timedelta(seconds=599)))
+        code, lines = self.invoke(due - timedelta(seconds=599), constructor=lambda _: self.fail("near-cycle writer"))
+        self.assertEqual((code, lines), (0, [{"status": "no_recent_configured_slot"}]))
 
     def test_legacy_45min_window_is_unchanged(self):
         self.schedules("23:00")
@@ -276,6 +285,31 @@ class AdmissionTests(unittest.TestCase):
         result, payload = self.invoke(datetime(2026, 11, 9, 18, 10, tzinfo=timezone.utc), selected=False, publisher=publish)
         self.assertEqual(result, 0)
         self.assertEqual(payload[1]["publication_status"], "completed")
+
+    def test_legacy_continuations_publish_each_recorded_batch_once(self):
+        self.schedules("23:00")
+        start = datetime(2026, 11, 9, 18, 10, tzinfo=timezone.utc)
+        roster = list(range(1, 42))
+        published = []
+        real_publish = collector.publish_once
+        def publish(runtime, **kwargs):
+            def post(*args, **options):
+                published.append(kwargs["run_id"])
+                return {"status": "completed"}
+            return real_publish(runtime, post_json=post, **kwargs)
+        def reader(ids):
+            return [{"nm_id": nm, "measured_at": start.isoformat(), "reason": "authenticated_price_unavailable"}
+                    for nm in ids]
+
+        for minutes in (0, 10, 10):
+            result, lines = self.invoke(start + timedelta(minutes=minutes), selected=False, roster=roster,
+                                        reader=reader, publisher=publish)
+            self.assertEqual(result, 0)
+            if len(lines) > 1:
+                self.assertEqual(lines[1]["publication_status"], "completed")
+                self.assertEqual(lines[1]["run_id"], lines[0]["run_id"])
+        self.assertEqual(len(set(published)), 2)
+        self.assertEqual(len(published), 2)
 
     def test_raw_runner_cli_requires_parent_lock_proof(self):
         result = subprocess.run([sys.executable, str(ROOT / "apps/wb_buyer_chrome_price.py"), "read", "--nm-id", "1"],

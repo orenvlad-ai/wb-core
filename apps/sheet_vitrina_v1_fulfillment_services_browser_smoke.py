@@ -25,6 +25,7 @@ from apps.sheet_vitrina_v1_fulfillment_services_smoke import (  # noqa: E402
     _valid_row,
     _wb_supply_row,
 )
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium  # noqa: E402
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_FULFILLMENT_SERVICES_UPLOADS_PATH,
     DEFAULT_SHEET_OPERATOR_UI_PATH,
@@ -71,7 +72,7 @@ def main() -> None:
         try:
             base_url = f"http://127.0.0.1:{cfg.port}"
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch()
+                browser = _launch_chromium(playwright)
                 page = browser.new_page(viewport={"width": 1440, "height": 1000}, accept_downloads=True)
                 page.goto(f"{base_url}{DEFAULT_SHEET_WEB_VITRINA_UI_PATH}", wait_until="domcontentloaded")
                 page.locator("[data-unified-tab-button='factory-order']").click()
@@ -143,6 +144,7 @@ def main() -> None:
                     if pdf_status != 200 or expected not in pdf_text:
                         raise AssertionError(f"PDF validation text missing {expected!r}: {pdf_text!r}")
 
+                page.get_by_role("dialog", name="Принято").get_by_role("button", name="Закрыть", exact=True).click()
                 operator_frame.get_by_role("button", name="Wildberries", exact=True).click()
                 expect(operator_frame.locator("#wbSuppliesTitle")).to_contain_text("Все поставки", timeout=10000)
                 operator_frame.locator("#wbSuppliesSizeFilterSelect").select_option("all")
@@ -194,6 +196,7 @@ def main() -> None:
                 )
                 if pdf_after_delete_status != 404:
                     raise AssertionError(f"deleted upload PDF must be unavailable, got HTTP {pdf_after_delete_status}")
+                page.get_by_role("dialog", name="Принято").get_by_role("button", name="Закрыть", exact=True).click()
                 operator_frame.get_by_role("button", name="Wildberries", exact=True).click()
                 operator_frame.locator("#wbSuppliesSizeFilterSelect").select_option("all")
                 operator_frame.locator("#wbSuppliesSearchInput").fill(fixture_supply_id)
