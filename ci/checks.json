@@ -98,6 +98,7 @@
     },
     "playwright_chromium": {
       "scripts": [
+        "apps/bidder_monitor_smoke.py",
         "apps/sheet_vitrina_v1_fulfillment_services_browser_smoke.py",
         "apps/sheet_vitrina_v1_wb_supplies_browser_smoke.py",
         "apps/fulfillment_payment_proof_browser_smoke.py",
@@ -199,6 +200,18 @@
     }
   },
   "groups": {
+    "bidder_monitor": {
+      "patterns": [
+        "apps/bidder_monitor_*.py",
+        "packages/application/bidder_monitor.py",
+        "packages/adapters/bidder_browser.py",
+        "packages/adapters/bidder_http.py",
+        "packages/adapters/bidder_storefront.js",
+        "packages/adapters/templates/bidder_monitor.*",
+        "packages/domain/bidder_pickups.json"
+      ],
+      "commands": [["python3", "apps/bidder_monitor_smoke.py"]]
+    },
     "fbs_forward_recovery": {
       "patterns": ["packages/application/ff_pool_fbs_forward_recovery.py"],
       "commands": [["python3", "apps/ff_pool_fbs_forward_recovery_smoke.py"]],
