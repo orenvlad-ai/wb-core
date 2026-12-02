@@ -409,8 +409,13 @@ conn.close()
                 self.cleaner_commit(runtime)
             return result
         with patch.object(LiveNativeAdapter, 'capture', new=capture), \
-                self.assertRaisesRegex(HistoryDelegationError, 'history_source_changed_during_readback'):
+                self.assertRaisesRegex(HistoryDelegationError, 'history_source_changed_during_readback') as refused:
             child.execute(cap)
+        from packages.application.owned_history_worker_capability import history_child_failure
+        failure = history_child_failure(refused.exception, mode='verify')
+        if sys.platform == 'linux':
+            self.assertEqual(failure.get('verify_conflict'), 'existing_operational_file_modified')
+        self.assertNotIn('verify_conflict', history_child_failure(refused.exception, mode='portion'))
         self.assertEqual(calls, [cap['anchor']['vector']] * 2)
         # A genuine verified result cannot be consumed after even an unrelated
         # subsequent write. The parent keeps its existing no-database guard.
@@ -477,13 +482,17 @@ class HistorySourceWatchTests(unittest.TestCase):
             with self.subTest(auxiliary=auxiliary), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory); db = root / 'operational.sqlite3'; db.write_bytes(b'initial')
                 with closing(HistorySourceWatch(root, db)) as watch, patch.object(procedure_journal, 'event') as logged:
+                    from packages.application.owned_history_native_ack import source_stamp
+                    from packages.application.owned_history_worker_capability import OperationalReadbackConflict
                     watch.arm()
+                    before = source_stamp(root, db)
                     db.write_bytes(b'unrelated')
                     if auxiliary:
                         path = root / '.auto-updates-policy.json'
                         path.write_text('{}'); path.unlink()
-                    with self.assertRaises(HistoryDelegationError):
-                        watch.check()
+                    with self.assertRaises(HistoryDelegationError) as refused:
+                        watch.verify_final_stamp(before, source_stamp(root, db))
+                    self.assertEqual(isinstance(refused.exception, OperationalReadbackConflict), not auxiliary)
                     self.assertEqual(watch.operational_revalidation_allowed, not auxiliary)
                     call = logged.call_args
                     self.assertEqual(call.args, ('history','source_watch_refused','failed'))
