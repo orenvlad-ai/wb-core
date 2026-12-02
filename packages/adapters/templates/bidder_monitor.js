@@ -30,6 +30,10 @@
       }
       function controls() {
         get('count').textContent = selected.size;
+        const all = get('all');
+        all.disabled = !points.length;
+        all.checked = !!points.length && selected.size === points.length;
+        all.indeterminate = selected.size > 0 && selected.size < points.length;
         get('start').disabled = submitting || busy() || !online || !selected.size || !get('coverage').checkValidity();
         const progress = get('progress');
         progress.hidden = !busy();
@@ -178,6 +182,11 @@
           submitting=false; controls();
           if (token===generation && !panel.hidden) timer=setTimeout(()=>refresh(token),1800);
         }
+      };
+      get('all').onchange = event => {
+        touched = true;
+        selected = new Set(event.target.checked ? points.map(p => p.key) : []);
+        options(); controls(); table();
       };
       get('coverage').oninput = () => {touched=true;controls();};
       document.addEventListener('visibilitychange', () => {

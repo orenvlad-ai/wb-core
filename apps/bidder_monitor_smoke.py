@@ -61,7 +61,9 @@ def run_ui(driver, folder):
         expect(start).to_be_visible()
         page.locator(".bidder-points summary").click()
         options = page.locator(".bidder-options input")
+        select_all = page.get_by_role("checkbox", name="Выбрать все ПВЗ")
         expect(options).to_have_count(12)
+        expect(select_all).to_have_js_property("indeterminate", True)
         expect(page.locator(".bidder-options legend")).to_have_text([
             "Центральный", "Северо-Западный", "Приволжский", "Уральский",
             "Южный и Северо-Кавказский", "Дальневосточный и Сибирский"])
@@ -104,6 +106,37 @@ def run_ui(driver, folder):
         expect(page.locator("[data-bidder]")).to_be_hidden()
         page.get_by_role("button",name="Bidder",exact=True).click()
         expect(page.locator("[data-bidder]")).to_be_visible()
+        page.locator(".bidder-points summary").click()
+        select_all.check()
+        expect(page.locator(".bidder-options input:checked")).to_have_count(len(points))
+        select_all.uncheck()
+        expect(page.locator(".bidder-options input:checked")).to_have_count(0)
+        expect(start).to_be_disabled()
+        options.first.check()
+        for chosen in ([points[0]], points):
+            if len(chosen) > 1:
+                select_all.check()
+            expected_keys = {p["key"] for p in chosen}
+            expect(page.locator("[data-bidder-count]")).to_have_text(str(len(chosen)))
+            calls.clear()
+            start.click()
+            expect(page.locator("[data-bidder-progress]")).to_be_visible()
+            job = store.claim()
+            assert job and {p["key"] for p in job["settings"]["pickups"]} == expected_keys
+            perform(store, job, weights=weights, session=fixture_session)
+            expect(page.locator("[data-bidder-status]")).to_have_text("Замер завершён",timeout=9000)
+            assert Counter(calls) == Counter((key, phrase) for key in expected_keys for phrase in ("стекло", "плёнка"))
+        page.reload(wait_until="domcontentloaded")
+        page.locator(".bidder-points summary").click()
+        expect(select_all).to_be_checked()
+        expect(page.locator(".bidder-options input:checked")).to_have_count(12)
+        expect(region_header).to_have_count(6)
+        expect(page.locator("[data-bidder-table] thead tr").nth(1).locator("small")).to_have_count(12)
+        page.get_by_role("button", name="Clean").click()
+        expect(page.locator(".bidder-detail thead tr").nth(1).locator("small")).to_have_count(12)
+        options.last.uncheck()
+        expect(select_all).to_have_js_property("indeterminate", True)
+        expect(page.locator("[data-bidder-count]")).to_have_text("11")
         # Open a retained run made before the WB report groups replaced eight districts.
         archived = dict(points[0], key="yufo_rostov_gorkogo_242", short="Горького", city="Ростов-на-Дону")
         old_settings = {"pickups":[archived], "coverage":90}
