@@ -3,11 +3,13 @@ from copy import deepcopy
 from datetime import date, timedelta
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from packages.adapters.bidder_weights import (
     CLUSTERS_PATH, POSITIONS_PATH, FLAT_PATH, TARGETS, WeightsError,
     build_weights, collect, load_weights, save_observations,
