@@ -18,7 +18,7 @@ from apps.search_cluster_cleaner_web_fixture import PASSWORD, running_fixture
 from packages.adapters import bidder_http
 from packages.adapters.bidder_browser import GuestPage, ObservationError, StorefrontUnavailable, address_key, matches_address
 from packages.adapters.bidder_weights import TARGETS
-from packages.application.bidder_monitor import BidderError, MonitorStore, pickups
+from packages.application.bidder_monitor import BidderError, DEPTH, MonitorStore, pickups
 from packages.application.business_data_cycle_dispatch import _launcher_lock
 from packages.contracts.wb_regional_supply import DISTRICT_KEYS
 
@@ -43,7 +43,7 @@ def run_ui(driver, folder):
             calls.append((point["key"], phrase))
             rank = 4 if point["key"] in {points[0]["key"], "yufo_rostov_krasnoarmeyskaya_87"} else 10
             return {"state": "ok", "ranks": {str(skus[0]): rank + (2 if phrase == "плёнка" else 0)},
-                    "at": "2026-12-02T10:00:00+00:00", "depth": 40, "dest": "1"}
+                    "at": "2026-12-02T10:00:00+00:00", "depth": DEPTH, "dest": "1"}
         yield read
 
     with running_fixture() as f, patch.dict("os.environ", {"BIDDER_STATE_DIR": str(folder)}):
@@ -176,7 +176,7 @@ def run_ui(driver, folder):
         def read(phrase, skus):
             if phrase == "плёнка":
                 raise Crash
-            return {"state":"ok","ranks":{str(skus[0]):7},"depth":40,"dest":"1","at":"2026-12-02T10:00:00Z"}
+            return {"state":"ok","ranks":{str(skus[0]):7},"depth":DEPTH,"dest":"1","at":"2026-12-02T10:00:00Z"}
         yield read
     # 90% selects the second phrase and simulates a hard stop before a point is complete.
     try:
@@ -232,7 +232,8 @@ def storefront(driver):
     def respond(route):
         url = urlsplit(route.request.url)
         if url.path == "/search/exactmatch/ru/common/v18/search":
-            route.fulfill(json={"products":[{"id":i} for i in range(101,141)]}); return
+            limit = 190 if parse_qs(url.query).get("query") == ["короткий ответ"] else 201
+            route.fulfill(json={"products":[{"id":i} for i in range(101,limit)]}); return
         html = """<header><button class="menu--address"></button><a>Войти</a></header><dialog role="dialog">
           <label><input type="radio" checked>Пункт выдачи</label><button id="point">Казань, улица Баумана, 12</button>
           <button id="confirm">Заберу отсюда</button></dialog><main></main><script>
@@ -244,8 +245,23 @@ def storefront(driver):
           if(phrase){document.querySelector('main').innerHTML='<h1></h1><button>По популярности</button>';
             document.querySelector('h1').textContent=phrase;
             fetch('/search/exactmatch/ru/common/v18/search?resultset=catalog&sort=popular&dest=88&query='+encodeURIComponent(phrase))
-              .then(r=>r.json()).then(x=>x.products.forEach(p=>{const el=document.createElement('article');
-                el.innerHTML='<a href="/catalog/'+p.id+'/detail.aspx">товар</a>';document.querySelector('main').append(el)}))}
+              .then(r=>r.json()).then(x=>{
+                let drawn = 0;
+                function batch(){
+                  for(const p of x.products.slice(drawn, drawn+40)){
+                    const el=document.createElement('article');
+                    const id=phrase==='перестановка' && p.id===199 ? 999 : p.id;
+                    el.style.height='52px';
+                    el.innerHTML='<a href="/catalog/'+id+'/detail.aspx">товар</a>';
+                    document.querySelector('main').append(el);
+                    drawn++;
+                  }
+                }
+                batch();
+                addEventListener('scroll',()=>{
+                  if(scrollY+innerHeight>=document.documentElement.scrollHeight-500)batch();
+                });
+              });}
           </script>"""
         route.fulfill(content_type="text/html; charset=utf-8",body=html)
     page.route("**/*",respond)
@@ -261,8 +277,15 @@ def storefront(driver):
     guest.call("Network.enable")
     guest.navigate("https://www.wildberries.ru/")
     guest.select(point)
-    obs = guest.measure(point,"плёнка",[110,999],"88")
-    assert obs["ranks"] == {"110":10} and obs["depth"] == 40
+    obs = guest.measure(point,"плёнка",[110,155,200,999],"88")
+    assert obs["ranks"] == {"110":10,"155":55,"200":100} and obs["depth"] == 100
+    for phrase in ("перестановка", "короткий ответ"):
+        with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", 2):
+            try:
+                guest.measure(point,phrase,[999],"88")
+                raise AssertionError("unfinished or mismatched top-100 produced a position")
+            except ObservationError as exc:
+                assert "карточек" in str(exc)
     try:
         guest.measure(point,"плёнка",[110],"77")
         raise AssertionError("wrong delivery destination produced a ranking")

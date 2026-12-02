@@ -130,6 +130,8 @@ class GuestPage:
         return self.pipe.call(method, params or {}, session=self.session, timeout=25)
 
     def ui(self, action, value=None):
+        if action == "page":
+            value = DEPTH
         expression = "(" + UI + ")(" + json.dumps(action) + "," + json.dumps(value) + ")"
         reply = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
         if reply.get("exceptionDetails"):
@@ -239,15 +241,27 @@ class GuestPage:
         products = json.loads(raw["body"])["products"]
         ids = [str(p["id"]) for p in products[:DEPTH]]
         if len(set(ids)) != DEPTH or not all(x.isdecimal() and int(x) > 0 for x in ids):
-            raise ObservationError("WB не подтвердил 40 уникальных карточек")
+            raise ObservationError(f"WB не подтвердил {DEPTH} уникальных карточек")
+        revealed = 0
+
         def matches():
+            nonlocal revealed
             active = self.call("Page.getFrameTree")["frameTree"]["frame"]["loaderId"]
             if active != self.loader:
                 raise ObservationError("WB сменил страницу во время замера")
             shown = self.ui("page")
-            return (shown["heading"].casefold() == phrase.casefold() and shown["popular"] and shown["guest"]
-                    and matches_address(shown["address"], point) and shown["ids"] == ids
-                    and parse_qs(urlsplit(shown["url"]).query).get("search") == [phrase] and shown)
+            if (shown["heading"].casefold() != phrase.casefold() or not shown["popular"] or not shown["guest"]
+                    or not matches_address(shown["address"], point)
+                    or parse_qs(urlsplit(shown["url"]).query).get("search") != [phrase]):
+                return False
+            visible = shown["ids"]
+            if visible == ids:
+                return shown
+            # WB renders the first page in batches. Scroll only past a confirmed prefix.
+            if revealed < len(visible) < DEPTH and visible == ids[:len(visible)]:
+                self.ui("revealMore", len(visible))
+                revealed = len(visible)
+            return False
         verified = self.wait(matches, "WB не подтвердил порядок карточек на странице")
         return {"state": "ok", "dest": dest, "confirmed_address": verified["address"], "depth": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "ranks": {str(nm): ids.index(str(nm)) + 1 for nm in skus if str(nm) in ids}}

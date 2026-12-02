@@ -15,7 +15,7 @@ from packages.contracts.wb_regional_supply import DISTRICT_LABELS_RU, DISTRICT_S
 
 
 PICKUPS_FILE = Path(__file__).resolve().parents[1] / "domain" / "bidder_pickups.json"
-DEPTH = 40
+DEPTH = 100
 LIVE_SECONDS = 100
 
 

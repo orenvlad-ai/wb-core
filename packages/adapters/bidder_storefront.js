@@ -9,11 +9,17 @@
   const radio = all(dialog, 'input[type=radio]').find(el =>
     el.value === 'self' || text(el.closest('label')) === 'Пункт выдачи');
   const guest = !!byText(document, 'header a,header button,nav a', /^войти( в профиль)?$/i);
+  if (action === 'revealMore') {
+    const cards = all(document, 'article');
+    const anchor = cards[Math.max(0, Math.min(value, cards.length) - 3)];
+    if (anchor) anchor.scrollIntoView({block:'center'});
+    return !!anchor;
+  }
   if (action === 'page') {
     return {url:location.href, guest, address:text(header), dialog:!!dialog, pickup:!!radio?.checked,
       heading:text(all(document, 'h1')[0]),
       popular:!!byText(document, 'button', /^По популярности$/),
-      ids:all(document, 'article').slice(0, 40).map(card =>
+      ids:all(document, 'article').slice(0, value).map(card =>
         card.querySelector('a[href*="/catalog/"]')?.getAttribute('href')?.match(/\/catalog\/(\d+)\//)?.[1] || '')};
   }
   const items = all(dialog, '.address-item__name-text').length
