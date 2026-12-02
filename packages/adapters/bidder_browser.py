@@ -247,10 +247,11 @@ class GuestPage:
         required = max(ranks.values()) if ranks and len(ranks) == len(skus) else DEPTH
         if len(ids) < required:
             raise ObservationError(f"WB вернул меньше {DEPTH} карточек для проверки границы выдачи")
-        revealed = 0
+        last_anchor = attempts = matched_count = 0
+        last_scroll = 0.0
 
         def matches():
-            nonlocal revealed
+            nonlocal last_anchor, last_scroll, attempts, matched_count
             active = self.call("Page.getFrameTree")["frameTree"]["frame"]["loaderId"]
             if active != self.loader:
                 raise ObservationError("WB сменил страницу во время замера")
@@ -260,14 +261,28 @@ class GuestPage:
                     or parse_qs(urlsplit(shown["url"]).query).get("search") != [phrase]):
                 return False
             visible = shown["ids"]
-            if len(visible) >= required and visible[:required] == ids[:required]:
+            rendered_count = len(visible)
+            matched_count = next((i for i, (left, right) in enumerate(zip(visible, ids)) if left != right),
+                                 min(rendered_count, len(ids)))
+            if matched_count >= required:
                 return shown
-            # WB renders the first page in batches. Scroll only past a confirmed prefix.
-            if revealed < len(visible) < DEPTH and visible == ids[:len(visible)]:
-                self.ui("revealMore", len(visible))
-                revealed = len(visible)
+            if rendered_count and matched_count == rendered_count < required:
+                if rendered_count != last_anchor:
+                    last_anchor, attempts = rendered_count, 0
+                # On a fresh page the first rows may precede WB's infinite-scroll listener.
+                now = time.monotonic()
+                if attempts == 0 or (attempts < 3 and now - last_scroll >= 3):
+                    offset = (3, min(20, max(3, rendered_count // 2)), 1)[attempts]
+                    self.ui("revealMore", max(0, rendered_count - offset))
+                    attempts += 1
+                    last_scroll = now
             return False
-        verified = self.wait(matches, "WB не подтвердил порядок карточек на странице")
+        try:
+            verified = self.wait(matches, "WB не подтвердил порядок карточек на странице")
+        except StorefrontUnavailable:
+            raise
+        except ObservationError as exc:
+            raise ObservationError(f"{exc}. Сверено {matched_count} из {required}") from exc
         return {"state": "ok", "dest": dest, "confirmed_address": verified["address"], "depth": required, "limit": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "ranks": ranks}
 

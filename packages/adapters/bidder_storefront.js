@@ -11,7 +11,7 @@
   const guest = !!byText(document, 'header a,header button,nav a', /^войти( в профиль)?$/i);
   if (action === 'revealMore') {
     const cards = all(document, 'article');
-    const anchor = cards[Math.max(0, Math.min(value, cards.length) - 3)];
+    const anchor = cards[Math.min(value, cards.length - 1)];
     if (anchor) anchor.scrollIntoView({block:'center'});
     return !!anchor;
   }

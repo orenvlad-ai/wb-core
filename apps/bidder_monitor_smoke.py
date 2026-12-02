@@ -246,7 +246,7 @@ def storefront(driver):
             document.querySelector('h1').textContent=phrase;
             fetch('/search/exactmatch/ru/common/v18/search?resultset=catalog&sort=popular&dest=88&query='+encodeURIComponent(phrase))
               .then(r=>r.json()).then(x=>{
-                let drawn = 0;
+                let drawn = 0, warmup = phrase === "поздняя отрисовка";
                 function batch(){
                   for(const p of x.products.slice(drawn, drawn+40)){
                     const el=document.createElement('article');
@@ -259,6 +259,7 @@ def storefront(driver):
                 }
                 batch();
                 addEventListener('scroll',()=>{
+                  if(warmup){warmup=false;return;}
                   if(scrollY+innerHeight>=document.documentElement.scrollHeight-500)batch();
                 });
               });}
@@ -279,6 +280,8 @@ def storefront(driver):
     guest.select(point)
     obs = guest.measure(point,"плёнка",[110,155,200,999],"88")
     assert obs["ranks"] == {"110":10,"155":55,"200":100} and obs["depth"] == 100
+    late = guest.measure(point,"поздняя отрисовка",[200],"88")
+    assert late["ranks"] == {"200":100} and late["depth"] == 100
     top = guest.measure(point,"перестановка",[110],"88")
     assert top["ranks"] == {"110":10} and top["depth"] == 10 and top["limit"] == 100
     short = guest.measure(point,"короткий ответ",[155],"88")
