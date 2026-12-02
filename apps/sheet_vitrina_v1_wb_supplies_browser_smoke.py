@@ -160,9 +160,29 @@ def main() -> None:
 
                 const_first_row_before = operator_frame.locator("#wbSuppliesTableBody tr").first
                 expect(const_first_row_before).to_contain_text("1003")
+
+                def with_late_fee(route):
+                    response = route.fetch()
+                    payload = response.json()
+                    target = next(row for row in payload["rows"] if row["wb_supply_id"] == "39265492")
+                    target["late_fulfillment_fees"] = [{
+                        "status": "posted", "amount": 31500, "posted": 31500, "posted_skus": 2,
+                        "posted_at": "2026-07-06T12:00:00Z", "invoice": "123", "payment_number": "7",
+                        "payment_date": "2026-07-05",
+                    }]
+                    route.fulfill(response=response, json=payload)
+
+                page.route(re.compile(r"/supply/wb-supplies\?"), with_late_fee, times=1)
                 operator_frame.locator("#wbSuppliesSupplyDateSortButton").click()
                 expect(operator_frame.locator("#wbSuppliesSupplyDateSortArrow")).to_contain_text("↑", timeout=10000)
                 expect(operator_frame.locator("#wbSuppliesTableBody tr").first).to_contain_text("39265492", timeout=10000)
+                fee = operator_frame.locator("tr[data-wb-supply-id='39265492'] .wb-late-fee")
+                expect(fee.locator("summary")).to_contain_text("✓ 31 500,00 ₽")
+                expect(fee.locator("summary")).to_contain_text("≈ 4,21 ₽/шт")
+                fee.locator("summary").click()
+                expect(fee).to_contain_text("Платёж № 7")
+                expect(fee).to_contain_text("7 483 шт. (принято)")
+                expect(operator_frame.locator("#wbSuppliesDetailPanel")).to_be_hidden()
                 operator_frame.locator("#wbSuppliesSupplyDateSortButton").click()
                 expect(operator_frame.locator("#wbSuppliesSupplyDateSortArrow")).to_contain_text("↓", timeout=10000)
                 expect(operator_frame.locator("#wbSuppliesTableBody tr").first).to_contain_text("1003", timeout=10000)

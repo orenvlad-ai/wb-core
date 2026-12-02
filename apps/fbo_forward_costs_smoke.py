@@ -12,6 +12,7 @@ from packages.application import fbo_forward_costs as f
 from packages.application.warehouse_functional import WarehouseLine, _supply_downstream_component_index, reconcile_discrepancies, roll_periodic_wac
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime, _connect
 from packages.application.fulfillment_services import FulfillmentServicesBlock
+from packages.application.wb_supplies import WbSuppliesBlock
 from apps.sheet_vitrina_v1_fulfillment_services_smoke import _wb_supply_row,_build_workbook,_valid_row,_storage_row
 
 NOW='2026-11-09T10:00:00Z'
@@ -35,6 +36,12 @@ def snapshot():
             'items':[{'nm_id':1,'quantity':'30','in_way_to_client':'7','in_way_from_client':'3'},
                      {'nm_id':2,'quantity':'0','in_way_to_client':'0','in_way_from_client':'0'}]}
 
+
+def supply_display(rt, block):
+    supplies = WbSuppliesBlock(runtime=rt)
+    supplies.fulfillment_overlay_provider = block.approved_overlay_by_supply
+    return {row['wb_supply_id']: row for row in supplies.list_supplies({'size_filter': 'all'})['rows']}
+
 def test_late_invoice():
     with TemporaryDirectory() as raw:
         rt=RegistryUploadDbBackedRuntime(runtime_dir=Path(raw))
@@ -56,6 +63,11 @@ def test_late_invoice():
         late=block.upload_xlsx(_build_workbook([_valid_row('1001'),_storage_row()]))
         upload_id=late['upload']['upload_id']
         assert block.approved_overlay_by_supply()==baseline,'late invoice must not enter old accepted layer'
+        row = supply_display(rt, block)['1001']
+        fee, = row['late_fulfillment_fees']
+        assert fee['status'] == 'pending' and fee['amount'] == 2100 and not fee['payment_number']
+        assert row['fulfillment_amount_with_vat_total'] == baseline['1001']['amount_with_vat_total']
+        assert row['fulfillment_per_unit_denominator'] == 80
         with _connect(rt.db_path) as conn:
             effects=state(conn)['effects']
             assert sorted(D(r['amount_rub']) for r in effects)==[D(840),D(1260)],effects
@@ -91,7 +103,10 @@ def test_late_invoice():
             future=snapshot();future['items'][1]['quantity']='10'
             future_lines=valued+[WarehouseLine('wb',2,D(10),D(1000),D(10),'confirmed',{})]
             assert f.apply_pending(future_lines,state(conn),snapshot=future,posted_at=NOW)==(future_lines,[])
+        fee, = supply_display(rt, block)['1001']['late_fulfillment_fees']
+        assert fee['status'] == 'partial' and fee['posted'] == 1260 and fee['amount'] == 2100
         block.delete_upload(upload_id)
+        assert not supply_display(rt, block)['1001']['late_fulfillment_fees']
         with _connect(rt.db_path) as conn:
             negative=[dict(r) for r in conn.execute(f"SELECT * FROM {f.EFFECTS} WHERE status='pending'")]
             assert sum(D(r['amount_rub']) for r in negative)==D(-2100), negative
@@ -209,6 +224,10 @@ def test_mixed_invoice():
         doc=block.upload_xlsx(_build_workbook([_valid_row('1001'),_valid_row('1002'),_storage_row()]))
         overlay=block.approved_overlay_by_supply()
         assert '1001' not in overlay and D(str(overlay['1002']['amount_with_vat_total']))==1890
+        display = supply_display(rt, block)
+        fee, = display['1001']['late_fulfillment_fees']
+        assert fee['amount'] == 1785 and fee['status'] == 'pending'
+        assert not display['1002']['late_fulfillment_fees']
         with _connect(rt.db_path) as conn:
             effects=[dict(r) for r in conn.execute(f'SELECT * FROM {f.EFFECTS}')]
             assert len(effects)==1 and D(effects[0]['amount_rub'])==1785
@@ -278,6 +297,8 @@ def test_real_warehouse_publication():
         plan=warehouse._build_plan(kind='hourly_wb_sync',wb_payload=warehouse._last_good_wb_payload())
         assert len(plan['fbo_forward_cost_updates'])==1
         published=warehouse.apply_plan(plan,confirm_fingerprint=plan['plan_fingerprint'])
+        fee, = supply_display(rt, upload)['1001']['late_fulfillment_fees']
+        assert fee['status'] == 'posted' and fee['posted'] == fee['amount'] == 2100
         current=next(r for r in published['balances'] if r['warehouse_key']=='wb')
         assert D(current['quantity'])==30 and D(current['capital_rub'])==3000,current
         with _connect(rt.db_path) as conn:

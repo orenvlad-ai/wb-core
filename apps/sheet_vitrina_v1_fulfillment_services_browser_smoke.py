@@ -143,6 +143,7 @@ def main() -> None:
                     if pdf_status != 200 or expected not in pdf_text:
                         raise AssertionError(f"PDF validation text missing {expected!r}: {pdf_text!r}")
 
+                page.get_by_role("dialog", name="Принято").get_by_role("button", name="Закрыть", exact=True).click()
                 operator_frame.get_by_role("button", name="Wildberries", exact=True).click()
                 expect(operator_frame.locator("#wbSuppliesTitle")).to_contain_text("Все поставки", timeout=10000)
                 operator_frame.locator("#wbSuppliesSizeFilterSelect").select_option("all")
@@ -194,6 +195,7 @@ def main() -> None:
                 )
                 if pdf_after_delete_status != 404:
                     raise AssertionError(f"deleted upload PDF must be unavailable, got HTTP {pdf_after_delete_status}")
+                page.get_by_role("dialog", name="Принято").get_by_role("button", name="Закрыть", exact=True).click()
                 operator_frame.get_by_role("button", name="Wildberries", exact=True).click()
                 operator_frame.locator("#wbSuppliesSizeFilterSelect").select_option("all")
                 operator_frame.locator("#wbSuppliesSearchInput").fill(fixture_supply_id)

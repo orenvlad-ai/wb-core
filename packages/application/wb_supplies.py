@@ -36,7 +36,9 @@ from packages.application.business_data_procedure_admission import (
     MaintenanceAdmissionBlocked, admitted_thread, admitted_write,
 )
 from packages.application.ff_stock_ledger import FfStockLedgerBlock
+from packages.application import wb_supply_late_fees
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+from packages.application.storage_registry import StorageRegistryError
 from packages.application.wb_supply_overlay import (
     ELIGIBLE_WB_SUPPLY_STATUS_IDS,
     augment_supply_row_with_district,
@@ -263,6 +265,18 @@ class WbSuppliesBlock:
         offset = min(request["offset"], len(filtered_rows))
         limit = request["limit"]
         page_rows = [_row_with_display_fields(row) for row in filtered_rows[offset : offset + limit]]
+        supply_ids = {str(row["wb_supply_id"]) for row in page_rows if row.get("wb_supply_id")}
+        if supply_ids:
+            try:
+                with self.runtime.store_registry.session(
+                    "operational", mode="ro", operation="wb_supply_late_fees"
+                ) as conn:
+                    fees = wb_supply_late_fees.by_supply(conn, supply_ids)
+            except (sqlite3.OperationalError, StorageRegistryError):
+                fees = None
+            for row in page_rows:
+                if row.get("wb_supply_id"):
+                    row["late_fulfillment_fees"] = fees.get(str(row["wb_supply_id"]), []) if fees is not None else None
         page_count = ceil(len(filtered_rows) / limit) if filtered_rows else 0
         unknown_quantity_count = sum(1 for row in after_non_size_filters if row.get("quantity_for_size_filter") is None)
         hidden_by_size_filter_count = len(after_non_size_filters) - len(filtered_rows)
