@@ -25,6 +25,7 @@ from apps.sheet_vitrina_v1_wb_supplies_http_smoke import (  # noqa: E402
     MissingTokenSource,
     _reserve_free_port,
 )
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium  # noqa: E402
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_SHEET_OPERATOR_UI_PATH,
     DEFAULT_SHEET_PLAN_PATH,
@@ -68,7 +69,7 @@ def main() -> None:
         try:
             base_url = f"http://127.0.0.1:{cfg.port}"
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch()
+                browser = _launch_chromium(playwright)
                 page = browser.new_page(viewport={"width": 1440, "height": 1000})
                 page.goto(f"{base_url}{DEFAULT_SHEET_WEB_VITRINA_UI_PATH}", wait_until="domcontentloaded")
                 page.locator("[data-unified-tab-button='factory-order']").click()
