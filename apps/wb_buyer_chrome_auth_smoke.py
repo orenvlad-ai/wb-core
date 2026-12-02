@@ -355,6 +355,8 @@ def _private_pipe_interleaves_network_events_and_replies() -> None:
     with TemporaryDirectory() as directory:
         with (Path(directory) / "events.jsonl").open("wb") as output:
             pipe = object.__new__(auth.ChromePipe)
+            observed = []
+            pipe._on_event = lambda event: observed.append(event["method"])
             pipe._read_fd, pipe._write_fd = from_chrome_read, to_chrome_write
             pipe._buffer, pipe._next_id = bytearray(), 1
             pipe._diagnostic = NetworkDiagnostic(output_fd=output.fileno())
@@ -370,6 +372,7 @@ def _private_pipe_interleaves_network_events_and_replies() -> None:
             worker = threading.Thread(target=reply)
             worker.start()
             assert pipe.call("Browser.getVersion") == {"product": "Chrome"}
+            assert "Network.responseReceived" in observed
             worker.join(timeout=2)
             assert not worker.is_alive()
         assert json.loads((Path(directory) / "events.jsonl").read_text())["code"] == 503

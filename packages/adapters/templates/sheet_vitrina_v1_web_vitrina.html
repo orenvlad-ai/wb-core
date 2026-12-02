@@ -6737,7 +6737,9 @@
       <nav class="kc-subtabs" aria-label="Разделы рекламы">
         <button class="button secondary" type="button" data-ads-section="bids" aria-pressed="true">Рекламные ставки</button>
         <button class="button secondary" type="button" data-ads-section="keyword-cleaner" aria-pressed="false">Чистка ключей <span data-kc-indicator hidden aria-label="Требуется внимание">●</span></button>
+        <button class="button secondary" type="button" data-ads-section="bidder" aria-pressed="false">Bidder</button>
       </nav>
+      <!-- BIDDER_PANEL -->
       <!-- KEYWORD_CLEANER_PANEL -->
       <section class="panel ads-panel" data-ads-panel>
         <div class="ads-toolbar">
@@ -28999,6 +29001,7 @@
       const page=Math.floor(state.skuManagement.historyOffset/state.skuManagement.historyLimit)+1;if(skuManagementHistoryPageNode)skuManagementHistoryPageNode.textContent=String(page);if(skuManagementHistoryPrevButton)skuManagementHistoryPrevButton.disabled=state.skuManagement.historyOffset<=0;if(skuManagementHistoryNextButton)skuManagementHistoryNextButton.disabled=state.skuManagement.historyOffset+state.skuManagement.historyLimit>=state.skuManagement.historyTotal;
     }
 
+    /* BIDDER_SCRIPT */
     /* KEYWORD_CLEANER_SCRIPT */
 
     initializeSkuWorkspace();

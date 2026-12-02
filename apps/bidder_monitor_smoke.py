@@ -1,0 +1,321 @@
+"""Local end-to-end manual launch, concurrent cycle lock, and exact buyer-search guards."""
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+import json
+import sys
+import tempfile
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from playwright.sync_api import expect, sync_playwright
+from apps.bidder_monitor_worker import perform
+from apps.search_cluster_cleaner_web_fixture import PASSWORD, running_fixture
+from packages.adapters import bidder_http
+from packages.adapters.bidder_browser import GuestPage, ObservationError, StorefrontUnavailable, address_key, matches_address
+from packages.adapters.bidder_weights import TARGETS
+from packages.application.bidder_monitor import BidderError, DEPTH, MonitorStore, pickups
+from packages.application.business_data_cycle_dispatch import _launcher_lock
+from packages.contracts.wb_regional_supply import DISTRICT_KEYS
+
+
+def weights(_root, _day):
+    return [dict(t, total=100, total_basis="search_impressions_with_known_position",
+                 clusters={"стекло": 70, "плёнка": 15}) for t in TARGETS]
+
+
+def run_ui(driver, folder):
+    store = MonitorStore(folder)
+    store.initialize()
+    store.beat(recover=True)
+    points = pickups()
+    assert Counter(p["wb_region"] for p in points) == dict.fromkeys(DISTRICT_KEYS, 2)
+    assert len(points) == len({p["key"] for p in points}) == len({p["address"] for p in points}) == 12
+    calls = []
+
+    @contextmanager
+    def fixture_session(point):
+        def read(phrase, skus):
+            calls.append((point["key"], phrase))
+            rank = 4 if point["key"] in {points[0]["key"], "yufo_rostov_krasnoarmeyskaya_87"} else 10
+            return {"state": "ok", "ranks": {str(skus[0]): rank + (2 if phrase == "плёнка" else 0)},
+                    "at": "2026-12-02T10:00:00+00:00", "depth": DEPTH, "dest": "1"}
+        yield read
+
+    with running_fixture() as f, patch.dict("os.environ", {"BIDDER_STATE_DIR": str(folder)}):
+        browser = driver.chromium.launch()
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        base = f.base_url + bidder_http.PREFIX
+        assert page.request.get(base + "/latest", headers={"Accept":"application/json"}).status == 401
+        assert page.request.post(f.base_url + "/login", form={"username": "owner", "password": PASSWORD,
+                                 "next": f.url.split(f.base_url)[1]}).status == 200
+        url = f.url.replace("ads_tab=keyword-cleaner","ads_tab=bidder")
+        page.goto(url, wait_until="domcontentloaded")
+        start = page.get_by_role("button", name="Запустить замер")
+        expect(start).to_be_visible()
+        page.locator(".bidder-points summary").click()
+        options = page.locator(".bidder-options input")
+        select_all = page.get_by_role("checkbox", name="Выбрать все ПВЗ")
+        expect(options).to_have_count(12)
+        expect(select_all).to_have_js_property("indeterminate", True)
+        expect(page.locator(".bidder-options legend")).to_have_text([
+            "Центральный", "Северо-Западный", "Приволжский", "Уральский",
+            "Южный и Северо-Кавказский", "Дальневосточный и Сибирский"])
+        options.first.uncheck()
+        south = page.get_by_role("group", name="Южный и Северо-Кавказский").get_by_role("checkbox")
+        south.nth(0).check()
+        south.nth(1).check()
+        page.locator(".bidder-points summary").click()
+        region_header = page.locator('[data-bidder-table] th[scope="colgroup"]')
+        expect(region_header).to_have_text("ЮФО/СКФО")
+        expect(region_header).to_have_attribute("colspan", "2")
+        expect(page.locator("[data-bidder-table] thead tr").nth(1).locator("small")).to_have_text(
+            ["Ростов-на-Дону", "Пятигорск"])
+        assert page.request.post(base + "/runs", data={"id": str(uuid4()), "coverage": 90,
+                                  "pickups": [points[0]["key"]]}).status == 403
+        with _launcher_lock(f.runtime_dir):
+            start.click()
+            expect(page.locator("[data-bidder-progress]")).to_be_visible()
+            job = store.claim()
+            assert job and len(job["settings"]["pickups"]) == 2
+            assert store.submit(job["id"], "owner", [p["key"] for p in job["settings"]["pickups"]], 90) == job["id"]
+            try:
+                store.submit(str(uuid4()), "owner", [points[0]["key"]], 90)
+                raise AssertionError("second simultaneous run was accepted")
+            except BidderError as exc:
+                assert exc.status == 409
+            perform(store, job, weights=weights, session=fixture_session)
+            expect(page.locator("[data-bidder-status]")).to_have_text("Замер завершён",timeout=9000)
+        assert len(calls) == len(set(calls)) == 4
+        expect(page.locator("[data-bidder-table]")).to_contain_text("Все доступные кластеры")
+        expect(page.locator("[data-bidder-table]")).to_contain_text("4,4 место")
+        expect(page.locator("[data-bidder-table]")).to_contain_text("10,4 место")
+        page.get_by_role("button", name="Clean").click()
+        expect(page.locator(".bidder-detail")).to_contain_text("стекло")
+        expect(page.get_by_role("button", name="No Frame")).to_have_count(0)
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("[data-bidder-count]")).to_have_text("2")
+        page.get_by_role("button",name="Рекламные ставки",exact=True).click()
+        expect(page.locator("[data-bidder]")).to_be_hidden()
+        page.get_by_role("button",name="Bidder",exact=True).click()
+        expect(page.locator("[data-bidder]")).to_be_visible()
+        page.locator(".bidder-points summary").click()
+        select_all.check()
+        expect(page.locator(".bidder-options input:checked")).to_have_count(len(points))
+        select_all.uncheck()
+        expect(page.locator(".bidder-options input:checked")).to_have_count(0)
+        expect(start).to_be_disabled()
+        options.first.check()
+        for chosen in ([points[0]], points):
+            if len(chosen) > 1:
+                select_all.check()
+            expected_keys = {p["key"] for p in chosen}
+            expect(page.locator("[data-bidder-count]")).to_have_text(str(len(chosen)))
+            calls.clear()
+            start.click()
+            expect(page.locator("[data-bidder-progress]")).to_be_visible()
+            job = store.claim()
+            assert job and {p["key"] for p in job["settings"]["pickups"]} == expected_keys
+            perform(store, job, weights=weights, session=fixture_session)
+            expect(page.locator("[data-bidder-status]")).to_have_text("Замер завершён",timeout=9000)
+            assert Counter(calls) == Counter((key, phrase) for key in expected_keys for phrase in ("стекло", "плёнка"))
+        page.reload(wait_until="domcontentloaded")
+        page.locator(".bidder-points summary").click()
+        expect(select_all).to_be_checked()
+        expect(page.locator(".bidder-options input:checked")).to_have_count(12)
+        expect(region_header).to_have_count(6)
+        expect(page.locator("[data-bidder-table] thead tr").nth(1).locator("small")).to_have_count(12)
+        page.get_by_role("button", name="Clean").click()
+        expect(page.locator(".bidder-detail thead tr").nth(1).locator("small")).to_have_count(12)
+        options.last.uncheck()
+        expect(select_all).to_have_js_property("indeterminate", True)
+        expect(page.locator("[data-bidder-count]")).to_have_text("11")
+        # Open a retained run made before the WB report groups replaced eight districts.
+        archived = dict(points[0], key="yufo_rostov_gorkogo_242", short="Горького", city="Ростов-на-Дону")
+        old_settings = {"pickups":[archived], "coverage":90}
+        with store.connection(write=True) as db:
+            db.execute("UPDATE runs SET settings=? WHERE id=?", (json.dumps(old_settings), job["id"]))
+        assert store.submit(job["id"], "owner", [archived["key"]], 90) == job["id"]
+        try:
+            store.submit(str(uuid4()), "owner", [archived["key"]], 90)
+            raise AssertionError("retired point was accepted for a new run")
+        except BidderError as exc:
+            assert exc.status == 400
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("[data-bidder-count]")).to_have_text("0")
+        expect(page.locator("[data-bidder-table] th[scope=colgroup]")).to_have_text("Прошлый замер")
+        expect(start).to_be_disabled()
+        assert not errors, errors
+        browser.close()
+
+    run_id = str(uuid4())
+    store.submit(run_id, "owner", [p["key"] for p in points[:2]], 90)
+    @contextmanager
+    def missing(point):
+        if point == points[1]:
+            raise ObservationError("ПВЗ недоступен")
+        with fixture_session(point) as read:
+            yield read
+    perform(store, store.claim(), weights=weights, session=missing)
+    result = store.status(run_id)["run"]
+    assert result["state"] == "partial"
+    assert result["result"]["points"][points[1]["key"]]["summary"][str(TARGETS[0]["nm"])]["mean"] is None
+    interrupted = str(uuid4())
+    store.submit(interrupted, "owner", [points[0]["key"]], 90)
+    job = store.claim()
+    class Crash(BaseException):
+        pass
+    @contextmanager
+    def broken(point):
+        def read(phrase, skus):
+            if phrase == "плёнка":
+                raise Crash
+            return {"state":"ok","ranks":{str(skus[0]):7},"depth":DEPTH,"dest":"1","at":"2026-12-02T10:00:00Z"}
+        yield read
+    # 90% selects the second phrase and simulates a hard stop before a point is complete.
+    try:
+        perform(store,job,weights=weights,session=broken)
+        raise AssertionError("missing control crash")
+    except Crash:
+        pass
+    store.beat(recover=True)
+    recovered = store.status(interrupted)["run"]
+    assert recovered["state"] == "interrupted"
+    assert recovered["result"]["points"][points[0]["key"]]["summary"][str(TARGETS[0]["nm"])]["mean"] == 7
+
+
+def document_identity():
+    """A previous page with the same query can finish after Page.navigate returns."""
+    url = "https://www.wildberries.ru/catalog/0/search.aspx?search=glass"
+    for requested_status, final_loader, accepted in (
+        (200, "old", False), (200, "new", True),
+        (498, "old", False), (498, "self-reload", True),
+    ):
+        guest = GuestPage()
+        guest.frame, guest.session = "frame", "session"
+        active = "old"
+
+        def reply(method, params=None):
+            nonlocal active
+            if method == "Page.getFrameTree":
+                return {"frameTree":{"frame":{"loaderId":active}}}
+            assert method == "Page.navigate"
+            for loader, status in (("new", requested_status), (final_loader, 200)):
+                guest.event({"method":"Network.responseReceived", "sessionId":"session",
+                             "params":{"frameId":"frame", "loaderId":loader, "type":"Document",
+                                       "response":{"status":status, "url":url}}})
+            active = final_loader
+            return {"loaderId":"new"}
+
+        guest.call = reply
+        guest.ui = lambda action: {"url":url, "address":"Москва", "guest":True}
+        with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", .02):
+            try:
+                guest.navigate(url, "glass")
+            except ObservationError:
+                assert not accepted, (requested_status, final_loader)
+            else:
+                assert accepted and guest.loader == final_loader
+
+def storefront(driver):
+    # Serve only synthetic HTML inside a private browser; exercise the actual selection and rank parser.
+    browser = driver.chromium.launch()
+    page = browser.new_page()
+    point = {"address": "Казань, улица Баумана, 12"}
+    page.set_default_timeout(3500)
+    def respond(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/search/exactmatch/ru/common/v18/search":
+            limit = 190 if parse_qs(url.query).get("query") == ["короткий ответ"] else 201
+            route.fulfill(json={"products":[{"id":i} for i in range(101,limit)]}); return
+        html = """<header><button class="menu--address"></button><a>Войти</a></header><dialog role="dialog">
+          <label><input type="radio" checked>Пункт выдачи</label><button id="point">Казань, улица Баумана, 12</button>
+          <button id="confirm">Заберу отсюда</button></dialog><main></main><script>
+          const addr=document.querySelector('header button'),d=document.querySelector('dialog');
+          addr.textContent=localStorage.getItem('place')||'Москва, улица Ленина 1';
+          addr.onclick=()=>d.showModal();document.querySelector('#point').onclick=()=>{};
+          document.querySelector('#confirm').onclick=()=>{localStorage.setItem('place',document.querySelector('#point').textContent);d.close()};
+          const phrase=new URLSearchParams(location.search).get('search');
+          if(phrase){document.querySelector('main').innerHTML='<h1></h1><button>По популярности</button>';
+            document.querySelector('h1').textContent=phrase;
+            fetch('/search/exactmatch/ru/common/v18/search?resultset=catalog&sort=popular&dest=88&query='+encodeURIComponent(phrase))
+              .then(r=>r.json()).then(x=>{
+                let drawn = 0, warmup = phrase === "поздняя отрисовка";
+                function batch(){
+                  for(const p of x.products.slice(drawn, drawn+40)){
+                    const el=document.createElement('article');
+                    const id=phrase==='перестановка' && p.id===199 ? 999 : p.id;
+                    el.style.height='52px';
+                    el.innerHTML='<a href="/catalog/'+id+'/detail.aspx">товар</a>';
+                    document.querySelector('main').append(el);
+                    drawn++;
+                  }
+                }
+                batch();
+                addEventListener('scroll',()=>{
+                  if(warmup){warmup=false;return;}
+                  if(scrollY+innerHeight>=document.documentElement.scrollHeight-500)batch();
+                });
+              });}
+          </script>"""
+        route.fulfill(content_type="text/html; charset=utf-8",body=html)
+    page.route("**/*",respond)
+    # Drive the same CDP adapter as the server through the fixture browser.
+    cdp = page.context.new_cdp_session(page)
+    guest = GuestPage()
+    guest.call = lambda method, params=None: cdp.send(method, params or {})
+    guest.frame = guest.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+    guest.session = "fixture"
+    for method in ("Network.responseReceived", "Network.loadingFinished"):
+        cdp.on(method, lambda params, method=method: guest.event(
+            {"method":method, "sessionId":guest.session, "params":params}))
+    guest.call("Network.enable")
+    guest.navigate("https://www.wildberries.ru/")
+    guest.select(point)
+    obs = guest.measure(point,"плёнка",[110,155,200,999],"88")
+    assert obs["ranks"] == {"110":10,"155":55,"200":100} and obs["depth"] == 100
+    late = guest.measure(point,"поздняя отрисовка",[200],"88")
+    assert late["ranks"] == {"200":100} and late["depth"] == 100
+    top = guest.measure(point,"перестановка",[110],"88")
+    assert top["ranks"] == {"110":10} and top["depth"] == 10 and top["limit"] == 100
+    short = guest.measure(point,"короткий ответ",[155],"88")
+    assert short["ranks"] == {"155":55} and short["depth"] == 55
+    for phrase, sku in (("перестановка", 999), ("перестановка", 200), ("короткий ответ", 999)):
+        with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", 2):
+            try:
+                guest.measure(point,phrase,[sku],"88")
+                raise AssertionError("unfinished or mismatched top-100 produced a position")
+            except ObservationError as exc:
+                assert "карточек" in str(exc)
+    try:
+        guest.measure(point,"плёнка",[110],"77")
+        raise AssertionError("wrong delivery destination produced a ranking")
+    except ObservationError as exc:
+        assert "Регион" in str(exc)
+    page.route("**/catalog/0/search.aspx?*", lambda r:r.fulfill(status=498, body="Restricted"))
+    with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", .8):
+        try:
+            guest.measure(point,"стекло",[110],"88")
+            raise AssertionError("persistent search document denial must stop the run")
+        except StorefrontUnavailable as exc:
+            assert "498" in str(exc)
+    spb = {"city":"Санкт-Петербург","address":"Санкт-Петербург, Чкаловский проспект, 8"}
+    assert matches_address("г Санкт-Петербург, Чкаловский Проспект 8", spb)
+    assert not matches_address("г Санкт-Петербург, Чкаловский Проспект 8К", spb)
+    assert not matches_address("г Москва, Чкаловский Проспект 8", spb)
+    assert address_key("Москва 1-я улица 2") != address_key("Москва 2-я улица 1")
+    browser.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory, sync_playwright() as driver:
+        document_identity()
+        run_ui(driver, Path(directory))
+        storefront(driver)
+    print("Bidder UI, queue, cycle lock, pickup and weighted rankings OK")

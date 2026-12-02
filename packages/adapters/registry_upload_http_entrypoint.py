@@ -86,7 +86,7 @@ from packages.application.web_vitrina_page_composition import (
 )
 from packages.application.web_vitrina_window_read_context import window_read_context
 from packages.application.sheet_vitrina_v1_ads import SheetVitrinaV1AdsError
-from packages.adapters import search_cluster_cleaner_http
+from packages.adapters import bidder_http, search_cluster_cleaner_http
 from packages.application.wb_prices_management import WbPricesManagementError
 from packages.application.wb_autoanswers_runtime import AutoanswersRuntimeError
 from packages.application.sku_management import SkuManagementError
@@ -549,6 +549,8 @@ def _web_vitrina_ui_base_template() -> str:
     template = WEB_VITRINA_UI_TEMPLATE_PATH.read_text(encoding="utf-8")
     for marker, filename in (("/* FBO_NOTIFICATIONS_SCRIPT */", "sheet_vitrina_v1_fbo_notifications.js"),
                              ("{{STOCK_MONITOR_PANEL}}", "stock_monitor.html"),
+                             ("<!-- BIDDER_PANEL -->", "bidder_monitor.html"),
+                             ("/* BIDDER_SCRIPT */", "bidder_monitor.js"),
                              ("<!-- KEYWORD_CLEANER_PANEL -->", "sheet_vitrina_v1_keyword_cleaner.html"),
                              ("/* KEYWORD_CLEANER_SCRIPT */", "sheet_vitrina_v1_keyword_cleaner.js"),
                              ("<!-- BUYER_SUPPORT_PANEL -->", "wb_buyer_support.html"),
@@ -766,6 +768,13 @@ def _build_handler(
                 if managed is not None:
                     _write_json_response(self, HTTPStatus.CONFLICT, managed)
                     return
+            if bidder_http.handles(parsed.path):
+                config = _web_auth_config()
+                user = _authenticated_web_user(self, config) if config["enabled"] else None
+                bidder_http.dispatch(self, parsed,
+                    user=user if user and _user_has_section_access(user, WEB_AUTH_SECTION_ADS) else None,
+                    same_origin=_request_origin(self), write_json=_write_json_response)
+                return
             if search_cluster_cleaner_http.handles(parsed.path):
                 if not _ensure_business_data_write_allowed(self, parsed.path):
                     return
@@ -3480,6 +3489,13 @@ def _build_handler(
                     and urllib_parse.parse_qs(parsed.query).get("refresh") == ["1"])):
                 if not _ensure_business_data_write_allowed(self, parsed.path):
                     return
+            if bidder_http.handles(parsed.path):
+                config = _web_auth_config()
+                user = _authenticated_web_user(self, config) if config["enabled"] else None
+                bidder_http.dispatch(self, parsed,
+                    user=user if user and _user_has_section_access(user, WEB_AUTH_SECTION_ADS) else None,
+                    same_origin=_request_origin(self), write_json=_write_json_response)
+                return
             if search_cluster_cleaner_http.handles(parsed.path):
                 search_cluster_cleaner_http.dispatch(
                     self, parsed, entrypoint.cleaner_web, auth_config=_web_auth_config,

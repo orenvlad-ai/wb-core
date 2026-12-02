@@ -1,0 +1,28 @@
+[Unit]
+Description=WebCore manual guest search monitor
+
+[Service]
+Type=simple
+User=wbc-bidder
+Group=wbc-bidder
+UMask=0007
+WorkingDirectory=/opt/wb-core-runtime/app
+StateDirectory=wbc-bidder
+StateDirectoryMode=0770
+ExecStart=/usr/bin/xvfb-run -a -n 121 -s "-screen 0 1600x900x24 -nolisten tcp" /usr/bin/python3 -m apps.bidder_monitor_worker --root /var/lib/wbc-bidder
+Restart=on-failure
+RestartSec=5s
+Nice=10
+CPUQuota=160%
+CPUWeight=10
+IOWeight=10
+MemoryMax=2800M
+TasksMax=256
+KillMode=control-group
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+Environment=HOME=/var/lib/wbc-bidder
+
+[Install]
+WantedBy=multi-user.target

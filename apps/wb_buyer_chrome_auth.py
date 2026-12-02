@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib import parse as urllib_parse
 from uuid import uuid4
 
@@ -337,7 +337,8 @@ def finish(*, requested_run_id: str) -> dict[str, Any]:
 
 
 class ChromePipe:
-    def __init__(self, directory: Path, *, diagnostic_fd: int | None = None, existing_events: int = 0) -> None:
+    def __init__(self, directory: Path, *, diagnostic_fd: int | None = None, existing_events: int = 0,
+                 on_event: Callable[[dict], None] | None = None) -> None:
         if not directory.is_dir() or directory.stat().st_mode & 0o777 != 0o700:
             raise RuntimeError("Chrome pipe directory invalid")
         self.directory = directory
@@ -352,6 +353,7 @@ class ChromePipe:
         self._diagnostic = NetworkDiagnostic(output_fd=diagnostic_fd, existing_events=existing_events) if diagnostic_fd is not None else None
         self._diagnostic_fd = diagnostic_fd
         self._network_sessions: dict[str, str] = {}
+        self._on_event = on_event
 
     def connect(self) -> None:
         deadline = time.monotonic() + 12
@@ -392,6 +394,8 @@ class ChromePipe:
                 response = json.loads(raw)
                 if self._diagnostic is not None and isinstance(response, Mapping) and "method" in response:
                     self._diagnostic.consume(response)
+                if self._on_event is not None and "method" in response:
+                    self._on_event(response)
                 if response.get("id") == identifier:
                     if "error" in response:
                         raise RuntimeError("Chrome pipe method failed")
