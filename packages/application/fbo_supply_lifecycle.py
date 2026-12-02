@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path
@@ -320,6 +320,52 @@ def evaluate_owned(conn, record, *, origin_override=None):
     if state['status']=='reserved' and prior.get('reason')=='accounting_dispatch_valuation_pending':
         state.update(reason=prior['reason'],valuation_blocker=prior.get('valuation_blocker'))
     return state
+
+
+def pending_warehouse_dispatches(conn):
+    """Capture addressed supplies still awaiting physical dispatch in this transaction."""
+    if not feature_enabled(conn):
+        return {}
+    pending = {}
+    from packages.application.registry_upload_db_backed_runtime import _wb_supply_record_from_row
+    for row in conn.execute(f"SELECT * FROM {SUPPLIES} WHERE status_id=3 AND COALESCE(fact_date,'')='' ORDER BY supply_id"):
+        if not _unshipped_observations(row):
+            continue
+        record = _wb_supply_record_from_row(row)
+        record['normalized']['status_id'] = row['status_id']
+        state = evaluate_owned(conn, record)
+        if state['operation_id'] or state['status'] not in {'missing_source', 'shortage', 'reservation_pending', 'reserved'}:
+            continue
+        pending[state['supply_id']] = {
+            'cache_key': state['cache_key'], 'status': state['status'], 'origin': state['origin'],
+            'composition': state['composition'], 'reservation': state['reservation'],
+        }
+    return pending
+
+
+def _unshipped_observations(row):
+    """A newer or contradictory shipment observation disqualifies the exception."""
+    try:
+        headers = [json.loads(row[field]) if row[field] else {}
+                   for field in ('normalized_row_json', 'raw_list_json', 'raw_detail_json')]
+        for header in headers:
+            if not isinstance(header, dict) or header.get('fact_date') or header.get('factDate'):
+                return False
+            for key in ('status_id', 'statusID', 'statusId'):
+                if header.get(key) not in (None, '') and Decimal(str(header[key])) != 3:
+                    return False
+        goods = json.loads(row['raw_goods_json']) if row['raw_goods_json'] else []
+        if not isinstance(goods, list) or not goods:
+            return False
+        for item in [*headers, *goods]:
+            if not isinstance(item, dict):
+                return False
+            for key in ('accepted_quantity', 'acceptedQuantity'):
+                if item.get(key) not in (None, '') and Decimal(str(item[key])) != 0:
+                    return False
+        return True
+    except (InvalidOperation, TypeError, ValueError):
+        return False
 
 
 def _save(conn, state, now, *, admission='new_source'):

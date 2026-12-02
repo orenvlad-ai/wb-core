@@ -82,6 +82,71 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(summary['updated_at'])
         self.assertEqual(self.balance(),(10,Decimal(100)))
 
+    def test_warehouse_separates_permission_from_dispatch(self):
+        from packages.application.warehouse_functional import _awaits_fbo_dispatch, _guarded_local_sources, _hash
+        from packages.application.warehouse_stocks import _normalized_wb_record, _validated_wb_goods
+
+        with self.conn() as conn:
+            self.assertEqual(core.pending_warehouse_dispatches(conn), {})
+        self.cutover(ids=('1',))
+        with self.conn() as conn:
+            writes = conn.total_changes
+            pending = core.pending_warehouse_dispatches(conn)
+            self.assertEqual(conn.total_changes, writes)
+            self.assertEqual(set(pending), {'1'})
+            self.assertEqual((pending['1']['status'], pending['1']['reservation']), ('missing_source', {}))
+            record = _normalized_wb_record(core._record(conn, '1'))
+            goods = [dict(row, accepted_quantity=0) for row in _validated_wb_goods(record)]
+            self.assertTrue(_awaits_fbo_dispatch(record, goods, pending['1']))
+            for status in (4, 5, 6):
+                self.assertFalse(_awaits_fbo_dispatch(dict(record, status_id=status), goods, pending['1']))
+            for changes in ({'accepted_quantity': 1}, {'fact_date': '2026-11-09'}, {'cache_key': 'supply:2'}):
+                self.assertFalse(_awaits_fbo_dispatch(dict(record, **changes), goods, pending['1']))
+            for changes in ({'accepted_quantity': 1}, {'accepted_quantity': None}, {'quantity': 9}):
+                self.assertFalse(_awaits_fbo_dispatch(record, [dict(goods[0], **changes), *goods[1:]], pending['1']))
+            before = _hash(_guarded_local_sources({'pending_fbo_dispatches': pending}))
+        self.assertEqual(self.runtime.list_ff_stock_reservations(supply_id='1'), [])
+        self.assign('1')
+        with self.conn() as conn:
+            pending = core.pending_warehouse_dispatches(conn)
+            self.assertEqual(pending['1']['status'], 'reserved')
+            self.assertNotEqual(before, _hash(_guarded_local_sources({'pending_fbo_dispatches': pending})))
+        self.seed('1', [(101,6), (102,3)], 4)
+        with self.conn() as conn:
+            self.assertNotIn('1', core.pending_warehouse_dispatches(conn))
+        self.assertEqual(self.service.reconcile('1')['status'], 'debited')
+        self.seed('1', [(101,6), (102,3)], 3)
+        with self.conn() as conn:
+            self.assertNotIn('1', core.pending_warehouse_dispatches(conn))
+
+    def test_warehouse_keeps_contradictory_dispatch_evidence(self):
+        from packages.application.warehouse_functional import _awaits_fbo_dispatch
+        from packages.application.warehouse_stocks import _normalized_wb_record, _validated_wb_goods
+
+        self.cutover(ids=('1',))
+        with self.conn() as conn:
+            original = conn.execute(f'SELECT * FROM {core.SUPPLIES} WHERE supply_id=?', ('1',)).fetchone()
+            goods = [dict(g, acceptedQuantity=0) for g in json.loads(original['raw_goods_json'])]
+            conn.execute(f'UPDATE {core.SUPPLIES} SET raw_goods_json=? WHERE supply_id=?', (json.dumps(goods), '1'))
+            def awaits_dispatch():
+                row = conn.execute(f'SELECT * FROM {core.SUPPLIES} WHERE supply_id=?', ('1',)).fetchone()
+                record = _normalized_wb_record(dict(row))
+                return _awaits_fbo_dispatch(record, _validated_wb_goods(record), core.pending_warehouse_dispatches(conn).get('1'))
+            self.assertTrue(awaits_dispatch())
+            conflicts = [('fact_date', '2026-11-09'), ('status_id', 5)]
+            for field in ('raw_list_json', 'raw_detail_json', 'normalized_row_json'):
+                for change in ({'factDate': '2026-11-09'}, {'acceptedQuantity': 1}, {'statusID': 6}):
+                    header = json.loads(original[field] or '{}')
+                    conflicts.append((field, json.dumps({**header, **change})))
+            conflicts.append(('raw_goods_json', json.dumps([dict(goods[0], accepted_quantity=1), *goods[1:]])))
+            for field, value in conflicts:
+                with self.subTest(field=field, value=value):
+                    conn.execute('SAVEPOINT observation')
+                    conn.execute(f'UPDATE {core.SUPPLIES} SET {field}=? WHERE supply_id=?', (value, '1'))
+                    self.assertFalse(awaits_dispatch())
+                    conn.execute('ROLLBACK TO observation')
+                    conn.execute('RELEASE observation')
+
     def test_both_legacy_reserves_first_source_shortage_releases_unscoped_only(self):
         for sid,goods in [('1',[(101,6),(102,3)]),('2',[(101,5),(102,1)])]:
             self.runtime.create_ff_stock_reservation_operation(operation_id='legacy'+sid,source_key='legacy'+sid,supply_id=sid,supply_revision='legacy',operation_type='reserve',created_at=NOW,diagnostics={},lines=[dict(nm_id=nm,quantity_delta=q) for nm,q in goods],expected_current={})
