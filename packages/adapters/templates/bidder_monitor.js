@@ -1,0 +1,171 @@
+    const bidderPanel = (() => {
+      const panel = document.querySelector('[data-bidder]');
+      const get = name => panel.querySelector('[data-bidder-' + name + ']');
+      const origin = '/v1/sheet-vitrina-v1/ads/bidder';
+      const number = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 1});
+      const pct = (v, total) => total > 0 ? number.format(100 * v / total) + '%' : '—';
+      const formatDate = ms => new Intl.DateTimeFormat('ru-RU', {timeZone:'Europe/Moscow'}).format(ms);
+      const labels = {queued:'В очереди', running:'Замер выполняется', complete:'Замер завершён',
+        partial:'Частичный результат', interrupted:'Замер прерван', failed:'Замер завершён с ошибкой'};
+      const districts = {ЦФО:'Центральный', СЗФО:'Северо-Западный', ЮФО:'Южный', СКФО:'Северо-Кавказский',
+        ПФО:'Приволжский', УФО:'Уральский', УрФО:'Уральский', СФО:'Сибирский', ДФО:'Дальневосточный'};
+      const basis = {search_impressions_with_known_position:'Показы с известной позицией',
+        fullstats_search_direct_impressions:'Все поисковые показы'};
+      let points = [], selected = new Set(), run = null, online = false, submitting = false, touched = false;
+      let timer, generation = 0, pending = null, restoredId = false;
+      const expanded = new Set();
+      function element(tag, text, cls) {
+        const out = document.createElement(tag);
+        if (text !== undefined) out.textContent = text;
+        if (cls) out.className = cls;
+        return out;
+      }
+      function visible() { return !panel.hidden && !!panel.getClientRects().length && !document.hidden; }
+      function busy() { return !!run && ['queued','running'].includes(run.state); }
+      async function api(path, post) {
+        const options = {cache:'no-store', credentials:'same-origin', signal:AbortSignal.timeout(10000)};
+        if (post) Object.assign(options, {method:'POST', headers:{'Content-Type':'application/json','X-WB-Bidder':'1'},body:JSON.stringify(post)});
+        const res = await fetch(origin + path, options);
+        const body = await res.json();
+        if (!res.ok) {const e = new Error(body.error || 'Bidder временно недоступен'); e.status = res.status; throw e;}
+        return body;
+      }
+      function controls() {
+        get('count').textContent = selected.size;
+        get('start').disabled = submitting || busy() || !online || !selected.size || !get('coverage').checkValidity();
+        const progress = get('progress');
+        progress.hidden = !busy();
+        if (busy() && run.total) {progress.max = run.total; progress.value = run.done;}
+        else progress.removeAttribute('value');
+      }
+      function options() {
+        const box = get('options'); box.replaceChildren();
+        const groups = new Map();
+        points.forEach(p => {
+          if (!groups.has(p.district)) {
+            const group = element('fieldset');
+            group.append(element('legend', p.district + ' · ' + (districts[p.district] || p.district)));
+            box.append(group); groups.set(p.district, group);
+          }
+          const label = element('label'), input = element('input'), info = element('span', p.city + ' · ' + p.short);
+          input.type = 'checkbox'; input.checked = selected.has(p.key);
+          info.append(element('small', p.address + (p.rating ? ' · ★ ' + number.format(p.rating) + ' (' + (p.rating_source || 'карты') + ')' : '')));
+          label.append(input, info); groups.get(p.district).append(label);
+          input.addEventListener('change', () => {
+            touched = true;
+            if (input.checked) selected.add(p.key); else selected.delete(p.key);
+            controls(); table();
+          });
+        });
+      }
+      function table() {
+        const box = get('table'); box.replaceChildren();
+        const pp = points.filter(p => selected.has(p.key));
+        if (!pp.length) return;
+        const t = element('table'), head = t.createTHead().insertRow(), body = t.createTBody();
+        ['Карточка WB', 'Кластеры', 'Охват отбора'].forEach(s => head.append(element('th', s)));
+        const col = (tr,p) => {
+          const h = element('th',p.district + ' · ' + p.short);
+          h.title = p.address; h.append(element('small', p.city)); tr.append(h);
+        };
+        pp.forEach(p => col(head,p)); box.append(t);
+        const cards = run?.result?.cards;
+        if (!cards) {
+          const td = body.insertRow().insertCell(); td.colSpan = 3 + pp.length;
+          td.textContent = busy() ? 'Собираем данные…' : 'Запустите замер для выбранных ПВЗ'; return;
+        }
+        cards.forEach(c => {
+          const row = body.insertRow(), identity = row.insertCell(), button = element('button',
+            (expanded.has(c.nm) ? '▾ ' : '▸ ') + c.name, 'bidder-link');
+          button.type = 'button'; button.setAttribute('aria-expanded', String(expanded.has(c.nm)));
+          button.onclick = () => {if (expanded.has(c.nm)) expanded.delete(c.nm); else expanded.add(c.nm); table();};
+          identity.append(button, element('small', String(c.nm)));
+          const chosen = c.clusters.filter(k => k.selected).length;
+          row.insertCell().textContent = chosen + ' / ' + c.clusters.length;
+          const coverage = row.insertCell();
+          coverage.append(element('strong',pct(c.selected_views,c.total)),element('small',basis[c.basis] || 'Нет статистики'));
+          if (c.total && c.selected_views * 100 < run.settings.coverage * c.total)
+            coverage.append(element('small','Все доступные кластеры'));
+          pp.forEach(p => {
+            const cell = row.insertCell(), entry = run.result.points[p.key], sum = entry?.summary?.[String(c.nm)];
+            if (c.error || !c.total) {cell.textContent = c.error ? 'Нет статистики' : 'Нет показов'; return;}
+            if (!sum) {cell.textContent = !run.settings.pickups.some(x=>x.key===p.key) ? 'Нужен замер' : (busy() ? 'В работе' : 'Нет замера'); return;}
+            cell.append(element('strong',sum.mean == null ? '—' : number.format(sum.mean) + ' место'),
+              element('small',sum.range ? 'Места ' + sum.range.join('–') + ' · найдено ' + sum.found + '/' + chosen : 'Нет точной позиции'),
+              element('small','Измерено ' + pct(sum.scanned_weight,c.total) + ' · в среднем ' + pct(sum.found_weight,c.total)));
+            if (entry.error) cell.append(element('small',entry.error));
+          });
+          if (!expanded.has(c.nm)) return;
+          const detail = body.insertRow().insertCell(); detail.colSpan = 3 + pp.length; detail.className = 'bidder-detail';
+          detail.append(element('strong','Кампания ' + c.campaign + ' · ' + (c.total == null ? 'показы недоступны' : number.format(c.total) + ' показов')));
+          const dt=element('table'), dh=dt.createTHead().insertRow(), db=dt.createTBody();
+          ['Поисковый кластер','Показы','Вес'].forEach(s=>dh.append(element('th',s))); pp.forEach(p=>col(dh,p));
+          c.clusters.forEach(k => {
+            const tr=db.insertRow(); tr.append(element('th',k.phrase)); tr.insertCell().textContent=number.format(k.weight);
+            tr.insertCell().textContent=pct(k.weight,c.total);
+            pp.forEach(p=>{
+              const obs=run.result.points[p.key]?.observations?.[k.phrase], cell=tr.insertCell();
+              cell.textContent=!k.selected ? 'Вне отбора' : obs?.state==='ok' ? String(obs.ranks[String(c.nm)] ?? 'За топ-' + run.result.depth) : obs?.error || 'Нет замера';
+              if (obs?.at) cell.title = new Date(obs.at).toLocaleString('ru-RU');
+            });
+          });
+          detail.append(dt);
+        });
+      }
+      function show(state) {
+        online = state.online; run = state.run;
+        if (!touched && run && !restoredId) {
+          selected = new Set(run.settings.pickups.map(p=>p.key));
+          get('coverage').value = run.settings.coverage; restoredId = true; options();
+        }
+        const end = run ? Date.parse(run.day + 'T12:00:00Z') : null;
+        get('period').textContent = run ? 'Веса за ' + formatDate(end - 13*86400000) + ' – ' + formatDate(end) +
+          ' · цель ' + run.settings.coverage + '% · запуск ' + new Date(run.created*1000).toLocaleString('ru-RU') : '';
+        get('status').textContent = run ? (run.message || labels[run.state]) + (busy() && run.total ? ' · ' + run.done + ' / ' + run.total : '') :
+          online ? 'Готов к ручному запуску' : 'Исполнитель Bidder не подключён';
+        controls(); table();
+      }
+      async function refresh(token) {
+        if (panel.hidden || token !== generation) return;
+        try {
+          if (!points.length) {
+            const data = await api('/pickups');
+            if (token !== generation) return;
+            points=data.pickups; if (points.length) selected.add(points[0].key); options(); table();
+          }
+          const state = await api('/latest');
+          if (token !== generation) return;
+          show(state);
+        } catch(e) {
+          if (token !== generation) return;
+          online=false; get('status').textContent=e.message; controls();
+        }
+        if (token === generation && visible() && (busy() || !online))
+          timer = setTimeout(()=>refresh(token),online ? 1800 : 6000);
+      }
+      get('start').onclick = async () => {
+        if (submitting || !get('coverage').checkValidity()) return;
+        const args={coverage:Number(get('coverage').value),pickups:[...selected].sort()};
+        if (!pending || JSON.stringify(args)!==JSON.stringify(pending.args)) pending={args,id:crypto.randomUUID()};
+        submitting=true; clearTimeout(timer); const token=++generation; controls();
+        try {
+          const state=await api('/runs',{id:pending.id,...args}); pending=null;
+          if (token===generation) show(state);
+        } catch(e) {
+          if (e.status && e.status<500) pending=null;
+          if (token===generation) get('status').textContent=e.message;
+        } finally {
+          submitting=false; controls();
+          if (token===generation && !panel.hidden) timer=setTimeout(()=>refresh(token),1800);
+        }
+      };
+      get('coverage').oninput = () => {touched=true;controls();};
+      document.addEventListener('visibilitychange', () => {
+        clearTimeout(timer);
+        if (visible()) refresh(++generation);
+      });
+      return {setActive(active) {
+        panel.hidden=!active; clearTimeout(timer); const token=++generation;
+        if (active) refresh(token);
+      }};
+    })();

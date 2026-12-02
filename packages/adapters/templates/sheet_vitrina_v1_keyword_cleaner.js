@@ -142,7 +142,32 @@
     function kcMessage(text){kcText('message',text);}
     async function kcFetch(url,options){const controller=new AbortController();const deadline=setTimeout(()=>controller.abort(),10000);try{const response=await fetch(url,{...options,signal:controller.signal});const body=await response.json();return {response,body};}catch(error){if(error&&error.name==='AbortError'){const timeout=new Error('WB не ответил вовремя. Повторяем чтение списка.');timeout.code='catalog_timeout';throw timeout;}throw error;}finally{clearTimeout(deadline);}}
     async function kcGet(path){const {response,body}=await kcFetch(kcBase+path,{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});if(!response.ok){const error=new Error(body.error||'Не удалось загрузить данные.');error.status=response.status;error.code=body.code;throw error;}return body;}
-    function activateAdsSection(name){const selected=name==='keyword-cleaner'?'keyword-cleaner':'bids';document.querySelectorAll('[data-ads-section]').forEach(button=>button.setAttribute('aria-pressed',button.dataset.adsSection===selected?'true':'false'));adsPanelNode.hidden=selected!=='bids';kcRoot.hidden=selected!=='keyword-cleaner';const url=new URL(window.location.href);if(selected==='bids'){url.searchParams.delete('ads_tab');url.searchParams.delete('cleaner_view');}else url.searchParams.set('ads_tab',selected);window.history.replaceState({},'',url);clearTimeout(kc.timer);clearTimeout(kc.manual.timer);clearTimeout(kc.batch.timer);if(selected==='bids'){ensureAdsLoaded();kcLoadBadge();}else{kcPage(url.searchParams.get('cleaner_view')||'overview',false);kcLoad();kcScheduleStatus();kcManualSchedule();kcBatchSchedule();}}
+    function activateAdsSection(name) {
+      const selected = ['keyword-cleaner', 'bidder'].includes(name) ? name : 'bids';
+      document.querySelectorAll('[data-ads-section]').forEach(button =>
+        button.setAttribute('aria-pressed', String(button.dataset.adsSection === selected)));
+      adsPanelNode.hidden = selected !== 'bids';
+      kcRoot.hidden = selected !== 'keyword-cleaner';
+      bidderPanel.setActive(selected === 'bidder');
+      const url = new URL(window.location.href);
+      if (selected === 'bids') url.searchParams.delete('ads_tab');
+      else url.searchParams.set('ads_tab', selected);
+      if (selected !== 'keyword-cleaner') url.searchParams.delete('cleaner_view');
+      window.history.replaceState({}, '', url);
+      clearTimeout(kc.timer);
+      clearTimeout(kc.manual.timer);
+      clearTimeout(kc.batch.timer);
+      if (selected === 'bids') {
+        ensureAdsLoaded();
+        kcLoadBadge();
+      } else if (selected === 'keyword-cleaner') {
+        kcPage(url.searchParams.get('cleaner_view') || 'overview', false);
+        kcLoad();
+        kcScheduleStatus();
+        kcManualSchedule();
+        kcBatchSchedule();
+      }
+    }
     async function kcLoadBadge(){try{const data=await kcGet('/summary');document.querySelector('[data-kc-indicator]').hidden=!data.indicator;}catch(_){document.querySelector('[data-kc-indicator]').hidden=false;}}
     document.querySelectorAll('[data-ads-section]').forEach(button=>button.addEventListener('click',()=>activateAdsSection(button.dataset.adsSection)));
     function kcPage(name,persist=true){kc.page=['history','profiles'].includes(name)?name:'overview';kcRoot.querySelectorAll('[data-kc-page]').forEach(node=>node.hidden=node.dataset.kcPage!==kc.page);if(persist){const url=new URL(location.href);if(kc.page==='overview')url.searchParams.delete('cleaner_view');else url.searchParams.set('cleaner_view',kc.page);history.replaceState({},'',url);}if(kc.page==='history')kcLoadHistory();if(kc.page==='profiles')kcRenderProfiles();if(kc.page==='overview'&&kcMode==='scheduled')kcScheduledLoad();}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare Bidder weights for the last closed Moscow reporting day
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 Europe/Moscow
+Persistent=true
+Unit=wbc-bidder-weights.service
+
+[Install]
+WantedBy=timers.target

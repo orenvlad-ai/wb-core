@@ -1,0 +1,28 @@
+<section class="panel bidder" data-bidder hidden aria-labelledby="bidder-title">
+  <style>
+    .bidder{min-width:0}.bidder [hidden]{display:none!important}
+    .bidder h2,.bidder h3{margin:0}.bidder h2{font-size:22px}
+    .bidder p{margin:.45rem 0}.bidder .bidder-controls{display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap;margin:18px 0}
+    .bidder label,.bidder summary{cursor:pointer}.bidder .bidder-field{display:grid;gap:5px}
+    .bidder .bidder-points{max-width:100%}.bidder .bidder-points>summary{padding:8px 12px;border:1px solid var(--border);border-radius:6px}
+    .bidder .bidder-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:8px;max-width:1100px;margin:10px 0}
+    .bidder fieldset{min-width:0;border:1px solid var(--border);border-radius:6px;padding:8px}.bidder fieldset label{display:flex;gap:6px;align-items:baseline}
+    .bidder small{display:block;font-size:.8rem;color:var(--muted);font-weight:400}
+    .bidder progress{width:min(500px,90%)}.bidder .bidder-scroll{overflow:auto}
+    .bidder table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+    .bidder th,.bidder td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap;vertical-align:top}
+    .bidder .bidder-link{background:none;color:inherit;border:0;padding:0;font:inherit;font-weight:600;cursor:pointer}
+    .bidder .bidder-detail{background:var(--panel-subtle)}.bidder .bidder-detail th:first-child{white-space:normal}
+  </style>
+  <h2 id="bidder-title">Bidder</h2>
+  <p class="panel-meta">Позиции в поиске WB · iPhone 13/14 · 14 завершённых дней</p>
+  <div class="bidder-controls">
+    <label class="bidder-field">Охват показов, % <input class="input" data-bidder-coverage type="number" min="1" max="100" value="90"></label>
+    <details class="bidder-points"><summary>ПВЗ замера · <span data-bidder-count>0</span></summary><div class="bidder-options" data-bidder-options></div></details>
+    <button class="button primary" type="button" data-bidder-start disabled>Запустить замер</button>
+  </div>
+  <p role="status" aria-live="polite" data-bidder-status></p>
+  <progress hidden data-bidder-progress aria-label="Ход замера"></progress>
+  <p data-bidder-period></p>
+  <div class="bidder-scroll" data-bidder-table></div>
+</section>

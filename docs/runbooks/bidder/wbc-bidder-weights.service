@@ -1,0 +1,23 @@
+[Unit]
+Description=Prepare a closed-day advertising snapshot for Bidder
+
+[Service]
+Type=oneshot
+User=wbc-bidder
+Group=wbc-bidder
+WorkingDirectory=/opt/wb-core-runtime/app
+StateDirectory=wbc-bidder
+StateDirectoryMode=0770
+EnvironmentFile=/etc/wbc-bidder/weights.env
+ExecStart=/usr/bin/python3 -m packages.adapters.bidder_weights collect --root /var/lib/wbc-bidder
+StandardOutput=null
+UMask=0077
+TimeoutStartSec=150
+CPUQuota=20%
+MemoryMax=192M
+Nice=10
+IOWeight=10
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
