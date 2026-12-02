@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -16,10 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from apps import sheet_vitrina_v1_spp_proxy_integration_smoke as vitrina  # noqa: E402
+from apps.ff_stock_ledger_smoke import _seed_nomenclature  # noqa: E402
+from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime  # noqa: E402
+from packages.application.stock_catalog_scope import StockCatalogScopeError  # noqa: E402
 from apps.wb_buyer_authenticated_collect import (  # noqa: E402
-    _recent_configured_slot, _sanitize_seller_goods, collect_once, publish_once,
+    _recent_configured_slot, _requested_ids, _sanitize_seller_goods, collect_once, publish_once,
 )
-from packages.application.wb_buyer_authenticated_observations import load_daily_projection  # noqa: E402
+from packages.application.wb_buyer_authenticated_observations import (  # noqa: E402
+    begin_run, finish_run, load_daily_projection, load_source_requested_nm_ids,
+)
 
 
 class Seller:
@@ -28,6 +34,152 @@ class Seller:
                  "discount": 87, "clubDiscount": 0, "sizes": [{"sizeID": 691548293,
                  "price": 1500, "discountedPrice": 195, "clubDiscountedPrice": 195,
                  "techSizeName": "private"}]}]}}
+
+
+def _check_catalog_sweep(root: Path) -> None:
+    runtime = RegistryUploadDbBackedRuntime(runtime_dir=root / "catalog")
+    roster = list(range(1, 98))
+    bundle = vitrina._bundle()
+    template = bundle["config_v2"][0]
+    bundle["config_v2"] = [{**template, "nm_id": nm, "display_name": f"Glass {nm}", "display_order": nm}
+                           for nm in roster[:33]]
+    assert runtime.ingest_bundle(bundle, activated_at=vitrina.ACTIVATED_AT).status == "accepted"
+    try:
+        _requested_ids(runtime)
+    except StockCatalogScopeError:
+        pass
+    else:
+        raise AssertionError("incomplete nomenclature silently limited collection to 33")
+    # ID 1 exists only in the enabled registry. Include 37 No Frame and 21
+    # retained hidden entries, exactly as the reporting catalog does.
+    _seed_nomenclature(runtime, roster[1:])
+    with sqlite3.connect(runtime.db_path) as conn:
+        conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET product_type='no_frame_clean' WHERE nm_id BETWEEN 40 AND 76")
+        conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET is_hidden=1 WHERE nm_id>=77")
+    assert _requested_ids(runtime) == roster
+    with patch("packages.application.wb_buyer_authenticated_observations.current_business_date_iso",
+               return_value="2026-12-01"):
+        assert load_source_requested_nm_ids(runtime, "2026-12-01") == (roster, "current_reporting_catalog")
+    start = datetime(2026, 12, 1, 7, tzinfo=timezone.utc)
+    now = start
+    quotes = []
+    batches = []
+
+    class CatalogSeller:
+        def fetch(self, request):
+            quotes.append(list(request.nm_ids))
+            return {"data": {"listGoods": [
+                {"nmID": nm, "sizes": [{"sizeID": nm, "price": 1000, "discountedPrice": 200}]}
+                for nm in request.nm_ids
+            ]}}
+
+    def read(ids):
+        batches.append(list(ids))
+        return [{"nm_id": nm, "measured_at": now.isoformat(), "session_checked_at": now.isoformat(),
+                 "status": "observed", "session_status": "authenticated_surface",
+                 "authenticated_session_proof": True, "wallet_price": 140, "normal_price": 150,
+                 "auth_run_reference": "fixture"} for nm in ids]
+
+    def tick(ids=roster, reader=read, slot="slot-one"):
+        return collect_once(runtime, run_id=slot, requested_nm_ids=ids, buyer_read=reader,
+                            seller_source=CatalogSeller(), now=lambda: now.isoformat())
+
+    # Rows recorded before the new collector keep their exact dated denominator.
+    begin_run(runtime, run_id="legacy", started_at="2026-11-30T10:00:00Z", requested_nm_ids=roster[:33])
+    finish_run(runtime, run_id="legacy", finished_at="2026-11-30T10:01:00Z", status="completed")
+    for index in range(3):
+        now = start + timedelta(minutes=10 * index)
+        result = tick(roster if index == 0 else [*roster, 98])
+        assert result["requested_count"] == 97 and result["batch_count"] == [40, 40, 17][index]
+        assert tick()["status"] == "already_collected"  # Same tick cannot start another browser.
+    now += timedelta(minutes=10)
+    assert tick()["status"] == "already_collected"
+    assert quotes == batches and sum(batches, []) == roster
+    frozen, source = load_source_requested_nm_ids(runtime, "2026-12-01")
+    assert (frozen, source) == (roster, "frozen_collection_run")
+    assert load_source_requested_nm_ids(runtime, "2026-11-30")[0] == roster[:33]
+    projection = load_daily_projection(runtime, "2026-12-01", frozen)
+    assert (projection["kind"], projection["covered_count"]) == ("success", 97)
+    for item in projection["items"]:
+        assert (item["buyer_wallet_price_rub"], item["buyer_nonwallet_price_rub"],
+                item["effective_nonwallet_discount"]) == (140, 150, 0.25)
+
+    entry = vitrina._build_entrypoint(runtime=runtime, now_factory=vitrina._MutableNowFactory(now.isoformat()),
+                                      scenario=vitrina._SppProxyScenario(mode="valid"))
+    result = entry._run_sheet_refresh(as_of_date="2026-11-30", log=None, execution_mode=vitrina.EXECUTION_MODE_AUTO_DAILY)
+    assert result["status"] == "success", result
+    ready = runtime.load_sheet_vitrina_ready_snapshot(as_of_date="2026-11-30")
+    data = vitrina._data_rows(ready)
+    for nm in roster:
+        for metric, value in (("buyer_wallet_price_rub", 140), ("buyer_nonwallet_price_rub", 150),
+                              ("effective_nonwallet_discount", 0.25), ("authenticated_spp", "")):
+            assert vitrina._today_value(data[f"SKU:{nm}|{metric}"]) == value
+    assert vitrina._today_value(data["TOTAL|avg_effective_nonwallet_discount"]) == 0.25
+    status = next(sheet for sheet in ready.sheets if sheet.sheet_name == "STATUS")
+    assert next(row for row in status.rows if row[0] == "wb_buyer_authenticated[today_current]")[7:9] == [97, 97]
+
+    # New slots adopt catalog additions. An interrupted browser budget defers
+    # untouched items; a real no-price result is terminal for this sweep.
+    def cutoff(ids):
+        observed = read(ids[:5])
+        unavailable = [{**row, "status": "price_unavailable", "reason": "authenticated_price_unavailable"}
+                       for row in read(ids[5:6])]
+        return observed + unavailable + [
+            {"nm_id": nm, "measured_at": now.isoformat(), "reason": "authenticated_price_batch_budget_exhausted"}
+            for nm in ids[6:]
+        ]
+
+    next_roster = [*roster, 98]
+    now = start + timedelta(hours=3)
+    assert tick(next_roster, cutoff, "slot-two")["buyer_covered_count"] == 5
+    first = quotes[-1]
+    attempts = list(first[:6])
+    for _ in range(3):
+        now += timedelta(minutes=10)
+        tick(next_roster, read, "slot-two")
+        attempts.extend(batches[-1])
+    assert sorted(attempts) == next_roster
+    assert tick(next_roster, slot="slot-two")["status"] == "already_collected"
+    assert load_source_requested_nm_ids(runtime, "2026-12-01")[0] == next_roster
+
+    now = start + timedelta(hours=6)
+    def login_required(ids):
+        return [{"nm_id": nm, "measured_at": now.isoformat(), "reason": "buyer_login_required",
+                 "auth_run_reference": "new-login"} for nm in ids]
+    assert tick(next_roster, login_required, "slot-three")["buyer_covered_count"] == 0
+    now += timedelta(minutes=10)
+    assert tick(next_roster, slot="slot-three")["status"] == "already_collected"
+    assert load_daily_projection(runtime, "2026-12-01", next_roster)["covered_count"] == 0
+
+    # An uncertain interruption after admission cannot issue another reader.
+    begin_run(runtime, run_id="crashed", catalog_slot_id="crashed", started_at=now.isoformat(),
+              requested_nm_ids=next_roster)
+    now += timedelta(minutes=10)
+    assert tick(next_roster, slot="crashed")["status"] == "previous_batch_unfinished"
+
+
+def _check_midnight_and_failed_head(root: Path) -> None:
+    db = root / "midnight.sqlite"
+    sqlite3.connect(db).close()
+    runtime = SimpleNamespace(db_path=db)
+    roster = list(range(1, 66))
+    started = "2026-11-27T18:59:55Z"
+    measured = "2026-11-27T19:00:02Z"  # Midnight in the business timezone.
+    def failures(ids):
+        return [{"nm_id": nm, "measured_at": measured, "reason": (
+            "authenticated_price_probe_failed" if index < 3 else "authenticated_price_batch_probe_failures"
+        )} for index, nm in enumerate(ids)]
+    result = collect_once(runtime, run_id="before-midnight", requested_nm_ids=roster, seller_source=Seller(),
+                          buyer_read=failures, now=lambda: started)
+    assert result["publication_business_dates"] == ["2026-11-28"]
+    assert load_source_requested_nm_ids(runtime, "2026-11-28") == (roster, "frozen_collection_run")
+    assert load_source_requested_nm_ids(runtime, "2026-11-29") == ([], "unknown_historical_roster")
+    # A busy slot left just one batch; card-level failures have already used
+    # their turn and cannot indefinitely starve the untouched tail.
+    seen = []
+    collect_once(runtime, run_id="after-midnight", requested_nm_ids=roster, seller_source=Seller(),
+                 buyer_read=lambda ids: seen.extend(ids) or [], now=lambda: "2026-11-27T21:10:00Z")
+    assert seen == list(range(4, 44))
 
 
 def main() -> None:
@@ -121,6 +273,9 @@ def main() -> None:
             "slot-one", "2026-09-28T18:00:00+00:00")
         assert _recent_configured_slot(root, datetime(2026, 9, 28, 19, 0, tzinfo=timezone.utc)) is None
 
+        _check_catalog_sweep(root)
+        _check_midnight_and_failed_head(root)
+
         rotation_db = root / "rotation.sqlite"
         sqlite3.connect(rotation_db).close()
         rotation_runtime = SimpleNamespace(db_path=rotation_db)
@@ -136,8 +291,8 @@ def main() -> None:
             assert rotated["requested_count"] == 33 and rotated["buyer_covered_count"] == 9
             assert rotated["status"] == "partial"
         assert selections[0][:9] == list(range(1, 10))
-        assert 33 in selections[1][:9] and selections[1][0] != selections[0][0]
-        assert load_daily_projection(rotation_runtime, "2026-09-28", roster)["covered_count"] == 17
+        assert selections[1][:9] == list(range(10, 19))
+        assert load_daily_projection(rotation_runtime, "2026-09-28", roster)["covered_count"] == 18
     print("wb_buyer_authenticated_collect_smoke: OK")
 
 
