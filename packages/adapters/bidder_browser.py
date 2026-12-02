@@ -99,7 +99,7 @@ def select_point(page, point):
         confirm = dialog.get_by_role("button", name=re.compile("Заберу отсюда|Выбрать пункт выдачи|Выбрать этот пункт", re.I))
     confirm.click()
     dialog.wait_for(state="hidden", timeout=8000)
-    check_access(page.reload(wait_until="domcontentloaded"))
+    check_access(page.reload(wait_until="domcontentloaded"), "проверке выбранного ПВЗ")
     check_header(page, point)
 
 
@@ -112,7 +112,7 @@ def check_pickup_mode(page, point):
     if not radio.is_checked():
         raise ObservationError("Для этого адреса WB не подтвердил доставку в пункт выдачи")
     # A reload closes the chooser without confirming a change.
-    check_access(page.reload(wait_until="domcontentloaded"))
+    check_access(page.reload(wait_until="domcontentloaded"), "проверке выбранного ПВЗ")
     check_header(page, point)
 
 
@@ -152,9 +152,9 @@ def catalog_destination(url, phrase):
     return dest[0] if len(dest) == 1 and re.fullmatch(r"-?\d+", dest[0]) else None
 
 
-def check_access(response):
+def check_access(response, stage):
     if response and response.status in (401, 403, 429, 498):
-        raise StorefrontUnavailable(f"WB ограничил гостевой доступ (HTTP {response.status})")
+        raise StorefrontUnavailable(f"WB ограничил гостевой доступ при {stage} (HTTP {response.status})")
 
 
 def measure(page, point, phrase, skus, *, expected_dest):
@@ -162,9 +162,10 @@ def measure(page, point, phrase, skus, *, expected_dest):
     try:
         with page.expect_response(lambda response: catalog_destination(response.url, phrase) is not None,
                                   timeout=16000) as pending:
-            check_access(page.goto(SEARCH + urlencode({"search": phrase}), wait_until="domcontentloaded"))
+            check_access(page.goto(SEARCH + urlencode({"search": phrase}), wait_until="domcontentloaded"),
+                         "открытии страницы поиска")
         response = pending.value
-        check_access(response)
+        check_access(response, "получении списка товаров")
         dest = catalog_destination(response.url, phrase)
         if expected_dest and dest != expected_dest:
             raise ObservationError("Регион выдачи WB не совпал с подтверждённым для ПВЗ")
@@ -193,7 +194,7 @@ def measure(page, point, phrase, skus, *, expected_dest):
 
 
 def prepare_guest(page, point):
-    check_access(page.goto(HOME, wait_until="domcontentloaded"))
+    check_access(page.goto(HOME, wait_until="domcontentloaded"), "открытии главной страницы, до выбора ПВЗ")
     select_point(page, point)
     check_pickup_mode(page, point)
 

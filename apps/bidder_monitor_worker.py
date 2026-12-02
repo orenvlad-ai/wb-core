@@ -55,7 +55,7 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
         save("running", "Проверяем ПВЗ · " + point["city"] + " · " + point["short"])
         try:
             if storefront_error:
-                raise ObservationError(storefront_error)
+                raise ObservationError("Замер этого ПВЗ пропущен после ограничения доступа со стороны WB")
             if time.monotonic() >= deadline:
                 raise ObservationError("Истекло время запуска")
             with session(point) as read:

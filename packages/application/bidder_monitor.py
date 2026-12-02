@@ -11,6 +11,8 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
+from packages.contracts.wb_regional_supply import DISTRICT_LABELS_RU, DISTRICT_SHORT_LABELS_RU
+
 
 PICKUPS_FILE = Path(__file__).resolve().parents[1] / "domain" / "bidder_pickups.json"
 DEPTH = 40
@@ -24,7 +26,12 @@ class BidderError(Exception):
 
 
 def pickups():
-    return json.loads(PICKUPS_FILE.read_text(encoding="utf-8"))
+    points = json.loads(PICKUPS_FILE.read_text(encoding="utf-8"))
+    for point in points:
+        region = point["wb_region"]
+        point["region_name"] = DISTRICT_LABELS_RU[region].removesuffix(" федеральный округ")
+        point["region_short"] = DISTRICT_SHORT_LABELS_RU[region]
+    return points
 
 
 def encoded(value):
@@ -92,20 +99,25 @@ class MonitorStore:
         return bool(row and time.time() - row[0] <= LIVE_SECONDS)
 
     def submit(self, run_id, owner, selected, coverage):
-        known = {point["key"]: point for point in pickups()}
-        if (not isinstance(selected, list) or not selected or len(selected) > len(known)
-                or not all(isinstance(key, str) and key in known for key in selected)
+        if (not isinstance(selected, list) or not selected
+                or not all(isinstance(key, str) for key in selected)
                 or len(set(selected)) != len(selected)):
             raise BidderError("Выберите один или несколько ПВЗ из списка")
         if type(coverage) is not int or not 1 <= coverage <= 100:
             raise BidderError("Охват должен быть целым числом от 1 до 100")
-        settings = encoded({"pickups": [p for k, p in known.items() if k in selected], "coverage": coverage})
         with self.connection(write=True) as db:
             before = db.execute("SELECT owner, settings FROM runs WHERE id=?", (run_id,)).fetchone()
             if before:
-                if before["owner"] != owner or before["settings"] != settings:
+                saved = json.loads(before["settings"])
+                if (before["owner"] != owner or saved["coverage"] != coverage
+                        or {p["key"] for p in saved["pickups"]} != set(selected)):
                     raise BidderError("Этот номер запуска уже использован с другими параметрами", 409)
                 return run_id
+            wanted = set(selected)
+            points = [p for p in pickups() if p["key"] in wanted]
+            if len(points) != len(wanted):
+                raise BidderError("Выберите ПВЗ из действующего списка регионов WB")
+            settings = encoded({"pickups": points, "coverage": coverage})
             if not self.online(db):
                 raise BidderError("Исполнитель Bidder не подключён", 503)
             if db.execute("SELECT 1 FROM runs WHERE state IN ('queued','running')").fetchone():

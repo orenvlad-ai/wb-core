@@ -7,8 +7,6 @@
       const formatDate = ms => new Intl.DateTimeFormat('ru-RU', {timeZone:'Europe/Moscow'}).format(ms);
       const labels = {queued:'В очереди', running:'Замер выполняется', complete:'Замер завершён',
         partial:'Частичный результат', interrupted:'Замер прерван', failed:'Замер завершён с ошибкой'};
-      const districts = {ЦФО:'Центральный', СЗФО:'Северо-Западный', ЮФО:'Южный', СКФО:'Северо-Кавказский',
-        ПФО:'Приволжский', УФО:'Уральский', УрФО:'Уральский', СФО:'Сибирский', ДФО:'Дальневосточный'};
       const basis = {search_impressions_with_known_position:'Показы с известной позицией',
         fullstats_search_direct_impressions:'Все поисковые показы'};
       let points = [], selected = new Set(), run = null, online = false, submitting = false, touched = false;
@@ -42,15 +40,15 @@
         const box = get('options'); box.replaceChildren();
         const groups = new Map();
         points.forEach(p => {
-          if (!groups.has(p.district)) {
+          if (!groups.has(p.wb_region)) {
             const group = element('fieldset');
-            group.append(element('legend', p.district + ' · ' + (districts[p.district] || p.district)));
-            box.append(group); groups.set(p.district, group);
+            group.append(element('legend', p.region_name));
+            box.append(group); groups.set(p.wb_region, group);
           }
           const label = element('label'), input = element('input'), info = element('span', p.city + ' · ' + p.short);
           input.type = 'checkbox'; input.checked = selected.has(p.key);
           info.append(element('small', p.address + (p.rating ? ' · ★ ' + number.format(p.rating) + ' (' + (p.rating_source || 'карты') + ')' : '')));
-          label.append(input, info); groups.get(p.district).append(label);
+          label.append(input, info); groups.get(p.wb_region).append(label);
           input.addEventListener('change', () => {
             touched = true;
             if (input.checked) selected.add(p.key); else selected.delete(p.key);
@@ -61,14 +59,34 @@
       function table() {
         const box = get('table'); box.replaceChildren();
         const pp = points.filter(p => selected.has(p.key));
+        if (run && !touched) {
+          const retired = run.settings.pickups.filter(saved => !points.some(p => p.key === saved.key));
+          pp.push(...retired.map(p => ({...p, wb_region:'archived', region_short:'Прошлый замер',
+            region_name:'ПВЗ из прежнего справочника'})));
+        }
         if (!pp.length) return;
-        const t = element('table'), head = t.createTHead().insertRow(), body = t.createTBody();
-        ['Карточка WB', 'Кластеры', 'Охват отбора'].forEach(s => head.append(element('th', s)));
-        const col = (tr,p) => {
-          const h = element('th',p.district + ' · ' + p.short);
-          h.title = p.address; h.append(element('small', p.city)); tr.append(h);
-        };
-        pp.forEach(p => col(head,p)); box.append(t);
+        function headers(t, labels) {
+          const head = t.createTHead(), regions = head.insertRow(), places = head.insertRow();
+          labels.forEach(text => {
+            const h = element('th', text); h.rowSpan = 2; h.scope = 'col'; regions.append(h);
+          });
+          // The active catalogue is in report order. Retired points from a saved run are last.
+          let previous = null, group;
+          pp.forEach(p => {
+            const region = p.wb_region || 'archived';
+            if (region !== previous) {
+              group = element('th', p.region_short || 'Прошлый замер');
+              group.scope = 'colgroup'; group.title = p.region_name || 'ПВЗ из прежнего справочника';
+              regions.append(group); previous = region;
+            } else group.colSpan += 1;
+            const h = element('th', p.short); h.scope = 'col'; h.title = p.address;
+            h.append(element('small', p.city)); places.append(h);
+          });
+        }
+        const t = element('table');
+        headers(t, ['Карточка WB', 'Кластеры', 'Охват отбора']);
+        const body = t.createTBody();
+        box.append(t);
         const cards = run?.result?.cards;
         if (!cards) {
           const td = body.insertRow().insertCell(); td.colSpan = 3 + pp.length;
@@ -98,8 +116,9 @@
           if (!expanded.has(c.nm)) return;
           const detail = body.insertRow().insertCell(); detail.colSpan = 3 + pp.length; detail.className = 'bidder-detail';
           detail.append(element('strong','Кампания ' + c.campaign + ' · ' + (c.total == null ? 'показы недоступны' : number.format(c.total) + ' показов')));
-          const dt=element('table'), dh=dt.createTHead().insertRow(), db=dt.createTBody();
-          ['Поисковый кластер','Показы','Вес'].forEach(s=>dh.append(element('th',s))); pp.forEach(p=>col(dh,p));
+          const dt=element('table');
+          headers(dt, ['Поисковый кластер','Показы','Вес']);
+          const db=dt.createTBody();
           c.clusters.forEach(k => {
             const tr=db.insertRow(); tr.append(element('th',k.phrase)); tr.insertCell().textContent=number.format(k.weight);
             tr.insertCell().textContent=pct(k.weight,c.total);
@@ -115,7 +134,8 @@
       function show(state) {
         online = state.online; run = state.run;
         if (!touched && run && !restoredId) {
-          selected = new Set(run.settings.pickups.map(p=>p.key));
+          const stored = new Set(run.settings.pickups.map(p=>p.key));
+          selected = new Set(points.filter(p=>stored.has(p.key)).map(p=>p.key));
           get('coverage').value = run.settings.coverage; restoredId = true; options();
         }
         const end = run ? Date.parse(run.day + 'T12:00:00Z') : null;

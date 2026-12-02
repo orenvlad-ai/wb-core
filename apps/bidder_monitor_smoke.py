@@ -1,8 +1,10 @@
 """Local end-to-end manual launch, concurrent cycle lock, and exact buyer-search guards."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import sys
 import tempfile
 from unittest.mock import patch
@@ -18,6 +20,7 @@ from packages.adapters.bidder_browser import ObservationError, StorefrontUnavail
 from packages.adapters.bidder_weights import TARGETS
 from packages.application.bidder_monitor import BidderError, MonitorStore, pickups
 from packages.application.business_data_cycle_dispatch import _launcher_lock
+from packages.contracts.wb_regional_supply import DISTRICT_KEYS
 
 
 def weights(_root, _day):
@@ -30,16 +33,15 @@ def run_ui(driver, folder):
     store.initialize()
     store.beat(recover=True)
     points = pickups()
-    assert len(points) == 16 and len({p["key"] for p in points}) == 16
-    assert all(sum(p["district"] == q["district"] for q in points) == 2 for p in points)
-    assert len({(p["city"], p["address"]) for p in points}) == 16
+    assert Counter(p["wb_region"] for p in points) == dict.fromkeys(DISTRICT_KEYS, 2)
+    assert len(points) == len({p["key"] for p in points}) == len({p["address"] for p in points}) == 12
     calls = []
 
     @contextmanager
     def fixture_session(point):
         def read(phrase, skus):
             calls.append((point["key"], phrase))
-            rank = 4 if point == points[0] else 10
+            rank = 4 if point["key"] in {points[0]["key"], "yufo_rostov_krasnoarmeyskaya_87"} else 10
             return {"state": "ok", "ranks": {str(skus[0]): rank + (2 if phrase == "плёнка" else 0)},
                     "at": "2026-12-02T10:00:00+00:00", "depth": 40, "dest": "1"}
         yield read
@@ -59,10 +61,20 @@ def run_ui(driver, folder):
         expect(start).to_be_visible()
         page.locator(".bidder-points summary").click()
         options = page.locator(".bidder-options input")
-        expect(options).to_have_count(16)
-        options.nth(2).check()
+        expect(options).to_have_count(12)
+        expect(page.locator(".bidder-options legend")).to_have_text([
+            "Центральный", "Северо-Западный", "Приволжский", "Уральский",
+            "Южный и Северо-Кавказский", "Дальневосточный и Сибирский"])
+        options.first.uncheck()
+        south = page.get_by_role("group", name="Южный и Северо-Кавказский").get_by_role("checkbox")
+        south.nth(0).check()
+        south.nth(1).check()
         page.locator(".bidder-points summary").click()
-        expect(page.locator("[data-bidder-table] thead th")).to_have_count(5)
+        region_header = page.locator('[data-bidder-table] th[scope="colgroup"]')
+        expect(region_header).to_have_text("ЮФО/СКФО")
+        expect(region_header).to_have_attribute("colspan", "2")
+        expect(page.locator("[data-bidder-table] thead tr").nth(1).locator("small")).to_have_text(
+            ["Ростов-на-Дону", "Пятигорск"])
         assert page.request.post(base + "/runs", data={"id": str(uuid4()), "coverage": 90,
                                   "pickups": [points[0]["key"]]}).status == 403
         with _launcher_lock(f.runtime_dir):
@@ -92,6 +104,21 @@ def run_ui(driver, folder):
         expect(page.locator("[data-bidder]")).to_be_hidden()
         page.get_by_role("button",name="Bidder",exact=True).click()
         expect(page.locator("[data-bidder]")).to_be_visible()
+        # Open a retained run made before the WB report groups replaced eight districts.
+        archived = dict(points[0], key="yufo_rostov_gorkogo_242", short="Горького", city="Ростов-на-Дону")
+        old_settings = {"pickups":[archived], "coverage":90}
+        with store.connection(write=True) as db:
+            db.execute("UPDATE runs SET settings=? WHERE id=?", (json.dumps(old_settings), job["id"]))
+        assert store.submit(job["id"], "owner", [archived["key"]], 90) == job["id"]
+        try:
+            store.submit(str(uuid4()), "owner", [archived["key"]], 90)
+            raise AssertionError("retired point was accepted for a new run")
+        except BidderError as exc:
+            assert exc.status == 400
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("[data-bidder-count]")).to_have_text("0")
+        expect(page.locator("[data-bidder-table] th[scope=colgroup]")).to_have_text("Прошлый замер")
+        expect(start).to_be_disabled()
         assert not errors, errors
         browser.close()
 
@@ -170,7 +197,7 @@ def storefront(driver):
         measure(page,point,"стекло",[110],expected_dest="88")
         raise AssertionError("search document denial must stop the run")
     except StorefrontUnavailable as exc:
-        assert "498" in str(exc)
+        assert "498" in str(exc) and "страницы поиска" in str(exc)
     assert address_key("Москва 1-я улица 2") != address_key("Москва 2-я улица 1")
     browser.close()
 
