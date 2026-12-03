@@ -32,12 +32,15 @@ def dispatch(handler, parsed, *, user, same_origin, write_json):
         if not directory or not Path(directory).is_absolute():
             raise BidderError("Хранилище отдельного исполнителя Bidder не подключено", 503)
         store = MonitorStore(directory)
+        if handler.command == "GET" and path == "/skus":
+            respond(200, store.sku_options())
+            return
         if handler.command == "GET" and path == "/latest":
             respond(200, store.status())
             return
-        match = re.fullmatch(r"/runs/([0-9a-f-]{36})", path)
+        match = re.fullmatch(r"/runs/([0-9a-f-]{36})(/progress)?", path)
         if handler.command == "GET" and match:
-            respond(200, store.status(match[1]))
+            respond(200, store.progress(match[1]) if match[2] else store.status(match[1]))
             return
         if path != "/runs" or handler.command != "POST":
             raise BidderError("Метод или адрес Bidder не поддерживается", 404)
@@ -51,11 +54,11 @@ def dispatch(handler, parsed, *, user, same_origin, write_json):
         if not (0 < length <= 4096) or headers.get("Transfer-Encoding"):
             raise BidderError("Некорректный размер запроса", 413)
         data = json.loads(handler.rfile.read(length))
-        if not isinstance(data, dict) or set(data) != {"id", "pickups", "coverage"}:
+        if not isinstance(data, dict) or set(data) not in ({"id", "pickups", "coverage"}, {"id", "pickups", "coverage", "skus"}):
             raise BidderError("Проверьте параметры замера")
         if not isinstance(data["id"], str) or str(UUID(data["id"])) != data["id"]:
             raise BidderError("Некорректный номер запуска")
-        run_id = store.submit(data["id"], user["username"], data["pickups"], data["coverage"])
+        run_id = store.submit(data["id"], user["username"], data["pickups"], data["coverage"], **({"skus": data["skus"]} if "skus" in data else {}))
         respond(202, store.status(run_id))
     except BidderError as exc:
         respond(exc.status, {"error": str(exc)})

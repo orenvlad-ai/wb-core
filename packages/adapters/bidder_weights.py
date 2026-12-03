@@ -222,7 +222,7 @@ def _totals(observation, target, days, source):
     return totals
 
 
-def build_weights(observations: list[dict], day: date, *, total_source="positions") -> list[dict]:
+def build_weights(observations: list[dict], day: date, *, total_source="positions", targets=TARGETS) -> list[dict]:
     """Validate real observation envelopes; isolate malformed/omitted SKU rows."""
     days = _days(day)
     if total_source not in TOTAL_BASES:
@@ -232,9 +232,9 @@ def build_weights(observations: list[dict], day: date, *, total_source="position
         clusters_observation = _observation(observations, CLUSTERS_PATH, days)
         totals_observation = _observation(observations, POSITIONS_PATH if total_source == "positions" else FLAT_PATH, days)
     except WeightsError as exc:
-        return [_failure(t, str(exc), basis=basis) for t in TARGETS]
+        return [_failure(t, str(exc), basis=basis) for t in targets]
     result = []
-    for target in TARGETS:
+    for target in targets:
         try:
             clusters, found_days = _clusters(clusters_observation, target, days)
             totals = _totals(totals_observation, target, days, total_source)
@@ -283,11 +283,11 @@ class _NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def _fetch_observations(day: date, token: str) -> list[dict]:
+def _fetch_observations(day: date, token: str, targets=TARGETS) -> list[dict]:
     days = _days(day)
-    items = [{"advertId": t["campaign"], "nmId": t["nm"]} for t in TARGETS]
-    query = parse.urlencode({"advertIds": ",".join(str(t["campaign"]) for t in TARGETS),
-                             "nmIds": ",".join(str(t["nm"]) for t in TARGETS),
+    items = [{"advertId": t["campaign"], "nmId": t["nm"]} for t in targets]
+    query = parse.urlencode({"advertIds": ",".join(str(i) for i in sorted({t["campaign"] for t in targets})),
+                             "nmIds": ",".join(str(i) for i in sorted({t["nm"] for t in targets})),
                              "beginDate": days[0], "endDate": days[-1]})
     calls = [(CLUSTERS_PATH, {"from": days[0], "to": days[-1], "items": items}),
              (POSITIONS_PATH + "?" + query, None)]

@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import date
 import fcntl
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -28,10 +29,13 @@ def exclusive(root):
         yield
 
 
-def perform(store, job, *, weights=load_weights, session=point_session, budget=3600):
+def perform(store, job, *, weights=load_weights, session=point_session, budget=None):
     options = job["settings"]
-    rows = weights(store.root, date.fromisoformat(job["day"]))
-    result = plan(rows, options["coverage"])
+    if job.get("result"):
+        result = json.loads(job["result"])
+    else:
+        rows = weights(store.root, date.fromisoformat(job["day"]))
+        result = plan(rows, options["coverage"])
     phrases = {}
     for card in result["cards"]:
         for cluster in card["clusters"]:
@@ -40,9 +44,13 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
     points = options["pickups"]
     total = len(phrases) * len(points)
     done = 0
-    deadline = time.monotonic() + budget
+    allowance = max(3600, len(points) * 120 + total * 15) if budget is None else budget
+    deadline = time.monotonic() + allowance
     def save(state, message):
         store.update(job["id"], state, message, done, total, result)
+    result["incremental"] = True
+    # Persist the frozen plan once; checkpoints store only the new observation.
+    save("running", "Готовим замер")
     if not total:
         save("failed", "Нет подходящих данных о показах за выбранные 14 дней")
         return
@@ -52,7 +60,8 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
         unit = {"observations": {}, "summary": {}, "error": None}
         result["points"][point["key"]] = unit
         seen = 0
-        save("running", "Проверяем ПВЗ · " + point["city"] + " · " + point["short"])
+        label = point["city"] + " · " + point["short"]
+        store.checkpoint(job["id"], "Проверяем ПВЗ · " + label, done, total, point["key"], "", {"error": None})
         try:
             if storefront_error:
                 raise ObservationError("Замер этого ПВЗ пропущен после ограничения доступа со стороны WB")
@@ -65,6 +74,8 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
                         raise ObservationError("Истекло время запуска")
                     try:
                         unit["observations"][phrase] = read(phrase, skus)
+                        if unit["observations"][phrase]["state"] == "partial":
+                            errors = True
                         failures = 0
                     except (PickupUnavailable, StorefrontUnavailable):
                         raise
@@ -74,8 +85,7 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
                         failures += 1
                     seen += 1
                     done += 1
-                    unit["summary"] = {str(c["nm"]): summarize(c, unit["observations"]) for c in result["cards"]}
-                    save("running", point["city"] + " · " + point["short"])
+                    store.checkpoint(job["id"], label, done, total, point["key"], phrase, unit["observations"][phrase])
                     if failures >= 3:
                         raise ObservationError("Три выдачи подряд не удалось подтвердить")
         except ObservationError as exc:
@@ -85,8 +95,8 @@ def perform(store, job, *, weights=load_weights, session=point_session, budget=3
             unit["error"] = str(exc)
         done += len(phrases) - seen
         unit["summary"] = {str(card["nm"]): summarize(card, unit["observations"]) for card in result["cards"]}
-        save("running", point["city"] + " · " + point["short"])
-    valid = any(obs.get("state") == "ok" for unit in result["points"].values() for obs in unit["observations"].values())
+        store.checkpoint(job["id"], label, done, total, point["key"], "", {"error": unit["error"]})
+    valid = any(obs.get("state") in ("ok", "partial") for unit in result["points"].values() for obs in unit["observations"].values())
     if not valid:
         save("failed", storefront_error or "Не получено ни одной подтверждённой выдачи")
     elif errors:
