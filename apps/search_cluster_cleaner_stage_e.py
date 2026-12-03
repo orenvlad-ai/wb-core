@@ -31,7 +31,7 @@ from packages.application.search_cluster_cleaner_admission import AdmissionGuard
 from packages.application.search_cluster_cleaner_store import CleanerStore
 from packages.application.search_cluster_cleaner_worker import ManualCleanerWorker
 from packages.application.storage_registry import StoreRegistry
-from packages.contracts.search_cluster_cleaner import Account, CleanerError, Principal, Target, Profile, canonical, digest, query_hash
+from packages.contracts.search_cluster_cleaner import Account, CARD_LOOKUP_ERRORS, CleanerError, Principal, Target, Profile, canonical, digest, query_hash
 
 CANONICAL_CLEANER_OBJECTS=frozenset({'cleaner_active_run','cleaner_apply_continuation','cleaner_auto_decisions','cleaner_auto_decisions_no_delete','cleaner_auto_decisions_no_update','cleaner_baselines','cleaner_baselines_no_delete','cleaner_baselines_no_update','cleaner_daily_schedules','cleaner_daily_occurrences','cleaner_events','cleaner_events_no_delete','cleaner_events_no_update','cleaner_events_page','cleaner_manual_overrides','cleaner_manual_overrides_no_delete','cleaner_manual_overrides_no_update','cleaner_observation_review','cleaner_observations','cleaner_operation_dispatch_monotonic','cleaner_override_heads','cleaner_profile_heads','cleaner_profiles','cleaner_profiles_no_delete','cleaner_profiles_no_update','cleaner_readback_jobs','cleaner_requests','cleaner_requests_no_delete','cleaner_requests_no_update','cleaner_reviews','cleaner_reviews_page','cleaner_run_fifo','cleaner_run_targets','cleaner_runs','cleaner_scan_queue','cleaner_schedule_dates','cleaner_schedule_dates_no_delete','cleaner_schedule_dates_no_update','cleaner_schema','cleaner_settings','cleaner_target_holds','cleaner_unresolved_target','cleaner_write_items','cleaner_write_operations'})
 
@@ -227,7 +227,9 @@ def fetch_current_card(nm_id:int) -> dict:
         if not updated_at or not next_nm:_fail('current_card_incomplete')
         cursor={'limit':100,'updatedAt':updated_at,'nmID':next_nm}
     else:_fail('current_card_incomplete')
-    if len(found)!=1:_fail('current_card_missing_or_duplicate')
+    if len(found) != 1:
+        code = 'current_card_duplicate' if found else 'current_card_missing'
+        raise CleanerError(code, CARD_LOOKUP_ERRORS[code], 409)
     card=found[0]
     if not isinstance(card.get('characteristics'),list):_fail('current_card_incomplete')
     return dict(nm_id=str(nm_id),title=card.get('title'),vendor_code=card.get('vendorCode'),

@@ -10,7 +10,9 @@ from packages.application.search_cluster_cleaner import BATCH_TERMINAL_STATES, b
 from packages.application.search_cluster_cleaner_batch_eligibility import eligibility_rows
 from packages.application.search_cluster_cleaner_store import is_proven_local_contention
 from packages.application.storage_registry import StorageRegistryError
-from packages.contracts.search_cluster_cleaner import CleanerError, Principal, RETRYABLE_READ_CODES
+from packages.contracts.search_cluster_cleaner import (
+    CARD_LOOKUP_ERRORS, CleanerError, Principal, RETRYABLE_PREVIEW_CODES, RETRYABLE_READ_CODES,
+)
 
 CARD_EVIDENCE_CODES={'current_card_drift','current_card_semantics_unavailable','approved_card_source_mismatch'}
 GLOBAL_STOP_CODES={'unauthorized','forbidden','account_mismatch','generation_conflict',
@@ -265,6 +267,12 @@ def _batch_status(cleaner,batch_id,principal,conn,*,prefetch=True):
                  new_checked=None,checked_total=None,confirmed_excluded=None,returned=None,allowed=None,
                  controversial=None,unchanged=None,review_count=None,deferred_count=None,
                  pending_count=None,not_sent_count=None,delivery_state='unknown',already_excluded=None)
+        lookup_code = (job.get('retry_cause') or job.get('error_code')) if job else None
+        lookup_message = CARD_LOOKUP_ERRORS.get(lookup_code)
+        if lookup_message and error_code in {'read_retry_exhausted', 'write_retry_exhausted'}:
+            row['error'] = f'{lookup_message}. Время повторной проверки истекло. Проверьте эту пару.'
+        elif state == 'retry_wait' and error_code in CARD_LOOKUP_ERRORS:
+            row['error'] = CARD_LOOKUP_ERRORS[error_code] + '. Ожидаем повторной проверки.'
         if job and job.get('scan_minus_known') is False:
             row.update(minus_known=False,observed_only=job.get('observed_only'),
                        preliminary_allow=sum(item.get('verdict')=='allow' for item in job.get('scan_decisions',[])),
@@ -671,7 +679,7 @@ class BatchCleanerCoordinator:
                         self._stop(batch,index,code=exc.code,message=str(exc))
                         return self._result(batch['batch_id'])
                 if (child['state']=='failed' and child.get('local_retry_phase')=='prepare'
-                        and child.get('error_code') in RETRYABLE_READ_CODES and not child.get('write_run_id')):
+                        and child.get('error_code') in RETRYABLE_PREVIEW_CODES and not child.get('write_run_id')):
                     return self._defer_read(batch,index,code=child['error_code'],message=child['error'],job_id=child['job_id'])
                 if child['state']=='failed' and child.get('error_code')=='local_not_submitted_retry':
                     from packages.application.search_cluster_cleaner_self_service import ManualCleanerCoordinator
@@ -697,7 +705,7 @@ class BatchCleanerCoordinator:
                 if child['state']=='failed' or (child['state']=='partial' and child.get('error_code')=='minus_pair_omitted'):
                     reason=self._failed_scan_without_write(child,item)
                     if reason:
-                        if reason in RETRYABLE_READ_CODES:
+                        if reason in RETRYABLE_PREVIEW_CODES:
                             return self._defer_read(batch,index,code=reason,
                                 message=('Локальная операция чтения не запущена; ожидаем повтор' if reason=='local_not_submitted_retry'
                                          else 'Чтение WB временно недоступно'),job_id=child['job_id'])

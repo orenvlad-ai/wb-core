@@ -8,6 +8,11 @@ import json
 from typing import Any, Mapping, Protocol
 
 RETRYABLE_READ_CODES={'source_temporarily_unavailable','rate_limited','read_budget','target_budget','local_not_submitted_retry'}
+CARD_LOOKUP_ERRORS = {
+    'current_card_missing': 'WB не вернул карточку с точным артикулом',
+    'current_card_duplicate': 'WB вернул несколько карточек с точным артикулом',
+}
+RETRYABLE_PREVIEW_CODES = RETRYABLE_READ_CODES | CARD_LOOKUP_ERRORS.keys()
 
 RULES_VERSION = "1.0.0"
 COVERAGE_NOTICE = "Проверены ключи, доступные через WB API; полный охват WB не подтверждён"

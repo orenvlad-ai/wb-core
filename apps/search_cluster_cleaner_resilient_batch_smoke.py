@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from contextlib import contextmanager
 from datetime import datetime,timezone,timedelta
 import copy
 import hashlib
@@ -270,7 +271,19 @@ def read_http_diagnostics_and_write_budget():
     assert 24<=calls[0]<=25 and 9<=calls[1]<=10,calls
 
 
-def http_recovery_with_guarded_worker(failed_stage,status):
+@contextmanager
+def exact_card_response(fetch_card, matches):
+    runtime = OfficialApiRuntimeConfig('synthetic', 'https://content-api.wildberries.ru', 2)
+    cards = [{'nmID': 999}] + [{'nmID': 101} for _ in range(matches)]
+    with patch.object(stage_e, 'fetch_current_card', fetch_card), \
+         patch.object(stage_e, 'load_runtime_config', return_value=runtime), \
+         patch.object(stage_e.HttpBackedWbContentSource, '_request_json',
+                      return_value={'cards': cards, 'cursor': {'total': len(cards)}}):
+        yield
+
+
+def recovery_with_guarded_worker(failed_stage, status=408, *, card_matches=None, persistent=False):
+    fetch_card = stage_e.fetch_current_card
     class FlakyWB(FakeWB):
         def __init__(self):
             super().__init__();self.stats_failures=0;self.armed=False
@@ -318,11 +331,17 @@ def http_recovery_with_guarded_worker(failed_stage,status):
                     if service.manual_job(job_id,owner)['stage']==('write_ready' if failed_stage=='preflight' else failed_stage):break
                     child.tick()
                 else:raise AssertionError(failed_stage)
-                if failed_stage=='prepare_ready':
+                expected_code = 'source_temporarily_unavailable'
+                if card_matches is not None:
+                    expected_code = 'current_card_missing' if card_matches == 0 else 'current_card_duplicate'
+                    with exact_card_response(fetch_card, card_matches):
+                        failed = child.tick()
+                elif failed_stage=='prepare_ready':
                     from packages.adapters.wb_content import WbContentHttpStatusError
                     with patch.object(stage_e,'fetch_current_card',side_effect=WbContentHttpStatusError(status,'')):
                         failed=child.tick()
                 elif failed_stage=='preflight':
+                    expected_code = 'local_not_submitted_retry'
                     from packages.application.search_cluster_cleaner_writer import CleanerWriter
                     original_prepare=CleanerWriter.prepare
                     def arm_after_prepare(writer,*args):
@@ -338,10 +357,11 @@ def http_recovery_with_guarded_worker(failed_stage,status):
                 else:
                     fake.armed=True
                     failed=child.tick()
-                assert failed['state']=='failed' and (failed.get('retry_cause') or failed['error_code'])==('local_not_submitted_retry' if failed_stage=='preflight' else 'source_temporarily_unavailable'),failed
+                assert failed['state']=='failed' and (failed.get('retry_cause') or failed['error_code'])==expected_code,failed
                 deferred=parent.tick()
                 assert deferred['items'][0]['state']=='retry_wait' and deferred['current_index']==1,deferred
-                assert not fake.writes and fake.stats_failures==int(failed_stage!='prepare_ready')
+                expected_stats_failures = int(card_matches is None and failed_stage != 'prepare_ready')
+                assert not fake.writes and fake.stats_failures==expected_stats_failures
                 # The second pair completes while the first child is terminal.
                 for _ in range(30):
                     parent.tick()
@@ -356,6 +376,28 @@ def http_recovery_with_guarded_worker(failed_stage,status):
                     fixture_admission=admitted,now=lambda:retry_time[0])
                 child=ManualCleanerCoordinator(service,adapter)
                 assert parent.waiting_only() and not child.pending_jobs()
+                if persistent:
+                    first_failure = retry_time[0]
+                    for delay in READ_RETRY_DELAYS:
+                        retry_time[0] = first_failure + delay
+                        parent.tick()
+                        assert child.pending_jobs() == [job_id]
+                        with exact_card_response(fetch_card, card_matches):
+                            child.tick()
+                        state = parent.tick()
+                        assert state['items'][0]['state'] in {'retry_wait', 'partial'}, state
+                    for _ in range(5):
+                        final = parent.tick()
+                        if final['state'] == 'partial':
+                            break
+                    else:
+                        raise AssertionError('unresolved card kept its batch active')
+                    assert [item['state'] for item in final['items']] == ['partial','complete'], final
+                    assert final['not_started_count'] == 0 and final['items'][0]['checked_total'] > 0
+                    assert 'несколько карточек' in final['items'][0]['error'], final
+                    assert [write['advert_id'] for write in fake.writes] == [12]
+                    assert not parent.pending_batches() and not child.pending_jobs()
+                    return
                 retry_time[0]+=READ_RETRY_DELAYS[0]
                 for _ in range(35):
                     parent.tick()
@@ -365,7 +407,7 @@ def http_recovery_with_guarded_worker(failed_stage,status):
                 else:raise AssertionError('deferred target did not finish')
                 assert state['state']=='complete' and state['done_count']==2,state
                 assert [write['advert_id'] for write in fake.writes]==[12,11],fake.writes
-                assert fake.stats_failures==int(failed_stage!='prepare_ready') and not parent.pending_batches() and not child.pending_jobs()
+                assert fake.stats_failures==expected_stats_failures and not parent.pending_batches() and not child.pending_jobs()
 
 def retry_during_long_first_pass():
     box,cleaner,owner,source,admitted,batch_id=prepared(4)
@@ -433,5 +475,7 @@ if __name__=='__main__':
     exhausted_and_auth_stop()
     read_http_diagnostics_and_write_budget()
     for phase,status in [('fetching',504),('prepare_ready',408),('write_previewing',408),('preflight',408)]:
-        http_recovery_with_guarded_worker(phase,status)
+        recovery_with_guarded_worker(phase,status)
+    recovery_with_guarded_worker('prepare_ready', card_matches=0)
+    recovery_with_guarded_worker('write_previewing', card_matches=2, persistent=True)
     print('search cluster cleaner resilient batch smoke: ok')

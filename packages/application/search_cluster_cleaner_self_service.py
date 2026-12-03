@@ -17,7 +17,7 @@ from apps.production_apply_launcher import execute as production_apply
 from packages.application.search_cluster_cleaner import KeywordCleaner
 from packages.application.search_cluster_cleaner_store import CleanerTransactionRolledBack,is_proven_local_contention
 from packages.application.storage_registry import StorageRegistryError
-from packages.contracts.search_cluster_cleaner import CleanerError, Principal, RETRYABLE_READ_CODES
+from packages.contracts.search_cluster_cleaner import CleanerError, Principal, RETRYABLE_PREVIEW_CODES
 
 
 ADAPTER_NAME='search_cluster_cleaner_manual_v1'
@@ -151,7 +151,7 @@ class ManualCleanerCoordinator:
             job=self._job(job_id)
             if job.get('stage','').endswith('_apply_claimed'):
                 self._settle(job_id,job['stage'].split('_')[0],'ambiguous',{})
-            elif exc.code in RETRYABLE_READ_CODES and job.get('stage') in {'write_previewing','prepare_ready'}:
+            elif exc.code in RETRYABLE_PREVIEW_CODES and job.get('stage') in {'write_previewing','prepare_ready'}:
                 phase='write' if job['stage']=='write_previewing' else 'prepare'
                 if not self._retry_unclaimed(job_id,phase,{'state':'not_submitted','read_error':exc.code}):
                     self._settle(job_id,phase,'ambiguous',{})
