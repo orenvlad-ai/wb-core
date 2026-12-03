@@ -10,6 +10,7 @@ from typing import Any, Mapping, Protocol
 RETRYABLE_READ_CODES={'source_temporarily_unavailable','rate_limited','read_budget','target_budget','local_not_submitted_retry'}
 CARD_LOOKUP_ERRORS = {
     'current_card_missing': 'WB не вернул карточку с точным артикулом',
+    'current_card_listing_incomplete': 'WB не подтвердил полный список карточек',
     'current_card_duplicate': 'WB вернул несколько карточек с точным артикулом',
 }
 RETRYABLE_PREVIEW_CODES = RETRYABLE_READ_CODES | CARD_LOOKUP_ERRORS.keys()
