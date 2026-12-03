@@ -241,7 +241,12 @@ class GuestPage:
         raw = self.call("Network.getResponseBody", {"requestId": rid})
         if raw.get("base64Encoded"):
             raise ObservationError("Неизвестный формат ответа каталога WB")
-        products = json.loads(raw["body"])["products"]
+        catalog_body = json.loads(raw["body"])
+        products = catalog_body["products"]
+        metadata = catalog_body.get("metadata")
+        correction = ""
+        if isinstance(metadata, dict) and metadata.get("original") == phrase and isinstance(metadata.get("title"), str):
+            correction = metadata["title"].strip().casefold()
         ids = [str(p["id"]) for p in products[:DEPTH]]
         if not ids or len(set(ids)) != len(ids) or not all(x.isdecimal() and int(x) > 0 for x in ids):
             raise ObservationError("WB не подтвердил уникальные карточки каталога")
@@ -261,7 +266,11 @@ class GuestPage:
             if active != self.loader:
                 raise ObservationError("WB сменил страницу во время замера")
             shown = self.ui("page")
-            if (shown["heading"].casefold() != phrase.casefold() or not shown["popular"] or not shown["guest"]
+            heading = shown["heading"].casefold()
+            # WB can explicitly correct the original phrase on its own results page.
+            same_search = heading == phrase.casefold() or (
+                bool(correction) and correction == heading == shown.get("search_input", "").casefold())
+            if (not same_search or not shown["popular"] or not shown["guest"]
                     or not matches_address(shown["address"], point)
                     or parse_qs(urlsplit(shown["url"]).query).get("search") != [phrase]):
                 return False
@@ -294,9 +303,15 @@ class GuestPage:
         depth = min(required, matched_count)
         confirmed = {nm: rank for nm, rank in ranks.items() if rank <= depth}
         unverified = [str(nm) for nm in skus if str(nm) not in confirmed and depth < DEPTH]
-        return {"state": "partial" if unverified else "ok", "dest": dest, "confirmed_address": verified["address"],
-                "depth": depth, "limit": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "ranks": confirmed, "unverified": unverified}
+        observed = {
+            "state": "partial" if unverified else "ok", "dest": dest,
+            "confirmed_address": verified["address"], "depth": depth, "limit": DEPTH,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "ranks": confirmed, "unverified": unverified,
+        }
+        if verified["heading"].casefold() != phrase.casefold():
+            observed["displayed_query"] = verified["heading"]
+        return observed
 
 
 @contextmanager

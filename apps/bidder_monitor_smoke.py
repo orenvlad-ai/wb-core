@@ -386,7 +386,9 @@ def storefront(driver):
         url = urlsplit(route.request.url)
         if url.path == "/search/exactmatch/ru/common/v18/search":
             limit = 190 if parse_qs(url.query).get("query") == ["короткий ответ"] else 201
-            route.fulfill(json={"products":[{"id":i} for i in range(101,limit)]}); return
+            query=parse_qs(url.query)["query"][0]
+            meta={"original":query if query=="опечатка" else "посторонний запрос", "title":"исправленный запрос"}
+            route.fulfill(json={"products":[{"id":i} for i in range(101,limit)],"metadata":meta}); return
         html = """<header><button class="menu--address"></button><a>Войти</a></header><dialog role="dialog">
           <label><input type="radio" checked>Пункт выдачи</label><button id="point">Казань, улица Баумана, 12</button>
           <button id="confirm">Заберу отсюда</button></dialog><main></main><script>
@@ -397,6 +399,11 @@ def storefront(driver):
           const phrase=new URLSearchParams(location.search).get('search');
           if(phrase){document.querySelector('main').innerHTML='<h1></h1><button>По популярности</button>';
             document.querySelector('h1').textContent=phrase;
+            if (phrase==='опечатка' || phrase==='чужой заголовок') {
+              document.querySelector('h1').textContent='Исправленный запрос';
+              const input=document.createElement('input');input.type='search';input.value='исправленный запрос';
+              document.querySelector('header').append(input);
+            }
             fetch('/search/exactmatch/ru/common/v18/search?resultset=catalog&sort=popular&dest=88&query='+encodeURIComponent(phrase))
               .then(r=>r.json()).then(x=>{
                 let drawn = 0, warmup = phrase === "поздняя отрисовка";
@@ -433,6 +440,14 @@ def storefront(driver):
     guest.select(point)
     obs = guest.measure(point,"плёнка",[110,155,200,999],"88")
     assert obs["ranks"] == {"110":10,"155":55,"200":100} and obs["depth"] == 100
+    corrected = guest.measure(point,"опечатка",[110],"88")
+    assert corrected["displayed_query"]=="Исправленный запрос" and corrected["ranks"]=={"110":10}
+    with patch("packages.adapters.bidder_browser.SURFACE_SECONDS", 1):
+        try:
+            guest.measure(point,"чужой заголовок",[110],"88")
+            raise AssertionError("a correction from a different original request was accepted")
+        except ObservationError:
+            pass
     late = guest.measure(point,"поздняя отрисовка",[200],"88")
     assert late["ranks"] == {"200":100} and late["depth"] == 100
     top = guest.measure(point,"перестановка",[110],"88")

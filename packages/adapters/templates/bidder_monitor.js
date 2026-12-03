@@ -190,17 +190,19 @@
           const dt=element('table');headers(dt,['Поисковый кластер','Показы','Вес']);
           const db=dt.createTBody();
           for(const k of c.clusters) {
-            const tr=db.insertRow();tr.append(element('th',k.phrase));tr.insertCell().textContent=number.format(k.weight);
+            const tr=db.insertRow(), query=element('th',k.phrase), corrections=new Set();tr.append(query);tr.insertCell().textContent=number.format(k.weight);
             tr.insertCell().textContent=pct(k.weight,c.total);
             const mean=pooled?tr.insertCell():null;let total=0,n=0;
             for(const p of pp) {
               const obs=run.result.points[p.key]?.observations?.[k.phrase],cell=tr.insertCell(),nm=String(c.nm);
+              if(k.selected && obs?.displayed_query) corrections.add(obs.displayed_query);
               const valid=obs && ['partial','ok'].includes(obs.state) && !obs.unverified?.includes(nm);
               const rank=valid && k.selected ? obs.ranks[nm] : null;
               if(typeof rank==='number'){total+=rank;n++;}
               cell.textContent=!k.selected?'·':valid?String(rank??'>100'):'—';
               cell.title=!k.selected?'Вне отбора':valid?(obs.at?new Date(obs.at).toLocaleString('ru-RU'):''):obs?.error || 'Нет подтверждённого замера';
             }
+            if(corrections.size) query.append(element('small','WB показал: '+[...corrections].join(' / ')));
             if(mean){mean.textContent=n?number.format(total/n):'—';mean.title='ПВЗ с точной позицией: '+n+' из '+pp.length;}
           }
           detail.append(dt);
