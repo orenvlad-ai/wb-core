@@ -283,7 +283,12 @@ def _dated_supplier_rows(saved_balances, *, shipment, day, native_context=None):
         require({(r["warehouse_key"], r["nm_id"]): Decimal(str(r["quantity"])) for r in after}
                 == {(r["warehouse_key"], r["nm_id"]): Decimal(str(r["quantity"])) for r in saved_balances},
                 "cost_only_quantity_changed")
-    return after, {"kind": "dated_invoice_revision" if corrected else "native_dated_supplier_components", "date": day,
+    scope = {}
+    if corrected:
+        scope = {"quantity_by_nm": {str(nm): str(expected.get(nm, 0)) for nm in set(expected) | set(prior)}}
+        if native_context:
+            scope["source_ref"] = processing.ref(native_context["operation"])
+    return after, {**scope, "kind": "dated_invoice_revision" if corrected else "native_dated_supplier_components", "date": day,
                    "source_records": records, "capital_by_nm": {str(k): str(v) for k, v in capital.items()}}
 
 
