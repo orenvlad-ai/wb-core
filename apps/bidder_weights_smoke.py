@@ -42,6 +42,58 @@ class WeightsSmoke(unittest.TestCase):
         self.assertEqual(rows[0]['period_start'],DAYS[0])
         self.assertEqual(build_weights(values,DAY,total_source='flat')[0]['total'],84)
 
+    def test_published_catalog_recovery_and_group_reader(self):
+        from packages.adapters.bidder_catalog import daily, prepare, snapshot_path
+        t = TARGETS[0]
+        detail = {"advert_id":t["campaign"], "placement":"search"}
+        stock = dict(contract_name="stock_monitor", period_days=14, report_date=DAY.isoformat(),
+                     generated_at=DAYS[-1]+"T12:00:00Z", rows=[
+                         dict(nm_id=t["nm"], name="iPhone 14", category="Clean",
+                              market={"cpm_bid":{"status":"ready","details":[detail,detail]}}),
+                         dict(nm_id=222, name="iPhone", category="Matte",
+                              market={"cpm_bid":{"status":"stale","details":[detail]}})])
+        calls=[]
+        def fetch(day, token, targets):
+            calls.append(targets)
+            rows=observations()[:2]
+            if len(calls)==1: rows[1]["body"]["rows"].pop(0)
+            return rows
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            first=prepare(root, DAY, stock, "test", fetch=fetch)
+            self.assertEqual(len(calls[0]),1)
+            self.assertEqual(first["rows"][0]["clusters"],{"glass":42})
+            self.assertIsNone(first["rows"][0]["total"])
+            self.assertEqual(first["rows"][1]["error"]["code"],"search_cpm_unconfirmed")
+            second=prepare(root,DAY,stock,"test",fetch=fetch)
+            self.assertEqual(second["rows"][0]["total"],70)
+            prepare(root,DAY,stock,"test",fetch=fetch)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(daily(root,DAY)["rows"],second["rows"])
+            path=snapshot_path(root,DAY)
+            self.assertEqual(path.stat().st_mode & 0o777,0o640)
+            self.assertEqual(path.parent.stat().st_mode & 0o777,0o750)
+
+    def test_catalog_batches_unique_pairs_and_folds_campaigns(self):
+        from packages.adapters.bidder_catalog import prepare
+        stock=dict(contract_name="stock_monitor",period_days=14,report_date=DAY.isoformat(),
+                   generated_at=DAYS[-1]+"T12:00:00Z",rows=[])
+        for nm in range(50):
+            campaigns=[dict(advert_id=100+nm,placement="search")]
+            if nm==0: campaigns+=[dict(advert_id=200,placement="combined"),campaigns[0]]
+            stock["rows"].append(dict(nm_id=1000+nm,name="card",category="Clean",
+                                 market={"cpm_bid":{"status":"ready","details":campaigns}}))
+        batches=[]
+        def fetch(day,token,targets):
+            batches.append(len(targets))
+            with patch.dict(observations.__globals__, TARGETS=targets):
+                return observations()[:2]
+        with tempfile.TemporaryDirectory() as tmp:
+            data=prepare(Path(tmp),DAY,stock,"test",fetch=fetch,pause=lambda _:None)
+        self.assertEqual(batches,[50,1])
+        self.assertEqual((data["rows"][0]["total"],data["rows"][0]["clusters"]),(140,{"glass":84}))
+        self.assertEqual(len(data["rows"]),50)
+
     def test_legacy_snapshot_ignores_unmonitored_card(self):
         values=observations()
         values[0]['body']['items'].append({'advertId':40748140, 'nmId':1235346302, 'dailyStats':None})

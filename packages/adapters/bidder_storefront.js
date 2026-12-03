@@ -17,7 +17,7 @@
   }
   if (action === 'page') {
     return {url:location.href, guest, address:text(header), dialog:!!dialog, pickup:!!radio?.checked,
-      heading:text(all(document, 'h1')[0]),
+      heading:text(all(document, 'h1')[0]), search_input:all(document,'input[type="search"]')[0]?.value || '',
       popular:!!byText(document, 'button', /^По популярности$/),
       ids:all(document, 'article').slice(0, value).map(card =>
         card.querySelector('a[href*="/catalog/"]')?.getAttribute('href')?.match(/\/catalog\/(\d+)\//)?.[1] || '')};
