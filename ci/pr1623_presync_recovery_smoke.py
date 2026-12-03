@@ -435,84 +435,87 @@ class Pr1648StorageRefusalTests(Pr1626StorageRefusalTests):
 
 
 class NestedCleanerTests(unittest.TestCase):
+    RUN = 45800208191
+
     def test_exact_job_and_parent_artifact(self):
         import zipfile
-        from ci import pr1635_cleaner_evidence as n
+        n = r.nested_cleaner_evidence(self.RUN)
 
-        source = {**n.PROFILE['PROFILE'], 'state': 'blocked'}
-        operation = r.recovery_operation_id(n.ORIGINAL_RUN, source)
+        source = {**n.profile['PROFILE'], 'state': 'blocked'}
+        operation = r.recovery_operation_id(n.original_run, source)
         finance = {'write_mode': 'example'}
         claim = dict(state='claimed', operation_id=operation, source=source,
-                     preview_fingerprint=n.PREVIEW, finance_acceptance=finance)
+                     preview_fingerprint=n.preview, finance_acceptance=finance)
         marker = r._claim_marker(operation)
         body = marker + '\n```json\n' + json.dumps(claim) + '\n```'
-        comment = dict(id=n.CLAIM_COMMENT, user=dict(login='github-actions[bot]', id=41898282),
+        comment = dict(id=n.claim_comment, user=dict(login='github-actions[bot]', id=41898282),
                        performed_via_github_app=dict(slug='github-actions'), body=body)
-        run = dict(id=n.RUN, name='Post-merge Release Recovery', path='.github/workflows/release-recovery.yml',
-                   event='workflow_dispatch', run_attempt=1, head_sha=n.RUNNER, head_branch='main',
+        run = dict(id=n.run, name='Post-merge Release Recovery', path='.github/workflows/release-recovery.yml',
+                   event='workflow_dispatch', run_attempt=1, head_sha=n.runner, head_branch='main',
                    status='completed', conclusion='failure', repository={'full_name': r.REPOSITORY},
                    head_repository={'full_name': r.REPOSITORY})
         receipt = dict(schema=r.RECOVERY_SCHEMA, state='ambiguous', operation_id=operation, source=source,
-                       preview_fingerprint=n.PREVIEW, reason='CalledProcessError',
+                       preview_fingerprint=n.preview, reason='CalledProcessError',
                        recovery='readback-only; never repeat canonical deploy')
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w') as archive:
             archive.writestr('recovery-receipt.json', json.dumps(receipt))
         raw_archive = buf.getvalue()
-        artifact = dict(id=n.ARTIFACT, workflow_run={'id': n.RUN}, name=f'release-recovery-{n.ORIGINAL_RUN}-{n.RUN}',
+        artifact = dict(id=n.artifact, workflow_run={'id': n.run}, name=f'release-recovery-{n.original_run}-{n.run}',
                         expired=False, digest='sha256:' + r.digest(raw_archive))
-        failed = dict(id=n.JOB, name=n.JOB_NAME, status='completed', conclusion='failure',
-                      steps=[dict(name=n.STEP_NAME, conclusion='failure')])
+        failed = dict(id=n.job, name='Proven post-merge deploy-tail recovery', status='completed', conclusion='failure',
+                      steps=[dict(name='Validate evidence and preview or continue only the proven tail', conclusion='failure')])
         gate = source['gate_run_id']
         log = ('{"status": "skipped_maintenance", "reason": "skipped_maintenance"}\n'
                'line 30, in _listener_ready\nRuntimeError: cleaner listener not ready for before_complete\n'
-               'line 1285, in deploy_current_checkout\n'
+               f'line {n.adapter_line}, in deploy_current_checkout\n'
                'run_stage("readback",cleaner_precomplete_probe_command,allow_transport_reconciliation=False)\n'
                f"subprocess.CalledProcessError: Command {source['operation_id']} apps/search_cluster_cleaner_release_probe.py"
                f" --phase before_complete --expected-sha {source['merge_sha']} returned non-zero exit status 1.\n").encode()
-        payload = {f'/actions/runs/{n.RUN}': run,
-                   f'/actions/runs/{n.RUN}/artifacts?per_page=100': {'artifacts': [artifact]},
-                   f'/actions/runs/{n.RUN}/jobs?filter=latest&per_page=100': {'jobs': [failed]},
-                   f'/issues/comments/{n.CLAIM_COMMENT}': comment, '/issues/1635/comments?per_page=100&page=1': [comment]}
-        data = {f'/actions/artifacts/{n.ARTIFACT}/zip': raw_archive, f'/actions/jobs/{n.JOB}/logs': log}
+        payload = {f'/actions/runs/{n.run}': run,
+                   f'/actions/runs/{n.run}/artifacts?per_page=100': {'artifacts': [artifact]},
+                   f'/actions/runs/{n.run}/jobs?filter=latest&per_page=100': {'jobs': [failed]},
+                   f'/issues/comments/{n.claim_comment}': comment, f"/issues/{source['pull_request']}/comments?per_page=100&page=1": [comment]}
+        data = {f'/actions/artifacts/{n.artifact}/zip': raw_archive, f'/actions/jobs/{n.job}/logs': log}
         def read(method, path, *, raw):
             self.assertEqual((method, raw), ('GET', True))
             return data[path]
         client = SimpleNamespace(repository=r.REPOSITORY, get=payload.__getitem__, request=read)
         with patch.object(c, 'evidence', return_value={'original_receipt': source, 'failure': {'stage':'pre-sync'}}) as parent, \
-                patch.object(n, 'ARCHIVE_SHA', r.digest(raw_archive)), patch.object(n, 'LOG_SHA', r.digest(log)), \
-                patch.object(n, 'FINANCE_SHA', r.digest(r.canonical_bytes(finance))):
-            proof=r.collect_evidence(client, n.RUN)
-            self.assertEqual(proof['failure']['parent_run'], n.ORIGINAL_RUN)
-            parent.assert_called_once_with(client, release_run_id=n.ORIGINAL_RUN)
-            self.assertEqual(r._prove_failed_stage(log, gate, n.JOB_NAME, release_run_id=n.RUN)['exit_status'], 1)
+                patch.object(n, 'archive_sha', r.digest(raw_archive)), patch.object(n, 'log_sha', r.digest(log)), \
+                patch.object(n, 'finance_sha', r.digest(r.canonical_bytes(finance))):
+            proof=r.collect_evidence(client, n.run)
+            self.assertEqual(proof['failure']['parent_run'], n.original_run)
+            parent.assert_called_once_with(client, release_run_id=n.original_run)
+            self.assertEqual(r._prove_failed_stage(log, gate, 'Proven post-merge deploy-tail recovery', release_run_id=n.run)['exit_status'], 1)
             for record, key, bad in ((run,'event','workflow_run'), (run,'run_attempt',2), (run,'head_sha','other'),
-                    (artifact,'digest','sha256:other'), (artifact['workflow_run'],'id',n.ORIGINAL_RUN),
-                    (failed,'id',n.JOB+1), (failed['steps'][0],'name','other'), (comment['user'],'login','other'),
-                    (comment,'body',body.replace(n.PREVIEW,'wrong')), (comment,'body',body.replace('example','drift')),
-                    (data,f'/actions/jobs/{n.JOB}/logs',log+b'exit status 255'),
-                    (data,f'/actions/artifacts/{n.ARTIFACT}/zip',raw_archive+b'other')):
+                    (artifact,'digest','sha256:other'), (artifact['workflow_run'],'id',n.original_run),
+                    (failed,'id',n.job+1), (failed['steps'][0],'name','other'), (comment['user'],'login','other'),
+                    (comment,'body',body.replace(n.preview,'wrong')), (comment,'body',body.replace('example','drift')),
+                    (data,f'/actions/jobs/{n.job}/logs',log+b'exit status 255'),
+                    (data,f'/actions/artifacts/{n.artifact}/zip',raw_archive+b'other')):
                 old=record[key]
                 with self.subTest(key=key), self.assertRaises(r.RecoveryError):
                     record[key]=bad
-                    r.collect_evidence(client,n.RUN)
+                    r.collect_evidence(client,n.run)
                 record[key]=old
-            for bad in (log.replace(b'before_complete',b'after_complete'),log.replace(b'1285',b'1290'),
+            for bad in (log.replace(b'before_complete',b'after_complete'),log.replace(str(n.adapter_line).encode(),b'1290'),
                         log.replace(b'exit status 1',b'exit status 255'),log+b'subprocess.CalledProcessError: Command X'):
-                with patch.object(n,'LOG_SHA',r.digest(bad)),self.assertRaises(r.RecoveryError):
-                    n.prove_job(bad,gate,n.JOB_NAME)
+                with patch.object(n,'log_sha',r.digest(bad)),self.assertRaises(r.RecoveryError):
+                    n.prove_job(bad,gate,'Proven post-merge deploy-tail recovery')
 
     def test_one_cas_and_no_activation_or_restart(self):
         from apps.registry_upload_http_entrypoint_hosted_runtime import load_hosted_runtime_target
-        from ci import post_merge_release_recovery_smoke as g, pr1635_cleaner_evidence as n
+        from ci import post_merge_release_recovery_smoke as g
+        n = r.nested_cleaner_evidence(self.RUN)
         target=load_hosted_runtime_target(r.TARGET_FILE)
-        built=r.build_stage_commands(target,n.PROFILE['PROFILE']['merge_sha'],'a'*64,123,release_run_id=n.RUN)
+        built=r.build_stage_commands(target,n.profile['PROFILE']['merge_sha'],'a'*64,123,release_run_id=n.run)
         self.assertNotIn('activation',built)
         self.assertNotIn('normal_activation_tail',built)
         self.assertIn('--phase before_complete',built['cleaner_precomplete_probe'][-1])
         for probe, owner_drift in ((0,False),(1,False),(0,True)):
             v=g.preview()
-            v['release_run_id']=n.RUN
+            v['release_run_id']=n.run
             owner={'owner':{'phase':'mutation_started'}}
             v['existing_started_owner']=owner
             activation={'status':'skipped_maintenance','reason':'skipped_maintenance'}
@@ -545,10 +548,10 @@ class NestedCleanerTests(unittest.TestCase):
                 g.restore_apply(originals)
 
     def test_consumed_nested_claim_only_reads_the_completion_and_finishes_its_owner(self):
-        from ci import pr1635_cleaner_evidence as n
+        n = r.nested_cleaner_evidence(self.RUN)
 
-        source = n.PROFILE['PROFILE']
-        operation = r.recovery_operation_id(n.RUN, source)
+        source = n.profile['PROFILE']
+        operation = r.recovery_operation_id(n.run, source)
         fingerprint = 'a' * 64
         client = CommentsClient()
         claim = dict(operation_id=operation, state='claimed', source=source, preview_fingerprint=fingerprint)
@@ -562,11 +565,11 @@ class NestedCleanerTests(unittest.TestCase):
             mock(r, 'prove_repo_only_descendant', return_value={})
             current = mock(r, 'collect_prestate')
             stage = mock(r, '_run_stage', side_effect=AssertionError('A consumed claim cannot execute a stage'))
-            mock(n, 'FINANCE_SHA', new=r.digest(r.canonical_bytes(finance)))
+            mock(n, 'finance_sha', new=r.digest(r.canonical_bytes(finance)))
             owner = mock(n, 'verify_owner')
             finish = mock(r, '_finish_deploy_protection', return_value={'finished': True})
             def read():
-                return r.existing_recovery_readback(client, n.RUN, fingerprint, None)['state']
+                return r.existing_recovery_readback(client, n.run, fingerprint, None)['state']
             current.side_effect = r.RecoveryError('incomplete')
             self.assertEqual(read(), 'ambiguous')
             current.side_effect = None
@@ -585,11 +588,11 @@ class NestedCleanerTests(unittest.TestCase):
 
 
     def test_original_owner_finance_and_scope(self):
-        from ci import pr1635_cleaner_evidence as n
-        actual={'phase':'mutation_started','fingerprint':n.STARTED_OWNER}
+        n = r.nested_cleaner_evidence(self.RUN)
+        actual={'phase':'mutation_started','fingerprint':n.started_owner}
         started={'owner':actual,'quiet':True,'baseline_unit_changes':{}}
         finance={'example':'exact'}
-        with patch.object(n,'FINANCE_SHA',r.digest(r.canonical_bytes(finance))), \
+        with patch.object(n,'finance_sha',r.digest(r.canonical_bytes(finance))), \
                 patch.object(n,'verify_owner',return_value=actual),patch.object(c,'storage_preflight') as gate:
             n.verify_before(None,{'finance_pilot':finance},started)
             gate.assert_called_once()
@@ -599,6 +602,10 @@ class NestedCleanerTests(unittest.TestCase):
                     n.verify_before(None,{'finance_pilot':state},owner)
             gate.assert_called_once()
 
+
+
+class Pr1672NestedCleanerTests(NestedCleanerTests):
+    RUN = 47058091824
 
 
 if __name__ == '__main__':
