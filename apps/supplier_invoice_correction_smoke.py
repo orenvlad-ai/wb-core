@@ -20,7 +20,7 @@ def expect_failure(message, fn):
     try:
         fn()
     except ValueError as exc:
-        assert message in str(exc), exc
+        assert message.casefold() in str(exc).casefold(), exc
     else:
         raise AssertionError("Expected rejection: " + message)
 
@@ -98,7 +98,43 @@ def check_credit_controls():
         correction._check_credit_date(conn,"advance/test","two","2026-01-03")
 
 
+def check_revaluation_rollback(root):
+    from apps.supplier_payment_advance_smoke import fixture as advance_fixture, allocate
+    from apps.cny_ledger_smoke import _save_conversion, _save_payment
+    from packages.application.cny_preparation_intents import TABLE
+    runtime, ledger = advance_fixture(root, opening="200")
+    _save_conversion(runtime, document_id="old-fx", operation_datetime="2026-07-01T10:00:00Z",
+                     cny_amount="100", rub_amount="2100")
+    allocate(runtime, ledger)
+    operations = runtime.list_cny_ledger_operations()
+    advance = next(op for op in operations if op["operation_type"] == "supplier_advance_out")
+    with sqlite3.connect(runtime.db_path) as conn:
+        correction._ensure_versions(conn)
+        conn.execute(f"INSERT INTO {versions.ALLOCATIONS} VALUES (?,?,?,?,?,?)", (
+            "advance/" + advance["operation_id"], "new-order", "test", "25", "25", str(abs(Decimal(advance["rub_value_delta"])))))
+        original_request = conn.execute(f"SELECT * FROM {TABLE}").fetchall()
+    opening = next(doc["document_id"] for doc in runtime.list_cny_documents() if doc["document_type"] == "opening_balance")
+    for identity in (opening, "old-fx", "balance"):
+        before = runtime.load_cny_document(identity)
+        expect_failure("аванс", lambda: ledger.delete_document(identity))
+        assert runtime.load_cny_document(identity) == before
+        assert runtime.list_cny_ledger_operations() == operations
+        with sqlite3.connect(runtime.db_path) as conn:
+            assert conn.execute(f"SELECT * FROM {TABLE}").fetchall() == original_request
+    from apps.supplier_payment_advance_smoke import source, HEADER
+    source(runtime, {**HEADER, "shipment_id": "independent", "invoice_no": "other", "invoice_amount_total": 10,
+                     "declared_invoice_total": 10, "product_amount_total": 10, "product_qty_total": 1},
+           [{"line_id":"other-product", "line_type":"product", "internal_nm_id":102, "qty":1,
+             "unit_price":10, "amount":10, "match_status":"matched"}])
+    _save_payment(runtime, "later", "independent", "2026-07-04T10:00:00Z", "3")
+    replay = ledger.replay_ledger(reason="later independent payment")
+    assert replay["status"] == "ok", replay
+    assert any(op["source_document_id"] == "later" and op["status"] == "posted" for op in runtime.list_cny_ledger_operations())
+
+
 if __name__ == "__main__":
+    with TemporaryDirectory() as temp:
+        check_revaluation_rollback(temp)
     check_credit_controls()
     with TemporaryDirectory() as temp:
         check(Path(temp))

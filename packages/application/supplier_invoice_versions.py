@@ -113,6 +113,19 @@ def guard_advance_documents(conn, before, after):
         if before.get(key) != after.get(key):
             raise ValueError("Аванс из этого документа уже зачтён в инвойсе. Сначала освободите зачёт.")
 
+    if not sources:
+        return
+    last_day = max(op["operation_date"] for op in sources.values())
+    changed = [key for key in before.keys() | after.keys() if before.get(key) != after.get(key)]
+    if not any(doc["operation_date"] <= last_day for key in changed for doc in (before.get(key), after.get(key)) if doc):
+        return
+    from packages.application.cny_ledger import CnyLedgerBlock
+    from packages.application.registry_upload_db_backed_runtime import _cny_document_to_dict
+    documents = [_cny_document_to_dict(row) for row in conn.execute(
+        "SELECT * FROM sheet_vitrina_v1_cny_documents WHERE status<>'excluded' AND operation_date<=?", (last_day,))]
+    proposed, _, _, _, _ = CnyLedgerBlock.calculate_operations(documents, {}, now=last_day + "T23:59:59Z")
+    guard_advance_replay(conn, proposed)
+
 
 def guard_advance_replay(conn, operations):
     old = guarded_advance_sources(conn)
