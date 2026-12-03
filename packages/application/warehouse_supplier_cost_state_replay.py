@@ -904,7 +904,7 @@ def _supplier_sources(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]
         raise WarehouseSupplierCostStateReplayError(
             "canonical supplier source tables are unavailable: " + ", ".join(missing)
         )
-    return {
+    sources = {
         "shipments": _rows(
             conn,
             "SELECT * FROM sheet_vitrina_v1_supplier_shipments ORDER BY shipment_id",
@@ -957,6 +957,10 @@ def _supplier_sources(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]
             else []
         ),
     }
+    from packages.application.supplier_invoice_versions import select_sources
+    select_sources(conn, sources)
+    return sources
+
 
 
 def _latest_supplier_state(

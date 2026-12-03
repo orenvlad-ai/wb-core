@@ -328,7 +328,7 @@ def prepare(runtime, operation_id, *, now, before_book=None, cohort_refs=None, o
                 require(key not in daily_index or daily_index[key]==row,'cohort_daily_operand_changed')
                 daily_index[key]=row
         daily=[daily_index[key] for key in sorted(daily_index)]
-        queries=[query for m in natives for query in sources.source_queries(m['operation'])]
+        queries=[query for m in natives for query in sources.source_queries(m['operation'],conn)]
         queries.extend(recovery_queries)
         for item in obligations:
             body='inputs_json' if 'inputs_json' in item else 'length(CAST(inputs_json AS BLOB))'

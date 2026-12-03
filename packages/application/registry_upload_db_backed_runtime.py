@@ -6140,6 +6140,8 @@ class RegistryUploadDbBackedRuntime:
             supplier_before = begin_source_change(conn, [shipment_id])
             from packages.application import operator_supplier_shipments as operator_receipts
             operator_receipts.before_write(conn, shipment_id, operator_request)
+            from packages.application.supplier_invoice_versions import guard_ordinary_save
+            guard_ordinary_save(conn, shipment_id, header, lines)
             conn.execute(
                 """
                 INSERT INTO sheet_vitrina_v1_supplier_shipments(
@@ -6374,7 +6376,12 @@ class RegistryUploadDbBackedRuntime:
                 ORDER BY shipment_date DESC, created_at DESC
                 """
             ).fetchall()
-            return [_supplier_shipment_row_to_dict(row) for row in rows]
+            from packages.application.supplier_invoice_versions import annotate_header, effective_version, exists, VERSIONS
+            result = [_supplier_shipment_row_to_dict(row) for row in rows]
+            if exists(conn, VERSIONS):
+                for header in result:
+                    annotate_header(header, effective_version(conn, header["shipment_id"]))
+            return result
 
     def list_active_ff_facilities(self) -> list[dict[str, Any]]:
         try:
@@ -6438,8 +6445,9 @@ class RegistryUploadDbBackedRuntime:
                 """,
                 (shipment_id,),
             ).fetchall()
+            from packages.application.supplier_invoice_versions import effective_version, annotate_header
             return {
-                "header": _supplier_shipment_header_to_dict(header_row),
+                "header": annotate_header(_supplier_shipment_header_to_dict(header_row), effective_version(conn, shipment_id)),
                 "lines": [_supplier_shipment_line_to_dict(row) for row in line_rows],
             }
 
@@ -7788,6 +7796,9 @@ class RegistryUploadDbBackedRuntime:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            from packages.application.supplier_invoice_versions import guard_advance_replay
+            guard_advance_replay(conn, operations)
             conn.execute("DELETE FROM sheet_vitrina_v1_cny_ledger_operations")
             conn.executemany(
                 """

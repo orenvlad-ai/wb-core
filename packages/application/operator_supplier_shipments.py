@@ -22,7 +22,7 @@ DOMAIN = "supplier_shipment"
 TABLE = "sheet_vitrina_v1_operator_supplier_receipts"
 REJECTIONS = "sheet_vitrina_v1_operator_supplier_rejections"
 WIRE_FIELD = "operator_wire_json"
-TITLES = {"create": "Создание заказа поставщику", "edit": "Изменение заказа поставщику",
+TITLES = {"invoice_correction": "Корректировка состава инвойса", "create": "Создание заказа поставщику", "edit": "Изменение заказа поставщику",
           "archive": "Архивирование заказа поставщику", "rematch": "Сопоставление SKU заказа",
           "price_check": "Проверка цен заказа", "completeness": "Подтверждение полноты расходов"}
 

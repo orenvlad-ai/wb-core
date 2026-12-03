@@ -196,6 +196,9 @@ def build_supplier_payment_readiness(
         if shipment.get("invoice_amount_total") is not None
         else shipment.get("declared_invoice_total")
     )
+    settlement = shipment.get("invoice_settlement")
+    if settlement:
+        invoice_total = _parse_decimal(settlement["net_before_payments_cny"])
     invoice_currency = str(shipment.get("currency") or "").strip().upper()
     posted_documents: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -241,7 +244,9 @@ def build_supplier_payment_readiness(
     blockers: list[dict[str, str]] = []
     if allocation_invalid:
         blockers.append({"code": "supplier_payment_allocation_invalid", "reason_ru": "Не подтверждено распределение оплаты и переплаты поставщику."})
-    if invoice_total is None or invoice_total <= Decimal("0"):
+    covered_by_advance = bool(settlement and invoice_total == 0
+                              and (_parse_decimal(settlement.get("supplier_advance_cny")) or 0) > 0)
+    if invoice_total is None or (invoice_total <= 0 and not covered_by_advance):
         blockers.append(
             {"code": "invoice_total_missing", "reason_ru": "Не подтверждена сумма invoice."}
         )
@@ -274,7 +279,7 @@ def build_supplier_payment_readiness(
     ratio = (
         min(Decimal("1"), confirmed_paid / invoice_total)
         if invoice_total is not None and invoice_total > Decimal("0")
-        else Decimal("0")
+        else Decimal("1") if covered_by_advance and complete else Decimal("0")
     )
     return {
         "status": status,

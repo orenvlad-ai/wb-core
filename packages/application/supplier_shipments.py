@@ -279,6 +279,7 @@ class SupplierShipmentsBlock:
         *,
         uploaded_filename: str | None = None,
         uploaded_content_type: str | None = None,
+        for_correction: bool = False,
     ) -> dict[str, Any]:
         filename = _safe_filename(uploaded_filename or "supplier-invoice.xlsx")
         if not filename.lower().endswith(".xlsx"):
@@ -286,7 +287,7 @@ class SupplierShipmentsBlock:
         created_at = self.timestamp_factory()
         parsed_payload = parse_supplier_invoice_xlsx(
             workbook_bytes,
-            filename=filename,
+            filename=filename, for_correction=for_correction,
         )
         parsed_payload["metadata"] = _supplier_order_metadata(parsed_payload.get("metadata"))
         nomenclature_items = self._active_nomenclature_items()
@@ -367,6 +368,8 @@ class SupplierShipmentsBlock:
         upload = self.runtime.load_supplier_shipment_upload(upload_id)
         if upload is None:
             raise ValueError(f"supplier shipment upload not found: {upload_id}")
+        if upload["parsed_payload"].get("correction_only"):
+            raise ValueError("Файл корректировки относится к существующему заказу")
         now = self.timestamp_factory()
         business_today = supplier_business_today(timestamp=now)
         edited_payload = _resolve_edited_payload(payload, fallback=upload["parsed_payload"])

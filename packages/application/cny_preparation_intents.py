@@ -65,6 +65,8 @@ def begin_source_change(conn: sqlite3.Connection) -> dict[str, Any]:
 def finish_source_change(conn: sqlite3.Connection, before: dict[str, Any], *, force: bool = False) -> None:
     """Caller owns the source transaction; no separate connection or commit."""
     after = capture_source(conn)
+    from packages.application.supplier_invoice_versions import guard_advance_documents
+    guard_advance_documents(conn, before, after)
     before_versions, versions = _versions(before), _versions(after)
     changed = {key for key in before_versions.keys() | versions.keys() if before_versions.get(key) != versions.get(key)}
     current = conn.execute(f"SELECT * FROM {TABLE} WHERE account_id='account'").fetchone()

@@ -2652,6 +2652,33 @@ def _build_handler(
                 _write_json_response(self, HTTPStatus.OK, payload)
                 return
 
+            parts = _supplier_financial_path_parts(parsed.path)
+            if len(parts) == 3 and parts[1] == "invoice-correction" and parts[2] in {"import", "preview", "confirm"}:
+                if not _ensure_supply_operator_role(self, parsed.path):
+                    return
+                from packages.application import supplier_invoice_correction_service as corrections
+                from apps.production_apply_contract import AdapterError
+                try:
+                    if parts[2] == "import":
+                        file = _load_uploaded_file_payload(self, max_request_bytes=21 * 1024 * 1024)
+                        body = file["workbook_bytes"]
+                        if len(body) > 20 * 1024 * 1024:
+                            raise ValueError("Допустимый размер инвойса — 20 МБ")
+                        saved = entrypoint.supplier_shipments_block.parse_upload(body,
+                            uploaded_filename=file["filename"], for_correction=True)
+                        result = {"upload_id": saved["upload_id"], "filename": saved["source_filename"]}
+                    else:
+                        request = _load_request_payload(self, max_request_bytes=2 * 1024 * 1024)
+                        actor = _current_web_user_config_key(self)
+                        result = (corrections.preview(entrypoint.runtime, parts[0], request, actor) if parts[2] == "preview"
+                                  else corrections.confirm(entrypoint.runtime, parts[0], str(request.get("preview_id") or ""), actor,
+                                                           display_actor=_current_web_user_actor(self)))
+                except (ValueError, KeyError, TypeError, AdapterError) as exc:
+                    _write_json_response(self, HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                _write_json_response(self, HTTPStatus.OK, result)
+                return
+
             if _is_supplier_factual_dates_action_path(parsed.path, "preview"):
                 if not _ensure_supply_operator_role(self, parsed.path):
                     return
@@ -4983,6 +5010,24 @@ def _build_handler(
                     filename=filename,
                     as_attachment=True,
                 )
+                return
+
+            parts = _supplier_financial_path_parts(parsed.path)
+            if len(parts) == 3 and parts[1] == "invoice-correction" and parts[2] in {"model", "status"}:
+                if not _ensure_supply_operator_role(self, parsed.path):
+                    return
+                from packages.application import supplier_invoice_correction_service as corrections
+                from apps.production_apply_contract import AdapterError
+                try:
+                    if parts[2] == "model":
+                        result = corrections.correction_model(entrypoint.runtime, parts[0])
+                    else:
+                        token = str(urllib_parse.parse_qs(parsed.query).get("operation_id", [""])[0])
+                        result = corrections.status(entrypoint.runtime, parts[0], token)
+                except (ValueError, AdapterError) as exc:
+                    _write_json_response(self, HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                _write_json_response(self, HTTPStatus.OK, result)
                 return
 
             if _is_supplier_factual_dates_action_path(parsed.path, "status"):
@@ -11797,6 +11842,7 @@ def _render_sheet_vitrina_supplier_ui(
         SUPPLIER_UI_TEMPLATE_PATH.read_text(encoding="utf-8")
     )
     source_acceptance = UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_supplier_acceptance.js").read_text(encoding="utf-8")
+    source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_invoice_correction.js").read_text(encoding="utf-8")
     source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_contract_acceptance.js").read_text(encoding="utf-8")
     template = template.replace("</head>", "<script>\n"+source_acceptance+"\n</script>\n</head>", 1)
     return (

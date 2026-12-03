@@ -688,6 +688,7 @@
           <div class="field">
             <label for="actualFfAcceptanceDateInput">实际入仓日期 / Actual ФФ acceptance date / Фактическая дата приёмки на ФФ</label>
             <input id="actualFfAcceptanceDateInput" type="date">
+            <button id="invoiceCorrectionButton" class="compact" type="button" hidden>Скорректировать инвойс</button>
             <button id="guidedAcceptanceButton" class="compact" type="button" hidden>Принять на FF</button>
           </div>
           <div class="field">
@@ -882,6 +883,28 @@
         </div>
       </section>
     </div>
+    <dialog id="invoiceCorrection" aria-labelledby="invoiceCorrectionTitle" style="width:min(68rem,95vw);max-height:88vh;overflow:auto">
+      <h2 id="invoiceCorrectionTitle">Корректировка инвойса</h2>
+      <div class="toolbar">
+        <label>Способ <select data-field="mode"><option value="upload">Загрузить инвойс фабрики</option><option value="manual">Изменить вручную</option></select></label>
+        <label>Действует с <input type="date" data-field="date"></label>
+      </div>
+      <label>Основание <input data-field="reason" maxlength="1000" placeholder="Что согласовано с фабрикой"></label>
+      <div data-pane="upload"><label>Инвойс фабрики <input type="file" accept=".xlsx" data-field="file"></label></div>
+      <div data-pane="manual" hidden>
+        <datalist id="invoiceCorrectionCatalog"></datalist>
+        <table><thead><tr><th>Тип строки</th><th>Штрихкод / название</th><th>Количество</th><th>Цена, CNY</th><th></th></tr></thead><tbody data-field="rows"></tbody></table>
+        <button type="button" data-action="add">Добавить товар</button> <button type="button" data-action="extra">Добавить упаковку или расход</button>
+      </div>
+      <p role="status" aria-live="polite" data-field="message"></p>
+      <section data-field="comparison"></section>
+      <div class="toolbar">
+        <button type="button" data-action="preview">Сравнить</button>
+        <button type="button" data-action="confirm" hidden>Утвердить корректировку</button>
+        <button type="button" data-action="status" hidden>Проверить результат</button>
+        <button type="button" data-action="close">Закрыть</button>
+      </div>
+    </dialog>
   </main>
 
   <div id="systemModal" class="system-modal-backdrop" hidden>
@@ -2253,6 +2276,9 @@
         actualFfAcceptanceDateInput.readOnly = true;
         actualFfAcceptanceDateInput.disabled = true;
         actualFfAcceptanceDateInput.title = "Дата — read-only результат документа «Принять на FF».";
+        const revisionButton = document.getElementById("invoiceCorrectionButton");
+        revisionButton.hidden = !shipment.shipment_id || isNewShipment;
+        revisionButton.disabled = cardDirty;
         guidedAcceptanceButton.hidden = !config.guided_ff_acceptance;
         guidedAcceptanceButton.disabled = !shipment.shipment_id || Boolean(shipment.actual_ff_acceptance_date);
         guidedAcceptanceButton.textContent = shipment.actual_ff_acceptance_date ? "Принято на FF" : "Принять на FF";
@@ -4694,6 +4720,12 @@
       }
 
       addShipmentButton.addEventListener("click", openNewShipment);
+      document.getElementById("invoiceCorrectionButton").addEventListener("click", () =>
+        window.openInvoiceCorrection({shipmentId: currentShipment.shipment_id, base: shipmentsPath,
+          actor: config.user_config_key, fetchJson, refresh: async (id) => {
+            await loadRegistry();
+            if (currentShipment && currentShipment.shipment_id === id) await openShipment(id);
+          }}));
       guidedAcceptanceButton.addEventListener("click", openGuidedAcceptance);
       guidedAcceptanceMode.addEventListener("change", () => renderGuidedRows(guidedContext));
       guidedAcceptanceFields.addEventListener("input", () => saveGuidedDraft(guidedContext));

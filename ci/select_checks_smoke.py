@@ -206,6 +206,7 @@ BOUNDARIES = {
         "packages/application/supplier_financial_documents.py",
         "packages/application/registry_upload_db_backed_runtime.py",
     ),
+    "supplier_invoice_correction_smoke": ("packages/application/supplier_invoice_correction_service.py",),
     "supplier_invoice_revision_smoke": (
         "packages/application/supplier_shipment_invoice_revision.py",
     ),

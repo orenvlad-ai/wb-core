@@ -251,6 +251,18 @@ def _header_and_revision(
             and int(row.get("internal_nm_id") or 0) > 0
         }
     )
+    from packages.application.supplier_invoice_versions import VERSIONS, exists
+    if exists(conn, VERSIONS):
+        historical_ids = set(nm_ids)
+        versions = []
+        for row in conn.execute(f"SELECT operation_id,effective_date,before_json,after_json FROM {VERSIONS} WHERE shipment_id=? ORDER BY rowid", (shipment_id,)):
+            versions.append((row["operation_id"], row["effective_date"]))
+            for line in json.loads(row["before_json"])["lines"]:
+                if line.get("line_type") == "product" and line.get("internal_nm_id"):
+                    historical_ids.add(int(line["internal_nm_id"]))
+        if versions:
+            material["invoice_versions"] = versions
+            nm_ids = sorted(historical_ids)
     return dict(header), _fingerprint(material), nm_ids, len(_json(material).encode("utf-8"))
 
 

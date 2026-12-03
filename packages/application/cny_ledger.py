@@ -102,6 +102,13 @@ class CnyLedgerBlock:
         from packages.application.cny_preparation_intents import read_account_request, _outcome
         request = read_account_request(self.runtime)
         continuation = _outcome(request) if request else {}
+        advances = _supplier_advances(documents, operations)
+        if advances:
+            from contextlib import closing
+            from packages.application.supplier_shipment_invoice_revision import connect
+            from packages.application.supplier_invoice_versions import advance_balances
+            with closing(connect(self.runtime.db_path)) as conn:
+                advance_balances(conn, advances)
         return {
             "contract_name": CNY_LEDGER_CONTRACT_NAME,
             "status": "ok",
@@ -114,7 +121,7 @@ class CnyLedgerBlock:
                 and str(item.get("status") or "") != CNY_DOCUMENT_STATUS_EXCLUDED
             ],
             "ledger_operations": operations,
-            "supplier_advances": _supplier_advances(documents, operations),
+            "supplier_advances": advances,
             "replay": replay_state,
             "diagnostics": _ledger_diagnostics(operations, replay_state),
             "account_preparation": continuation,
@@ -1225,6 +1232,15 @@ class CnyLedgerBlock:
                 if detail is None:
                     raise ValueError("payment→shipment link is missing")
                 header = dict(detail.get("header") or {})
+                if header.get("invoice_correction_id"):
+                    from contextlib import closing
+                    from packages.application.supplier_shipment_invoice_revision import connect
+                    from packages.application.supplier_invoice_versions import effective_version
+                    with closing(connect(self.runtime.db_path)) as conn:
+                        version = effective_version(conn, shipment_id, str(operation.get("operation_date") or "")[:10])
+                    if version:
+                        header.update(version["totals"])
+                        detail = {**detail, "lines": version["lines"]}
                 product_lines = [
                     {
                         "line_id": line.get("line_id"),

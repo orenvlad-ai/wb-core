@@ -87,6 +87,12 @@ def capture_source(conn: sqlite3.Connection, shipment_id: str) -> dict[str, Any]
     fees = [dict(row) for row in conn.execute(f"SELECT * FROM {PREFIX}supplier_payment_fee_confirmations WHERE supplier_order_id=? ORDER BY confirmation_id", (shipment_id,))] if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(PREFIX+'supplier_payment_fee_confirmations',)).fetchone() else []
     if fees:
         captured['payment_fee_confirmations'] = fees
+    versions = PREFIX + "supplier_invoice_correction_versions"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (versions,)).fetchone():
+        version = conn.execute(f"SELECT operation_id FROM {versions} WHERE shipment_id=? ORDER BY rowid DESC LIMIT 1",
+                               (shipment_id,)).fetchone()
+        if version:
+            captured["invoice_correction_version"] = version[0]
     return captured
 
 

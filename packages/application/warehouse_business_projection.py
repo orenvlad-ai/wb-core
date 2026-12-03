@@ -1561,6 +1561,15 @@ def _candidate_rows(
     missing_dates: list[str] = []
     projected_balance_rows = 0
     started = time.perf_counter()
+    from packages.application import supplier_invoice_versions as invoices
+    from packages.application import operator_supplier_history_sources as history
+    from packages.application.operator_supplier_cost_proof import numerical_supplier_state
+    from packages.application.warehouse_historical_recovery import _supplier_record
+    shipment_id = plan.get("shipment_id", "")
+    dated_source = None
+    if invoices.effective_version(conn, shipment_id):
+        _, allocation = numerical_supplier_state(conn, shipment_id)
+        dated_source = history.component_manifest(conn, shipment_id=shipment_id, allocation=allocation)
     for as_of_date in target_dates:
         version = _exact_base_version(
             conn,
@@ -1582,9 +1591,20 @@ def _candidate_rows(
         else:
             base_version_id = str(version["version_id"])
             balances = _version_balances(conn, version_id=base_version_id)
+            selected_plan = plan
+            if dated_source:
+                edition = history.dated_manifest(dated_source, as_of_date)
+                records = []
+                if as_of_date >= edition["first_payment_date"]:
+                    for line in edition["lines"]:
+                        capital = sum((_decimal(comp["amount_rub"]) for comp in line["current_components"]
+                                       if comp["business_effective_date"] <= as_of_date), ZERO)
+                        record = _supplier_record(edition, line=line, business_date=as_of_date, capital=capital)
+                        records.append({"nm_id": line["nm_id"], "provenance": {"source_records": [record]}})
+                selected_plan = {**plan, "target_rows_after": records}
             projected = _reproject_supplier_source(
                 balances,
-                plan=plan,
+                plan=selected_plan,
                 as_of_date=as_of_date,
             )
             projected_balance_rows += len(projected)
