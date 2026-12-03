@@ -17,13 +17,14 @@ import re
 import sys
 from typing import Any, Mapping
 import tempfile
+import time
 import stat
 
 ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 
 from apps.wb_fbs_warehouse_registry import _load_env_file
-from packages.adapters.wb_content import HttpBackedWbContentSource, WbContentHttpStatusError, WbContentTransportError, _extract_cards, _extract_cursor
+from packages.adapters.wb_content import HttpBackedWbContentSource, WbContentHttpStatusError, WbContentTransportError
 from packages.adapters.official_api_runtime import load_runtime_config
 from packages.adapters.search_cluster_cleaner_wb import CleanerWbSource
 from packages.application.search_cluster_cleaner import KeywordCleaner
@@ -207,30 +208,82 @@ def _admitted_targets(package:dict, targets:list[Target], admission_dir:Path, *,
                              basis='current_card_evidence' if actual else 'package_bound_source_fresh_check_required'))
     return receipts
 
+def _find_current_card(source, runtime, nm_id, *, filtered, deadline):
+    """Return the unique raw card only after a complete traversal of this listing."""
+    filters = {'withPhoto': -1}
+    if filtered:
+        filters['textSearch'] = str(nm_id)
+    cursor = {'limit': 100}
+    seen_ids = set()
+    seen_cursors = set()
+    match = None
+    incomplete = 'current_card_listing_incomplete'
+    page_budget = 3 if filtered else 10
+    for _ in range(page_budget):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        payload = source._request_json(
+            method='POST', url=runtime.base_url + '/content/v2/get/cards/list',
+            token=runtime.token, timeout_seconds=min(runtime.timeout_seconds, remaining),
+            body={'settings': {'cursor': cursor, 'filter': filters}},
+        )
+        if not isinstance(payload, dict) or time.monotonic() > deadline:
+            break
+        cards, after = payload.get('cards'), payload.get('cursor')
+        if not isinstance(cards, list) or not isinstance(after, dict):
+            break
+        total = after.get('total')
+        if type(total) is not int or total != len(cards) or total > cursor['limit']:
+            break
+        for card in cards:
+            if not isinstance(card, dict):
+                raise CleanerError(incomplete, CARD_LOOKUP_ERRORS[incomplete], 503)
+            raw_id = card.get('nmID', card.get('nmId', card.get('nm_id')))
+            if type(raw_id) is int and raw_id > 0:
+                card_id = raw_id
+            elif isinstance(raw_id, str) and re.fullmatch(r'[1-9][0-9]{0,18}', raw_id):
+                card_id = int(raw_id)
+            else:
+                raise CleanerError(incomplete, CARD_LOOKUP_ERRORS[incomplete], 503)
+            if card_id in seen_ids and (card_id == nm_id or not filtered):
+                code = 'current_card_duplicate' if card_id == nm_id else incomplete
+                raise CleanerError(code, CARD_LOOKUP_ERRORS[code], 409 if card_id == nm_id else 503)
+            seen_ids.add(card_id)
+            if card_id == nm_id:
+                match = card
+        if not total:
+            return match
+        next_id = after.get('nmID', after.get('nmId'))
+        updated_at = after.get('updatedAt')
+        # A one-page result needs no continuation. After sending a cursor,
+        # WB requires a fresh position even on a short, nonempty last page.
+        if total < cursor['limit'] and not seen_cursors and next_id is None and updated_at is None:
+            return match
+        if type(next_id) is not int or next_id <= 0 or not isinstance(updated_at, str) or not updated_at.strip():
+            break
+        position = (updated_at, next_id)
+        if position in seen_cursors:
+            break
+        if total < cursor['limit']:
+            return match
+        seen_cursors.add(position)
+        cursor = {'limit': 100, 'updatedAt': updated_at, 'nmID': next_id}
+    raise CleanerError(incomplete, CARD_LOOKUP_ERRORS[incomplete], 503)
+
+
 def fetch_current_card(nm_id:int) -> dict:
-    """Read the exact current Content card; never accept a partial search page."""
+    """Verify by exact ID, falling back to a fresh unfiltered WB listing on a search miss."""
     source=HttpBackedWbContentSource()
     runtime=load_runtime_config(token_env_var='WB_API_TOKEN',default_base_url='https://content-api.wildberries.ru',
                                 base_url_env_var='WB_CONTENT_API_BASE_URL',default_timeout_seconds=20)
     if runtime.base_url!='https://content-api.wildberries.ru':_fail('current_card_origin_invalid')
-    cursor={'limit':100};found=[]
-    for _ in range(3):
-        payload=source._request_json(method='POST',url=runtime.base_url+'/content/v2/get/cards/list',
-                 token=runtime.token,timeout_seconds=runtime.timeout_seconds,
-                 body={'settings':{'cursor':cursor,'filter':{'textSearch':str(nm_id),'withPhoto':-1}}})
-        cards=_extract_cards(payload)
-        found.extend(card for card in cards if str(card.get('nmID') or card.get('nmId') or card.get('nm_id') or '')==str(nm_id))
-        next_cursor=_extract_cursor(payload)
-        if int(next_cursor.get('total') or len(cards))<100:break
-        updated_at=str(next_cursor.get('updatedAt') or '')
-        next_nm=next_cursor.get('nmID') or next_cursor.get('nmId')
-        if not updated_at or not next_nm:_fail('current_card_incomplete')
-        cursor={'limit':100,'updatedAt':updated_at,'nmID':next_nm}
-    else:_fail('current_card_incomplete')
-    if len(found) != 1:
-        code = 'current_card_duplicate' if found else 'current_card_missing'
-        raise CleanerError(code, CARD_LOOKUP_ERRORS[code], 409)
-    card=found[0]
+    deadline = time.monotonic() + runtime.timeout_seconds
+    card = _find_current_card(source, runtime, nm_id, filtered=True, deadline=deadline)
+    if card is None:
+        card = _find_current_card(source, runtime, nm_id, filtered=False, deadline=deadline)
+    if card is None:
+        raise CleanerError('current_card_missing', CARD_LOOKUP_ERRORS['current_card_missing'], 409)
     if not isinstance(card.get('characteristics'),list):_fail('current_card_incomplete')
     return dict(nm_id=str(nm_id),title=card.get('title'),vendor_code=card.get('vendorCode'),
                 description=card.get('description'),characteristics=card['characteristics'],

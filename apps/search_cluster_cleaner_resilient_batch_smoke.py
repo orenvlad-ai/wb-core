@@ -271,6 +271,50 @@ def read_http_diagnostics_and_write_budget():
     assert 24<=calls[0]<=25 and 9<=calls[1]<=10,calls
 
 
+def current_card_catalog_fallback():
+    runtime = OfficialApiRuntimeConfig('synthetic', 'https://content-api.wildberries.ru', 2)
+    raw = dict(nmID=101, subjectID=1571, title='existing', vendorCode='SKU', characteristics=[])
+    def page(cards, **cursor):
+        return dict(cards=cards, cursor=dict(total=len(cards), **cursor))
+    empty = page([])
+    first = page([dict(nmID=i) for i in range(1, 101)], updatedAt='date1', nmID=100)
+
+    def verify(responses, expected_filters, *, error=None):
+        with patch.object(stage_e, 'load_runtime_config', return_value=runtime), \
+             patch.object(stage_e.HttpBackedWbContentSource, '_request_json', side_effect=responses) as request:
+            try:
+                result = stage_e.fetch_current_card(101)
+            except stage_e.CleanerError as exc:
+                assert error and exc.code == error, (error, exc.code)
+            else:
+                assert not error and result['nm_id'] == '101' and result['vendor_code'] == 'SKU', result
+                assert result['subject_id'] == 1571 and result['characteristics'] == raw['characteristics']
+            bodies = [call.kwargs['body']['settings'] for call in request.call_args_list]
+            assert [v['filter'] for v in bodies] == [
+                dict(withPhoto=-1, textSearch='101') if filtered else dict(withPhoto=-1)
+                for filtered in expected_filters], bodies
+            return [v['cursor'] for v in bodies]
+
+    verify([page([raw])], [True])
+    verify([page([dict(nmID=999)]), page([raw])], [True, False])
+    cursors = verify([empty, first, page([raw], updatedAt='date2', nmID=101)], [True, False, False])
+    assert cursors == [{'limit': 100}, {'limit': 100}, {'limit': 100, 'updatedAt': 'date1', 'nmID': 100}]
+    verify([empty, empty], [True, False], error='current_card_missing')
+    verify([empty, first, page([raw], updatedAt='date1', nmID=100)],
+           [True, False, False], error='current_card_listing_incomplete')
+    verify([empty, first, page([raw])], [True, False, False], error='current_card_listing_incomplete')
+    verify([page([raw, raw])], [True], error='current_card_duplicate')
+    full_with_match = page([raw, *first['cards'][:99]], updatedAt='date1', nmID=99)
+    verify([empty, full_with_match, empty], [True, False, False])
+    verify([empty, full_with_match, page([raw])], [True, False, False], error='current_card_duplicate')
+    for malformed in ({}, dict(cards=[raw], cursor={'total': 0}), page([{}]), page([dict(nmID=2)] * 2)):
+        verify([empty, malformed], [True, False], error='current_card_listing_incomplete')
+    more = page([dict(nmID=i) for i in range(201, 301)], updatedAt='date1', nmID=99)
+    verify([empty, full_with_match, more], [True, False, False], error='current_card_listing_incomplete')
+    with patch.object(stage_e.time, 'monotonic', side_effect=[10, 10, 10, 13]):
+        verify([empty], [True], error='current_card_listing_incomplete')
+
+
 @contextmanager
 def exact_card_response(fetch_card, matches):
     runtime = OfficialApiRuntimeConfig('synthetic', 'https://content-api.wildberries.ru', 2)
@@ -282,7 +326,7 @@ def exact_card_response(fetch_card, matches):
         yield
 
 
-def recovery_with_guarded_worker(failed_stage, status=408, *, card_matches=None, persistent=False):
+def recovery_with_guarded_worker(failed_stage, status=408, *, card_matches=None, persistent=False, catalog_recovers=False):
     fetch_card = stage_e.fetch_current_card
     class FlakyWB(FakeWB):
         def __init__(self):
@@ -332,6 +376,28 @@ def recovery_with_guarded_worker(failed_stage, status=408, *, card_matches=None,
                     child.tick()
                 else:raise AssertionError(failed_stage)
                 expected_code = 'source_temporarily_unavailable'
+                if catalog_recovers:
+                    raw_card = dict(nmID=101, title=card['title'], vendorCode=card['vendor_code'],
+                                    description=card['description'], characteristics=characteristics, subjectID=1571)
+                    def listing(**kwargs):
+                        filtered = 'textSearch' in kwargs['body']['settings']['filter']
+                        cards = [] if filtered else [raw_card]
+                        return {'cards': cards, 'cursor': {'total': len(cards)}}
+                    runtime = OfficialApiRuntimeConfig('synthetic', 'https://content-api.wildberries.ru', 2)
+                    with patch.object(stage_e, 'fetch_current_card', fetch_card), \
+                         patch.object(stage_e, 'load_runtime_config', return_value=runtime), \
+                         patch.object(stage_e.HttpBackedWbContentSource, '_request_json', side_effect=listing):
+                        for _ in range(55):
+                            if child.pending_jobs():
+                                child.tick()
+                            state = parent.tick()
+                            assert not state['waiting_count'], state
+                            if state['state'] == 'complete':
+                                break
+                        else:
+                            raise AssertionError('full catalog fallback did not finish both campaigns')
+                    assert [write['advert_id'] for write in fake.writes] == [11, 12], fake.writes
+                    return
                 if card_matches is not None:
                     expected_code = 'current_card_missing' if card_matches == 0 else 'current_card_duplicate'
                     with exact_card_response(fetch_card, card_matches):
@@ -469,6 +535,7 @@ def expired_local_wait_preserves_unstarted_tail():
 
 
 if __name__=='__main__':
+    current_card_catalog_fallback()
     retry_during_long_first_pass()
     expired_local_wait_preserves_unstarted_tail()
     recover_after_restart()
@@ -476,6 +543,7 @@ if __name__=='__main__':
     read_http_diagnostics_and_write_budget()
     for phase,status in [('fetching',504),('prepare_ready',408),('write_previewing',408),('preflight',408)]:
         recovery_with_guarded_worker(phase,status)
+    recovery_with_guarded_worker('prepare_ready', catalog_recovers=True)
     recovery_with_guarded_worker('prepare_ready', card_matches=0)
     recovery_with_guarded_worker('write_previewing', card_matches=2, persistent=True)
     print('search cluster cleaner resilient batch smoke: ok')
