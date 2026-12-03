@@ -5013,12 +5013,20 @@ def _build_handler(
                 return
 
             parts = _supplier_financial_path_parts(parsed.path)
-            if len(parts) == 3 and parts[1] == "invoice-correction" and parts[2] in {"model", "status"}:
+            if len(parts) == 3 and parts[1] == "invoice-correction" and parts[2] in {"model", "status", "file"}:
                 if not _ensure_supply_operator_role(self, parsed.path):
                     return
                 from packages.application import supplier_invoice_correction_service as corrections
                 from apps.production_apply_contract import AdapterError
                 try:
+                    if parts[2] == "file":
+                        params = urllib_parse.parse_qs(parsed.query)
+                        content, name = corrections.version_file(entrypoint.runtime, parts[0], (params.get("operation_id") or [""])[0],
+                                                                 (params.get("edition") or [""])[0])
+                        _write_binary_response(self, HTTPStatus.OK, content,
+                            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            filename=name, as_attachment=True)
+                        return
                     if parts[2] == "model":
                         result = corrections.correction_model(entrypoint.runtime, parts[0])
                     else:

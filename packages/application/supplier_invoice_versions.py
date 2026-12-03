@@ -122,7 +122,9 @@ def guard_advance_replay(conn, operations):
     proposed = {op["operation_id"]:op for op in operations if op["operation_id"] in old}
     for key, previous in old.items():
         current = proposed.get(key)
-        if (not current or not _counted_cny_operation(current)
+        document = conn.execute("SELECT status FROM sheet_vitrina_v1_cny_documents WHERE document_id=?",
+                                (previous["source_document_id"],)).fetchone()
+        if (not current or not document or not _counted_cny_operation(current, document=dict(document))
                 or any(current.get(k) != previous[k] for k in ("source_order_id", "source_document_id", "operation_type", "operation_date"))
                 or any(Decimal(str(previous[k])) != Decimal(str(current[k])) for k in ("cny_delta", "rub_value_delta"))):
             raise ValueError("Пересчёт меняет сумму или источник уже зачтённого аванса. Требуется сверка зачёта.")

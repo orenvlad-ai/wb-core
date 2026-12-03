@@ -885,6 +885,12 @@
     </div>
     <dialog id="invoiceCorrection" aria-labelledby="invoiceCorrectionTitle" style="width:min(68rem,95vw);max-height:88vh;overflow:auto">
       <h2 id="invoiceCorrectionTitle">Корректировка инвойса</h2>
+      <section data-field="history" hidden>
+        <label>История изменений <select data-field="version"></select></label>
+        <p data-field="audit"></p>
+        <a data-field="before">Скачать предыдущий инвойс</a> · <a data-field="after">Скачать утверждённый инвойс</a>
+      </section>
+      <fieldset data-field="editor">
       <div class="toolbar">
         <label>Способ <select data-field="mode"><option value="upload">Загрузить инвойс фабрики</option><option value="manual">Изменить вручную</option></select></label>
         <label>Действует с <input type="date" data-field="date"></label>
@@ -896,6 +902,7 @@
         <table><thead><tr><th>Тип строки</th><th>Штрихкод / название</th><th>Количество</th><th>Цена, CNY</th><th></th></tr></thead><tbody data-field="rows"></tbody></table>
         <button type="button" data-action="add">Добавить товар</button> <button type="button" data-action="extra">Добавить упаковку или расход</button>
       </div>
+      </fieldset>
       <p role="status" aria-live="polite" data-field="message"></p>
       <section data-field="comparison"></section>
       <div class="toolbar">
@@ -3887,6 +3894,9 @@
                 '; количество ' + escapeHtml(formatNumber(proof.quantity)) +
                 '; цена ' + escapeHtml(formatNumber(proof.unit_price_cny)) + ' ' + escapeHtml(invoiceCurrency) +
                 '; строка ' + escapeHtml(formatNumber(proof.invoice_value_cny)) + ' ' + escapeHtml(invoiceCurrency) + '.</div>' +
+              (proof.purchase_weight_numerator ? '<div>База распределения оплаты с учётом упаковки и компенсации: ' +
+                escapeHtml(proof.purchase_weight_numerator) + ' / ' + escapeHtml(proof.purchase_weight_denominator) +
+                ' = ' + escapeHtml(formatNumber(proof.adjusted_purchase_value_cny)) + ' CNY за строку.</div>' : '') +
               componentHtml +
               '<div class="line-cost-control">Контроль: ' + escapeHtml(arithmetic) + '</div>' +
               '<div>Source fingerprint: ' + escapeHtml(shipmentProof.source_fingerprint || "—") + '<br>Calculation fingerprint: ' + escapeHtml(shipmentProof.calculation_fingerprint || "—") + '</div>' +

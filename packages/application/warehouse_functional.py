@@ -2059,10 +2059,11 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                         "effective_rate_rub_per_cny": (
                             _text(effective_rate) if effective_rate is not None else None
                         ),
-                        "allocation_method": method,
+                        "allocation_method": "adjusted_purchase_value" if allocation_rows is not rows else method,
                         "allocation_method_ru": (
                             "Пропорционально количеству"
                             if method == "quantity"
+                            else "По закупочной стоимости с учётом упаковки и компенсации" if allocation_rows is not rows
                             else "Пропорционально стоимости строк invoice"
                         ),
                         "document": document_payload,
@@ -2377,6 +2378,10 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     "quantity": _text(quantity),
                     "unit_price_cny": _text(row["unit_price_cny"]),
                     "invoice_value_cny": _text(row["invoice_value_cny"]),
+                    **({"purchase_weight_numerator": row["purchase_weight_numerator"],
+                        "purchase_weight_denominator": row["purchase_weight_denominator"],
+                        "adjusted_purchase_value_cny": _text(_decimal(row["purchase_weight_numerator"]) / _decimal(row["purchase_weight_denominator"]))}
+                       if shipment.get("invoice_correction_id") else {}),
                     "components": components,
                     "capital_rub": _text(capital) if not blockers else None,
                     "unit_cost_rub": _text(capital / quantity) if quantity > ZERO and not blockers else None,

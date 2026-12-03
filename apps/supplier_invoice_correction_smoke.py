@@ -1,5 +1,6 @@
 """Manager and agent revise a synthetic order through the production service."""
 from datetime import timedelta, date
+import json
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
@@ -49,6 +50,10 @@ def check(root):
     pending = correction.preview(runtime, sid, request, "manager")
     another = correction.preview(runtime, sid, request, "agent")
     expect_failure("пользователю", lambda: correction.confirm(runtime, sid, pending["preview_id"], "agent"))
+    original = (root / "old.xlsx").read_bytes()
+    (root / "old.xlsx").write_bytes(original + b"changed")
+    expect_failure("Контрольная сумма", lambda: correction.confirm(runtime, sid, pending["preview_id"], "manager"))
+    (root / "old.xlsx").write_bytes(original)
     saved = correction.confirm(runtime, sid, pending["preview_id"], "manager")
     assert saved["source_saved"] and saved["product_qty_total"] == original_qty - removed["qty"] + 4
     assert correction.confirm(runtime, sid, pending["preview_id"], "manager") == saved
@@ -60,13 +65,41 @@ def check(root):
         assert conn.execute("SELECT count(*) FROM sheet_vitrina_v1_operator_supplier_receipts WHERE action='invoice_correction'").fetchone()[0] == 1
     restored = correction.preview(runtime, sid, {**request, "lines": [*lines, removed]}, "agent")
     assert correction.confirm(runtime, sid, restored["preview_id"], "agent")["product_qty_total"] == original_qty + 4
-    assert (root / "old.xlsx").exists()
+    assert correction.version_file(runtime, sid, pending["preview_id"], "before")[0] == original
+    assert correction.version_file(runtime, sid, pending["preview_id"], "after")[0].startswith(b"PK")
+    with sqlite3.connect(runtime.db_path) as conn:
+        conn.execute("UPDATE sheet_vitrina_v1_supplier_shipments SET actual_shipment_date=? WHERE shipment_id=?", (today,sid))
+    model = correction.correction_model(runtime, sid)
+    assert model["guard_error"] and len(model["versions"]) == 2
+    expect_failure("отгружен", lambda: correction.preview(runtime, sid, request, "agent"))
     totals = commercial_totals(goods=120, quantity=10, freight=0, paid=20, credits=[
         {"kind": "compensation", "amount_cny": "30"}, {"kind": "supplier_advance", "amount_cny": "10"}])
     assert Decimal(totals["purchase_cny"]) == 90 and Decimal(totals["balance_cny"]) == 60
 
 
+def check_credit_controls():
+    from packages.application.supplier_invoice_correction import _product_weights
+    from packages.application.supplier_financial_documents import build_supplier_payment_readiness
+    products = [{"line_type":"product", "barcode":"a", "qty":2, "amount":20},
+                {"line_type":"product", "barcode":"b", "qty":1, "amount":20},
+                {"line_type":"extra", "amount":6}]
+    _product_weights(products, Decimal(9))
+    assert [Decimal(r["purchase_weight_numerator"]) / r["purchase_weight_denominator"] for r in products[:2]] == [18,19]
+    totals = commercial_totals(goods=100, quantity=10, freight=0, paid=0, credits=[{"kind":"supplier_advance","amount_cny":100}])
+    ready = build_supplier_payment_readiness({"invoice_amount_total":100,"currency":"CNY","invoice_settlement":totals})
+    assert ready["complete"] and ready["ratio"] == 1 and ready["remaining"] == 0
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"CREATE TABLE {versions.VERSIONS}(operation_id,shipment_id,effective_date,after_json)")
+        for day, claims in [("2026-01-01",[{"source_key":"advance/test","amount_cny":"100.00","amount_rub":"1251.00"}]),
+                            ("2026-01-03",[])]:
+            conn.execute(f"INSERT INTO {versions.VERSIONS} VALUES(?,?,?,?)",(day,"one",day,json.dumps({"credits":claims})))
+        expect_failure("позднюю дату", lambda: correction._check_credit_date(conn,"advance/test","two","2026-01-02"))
+        correction._check_credit_date(conn,"advance/test","two","2026-01-03")
+
+
 if __name__ == "__main__":
+    check_credit_controls()
     with TemporaryDirectory() as temp:
         check(Path(temp))
     print("supplier_invoice_correction_smoke: OK")

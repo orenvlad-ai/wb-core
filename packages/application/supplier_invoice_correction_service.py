@@ -13,7 +13,7 @@ from openpyxl import Workbook
 from packages.application.cny_ledger import _supplier_advances
 from packages.application.registry_upload_db_backed_runtime import _nomenclature_item_to_dict, _sku_group_to_dict
 from packages.application.supplier_invoice_correction import build_candidate, staged_invoice
-from packages.application.supplier_invoice_settlement import amount
+from packages.application.supplier_invoice_settlement import amount, commercial_totals
 from packages.application.supplier_shipment_invoice_revision import PREFIX, connect, digest, snapshot
 from packages.application.supplier_shipment_status import supplier_business_today
 from packages.application.warehouse_functional import _counted_cny_operation
@@ -100,7 +100,7 @@ def _check_credit_date(conn, source_key, shipment_id, day):
 
 def _existing_file(runtime, relative, checksum):
     root = runtime.runtime_dir.resolve()
-    path = (root / relative).resolve()
+    path = (root / str(relative or "")).resolve()
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("Исходный файл инвойса недоступен. Восстановите документ до корректировки.")
     content = path.read_bytes()
@@ -197,6 +197,12 @@ def _plan(conn, runtime, sid, request, *, upload=None):
     reason = str(request.get("reason") or "").strip()
     if not 1 <= len(reason) <= 1000:
         raise ValueError("Укажите основание корректировки (до 1000 знаков)")
+    original_footer = {}
+    if not versions:
+        from packages.application.supplier_invoice_parser import parse_supplier_invoice_xlsx
+        original_footer = parse_supplier_invoice_xlsx(original, filename=header["source_filename"], for_correction=True).get("factory_settlement") or {}
+    if original_footer.get("error"):
+        raise ValueError(original_footer["error"])
     catalog = _catalog(conn)
     if upload:
         file, parsed, footer = upload
@@ -204,8 +210,6 @@ def _plan(conn, runtime, sid, request, *, upload=None):
             raise ValueError("Для изменения данных подписанного файла выберите ручной способ")
         rows = parsed["lines"]
         if not footer and (prior.get("credits") or amount(prior.get("settlement", {}).get("freight_cny", 0)) or not versions):
-            from packages.application.supplier_invoice_parser import parse_supplier_invoice_xlsx
-            original_footer = parse_supplier_invoice_xlsx(original, filename=header["source_filename"], for_correction=True).get("factory_settlement") or {}
             if (prior.get("credits") or original_footer.get("credits") or original_footer.get("error")
                     or amount(prior.get("settlement", {}).get("freight_cny", 0)) or amount(original_footer.get("freight_cny", 0))):
                 raise ValueError("В новом файле не распознан блок ранее согласованных зачётов. Сверьте оригинал или используйте ручную корректировку с сохранением зачётов.")
@@ -226,13 +230,8 @@ def _plan(conn, runtime, sid, request, *, upload=None):
         rows = supplied
         claims = prior.get("credits", [])
         if not versions:
-            # Preserve settlement operands printed on the original for-upload file.
-            from packages.application.supplier_invoice_parser import parse_supplier_invoice_xlsx
-            footer = parse_supplier_invoice_xlsx(original, filename=header["source_filename"], for_correction=True).get("factory_settlement") or {}
-            if footer.get("error"):
-                raise ValueError(footer["error"])
-            claims = footer.get("credits", [])
-            freight = footer.get("freight_cny", "0")
+            claims = original_footer.get("credits", [])
+            freight = original_footer.get("freight_cny", "0")
         else:
             freight = prior["settlement"]["freight_cny"]
         source_sha = prior.get("factory_evidence_sha") or header["source_file_sha256"]
@@ -250,6 +249,11 @@ def _plan(conn, runtime, sid, request, *, upload=None):
     groups.extend({**group, "is_active": True} for group in DEFAULT_SKU_GROUPS if group["group_key"] not in existing_groups)
     candidate = build_candidate(sku_groups=groups, shipment=before, proposed=rows, catalog=catalog, credits=credits, freight=freight,
                                 paid=_paid(before), declared_gross=gross, declared_net=net)
+    old_settlement = prior.get("settlement", {})
+    candidate["previous_settlement"] = commercial_totals(goods=header["invoice_amount_total"], quantity=header["product_qty_total"],
+        freight=old_settlement.get("freight_cny", original_footer.get("freight_cny", 0)),
+        credits=prior.get("credits", original_footer.get("credits", [])), paid=_paid(before))
+    candidate["previous_product_qty"] = header["product_qty_total"]
     candidate.update({"reason": reason, "effective_date": day, "credits": credits,
                       "source": source, "factory_evidence_sha": source_sha})
     if not candidate["changes"] and prior and prior["settlement"] == candidate["settlement"] and source == prior["source"]:
@@ -258,20 +262,42 @@ def _plan(conn, runtime, sid, request, *, upload=None):
 
 
 def _view(candidate):
-    return {key: candidate[key] for key in ("changes", "settlement", "product_qty_total", "credits", "effective_date", "reason")}
+    return {key: candidate[key] for key in ("changes", "settlement", "previous_settlement", "previous_product_qty",
+                                            "product_qty_total", "credits", "effective_date", "reason") if key in candidate}
 
 
 def correction_model(runtime, sid):
     with closing(connect(runtime.db_path)) as conn:
         conn.execute("BEGIN")
         before = snapshot(conn, sid, historical=True)
-        _guard(conn, before)
+        guard_error = ""
+        try:
+            _guard(conn, before)
+        except ValueError as exc:
+            guard_error = str(exc)
         versions = _versions(conn, sid)
-        return {"catalog": [{"barcode": r["barcode"], "name": r["nomenclature_name"], "nm_id": r["nm_id"],
-                             "price": r["purchase_price_yuan"]} for r in _catalog(conn) if r["barcode"]],
+        return {"guard_error": guard_error, "catalog": [{"barcode": r["barcode"], "name": r["nomenclature_name"], "nm_id": r["nm_id"],
+                             "price": r["purchase_price_yuan"]} for r in _catalog(conn) if r["barcode"] and not guard_error],
                 "lines": sorted(before["lines"], key=lambda r: r["sort_order"]),
                 "business_today": supplier_business_today(),
                 "versions": [{k: v[k] for k in ("operation_id", "effective_date", "actor","reason","created_at")} for v in versions]}
+
+
+def version_file(runtime, sid, token, edition):
+    if edition not in {"before", "after"}:
+        raise ValueError("Неизвестная версия файла")
+    with closing(connect(runtime.db_path)) as conn:
+        if not _exists(conn, VERSIONS):
+            raise ValueError("Версия не найдена")
+        row = conn.execute(f"SELECT before_json,after_json FROM {VERSIONS} WHERE operation_id=? AND shipment_id=?", (token, sid)).fetchone()
+        if not row:
+            raise ValueError("Версия не найдена")
+        if edition == "before":
+            header = json.loads(row["before_json"])["header"]
+            evidence = {"path": header["source_file_path"], "sha256": header["source_file_sha256"], "filename": header["source_filename"]}
+        else:
+            evidence = json.loads(row["after_json"])["active_file"]
+    return _existing_file(runtime, evidence["path"], evidence["sha256"]), Path(evidence["filename"]).name
 
 
 def preview(runtime, sid, request, actor):

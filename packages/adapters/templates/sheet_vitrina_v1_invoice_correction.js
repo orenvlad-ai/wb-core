@@ -75,8 +75,10 @@
         "freight_cny":"Доставка по инвойсу", "supplier_advance_cny":"Перенесено из аванса",
         "net_before_payments_cny":"По инвойсу после зачётов", "paid_cny":"Оплачено по заказу",
         "balance_cny":"Остаток к оплате"};
-      summary.append(el("dt","Товар"), el("dd",number(result.product_qty_total) + " шт."));
-      for (const [name,label] of Object.entries(items)) summary.append(el("dt",label), el("dd",number(result.settlement[name]) + " CNY"));
+      const comparison = (before, after) => before == null || Number(before) === Number(after) ?
+        number(after) : number(before) + " → " + number(after);
+      summary.append(el("dt","Товар"), el("dd",comparison(result.previous_product_qty, result.product_qty_total) + " шт."));
+      for (const [name,label] of Object.entries(items)) summary.append(el("dt",label), el("dd",comparison(result.previous_settlement?.[name], result.settlement[name]) + " CNY"));
       for (const credit of result.credits) summary.append(el("dt",credit.source_invoices.join(" + ")), el("dd",number(credit.amount_cny) + " CNY"));
       host.append(summary);
     }
@@ -138,6 +140,7 @@
     field("mode").value = "upload"; field("mode").onchange();
     field("file").value = ""; field("reason").value = "";
     field("rows").replaceChildren(); invalidate();
+    field("history").hidden = true; field("editor").hidden = true;
     button("preview").disabled = true;
     button("status").hidden = !sessionStorage.getItem(key);
     dialog.showModal(); message("Загрузка заказа…");
@@ -147,14 +150,34 @@
         const option = el("option"); option.value = item.barcode; option.label = item.name || String(item.nm_id); return option;
       }));
       field("date").value = model.business_today;
-      model.lines.forEach(row); button("preview").disabled = false; message("");
-      if (sessionStorage.getItem(key)) await check();
-      else if (model.versions.length) {
-        sessionStorage.setItem(key, model.versions[0].operation_id);
-        button("status").hidden = false;
-        await check();
-        message(field("message").textContent + " · " + model.versions[0].effective_date + " · " + model.versions[0].actor);
+      model.lines.forEach(row);
+      field("editor").hidden = Boolean(model.guard_error);
+      button("preview").hidden = Boolean(model.guard_error);
+      button("preview").disabled = Boolean(model.guard_error);
+      const version = field("version");
+      version.replaceChildren(el("option", "Выберите редакцию"));
+      version.firstChild.value = "";
+      model.versions.forEach(item => {
+        const option = el("option", item.effective_date + " · " + item.actor + " · " + item.reason);
+        option.value = item.operation_id; version.append(option);
+      });
+      field("history").hidden = !model.versions.length;
+      version.onchange = perform(async () => {
+        const item = model.versions.find(v => v.operation_id === version.value);
+        if (!item) return;
+        invalidate();
+        const result = await fetchJson(endpoint + "status?operation_id=" + encodeURIComponent(item.operation_id));
+        render(result);
+        field("audit").textContent = item.actor + " · " + item.reason + " · " + item.created_at;
+        for (const edition of ["before","after"])
+          field(edition).href = endpoint + "file?operation_id=" + encodeURIComponent(item.operation_id) + "&edition=" + edition;
+      });
+      message(model.guard_error || "");
+      if (model.versions.length) {
+        version.value = model.versions[0].operation_id;
+        await version.onchange();
       }
+      if (sessionStorage.getItem(key)) await check();
     } catch (err) {message(err.message || String(err));}
   };
 })();
