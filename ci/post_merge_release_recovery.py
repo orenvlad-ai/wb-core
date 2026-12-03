@@ -39,6 +39,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# Workflow execution and the evidence modules must use the same RecoveryError
+# class when an existing claim can only be resolved by readback.
+if __name__ == "__main__":
+    from ci.post_merge_release_recovery import main
+    raise SystemExit(main())
+
 from apps import github_release_runner as release  # noqa: E402
 from ci.loopback_listener_proof import remote_source  # noqa: E402
 from ci.select_checks import build_plan_from_paths, canonical_bytes, git_file_exists  # noqa: E402
@@ -91,7 +97,6 @@ PR1639_CLEANER_RELEASE_RUN_ID = 45890843119
 PR1651_CLEANER_RELEASE_RUN_ID = 46451169205
 PR1660_CLEANER_RELEASE_RUN_ID = 46675851230
 PR1662_CLEANER_RELEASE_RUN_ID = 46820628028
-PR1635_CLEANER_RECOVERY_RUN_ID = 45800208191
 CLEANER_PROFILE = {
     "pull_request": 1486, "gate_run_id": 39630567883,
     "base_sha": "bde0f6cd47277ae3f44e3ea44b0b29f5629c1fb6",
@@ -303,16 +308,20 @@ def recovery_case(release_run_id: int) -> RecoveryCase:
     return RecoveryCase.STORAGE_TAIL
 
 
+def nested_cleaner_evidence(release_run_id: int):
+    from ci.pr1635_cleaner_evidence import CASES
+    return CASES.get(release_run_id)
+
+
 def cleaner_completion_case(case: RecoveryCase, release_run_id: int) -> bool:
     return case is RecoveryCase.STORAGE_TAIL and (
-        release_run_id in CLEANER_PROFILES or release_run_id == PR1635_CLEANER_RECOVERY_RUN_ID
+        release_run_id in CLEANER_PROFILES or nested_cleaner_evidence(release_run_id) is not None
     )
 
 
 def cleaner_merge(release_run_id: int) -> str:
-    if release_run_id == PR1635_CLEANER_RECOVERY_RUN_ID:
-        from ci.pr1635_cleaner_evidence import PROFILE
-        return PROFILE['PROFILE']['merge_sha']
+    if nested := nested_cleaner_evidence(release_run_id):
+        return nested.profile['PROFILE']['merge_sha']
     return CLEANER_PROFILES[release_run_id]['merge_sha']
 
 
@@ -558,9 +567,8 @@ def _prove_failed_stage(
     release_run_id: int = EXPECTED_ACTIVATION_RELEASE_RUN_ID,
 ) -> dict[str, Any]:
     text = raw_log.decode("utf-8", errors="replace")
-    if release_run_id == PR1635_CLEANER_RECOVERY_RUN_ID:
-        from ci.pr1635_cleaner_evidence import prove_job
-        return prove_job(raw_log, gate_run_id, job_name)
+    if nested := nested_cleaner_evidence(release_run_id):
+        return nested.prove_job(raw_log, gate_run_id, job_name)
     if release_run_id in {45470334066, 45514713724, 45797154129, 46407514675, 46611740739, 46873618315, 47056466695}:
         from ci.pr1623_presync_recovery import prove_failure
         return prove_failure(raw_log, gate_run_id, job_name, release_run_id=release_run_id)
@@ -715,9 +723,8 @@ def _canonical_manual_release(run: Mapping[str, Any], release_run_id: int) -> bo
 
 
 def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, Any]:
-    if release_run_id == PR1635_CLEANER_RECOVERY_RUN_ID:
-        from ci.pr1635_cleaner_evidence import collect
-        return collect(client)
+    if nested := nested_cleaner_evidence(release_run_id):
+        return nested.collect(client)
     case = recovery_case(release_run_id)
     run = client.get(f"/actions/runs/{release_run_id}")
     reasons: list[str] = []
@@ -2157,9 +2164,8 @@ def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> d
     if cleaner_completion_case(case, release_run_id):
         if result["existing_started_owner"] is None:
             raise RecoveryError("cleaner-completion-started-owner-required")
-        if release_run_id == PR1635_CLEANER_RECOVERY_RUN_ID:
-            from ci.pr1635_cleaner_evidence import verify_before
-            verify_before(target, prestate, result["existing_started_owner"])
+        if nested := nested_cleaner_evidence(release_run_id):
+            nested.verify_before(target, prestate, result["existing_started_owner"])
         commands = build_stage_commands(target, original["merge_sha"], prestate["metadata_sha256"],
                                         int(prestate["main_pid"]), case=case, release_run_id=release_run_id)
         result["activation_completion_proof"] = collect_completed_activation(commands["activation_readback"])
@@ -2232,13 +2238,13 @@ def _finish_deploy_protection(target, source):
 
 
 def _finish_recovery_owner(target, source, release_run_id, final):
-    if release_run_id != PR1635_CLEANER_RECOVERY_RUN_ID:
+    nested = nested_cleaner_evidence(release_run_id)
+    if nested is None:
         return _finish_deploy_protection(target, source)
-    from ci.pr1635_cleaner_evidence import verify_finance, verify_owner
-    verify_finance(final['finance_pilot'])
-    verify_owner(target)
+    nested.verify_finance(final['finance_pilot'])
+    nested.verify_owner(target)
     result = _finish_deploy_protection(target, source)
-    verify_owner(target, complete=True)
+    nested.verify_owner(target, complete=True)
     return result
 
 
@@ -2511,12 +2517,11 @@ def apply_recovery(
         )
         if canonical_bytes(before_completion) != canonical_bytes(fresh):
             raise RecoveryError("target-drift-before-completion")
-        if release_run_id == PR1635_CLEANER_RECOVERY_RUN_ID:
-            from ci.pr1635_cleaner_evidence import verify_before
+        if nested := nested_cleaner_evidence(release_run_id):
             current_owner = collect_existing_started_owner(target, preview['source'])
             if current_owner != started_owner:
                 raise RecoveryError('existing-started-owner-drift-before-completion')
-            verify_before(target, before_completion, current_owner)
+            nested.verify_before(target, before_completion, current_owner)
         completion_runner = prove_repo_only_descendant(client, preview["source"])
         if canonical_bytes(completion_runner) != canonical_bytes(fresh_runner):
             raise RecoveryError("trusted-main-drift-before-completion")
@@ -2609,7 +2614,3 @@ def main() -> int:
     write_output(args.output, result)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0 if result.get("state") in {"reviewable", "complete"} else 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
