@@ -39,6 +39,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# Workflow execution and the evidence modules must use the same RecoveryError
+# class when an existing claim can only be resolved by readback.
+if __name__ == "__main__":
+    from ci.post_merge_release_recovery import main
+    raise SystemExit(main())
+
 from apps import github_release_runner as release  # noqa: E402
 from ci.loopback_listener_proof import remote_source  # noqa: E402
 from ci.select_checks import build_plan_from_paths, canonical_bytes, git_file_exists  # noqa: E402
@@ -2608,7 +2614,3 @@ def main() -> int:
     write_output(args.output, result)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0 if result.get("state") in {"reviewable", "complete"} else 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

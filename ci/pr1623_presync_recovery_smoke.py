@@ -5,6 +5,7 @@ from contextlib import ExitStack, redirect_stdout
 from copy import deepcopy
 import io
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -575,6 +576,19 @@ class NestedCleanerTests(unittest.TestCase):
             current.side_effect = None
             current.return_value = {'finance_pilot': {'write_mode':'changed'}}
             self.assertEqual(read(), 'ambiguous')
+            with tempfile.TemporaryDirectory() as directory, ExitStack() as cli:
+                output = Path(directory, 'receipt.json')
+                cli.enter_context(patch.dict(r.os.environ, GITHUB_TOKEN='synthetic'))
+                cli.enter_context(patch.object(r.release, 'GitHub', return_value=client))
+                cli.enter_context(patch.object(r.release, 'configure_ssh'))
+                cli.enter_context(patch.object(sys, 'argv', [
+                    str(Path(r.__file__)), 'apply', '--release-run-id', str(n.run),
+                    '--preview-fingerprint', fingerprint, '--output', str(output),
+                ]))
+                with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+                    runpy.run_path(r.__file__, run_name='__main__')
+                self.assertEqual(result.exception.code, 2)
+                self.assertEqual(json.loads(output.read_text())['state'], 'ambiguous')
             current.return_value = {'finance_pilot': finance}
             owner.side_effect = r.RecoveryError('owner changed')
             self.assertEqual(read(), 'ambiguous')
