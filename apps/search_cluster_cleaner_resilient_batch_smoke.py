@@ -297,11 +297,15 @@ def current_card_catalog_fallback():
 
     verify([page([raw])], [True])
     verify([page([dict(nmID=999)]), page([raw])], [True, False])
-    cursors = verify([empty, first, page([raw])], [True, False, False])
+    cursors = verify([empty, first, page([raw], updatedAt='date2', nmID=101)], [True, False, False])
     assert cursors == [{'limit': 100}, {'limit': 100}, {'limit': 100, 'updatedAt': 'date1', 'nmID': 100}]
     verify([empty, empty], [True, False], error='current_card_missing')
+    verify([empty, first, page([raw], updatedAt='date1', nmID=100)],
+           [True, False, False], error='current_card_listing_incomplete')
+    verify([empty, first, page([raw])], [True, False, False], error='current_card_listing_incomplete')
     verify([page([raw, raw])], [True], error='current_card_duplicate')
     full_with_match = page([raw, *first['cards'][:99]], updatedAt='date1', nmID=99)
+    verify([empty, full_with_match, empty], [True, False, False])
     verify([empty, full_with_match, page([raw])], [True, False, False], error='current_card_duplicate')
     for malformed in ({}, dict(cards=[raw], cursor={'total': 0}), page([{}]), page([dict(nmID=2)] * 2)):
         verify([empty, malformed], [True, False], error='current_card_listing_incomplete')

@@ -252,14 +252,21 @@ def _find_current_card(source, runtime, nm_id, *, filtered, deadline):
             seen_ids.add(card_id)
             if card_id == nm_id:
                 match = card
-        if total < cursor['limit']:
+        if not total:
             return match
-        next_id, updated_at = after.get('nmID'), after.get('updatedAt')
+        next_id = after.get('nmID', after.get('nmId'))
+        updated_at = after.get('updatedAt')
+        # A one-page result needs no continuation. After sending a cursor,
+        # WB requires a fresh position even on a short, nonempty last page.
+        if total < cursor['limit'] and not seen_cursors and next_id is None and updated_at is None:
+            return match
         if type(next_id) is not int or next_id <= 0 or not isinstance(updated_at, str) or not updated_at.strip():
             break
         position = (updated_at, next_id)
         if position in seen_cursors:
             break
+        if total < cursor['limit']:
+            return match
         seen_cursors.add(position)
         cursor = {'limit': 100, 'updatedAt': updated_at, 'nmID': next_id}
     raise CleanerError(incomplete, CARD_LOOKUP_ERRORS[incomplete], 503)
