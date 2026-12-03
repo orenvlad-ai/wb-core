@@ -45,15 +45,16 @@ def parse_supplier_invoice_xlsx(
     workbook_bytes: bytes,
     *,
     filename: str = "",
+    for_correction: bool = False,
 ) -> dict[str, Any]:
     """Parse a supplier XLSX invoice into editable shipment payload."""
 
     parser = SupplierInvoiceParser()
-    return parser.parse(workbook_bytes, filename=filename)
+    return parser.parse(workbook_bytes, filename=filename, for_correction=for_correction)
 
 
 class SupplierInvoiceParser:
-    def parse(self, workbook_bytes: bytes, *, filename: str = "") -> dict[str, Any]:
+    def parse(self, workbook_bytes: bytes, *, filename: str = "", for_correction: bool = False) -> dict[str, Any]:
         if not workbook_bytes:
             raise ValueError("supplier invoice workbook is empty")
         try:
@@ -74,7 +75,7 @@ class SupplierInvoiceParser:
             try:
                 candidate_header_row, candidate_columns, candidate_diagnostics = _find_header_row(
                     candidate_sheet,
-                    candidate_merged_values,
+                    candidate_merged_values, for_correction=for_correction,
                 )
             except ValueError as exc:
                 if "ambiguous barcode column" in str(exc).lower():
@@ -112,7 +113,19 @@ class SupplierInvoiceParser:
                 f"{summary.get('declared_invoice_total')} vs parsed {summary.get('invoice_amount_total')}"
             )
 
+        settlement = None
+        if for_correction and lines:
+            from packages.application.supplier_invoice_settlement import factory_footer
+            try:
+                settlement = factory_footer(
+                    worksheet, last_line=lines[-1]["raw"]["worksheet_row"],
+                    no_column=columns["no"], amount_column=columns["amount"],
+                )
+            except ValueError as exc:
+                warnings.append(str(exc))
+                settlement = {"error": str(exc)}
         return {
+            **({"factory_settlement": settlement, "correction_only": True} if for_correction else {}),
             "parser_version": SUPPLIER_INVOICE_PARSER_VERSION,
             "diagnostics": {
                 "worksheet": worksheet.title,
@@ -357,7 +370,8 @@ def _cell_value(
 
 def _find_header_row(
     worksheet: Worksheet,
-    merged_values: Mapping[tuple[int, int], Any],
+    merged_values: dict[tuple[int, int], Any],
+    *, for_correction: bool = False,
 ) -> tuple[int, dict[str, int], dict[str, Any]]:
     for row_index in range(1, min(worksheet.max_row, 80) + 1):
         columns: dict[str, int] = {}
@@ -367,6 +381,12 @@ def _find_header_row(
                 columns[role] = col_index
         required = {"no", "models", "qty", "unit_price", "amount"}
         if required.issubset(columns):
+            if for_correction:
+                for footer_row in range(row_index + 1, min(worksheet.max_row, row_index + 1002)):
+                    if _is_goods_subtotal(worksheet, footer_row, columns):
+                        # This read projection marks the bound of the goods table. Source bytes stay intact.
+                        merged_values[(footer_row, columns["no"])] = "合计"
+                        break
             barcode_column, diagnostics = _detect_barcode_column(
                 worksheet,
                 merged_values,
@@ -730,6 +750,18 @@ def _extract_metadata(
         if not metadata.get(key) and value:
             metadata[key] = value
     return metadata
+
+
+def _is_goods_subtotal(worksheet: Worksheet, row: int, columns: Mapping[str, int]) -> bool:
+    # Some factory forms leave the caption blank before the merged freight footer.
+    if worksheet.cell(row, columns["no"]).value is not None:
+        return False
+    if any(worksheet.cell(row, columns[key]).value is not None for key in ("models", "unit_price")):
+        return False
+    if not all(isinstance(worksheet.cell(row, columns[key]).value, (float, int)) for key in ("qty", "amount")):
+        return False
+    following = _normalize_header_compact(worksheet.cell(row + 1, columns["no"]).value)
+    return following in {"运费shippingcost", "shippingcost", "运费"}
 
 
 def _extract_declared_invoice_total(

@@ -835,6 +835,9 @@ class WarehouseStocksBlock:
                    FROM sheet_vitrina_v1_nomenclature_items ORDER BY item_id""",
             ),
         }
+        from packages.application.supplier_invoice_versions import select_sources
+        from packages.business_time import business_date_from_timestamp
+        select_sources(conn, snapshot, day=business_date_from_timestamp(cutover_at))
         snapshot["opening_wb_supplies"] = [
             row
             for row in snapshot["opening_wb_supplies"]
@@ -923,13 +926,17 @@ class WarehouseStocksBlock:
                 )
             target_key = ""
             source_extra: dict[str, Any] = {}
+            advances = [c for c in shipment.get("invoice_credits", []) if c["kind"] == "supplier_advance"
+                        and (c.get("effective_date") or shipment["invoice_correction_date"]) <= cutover_business_date]
             if (
-                payments_by_shipment.get(shipment_id)
+                (payments_by_shipment.get(shipment_id) or advances)
                 and status_resolution.order_status == ORDER_STATUS_PRODUCTION
                 and not actual_shipment
                 and not actual_ff_acceptance
             ):
                 target_key = "production"
+                if advances:
+                    source_extra["applied_supplier_advances"] = advances
                 source_extra["posted_payments"] = [
                     {
                         "document_id": str(item.get("document_id") or ""),

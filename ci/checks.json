@@ -1220,6 +1220,11 @@
       "commands": [["python3", "apps/supplier_financial_documents_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
     },
+    "supplier_invoice_correction": {
+      "patterns": ["packages/application/supplier_invoice_*.py", "packages/adapters/templates/sheet_vitrina_v1_invoice_correction.js", "apps/supplier_invoice_correction_smoke.py"],
+      "commands": [["python3", "apps/supplier_invoice_correction_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
     "supplier_invoice_revision": {
       "patterns": ["packages/application/supplier_shipment_invoice_revision.py"],
       "commands": [["python3", "apps/supplier_invoice_revision_smoke.py"]],

@@ -102,6 +102,13 @@ class CnyLedgerBlock:
         from packages.application.cny_preparation_intents import read_account_request, _outcome
         request = read_account_request(self.runtime)
         continuation = _outcome(request) if request else {}
+        advances = _supplier_advances(documents, operations)
+        if advances:
+            from contextlib import closing
+            from packages.application.supplier_shipment_invoice_revision import connect
+            from packages.application.supplier_invoice_versions import advance_balances
+            with closing(connect(self.runtime.db_path)) as conn:
+                advance_balances(conn, advances)
         return {
             "contract_name": CNY_LEDGER_CONTRACT_NAME,
             "status": "ok",
@@ -114,7 +121,7 @@ class CnyLedgerBlock:
                 and str(item.get("status") or "") != CNY_DOCUMENT_STATUS_EXCLUDED
             ],
             "ledger_operations": operations,
-            "supplier_advances": _supplier_advances(documents, operations),
+            "supplier_advances": advances,
             "replay": replay_state,
             "diagnostics": _ledger_diagnostics(operations, replay_state),
             "account_preparation": continuation,
@@ -652,34 +659,9 @@ class CnyLedgerBlock:
             return {"status": "pending", "operation_applied": True, "durable_saved": True,
                     "readback_confirmed": False, "error": str(exc).replace("\n", " ")[:500]}
 
-    def _replay_ledger(self, *, reason: str = "manual", core_only: bool = False) -> dict[str, Any]:
-        now = self.timestamp_factory()
-        from packages.application.cny_preparation_intents import read_account_request
-        operator_core_request = read_account_request(self.runtime)
-        from packages.application.own_product_capital import OwnProductCapitalBlock
-
-        capital = OwnProductCapitalBlock(
-            runtime=self.runtime,
-            timestamp_factory=self.timestamp_factory,
-        )
-        for item in self.runtime.list_cny_documents():
-            if (
-                not core_only and str(item.get("document_type") or "") == CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT
-                and str(item.get("status") or "") == CNY_DOCUMENT_STATUS_EXCLUDED
-            ):
-                capital.remove_supplier_payment(
-                    str(item.get("document_id") or ""),
-                    recalculate=False,
-                )
-        existing_operations = {
-            str(item.get("operation_id") or ""): dict(item)
-            for item in self.runtime.list_cny_ledger_operations()
-        }
-        documents = [
-            dict(item)
-            for item in self.runtime.list_cny_documents()
-            if str(item.get("status") or "") != "excluded"
-        ]
+    @staticmethod
+    def calculate_operations(documents, existing_operations, *, now):
+        """Value an ordered account journal without publishing or changing a document."""
         planned_operations = _build_planned_operations(documents, created_at=now)
         planned_operations.sort(key=_operation_sort_key)
         documents_by_id = {str(item.get("document_id") or ""): item for item in documents}
@@ -870,6 +852,39 @@ class CnyLedgerBlock:
                     advance_operation["updated_at"] = existing_advance["updated_at"]
                 posted_operations.append(advance_operation)
 
+        return posted_operations, order_accumulator, diagnostics, balance_cny, balance_rub
+
+    def _replay_ledger(self, *, reason: str = "manual", core_only: bool = False) -> dict[str, Any]:
+        now = self.timestamp_factory()
+        from packages.application.cny_preparation_intents import read_account_request
+        operator_core_request = read_account_request(self.runtime)
+        from packages.application.own_product_capital import OwnProductCapitalBlock
+
+        capital = OwnProductCapitalBlock(
+            runtime=self.runtime,
+            timestamp_factory=self.timestamp_factory,
+        )
+        for item in self.runtime.list_cny_documents():
+            if (
+                not core_only and str(item.get("document_type") or "") == CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT
+                and str(item.get("status") or "") == CNY_DOCUMENT_STATUS_EXCLUDED
+            ):
+                capital.remove_supplier_payment(
+                    str(item.get("document_id") or ""),
+                    recalculate=False,
+                )
+        existing_operations = {
+            str(item.get("operation_id") or ""): dict(item)
+            for item in self.runtime.list_cny_ledger_operations()
+        }
+        documents = [
+            dict(item)
+            for item in self.runtime.list_cny_documents()
+            if str(item.get("status") or "") != "excluded"
+        ]
+        posted_operations, order_accumulator, diagnostics, balance_cny, balance_rub = self.calculate_operations(
+            documents, existing_operations, now=now
+        )
         if not core_only:
             self._reconcile_changed_capital_operations(existing_operations, posted_operations)
         self.runtime.replace_cny_ledger_operations(posted_operations)
@@ -1225,6 +1240,15 @@ class CnyLedgerBlock:
                 if detail is None:
                     raise ValueError("payment→shipment link is missing")
                 header = dict(detail.get("header") or {})
+                if header.get("invoice_correction_id"):
+                    from contextlib import closing
+                    from packages.application.supplier_shipment_invoice_revision import connect
+                    from packages.application.supplier_invoice_versions import effective_version
+                    with closing(connect(self.runtime.db_path)) as conn:
+                        version = effective_version(conn, shipment_id, str(operation.get("operation_date") or "")[:10])
+                    if version:
+                        header.update(version["totals"])
+                        detail = {**detail, "lines": version["lines"]}
                 product_lines = [
                     {
                         "line_id": line.get("line_id"),

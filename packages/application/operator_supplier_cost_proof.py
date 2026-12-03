@@ -14,7 +14,7 @@ from packages.application import operator_supplier_shipments as source
 from packages.application import operator_supplier_processing as processing
 
 
-def numerical_supplier_state(conn, shipment_id):
+def numerical_supplier_state(conn, shipment_id, *, business_day=None):
     """Use the exact native allocator on its real complete SQL operands."""
     from packages.application.warehouse_functional import _supplier_cost_allocations
     queries = {
@@ -29,6 +29,8 @@ def numerical_supplier_state(conn, shipment_id):
     }
     operands = {key: [dict(row) for row in conn.execute(f"SELECT * FROM sheet_vitrina_v1_{table} WHERE {field}=? ORDER BY {order}", (shipment_id,))]
                 for key, (table, field, order) in queries.items()}
+    from packages.application.supplier_invoice_versions import select_sources
+    select_sources(conn, operands, day=business_day)
     allocation = _supplier_cost_allocations(operands).get(shipment_id)
     state = {"shipment_id": shipment_id, "source_fingerprint": allocation["source_fingerprint"],
              "calculation_fingerprint": allocation["calculation_fingerprint"],

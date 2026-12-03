@@ -1029,6 +1029,8 @@ def load_supplier_line_cost_breakdown(
                 else []
             ),
         }
+        from packages.application.supplier_invoice_versions import select_sources
+        select_sources(conn, sources)
         if actual_shipment_date_override is not None and sources["shipments"]:
             # Targeted factual-date preview must remain query-only.  Apply the
             # proposed business date to the in-memory target row only; no
@@ -1193,6 +1195,8 @@ def load_supplier_cost_summary_fields(
                 else []
             ),
         }
+        from packages.application.supplier_invoice_versions import select_sources
+        select_sources(conn, sources)
         active = conn.execute(
             "SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active WHERE slot=1"
         ).fetchone()
@@ -1885,7 +1889,9 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     "reason_ru": "Нет однозначно сопоставленных товарных строк invoice.",
                 }
             )
-        if not payment_rows:
+        applied_advances = [credit for credit in shipment.get("invoice_credits", [])
+                            if credit["kind"] == "supplier_advance" and _decimal(credit["amount_rub"]) > ZERO]
+        if not payment_rows and not applied_advances:
             blockers.append(
                 {
                     "code": "confirmed_supplier_payment_unavailable",
@@ -2023,8 +2029,11 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     f"supplier component counted twice: {source_component_id}"
                 )
             seen_source_components.add(source_component_id)
+            allocation_rows = rows
+            if component_key == "supplier_payment" and shipment.get("invoice_correction_id"):
+                allocation_rows = [{**r, "invoice_value_cny": r["purchase_weight_numerator"]} for r in rows]
             allocated = _allocate_supplier_component(
-                rows,
+                allocation_rows,
                 total_capital=amount_rub,
                 method=method,
             )
@@ -2050,10 +2059,11 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                         "effective_rate_rub_per_cny": (
                             _text(effective_rate) if effective_rate is not None else None
                         ),
-                        "allocation_method": method,
+                        "allocation_method": "adjusted_purchase_value" if allocation_rows is not rows else method,
                         "allocation_method_ru": (
                             "Пропорционально количеству"
                             if method == "quantity"
+                            else "По закупочной стоимости с учётом упаковки и компенсации" if allocation_rows is not rows
                             else "Пропорционально стоимости строк invoice"
                         ),
                         "document": document_payload,
@@ -2210,6 +2220,13 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 source_amount_cny=cny,
                 effective_rate=(rub / cny if cny > ZERO else None),
             )
+        for credit in shipment.get("invoice_credits") or []:
+            if credit["kind"] == "supplier_advance":
+                add_component(source_component_id=credit["source_key"], component_key="supplier_payment",
+                              label_ru="Зачтённый аванс поставщику", amount_rub=_decimal(credit["amount_rub"]),
+                              source_amount_cny=_decimal(credit["amount_cny"]), method="invoice_value",
+                              document={"document_id": credit["source_key"], "operation_date": credit.get("effective_date") or shipment["invoice_correction_date"],
+                                        "document_type": "supplier_advance_allocation", "status": "confirmed"})
         for operation in fee_rows:
             rub = abs(_decimal(operation.get("rub_value_delta")))
             cny = abs(_decimal(operation.get("cny_delta")))
@@ -2361,6 +2378,10 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     "quantity": _text(quantity),
                     "unit_price_cny": _text(row["unit_price_cny"]),
                     "invoice_value_cny": _text(row["invoice_value_cny"]),
+                    **({"purchase_weight_numerator": row["purchase_weight_numerator"],
+                        "purchase_weight_denominator": row["purchase_weight_denominator"],
+                        "adjusted_purchase_value_cny": _text(_decimal(row["purchase_weight_numerator"]) / _decimal(row["purchase_weight_denominator"]))}
+                       if shipment.get("invoice_correction_id") else {}),
                     "components": components,
                     "capital_rub": _text(capital) if not blockers else None,
                     "unit_cost_rub": _text(capital / quantity) if quantity > ZERO and not blockers else None,
@@ -2493,11 +2514,8 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
             "invoice_date": str(shipment.get("invoice_date") or "")[:10],
             "invoice_currency": str(shipment.get("currency") or "").strip().upper(),
             "first_payment_date": min(
-                (
-                    str(row.get("operation_date") or "")[:10]
-                    for row in payment_rows
-                    if str(row.get("operation_date") or "")
-                ),
+                [str(row["operation_date"])[:10] for row in payment_rows if row.get("operation_date")]
+                + [credit.get("effective_date") or shipment["invoice_correction_date"] for credit in applied_advances],
                 default="",
             ),
             "actual_shipment_date": str(shipment.get("actual_shipment_date") or "")[:10],
@@ -8234,6 +8252,8 @@ def _source_rows(
         key: [dict(row) for row in conn.execute(sql).fetchall()]
         for key, sql in queries.items()
     }
+    from packages.application.supplier_invoice_versions import select_sources
+    select_sources(conn, result, day=recovery_end_date)
     from packages.application.fbo_dispatch_valuation import normalize_warehouse_lines
     result['ff_lines'] = normalize_warehouse_lines(conn, result['ff_lines'])
     from packages.application.fbo_supply_lifecycle import pending_warehouse_dispatches

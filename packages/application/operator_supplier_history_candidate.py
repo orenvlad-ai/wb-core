@@ -194,7 +194,7 @@ def _ghost_quantity_rows(conn,prior,day,facts,queries,native_rows):
     rows=facts
     for item in prior['candidate']['editions'][day]['source_dependency']['supplier']:
         proof=item['proof']
-        if proof['kind']!='native_initial_pre_ff_supplier_admission':continue
+        if proof['kind'] not in {'native_initial_pre_ff_supplier_admission', 'dated_invoice_revision'}:continue
         members=[m for m in prior['candidate']['members'] if m['source_ref']==item['source_ref']]
         require(len(members)==1 and proof['source_ref']==item['source_ref'] and proof['date']==day,
                 'ghost_initial_admission_changed')
@@ -328,7 +328,7 @@ def prepare(runtime, operation_id, *, now, before_book=None, cohort_refs=None, o
                 require(key not in daily_index or daily_index[key]==row,'cohort_daily_operand_changed')
                 daily_index[key]=row
         daily=[daily_index[key] for key in sorted(daily_index)]
-        queries=[query for m in natives for query in sources.source_queries(m['operation'])]
+        queries=[query for m in natives for query in sources.source_queries(m['operation'],conn)]
         queries.extend(recovery_queries)
         for item in obligations:
             body='inputs_json' if 'inputs_json' in item else 'length(CAST(inputs_json AS BLOB))'
@@ -410,7 +410,7 @@ def prepare(runtime, operation_id, *, now, before_book=None, cohort_refs=None, o
         require(wb["complete"], "revised_wb_authority_incomplete")
         retained = deepcopy(book["retained_days"][day]);retained["wb_version_id"] = version_id
         for member,proof in zip(members,supplier_proof):
-            if proof['proof']['kind']=='native_initial_pre_ff_supplier_admission':
+            if proof['proof']['kind'] in {'native_initial_pre_ff_supplier_admission', 'dated_invoice_revision'}:
                 require(set(proof['proof']['quantity_by_nm'])<=set(retained['rows']),'initial_supplier_admission_catalog_missing')
         by_key = {(r["warehouse_key"],str(r["nm_id"])):r for r in rows}
         # Same presentation boundary as native capture_retained_stages; raw
@@ -431,6 +431,9 @@ def prepare(runtime, operation_id, *, now, before_book=None, cohort_refs=None, o
         companions=deepcopy(saved['companions'])
         for member in members:
             state=member['functional']['cost_state'];sid=member['source_ref']['shipment_id']
+            if member['shipment'].get('invoice_editions'):
+                dated_source = sources.dated_manifest(member['shipment'], day)
+                state = dated_source.get("dated_cost_state", state)
             prior=next((r for r in companions['supplier_cost_states'] if r['shipment_id']==sid),None)
             if prior is not None:prior.update(state)
             elif any(p['source_ref']==member['source_ref'] and p['proof']['kind']=='native_initial_pre_ff_supplier_admission' for p in supplier_proof):

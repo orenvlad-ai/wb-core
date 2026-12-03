@@ -33,6 +33,44 @@ def dates_between(first, last):
 
 
 def component_manifest(conn, *, shipment_id, allocation):
+    from packages.application.supplier_invoice_versions import VERSIONS, exists
+    from packages.application.operator_supplier_cost_proof import numerical_supplier_state
+    manifest = _component_manifest(conn, shipment_id=shipment_id, allocation=allocation)
+    if not exists(conn, VERSIONS):
+        return manifest
+    dates = [row[0] for row in conn.execute(f"SELECT DISTINCT effective_date FROM {VERSIONS} WHERE shipment_id=? ORDER BY effective_date", (shipment_id,))]
+    if not dates:
+        return manifest
+    editions = {}
+    for boundary in ["", *dates[:-1]]:
+        day = boundary or (date.fromisoformat(dates[0]) - timedelta(days=1)).isoformat()
+        dated_state, original = numerical_supplier_state(conn, shipment_id, business_day=day)
+        if original and not original["first_payment_date"] and all(
+            r["code"] == "confirmed_supplier_payment_unavailable" for r in original["blockers"]
+        ):
+            editions[boundary] = {**manifest, **dated_state, "lines": [], "first_payment_date": "9999-12-31"}
+        else:
+            editions[boundary] = _component_manifest(conn, shipment_id=shipment_id, allocation=original)
+        editions[boundary]["dated_cost_state"] = dated_state
+    return {**manifest, "invoice_editions": editions, "latest_invoice_date": dates[-1]}
+
+
+def dated_manifest(shipment, day):
+    editions = shipment.get("invoice_editions", {})
+    if not editions or day >= shipment["latest_invoice_date"]:
+        return shipment
+    return editions[max(boundary for boundary in editions if boundary <= day)]
+
+
+def _roster(lines):
+    quantities = {}
+    for row in lines:
+        nm = int(row["nm_id"])
+        quantities[nm] = quantities.get(nm, Decimal(0)) + Decimal(str(row["quantity"]))
+    return quantities
+
+
+def _component_manifest(conn, *, shipment_id, allocation):
     """Use native canonical allocation and its actual business component dates.
 
     The same native historical helpers already evaluate this source tuple.
@@ -201,6 +239,9 @@ def _dated_supplier_rows(saved_balances, *, shipment, day, native_context=None):
         _supplier_stage, _supplier_capital_by_nm, _supplier_record,
     )
     from packages.application.warehouse_business_projection import _reproject_supplier_source
+    editions = shipment.get("invoice_editions", {})
+    historical_rosters = [_roster(item["lines"]) for boundary, item in editions.items() if boundary <= day]
+    shipment = dated_manifest(shipment, day)
     destination = _supplier_stage(business_date=day, shipment=shipment)
     if destination not in {"production", "china_to_ff"}:
         return deepcopy(saved_balances), {"kind": "outside_pre_ff_source", "date": day}
@@ -227,25 +268,32 @@ def _dated_supplier_rows(saved_balances, *, shipment, day, native_context=None):
     for line in shipment["lines"]:
         nm = line["nm_id"]
         expected[nm] = expected.get(nm, Decimal(0)) + Decimal(line["quantity"])
-    require(prior == expected, "supplier_physical_quantity_changed")
+    corrected = prior != expected and prior in historical_rosters
+    require(prior == expected or corrected, "supplier_physical_quantity_changed")
     capital = _supplier_capital_by_nm(shipment, business_date=day)
     records = [_supplier_record(shipment, line=line, business_date=day, capital=sum(
         (Decimal(str(c["amount_rub"])) for c in line["current_components"] if c["business_effective_date"] <= day), Decimal(0)))
         for line in shipment["lines"]]
     require(all(Decimal(r["flow_capital_rub"]) > 0 for r in records), "supplier_dated_positive_cost_missing")
-    plan = {"shipment_id": sid, "affected_nm_ids": sorted(expected), "business_effective_date": day,
+    plan = {"shipment_id": sid, "affected_nm_ids": sorted(set(expected) | set(prior)), "business_effective_date": day,
             "after_header": shipment, "target_rows_after": [
                 {"nm_id": nm, "provenance": {"source_records": [r for r in records if r["nm_id"] == nm]}}
                 for nm in sorted(expected)]}
     after = _reproject_supplier_source(saved_balances, plan=plan, as_of_date=day)
-    require({(r["warehouse_key"], r["nm_id"]): Decimal(str(r["quantity"])) for r in after}
-            == {(r["warehouse_key"], r["nm_id"]): Decimal(str(r["quantity"])) for r in saved_balances},
-            "cost_only_quantity_changed")
-    return after, {"kind": "native_dated_supplier_components", "date": day,
+    if not corrected:
+        require({(r["warehouse_key"], r["nm_id"]): Decimal(str(r["quantity"])) for r in after}
+                == {(r["warehouse_key"], r["nm_id"]): Decimal(str(r["quantity"])) for r in saved_balances},
+                "cost_only_quantity_changed")
+    scope = {}
+    if corrected:
+        scope = {"quantity_by_nm": {str(nm): str(expected.get(nm, 0)) for nm in set(expected) | set(prior)}}
+        if native_context:
+            scope["source_ref"] = processing.ref(native_context["operation"])
+    return after, {**scope, "kind": "dated_invoice_revision" if corrected else "native_dated_supplier_components", "date": day,
                    "source_records": records, "capital_by_nm": {str(k): str(v) for k, v in capital.items()}}
 
 
-def source_queries(op):
+def source_queries(op, conn=None):
     """Exact source owner + native operands repeated in the final writer CAS."""
     sid = op["shipment_id"]
     fields = (("supplier_shipments", "shipment_id", "shipment_id"),
@@ -257,6 +305,9 @@ def source_queries(op):
               ("supplier_bank_operation_assignments", "supplier_order_id", "semantic_operation_id"),
               ("supplier_payment_fee_confirmations", "supplier_order_id", "payment_document_id,confirmation_id"),
               ("own_capital_events", "shipment_id", "effective_date,event_type,event_id"))
+    from packages.application.supplier_invoice_versions import VERSIONS, exists
+    if conn is not None and exists(conn, VERSIONS):
+        fields += (("supplier_invoice_correction_versions", "shipment_id", "effective_date,rowid"),)
     return [(f"SELECT * FROM {P}{table} WHERE {field}=? ORDER BY {order}", (sid,))
             for table, field, order in fields]
 
@@ -336,20 +387,20 @@ def dated_ff_rows(conn, saved, *, shipment, dependency, day, cohort=None):
         if operation['source_type']!='supplier_shipment' or Decimal(line['quantity_delta'])<=0 or native._ff_ledger_line_cost_snapshot(line) is not None:continue
         sid=operation['source_object_id'];nm=line['nm_id']
         if sid in own:
-            member=own[sid];operands=[r for r in member['lines'] if r['nm_id']==nm]
+            member=dated_manifest(own[sid],day);operands=[r for r in member['lines'] if r['nm_id']==nm]
             q=sum((Decimal(r['quantity']) for r in operands),Decimal(0))
             c=sum((Decimal(str(comp['amount_rub'])) for r in operands for comp in r['current_components'] if comp['business_effective_date']<=day),Decimal(0))
             provenance={'contract':CONTRACT,'shipment_id':sid,'date':day,'source_fingerprint':member['source_fingerprint']}
         else:
-            state,allocation=numerical_supplier_state(conn,sid)
+            state,allocation=numerical_supplier_state(conn,sid,business_day=day)
             prior=next((r for r in saved['companions']['supplier_cost_states'] if r['shipment_id']==sid),None)
             require(state and prior and state['source_fingerprint']==prior['source_fingerprint'] and state['calculation_fingerprint']==prior['calculation_fingerprint'],'foreign_supplier_operand_changed')
-            foreign=component_manifest(conn,shipment_id=sid,allocation=allocation)
+            foreign=_component_manifest(conn,shipment_id=sid,allocation=allocation)
             operands=[r for r in foreign['lines'] if r['nm_id']==nm]
             q=sum((Decimal(r['quantity']) for r in operands),Decimal(0))
             c=sum((Decimal(str(comp['amount_rub'])) for r in operands for comp in r['current_components'] if comp['business_effective_date']<=day),Decimal(0))
             provenance={'saved_calculation_fingerprint':prior['calculation_fingerprint'],'shipment_id':sid,'date':day}
-            queries.extend(source_queries({'shipment_id':sid}))
+            queries.extend(source_queries({'shipment_id':sid},conn))
         require(q>0 and c>0,'dated_ff_supplier_cost_missing');flows[(sid,nm)]=(q,c,'native',provenance)
     try:
         pools,outbound=native.replay_ff_cost_pools(opening_pools=opening,operations=ledger,lines=lines,supplier_flow_costs=flows,cost_map=cost_map,boundary=boundary,expected_quantities=expected)

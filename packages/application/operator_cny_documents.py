@@ -147,6 +147,7 @@ def read_status(block):
     )
     from packages.application.registry_upload_db_backed_runtime import _cny_document_to_dict, _cny_ledger_operation_to_dict
     documents, operations, state, request, proof = [], [], {}, {}, None
+    advances = []
     db_path = block.runtime.db_path
     if Path(db_path).is_file():
         with closing(source.readonly(db_path)) as conn:
@@ -154,6 +155,8 @@ def read_status(block):
                 documents = [block._with_download_path(_cny_document_to_dict(r)) for r in conn.execute('SELECT * FROM sheet_vitrina_v1_cny_documents ORDER BY operation_date,document_id')]
             if source._exists(conn, 'sheet_vitrina_v1_cny_ledger_operations'):
                 operations = [_cny_ledger_operation_to_dict(r) for r in conn.execute('SELECT * FROM sheet_vitrina_v1_cny_ledger_operations ORDER BY sequence_key,operation_id')]
+            from packages.application.supplier_invoice_versions import advance_balances
+            advances = advance_balances(conn, _supplier_advances(documents, operations))
             if source._exists(conn, 'sheet_vitrina_v1_cny_ledger_replay_state'):
                 row = conn.execute('SELECT * FROM sheet_vitrina_v1_cny_ledger_replay_state WHERE slot=1').fetchone()
                 if row:
@@ -166,7 +169,7 @@ def read_status(block):
     return {'contract_name': CNY_LEDGER_CONTRACT_NAME, 'status': 'ok',
         'summary': _ledger_summary(documents, operations, state), 'documents': documents,
         'conversions': [_conversion_row(d) for d in documents if d['document_type'] == CNY_DOCUMENT_TYPE_CONVERSION_PURCHASE and d['status'] != 'excluded'],
-        'ledger_operations': operations, 'supplier_advances': _supplier_advances(documents, operations),
+        'ledger_operations': operations, 'supplier_advances': advances,
         'replay': state, 'diagnostics': _ledger_diagnostics(operations, state),
         'account_preparation': continuation,
         'financial_authority': {'current': bool(proof), 'account_revision': request.get('revision'),
