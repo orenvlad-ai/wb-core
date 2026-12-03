@@ -44,13 +44,14 @@ def component_manifest(conn, *, shipment_id, allocation):
     editions = {}
     for boundary in ["", *dates[:-1]]:
         day = boundary or (date.fromisoformat(dates[0]) - timedelta(days=1)).isoformat()
-        _, original = numerical_supplier_state(conn, shipment_id, business_day=day)
+        dated_state, original = numerical_supplier_state(conn, shipment_id, business_day=day)
         if original and not original["first_payment_date"] and all(
             r["code"] == "confirmed_supplier_payment_unavailable" for r in original["blockers"]
         ):
-            editions[boundary] = {**manifest, "lines": [], "first_payment_date": "9999-12-31"}
+            editions[boundary] = {**manifest, **dated_state, "lines": [], "first_payment_date": "9999-12-31"}
         else:
             editions[boundary] = _component_manifest(conn, shipment_id=shipment_id, allocation=original)
+        editions[boundary]["dated_cost_state"] = dated_state
     return {**manifest, "invoice_editions": editions, "latest_invoice_date": dates[-1]}
 
 

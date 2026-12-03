@@ -433,8 +433,7 @@ def prepare(runtime, operation_id, *, now, before_book=None, cohort_refs=None, o
             state=member['functional']['cost_state'];sid=member['source_ref']['shipment_id']
             if member['shipment'].get('invoice_editions'):
                 dated_source = sources.dated_manifest(member['shipment'], day)
-                state = {**state, "source_fingerprint": dated_source["source_fingerprint"],
-                         "calculation_fingerprint": dated_source["calculation_fingerprint"]}
+                state = dated_source.get("dated_cost_state", state)
             prior=next((r for r in companions['supplier_cost_states'] if r['shipment_id']==sid),None)
             if prior is not None:prior.update(state)
             elif any(p['source_ref']==member['source_ref'] and p['proof']['kind']=='native_initial_pre_ff_supplier_admission' for p in supplier_proof):
