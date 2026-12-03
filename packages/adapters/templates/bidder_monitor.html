@@ -1,32 +1,49 @@
 <section class="panel bidder" data-bidder hidden aria-labelledby="bidder-title">
   <style>
-    .bidder{min-width:0}.bidder [hidden]{display:none!important}
-    .bidder h2,.bidder h3{margin:0}.bidder h2{font-size:22px}
-    .bidder p{margin:.45rem 0}.bidder .bidder-controls{display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap;margin:18px 0}
-    .bidder label,.bidder summary{cursor:pointer}.bidder .bidder-field{display:grid;gap:5px}
-    .bidder .bidder-points{max-width:100%}.bidder .bidder-points>summary{padding:8px 12px;border:1px solid var(--border);border-radius:6px}
-    .bidder .bidder-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:8px;max-width:1100px;margin:10px 0}
-    .bidder fieldset{min-width:0;border:1px solid var(--border);border-radius:6px;padding:8px}.bidder fieldset label{display:flex;gap:6px;align-items:baseline}
-    .bidder small{display:block;font-size:.8rem;color:var(--muted);font-weight:400}
-    .bidder progress{width:min(500px,90%)}.bidder .bidder-scroll{overflow:auto}
-    .bidder table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-    .bidder th,.bidder td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap;vertical-align:top}
-    .bidder .bidder-link{background:none;color:inherit;border:0;padding:0;font:inherit;font-weight:600;cursor:pointer}
-    .bidder .bidder-detail{background:var(--panel-subtle)}.bidder .bidder-detail th:first-child{white-space:normal}
+    .bidder{min-width:0}.bidder [hidden]{display:none!important}.bidder h2{margin:0;font-size:22px}.bidder p{margin:.4rem 0}
+    .bidder .bidder-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:15px 0}
+    .bidder-field{display:flex;gap:6px;align-items:center}.bidder-field input{width:5em}
+    .bidder-picker{position:relative}.bidder-picker>summary{list-style:none;cursor:pointer;user-select:none;padding:7px 12px;border:1px solid var(--border);border-radius:7px;font-weight:600}
+    .bidder-picker>summary::-webkit-details-marker{display:none}.bidder-picker>summary::after{content:' ▾';font-size:.75em}
+    .bidder-picker[open]>summary{border-color:var(--accent)}
+    .bidder-fly{position:absolute;z-index:12;inset-block-start:calc(100% + 5px);left:0;width:min(24rem,calc(100vw - 36px));box-sizing:border-box;padding:10px;background:var(--panel-elevated,#20242c);color:var(--text);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 28px #161b252a}
+    .bidder-picker-tools{display:flex;gap:8px;align-items:center;margin-bottom:7px}.bidder-picker-tools input[type=search]{width:0;flex:1}
+    .bidder-list{display:grid;overflow:auto;max-height:min(48vh,380px);gap:5px;overscroll-behavior:contain}
+    .bidder-list fieldset{min-width:0;margin:0;padding:4px 7px 6px;border:0;border-top:1px solid var(--border)}
+    .bidder-list fieldset>label{padding-left:7px}.bidder-list label:hover{background:var(--accent-soft);border-radius:4px}.bidder-list input[type=checkbox],.bidder-picker-tools input[type=checkbox]{accent-color:var(--accent)}
+    .bidder-list legend{padding:0 4px;font-size:.8rem;font-weight:650}.bidder-list label,.bidder-picker-tools label{display:flex;align-items:center;gap:6px;cursor:pointer}
+    .bidder-list label{padding:3px 0;line-height:1.2}.bidder-list input{flex:none}.bidder-list .bidder-hint{margin-left:auto}.bidder-list label:has(:disabled){color:var(--muted)}
+    .bidder small,.bidder-hint{display:block;color:var(--muted);font-size:.74rem;font-weight:400}.bidder progress{width:min(500px,90%)}
+    .bidder .bidder-scroll{min-width:0;max-width:100%}.bidder table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:.82rem;font-variant-numeric:tabular-nums}
+    .bidder .bidder-scroll table th,.bidder .bidder-scroll table td{padding:5px 3px}.bidder .bidder-scroll .bidder-link{min-height:0;line-height:1.35}.bidder th,.bidder td{text-align:center;border-bottom:1px solid var(--border);white-space:normal;overflow-wrap:anywhere;vertical-align:middle}
+    .bidder td:first-child,.bidder th:first-child:not([scope=colgroup]){text-align:left}.bidder th[scope=colgroup]{border-inline-start:1px solid var(--border)}
+    .bidder .bidder-id-col{width:16%}.bidder .bidder-stat-col{width:5.5%}.bidder .bidder-all-col{width:7%}
+    .bidder .bidder-point-head{font-size:.72rem;font-weight:500}.bidder .bidder-point-head small{font-size:.68rem}.bidder .bidder-point-head span,.bidder .bidder-point-head small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.bidder td:first-child>small{white-space:nowrap}.bidder .bidder-point-head{letter-spacing:normal}
+    .bidder .bidder-link{background:none;color:inherit;border:0;padding:0;font:inherit;font-weight:600;text-align:left;cursor:pointer}
+    .bidder .bidder-category th{text-align:left;background:var(--panel-subtle,#f5f6f8);font-size:.8rem}
+    .bidder .bidder-detail{background:var(--panel-subtle,#f5f6f8);padding:6px}.bidder .bidder-detail th:first-child{text-align:left}
+    @media(max-width:650px){.bidder-fly{position:fixed;left:10px;right:10px;top:16vh;width:auto}.bidder table{font-size:.73rem}.bidder .bidder-point-head small{display:none}}
   </style>
   <h2 id="bidder-title">Bidder</h2>
-  <p class="panel-meta">Позиции в поиске WB · Clean · 210183919 · веса за 14 завершённых дней</p>
+  <p class="panel-meta">Позиции в поиске WB · веса за 14 завершённых дней</p>
   <div class="bidder-controls">
-    <label class="bidder-field">Охват показов, % <input class="input" data-bidder-coverage type="number" min="1" max="100" value="90"></label>
-    <details class="bidder-points">
-      <summary>ПВЗ замера · <span data-bidder-count>0</span></summary>
-      <label><input type="checkbox" data-bidder-all disabled> Выбрать все ПВЗ</label>
-      <div class="bidder-options" data-bidder-options></div>
+    <details class="bidder-picker bidder-skus">
+      <summary>Карточки · <span data-bidder-sku-count>0</span></summary>
+      <div class="bidder-fly">
+        <div class="bidder-picker-tools"><label><input type="checkbox" data-bidder-sku-all aria-label="Выбрать все карточки"> Все</label><input class="input" type="search" data-bidder-filter aria-label="Поиск карточки" placeholder="Модель, вид или артикул"></div>
+        <div class="bidder-list" data-bidder-sku-options></div>
+        <small data-bidder-catalog-note></small>
+      </div>
     </details>
+    <details class="bidder-picker bidder-points">
+      <summary>ПВЗ · <span data-bidder-count>0</span></summary>
+      <div class="bidder-fly"><div class="bidder-picker-tools"><label><input type="checkbox" data-bidder-all aria-label="Выбрать все ПВЗ"> Все</label></div><div class="bidder-options bidder-list" data-bidder-options></div></div>
+    </details>
+    <label class="bidder-field">Охват показов, % <input class="input" data-bidder-coverage type="number" min="1" max="100" value="90"></label>
     <button class="button primary" type="button" data-bidder-start disabled>Запустить замер</button>
   </div>
   <p role="status" aria-live="polite" data-bidder-status></p>
   <progress hidden data-bidder-progress aria-label="Ход замера"></progress>
-  <p data-bidder-period></p>
+  <p class="panel-meta" data-bidder-period></p>
   <div class="bidder-scroll" data-bidder-table></div>
 </section>

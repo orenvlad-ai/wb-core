@@ -248,13 +248,15 @@ class GuestPage:
         ranks = {str(nm): ids.index(str(nm)) + 1 for nm in skus if str(nm) in ids}
         # An exact rank requires the entire prefix through that SKU. Absence requires all 100.
         required = max(ranks.values()) if ranks and len(ranks) == len(skus) else DEPTH
-        if len(ids) < required:
+        if len(ids) < required and (not ranks or len(skus) == 1):
             raise ObservationError(f"WB вернул меньше {DEPTH} карточек для проверки границы выдачи")
         last_anchor = attempts = matched_count = 0
         last_scroll = 0.0
+        last_valid = None
 
         def matches():
-            nonlocal last_anchor, last_scroll, attempts, matched_count
+            nonlocal last_anchor, last_scroll, attempts, matched_count, last_valid
+            last_valid = None
             active = self.call("Page.getFrameTree")["frameTree"]["frame"]["loaderId"]
             if active != self.loader:
                 raise ObservationError("WB сменил страницу во время замера")
@@ -267,7 +269,8 @@ class GuestPage:
             rendered_count = len(visible)
             matched_count = next((i for i, (left, right) in enumerate(zip(visible, ids)) if left != right),
                                  min(rendered_count, len(ids)))
-            if matched_count >= required:
+            last_valid = shown
+            if matched_count >= min(required, len(ids)):
                 return shown
             if rendered_count and matched_count == rendered_count < required:
                 if rendered_count != last_anchor:
@@ -285,9 +288,15 @@ class GuestPage:
         except StorefrontUnavailable:
             raise
         except ObservationError as exc:
-            raise ObservationError(f"{exc}. Сверено {matched_count} из {required}") from exc
-        return {"state": "ok", "dest": dest, "confirmed_address": verified["address"], "depth": required, "limit": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "ranks": ranks}
+            if last_valid is None or not any(rank <= matched_count for rank in ranks.values()):
+                raise ObservationError(f"{exc}. Сверено {matched_count} из {required}") from exc
+            verified = last_valid
+        depth = min(required, matched_count)
+        confirmed = {nm: rank for nm, rank in ranks.items() if rank <= depth}
+        unverified = [str(nm) for nm in skus if str(nm) not in confirmed and depth < DEPTH]
+        return {"state": "partial" if unverified else "ok", "dest": dest, "confirmed_address": verified["address"],
+                "depth": depth, "limit": DEPTH, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ranks": confirmed, "unverified": unverified}
 
 
 @contextmanager
