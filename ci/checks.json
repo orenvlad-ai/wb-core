@@ -358,6 +358,22 @@
     "operator_autoanswers_settings": {"patterns": ["packages/application/operator_autoanswers_settings.py", "packages/application/wb_autoanswers_runtime.py", "packages/application/operator_operations.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"], "commands": [["python3", "apps/operator_autoanswers_settings_smoke.py"]], "pip": ["apsw==3.53.4.0", "openpyxl==3.1.5", "playwright==1.58.0"]},
     "operator_cleaner_operations": {"patterns": ["packages/application/operator_cleaner_operations.py", "packages/application/operator_operations.py", "packages/adapters/search_cluster_cleaner_http.py", "packages/adapters/templates/sheet_vitrina_v1_keyword_cleaner.js", "apps/operator_cleaner_operations_fixture.py"], "commands": [["python3", "apps/operator_cleaner_operations_smoke.py"]], "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]},
     "operator_cash": {"patterns": ["packages/application/operator_cash_operations.py", "packages/adapters/finance_liquidity_http.py", "packages/adapters/finance_liquidity_static/**", "packages/adapters/templates/sheet_vitrina_v1_operator_acceptance.js"], "commands": [["python3", "apps/operator_cash_operations_smoke.py"]], "pip": ["apsw==3.53.4.0", "openpyxl==3.1.5", "playwright==1.58.0"]},
+    "unified_sku_catalog": {
+      "patterns": [
+        "apps/sku_catalog_*", "apps/cycle_catalog_scopes_smoke.py",
+        "packages/application/sku_catalog*.py", "packages/application/cycle_catalog_scopes.py",
+        "packages/application/registry_upload_db_backed_runtime.py", "packages/application/supplier_shipments.py",
+        "packages/application/vitrina_catalog.py", "packages/application/sheet_vitrina_v1_live_plan.py",
+        "packages/application/ready_publication.py", "packages/adapters/templates/sheet_vitrina_v1_settings.html"
+      ],
+      "commands": [
+        ["python3", "apps/sku_catalog_groups_smoke.py"],
+        ["python3", "apps/sku_catalog_ui_browser_smoke.py"],
+        ["python3", "apps/cycle_catalog_scopes_smoke.py"],
+        ["python3", "apps/operator_nomenclature_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
+    },
     "operator_nomenclature": {"patterns": ["apps/nomenclature_readonly_smoke.py", "packages/application/operator_nomenclature.py", "packages/application/nomenclature_activation_intents.py", "packages/application/operator_operations.py", "packages/application/supplier_shipments.py", "packages/application/wb_finance_weekly.py", "packages/adapters/templates/sheet_vitrina_v1_operator_nomenclature.js", "packages/adapters/templates/sheet_vitrina_v1_settings.html"], "commands": [["python3", "apps/nomenclature_readonly_smoke.py"], ["python3", "apps/operator_nomenclature_smoke.py"], ["python3", "apps/operator_nomenclature_journal_smoke.py"], ["python3", "apps/operator_nomenclature_browser_smoke.py"]], "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]},
     "operator_compat_uploads": {"patterns": ["packages/application/operator_compat_uploads.py", "packages/application/cost_price_upload.py", "packages/application/registry_upload_db_backed_runtime.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py"], "commands": [["python3", "apps/operator_compat_uploads_smoke.py"], ["python3", "apps/cost_price_upload_http_entrypoint_smoke.py"]], "pip": ["openpyxl==3.1.5"]},
     "operator_manual_ff_stock": {"patterns": ["packages/application/operator_manual_ff_stock.py", "packages/application/ff_stock_ledger.py", "packages/application/registry_upload_db_backed_runtime.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_operator.html", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"], "commands": [["python3", "apps/operator_manual_ff_stock_smoke.py"], ["python3", "apps/operator_manual_ff_stock_http_smoke.py"], ["python3", "apps/operator_manual_ff_stock_browser_smoke.py"]], "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]},
@@ -1579,6 +1595,9 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/sku_catalog.py",
+        "packages/application/cycle_catalog_scopes.py",
+        "packages/application/stock_catalog_scope.py",
         "packages/application/web_vitrina_dated_source_quality.py",
         "packages/application/web_vitrina_history_frozen_adapter.py",
         "packages/application/web_vitrina_source_history_repair.py",
