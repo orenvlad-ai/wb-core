@@ -362,6 +362,11 @@ class Pr1665StorageRefusalTests(Pr1635StorageRefusalTests):
                             case['PROFILE']['gate_run_id'], 'job', release_run_id=self.RUN)
 
 
+class Pr1679StorageRefusalTests(Pr1665StorageRefusalTests):
+    RUN = 47289240476
+    PR = 1679
+
+
 class Pr1672StorageRefusalTests(Pr1665StorageRefusalTests):
     RUN = 47056466695
     PR = 1672
