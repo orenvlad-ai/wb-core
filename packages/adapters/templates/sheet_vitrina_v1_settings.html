@@ -101,7 +101,8 @@
     .column-picker label { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12px; color: var(--text); }
     .column-picker input { width: 16px; min-height: 16px; }
     .sku-groups-table { min-width: 760px; table-layout: auto; }
-    .sku-groups-table td { vertical-align: middle; }
+    .sku-groups-table th,.sku-groups-table td { vertical-align: middle; padding: 4px 8px; height: 36px; }
+    .sku-groups-table button,.sku-groups-table input[type=number] { min-height: 28px; padding-top: 3px; padding-bottom: 3px; }
     .sku-groups-table input[type=number] { width: 80px; }
     .sku-groups-table input[type=checkbox] { width: 18px; min-height: 18px; }
     .sku-group-editor { background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; margin-top: 10px; padding: 12px; }
@@ -256,11 +257,12 @@
     #nomenclaturePanel th,#nomenclaturePanel td { padding: 4px 8px; height: 36px; vertical-align: middle; text-transform: none; }
     #nomenclaturePanel td:first-child,#nomenclaturePanel th:first-child { position: sticky; left: 0; z-index: 1; background: var(--panel); }
     #nomenclaturePanel td:first-child { max-width: 220px; }
-    #nomenclaturePanel .sku-name { border: 0; background: transparent; padding: 3px 0; color: var(--accent); display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; text-align: left; }
+    #nomenclaturePanel .sku-name { min-height: 26px; border: 0; background: transparent; padding: 3px 0; color: var(--accent); display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; text-align: left; }
     #nomenclaturePanel select,#nomenclaturePanel input { min-width: 0; width: auto; max-width: 100%; }
     #nomenclaturePanel td select { max-width: 170px; padding: 3px; min-height: 28px; font-size: 12px; }
     #nomenclaturePanel input[type=checkbox] { width: 16px; min-height: 16px; }
-    .sku-help { min-height: 24px; min-width: 24px; padding: 0; border: 0; background: transparent; color: var(--muted); text-decoration: underline dotted; }
+    #nomenclaturePanel .sku-tick { display: inline-grid; place-items: center; min-width: 26px; min-height: 26px; }
+    .sku-help { width: 24px; max-width: none; min-height: 24px; min-width: 24px; padding: 0; border: 0; background: transparent; color: var(--muted); text-decoration: underline dotted; }
     .sku-foot { justify-content: flex-end; margin-top: 8px; font-size: 12px; } .sku-foot span { margin-right: auto; }
     #skuCardDialog { width: min(600px,calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 0; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--panel); overflow: auto; }
     #skuCardDialog::backdrop { background: #07081499; }
@@ -277,7 +279,7 @@
     #skuCardBody td[data-label="Действия"],#skuCardBody td[data-label^="Метки"] { grid-column: 1/-1; }
     #skuCardDialog input[type=checkbox] { width: 18px; min-height: 18px; }
     @media(max-width:600px) { main { padding: 10px; } .block { padding: 12px; } #nomenclaturePanel .sku-name { max-width: 150px; } }
-    @media(pointer:coarse) { #nomenclaturePanel td { height: 44px; } .sku-help { min-width: 36px; min-height: 36px; } }
+    @media(pointer:coarse) { #nomenclaturePanel td { height: 44px; padding-top: 1px; padding-bottom: 1px; } #nomenclaturePanel .sku-name,#nomenclaturePanel td select,#nomenclaturePanel .sku-tick { min-height: 42px; } .sku-help { width: 36px; min-width: 36px; min-height: 36px; } }
   </style>
 <!-- OPERATOR_POLICY_ASSET -->
 </head>
@@ -349,6 +351,7 @@
           </div>
         </div>
         <p class="warehouse-meta">Ассортимент и правило проверки меняются с выбранной даты. Показ строки независим от сбора и сумм.</p>
+        <p id="nomenclatureModeHint" class="warehouse-meta" role="status" hidden></p>
         <div id="nomenclatureSources" class="toolbar" role="status" aria-label="Источники синхронизации"></div>
         <p id="nomenclatureMessage" class="message" role="status" aria-live="polite">Читаем справочник...</p>
         <div class="table-wrap">
@@ -1871,11 +1874,22 @@
         recoveryPollTimers.set(source, window.setTimeout(poll, immediate ? 0 : 2000));
       }
 
+      function showCatalogCycleMode(mode) {
+        const pending = mode === "shadow" || mode === "legacy";
+        const text = pending ? 'Настройки сохранены. Фильтр «В таблице» начнёт применяться на витрине после включения unified.'
+          : mode === "unified" ? 'Настройки «В таблице» применяются к строкам витрины.' : '';
+        const hint = document.getElementById("nomenclatureModeHint");
+        hint.textContent = text; hint.hidden = !text;
+        const help = document.querySelector('.sku-help[aria-label="О показе в таблице"]');
+        if (!help.dataset.baseHelp) help.dataset.baseHelp = help.title;
+        help.title = help.dataset.baseHelp + (pending ? ' ' + text : '');
+      }
       async function loadItems() {
         setMessage("Читаем справочник...", "");
         try {
           const visibility = "all";
           const payload = await fetchJson(nomenclaturePath + "?visibility=" + encodeURIComponent(visibility), { headers: { Accept: "application/json" } });
+          showCatalogCycleMode(payload.cycle_mode);
           items = Array.isArray(payload.items) ? payload.items : [];
           if (Array.isArray(payload.sku_groups)) {
             skuGroups = payload.sku_groups;
@@ -1915,7 +1929,7 @@
       function renderRow(item) {
         const state=skuState(item),id=escapeHtml(item.item_id),name=escapeHtml(item.nomenclature_name||item.vendor_code||'SKU '+(item.nm_id||''));
         const rules=[['','Требуется сверка'],['stock_or_order','Остаток или заказ'],['always','Каждый день'],['never','Не требовать']];
-        return '<tr data-item-id="'+id+'"><td data-column="nomenclature_name"><button class="sku-name" type="button" data-card-item="'+id+'" title="'+name+'">'+name+'</button></td><td data-column="nm_id">'+escapeHtml(item.nm_id??'—')+'</td><td data-column="barcode">'+escapeHtml(item.barcode||'—')+'</td><td data-column="group"><select data-inline-field="product_type" aria-label="Группа · '+name+'">'+productTypeOptions(item.product_type||'')+'</select></td><td data-column="purchase_price_yuan">'+escapeHtml(item.purchase_price_yuan??'—')+'</td><td data-column="visible_in_table" class="checkbox-cell"><input type="checkbox" data-inline-field="visible_in_table" aria-label="В таблице · '+name+'"'+(item.visible_in_table!==false?' checked':'')+'></td><td data-column="working_assortment"><select data-inline-field="in_assortment" aria-label="Рабочий ассортимент · '+name+'">'+[['','Требуется сверка'],['true','В ассортименте'],['false','Вне ассортимента']].map(([v,l])=>'<option value="'+v+'"'+(String(state.in_assortment??'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="completeness_rule"><select data-inline-field="completeness_rule" aria-label="Когда данные обязательны · '+name+'">'+rules.map(([v,l])=>'<option value="'+v+'"'+((state.completeness_rule||'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="factory_box_size">'+escapeHtml(item.factory_box_size??'—')+'</td><td data-column="sync_status">'+escapeHtml(item.wb_synced_at||'—')+'</td><td data-column="vendor_code">'+escapeHtml(item.vendor_code||'—')+'</td></tr>';
+        return '<tr data-item-id="'+id+'"><td data-column="nomenclature_name"><button class="sku-name" type="button" data-card-item="'+id+'" title="'+name+'">'+name+'</button></td><td data-column="nm_id">'+escapeHtml(item.nm_id??'—')+'</td><td data-column="barcode">'+escapeHtml(item.barcode||'—')+'</td><td data-column="group"><select data-inline-field="product_type" aria-label="Группа · '+name+'">'+productTypeOptions(item.product_type||'')+'</select></td><td data-column="purchase_price_yuan">'+escapeHtml(item.purchase_price_yuan??'—')+'</td><td data-column="visible_in_table" class="checkbox-cell"><label class="sku-tick"><input type="checkbox" data-inline-field="visible_in_table" aria-label="В таблице · '+name+'"'+(item.visible_in_table!==false?' checked':'')+'></label></td><td data-column="working_assortment"><select data-inline-field="in_assortment" aria-label="Рабочий ассортимент · '+name+'">'+[['','Требуется сверка'],['true','В ассортименте'],['false','Вне ассортимента']].map(([v,l])=>'<option value="'+v+'"'+(String(state.in_assortment??'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="completeness_rule"><select data-inline-field="completeness_rule" aria-label="Когда данные обязательны · '+name+'">'+rules.map(([v,l])=>'<option value="'+v+'"'+((state.completeness_rule||'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="factory_box_size">'+escapeHtml(item.factory_box_size??'—')+'</td><td data-column="sync_status">'+escapeHtml(item.wb_synced_at||'—')+'</td><td data-column="vendor_code">'+escapeHtml(item.vendor_code||'—')+'</td></tr>';
       }
       async function saveInlineSku(input) {
         const row=input.closest('tr'),key=input.dataset.inlineField;
