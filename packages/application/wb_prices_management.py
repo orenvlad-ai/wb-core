@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
+from packages.application import sku_catalog
 from packages.adapters.wb_prices_management import HttpBackedWbPricesManagementSource, WbPricesApiError, WbPricesManagementSource
 from packages.application.change_registry_writer import (
     InternalWriterRegistry,
@@ -657,6 +658,8 @@ class WbPricesManagementBlock:
         }
 
     def _load_active_nm_ids(self) -> list[int]:
+        if sku_catalog.unified_readers():
+            return [r["nm_id"] for r in sku_catalog.load_sku_rows(self.runtime, "full")]
         try:
             current_state = self.runtime.load_current_state()
         except Exception:

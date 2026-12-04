@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 import uuid
 
+from packages.application import sku_catalog
 from packages.adapters.official_api_runtime import OfficialApiRuntimeError
 from packages.adapters.wb_supplies import (
     HttpBackedWbSuppliesSource,
@@ -383,6 +384,8 @@ class WbSuppliesBlock:
         )
 
     def _load_active_skus(self) -> list[tuple[int, str]]:
+        if sku_catalog.unified_readers():
+            return [(r["nm_id"], r["display_name"]) for r in sku_catalog.load_sku_rows(self.runtime, "full")]
         current_state = self.runtime.load_current_state()
         enabled = sorted(
             [item for item in current_state.config_v2 if item.enabled],

@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from packages.business_time import business_date_from_timestamp
 
+from packages.application import sku_catalog
 from packages.application.change_registry import ensure_change_registry_schema
 from packages.application.ready_publication import record_source, ExpectedReady, replace_ready
 from packages.application.cost_price_upload import CostPriceUploadBlock, parse_cost_price_upload_payload
@@ -8321,6 +8322,27 @@ class RegistryUploadDbBackedRuntime:
             conn.commit()
             return cursor.rowcount > 0
 
+    def nomenclature_catalog_view(self):
+        """Project the settings page and both CAS tokens from the same read transaction."""
+        from packages.application.ready_publication import readonly
+        from packages.application.nomenclature_activation_intents import source_statuses
+        from packages.application.operator_nomenclature import digest
+        if not self.db_path.exists():
+            return {"items": [], "sku_groups": [], "catalog_version": None}
+        with readonly(self.db_path) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (sku_catalog.ITEMS,)).fetchone():
+                return {"items": [], "sku_groups": [], "catalog_version": None}
+            snapshot = sku_catalog.read_catalog_snapshot(conn)
+            statuses = source_statuses(conn)
+            items = []
+            for row in snapshot.items:
+                raw = {k: v for k, v in row.items() if k not in {"visible_in_table", "tags", "assortment_history"}}
+                items.append({**_nomenclature_item_to_dict(raw), **statuses.get(raw["item_id"], {}),
+                              "operator_source_revision": digest(raw)})
+            groups = [{**_sku_group_to_dict(g), "operator_source_revision": digest(g)}
+                      for g in snapshot.groups if not g.get("is_deleted")]
+        return {"items": items, "sku_groups": groups, "catalog_version": snapshot.version}
+
     def list_nomenclature_items(self, *, active_only: bool = False, read_only: bool = False) -> list[dict[str, Any]]:
         from packages.application.ready_publication import readonly
         if read_only and not self.db_path.exists():
@@ -8506,8 +8528,7 @@ class RegistryUploadDbBackedRuntime:
                 existing = {
                     str(row["item_id"]): row
                     for row in conn.execute(
-                        "SELECT item_id,is_active,is_hidden,nm_id,updated_at "
-                        "FROM sheet_vitrina_v1_nomenclature_items "
+                        "SELECT * FROM sheet_vitrina_v1_nomenclature_items "
                         f"WHERE item_id IN ({','.join('?' for _ in prepared_items)})",
                         [str(item["item_id"]) for item in prepared_items],
                     ).fetchall()
@@ -8560,6 +8581,17 @@ class RegistryUploadDbBackedRuntime:
                     else:
                         staged_rows.append(prepared)
                 _upsert_nomenclature_rows(conn, staged_rows)
+                for item in items:
+                    prior = existing.get(item["item_id"])
+                    settings = sku_catalog.merge_settings(
+                        dict(prior) if prior is not None else {}, item.get("_catalog_patch", {}),
+                        hidden=bool(item.get("is_hidden")),
+                    )
+                    if prior is None and settings == "{}":
+                        continue
+                    if prior is None or prior["catalog_settings_json"] != settings:
+                        conn.execute(f"UPDATE {sku_catalog.ITEMS} SET catalog_settings_json=? WHERE item_id=?",
+                                     (settings, item["item_id"]))
                 record_source_write(
                     conn, desired_items=prepared_items,
                     staged_item_ids={item["item_id"] for item in activation_items},
@@ -11203,6 +11235,7 @@ def _nomenclature_item_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     if barcode and barcode not in barcodes:
         barcodes = [barcode, *barcodes]
     return {
+        **sku_catalog.public_settings(dict(row)),
         "item_id": row["item_id"],
         "is_active": bool(row["is_active"]),
         "is_hidden": bool(row["is_hidden"]),
@@ -13937,6 +13970,7 @@ def _ensure_schema_uncached(
         ("wb_synced_at", "TEXT NOT NULL DEFAULT ''"),
         ("wb_sync_status", "TEXT NOT NULL DEFAULT ''"),
         ("wb_sync_evidence_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("catalog_settings_json", "TEXT NOT NULL DEFAULT '{}'"),
     ):
         _ensure_column(
             conn,

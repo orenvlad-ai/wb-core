@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
+from packages.application import sku_catalog
 from packages.adapters.spp_proxy_block import HttpBackedPublicWbCardBuyerPriceSource, SppProxySource
 from packages.application.demand_estimation import estimate_availability_adjusted_demand, sales_lookup_days
 from packages.application.sheet_vitrina_v1_ads import SheetVitrinaV1AdsBlock
@@ -1107,7 +1108,7 @@ class SkuManagementBlock:
             "rows": rows,
             "meta": {
                 "active_sku_count": len(active),
-                "sku_source": "registry_upload_config_v2",
+                "sku_source": sku_catalog.ITEMS if sku_catalog.unified_readers() else "registry_upload_config_v2",
                 "forecast_is_calculation_only": True,
                 "writes_enabled": True,
                 "write_gates": ["section_authorization", "preview", "explicit_confirmation", "validation", "audit", "readback"],
@@ -1790,6 +1791,8 @@ class SkuManagementBlock:
         warning_override = bool(preview.get("override_required_warnings")) and (
             _boolean(payload.get("override_warnings", False)) or stabilization_override
         )
+        if sku_catalog.unified_readers():
+            self._product_identity(int(preview["nm_id"]))
         self._claim_preview(preview)
         try:
             remote_call_counts["wb_quarantine_scan"] += 1
@@ -2045,6 +2048,8 @@ class SkuManagementBlock:
         warning_override = bool(preview.get("override_required_warnings")) and (
             _boolean(payload.get("override_warnings", False)) or stabilization_override
         )
+        if sku_catalog.unified_readers():
+            self._product_identity(int(preview["nm_id"]))
         self._claim_preview(preview)
         try:
             delegated = self._measure_phase(
@@ -2304,6 +2309,9 @@ class SkuManagementBlock:
         return self.runtime.create_sku_action_event(event)
 
     def _active_skus(self) -> list[dict[str, Any]]:
+        if sku_catalog.unified_readers():
+            return [{"nm_id": r["nm_id"], "sku": r["our_sku"], "name": r["display_name"], "group": r["group_name"]}
+                    for r in sku_catalog.load_sku_rows(self.runtime, "visible")]
         current = self.runtime.load_current_state()
         enrichment = {int(item["nm_id"]): item for item in self.runtime.list_nomenclature_items(active_only=True) if item.get("nm_id")}
         rows = []
@@ -2322,6 +2330,15 @@ class SkuManagementBlock:
         return rows
 
     def _product_identity(self, nm_id: int) -> dict[str, Any]:
+        if sku_catalog.unified_readers():
+            approved = {r.nm_id for r in self.runtime.load_current_state(read_only=True).config_v2 if r.enabled}
+            if nm_id not in approved:
+                raise SkuManagementError("SKU не допущен к изменению цены или ставки", http_status=409)
+            rows = sku_catalog.load_sku_rows(self.runtime, "full")
+            row = next((r for r in rows if r["nm_id"] == nm_id), None)
+            if not row or not row["enabled"] or row["is_hidden"]:
+                raise SkuManagementError("SKU недоступен для операции", http_status=409)
+            return {"nm_id": nm_id, "product_name": row["display_name"], "sku": row["our_sku"]}
         identity = next(
             (
                 dict(item)

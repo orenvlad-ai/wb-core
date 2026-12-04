@@ -70,7 +70,8 @@ def prepare(root, day, snapshot, token, *, fetch=weights._fetch_observations, pa
         previous = daily(root, day)
         def identity(row):
             return {k: row[k] for k in ("nm", "name", "category", "campaigns", "campaign_status")}
-        if (previous and [identity(r) for r in previous["rows"]] == cards
+        if (previous and previous.get("catalog_version") == snapshot.get("catalog_version")
+                and [identity(r) for r in previous["rows"]] == cards
                 and all(not row.get("error") and not row.get("warning") for row in previous["rows"] if row["campaigns"])):
             return previous
         targets = [{"nm": c["nm"], "name": c["name"], "campaign": i} for c in cards for i in c["campaigns"]]
@@ -120,6 +121,8 @@ def prepare(root, day, snapshot, token, *, fetch=weights._fetch_observations, pa
             rows.append(row)
         data = {"schema": "bidder_cards_v2", "day": day.isoformat(),
                 "stock_at": snapshot["generated_at"], "batches": batches, "rows": rows}
+        if snapshot.get("catalog_version"):
+            data["catalog_version"] = snapshot["catalog_version"]
         data["sha256"] = weights._digest(data)
         fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".cards-")
         try:

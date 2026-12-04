@@ -4438,11 +4438,15 @@ class RegistryUploadHttpEntrypoint:
         }
 
     def handle_spp_proxy_source_check_request(self) -> dict[str, Any]:
-        enabled_nm_ids = sorted(
-            int(item.nm_id)
-            for item in self.runtime.load_current_state().config_v2
-            if item.enabled and int(item.nm_id) > 0
-        )
+        from packages.application import sku_catalog
+        if sku_catalog.unified_readers():
+            enabled_nm_ids = [r["nm_id"] for r in sku_catalog.load_sku_rows(self.runtime, "full")]
+        else:
+            enabled_nm_ids = sorted(
+                int(item.nm_id)
+                for item in self.runtime.load_current_state().config_v2
+                if item.enabled and int(item.nm_id) > 0
+            )
         checked_at = self.activated_at_factory()
         if not enabled_nm_ids:
             result = {

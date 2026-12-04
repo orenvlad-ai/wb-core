@@ -28,6 +28,8 @@ TITLES = {'create':'Новый SKU','update':'Изменение SKU','delete':'
 
 
 def digest(value):
+    from packages.application.sku_catalog import source_revision_row
+    value = source_revision_row(value)
     return 'sha256:'+hashlib.sha256(json.dumps(value,ensure_ascii=False,
         sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
@@ -370,12 +372,12 @@ def accept_external(runtime,req,body,*,accepted_at):
     saved=read_result(runtime.db_path,req)
     if saved:
         return saved
-    from packages.application.supplier_shipments import _bounded_int, SupplierShipmentsBlock
-    if req.action == 'barcode':
-        SupplierShipmentsBlock(runtime=runtime, timestamp_factory=lambda:accepted_at)._seed_nomenclature_from_current_config_if_empty()
+    from packages.application.supplier_shipments import _bounded_int
     task={'item_id':str(body.get('item_id') or '')} if req.action=='barcode' else {
         'limit':_bounded_int(body.get('limit'),default=100,minimum=1,maximum=100),
         'max_pages':_bounded_int(body.get('max_pages'),default=500,minimum=1,maximum=5000)}
+    if req.action == "wb_sync" and body.get("include_stocks") is True:
+        task["include_stocks"] = True
     with closing(sqlite3.connect(runtime.db_path)) as conn:
         conn.row_factory=sqlite3.Row
         conn.execute('BEGIN IMMEDIATE')
@@ -450,7 +452,7 @@ def drain_external(runtime,*,block=None,batch_limit=10):
         try:
             if not snapshot:
                 if row['action']=='wb_sync' and not auto:
-                    cards=native.barcode_source.fetch_cards(**task)
+                    cards=native.barcode_source.fetch_cards(limit=task["limit"], max_pages=task["max_pages"])
                     snapshot={'cards':[_normalize_wb_card_for_sync(card) for card in cards],
                               'captured_at':native.timestamp_factory()}
                 else:
@@ -499,15 +501,39 @@ def drain_external(runtime,*,block=None,batch_limit=10):
                     results.append({'operation_id':row['operation_id'],'state':'finished'}); continue
             if result.get('status')!='ok':
                 raise RuntimeError('native_wb_read_result_failed')
-            _external_update(runtime.db_path,row['operation_id'],state='finished',result={
-                'children':children,'native_result':result,'snapshot_digest':digest(snapshot)})
-            results.append({'operation_id':row['operation_id'],'state':'finished'})
+            receipt = {"children": children, "native_result": result, "snapshot_digest": digest(snapshot)}
+            state = "finished"
+            if task.get("include_stocks"):
+                from packages.application.sku_catalog_stock_sync import observe
+                previous = json.loads(row["external_json"])
+                sources = dict(previous.get("native_result", {}).get("sources", {}))
+                sources["cards"] = {"status": "ok", "observed_at": snapshot["captured_at"],
+                                    "count": len(snapshot["cards"])}
+                result["sources"] = sources
+                def save_progress():
+                    _external_update(runtime.db_path, row["operation_id"], state="pending", result=receipt)
+                save_progress()
+                if not observe(runtime, row, sources, on_progress=save_progress):
+                    state = "pending"
+                    receipt["reason_code"] = "stock_source_unavailable"
+            _external_update(runtime.db_path, row["operation_id"], state=state, result=receipt)
+            results.append({"operation_id": row["operation_id"], "state": state})
         except Exception as exc:
             message=str(exc)
             drift='source_version_changed' in message or 'identity_conflict' in message
             code='operator_nomenclature_source_version_changed' if drift else str(getattr(exc,'code',type(exc).__name__))
             state='needs_attention' if drift else 'auto_pending' if auto else 'pending'
-            _external_update(runtime.db_path,row['operation_id'],state=state,result={'reason_code':code,'error':_safe_barcode_error(exc)})
+            failed = {"reason_code": code, "error": _safe_barcode_error(exc)}
+            if task.get("include_stocks"):
+                from packages.application.sku_catalog_stock_sync import observe
+                sources = dict(json.loads(row["external_json"]).get("native_result", {}).get("sources", {}))
+                sources["cards"] = {"status": "unavailable", "error": failed["error"],
+                                    "observed_at": snapshot.get("captured_at")}
+                failed["native_result"] = {"sources": sources}
+                def save_failure():
+                    _external_update(runtime.db_path, row["operation_id"], state=state, result=failed)
+                observe(runtime, row, sources, on_progress=save_failure)
+            _external_update(runtime.db_path, row["operation_id"], state=state, result=failed)
             results.append({'operation_id':row['operation_id'],'state':state,'reason_code':code})
     return results
 

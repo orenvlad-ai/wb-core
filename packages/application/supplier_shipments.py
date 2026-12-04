@@ -28,6 +28,7 @@ from packages.adapters.wb_content import (
     WbContentTransportError,
 )
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+from packages.application import sku_catalog
 from packages.application.ff_stock_ledger import FfStockLedgerBlock
 from packages.application.supplier_invoice_parser import (
     extract_iphone_model_keys,
@@ -126,6 +127,10 @@ NOMENCLATURE_XLSX_HEADERS = [
     "Совместимые модели",
     "Ключи совместимости",
     "Обновлено",
+    "В таблице",
+    "Метки JSON",
+    "Правила по датам JSON",
+    "Версия строки",
 ]
 # These aliases are migration-only input compatibility for old nomenclature
 # workbooks. Current group keys and labels come exclusively from the runtime
@@ -1897,8 +1902,9 @@ class SupplierShipmentsBlock:
 
     def list_nomenclature(self, *, visibility: str = "visible") -> dict[str, Any]:
         visibility_mode = _normalize_visibility_mode(visibility)
-        all_items = self._nomenclature_read_view()
-        sku_groups = self._sku_groups()
+        view = self.runtime.nomenclature_catalog_view()
+        all_items = [_with_inferred_compatible_models(item) for item in view["items"]]
+        sku_groups = view["sku_groups"]
         all_items = [_with_sku_group_projection(item, sku_groups) for item in all_items]
         if visibility_mode == "visible":
             items = [item for item in all_items if not bool(item.get("is_hidden"))]
@@ -1910,19 +1916,21 @@ class SupplierShipmentsBlock:
             "contract_name": "sheet_vitrina_v1_nomenclature",
             "status": "ok",
             "visibility": visibility_mode,
+            "catalog_version": view["catalog_version"],
             "summary": _nomenclature_barcode_summary(all_items),
             "sku_groups": sku_groups,
             "items": items,
         }
 
     def export_nomenclature_xlsx(self) -> tuple[bytes, str, str]:
-        sku_groups = self._sku_groups()
+        view = self.runtime.nomenclature_catalog_view()
+        sku_groups = view["sku_groups"]
         workbook = Workbook()
         worksheet = workbook.active
         worksheet.title = "Номенклатура"
         worksheet.append(NOMENCLATURE_XLSX_HEADERS)
-        for raw_item in self._nomenclature_read_view():
-            item = _with_sku_group_projection(raw_item, sku_groups)
+        for raw_item in view["items"]:
+            item = _with_sku_group_projection(_with_inferred_compatible_models(raw_item), sku_groups)
             worksheet.append(
                 [
                     str(item.get("item_id") or ""),
@@ -1946,10 +1954,14 @@ class SupplierShipmentsBlock:
                     str(item.get("compatible_models_text") or ""),
                     ", ".join(str(key) for key in item.get("compatible_model_keys") or [] if str(key or "").strip()),
                     str(item.get("updated_at") or ""),
+                    "да" if item["visible_in_table"] else "нет",
+                    json.dumps(item["tags"], ensure_ascii=False),
+                    json.dumps(item["assortment_history"], ensure_ascii=False),
+                    item["operator_source_revision"],
                 ]
             )
         worksheet.freeze_panes = "A2"
-        for index, width in enumerate([24, 12, 12, 14, 22, 34, 18, 18, 34, 36, 22, 22, 20, 34, 22, 28, 18, 22, 34, 34, 24], start=1):
+        for index, width in enumerate([24, 12, 12, 14, 22, 34, 18, 18, 34, 36, 22, 22, 20, 34, 22, 28, 18, 22, 34, 34, 24, 14, 32, 58, 28], start=1):
             worksheet.column_dimensions[worksheet.cell(row=1, column=index).column_letter].width = width
         output = BytesIO()
         workbook.save(output)
@@ -2108,7 +2120,6 @@ class SupplierShipmentsBlock:
         return self.update_sku_group(group_key, {"is_active": False}, operator_request=operator_request)
 
     def create_nomenclature_item(self, payload: Mapping[str, Any], *, operator_request=None) -> dict[str, Any]:
-        self._seed_nomenclature_from_current_config_if_empty()
         now = self.timestamp_factory()
         prepared_payload = _prepare_nomenclature_barcode_payload(
             existing=None,
@@ -2124,6 +2135,7 @@ class SupplierShipmentsBlock:
             created_at=now,
             updated_at=now,
         )
+        item["_catalog_patch"] = sku_catalog.settings_patch(payload)
         self._validate_nomenclature_group(item)
         if operator_request is not None and item.get("nm_id") and not str(item.get("barcode") or "").strip():
             # The immutable source is accepted before provider readiness. Existing
@@ -2142,7 +2154,6 @@ class SupplierShipmentsBlock:
         }
 
     def update_nomenclature_item(self, item_id: str, payload: Mapping[str, Any], *, operator_request=None) -> dict[str, Any]:
-        self._seed_nomenclature_from_current_config_if_empty()
         existing = self.runtime.load_nomenclature_item(item_id)
         if existing is None:
             raise ValueError(f"nomenclature item not found: {item_id}")
@@ -2167,6 +2178,7 @@ class SupplierShipmentsBlock:
             created_at=str(existing.get("created_at") or now),
             updated_at=now,
         )
+        item["_catalog_patch"] = sku_catalog.settings_patch(payload)
         self._validate_nomenclature_group(item, existing=existing)
         if operator_request is not None and item.get("nm_id") and not str(item.get("barcode") or "").strip():
             # The immutable source is accepted before provider readiness. Existing
@@ -2185,7 +2197,6 @@ class SupplierShipmentsBlock:
         }
 
     def deactivate_nomenclature_item(self, item_id: str, *, operator_request=None) -> dict[str, Any]:
-        self._seed_nomenclature_from_current_config_if_empty()
         operator_request = _pin_operator_version(operator_request, {item_id:self.runtime.load_nomenclature_item(item_id)})
         item = self.runtime.delete_nomenclature_item(item_id, updated_at=self.timestamp_factory(), operator_request=operator_request)
         return {
@@ -2195,7 +2206,6 @@ class SupplierShipmentsBlock:
         }
 
     def sync_nomenclature_item_barcode(self, item_id: str, *, operator_request=None) -> dict[str, Any]:
-        self._seed_nomenclature_from_current_config_if_empty()
         existing = self.runtime.load_nomenclature_item(item_id)
         if existing is None:
             raise ValueError(f"nomenclature item not found: {item_id}")
@@ -2242,8 +2252,6 @@ class SupplierShipmentsBlock:
             )
 
         groups = self.runtime.list_sku_groups(include_inactive=False)
-        rows = self.runtime.list_nomenclature_items()
-        matcher = _NomenclatureWbCardMatcher(rows)
         counts = {
             "cards_processed": 0,
             "matched_nm_id": 0,
@@ -2294,42 +2302,43 @@ class SupplierShipmentsBlock:
                 counts["skipped_invalid"] += 1
                 continue
             counts["cards_processed"] += 1
-            matched, match_type = matcher.match(card)
-            if matched is not None:
-                if match_type == "nm_id":
-                    counts["matched_nm_id"] += 1
-                elif match_type == "barcode":
-                    counts["matched_barcode"] += 1
-                elif match_type == "vendor_code":
-                    counts["matched_vendor_code"] += 1
-                if bool(matched.get("is_hidden")):
-                    counts["hidden_matched"] += 1
-                updated = _apply_wb_card_to_existing_nomenclature(
-                    matched,
-                    card=card,
-                    match_type=match_type,
-                    synced_at=now,
+            from packages.application.warehouse_functional_lock import warehouse_functional_write_lock
+            with warehouse_functional_write_lock(self.runtime.runtime_dir):
+                matcher = _NomenclatureWbCardMatcher(self.runtime.list_nomenclature_items(read_only=True))
+                matched, match_type = matcher.match(card)
+                if matched is not None:
+                    if match_type == "nm_id":
+                        counts["matched_nm_id"] += 1
+                    elif match_type == "barcode":
+                        counts["matched_barcode"] += 1
+                    elif match_type == "vendor_code":
+                        counts["matched_vendor_code"] += 1
+                    if bool(matched.get("is_hidden")):
+                        counts["hidden_matched"] += 1
+                    updated = _apply_wb_card_to_existing_nomenclature(
+                        matched,
+                        card=card,
+                        match_type=match_type,
+                        synced_at=now,
+                    )
+                    if updated.get("_manual_barcode_preserved"):
+                        counts["manual_barcode_preserved"] += 1
+                    updated.pop("_manual_barcode_preserved", None)
+                    saved = self.runtime.save_nomenclature_item(updated, preserve_staged_activation=True, operator_request=_pin_operator_version(child_request,{str(matched["item_id"]):matched}))
+                    results.append(saved)
+                    counts["updated"] += 1
+                    continue
+                created = _new_nomenclature_item_from_wb_card(
+                    card,
+                    groups=groups,
+                    created_at=now,
+                    updated_at=now,
                 )
-                if updated.get("_manual_barcode_preserved"):
-                    counts["manual_barcode_preserved"] += 1
-                updated.pop("_manual_barcode_preserved", None)
-                saved = self.runtime.save_nomenclature_item(updated, preserve_staged_activation=True, operator_request=_pin_operator_version(child_request,{str(matched["item_id"]):matched}))
-                matcher.replace(saved)
+                saved = self.runtime.save_nomenclature_item(created, operator_request=_pin_operator_version(child_request,{str(created["item_id"]):None}))
                 results.append(saved)
-                counts["updated"] += 1
-                continue
-            created = _new_nomenclature_item_from_wb_card(
-                card,
-                groups=groups,
-                created_at=now,
-                updated_at=now,
-            )
-            saved = self.runtime.save_nomenclature_item(created, operator_request=_pin_operator_version(child_request,{str(created["item_id"]):None}))
-            matcher.replace(saved)
-            results.append(saved)
-            counts["created"] += 1
-            if str(saved.get("wb_sync_status") or "") == "needs_review":
-                counts["created_needs_review"] += 1
+                counts["created"] += 1
+                if str(saved.get("wb_sync_status") or "") == "needs_review":
+                    counts["created_needs_review"] += 1
         items = self.runtime.list_nomenclature_items()
         return {
             "contract_name": "sheet_vitrina_v1_nomenclature_wb_sync",
@@ -2767,8 +2776,6 @@ class SupplierShipmentsBlock:
     def _nomenclature_read_view(self) -> list[dict[str, Any]]:
         # Display legacy missing model metadata without changing source revisions.
         items = self.runtime.list_nomenclature_items(read_only=True)
-        if not items:
-            items = self._seed_nomenclature_candidates()
         return [_with_inferred_compatible_models(item) for item in items]
 
     def _active_nomenclature_items(self) -> list[dict[str, Any]]:
@@ -2792,8 +2799,6 @@ class SupplierShipmentsBlock:
 
     def _ensure_nomenclature_ready(self) -> None:
         self._ensure_sku_groups_ready()
-        self._seed_nomenclature_from_current_config_if_empty()
-        self._backfill_nomenclature_compatible_models()
 
     def _ensure_sku_groups_ready(self) -> None:
         now = self.timestamp_factory()
@@ -2840,7 +2845,7 @@ class SupplierShipmentsBlock:
         if bool(item.get("is_active")) and not bool(group.get("is_active", True)):
             raise ValueError(f"nomenclature group is inactive: {group_key}")
 
-    def _seed_nomenclature_from_current_config_if_empty(self) -> None:
+    def bootstrap_nomenclature_from_config(self) -> None:
         from packages.application.warehouse_functional_lock import warehouse_functional_write_lock
         with warehouse_functional_write_lock(self.runtime.runtime_dir):
             if self.runtime.list_nomenclature_items():
@@ -4550,45 +4555,30 @@ def _wb_card_has_identity(card: Mapping[str, Any]) -> bool:
 class _NomenclatureWbCardMatcher:
     def __init__(self, rows: list[Mapping[str, Any]]) -> None:
         self.rows = [dict(row) for row in rows]
-        self._rebuild()
-
-    def _rebuild(self) -> None:
-        self.by_nm_id: dict[int, dict[str, Any]] = {}
-        self.by_barcode: dict[str, dict[str, Any]] = {}
-        self.by_vendor_code: dict[str, dict[str, Any]] = {}
-        for row in self.rows:
-            nm_id = _optional_int(row.get("nm_id"))
-            if nm_id is not None and nm_id > 0:
-                self.by_nm_id.setdefault(nm_id, row)
-            for barcode in _normalize_barcode_list([row.get("barcode"), *(row.get("barcodes") or [])]):
-                self.by_barcode.setdefault(barcode, row)
-            vendor_code = _normalize_vendor_code(row.get("vendor_code") or row.get("seller_article"))
-            if vendor_code:
-                self.by_vendor_code.setdefault(vendor_code, row)
 
     def match(self, card: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str]:
-        nm_id = _optional_int(card.get("nm_id"))
-        if nm_id is not None and nm_id in self.by_nm_id:
-            return dict(self.by_nm_id[nm_id]), "nm_id"
-        for barcode in _normalize_barcode_list(card.get("barcodes") or []):
-            if barcode in self.by_barcode:
-                return dict(self.by_barcode[barcode]), "barcode"
-        vendor_code = _normalize_vendor_code(card.get("vendor_code"))
-        if vendor_code and vendor_code in self.by_vendor_code:
-            return dict(self.by_vendor_code[vendor_code]), "vendor_code"
-        return None, ""
-
-    def replace(self, row: Mapping[str, Any]) -> None:
-        item_id = str(row.get("item_id") or "")
-        replaced = False
-        for index, existing in enumerate(self.rows):
-            if str(existing.get("item_id") or "") == item_id:
-                self.rows[index] = dict(row)
-                replaced = True
-                break
-        if not replaced:
-            self.rows.append(dict(row))
-        self._rebuild()
+        nm = _optional_int(card.get("nm_id"))
+        codes = set(_normalize_barcode_list(card.get("barcodes") or []))
+        vendor = _normalize_vendor_code(card.get("vendor_code"))
+        candidates = []
+        for row in self.rows:
+            old_nm = _optional_int(row.get("nm_id"))
+            old_codes = set(_normalize_barcode_list([row.get("barcode"), *(row.get("barcodes") or [])]))
+            old_vendor = _normalize_vendor_code(row.get("vendor_code") or row.get("seller_article"))
+            if nm and old_nm == nm:
+                method = "nm_id"
+            elif codes & old_codes:
+                method = "barcode"
+            elif vendor and old_vendor == vendor:
+                method = "vendor_code"
+            else:
+                continue
+            if nm and old_nm and old_nm != nm:
+                raise ValueError(f"wb_card_identity_conflict: {nm}, existing {old_nm}, item {row['item_id']}")
+            candidates.append((row, method))
+        if len(candidates) > 1:
+            raise ValueError("wb_card_identity_conflict: " + ", ".join(r["item_id"] for r, _ in candidates))
+        return candidates[0] if candidates else (None, "")
 
 
 def _apply_wb_card_to_existing_nomenclature(
@@ -4663,8 +4653,8 @@ def _new_nomenclature_item_from_wb_card(
     updated_at: str,
 ) -> dict[str, Any]:
     detection = _detect_sku_group_from_vendor_code(str(card.get("vendor_code") or ""), groups)
-    group_key = str(detection.get("group_key") or "other")
-    needs_review = not bool(detection.get("group_key"))
+    group_key = "other"
+    needs_review = True
     name = str(card.get("vendor_code") or card.get("title") or card.get("nm_id") or "").strip()
     barcodes = sorted(_normalize_barcode_list(card.get("barcodes") or []))
     barcode = barcodes[0] if barcodes else ""
@@ -4719,7 +4709,7 @@ def _new_nomenclature_item_from_wb_card(
         "aliases": [],
         "compatible_models_text": "",
         "compatible_model_keys": [],
-        "comment": "needs_review: WB vendorCode group is not recognized" if needs_review else "created from WB Content sync",
+        "comment": "",
         "created_at": created_at,
         "updated_at": updated_at,
     })
@@ -4878,6 +4868,10 @@ def _normalize_compatible_model_keys(
 
 def _nomenclature_import_header_keys(header_row: tuple[Any, ...]) -> list[str]:
     header_aliases = {
+        "в таблице": "visible_in_table",
+        "метки json": "tags_json",
+        "правила по датам json": "history_json",
+        "версия строки": "source_revision",
         "id строки": "item_id",
         "id": "item_id",
         "item_id": "item_id",
@@ -5093,7 +5087,40 @@ def _normalize_nomenclature_import_row(
         created_at=created_at,
         updated_at=now,
     )
-    if existing is not None and not _nomenclature_item_changed(existing, item):
+    patch_input = {}
+    if _cell_text(row_values.get("visible_in_table")):
+        visible = _parse_nomenclature_bool(row_values["visible_in_table"], default=True)
+        if visible != base.get("visible_in_table"):
+            patch_input["visible_in_table"] = visible
+    if _cell_text(row_values.get("tags_json")):
+        tags = json.loads(str(row_values["tags_json"]))
+        if tags != base.get("tags", []):
+            patch_input["tags"] = tags
+    patch = sku_catalog.settings_patch(patch_input)
+    if _cell_text(row_values.get("history_json")):
+        history = json.loads(str(row_values["history_json"]))
+        if not isinstance(history, list):
+            raise ValueError("История правил должна содержать список событий")
+        previous = {e["effective_date"]: e for e in base.get("assortment_history", [])}
+        dates = set()
+        events = []
+        for event in history:
+            checked = sku_catalog.settings_patch({"assortment_change": event})["assortment_change"]
+            day = checked["effective_date"]
+            if day in dates:
+                raise ValueError("Повтор даты в истории правил: " + day)
+            dates.add(day)
+            if previous.get(day) != checked:
+                events.append(checked)
+        if events:
+            patch["imported_changes"] = events
+    if patch:
+        item["_catalog_patch"] = patch
+    changed = existing is None or patch or _nomenclature_item_changed(existing, item)
+    revision = _cell_text(row_values.get("source_revision"))
+    if changed and existing and revision and revision != existing.get("operator_source_revision"):
+        raise ValueError("Версия строки изменилась после экспорта: " + item_id)
+    if not changed:
         return None
     action = "created"
     if existing is not None:
