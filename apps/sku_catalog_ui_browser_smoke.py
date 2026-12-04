@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from playwright.sync_api import expect,sync_playwright
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.ff_pool_surfaces_browser_smoke import _reserve_free_port
 from apps.nomenclature_activation_intents_smoke import fixture
 from packages.adapters.registry_upload_http_entrypoint import DEFAULT_SETTINGS_UI_PATH,DEFAULT_NOMENCLATURE_PATH,DEFAULT_SKU_GROUPS_PATH,DEFAULT_UPLOAD_PATH,DEFAULT_SHEET_PLAN_PATH,DEFAULT_SHEET_STATUS_PATH,DEFAULT_SHEET_OPERATOR_UI_PATH,build_registry_upload_http_server

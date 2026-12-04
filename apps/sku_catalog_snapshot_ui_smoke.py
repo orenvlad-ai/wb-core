@@ -1,4 +1,4 @@
-"""Opt-in native catalog UI check on a supplied snapshot; temporary local data only.
+"""Native catalog UI integration on a synthetic catalog or a supplied frozen snapshot.
 Run: python -m apps.sku_catalog_snapshot_ui_smoke --snapshot /path/slice.json --evidence /path/evidence
 The supplied export and all readback artifacts remain outside Git. No WB requests.
 """
@@ -7,6 +7,8 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import os
+from unittest.mock import patch
 import sqlite3
 import subprocess
 import threading
@@ -14,6 +16,8 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from uuid import uuid4
 from playwright.sync_api import expect,sync_playwright
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.ff_pool_surfaces_browser_smoke import _reserve_free_port
 from apps.nomenclature_activation_intents_smoke import fixture
 from packages.adapters.registry_upload_http_entrypoint import DEFAULT_SETTINGS_UI_PATH,DEFAULT_NOMENCLATURE_PATH,DEFAULT_SKU_GROUPS_PATH,DEFAULT_UPLOAD_PATH,DEFAULT_SHEET_PLAN_PATH,DEFAULT_SHEET_STATUS_PATH,DEFAULT_SHEET_OPERATOR_UI_PATH,build_registry_upload_http_server
@@ -48,12 +52,9 @@ def run(snapshot_path,evidence):
             with sync_playwright() as pw:
                 browser=pw.chromium.launch();context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[];external=[]
                 page.on('pageerror',lambda e:errors.append(str(e)))
-                mode_override={'value':None}
                 def route(r):
                     parsed=urlparse(r.request.url);path=parsed.path
                     if parsed.hostname not in ('127.0.0.1','localhost'):external.append(r.request.url);r.abort();return
-                    if path==DEFAULT_NOMENCLATURE_PATH and r.request.method=='GET' and mode_override['value'] is not None:
-                        response=r.fetch();data=response.json();data['cycle_mode']=mode_override['value'];r.fulfill(response=response,json=data);return
                     if path.startswith(DEFAULT_NOMENCLATURE_PATH) or path.startswith(DEFAULT_SKU_GROUPS_PATH):
                         if r.request.method in ('POST','PATCH','DELETE'):
                             report['writes'].append({'path':path,'method':r.request.method,'expected_header':r.request.headers.get('x-operator-expected-revision'),'body':r.request.post_data_json if r.request.post_data else None})
@@ -81,6 +82,7 @@ def run(snapshot_path,evidence):
                 assert all(row.get('operator_source_revision','').startswith('sha256:') for row in initial['items'])
                 assert all(row.get('operator_source_revision','').startswith('sha256:') for row in initial['sku_groups'])
                 missing_usage=[row['group_key'] for row in initial['sku_groups'] if 'usage_count' not in row]
+                assert not missing_usage and all(g['usage_count'] == counts[g['group_key']] for g in initial['sku_groups'])
                 report['checks']['initial_get']={'count':len(initial['items']),'same_97_ids':True,'catalog_version':initial['catalog_version'],'item_CAS':True,'group_CAS':True,'missing_usage_count':missing_usage}
                 report['initial_groups']=initial['sku_groups']
                 for scope,number in [('visible',sum(not row['is_hidden'] for row in original)),('hidden',sum(bool(row['is_hidden']) for row in original)),('pending',sum(not row['product_type'] or row['product_type']=='other' for row in original))]:
@@ -167,13 +169,12 @@ def run(snapshot_path,evidence):
                 touch_page.screenshot(path=str(evidence/'04-touch-help.png'));touch.close()
                 report['checks']['narrow_help']={'keyboard_Enter':True,'touch_tap':True,'horizontal_table_only':True,'close_visible_at_390x330':True}
                 for mode in ('legacy','shadow','unified'):
-                    mode_override['value']=mode
-                    mode_context=browser.new_context(viewport={'width':1280,'height':800});mode_page=mode_context.new_page();mode_page.route('**/*',route);mode_page.goto(url)
-                    expect(mode_page.locator('#nomenclatureModeHint')).to_contain_text('после включения unified' if mode in ('legacy','shadow') else 'применяются к строкам витрины')
-                    if mode in ('legacy','shadow'):assert 'после включения unified' in mode_page.get_by_role('button',name='О показе в таблице',exact=True).get_attribute('title')
-                    mode_context.close()
-                mode_override['value']=None
-                report['checks']['cycle_mode_hint']={'legacy':True,'shadow':True,'unified':True,'method':'native catalog payload with cycle_mode metadata override only; 57a7953 has no cycle_mode yet'}
+                    with patch.dict(os.environ, {"WBC_SKU_CATALOG_CYCLE_MODE": mode}):
+                        mode_context=browser.new_context(viewport={'width':1280,'height':800});mode_page=mode_context.new_page();mode_page.route('**/*',route);mode_page.goto(url)
+                        expect(mode_page.locator('#nomenclatureModeHint')).to_contain_text('после включения unified' if mode in ('legacy','shadow') else 'применяются к строкам витрины')
+                        if mode in ('legacy','shadow'):assert 'после включения unified' in mode_page.get_by_role('button',name='О показе в таблице',exact=True).get_attribute('title')
+                        mode_context.close()
+                report['checks']['cycle_mode_hint']={'legacy':True,'shadow':True,'unified':True,'method':'native API using the selected reader mode'}
                 final=read();assert {row['item_id'] for row in final['items']}==ids
                 invariants=('nm_id','nomenclature_name','product_type','barcode','barcodes_json','is_active','is_hidden','purchase_price_yuan','factory_box_size','vendor_code')
                 with sqlite3.connect(runtime.db_path) as conn:
@@ -187,5 +188,37 @@ def run(snapshot_path,evidence):
                 context.close();browser.close()
         finally:server.shutdown();server.server_close();thread.join(5)
     print(json.dumps({'status':report['status'],'sku_count':len(ids),'checks':list(report['checks']),'missing_usage_count':missing_usage,'evidence':str(evidence)},ensure_ascii=False))
-if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--snapshot',required=True,type=Path);parser.add_argument('--evidence',required=True,type=Path);args=parser.parse_args();run(args.snapshot,args.evidence)
+
+def synthetic_snapshot(directory):
+    from packages.application.supplier_shipments import SupplierShipmentsBlock
+    source_dir = directory / 'seed'
+    source_dir.mkdir()
+    runtime = fixture(source_dir, facilities=0)
+    block = SupplierShipmentsBlock(runtime=runtime)
+    block._ensure_sku_groups_ready()
+    with sqlite3.connect(runtime.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        for index in range(97):
+            nm = 497415593 if index == 0 else 900001000 + index
+            group = 'other' if 1 <= index <= 7 else ('clean' if index % 2 else 'anti_spy')
+            barcode = str(4600000000000 + index)
+            conn.execute("""INSERT INTO sheet_vitrina_v1_nomenclature_items
+                (item_id,nm_id,nomenclature_name,is_active,is_hidden,product_type,barcode,barcodes_json,match_key,aliases_json,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (f'test-{index}', nm, f'Test SKU {index}', 0,
+                int(index >= 76), group, barcode, json.dumps([barcode]), f'{group}|test {index}', '[]', NOW, NOW))
+        tables = {name: [dict(row) for row in conn.execute('SELECT * FROM '+name)]
+                  for name in ('sheet_vitrina_v1_nomenclature_items','sheet_vitrina_v1_sku_groups')}
+        tables['sheet_vitrina_v1_nomenclature_activation_intents'] = []
+    source = directory / 'test-catalog.json'
+    source.write_text(json.dumps({'observed_at': NOW, 'tables': tables}))
+    return source
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--snapshot', type=Path)
+    parser.add_argument('--evidence', type=Path)
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix='sku-ui-input-') as tmp:
+        directory = Path(tmp)
+        run(args.snapshot or synthetic_snapshot(directory), args.evidence or directory / 'evidence')

@@ -3,6 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import sqlite3
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.nomenclature_activation_intents_smoke import fixture
 from packages.application.supplier_shipments import SupplierShipmentsBlock
 from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint as Entry
