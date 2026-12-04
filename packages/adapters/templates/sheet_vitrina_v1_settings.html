@@ -896,6 +896,7 @@
         ...[["factory_box_size","Заводской короб"],["sync_status","Синхронизация"],["vendor_code","Артикул продавца"]].map(([key,label])=>({key,label,defaultVisible:false}))
       ];
       let skuPage = 0;
+      let inlineSkuSaving = false;
       let skuSyncPoll = null;
       const skuPageSize = 25;
       const skuDialog = document.getElementById("skuCardDialog");
@@ -1898,8 +1899,10 @@
           renderSkuGroups();
           setSkuGroupsMessage("", "");
           setMessage("", "");
+          return true;
         } catch (error) {
           setMessage(error.message, "error");
+          return false;
         }
       }
 
@@ -1924,12 +1927,19 @@
         document.getElementById("skuNextPage").disabled=start+skuPageSize>=visible.length;
         rowsBody.querySelectorAll('[data-card-item]').forEach(button=>button.addEventListener('click',()=>openSkuCard(button.dataset.cardItem)));
         rowsBody.querySelectorAll('[data-inline-field]').forEach(input=>input.addEventListener('change',()=>saveInlineSku(input)));
+        if (inlineSkuSaving) setInlineSkuBusy(true);
         applyColumnVisibility();
       }
       function renderRow(item) {
         const state=skuState(item),id=escapeHtml(item.item_id),name=escapeHtml(item.nomenclature_name||item.vendor_code||'SKU '+(item.nm_id||''));
         const rules=[['','Требуется сверка'],['stock_or_order','Остаток или заказ'],['always','Каждый день'],['never','Не требовать']];
         return '<tr data-item-id="'+id+'"><td data-column="nomenclature_name"><button class="sku-name" type="button" data-card-item="'+id+'" title="'+name+'">'+name+'</button></td><td data-column="nm_id">'+escapeHtml(item.nm_id??'—')+'</td><td data-column="barcode">'+escapeHtml(item.barcode||'—')+'</td><td data-column="group"><select data-inline-field="product_type" aria-label="Группа · '+name+'">'+productTypeOptions(item.product_type||'')+'</select></td><td data-column="purchase_price_yuan">'+escapeHtml(item.purchase_price_yuan??'—')+'</td><td data-column="visible_in_table" class="checkbox-cell"><label class="sku-tick"><input type="checkbox" data-inline-field="visible_in_table" aria-label="В таблице · '+name+'"'+(item.visible_in_table!==false?' checked':'')+'></label></td><td data-column="working_assortment"><select data-inline-field="in_assortment" aria-label="Рабочий ассортимент · '+name+'">'+[['','Требуется сверка'],['true','В ассортименте'],['false','Вне ассортимента']].map(([v,l])=>'<option value="'+v+'"'+(String(state.in_assortment??'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="completeness_rule"><select data-inline-field="completeness_rule" aria-label="Когда данные обязательны · '+name+'">'+rules.map(([v,l])=>'<option value="'+v+'"'+((state.completeness_rule||'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="factory_box_size">'+escapeHtml(item.factory_box_size??'—')+'</td><td data-column="sync_status">'+escapeHtml(item.wb_synced_at||'—')+'</td><td data-column="vendor_code">'+escapeHtml(item.vendor_code||'—')+'</td></tr>';
+      }
+      function setInlineSkuBusy(busy) {
+        inlineSkuSaving = busy;
+        skuDate.disabled = busy;
+        rowsBody.setAttribute('aria-busy', String(busy));
+        rowsBody.querySelectorAll('[data-card-item], [data-inline-field]').forEach(control => { control.disabled = busy; });
       }
       async function saveInlineSku(input) {
         const row=input.closest('tr'),key=input.dataset.inlineField;
@@ -1939,9 +1949,24 @@
           payload={assortment_change:{effective_date:skuDate.value,[key]:value}};
           if(!skuDate.reportValidity())return;
         }
-        input.disabled=true;
-        try {await fetchJson(nomenclaturePath+'/'+encodeURIComponent(row.dataset.itemId),{method:'PATCH',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(payload)});await loadItems();setMessage('Изменение сохранено'+(payload.assortment_change?' с '+skuDate.value:'')+'.','success');}
-        catch(error){setMessage(error.message,'error');renderRows();}
+        if (inlineSkuSaving) return;
+        setInlineSkuBusy(true);
+        setMessage('Сохраняем изменение…', '');
+        try {
+          await fetchJson(nomenclaturePath+'/'+encodeURIComponent(row.dataset.itemId), {
+            method:'PATCH', headers:{'Content-Type':'application/json', Accept:'application/json'},
+            body:JSON.stringify(payload)
+          });
+          if (await loadItems()) {
+            const date = payload.assortment_change?.effective_date;
+            setMessage('Изменение сохранено'+(date ? ' с '+date : '')+'.', 'success');
+          }
+        } catch (error) {
+          setMessage(error.message, 'error');
+          renderRows();
+        } finally {
+          setInlineSkuBusy(false);
+        }
       }
       function openSkuCard(id, draft) {
         const item=draft||items.find(item=>item.item_id===id);if(!item)return;

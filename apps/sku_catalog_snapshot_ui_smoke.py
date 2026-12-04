@@ -12,6 +12,7 @@ from unittest.mock import patch
 import sqlite3
 import subprocess
 import threading
+import time
 from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -52,9 +53,14 @@ def run(snapshot_path,evidence):
             with sync_playwright() as pw:
                 browser=pw.chromium.launch();context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[];external=[]
                 page.on('pageerror',lambda e:errors.append(str(e)))
+                delayed_readback = {'enabled': False, 'request': None}
                 def route(r):
                     parsed=urlparse(r.request.url);path=parsed.path
                     if parsed.hostname not in ('127.0.0.1','localhost'):external.append(r.request.url);r.abort();return
+                    if delayed_readback['enabled'] and path == DEFAULT_NOMENCLATURE_PATH and r.request.method == 'GET':
+                        delayed_readback['request'] = r
+                        delayed_readback['enabled'] = False
+                        return
                     if path.startswith(DEFAULT_NOMENCLATURE_PATH) or path.startswith(DEFAULT_SKU_GROUPS_PATH):
                         if r.request.method in ('POST','PATCH','DELETE'):
                             report['writes'].append({'path':path,'method':r.request.method,'expected_header':r.request.headers.get('x-operator-expected-revision'),'body':r.request.post_data_json if r.request.post_data else None})
@@ -71,11 +77,25 @@ def run(snapshot_path,evidence):
                     popup.get_by_role('button',name='Закрыть',exact=True).click()
                 def set_date(day):page.locator('#nomenclatureDate').fill(day);page.locator('#nomenclatureDate').dispatch_event('change')
                 def filtered_target():page.locator('#nomenclatureVisibility').select_option('all');page.locator('#nomenclatureFilter').fill(str(target['nm_id']))
-                def change(field,value):
+                def change(field,value, *, verify_pending=False):
+                    delayed_readback['enabled'] = verify_pending
                     control=page.locator('#nomenclatureRows [data-inline-field="'+field+'"]')
                     if isinstance(value,bool):control.set_checked(value)
                     else:control.select_option(value)
-                    expect(page.locator('#nomenclatureMessage')).to_have_class('message success');close_receipt()
+                    if verify_pending:
+                        close_receipt()
+                        expect(control).to_be_disabled()
+                        expect(page.locator('#nomenclatureDate')).to_be_disabled()
+                        deadline = time.monotonic() + 5
+                        while delayed_readback['request'] is None and time.monotonic() < deadline:
+                            page.wait_for_timeout(20)
+                        assert delayed_readback['request'] is not None
+                        delayed_readback['request'].continue_()
+                        expect(control).to_be_enabled()
+                        report['checks']['receipt_before_readback'] = 'editing waits for fresh revision'
+                    expect(page.locator('#nomenclatureMessage')).to_have_class('message success')
+                    if not verify_pending:
+                        close_receipt()
                 page.goto(url);page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")
                 expect(page.locator('#skuPageCount')).to_have_text('1–25 из 97 SKU')
                 initial=read();assert {row['item_id'] for row in initial['items']}==ids
@@ -109,7 +129,7 @@ def run(snapshot_path,evidence):
                 page.screenshot(path=str(evidence/'02-groups-counts.png'),full_page=True)
                 page.locator('#skuChildItems').click();filtered_target();set_date('2026-12-01')
                 expect(page.locator('#nomenclatureRows [data-inline-field="in_assortment"]')).to_have_value('')
-                change('in_assortment','true');change('completeness_rule','stock_or_order')
+                change('in_assortment','true',verify_pending=True);change('completeness_rule','stock_or_order')
                 set_date('2026-12-02');change('completeness_rule','always')
                 set_date('2026-12-03');change('in_assortment','false');change('completeness_rule','never')
                 set_date('2026-12-04');change('in_assortment','');change('completeness_rule','')
