@@ -21,6 +21,7 @@ from packages.business_time import current_business_date_iso
 class Snapshot:
     version = 'sha256:test'
     items = ({'nm_id': 497415593}, {'nm_id': 202}, {'nm_id': 303})
+    groups = ()
     def select(self, purpose, business_date=None):
         if purpose == 'visible':
             return self.items[:1]
@@ -111,7 +112,6 @@ class ScopeTests(unittest.TestCase):
         fixture.setUp()
         try:
             with sqlite3.connect(fixture.runtime.db_path) as conn:
-                conn.execute("ALTER TABLE sheet_vitrina_v1_nomenclature_items ADD COLUMN catalog_settings_json TEXT DEFAULT '{}'")
                 settings = {'visible_in_table': True, 'assortment_history': [
                     {'effective_date': '2026-04-01', 'in_assortment': True, 'completeness_rule': 'stock_or_order'}]}
                 conn.execute('UPDATE sheet_vitrina_v1_nomenclature_items SET catalog_settings_json=?', (json.dumps(settings),))

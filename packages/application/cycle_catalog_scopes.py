@@ -30,6 +30,7 @@ class CycleCatalogScopes:
     settings_by_date: dict[str, dict[int, dict[str, Any]]]
     unresolved_by_date: dict[str, tuple[int, ...]]
     rows: tuple = ()
+    groups: tuple = ()
     error: str | None = None
 
     def config(self, purpose, day=None):
@@ -44,6 +45,10 @@ class CycleCatalogScopes:
             'catalog_version': self.version, 'mode': self.mode,
             'fact_nm_ids': list(self.facts), 'visible_nm_ids': list(self.visible),
             'working_nm_ids_by_date': {day: list(ids) for day, ids in self.working_by_date.items()},
+            'group_membership_by_date': {day: {str(row['nm_id']): row.get('product_type') or 'other'
+                for row in self.rows if type(row.get('nm_id')) is int and row['nm_id'] > 0}
+                for day in self.settings_by_date},
+            'groups_by_date': {day: [dict(group) for group in self.groups] for day in self.settings_by_date},
             'legacy_closure_nm_ids': list(self.closure),
             'buyout_confirmation_nm_ids': list(self.buyout_confirmation),
             'unresolved_nm_ids_by_date': {day: list(ids) for day, ids in self.unresolved_by_date.items()},
@@ -60,16 +65,16 @@ def build_scopes(snapshot, *, legacy_config, registry_config, dates, mode='shado
         return CycleCatalogScopes(None, mode, legacy, legacy, {}, legacy, confirmation, {}, {})
     def ids(rows):
         return tuple(sorted({int(row['nm_id']) for row in rows
-                             if isinstance(row.get('nm_id'), int) and row['nm_id'] > 0}))
+                             if type(row.get('nm_id')) is int and row['nm_id'] > 0}))
     settings, unresolved, working = {}, {}, {}
     for day in sorted(set(dates)):
         settings[day] = {row['nm_id']: dict(snapshot.settings_on(row, day))
-                         for row in snapshot.items if isinstance(row.get('nm_id'), int) and row['nm_id'] > 0}
+                         for row in snapshot.items if type(row.get('nm_id')) is int and row['nm_id'] > 0}
         working[day] = ids(snapshot.select('working', business_date=day))
         unresolved[day] = tuple(sorted(nm for nm, values in settings[day].items()
                                       if values.get('in_assortment') is None or values.get('completeness_rule') is None))
     return CycleCatalogScopes(snapshot.version, mode, ids(snapshot.select('full')),
-        ids(snapshot.select('visible')), working, legacy, confirmation, settings, unresolved, tuple(snapshot.items))
+        ids(snapshot.select('visible')), working, legacy, confirmation, settings, unresolved, tuple(snapshot.items), tuple(snapshot.groups))
 
 
 def load_cycle_scopes(db_path, *, legacy_config, registry_config, dates):
@@ -84,7 +89,7 @@ def load_cycle_scopes(db_path, *, legacy_config, registry_config, dates):
     with readonly(db_path) as conn:
         snapshot = read_catalog_snapshot(conn)
     if mode == 'unified':
-        full_ids = [row.get('nm_id') for row in snapshot.items]
+        full_ids = [row.get('nm_id') for row in snapshot.items if row.get('nm_id') is not None]
         if any(type(nm) is not int or nm <= 0 for nm in full_ids) or len(set(full_ids)) != len(full_ids):
             raise ValueError('sku_catalog_unified_identity_incomplete')
         missing = sorted({item.nm_id for item in legacy_config} - set(full_ids))
@@ -135,28 +140,43 @@ def shadow_completeness(scopes, live_sources, *, db_path=None):
                     'fbs_stock': dated_stock_observations(conn, business_date=day, nm_ids=scopes.facts),
                     'wb_stock': read_official_wb_day_observations(conn, day=day, nm_ids=scopes.facts),
                 }
+    from packages.domain.finance_daily_report import FIN_FIELDS, validate_finance_daily_projection
     fields = {
-        'sales_funnel_history': ('history_lookup', 'orderCount'),
-        'stocks': ('stocks_lookup', 'stock_total'),
-        'seller_funnel_snapshot': ('seller_funnel_lookup', None),
-        'web_source_snapshot': ('web_lookup', None),
-        'fin_report_daily': ('fin_lookup', None),
+        'sales_funnel_history': ('history_lookup', ('orderCount', 'orderSum', 'openCount', 'cartCount')),
+        'stocks': ('stocks_lookup', ('stock_total',)),
+        'seller_funnel_snapshot': ('seller_funnel_lookup', ('view_count', 'open_card_count', 'ctr')),
+        'web_source_snapshot': ('web_lookup', ('views_current', 'ctr_current', 'orders_current', 'position_avg')),
+        'fin_report_daily': ('fin_lookup', ('fin_buyout_rub', *[key for key in FIN_FIELDS if key != 'fin_buyout_rub'])),
+        'ads_compact': ('ads_compact_lookup', ('ads_sum', 'ads_views', 'ads_clicks', 'ads_orders')),
     }
-    def value(row, key):
-        return row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+    def cell(row, key):
+        present = key in row if isinstance(row, dict) else hasattr(row, key)
+        value = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+        return {'present': present, 'value': value}
+
     for slot in live_sources.temporal_slots:
         lookups = live_sources.slot_lookups[slot.slot_key]
         statuses = {status.source_key: status for status in live_sources.statuses if status.temporal_slot == slot.slot_key}
+        finance_proof = None
+        finance_payload = getattr(lookups, 'fin_report_daily_result', None)
+        diagnostics = getattr(finance_payload, 'diagnostics', {}) or {}
+        report = diagnostics.get('finance_report') if isinstance(diagnostics, dict) else None
+        if isinstance(report, dict):
+            try:
+                finance_proof = validate_finance_daily_projection(finance_payload,
+                    expected_date=slot.column_date, expected_nm_ids=report.get('roster_nm_ids', []))
+            except (TypeError, ValueError):
+                pass  # A dense projection without a valid receipt proves no source operations.
         day = {}
         for nm, settings in scopes.settings_by_date.get(slot.column_date, {}).items():
-            observations = {}
-            for evidence, source, lookup_name, key in (
-                    ('wb_stock', 'stocks', 'stocks_lookup', 'stock_total'),
-                    ('orders', 'sales_funnel_history', 'history_lookup', 'orderCount')):
-                lookup = getattr(lookups, lookup_name)
-                status = statuses.get(source)
-                observations[evidence] = {'known': bool(status and status.kind == 'success'),
-                    'row_present': nm in lookup, 'value': value(lookup[nm], key) if nm in lookup else None}
+            order_row = getattr(lookups, 'history_lookup', {}).get(nm, {})
+            order_cell = cell(order_row, 'orderCount')
+            order_status = statuses.get('sales_funnel_history')
+            observations = {'orders': {
+                'known': bool(order_status and order_status.kind == 'success' and order_status.column_date == slot.column_date),
+                'row_present': nm in getattr(lookups, 'history_lookup', {}),
+                'metric_present': order_cell['present'], 'value': order_cell['value'],
+            }}
             for source in ('wb_stock', 'fbs_stock'):
                 evidence = stock_observations.get(slot.column_date, {}).get(source, {}).get(nm, [])
                 # The maximum is only existential evidence, not a daily balance.
@@ -166,15 +186,27 @@ def shadow_completeness(scopes, live_sources, *, db_path=None):
                     'day_coverage': 'observations_only' if evidence else 'unknown',
                     'evidence': evidence}
             family_results = {}
-            for source, (lookup_name, key) in fields.items():
-                lookup = getattr(lookups, lookup_name)
+            for source, (lookup_name, keys) in fields.items():
+                lookup = getattr(lookups, lookup_name, {})
                 status = statuses.get(source)
+                cells = {key: cell(lookup[nm], key) if nm in lookup else {'present': False, 'value': None} for key in keys}
+                primary_row = None
+                row_kind = 'observed_row' if nm in lookup else 'missing_row'
+                if source == 'fin_report_daily':
+                    row_kind = 'projection_origin_unknown' if nm in lookup else 'missing_row'
+                    if finance_proof and nm in finance_proof['observed_activity_nm_ids']:
+                        primary_row, row_kind = True, 'observed_activity'
+                    elif finance_proof and nm in finance_proof['no_activity_nm_ids']:
+                        primary_row, row_kind = False, 'proven_no_activity_projection'
                 family_results[source] = {
                     'source_state': status.kind if status else 'unavailable',
                     'source_report_date': (status.snapshot_date or status.date or status.date_from or None) if status else None,
                     'source_temporal_policy': status.temporal_policy if status else None,
-                    'row_present': nm in lookup,
-                    'value': value(lookup[nm], key) if key and nm in lookup else None,
+                    'row_present': nm in lookup, 'row_kind': row_kind,
+                    'primary_row_present': primary_row,
+                    'metric': keys[0], 'metric_present': cells[keys[0]]['present'],
+                    'value': cells[keys[0]]['value'], 'metrics': cells,
+                    'no_activity_proven': row_kind == 'proven_no_activity_projection',
                     'readiness_contract': 'pending_owner_decision',
                     'missing_row_semantics': 'unapproved',
                     'affects_closure': False,

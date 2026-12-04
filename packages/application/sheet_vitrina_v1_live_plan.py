@@ -2068,6 +2068,7 @@ class SheetVitrinaV1LivePlanBlock:
                     temporal_policy=temporal_policy,
                     column_date=slot.column_date,
                     requested_nm_ids=source_nm_ids,
+                    validation_nm_ids=(source_nm_ids if source_key in {"stocks", AUTHENTICATED_BUYER_SOURCE_KEY} else requested_nm_ids),
                     loader=loader,
                 )
                 if _collection is not None and not _collect_only:
@@ -2116,7 +2117,7 @@ class SheetVitrinaV1LivePlanBlock:
                 if source_key == "seller_funnel_snapshot":
                     current_lookups.seller_funnel_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "sales_funnel_history":
-                    current_lookups.history_lookup = _index_history_items(payload)
+                    current_lookups.history_lookup = _index_history_items(payload, column_date=slot.column_date)
                     current_lookups.order_price_lookup = index_daily_order_price(payload, slot.column_date)
                 elif source_key == "web_source_snapshot":
                     current_lookups.web_lookup = _index_items_by_nm_id(payload)
@@ -2430,9 +2431,11 @@ class SheetVitrinaV1LivePlanBlock:
         loader: Callable[[], Any],
         execution_mode: str,
         current_web_source_sync_note: str | None,
+        validation_nm_ids: list[int] | None = None,
     ) -> tuple[LiveSourceStatus, Any | None]:
         if source_key == "promo_by_price" and temporal_slot == TEMPORAL_SLOT_YESTERDAY_CLOSED:
             return self._capture_promo_closed_day_from_cache(
+                validation_nm_ids=validation_nm_ids,
                 source_key=source_key,
                 temporal_slot=temporal_slot,
                 temporal_policy=temporal_policy,
@@ -2453,6 +2456,7 @@ class SheetVitrinaV1LivePlanBlock:
             )
         if temporal_slot == TEMPORAL_SLOT_YESTERDAY_CLOSED and source_key in HISTORICAL_CLOSED_DAY_SOURCE_KEYS:
             return self._capture_temporal_source_with_acceptance(
+                validation_nm_ids=validation_nm_ids,
                 source_key=source_key,
                 temporal_slot=temporal_slot,
                 temporal_policy=temporal_policy,
@@ -2466,6 +2470,7 @@ class SheetVitrinaV1LivePlanBlock:
             )
         if temporal_slot == TEMPORAL_SLOT_TODAY_CURRENT and source_key in ACCEPTED_CURRENT_SOURCE_KEYS:
             return self._capture_temporal_source_with_acceptance(
+                validation_nm_ids=validation_nm_ids,
                 source_key=source_key,
                 temporal_slot=temporal_slot,
                 temporal_policy=temporal_policy,
@@ -2481,6 +2486,7 @@ class SheetVitrinaV1LivePlanBlock:
                 current_web_source_sync_note=current_web_source_sync_note,
             )
         return _capture_live_source(
+            validation_nm_ids=validation_nm_ids,
             source_key=source_key,
             temporal_slot=temporal_slot,
             temporal_policy=temporal_policy,
@@ -2497,8 +2503,11 @@ class SheetVitrinaV1LivePlanBlock:
         temporal_policy: str,
         column_date: str,
         requested_nm_ids: list[int],
+        validation_nm_ids: list[int] | None = None,
     ) -> tuple[LiveSourceStatus, Any | None]:
+        fetch_nm_ids = requested_nm_ids if validation_nm_ids is None else validation_nm_ids
         replay_status, replay_payload = _capture_live_source(
+            validation_nm_ids=fetch_nm_ids,
             source_key=source_key,
             temporal_slot=temporal_slot,
             temporal_policy=temporal_policy,
@@ -2507,7 +2516,7 @@ class SheetVitrinaV1LivePlanBlock:
             loader=lambda: self.promo_live_source_block.execute(
                 PromoLiveSourceRequest(
                     snapshot_date=column_date,
-                    nm_ids=requested_nm_ids,
+                    nm_ids=fetch_nm_ids,
                 )
             ).result,
         )
@@ -2595,12 +2604,12 @@ class SheetVitrinaV1LivePlanBlock:
         from packages.application.promo_historical_recovery import recover_promo_display
         composite = recover_promo_display(
             runtime_dir=Path(self.runtime.runtime_dir), db_path=Path(self.runtime.db_path),
-            snapshot_date=column_date, requested_nm_ids=requested_nm_ids,
+            snapshot_date=column_date, requested_nm_ids=fetch_nm_ids,
         )
         if composite is not None:
             composite_status, composite_payload = _capture_live_source(
                 source_key=source_key, temporal_slot=temporal_slot, temporal_policy=temporal_policy,
-                column_date=column_date, requested_nm_ids=requested_nm_ids, loader=lambda: composite,
+                column_date=column_date, requested_nm_ids=requested_nm_ids, validation_nm_ids=fetch_nm_ids, loader=lambda: composite,
             )
             composite_status = _append_status_note(composite_status,
                 f"latest_attempt_kind={replay_status.kind}; closed_day_freshness_unproven=true; "
@@ -2670,6 +2679,7 @@ class SheetVitrinaV1LivePlanBlock:
         accepted_role: str,
         allow_persisted_retry: bool,
         current_web_source_sync_note: str | None,
+        validation_nm_ids: list[int] | None = None,
     ) -> tuple[LiveSourceStatus, Any | None]:
         now = self.now_factory()
         now_iso = _format_runtime_timestamp(now)
@@ -2798,6 +2808,7 @@ class SheetVitrinaV1LivePlanBlock:
                 sync_error = str(exc)
 
         status, payload = _capture_live_source(
+            validation_nm_ids=validation_nm_ids,
             source_key=source_key,
             temporal_slot=temporal_slot,
             temporal_policy=temporal_policy,
@@ -3117,11 +3128,11 @@ class SheetVitrinaV1LivePlanBlock:
             if getattr(published, "observation_quality", "") == "historical_composite_observation_only":
                 from packages.application.promo_historical_recovery import recover_promo_display
                 composite = recover_promo_display(runtime_dir=Path(self.runtime.runtime_dir),
-                    db_path=Path(self.runtime.db_path), snapshot_date=column_date, requested_nm_ids=requested_nm_ids)
+                    db_path=Path(self.runtime.db_path), snapshot_date=column_date, requested_nm_ids=(requested_nm_ids if validation_nm_ids is None else validation_nm_ids))
                 if composite is not None:
                     return _capture_live_source(source_key=source_key, temporal_slot=temporal_slot,
                         temporal_policy=temporal_policy, column_date=column_date,
-                        requested_nm_ids=requested_nm_ids, loader=lambda: composite)
+                        requested_nm_ids=requested_nm_ids, validation_nm_ids=validation_nm_ids, loader=lambda: composite)
         return status, partial_stock_payload
 
     def _load_slot_snapshot_status(
@@ -3164,6 +3175,7 @@ class SheetVitrinaV1LivePlanBlock:
             column_date=column_date,
             requested_nm_ids=requested_nm_ids,
             loader=lambda: cached_payload,
+            validation_nm_ids=_retained_validation_scope(source_key, cached_payload, requested_nm_ids),
         )
         if admitted_payload is None:
             return None
@@ -3329,6 +3341,7 @@ class SheetVitrinaV1LivePlanBlock:
             column_date=column_date,
             requested_nm_ids=requested_nm_ids,
             loader=lambda: cached_payload,
+            validation_nm_ids=_retained_validation_scope(source_key, cached_payload, requested_nm_ids),
         )
         if source_key == "stocks" and cached_status.kind != "success" and not allow_partial_stocks:
             return None
@@ -4969,6 +4982,15 @@ def _stock_items_have_unique_identities(payload: Any) -> bool:
     )
 
 
+def _retained_validation_scope(source_key, payload, fallback):
+    """A retained source proves its saved roster, never today's broader one."""
+    if source_key == "fin_report_daily":
+        report = _payload_diagnostics(payload).get("finance_report")
+        if isinstance(report, Mapping) and isinstance(report.get("roster_nm_ids"), list):
+            return report["roster_nm_ids"]
+    return fallback
+
+
 def _capture_live_source(
     *,
     source_key: str,
@@ -4977,6 +4999,7 @@ def _capture_live_source(
     column_date: str,
     requested_nm_ids: list[int],
     loader: Callable[[], Any],
+    validation_nm_ids: list[int] | None = None,
 ) -> tuple[LiveSourceStatus, Any | None]:
     try:
         payload = loader()
@@ -5071,7 +5094,7 @@ def _capture_live_source(
         from packages.domain.finance_daily_report import validate_finance_daily_projection
         try:
             validate_finance_daily_projection(
-                payload, expected_date=column_date, expected_nm_ids=requested_nm_ids,
+                payload, expected_date=column_date, expected_nm_ids=(requested_nm_ids if validation_nm_ids is None else validation_nm_ids),
             )
         except ValueError as exc:
             return LiveSourceStatus(
@@ -5082,6 +5105,9 @@ def _capture_live_source(
                 missing_nm_ids=sorted(set(requested_nm_ids)), note=str(exc),
                 diagnostics=payload_diagnostics,
             ), None
+    if validation_nm_ids is not None:
+        payload_diagnostics = {**payload_diagnostics, "sku_scope_split": {
+            "validation_nm_ids": list(validation_nm_ids), "closure_nm_ids": list(requested_nm_ids)}}
     if kind == "incomplete":
         missing_nm_ids = list(getattr(payload, "missing_nm_ids", []))
         requested_count = int(getattr(payload, "requested_count", len(requested_nm_ids)))
@@ -5123,7 +5149,7 @@ def _capture_live_source(
         date_from=_payload_temporal_value(payload, "date_from"),
         date_to=_payload_temporal_value(payload, "date_to"),
         requested_count=len(requested_nm_ids),
-        covered_count=len(covered_nm_ids),
+        covered_count=len(set(requested_nm_ids) & covered_nm_ids),
         missing_nm_ids=sorted(set(requested_nm_ids) - set(covered_nm_ids)),
         note=_status_note_from_payload(payload),
         diagnostics=payload_diagnostics,
@@ -6077,7 +6103,7 @@ def _resolve_cost_price_row(
     )
 
 
-def _index_history_items(payload: Any | None) -> dict[int, dict[str, float]]:
+def _index_history_items(payload: Any | None, *, column_date: str) -> dict[int, dict[str, float]]:
     if payload is None:
         return {}
     items = getattr(payload, "items", None)
@@ -6091,7 +6117,7 @@ def _index_history_items(payload: Any | None) -> dict[int, dict[str, float]]:
         value = getattr(item, "value", None)
         if not isinstance(nm_id, int) or not isinstance(metric, str) or not isinstance(date, str):
             continue
-        if not isinstance(value, (int, float)):
+        if date != column_date or type(value) not in (int, float) or not math.isfinite(value):
             continue
         cache_key = (nm_id, metric)
         previous = latest.get(cache_key)
