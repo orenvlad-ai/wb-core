@@ -21,7 +21,14 @@ def stock_cards(snapshot, day):
         raise weights.WeightsError("stock_catalog_stale")
     cards = []
     seen = set()
-    for row in snapshot["rows"]:
+    source_rows = snapshot["rows"]
+    if all(isinstance(row.get("group_order"), int) for row in source_rows):
+        # A monitor table may be ranked by urgency. The selection catalogue
+        # keeps the canonical group order captured in the same source version.
+        source_rows = sorted(source_rows, key=lambda row: (
+            row["group_order"], str(row.get("group_key") or ""),
+            str(row.get("name") or "").casefold(), int(row["nm_id"])))
+    for row in source_rows:
         nm = int(row["nm_id"])
         if nm in seen or nm <= 0 or not row.get("name"):
             raise weights.WeightsError("stock_card_invalid")

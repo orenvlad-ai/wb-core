@@ -3338,8 +3338,7 @@ class WbFinanceWeeklyBlock:
             if resolution.get("status") != "resolved":
                 unmatched_units += gross_qty
                 sku = nm_id or str(
-                    row.get("nmId")
-                    or row.get("vendorCode")
+                    row.get("vendorCode")
                     or row.get("sku")
                     or "unknown"
                 )

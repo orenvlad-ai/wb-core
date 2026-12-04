@@ -206,6 +206,9 @@ def main() -> None:
                 )
                 < 0.5
             )
+            page.locator(".wb-finance-matching summary").click()
+            assert "999999992" in page.locator(".wb-finance-matching").inner_text()
+            assert page.locator(".wb-finance-matching li").first.is_visible()
             screenshot_path = str(
                 os.environ.get("WB_FINANCE_BROWSER_SMOKE_SCREENSHOT") or ""
             ).strip()
@@ -371,7 +374,7 @@ def _finance_payload() -> dict[str, object]:
                 "matched_units": projected_units + exact_units,
                 "unmatched_units": unmatched,
                 "coverage_pct": "100.0000" if not unmatched else "90.0000",
-                "problem_skus": [],
+                "problem_skus": [{"nm_id":"999999992","operation_date":"2026-07-07","reason":"canonical_cost_missing"}] if unmatched else [],
                 "quality": {
                     "source_units": {
                         "projected_from_2026_07_01": projected_units,

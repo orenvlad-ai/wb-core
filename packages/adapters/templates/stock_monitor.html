@@ -144,7 +144,7 @@
       const focusedSku=active&&active.dataset.smSku;
       const focusedCategory=active&&active.hasAttribute('data-sm-sku-category')&&state.skuGroups[Number(active.dataset.smSkuCategory)]?.name;
       const groups=new Map();(state.data.rows || []).forEach(function(row){const category=categoryLabel(row) || 'Без категории';if(!groups.has(category))groups.set(category,[]);groups.get(category).push(row);});
-      state.skuGroups=Array.from(groups,function(entry){return {name:entry[0],rows:entry[1].sort(function(a,b){return String(a.name || '').localeCompare(String(b.name || ''),'ru') || String(a.nm_id).localeCompare(String(b.nm_id),'ru',{numeric:true});})};});
+      state.skuGroups=Array.from(groups,function(entry){return {name:entry[0],order:Math.min(...entry[1].map(function(row){return Number.isInteger(row.group_order)?row.group_order:Number.MAX_SAFE_INTEGER;})),rows:entry[1].sort(function(a,b){return String(a.name || '').localeCompare(String(b.name || ''),'ru') || String(a.nm_id).localeCompare(String(b.nm_id),'ru',{numeric:true});})};}).sort(function(a,b){return a.order-b.order;});
       const signature=JSON.stringify(state.skuGroups.map(function(group){return [group.name,group.rows.map(function(row){return [String(row.nm_id),row.name];})];}));
       if(signature===state.skuSignature){updateSkuChecks();return;}
       const top=list.scrollTop;state.skuSignature=signature;

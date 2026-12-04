@@ -144,6 +144,16 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(any('просрочена' in w for w in warnings))
         self.assertTrue(any('прошла' in w for w in warnings))
 
+    def test_unknown_and_archived_document_facts_survive_projection(self):
+        self.shipment('unknown','2026-09-10')
+        self.shipment('archived','2026-09-10')
+        self.conn.execute("UPDATE sheet_vitrina_v1_supplier_shipment_lines SET internal_nm_id=999999 WHERE shipment_id='unknown'")
+        self.conn.execute("UPDATE sheet_vitrina_v1_supplier_shipments SET archived_at='2026-09-04T00:00:00Z' WHERE shipment_id='archived'")
+        before=list(self.conn.execute('SELECT * FROM sheet_vitrina_v1_supplier_shipment_lines ORDER BY line_id'))
+        events,_=read_expected_shipments(self.conn,today=TODAY,moscow_facility_id='A')
+        self.assertEqual([(row['shipment_id'],row['nm_id'],row['quantity']) for row in events],[('unknown',999999,100)])
+        self.assertEqual(list(self.conn.execute('SELECT * FROM sheet_vitrina_v1_supplier_shipment_lines ORDER BY line_id')),before)
+
     def test_receipt_recovery_reopens_full_inbound_quantity(self):
         self.shipment('restored', '2026-09-10')
         self.conn.executemany('INSERT INTO sheet_vitrina_v1_ff_stock_operations VALUES(?,?,?)',
@@ -271,8 +281,8 @@ class IntegrationTests(unittest.TestCase):
                 CREATE TABLE sheet_vitrina_v1_nomenclature_items(item_id,nm_id,is_active,is_hidden,updated_at,our_sku,nomenclature_name,product_type);
                 INSERT INTO sheet_vitrina_v1_nomenclature_items VALUES('one',1,1,0,'','','(Anti-Spy) iPhone 14','anti_spy');
                 INSERT INTO sheet_vitrina_v1_nomenclature_items VALUES('two',2,1,0,'','','(Matte) iPhone 15','matte');
-                CREATE TABLE sheet_vitrina_v1_sku_groups(group_key,label);
-                INSERT INTO sheet_vitrina_v1_sku_groups VALUES('anti_spy','Anti-spy'),('matte','Matte');
+                CREATE TABLE sheet_vitrina_v1_sku_groups(group_key,label,display_order);
+                INSERT INTO sheet_vitrina_v1_sku_groups VALUES('anti_spy','Anti-spy',9),('matte','Matte',1);
                 CREATE TABLE sheet_vitrina_v1_warehouse_functional_active(slot,version_id);
                 INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,'v1');
                 CREATE TABLE temporal_source_snapshots(source_key,snapshot_date,captured_at,payload_json);
@@ -294,6 +304,9 @@ class IntegrationTests(unittest.TestCase):
             with patch('packages.application.stock_monitor.load_daily_fbs_demand',return_value=history):
                 refreshed = service.refresh_snapshot(period_days=2)
             self.assertEqual(refreshed['sku_count'],2)
+            saved=json.loads(service._path(2).read_text())
+            self.assertEqual([row['nm_id'] for row in saved['rows']],[2,1])
+            self.assertEqual([row['group_order'] for row in saved['rows']],[0,1])
             result = service.get_snapshot(period_days=2)
             rows = {r['nm_id']:r for r in result['rows']}
             self.assertEqual(rows[1]['name'],'iPhone 14')
