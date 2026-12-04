@@ -238,6 +238,12 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'used'):
             self.entry.handle_sku_groups_delete_request('clear',actor='tester',request_id=self.identity())
         self.assertTrue(self.runtime.load_sku_group('clear')['is_active'])
+    def test_two_rows_cannot_introduce_the_same_wb_identity(self):
+        first = self.create()
+        with self.assertRaisesRegex(ValueError, 'wb_card_identity_conflict: 101'):
+            self.create(nomenclature_name='Second product', match_key='clear|second', barcode='4600000000202')
+        self.assertEqual([row['item_id'] for row in self.runtime.list_nomenclature_items()], [first['item']['item_id']])
+
     def test_import_exact_file_atomic_invalid_and_same_identity(self):
         first=self.create();self.finance().recalculate_stale_cost_weeks()
         body,filename,_type=self.supplier.export_nomenclature_xlsx();book=load_workbook(BytesIO(body))

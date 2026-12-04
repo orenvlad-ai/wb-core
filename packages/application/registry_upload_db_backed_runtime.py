@@ -8536,6 +8536,7 @@ class RegistryUploadDbBackedRuntime:
                         [str(item["item_id"]) for item in prepared_items],
                     ).fetchall()
                 } if prepared_items else {}
+                sku_catalog.validate_new_wb_identities(conn, prepared_items, existing)
                 if operator_request is not None:
                     from packages.application import operator_nomenclature as operator
                     before_rows={str(item['item_id']):conn.execute('SELECT * FROM sheet_vitrina_v1_nomenclature_items WHERE item_id=?',(item['item_id'],)).fetchone() for item in prepared_items}
