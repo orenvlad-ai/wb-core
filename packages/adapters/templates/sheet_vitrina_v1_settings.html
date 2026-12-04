@@ -100,7 +100,20 @@
     .column-picker .picker-body { position: absolute; left: 0; z-index: 25; width: 260px; max-height: 360px; overflow: auto; margin-top: 6px; border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: #171923; box-shadow: 0 18px 42px rgba(0, 0, 0, .38); }
     .column-picker label { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12px; color: var(--text); }
     .column-picker input { width: 16px; min-height: 16px; }
-    .sku-groups-table { min-width: 980px; }
+    .sku-groups-table { min-width: 760px; table-layout: auto; }
+    .sku-groups-table td { vertical-align: middle; }
+    .sku-groups-table input[type=number] { width: 80px; }
+    .sku-groups-table input[type=checkbox] { width: 18px; min-height: 18px; }
+    .sku-group-editor { background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; margin-top: 10px; padding: 12px; }
+    .sku-group-editor table,.sku-group-editor tbody { display: block; min-width: 0; width: 100%; }
+    .sku-group-editor tr { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+    .sku-group-editor td { display: block; min-width: 0; padding: 0; border: 0; }
+    .sku-group-editor td::before { content: attr(data-label); display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+    .sku-group-editor .wide { min-width: 0; }
+    .sku-group-editor h3 { margin: 0 0 10px; }
+    .sku-group-editor>button { margin-top: 8px; }
+    @media(max-width:600px) { .sku-group-editor tr { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+
     .sku-groups-table th.col-key { width: 180px; }
     .sku-groups-table th.col-label { width: 220px; }
     .sku-groups-table th.col-aliases { width: 420px; }
@@ -237,6 +250,34 @@
       .source-card-header, .source-health { display: grid; grid-template-columns: 1fr; }
       .recovery-steps { grid-template-columns: 1fr; }
     }
+
+    #skuChildTabs { margin: 10px 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; }
+    #nomenclaturePanel table { min-width: 1040px; table-layout: auto; white-space: nowrap; }
+    #nomenclaturePanel th,#nomenclaturePanel td { padding: 4px 8px; height: 36px; vertical-align: middle; text-transform: none; }
+    #nomenclaturePanel td:first-child,#nomenclaturePanel th:first-child { position: sticky; left: 0; z-index: 1; background: var(--panel); }
+    #nomenclaturePanel td:first-child { max-width: 220px; }
+    #nomenclaturePanel .sku-name { border: 0; background: transparent; padding: 3px 0; color: var(--accent); display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; text-align: left; }
+    #nomenclaturePanel select,#nomenclaturePanel input { min-width: 0; width: auto; max-width: 100%; }
+    #nomenclaturePanel td select { max-width: 170px; padding: 3px; min-height: 28px; font-size: 12px; }
+    #nomenclaturePanel input[type=checkbox] { width: 16px; min-height: 16px; }
+    .sku-help { min-height: 24px; min-width: 24px; padding: 0; border: 0; background: transparent; color: var(--muted); text-decoration: underline dotted; }
+    .sku-foot { justify-content: flex-end; margin-top: 8px; font-size: 12px; } .sku-foot span { margin-right: auto; }
+    #skuCardDialog { width: min(600px,calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 0; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--panel); overflow: auto; }
+    #skuCardDialog::backdrop { background: #07081499; }
+    .sku-card-head button { width: auto; flex: 0 0 auto; }
+    .sku-card-head h2 { min-width: 0; overflow-wrap: anywhere; }
+    .sku-card-head { position: sticky; top: 0; z-index: 2; background: var(--panel); padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); }
+    #skuCardBody { padding: 14px 16px; } #skuCardMessage { padding: 0 16px 12px; }
+    #skuCardBody table,#skuCardBody tbody,#skuCardBody tr { display: block; width: 100%; min-width: 0; }
+    #skuCardBody tr { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 14px; }
+    #skuCardBody td { display: block; border: 0; padding: 0; min-width: 0; overflow-wrap: anywhere; }
+    #skuCardBody td::before { content: attr(data-label); display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+    #skuCardBody .wide,#skuCardBody .narrow,#skuCardBody .type-select,#skuCardBody .price-input { min-width: 0; width: 100%; }
+    #skuCardBody .checkbox-cell { text-align: left; }
+    #skuCardBody td[data-label="Действия"],#skuCardBody td[data-label^="Метки"] { grid-column: 1/-1; }
+    #skuCardDialog input[type=checkbox] { width: 18px; min-height: 18px; }
+    @media(max-width:600px) { main { padding: 10px; } .block { padding: 12px; } #nomenclaturePanel .sku-name { max-width: 150px; } }
+    @media(pointer:coarse) { #nomenclaturePanel td { height: 44px; } .sku-help { min-width: 36px; min-height: 36px; } }
   </style>
 <!-- OPERATOR_POLICY_ASSET -->
 </head>
@@ -268,58 +309,57 @@
       <section id="directoriesGroupPanel" class="settings-group-panel" data-settings-group-panel="directories">
         <nav class="settings-tabs" aria-label="Подразделы справочников">
           <button class="settings-tab-button is-active" type="button" data-settings-tab-button="nomenclature" aria-controls="nomenclaturePanel" aria-selected="true">Номенклатура</button>
-          <button class="settings-tab-button" type="button" data-settings-tab-button="sku-groups" aria-controls="skuGroupsPanel" aria-selected="false">Группы SKU</button>
+
           <button class="settings-tab-button" type="button" data-settings-tab-button="contracts" aria-controls="contractsPanel" aria-selected="false">Договоры</button>
           <button class="settings-tab-button" type="button" data-settings-tab-button="invoices" aria-controls="invoicesPanel" aria-selected="false">Инвойсы</button>
         </nav>
 
+        <nav id="skuChildTabs" class="settings-tabs" role="tablist" aria-label="Номенклатура">
+          <button id="skuChildItems" class="settings-tab-button is-active" type="button" role="tab" aria-controls="nomenclaturePanel" aria-selected="true" data-sku-tab="nomenclature">SKU</button>
+          <button id="skuChildGroups" class="settings-tab-button" type="button" role="tab" aria-controls="skuGroupsPanel" aria-selected="false" data-sku-tab="sku-groups">Группы SKU</button>
+        </nav>
         <div class="settings-panels">
       <section id="nomenclaturePanel" class="block settings-panel" data-settings-panel="nomenclature" aria-labelledby="nomenclatureTitle">
         <div class="toolbar" style="justify-content: space-between;">
           <div>
-            <h2 id="nomenclatureTitle">Справочник номенклатуры</h2>
-            <p>Сопоставление строк invoice с внутренними SKU/nmId и номенклатурой.</p>
+            <h2 id="nomenclatureTitle">Номенклатура</h2>
           </div>
           <div class="toolbar">
             <input id="nomenclatureFilter" class="wide" placeholder="Поиск по match key / nmId / номенклатуре / модели">
             <select id="nomenclatureVisibility" title="Видимость SKU">
-              <option value="visible">Видимые</option>
+              <option value="all">Все SKU</option>
+              <option value="pending">К распределению</option>
+              <option value="in">В рабочем ассортименте</option>
+              <option value="out">Вне ассортимента</option>
+              <option value="visible">Видимые в системе</option>
               <option value="hidden">Скрытые</option>
-              <option value="all">Все</option>
+
             </select>
+            <select id="nomenclatureGroupFilter" aria-label="Группа SKU"><option value="">Все группы</option></select>
+            <label>На дату <input id="nomenclatureDate" type="date" aria-label="Дата ассортимента"></label>
             <details id="nomenclatureColumnPicker" class="column-picker">
               <summary>Колонки</summary>
               <div class="picker-body" id="nomenclatureColumnOptions"></div>
             </details>
             <button id="addItemButton" class="primary" type="button">Добавить строку</button>
-            <button id="syncBarcodesButton" type="button">Синхронизировать SKU с WB</button>
+            <button id="syncBarcodesButton" type="button">Синхронизировать SKU и остатки с WB</button>
             <button id="exportNomenclatureButton" type="button">Скачать Excel</button>
             <button id="importNomenclatureButton" type="button">Загрузить Excel</button>
             <input id="importNomenclatureFile" class="file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
           </div>
         </div>
-        <p id="nomenclatureMessage" class="message">Читаем справочник...</p>
+        <p class="warehouse-meta">Ассортимент и правило проверки меняются с выбранной даты. Показ строки независим от сбора и сумм.</p>
+        <div id="nomenclatureSources" class="toolbar" role="status" aria-label="Источники синхронизации"></div>
+        <p id="nomenclatureMessage" class="message" role="status" aria-live="polite">Читаем справочник...</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th class="col-active" data-column="active">Вкл.</th>
-                <th class="col-nmid" data-column="nm_id">nmID</th>
-                <th class="col-barcode" data-column="barcode">ШК</th>
-                <th class="col-name" data-column="nomenclature_name">Номенклатура</th>
-                <th class="col-type" data-column="group">Группа</th>
-                <th class="col-price" data-column="purchase_price_yuan">Цена закупки, ¥</th>
-                <th class="col-price" data-column="factory_box_size">Заводской короб, шт.</th>
-                <th class="col-updated" data-column="sync_status">Обновлено / sync status</th>
-                <th class="col-actions" data-column="actions">Действия</th>
-                <th class="col-match" data-column="match_key">Match key</th>
-                <th class="col-models" data-column="compatible_models">Совместимые модели</th>
-                <th class="col-all-barcodes" data-column="all_barcodes">Все ШК</th>
-                <th class="col-vendor" data-column="vendor_code">Артикул продавца WB / vendorCode</th>
-                <th class="col-wb-title" data-column="wb_title">Название WB</th>
-                <th class="col-wb-subject" data-column="wb_subject">WB subject</th>
-                <th class="col-wb-updated" data-column="wb_updated_at">WB updatedAt</th>
-                <th class="col-evidence" data-column="sync_evidence">Источник ШК / sync evidence</th>
+                <th data-column="nomenclature_name">Название</th><th data-column="nm_id">Артикул WB</th><th data-column="barcode">Штрихкод</th><th data-column="group">Группа</th><th data-column="purchase_price_yuan">Закупка, ¥</th>
+                <th data-column="visible_in_table">В таблице <button type="button" class="sku-help" aria-label="О показе в таблице" title="Управляет только видимостью строки. Сбор, суммы и проверка полноты независимы.">?</button></th>
+                <th data-column="working_assortment">Рабочий ассортимент <button type="button" class="sku-help" aria-label="О рабочем ассортименте" title="Состав действует с бизнес-даты. Заказы, возвраты и остатки сами его не меняют.">?</button></th>
+                <th data-column="completeness_rule">Когда данные обязательны <button type="button" class="sku-help" aria-label="О правиле полноты" title="Правило действует с выбранной даты. Неизвестный состав требует сверки. Влияние на закрытие дня включается отдельно.">?</button></th>
+                <th data-column="factory_box_size">Заводской короб</th><th data-column="sync_status">Синхронизация</th><th data-column="vendor_code">Артикул продавца</th>
               </tr>
             </thead>
             <tbody id="nomenclatureRows">
@@ -327,39 +367,33 @@
             </tbody>
           </table>
         </div>
+        <div class="toolbar sku-foot"><span id="skuPageCount"></span><button id="skuPrevPage" type="button">Назад</button><button id="skuNextPage" type="button">Далее</button></div>
       </section>
 
       <section id="skuGroupsPanel" class="block settings-panel" data-settings-panel="sku-groups" aria-labelledby="skuGroupsTitle" hidden>
         <div class="toolbar" style="justify-content: space-between;">
           <div>
             <h2 id="skuGroupsTitle">Группы SKU</h2>
-            <p>Server-owned labels и aliases для авто-матчинга vendorCode.</p>
+            <p>Единый порядок для витрины, фильтров и выбора SKU. Скрытие сохраняет привязки и историю.</p>
           </div>
           <div class="toolbar">
             <button id="addSkuGroupButton" class="primary" type="button">Добавить группу</button>
             <button id="reloadSkuGroupsButton" type="button">Обновить</button>
           </div>
         </div>
-        <p id="skuGroupsMessage" class="message">Читаем группы...</p>
+        <p id="skuGroupsMessage" class="message" role="status" aria-live="polite">Читаем группы...</p>
+        <div id="skuGroupEditor" class="sku-group-editor" hidden><h3 id="skuGroupEditorTitle">Группа SKU</h3><table><tbody id="skuGroupEditorRows"></tbody></table><button id="skuGroupEditorCancel" type="button">Отмена</button></div>
         <div class="table-wrap">
-          <table class="sku-groups-table">
-            <thead>
-              <tr>
-                <th class="col-key">Ключ</th>
-                <th class="col-label">Название</th>
-                <th>Порядок</th>
-                <th class="col-aliases">Aliases / patterns</th>
-                <th class="col-status">Вкл.</th>
-                <th class="col-group-actions">Действия</th>
-              </tr>
-            </thead>
-            <tbody id="skuGroupRows">
-              <tr><td colspan="6">Группы пока не загружены.</td></tr>
-            </tbody>
+          <table class="sku-groups-table"><thead><tr><th>Порядок</th><th>Группа</th><th>SKU</th><th>На сайте</th><th>Назначение и распознавание</th><th>Действия</th></tr></thead>
+            <tbody id="skuGroupRows"><tr><td colspan="6">Группы пока не загружены.</td></tr></tbody>
           </table>
         </div>
       </section>
 
+      <dialog id="skuCardDialog" aria-labelledby="skuCardTitle">
+        <header class="sku-card-head"><h2 id="skuCardTitle">Карточка SKU</h2><button id="skuCardClose" type="button">Закрыть</button></header>
+        <div id="skuCardBody"></div><p id="skuCardMessage" role="status"></p>
+      </dialog>
       <section id="contractsPanel" class="block settings-panel" data-settings-panel="contracts" aria-labelledby="contractsTitle" hidden>
         <div class="toolbar" style="justify-content: space-between;">
           <div>
@@ -852,27 +886,20 @@
       const fbsShadowMessage = document.getElementById("fbsShadowMessage");
       const SETTINGS_TAB_STORAGE_KEY = "wb-core:sheet-vitrina-v1:settings-active-tab:v2";
       const SETTINGS_GROUP_STORAGE_KEY = "wb-core:sheet-vitrina-v1:settings-active-group:v1";
-      const NOMENCLATURE_COLUMNS_STORAGE_KEY = "wb-core:sheet-vitrina-v1:nomenclature-columns:v1";
+      const NOMENCLATURE_COLUMNS_STORAGE_KEY = "wb-core:sheet-vitrina-v1:nomenclature-columns:v2";
 
       const nomenclatureColumns = [
-        {key: "active", label: "Вкл.", defaultVisible: true},
-        {key: "nm_id", label: "nmID", defaultVisible: true},
-        {key: "barcode", label: "ШК", defaultVisible: true},
-        {key: "nomenclature_name", label: "Номенклатура", defaultVisible: true},
-        {key: "group", label: "Группа", defaultVisible: true},
-        {key: "purchase_price_yuan", label: "Цена закупки, ¥", defaultVisible: true},
-        {key: "factory_box_size", label: "Заводской короб, шт.", defaultVisible: true},
-        {key: "sync_status", label: "Обновлено / sync status", defaultVisible: true},
-        {key: "actions", label: "Действия", defaultVisible: true},
-        {key: "match_key", label: "Match key", defaultVisible: false},
-        {key: "compatible_models", label: "Совместимые модели", defaultVisible: false},
-        {key: "all_barcodes", label: "Все ШК", defaultVisible: false},
-        {key: "vendor_code", label: "Артикул продавца WB / vendorCode", defaultVisible: false},
-        {key: "wb_title", label: "Название WB", defaultVisible: false},
-        {key: "wb_subject", label: "WB subject", defaultVisible: false},
-        {key: "wb_updated_at", label: "WB updatedAt", defaultVisible: false},
-        {key: "sync_evidence", label: "Источник ШК / sync evidence", defaultVisible: false}
+        ...[["nomenclature_name","Название"],["nm_id","Артикул WB"],["barcode","Штрихкод"],["group","Группа"],["purchase_price_yuan","Закупка, ¥"],["visible_in_table","В таблице"],["working_assortment","Рабочий ассортимент"],["completeness_rule","Когда данные обязательны"]].map(([key,label])=>({key,label,defaultVisible:true})),
+        ...[["factory_box_size","Заводской короб"],["sync_status","Синхронизация"],["vendor_code","Артикул продавца"]].map(([key,label])=>({key,label,defaultVisible:false}))
       ];
+      let skuPage = 0;
+      let skuSyncPoll = null;
+      const skuPageSize = 25;
+      const skuDialog = document.getElementById("skuCardDialog");
+      let skuCardId = null, skuReturnId = null, skuReturnScroll = null, skuCardRevision = null;
+      const skuDate = document.getElementById("nomenclatureDate");
+      const skuGroupFilter = document.getElementById("nomenclatureGroupFilter");
+      skuDate.value = new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Yekaterinburg",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
       let items = [];
       let skuGroups = [];
       const nomenclatureOperator = OperatorNomenclature.create(config, document.getElementById("nomenclatureAcceptance"), (url) => {
@@ -881,7 +908,8 @@
         const root = group ? skuGroupsPath : nomenclaturePath;
         const id = decodeURIComponent(url.slice(root.length + 1).split("/")[0]);
         const row = (group ? skuGroups : items).find(item => (group ? item.group_key : item.item_id) === id);
-        return row && row.operator_source_revision;
+        if(group){const editor=Array.from(document.querySelectorAll("#skuGroupEditorRows tr[data-group-key],#skuGroupRows tr[data-group-key]")).find(node=>node.dataset.groupKey===id);if(editor)return editor.dataset.sourceRevision||undefined;}
+        return !group && skuDialog.open && skuCardId===id ? skuCardRevision : row && row.operator_source_revision;
       }, fetchJsonNative);
       nomenclatureOperator.restore();
       let visibleColumnKeys = restoreVisibleColumns();
@@ -1013,7 +1041,6 @@
           }
         }
         if (requested === "directories") {
-          loadSkuGroups();
           loadItems();
           loadDocuments();
         }
@@ -1055,13 +1082,13 @@
       function activateSettingsTab(tabName, options) {
         const requested = ["sku-groups", "contracts", "invoices"].includes(tabName) ? tabName : "nomenclature";
         settingsTabButtons.forEach((button) => {
-          const isActive = button.dataset.settingsTabButton === requested;
+          const isActive = button.dataset.settingsTabButton === (requested === "sku-groups" ? "nomenclature" : requested);
           button.classList.toggle("is-active", isActive);
           button.setAttribute("aria-selected", isActive ? "true" : "false");
         });
-        settingsPanels.forEach((panel) => {
-          panel.hidden = panel.dataset.settingsPanel !== requested;
-        });
+        document.getElementById("skuChildTabs").hidden = !["nomenclature","sku-groups"].includes(requested);
+        document.querySelectorAll("[data-sku-tab]").forEach(button=>{const active=button.dataset.skuTab===requested;button.classList.toggle("is-active",active);button.setAttribute("aria-selected",String(active));button.tabIndex=active?0:-1;});
+        settingsPanels.forEach((panel) => { panel.hidden = panel.dataset.settingsPanel !== requested; });
         if (!options || options.persist !== false) {
           try {
             window.localStorage.setItem(SETTINGS_TAB_STORAGE_KEY, requested);
@@ -1847,46 +1874,75 @@
       async function loadItems() {
         setMessage("Читаем справочник...", "");
         try {
-          const visibility = visibilitySelect.value || "visible";
+          const visibility = "all";
           const payload = await fetchJson(nomenclaturePath + "?visibility=" + encodeURIComponent(visibility), { headers: { Accept: "application/json" } });
           items = Array.isArray(payload.items) ? payload.items : [];
           if (Array.isArray(payload.sku_groups)) {
             skuGroups = payload.sku_groups;
           }
           renderRows();
+          renderSkuGroups();
+          setSkuGroupsMessage("", "");
           setMessage("", "");
         } catch (error) {
           setMessage(error.message, "error");
         }
       }
 
+      function skuState(item) {
+        const value={in_assortment:null,completeness_rule:null};
+        (item.assortment_history || []).filter(e=>e.effective_date<=skuDate.value).sort((a,b)=>a.effective_date.localeCompare(b.effective_date)).forEach(entry=>{for(const key of Object.keys(value))if(Object.prototype.hasOwnProperty.call(entry,key))value[key]=entry[key];});
+        return value;
+      }
       function renderRows() {
-        const query = filterInput.value.trim().toLowerCase();
-        const visible = query ? items.filter((item) => itemText(item).includes(query)) : items;
-        if (!visible.length) {
-          rowsBody.innerHTML = '<tr><td colspan="16">Справочник пуст.</td></tr>';
-          applyColumnVisibility();
-          return;
-        }
-        rowsBody.innerHTML = visible.map(renderRow).join("");
-        Array.from(rowsBody.querySelectorAll("[data-save-item]")).forEach((button) => {
-          button.addEventListener("click", () => saveRow(button.closest("tr")));
-        });
-        Array.from(rowsBody.querySelectorAll("[data-sync-barcode]")).forEach((button) => {
-          button.addEventListener("click", () => syncRowBarcode(button.closest("tr")));
-        });
-        Array.from(rowsBody.querySelectorAll("[data-disable-item]")).forEach((button) => {
-          button.addEventListener("click", () => deactivateRow(button.closest("tr")));
-        });
-        Array.from(rowsBody.querySelectorAll("[data-hide-item]")).forEach((button) => {
-          button.addEventListener("click", () => hideRow(button.closest("tr")));
-        });
-        Array.from(rowsBody.querySelectorAll("[data-restore-item]")).forEach((button) => {
-          button.addEventListener("click", () => restoreRow(button.closest("tr")));
-        });
+        const query=filterInput.value.trim().toLowerCase(),scope=visibilitySelect.value;
+        const groupValue=skuGroupFilter.value;
+        skuGroupFilter.innerHTML='<option value="">Все группы</option>'+skuGroups.map(g=>'<option value="'+escapeHtml(g.group_key)+'">'+escapeHtml(g.label)+(g.visible_on_site===false?' · скрыта':'')+'</option>').join('');
+        skuGroupFilter.value=groupValue;
+        const visible=items.filter(item=>{const state=skuState(item);return (!query||itemText(item).includes(query))&&(!groupValue||item.product_type===groupValue)&&(scope!=="visible"||!item.is_hidden)&&(scope!=="hidden"||item.is_hidden)&&(scope!=="pending"||!item.product_type||item.product_type==="other")&&(scope!=="in"||state.in_assortment===true)&&(scope!=="out"||state.in_assortment===false);});
+        const order=new Map(skuGroups.map((g,i)=>[g.group_key,i]));
+        visible.sort((a,b)=>(order.get(a.product_type)??999999)-(order.get(b.product_type)??999999)||String(a.nomenclature_name||'').localeCompare(String(b.nomenclature_name||''),'ru')||String(a.item_id).localeCompare(String(b.item_id)));
+        skuPage=Math.max(0,Math.min(skuPage,Math.ceil(visible.length/skuPageSize)-1));
+        const start=skuPage*skuPageSize;
+        rowsBody.innerHTML=visible.slice(start,start+skuPageSize).map(renderRow).join('')||'<tr><td colspan="11">Нет подходящих SKU</td></tr>';
+        document.getElementById("skuPageCount").textContent=visible.length?`${start+1}–${Math.min(start+skuPageSize,visible.length)} из ${visible.length} SKU`:"0 SKU";
+        document.getElementById("skuPrevPage").disabled=skuPage===0;
+        document.getElementById("skuNextPage").disabled=start+skuPageSize>=visible.length;
+        rowsBody.querySelectorAll('[data-card-item]').forEach(button=>button.addEventListener('click',()=>openSkuCard(button.dataset.cardItem)));
+        rowsBody.querySelectorAll('[data-inline-field]').forEach(input=>input.addEventListener('change',()=>saveInlineSku(input)));
         applyColumnVisibility();
       }
-
+      function renderRow(item) {
+        const state=skuState(item),id=escapeHtml(item.item_id),name=escapeHtml(item.nomenclature_name||item.vendor_code||'SKU '+(item.nm_id||''));
+        const rules=[['','Требуется сверка'],['stock_or_order','Остаток или заказ'],['always','Каждый день'],['never','Не требовать']];
+        return '<tr data-item-id="'+id+'"><td data-column="nomenclature_name"><button class="sku-name" type="button" data-card-item="'+id+'" title="'+name+'">'+name+'</button></td><td data-column="nm_id">'+escapeHtml(item.nm_id??'—')+'</td><td data-column="barcode">'+escapeHtml(item.barcode||'—')+'</td><td data-column="group"><select data-inline-field="product_type" aria-label="Группа · '+name+'">'+productTypeOptions(item.product_type||'')+'</select></td><td data-column="purchase_price_yuan">'+escapeHtml(item.purchase_price_yuan??'—')+'</td><td data-column="visible_in_table" class="checkbox-cell"><input type="checkbox" data-inline-field="visible_in_table" aria-label="В таблице · '+name+'"'+(item.visible_in_table!==false?' checked':'')+'></td><td data-column="working_assortment"><select data-inline-field="in_assortment" aria-label="Рабочий ассортимент · '+name+'">'+[['','Требуется сверка'],['true','В ассортименте'],['false','Вне ассортимента']].map(([v,l])=>'<option value="'+v+'"'+(String(state.in_assortment??'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="completeness_rule"><select data-inline-field="completeness_rule" aria-label="Когда данные обязательны · '+name+'">'+rules.map(([v,l])=>'<option value="'+v+'"'+((state.completeness_rule||'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="factory_box_size">'+escapeHtml(item.factory_box_size??'—')+'</td><td data-column="sync_status">'+escapeHtml(item.wb_synced_at||'—')+'</td><td data-column="vendor_code">'+escapeHtml(item.vendor_code||'—')+'</td></tr>';
+      }
+      async function saveInlineSku(input) {
+        const row=input.closest('tr'),key=input.dataset.inlineField;
+        let payload={[key]:input.type==='checkbox'?input.checked:input.value};
+        if(['in_assortment','completeness_rule'].includes(key)){
+          const value=key==='in_assortment'?(input.value===''?null:input.value==='true'):(input.value||null);
+          payload={assortment_change:{effective_date:skuDate.value,[key]:value}};
+          if(!skuDate.reportValidity())return;
+        }
+        input.disabled=true;
+        try {await fetchJson(nomenclaturePath+'/'+encodeURIComponent(row.dataset.itemId),{method:'PATCH',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(payload)});await loadItems();setMessage('Изменение сохранено'+(payload.assortment_change?' с '+skuDate.value:'')+'.','success');}
+        catch(error){setMessage(error.message,'error');renderRows();}
+      }
+      function openSkuCard(id, draft) {
+        const item=draft||items.find(item=>item.item_id===id);if(!item)return;
+        if(!skuDialog.open){skuReturnId=id;skuReturnScroll={x:window.scrollX,y:window.scrollY,table:rowsBody.closest('.table-wrap').scrollLeft};}
+        skuCardId=id;skuCardRevision=item.operator_source_revision;document.getElementById("skuCardMessage").textContent="";
+        document.getElementById('skuCardTitle').textContent=item.nomenclature_name||'Новый SKU';
+        const holder=document.getElementById('skuCardBody');holder.innerHTML='<table><tbody>'+renderDetailRow(item)+'</tbody></table>';
+        const labels={active:'Учётная активность',nm_id:'Артикул WB',barcode:'Штрихкод',nomenclature_name:'Название',group:'Группа',purchase_price_yuan:'Закупка, ¥',factory_box_size:'Заводской короб',sync_status:'Синхронизация',actions:'Действия',match_key:'Ключ сопоставления',compatible_models:'Совместимые модели',all_barcodes:'Все штрихкоды',vendor_code:'Артикул продавца',wb_title:'Название WB',wb_subject:'Предмет WB',wb_updated_at:'Обновление WB',sync_evidence:'Источник и сопоставление'};
+        holder.querySelectorAll('[data-column]').forEach(cell=>{cell.dataset.label=labels[cell.dataset.column]||cell.dataset.column;cell.removeAttribute('data-column');});
+        const row=holder.querySelector('tr');row.insertAdjacentHTML('beforeend','<td data-label="Метки · по одной на строку"><textarea data-field="tags_text" aria-label="Метки по одной на строку">'+escapeHtml((item.tags||[]).join('\n'))+'</textarea></td>');
+        row.querySelector('[data-save-item]').addEventListener('click',()=>saveRow(row));row.querySelector('[data-sync-barcode]').addEventListener('click',()=>syncRowBarcode(row));
+        const toggle=row.querySelector('[data-hide-item]')||row.querySelector('[data-restore-item]');if(toggle)toggle.addEventListener('click',()=>item.is_hidden?restoreRow(row):hideRow(row));
+        if(!skuDialog.open)skuDialog.showModal();
+      }
+      function closeSkuCard() {if(!skuDialog.open)return;skuDialog.close();const saved=skuReturnScroll;if(saved){window.scrollTo(saved.x,saved.y);rowsBody.closest('.table-wrap').scrollLeft=saved.table;}const target=Array.from(rowsBody.querySelectorAll('[data-card-item]')).find(button=>button.dataset.cardItem===skuReturnId);target?.focus({preventScroll:true});skuCardId=null;}
       function itemText(item) {
         return [
           item.match_key, item.nm_id, item.nomenclature_name,
@@ -1894,11 +1950,11 @@
           item.barcode_source, item.barcode_status,
           item.vendor_code, item.wb_title, item.wb_subject_name, item.wb_updated_at, item.wb_sync_status,
           item.product_type, item.group_label || skuGroupLabel(item.product_type),
-          item.compatible_models_text, (item.compatible_model_keys || []).join(" ")
+          (item.tags || []).join(" "), item.compatible_models_text, (item.compatible_model_keys || []).join(" ")
         ].join(" ").toLowerCase();
       }
 
-      function renderRow(item) {
+      function renderDetailRow(item) {
         const compatibleKeys = Array.isArray(item.compatible_model_keys) ? item.compatible_model_keys : [];
         const requestedActive = Boolean(item.is_active) || item.activation_status === "pending";
         const rowClass = (!item.is_active || item.is_hidden) ? ' class="muted-row"' : "";
@@ -1911,7 +1967,7 @@
           '<td data-column="nm_id"><input class="narrow" data-field="nm_id" value="' + escapeHtml(item.nm_id ?? "") + '"></td>',
           '<td data-column="barcode"><input class="wide" data-field="barcode" inputmode="numeric" value="' + escapeHtml(item.barcode || "") + '">' + renderBarcodeStatus(item) + '</td>',
           '<td data-column="nomenclature_name"><input class="wide" data-field="nomenclature_name" value="' + escapeHtml(item.nomenclature_name || "") + '"></td>',
-          '<td data-column="group"><select class="type-select" data-field="product_type">' + productTypeOptions(item.product_type || defaultSkuGroupKey()) + '</select></td>',
+          '<td data-column="group"><select class="type-select" data-field="product_type">' + productTypeOptions(item.product_type || "") + '</select></td>',
           '<td data-column="purchase_price_yuan"><input class="price-input" data-field="purchase_price_yuan" inputmode="decimal" value="' + escapeHtml(item.purchase_price_yuan ?? "") + '"></td>',
           '<td data-column="factory_box_size"><input class="price-input" data-field="factory_box_size" inputmode="numeric" value="' + escapeHtml(item.factory_box_size ?? "") + '"></td>',
           '<td data-column="sync_status">' + renderSyncStatus(item) + '</td>',
@@ -1995,7 +2051,7 @@
 
       function productTypeOptions(value) {
         const seen = new Set();
-        const options = [];
+        const options = [{key:"",label:"К распределению"}];
         skuGroups.filter((group) => group.is_active !== false).forEach((group) => {
           const key = String(group.group_key || "");
           if (!key || seen.has(key)) return;
@@ -2031,6 +2087,7 @@
           payload[key] = input.type === "checkbox" ? input.checked : input.value.trim();
         });
         payload.compatible_models_text = String(payload.compatible_models_text || "").trim();
+        if (Object.prototype.hasOwnProperty.call(payload,"tags_text")) {payload.tags=payload.tags_text.split(/\n+/).map(v=>v.trim()).filter(Boolean);delete payload.tags_text;}
         if (payload.nm_id === "") {
           payload.nm_id = null;
         }
@@ -2088,9 +2145,12 @@
             body: JSON.stringify(payload)
           });
           await loadItems();
+          closeSkuCard();
           setMessage("Справочник сохранён.", "success");
         } catch (error) {
           setMessage(error.message, "error");
+          document.getElementById("skuCardMessage").textContent=error.message;
+          closeSkuCard();
         }
       }
 
@@ -2122,7 +2182,7 @@
           const payload = await fetchJson(nomenclatureBarcodeSyncPath, {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({ limit: 100, max_pages: 500 })
+            body: JSON.stringify({ limit: 100, max_pages: 500, include_stocks: true })
           });
           await loadItems();
           setMessage(
@@ -2147,6 +2207,7 @@
         try {
           await fetchJson(nomenclaturePath + "/" + encodeURIComponent(itemId), { method: "DELETE", headers: { Accept: "application/json" } });
           await loadItems();
+          closeSkuCard();
           setMessage("Строка выключена.", "success");
         } catch (error) {
           setMessage(error.message, "error");
@@ -2170,6 +2231,7 @@
             body: JSON.stringify({ is_hidden: true })
           });
           await loadItems();
+          closeSkuCard();
           setMessage("SKU скрыт.", "success");
         } catch (error) {
           setMessage(error.message, "error");
@@ -2189,6 +2251,7 @@
             body: JSON.stringify({ is_hidden: false })
           });
           await loadItems();
+          closeSkuCard();
           setMessage("SKU возвращён в видимый список.", "success");
         } catch (error) {
           setMessage(error.message, "error");
@@ -2261,29 +2324,41 @@
       }
 
       function renderSkuGroups() {
-        if (!skuGroups.length) {
-          skuGroupRows.innerHTML = '<tr><td colspan="6">Группы пока не загружены.</td></tr>';
-          return;
-        }
-        skuGroupRows.innerHTML = skuGroups.map(renderSkuGroupRow).join("");
-        Array.from(skuGroupRows.querySelectorAll("[data-save-sku-group]")).forEach((button) => {
-          button.addEventListener("click", () => saveSkuGroup(button.closest("tr")));
-        });
-        Array.from(skuGroupRows.querySelectorAll("[data-disable-sku-group]")).forEach((button) => {
-          button.addEventListener("click", () => disableSkuGroup(button.closest("tr")));
-        });
+        skuGroupRows.innerHTML=skuGroups.map(group=>'<tr data-group-key="'+escapeHtml(group.group_key)+'" data-source-revision="'+escapeHtml(group.operator_source_revision||'')+'"><td><input type="number" min="0" max="100000" data-summary-group-field="display_order" aria-label="Порядок · '+escapeHtml(group.label)+'" value="'+escapeHtml(String(group.display_order||0))+'"></td><td>'+escapeHtml(group.label)+'</td><td>'+items.filter(item=>item.product_type===group.group_key).length+'</td><td><label><input type="checkbox" data-summary-group-field="visible_on_site" aria-label="На сайте · '+escapeHtml(group.label)+'"'+(group.visible_on_site!==false?' checked':'')+'> '+(group.visible_on_site!==false?'Видна':'Скрыта')+'</label></td><td>'+(group.is_active!==false?'Доступна':'Не назначается')+'</td><td><button type="button" data-edit-group="'+escapeHtml(group.group_key)+'">Изменить</button></td></tr>').join('')||'<tr><td colspan="6">Групп пока нет. Создайте группу для назначения SKU.</td></tr>';
+        skuGroupRows.querySelectorAll('[data-edit-group]').forEach(button=>button.addEventListener('click',()=>openSkuGroupEditor(button.dataset.editGroup)));
+        skuGroupRows.querySelectorAll('[data-summary-group-field]').forEach(input=>input.addEventListener('change',async()=>{
+          const key=input.closest('tr').dataset.groupKey,field=input.dataset.summaryGroupField;
+          const value=field==='display_order'?Number(input.value):input.checked;
+          input.disabled=true;
+          try {await fetchJson(skuGroupsPath+'/'+encodeURIComponent(key),{method:'PATCH',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({[field]:value})});await loadSkuGroups();setSkuGroupsMessage('Группа сохранена.','success');}
+          catch(error){setSkuGroupsMessage(error.message,'error');renderSkuGroups();}
+        }));
       }
-
+      function openSkuGroupEditor(key) {
+        const group=key?skuGroups.find(item=>item.group_key===key):{group_key:'',label:'',display_order:0,aliases:[],is_active:true,visible_on_site:true};
+        if(!group)return;
+        const panel=document.getElementById('skuGroupEditor'),body=document.getElementById('skuGroupEditorRows');panel.hidden=false;
+        document.getElementById('skuGroupEditorTitle').textContent=key?'Редактирование группы':'Новая группа';
+        body.innerHTML=renderSkuGroupRow(group);
+        const labels=['Ключ','Название','Порядок','Варианты написания для синхронизации','Для назначения и распознавания','На сайте','SKU','Действия'];
+        body.querySelectorAll('td').forEach((cell,i)=>{cell.dataset.label=labels[i];});
+        body.querySelector('[data-save-sku-group]').addEventListener('click',()=>saveSkuGroup(body.querySelector('tr')));
+        body.querySelector('[data-disable-sku-group]').addEventListener('click',()=>key?disableSkuGroup(body.querySelector('tr')):closeSkuGroupEditor());
+        body.querySelector('[data-group-field="label"]').focus({preventScroll:true});
+      }
+      function closeSkuGroupEditor(){document.getElementById('skuGroupEditor').hidden=true;document.getElementById('skuGroupEditorRows').innerHTML='';}
       function renderSkuGroupRow(group) {
         const isNew = !group.group_key;
         return [
-          '<tr data-group-key="' + escapeHtml(group.group_key || "") + '">',
+          '<tr data-group-key="' + escapeHtml(group.group_key || "") + '" data-source-revision="'+escapeHtml(group.operator_source_revision||'')+'">',
           '<td><input class="wide" data-group-field="group_key" value="' + escapeHtml(group.group_key || "") + '"' + (isNew ? "" : " readonly") + '></td>',
           '<td><input class="wide" data-group-field="label" value="' + escapeHtml(group.label || "") + '"></td>',
           '<td><input type="number" min="0" max="100000" data-group-field="display_order" value="' + escapeHtml(String(group.display_order || 0)) + '"></td>',
           '<td><textarea class="models-textarea" data-group-field="aliases" placeholder="clean, clear, transparent">' + escapeHtml((group.aliases || []).join("\n")) + '</textarea></td>',
-          '<td class="checkbox-cell"><input type="checkbox" data-group-field="is_active"' + (group.is_active !== false ? " checked" : "") + '></td>',
-          '<td><div class="actions-cell"><button class="icon-button save" type="button" data-save-sku-group title="Сохранить" aria-label="Сохранить">✓</button><button class="icon-button disable" type="button" data-disable-sku-group title="Отключить" aria-label="Отключить">⏸</button></div></td>',
+          '<td class="checkbox-cell"><input type="checkbox" aria-label="Для назначения" data-group-field="is_active"' + (group.is_active !== false ? " checked" : "") + '></td>',
+          '<td class="checkbox-cell"><input type="checkbox" aria-label="На сайте" data-group-field="visible_on_site"' + (group.visible_on_site !== false ? " checked" : "") + '></td>',
+          '<td>' + items.filter(item=>item.product_type===group.group_key).length + '</td>',
+          '<td><div class="actions-cell"><button class="icon-button save" type="button" data-save-sku-group title="Сохранить" aria-label="Сохранить">✓</button><button class="icon-button disable" type="button" data-disable-sku-group title="Удалить пустую группу" aria-label="Удалить пустую группу">×</button></div></td>',
           '</tr>'
         ].join("");
       }
@@ -2314,6 +2389,7 @@
             body: JSON.stringify(payload)
           });
           await loadSkuGroups();
+          closeSkuGroupEditor();
           setSkuGroupsMessage("Группа сохранена.", "success");
         } catch (error) {
           setSkuGroupsMessage(error.message, "error");
@@ -2326,7 +2402,7 @@
           row.remove();
           return;
         }
-        if (!confirm("Отключить группу SKU?")) {
+        if (!confirm("Удалить пустую группу? Для занятой группы используйте скрытие на сайте.")) {
           return;
         }
         setSkuGroupsMessage("Отключаем группу...", "");
@@ -2336,7 +2412,8 @@
             headers: { Accept: "application/json" }
           });
           await loadSkuGroups();
-          setSkuGroupsMessage("Группа отключена.", "success");
+          closeSkuGroupEditor();
+          setSkuGroupsMessage("Группа удалена. История сохранена.", "success");
         } catch (error) {
           setSkuGroupsMessage(error.message, "error");
         }
@@ -4147,7 +4224,7 @@
           wb_sync_status: "",
           wb_sync_evidence: {},
           nomenclature_name: "",
-          product_type: defaultSkuGroupKey(),
+          product_type: "",
           match_key: "",
           purchase_price_yuan: null,
           factory_box_size: null,
@@ -4155,27 +4232,38 @@
           compatible_model_keys: [],
           updated_at: "-"
         };
-        rowsBody.insertAdjacentHTML("afterbegin", renderRow(draft));
-        const row = rowsBody.querySelector("tr[data-item-id='']");
-        row.querySelector("[data-save-item]").addEventListener("click", () => saveRow(row));
-        row.querySelector("[data-sync-barcode]").addEventListener("click", () => syncRowBarcode(row));
-        row.querySelector("[data-hide-item]").addEventListener("click", () => hideRow(row));
-        applyColumnVisibility();
+        openSkuCard('',draft);
         setMessage("", "");
       });
+      document.addEventListener('wbc:nomenclature-receipt',event=>{
+        const receipt=event.detail||{},processing=receipt.processing_receipt||{};
+        const sources=processing.external?.native_result?.sources||processing.barcode?.native_result?.sources;
+        if(receipt.kind==='wb_sync'){
+          if(skuSyncPoll)window.clearTimeout(skuSyncPoll);
+          skuSyncPoll=null;
+          if(receipt.state==='processing'&&receipt.operation_id)skuSyncPoll=window.setTimeout(async()=>{
+            try{const read=await OperatorAcceptance.readSameOperation({operation_id:receipt.operation_id,domain:'nomenclature'},()=>fetchJsonNative(config.nomenclature_operations_path+encodeURIComponent(receipt.operation_id),{headers:{Accept:'application/json'}}));if(read.status==='accepted'){const next=read.operation,container=document.getElementById('nomenclatureAcceptance'),active=container.querySelector('[data-ff-operation-receipt]');if(active?.getAttribute('data-ff-operation-receipt')===receipt.operation_id&&active.closest('dialog[open]'))OperatorAcceptance.renderReceipt(container,next,{onClose:()=>{container.hidden=true;}});document.dispatchEvent(new CustomEvent('wbc:nomenclature-receipt',{detail:next}));}}catch(_){setMessage('Не удалось проверить синхронизацию. Последние подтверждённые времена сохранены; откройте квитанцию для повторной проверки.','warning');}
+          },3000);
+        }
+        if(!sources)return;
+        const labels={cards:'Карточки WB',wb:'Остатки WB',fbs:'Остатки FBS'};
+        document.getElementById('nomenclatureSources').replaceChildren(...Object.entries(labels).map(([key,label])=>{const source=sources[key]||{status:'unknown'};const node=document.createElement('span');node.className='warehouse-meta';node.dataset.syncSource=key;node.textContent=label+': '+({ok:'прочитаны',success:'прочитаны',unavailable:'недоступны',error:'ошибка',blocked:'заблокированы',pending:'ожидают',unknown:'нет подтверждения'}[source.status]||source.status)+(source.observed_at?' · '+source.observed_at:'')+(source.error?' · '+source.error:'');return node;}));
+      });
+      document.getElementById('skuCardClose').addEventListener('click',closeSkuCard);
+      skuDialog.addEventListener('cancel',event=>{event.preventDefault();closeSkuCard();});
+      document.getElementById('skuPrevPage').addEventListener('click',()=>{skuPage--;renderRows();});
+      document.getElementById('skuNextPage').addEventListener('click',()=>{skuPage++;renderRows();});
+      for(const control of [skuDate,skuGroupFilter])control.addEventListener('change',()=>{skuPage=0;renderRows();});
+      document.querySelectorAll('[data-sku-tab]').forEach(button=>{button.addEventListener('click',()=>activateSettingsTab(button.dataset.skuTab));button.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const target=event.key==='Home'?'nomenclature':event.key==='End'?'sku-groups':button.dataset.skuTab==='nomenclature'?'sku-groups':'nomenclature';document.querySelector('[data-sku-tab="'+target+'"]').click();document.querySelector('[data-sku-tab="'+target+'"]').focus();}});});
+      document.querySelectorAll('.sku-help').forEach(button=>button.addEventListener('click',()=>{setMessage(button.title,'');}));
       syncBarcodesButton.addEventListener("click", syncMissingBarcodes);
       exportButton.addEventListener("click", downloadNomenclature);
       importButton.addEventListener("click", () => importFileInput.click());
       importFileInput.addEventListener("change", () => uploadNomenclature(importFileInput.files && importFileInput.files[0]));
-      filterInput.addEventListener("input", renderRows);
-      visibilitySelect.addEventListener("change", loadItems);
-      addSkuGroupButton.addEventListener("click", () => {
-        skuGroupRows.insertAdjacentHTML("afterbegin", renderSkuGroupRow({group_key: "", label: "", display_order: 0, aliases: [], is_active: true}));
-        const row = skuGroupRows.querySelector("tr[data-group-key='']");
-        row.querySelector("[data-save-sku-group]").addEventListener("click", () => saveSkuGroup(row));
-        row.querySelector("[data-disable-sku-group]").addEventListener("click", () => row.remove());
-        setSkuGroupsMessage("", "");
-      });
+      filterInput.addEventListener("input", ()=>{skuPage=0;renderRows();});
+      visibilitySelect.addEventListener("change", ()=>{skuPage=0;renderRows();});
+      addSkuGroupButton.addEventListener("click",()=>{openSkuGroupEditor('');setSkuGroupsMessage('','');});
+      document.getElementById('skuGroupEditorCancel').addEventListener('click',closeSkuGroupEditor);
       reloadSkuGroupsButton.addEventListener("click", loadSkuGroups);
       addContractButton.addEventListener("click", () => startDocumentUpload("contract"));
       addInvoiceButton.addEventListener("click", () => startDocumentUpload("invoice"));

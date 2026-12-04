@@ -2085,7 +2085,9 @@ class SupplierShipmentsBlock:
     def create_sku_group(self, payload: Mapping[str, Any], *, operator_request=None) -> dict[str, Any]:
         self._ensure_sku_groups_ready()
         now = self.timestamp_factory()
-        group = _normalize_sku_group_payload(payload, created_at=now, updated_at=now)
+        group = _normalize_sku_group_payload({**payload, "is_system": False, "is_deleted": False}, created_at=now, updated_at=now)
+        if self.runtime.load_sku_group(group["group_key"]) is not None:
+            raise ValueError("sku group key already exists")
         return {
             "contract_name": "sheet_vitrina_v1_sku_groups",
             "status": "ok",
@@ -2098,10 +2100,14 @@ class SupplierShipmentsBlock:
         existing = self.runtime.load_sku_group(group_key)
         if existing is None:
             raise ValueError(f"sku group not found: {group_key}")
+        if existing.get("is_deleted"):
+            raise ValueError("sku group was deleted; choose another key")
+        if existing.get("is_system") and payload.get("is_deleted"):
+            raise ValueError("system SKU group cannot be deleted; hide group on site")
         operator_request = _pin_operator_version(operator_request, {group_key:existing})
         now = self.timestamp_factory()
         normalized = _normalize_sku_group_payload(
-            {**existing, **dict(payload), "group_key": str(existing.get("group_key") or group_key)},
+            {**existing, **dict(payload), "is_system": existing.get("is_system", False), "group_key": str(existing.get("group_key") or group_key)},
             created_at=str(existing.get("created_at") or now),
             updated_at=now,
         )
@@ -2117,7 +2123,12 @@ class SupplierShipmentsBlock:
         }
 
     def deactivate_sku_group(self, group_key: str, *, operator_request=None) -> dict[str, Any]:
-        return self.update_sku_group(group_key, {"is_active": False}, operator_request=operator_request)
+        existing = self.runtime.load_sku_group(group_key)
+        if existing is None:
+            raise ValueError(f"sku group not found: {group_key}")
+        if existing.get("is_system"):
+            raise ValueError("system SKU group cannot be deleted; hide group on site")
+        return self.update_sku_group(group_key, {"is_active": False, "visible_on_site": False, "is_deleted": True}, operator_request=operator_request)
 
     def create_nomenclature_item(self, payload: Mapping[str, Any], *, operator_request=None) -> dict[str, Any]:
         now = self.timestamp_factory()
@@ -2783,10 +2794,6 @@ class SupplierShipmentsBlock:
 
     def _sku_groups(self) -> list[dict[str, Any]]:
         groups = self.runtime.list_sku_groups(include_inactive=True, read_only=True)
-        keys = {g["group_key"] for g in groups}
-        groups += [{"display_order": 0, **g, "is_active": True, "is_system": True,
-                    "created_at": "", "updated_at": ""}
-                   for g in DEFAULT_SKU_GROUPS if g["group_key"] not in keys]
         return sorted(groups, key=lambda g: (g["display_order"], g["group_key"]))
 
     def _apply_authoritative_nomenclature_matches(
@@ -2802,7 +2809,11 @@ class SupplierShipmentsBlock:
 
     def _ensure_sku_groups_ready(self) -> None:
         now = self.timestamp_factory()
-        existing_keys = {str(group.get("group_key") or "") for group in self.runtime.list_sku_groups(include_inactive=True)}
+        # Bootstrap is explicit on the write path only. Never resurrect deleted
+        # groups or silently append default groups to an established directory.
+        if self.runtime.list_sku_groups(include_inactive=True, include_deleted=True):
+            return
+        existing_keys = set()
         for group in DEFAULT_SKU_GROUPS:
             group_key = str(group.get("group_key") or "")
             if not group_key or group_key in existing_keys:
@@ -2838,11 +2849,12 @@ class SupplierShipmentsBlock:
         self._ensure_sku_groups_ready()
         group_key = str(item.get("product_type") or "").strip()
         group = self.runtime.load_sku_group(group_key)
-        if group is None:
+        if group is None or group.get("is_deleted"):
             if existing is not None and str(existing.get("product_type") or "").strip() == group_key:
                 return
             raise ValueError(f"nomenclature group is absent from server-owned SKU groups: {group_key}")
-        if bool(item.get("is_active")) and not bool(group.get("is_active", True)):
+        same_group = existing is not None and str(existing.get("product_type") or "").strip() == group_key
+        if not bool(group.get("is_active", True)) and (bool(item.get("is_active")) or not same_group):
             raise ValueError(f"nomenclature group is inactive: {group_key}")
 
     def bootstrap_nomenclature_from_config(self) -> None:
@@ -4495,13 +4507,18 @@ def _normalize_sku_group_payload(payload: Mapping[str, Any], *, created_at: str,
     display_order = payload.get("display_order", 0)
     if type(display_order) is not int or not 0 <= display_order <= 100000:
         raise ValueError("sku group display_order must be an integer 0..100000")
+    for flag in ("visible_on_site", "is_deleted"):
+        if flag in payload and type(payload[flag]) is not bool:
+            raise ValueError(f"sku group {flag} must be boolean")
     aliases = _normalize_alias_list(payload.get("aliases"))
     return {
         "group_key": group_key,
         "label": label,
         "display_order": display_order,
         "aliases": aliases,
-        "is_active": bool(payload.get("is_active", True)),
+        "is_active": bool(payload.get("is_active", True)) and not bool(payload.get("is_deleted", False)),
+        "visible_on_site": bool(payload.get("visible_on_site", True)) and not bool(payload.get("is_deleted", False)),
+        "is_deleted": bool(payload.get("is_deleted", False)),
         "is_system": bool(payload.get("is_system", False)),
         "created_at": created_at,
         "updated_at": updated_at,

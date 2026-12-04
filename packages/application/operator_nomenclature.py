@@ -570,11 +570,11 @@ def validate_catalog_write(conn,prepared,before):
           if row['item_id'] not in changed and (row['is_active'] or row['item_id'] in pending) and row['match_key']}
     for item in prepared:
         key=str(item.get('product_type') or '')
-        group=conn.execute(f'SELECT is_active FROM {GROUPS} WHERE group_key=?',(key,)).fetchone()
+        group=conn.execute(f'SELECT * FROM {GROUPS} WHERE group_key=?',(key,)).fetchone()
         old=before.get(str(item['item_id'])) or {}
-        if group is None and old.get('product_type')!=key:
+        if (group is None or ('is_deleted' in group.keys() and group['is_deleted'])) and old.get('product_type')!=key:
             raise ValueError('nomenclature group is absent from server-owned SKU groups: '+key)
-        if item['is_active'] and group is not None and not group['is_active']:
+        if group is not None and not group['is_active'] and (item['is_active'] or old.get('product_type')!=key):
             raise ValueError('nomenclature group is inactive: '+key)
         match=item.get('match_key')
         if item['is_active'] and match:
@@ -583,7 +583,19 @@ def validate_catalog_write(conn,prepared,before):
             keys.add(match)
 
 
-def require_group_unused(conn,group_key):
+def require_group_unused(conn,group_key, *, all_references=False):
+    if all_references:
+        shipment_lines = 'sheet_vitrina_v1_supplier_shipment_lines'
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (shipment_lines,)).fetchone() and conn.execute(f"SELECT 1 FROM {shipment_lines} WHERE product_type=? LIMIT 1", (group_key,)).fetchone():
+            raise ValueError("sku group is used by supplier document references; hide group on site")
+        if conn.execute(f"SELECT 1 FROM {CATALOG} WHERE product_type=? LIMIT 1", (group_key,)).fetchone():
+            raise ValueError("sku group is used by nomenclature references; reassign SKU or hide group on site")
+        if exists(conn):
+            for receipt in conn.execute(f"SELECT source_json FROM {TABLE}"):
+                source=json.loads(receipt["source_json"])
+                if not source.get("group") and any((item.get("row") or {}).get("product_type")==group_key or (item.get("before") or {}).get("product_type")==group_key for item in source.get("sources", [])):
+                    raise ValueError("sku group is used by historical references; hide group on site")
+        return
     from packages.application.nomenclature_activation_intents import TABLE as ACTIVATION
     pending=""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?",(ACTIVATION,)).fetchone():

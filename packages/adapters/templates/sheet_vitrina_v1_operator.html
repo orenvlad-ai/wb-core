@@ -14447,8 +14447,7 @@
       }
 
       function fbsSkuCategoryLabel(row) {
-        const raw = String(row.category || "");
-        return ({"no frame clean":"NF Clean", "no frame matte":"NF Mate", "no frame anti-spy":"NF Anti-Spy"}[raw.trim().replace(/\s+/g, " ").toLowerCase()] || raw || "Без категории");
+        return String(row.category || "Без группы");
       }
 
       function updateFbsSkuChecks() {
@@ -14485,7 +14484,7 @@
           if (!groups.has(category)) groups.set(category, []);
           groups.get(category).push(row);
         });
-        fbsSkuSelection.groups = Array.from(groups, ([name, rows]) => ({name, rows:rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "ru") || a.nm_id - b.nm_id)})).sort((a, b) => a.name.localeCompare(b.name, "ru"));
+        fbsSkuSelection.groups = Array.from(groups, ([name, rows]) => ({name, rows:rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "ru") || a.nm_id - b.nm_id)}));
         const signature = JSON.stringify(fbsSkuSelection.groups.map((group) => [group.name, group.rows.map((row) => [row.nm_id, row.name])]));
         if (signature !== fbsSkuSelection.signature) {
           const top = list.scrollTop;

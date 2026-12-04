@@ -8685,7 +8685,7 @@ class RegistryUploadDbBackedRuntime:
             raise ValueError(f"nomenclature item not found: {item_id}")
         return loaded
 
-    def list_sku_groups(self, *, include_inactive: bool = True, read_only: bool = False) -> list[dict[str, Any]]:
+    def list_sku_groups(self, *, include_inactive: bool = True, read_only: bool = False, include_deleted: bool = False) -> list[dict[str, Any]]:
         from packages.application.ready_publication import readonly
         if read_only and not self.db_path.exists():
             return []
@@ -8696,13 +8696,15 @@ class RegistryUploadDbBackedRuntime:
                 _ensure_schema(conn)
             elif not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", ("sheet_vitrina_v1_sku_groups",)).fetchone():
                 return []
-            where_clause = "" if include_inactive else "WHERE is_active = 1"
+            group_columns = {column[1] for column in conn.execute("PRAGMA table_info(sheet_vitrina_v1_sku_groups)")}
+            predicates = ([] if include_inactive else ["is_active = 1"]) + (["is_deleted = 0"] if "is_deleted" in group_columns and not include_deleted else [])
+            where_clause = "WHERE " + " AND ".join(predicates) if predicates else ""
             rows = conn.execute(
                 f"""
                 SELECT *
                 FROM sheet_vitrina_v1_sku_groups
                 {where_clause}
-                ORDER BY display_order ASC, group_key ASC
+                ORDER BY {"display_order ASC," if "display_order" in group_columns else ""} group_key ASC
                 """
             ).fetchall()
             from packages.application.operator_nomenclature import digest as operator_digest
@@ -8740,8 +8742,14 @@ class RegistryUploadDbBackedRuntime:
                 from packages.application import operator_nomenclature as operator
                 before_row=conn.execute('SELECT * FROM sheet_vitrina_v1_sku_groups WHERE group_key=?',(group_key,)).fetchone()
                 operator.before_write(conn,operator_request,{group_key:dict(before_row) if before_row else None})
-                if not group.get('is_active',True):
-                    operator.require_group_unused(conn,group_key)
+            label = str(group.get("label") or group_key).strip()
+            if not group.get("is_deleted") and any(row["label"].casefold() == label.casefold() for row in conn.execute("SELECT label FROM sheet_vitrina_v1_sku_groups WHERE group_key != ? AND is_deleted = 0", (group_key,))):
+                raise ValueError("sku group label already exists")
+            from packages.application import operator_nomenclature as group_operator
+            if group.get("is_deleted"):
+                group_operator.require_group_unused(conn, group_key, all_references=True)
+            elif not group.get("is_active", True):
+                group_operator.require_group_unused(conn, group_key)
             conn.execute(
                 """
                 INSERT INTO sheet_vitrina_v1_sku_groups(
@@ -8751,25 +8759,31 @@ class RegistryUploadDbBackedRuntime:
                     is_active,
                     is_system,
                     display_order,
+                    visible_on_site,
+                    is_deleted,
                     created_at,
                     updated_at
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_key) DO UPDATE SET
                     label = excluded.label,
                     aliases_json = excluded.aliases_json,
                     is_active = excluded.is_active,
                     is_system = excluded.is_system,
                     display_order = excluded.display_order,
+                    visible_on_site = excluded.visible_on_site,
+                    is_deleted = excluded.is_deleted,
                     updated_at = excluded.updated_at
                 """,
                 (
                     group_key,
-                    str(group.get("label") or group_key),
+                    label,
                     json.dumps([str(alias) for alias in aliases if str(alias or "").strip()], ensure_ascii=False),
                     1 if bool(group.get("is_active", True)) else 0,
                     1 if bool(group.get("is_system")) else 0,
                     int(group.get("display_order", 0)),
+                    int(bool(group.get("visible_on_site", True))),
+                    int(bool(group.get("is_deleted", False))),
                     created_at,
                     updated_at,
                 ),
@@ -11279,7 +11293,9 @@ def _nomenclature_item_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 def _sku_group_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "group_key": row["group_key"],
-        "display_order": row["display_order"],
+        "display_order": row["display_order"] if "display_order" in row.keys() else 0,
+        "visible_on_site": bool(row["visible_on_site"]) if "visible_on_site" in row.keys() else True,
+        "is_deleted": bool(row["is_deleted"]) if "is_deleted" in row.keys() else False,
         "label": row["label"] or row["group_key"],
         "aliases": [str(item) for item in _loads_json_list(row["aliases_json"]) if str(item or "").strip()],
         "is_active": bool(row["is_active"]),
@@ -13814,6 +13830,8 @@ def _ensure_schema_uncached(
         """
     )
     _ensure_column(conn, table_name="sheet_vitrina_v1_sku_groups", column_name="display_order", column_sql="INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, table_name="sheet_vitrina_v1_sku_groups", column_name="visible_on_site", column_sql="INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(conn, table_name="sheet_vitrina_v1_sku_groups", column_name="is_deleted", column_sql="INTEGER NOT NULL DEFAULT 0")
     ensure_ff_pool_foundation_schema(conn)
     ensure_ff_pool_document_schema(conn)
     ensure_ff_pool_fbs_applicability_schema(conn)

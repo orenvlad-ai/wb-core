@@ -28,7 +28,7 @@ class Tests(unittest.TestCase):
         self.provider=FakeBarcodeSource()
         self.supplier=SupplierShipmentsBlock(runtime=self.runtime,barcode_source=self.provider,timestamp_factory=lambda:NOW)
         self.supplier.list_sku_groups()
-        self.supplier.create_sku_group({"group_key":"clear","label":"Clean"})
+        self.supplier.create_sku_group({"group_key":"clear","label":"Synthetic Clear"})
         self.entry=Entry.__new__(Entry);self.entry.runtime=self.runtime;self.entry.supplier_shipments_block=self.supplier
         self.counter=0
     def identity(self):
