@@ -159,21 +159,30 @@ def read_catalog_snapshot(conn: sqlite3.Connection):
 
 def validate_new_wb_identities(conn, items, before):
     """Reject newly introduced collisions under the caller's source write transaction."""
-    target_by_item = {row["item_id"]: row["nm_id"] for row in items}
-    changed_ids = {nm for key, nm in target_by_item.items()
-                   if nm is not None and (key not in before or before[key]["nm_id"] != nm)}
+    targets = {row["item_id"]: row for row in items}
+    changed_ids = {
+        row["nm_id"] for key, row in targets.items()
+        if row["nm_id"] is not None and (key not in before or before[key]["nm_id"] != row["nm_id"])
+    }
     if not changed_ids:
         return
-    owners = {nm: set() for nm in changed_ids}
-    for key, nm in conn.execute(f"SELECT item_id,nm_id FROM {ITEMS} WHERE nm_id IS NOT NULL"):
-        if nm in owners and key not in target_by_item:
-            owners[nm].add(key)
-    for key, nm in target_by_item.items():
-        if nm in owners:
-            owners[nm].add(key)
-    for nm, keys in owners.items():
-        if len(keys) > 1:
-            raise ValueError(f"wb_card_identity_conflict: {nm}, items " + ", ".join(sorted(keys)))
+    owners = {nm: {} for nm in changed_ids}
+    for key, nm, active, hidden in conn.execute(
+        f"SELECT item_id,nm_id,is_active,is_hidden FROM {ITEMS} WHERE nm_id IS NOT NULL"
+    ):
+        if nm in owners and key not in targets:
+            owners[nm][key] = bool(active and not hidden)
+    for key, row in targets.items():
+        if row["nm_id"] in owners:
+            owners[row["nm_id"]][key] = bool(row["is_active"] and not row["is_hidden"])
+    for nm, stock_managed in owners.items():
+        if len(stock_managed) < 2:
+            continue
+        message = f"wb_card_identity_conflict: {nm}, items " + ", ".join(sorted(stock_managed))
+        if sum(stock_managed.values()) > 1:
+            from packages.application.ff_pool_dense_fbs import DenseFbsError
+            raise DenseFbsError("active_nomenclature_ambiguous", message, details={"nm_id": nm})
+        raise ValueError(message)
 
 
 def identity_tokens(row):
