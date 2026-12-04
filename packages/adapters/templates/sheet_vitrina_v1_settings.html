@@ -343,6 +343,7 @@
               <summary>Колонки</summary>
               <div class="picker-body" id="nomenclatureColumnOptions"></div>
             </details>
+            <button id="retryCatalogRead" type="button" hidden>Перечитать справочник</button>
             <button id="addItemButton" class="primary" type="button">Добавить строку</button>
             <button id="syncBarcodesButton" type="button">Синхронизировать SKU и остатки с WB</button>
             <button id="exportNomenclatureButton" type="button">Скачать Excel</button>
@@ -897,6 +898,10 @@
       ];
       let skuPage = 0;
       let inlineSkuSaving = false;
+      let catalogReadbackPending = false;
+      let catalogReadGeneration = 0;
+      const retryCatalogRead = document.getElementById("retryCatalogRead");
+      retryCatalogRead.addEventListener("click", () => loadItems());
       let skuSyncPoll = null;
       const skuPageSize = 25;
       const skuDialog = document.getElementById("skuCardDialog");
@@ -1886,22 +1891,31 @@
         help.title = help.dataset.baseHelp + (pending ? ' ' + text : '');
       }
       async function loadItems() {
+        const generation = ++catalogReadGeneration;
+        retryCatalogRead.hidden = true;
         setMessage("Читаем справочник...", "");
         try {
           const visibility = "all";
           const payload = await fetchJson(nomenclaturePath + "?visibility=" + encodeURIComponent(visibility), { headers: { Accept: "application/json" } });
+          if (generation !== catalogReadGeneration) return false;
+          if (!Array.isArray(payload.items) || !Array.isArray(payload.sku_groups)) throw new Error("Получен неполный ответ справочника.");
+          catalogReadbackPending = false;
           showCatalogCycleMode(payload.cycle_mode);
           items = Array.isArray(payload.items) ? payload.items : [];
           if (Array.isArray(payload.sku_groups)) {
             skuGroups = payload.sku_groups;
           }
           renderRows();
+          setInlineSkuBusy(inlineSkuSaving);
           renderSkuGroups();
           setSkuGroupsMessage("", "");
           setMessage("", "");
           return true;
         } catch (error) {
-          setMessage(error.message, "error");
+          if (generation !== catalogReadGeneration) return false;
+          retryCatalogRead.hidden = false;
+          const prefix = catalogReadbackPending ? "Изменение сохранено. Перечитайте справочник перед следующей правкой. " : "";
+          setMessage(prefix + error.message, "error");
           return false;
         }
       }
@@ -1927,7 +1941,7 @@
         document.getElementById("skuNextPage").disabled=start+skuPageSize>=visible.length;
         rowsBody.querySelectorAll('[data-card-item]').forEach(button=>button.addEventListener('click',()=>openSkuCard(button.dataset.cardItem)));
         rowsBody.querySelectorAll('[data-inline-field]').forEach(input=>input.addEventListener('change',()=>saveInlineSku(input)));
-        if (inlineSkuSaving) setInlineSkuBusy(true);
+        if (inlineSkuSaving || catalogReadbackPending) setInlineSkuBusy(inlineSkuSaving);
         applyColumnVisibility();
       }
       function renderRow(item) {
@@ -1937,9 +1951,12 @@
       }
       function setInlineSkuBusy(busy) {
         inlineSkuSaving = busy;
-        skuDate.disabled = busy;
-        rowsBody.setAttribute('aria-busy', String(busy));
-        rowsBody.querySelectorAll('[data-card-item], [data-inline-field]').forEach(control => { control.disabled = busy; });
+        const blocked = busy || catalogReadbackPending;
+        skuDate.disabled = blocked;
+        document.getElementById('addItemButton').disabled = blocked;
+        document.getElementById('importNomenclatureButton').disabled = blocked;
+        rowsBody.setAttribute('aria-busy', String(blocked));
+        rowsBody.querySelectorAll('[data-card-item], [data-inline-field]').forEach(control => { control.disabled = blocked; });
       }
       async function saveInlineSku(input) {
         const row=input.closest('tr'),key=input.dataset.inlineField;
@@ -1949,7 +1966,8 @@
           payload={assortment_change:{effective_date:skuDate.value,[key]:value}};
           if(!skuDate.reportValidity())return;
         }
-        if (inlineSkuSaving) return;
+        if (inlineSkuSaving || catalogReadbackPending) return;
+        ++catalogReadGeneration;
         setInlineSkuBusy(true);
         setMessage('Сохраняем изменение…', '');
         try {
@@ -1957,6 +1975,7 @@
             method:'PATCH', headers:{'Content-Type':'application/json', Accept:'application/json'},
             body:JSON.stringify(payload)
           });
+          catalogReadbackPending = true;
           if (await loadItems()) {
             const date = payload.assortment_change?.effective_date;
             setMessage('Изменение сохранено'+(date ? ' с '+date : '')+'.', 'success');

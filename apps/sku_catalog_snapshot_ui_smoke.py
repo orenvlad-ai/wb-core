@@ -54,9 +54,13 @@ def run(snapshot_path,evidence):
                 browser=pw.chromium.launch();context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[];external=[]
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 delayed_readback = {'enabled': False, 'request': None}
+                older_read = {'capture': False, 'request': None, 'response': None}
                 def route(r):
                     parsed=urlparse(r.request.url);path=parsed.path
                     if parsed.hostname not in ('127.0.0.1','localhost'):external.append(r.request.url);r.abort();return
+                    if older_read['capture'] and path == DEFAULT_NOMENCLATURE_PATH and r.request.method == 'GET':
+                        older_read.update(capture=False, request=r, response=r.fetch())
+                        return
                     if delayed_readback['enabled'] and path == DEFAULT_NOMENCLATURE_PATH and r.request.method == 'GET':
                         delayed_readback['request'] = r
                         delayed_readback['enabled'] = False
@@ -78,6 +82,13 @@ def run(snapshot_path,evidence):
                 def set_date(day):page.locator('#nomenclatureDate').fill(day);page.locator('#nomenclatureDate').dispatch_event('change')
                 def filtered_target():page.locator('#nomenclatureVisibility').select_option('all');page.locator('#nomenclatureFilter').fill(str(target['nm_id']))
                 def change(field,value, *, verify_pending=False):
+                    if verify_pending:
+                        older_read['capture'] = True
+                        page.locator('[data-settings-group-button="directories"]').click()
+                        deadline = time.monotonic() + 5
+                        while older_read['response'] is None and time.monotonic() < deadline:
+                            page.wait_for_timeout(20)
+                        assert older_read['response'] is not None
                     delayed_readback['enabled'] = verify_pending
                     control=page.locator('#nomenclatureRows [data-inline-field="'+field+'"]')
                     if isinstance(value,bool):control.set_checked(value)
@@ -90,11 +101,24 @@ def run(snapshot_path,evidence):
                         while delayed_readback['request'] is None and time.monotonic() < deadline:
                             page.wait_for_timeout(20)
                         assert delayed_readback['request'] is not None
-                        delayed_readback['request'].continue_()
+                        patch_count = len(report['writes'])
+                        delayed_readback['request'].fulfill(status=503, content_type='application/json',
+                                                            body=json.dumps({'error':'test read temporarily unavailable'}))
+                        retry = page.get_by_role('button', name='Перечитать справочник')
+                        expect(retry).to_be_visible()
+                        expect(control).to_be_disabled()
+                        expect(page.locator('#nomenclatureMessage')).to_contain_text('Изменение сохранено')
+                        retry.click()
                         expect(control).to_be_enabled()
-                        report['checks']['receipt_before_readback'] = 'editing waits for fresh revision'
-                    expect(page.locator('#nomenclatureMessage')).to_have_class('message success')
-                    if not verify_pending:
+                        expect(control).to_have_value(value)
+                        older_read['request'].fulfill(response=older_read['response'])
+                        page.wait_for_load_state('networkidle')
+                        expect(control).to_have_value(value)
+                        report['checks']['out_of_order_catalog_read'] = 'older GET cannot replace accepted revision'
+                        assert len(report['writes']) == patch_count, 'retry must only read'
+                        report['checks']['receipt_before_readback'] = '503 keeps stale edits locked until successful GET'
+                    else:
+                        expect(page.locator('#nomenclatureMessage')).to_have_class('message success')
                         close_receipt()
                 page.goto(url);page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")
                 expect(page.locator('#skuPageCount')).to_have_text('1–25 из 97 SKU')
