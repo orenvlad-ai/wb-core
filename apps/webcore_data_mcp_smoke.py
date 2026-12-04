@@ -37,6 +37,7 @@ from packages.application.webcore_data_mcp import (  # noqa: E402
     SCOPE_OPS_READ,
     SCOPE_SUPPLY_READ,
     WebCoreDataMcpGateway,
+    WebCoreDataMcpError,
     _derived_supplier_status_sql,
 )
 from packages.application.webcore_ops_diagnostics import (  # noqa: E402
@@ -60,10 +61,51 @@ def main() -> int:
         _assert_read_only(gateway)
         _assert_tool_list(gateway)
         _assert_direct_tools(gateway)
+        _assert_sku_selectors(gateway, db_path)
         _assert_http_server(db_path, audit_log_path)
         _assert_audit(audit_log_path)
     print("webcore_data_mcp_smoke: OK")
     return 0
+
+
+def _assert_sku_selectors(gateway, db_path):
+    day = "2026-06-26"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("ALTER TABLE sheet_vitrina_v1_nomenclature_items ADD COLUMN barcodes_json TEXT")
+        conn.execute("ALTER TABLE sheet_vitrina_v1_nomenclature_items ADD COLUMN vendor_code TEXT")
+        conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET barcodes_json=?,vendor_code=?",
+                     (json.dumps(["460000000001", "460000000002"]), "Vendor-1"))
+    queries = [
+        (lambda sku: gateway.get_snapshot_metrics(date_value=day, sku_or_nm_id=sku, limit=20), "rows"),
+        (lambda sku: gateway.get_metric_values(date_value=day, sku_or_nm_id=sku, metric_key_or_label="orderSum", limit=20), "rows"),
+        (lambda sku: gateway.get_stock_report(date_value=day, sku_or_nm_id=sku), "metrics"),
+        (lambda sku: gateway.get_sku_snapshot(date_value=day, sku_or_nm_id=sku), "metrics"),
+        (lambda sku: gateway.get_revenue_by_date(date_value=day, sku_or_nm_id=sku, revenue_metric="orderSum"), "values"),
+    ]
+    for query, key in queries:
+        expected = query("210183142")[key]
+        assert expected and all(row["sku_or_nm_id"] == "210183142" for row in expected)
+        for selector in ("SKU-1", "vendor-1", "460000000001", "460000000002"):
+            assert query(selector)[key] == expected
+        assert not query("777777")[key]
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("INSERT INTO sheet_vitrina_v1_nomenclature_items"
+                     "(item_id,is_active,our_sku,nm_id,nomenclature_name,product_type,updated_at,vendor_code)"
+                     " VALUES('NOM-2',0,'Other',987654,'Other','other',?,'Vendor-1')", (day,))
+    for query, key in queries:
+        try:
+            result = query("Vendor-1")
+        except WebCoreDataMcpError as error:
+            assert error.code == "sku_ambiguous"
+        else:
+            assert result["status"] == "ambiguous" and not result[key]
+    # Historical facts remain queryable when the current nomenclature has no matching row.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET nm_id=999999 WHERE item_id='NOM-1'")
+    for query, key in queries:
+        assert query("210183142")[key]
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET nm_id=210183142 WHERE item_id='NOM-1'")
 
 
 def _assert_historical_status_sql_conflict() -> None:

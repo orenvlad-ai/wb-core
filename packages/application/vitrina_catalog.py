@@ -1,6 +1,7 @@
 """Reporting identities come from nomenclature, not the manual Balance list."""
 from dataclasses import replace
 
+from packages.application.sku_catalog import catalog_read_mode
 from packages.application.stock_catalog_scope import require_stock_catalog_scope
 from packages.contracts.registry_upload_bundle_v1 import ConfigV2Item
 
@@ -28,11 +29,6 @@ def legacy_reporting_config(db_path, configured, *, canonical_groups=False):
     return sorted(result, key=lambda x: (x.display_order, x.nm_id)), scope
 
 
-def catalog_read_mode():
-    import os
-    return os.environ.get('WBC_SKU_CATALOG_CYCLE_MODE', 'shadow')
-
-
 def reporting_config(db_path, configured, *, canonical_groups=False, purpose='full', business_date=None):
     if catalog_read_mode() != 'unified':
         return legacy_reporting_config(db_path, configured, canonical_groups=canonical_groups)
@@ -40,7 +36,7 @@ def reporting_config(db_path, configured, *, canonical_groups=False, purpose='fu
     from packages.application.ready_publication import readonly
     with readonly(db_path) as conn:
         snapshot = read_catalog_snapshot(conn)
-    rows = snapshot.select(purpose, business_date=business_date)
+    rows = [row for row in snapshot.select(purpose, business_date=business_date) if row.get('nm_id') is not None]
     nm_ids = [row.get('nm_id') for row in rows]
     if any(type(nm) is not int or nm <= 0 for nm in nm_ids) or len(nm_ids) != len(set(nm_ids)):
         raise ValueError('reporting_nomenclature_identity_incomplete')

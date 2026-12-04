@@ -186,13 +186,16 @@ def sku_rows(snapshot, purpose="full", business_date=None):
     return result
 
 
-def unified_readers():
-    """The verified release can switch reader sets back without reverting operator decisions."""
+def catalog_read_mode():
     import os
     mode = os.environ.get("WBC_SKU_CATALOG_CYCLE_MODE", "shadow")
     if mode not in {"legacy", "shadow", "unified"}:
         raise ValueError("invalid WBC_SKU_CATALOG_CYCLE_MODE")
-    return mode == "unified"
+    return mode
+
+
+def unified_readers():
+    return catalog_read_mode() == "unified"
 
 
 def load_sku_rows(runtime, purpose, day=None):
@@ -200,7 +203,7 @@ def load_sku_rows(runtime, purpose, day=None):
     with readonly(runtime.db_path) as conn:
         snapshot = read_catalog_snapshot(conn)
     if purpose == "working":
-        unresolved = snapshot.select("unresolved", day)
+        unresolved = [row for row in snapshot.select("unresolved", day) if row.get("nm_id")]
         if unresolved:
             raise ValueError("Не подтверждён ассортимент на " + business_day(day) + ": "
                              + ", ".join(str(r.get("nm_id") or r["item_id"]) for r in unresolved))

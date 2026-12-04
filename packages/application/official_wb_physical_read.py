@@ -1,12 +1,12 @@
 """Exact dated physical WB observations, independent of inventory valuation."""
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import sqlite3
 
 from packages.business_time import current_business_date_iso
 from packages.application.fbs_current_snapshot_policy import resolve_current_snapshot_policy
-from packages.application.warehouse_functional import _hash, _wb_snapshot_integrity
+from packages.application.warehouse_functional import _hash, _stable_id, _wb_snapshot_integrity
 
 
 def _quantity(value):
@@ -43,6 +43,10 @@ def read_official_wb_physical_snapshot(conn: sqlite3.Connection, *, universe: li
         age = (now-observed).total_seconds()
         if not 0 <= age <= resolve_current_snapshot_policy(connection=conn).official_max_age_seconds:
             raise ValueError('wb_physical_snapshot_stale')
+    return _validated_observation(snapshot, ids, day)
+
+
+def _validated_observation(snapshot, ids, day):
     requested = json.loads(snapshot['requested_nm_ids_json'])
     items = json.loads(snapshot['items_json'])
     raw = json.loads(snapshot['raw_rows_json'])
@@ -86,50 +90,41 @@ def read_official_wb_physical_snapshot(conn: sqlite3.Connection, *, universe: li
         quantity_basis='physical_quantity_only',skus=quantities,total=sum(quantities.values()))
 
 
-def read_official_wb_day_observations(conn, *, day, nm_ids):
+def read_official_wb_day_observations(conn, *, day, nm_ids, now=None):
     """Retained, integrity-checked physical observations across the whole date.
 
     Their maximum proves any positive observation. Even many zero snapshots do
     not prove continuous all-day absence; their actual timestamps are retained.
     """
     observations = {int(nm): [] for nm in nm_ids}
-    table = 'sheet_vitrina_v1_warehouse_wb_snapshots'
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+    tables = {'sheet_vitrina_v1_warehouse_wb_snapshots', 'sheet_vitrina_v1_warehouse_functional_versions'}
+    if not tables <= {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
         return observations
-    cursor = conn.execute(f'SELECT * FROM {table} WHERE snapshot_date=? ORDER BY fetched_at,snapshot_id', (day,))
+    cursor = conn.execute(
+        'SELECT s.*, v.source_watermarks_json FROM sheet_vitrina_v1_warehouse_wb_snapshots s '
+        'JOIN sheet_vitrina_v1_warehouse_functional_versions v USING(version_id) '
+        "WHERE s.snapshot_date=? AND v.business_effective_date=? AND v.status='good' "
+        'ORDER BY s.fetched_at,s.snapshot_id', (day, day))
     columns = [column[0] for column in cursor.description]
+    now = now or datetime.now(timezone.utc)
     for record in cursor:
         row = dict(zip(columns, record))
         try:
             observed = datetime.fromisoformat(row['fetched_at'].replace('Z', '+00:00'))
-            if observed.tzinfo is None or current_business_date_iso(observed) != day or row['pagination_complete'] != 1:
+            if observed.tzinfo is None or observed > now or current_business_date_iso(observed) != day:
                 continue
-            requested, items, raw, offsets = (json.loads(row[name]) for name in
-                ('requested_nm_ids_json', 'items_json', 'raw_rows_json', 'page_offsets_json'))
-            if (not offsets or offsets[0] != 0 or offsets != sorted(set(offsets))
-                    or len(offsets) != row['page_count'] or len(raw) != row['raw_row_count']
-                    or len(requested) != len(set(requested)) or len(items) != len(requested)
-                    or {item['nm_id'] for item in items} != set(requested)):
+            watermark = json.loads(row['source_watermarks_json'])['wb_snapshot']
+            stored_id = _stable_id('wbsnapv', {'source_snapshot_id': watermark['snapshot_id'], 'version_id': row['version_id']})
+            if stored_id != row['snapshot_id']:
                 continue
-            digest = 'sha256:' + _hash(sorted(raw, key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(',', ':'))))
-            if digest != row['raw_rows_digest']:
-                continue
-            integrity = _wb_snapshot_integrity(row)
-            if (not integrity['raw_to_canonical_mapping_matches'] or integrity['exact_duplicate_count']
-                    or integrity['source_key_duplicate_count']):
-                continue
-            quantities = {}
-            for item in items:
-                quantity = _quantity(item['quantity'])
-                if quantity + _quantity(item['in_way_to_client']) + _quantity(item['in_way_from_client']) != _quantity(item['wb_contour_quantity']):
-                    raise ValueError('invalid_wb_physical_contour')
-                quantities[item['nm_id']] = quantity
-            for nm, quantity in quantities.items():
-                if nm in observations:
-                    observations[nm].append({'value': quantity, 'observed_at': row['fetched_at'],
+            ids = sorted(json.loads(row['requested_nm_ids_json']))
+            proof = _validated_observation(row, ids, day)
+            for nm, quantity in proof['skus'].items():
+                if int(nm) in observations:
+                    observations[int(nm)].append({'value': quantity, 'observed_at': row['fetched_at'],
                         'snapshot_id': row['snapshot_id'], 'version_id': row['version_id'],
-                        'source_digest': digest, 'quantity_basis': 'physical_quantity_only',
+                        'source_digest': proof['source_digest'], 'quantity_basis': 'physical_quantity_only',
                         'scope': 'confirmed_snapshot_observation', 'day_coverage': 'observations_only'})
-        except (KeyError, TypeError, ValueError, ArithmeticError):
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
             continue
     return observations

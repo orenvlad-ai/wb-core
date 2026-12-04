@@ -1917,6 +1917,7 @@ class SupplierShipmentsBlock:
             "status": "ok",
             "visibility": visibility_mode,
             "catalog_version": view["catalog_version"],
+            "cycle_mode": view["cycle_mode"],
             "summary": _nomenclature_barcode_summary(all_items),
             "sku_groups": sku_groups,
             "items": items,
@@ -4635,11 +4636,12 @@ def _apply_wb_card_to_existing_nomenclature(
         }
     elif manual_barcode:
         updated["_manual_barcode_preserved"] = True
-    updated["vendor_code"] = str(card.get("vendor_code") or "")
-    updated["seller_article"] = str(card.get("vendor_code") or "")
-    updated["wb_title"] = str(card.get("title") or "")
-    updated["wb_subject_name"] = str(card.get("subject_name") or "")
-    updated["wb_updated_at"] = str(card.get("updated_at") or "")
+    # A partial WB card carries no evidence that an omitted attribute was cleared.
+    for source, target in (("vendor_code", "vendor_code"), ("vendor_code", "seller_article"),
+                           ("title", "wb_title"), ("subject_name", "wb_subject_name"),
+                           ("updated_at", "wb_updated_at")):
+        if card.get(source):
+            updated[target] = str(card[source])
     updated["wb_synced_at"] = synced_at
     updated["wb_sync_status"] = (
         "needs_review"

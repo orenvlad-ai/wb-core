@@ -8327,11 +8327,13 @@ class RegistryUploadDbBackedRuntime:
         from packages.application.ready_publication import readonly
         from packages.application.nomenclature_activation_intents import source_statuses
         from packages.application.operator_nomenclature import digest
+        from collections import Counter
+        mode = sku_catalog.catalog_read_mode()
         if not self.db_path.exists():
-            return {"items": [], "sku_groups": [], "catalog_version": None}
+            return {"items": [], "sku_groups": [], "catalog_version": None, "cycle_mode": mode}
         with readonly(self.db_path) as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (sku_catalog.ITEMS,)).fetchone():
-                return {"items": [], "sku_groups": [], "catalog_version": None}
+                return {"items": [], "sku_groups": [], "catalog_version": None, "cycle_mode": mode}
             snapshot = sku_catalog.read_catalog_snapshot(conn)
             statuses = source_statuses(conn)
             items = []
@@ -8339,9 +8341,10 @@ class RegistryUploadDbBackedRuntime:
                 raw = {k: v for k, v in row.items() if k not in {"visible_in_table", "tags", "assortment_history"}}
                 items.append({**_nomenclature_item_to_dict(raw), **statuses.get(raw["item_id"], {}),
                               "operator_source_revision": digest(raw)})
-            groups = [{**_sku_group_to_dict(g), "operator_source_revision": digest(g)}
+            counts = Counter(row.get("product_type") for row in snapshot.items)
+            groups = [{**_sku_group_to_dict(g), "usage_count": counts[g["group_key"]], "operator_source_revision": digest(g)}
                       for g in snapshot.groups if not g.get("is_deleted")]
-        return {"items": items, "sku_groups": groups, "catalog_version": snapshot.version}
+        return {"items": items, "sku_groups": groups, "catalog_version": snapshot.version, "cycle_mode": mode}
 
     def list_nomenclature_items(self, *, active_only: bool = False, read_only: bool = False) -> list[dict[str, Any]]:
         from packages.application.ready_publication import readonly

@@ -1169,7 +1169,8 @@ class WebCoreDataMcpGateway:
             )
             if not stock_metrics:
                 payload = _safe_json_loads(snapshot.get("plan_json"))
-                stock_metrics = _extract_named_metrics(payload, sku_or_nm_id, name_markers=("stock", "остат", "qty"))
+                stock_metrics = _extract_named_metrics(payload, self._metric_sku_selector(conn, sku_or_nm_id),
+                                                       name_markers=("stock", "остат", "qty"))
             return {
                 "status": "ok" if stock_metrics else "structured_stock_projection_unavailable",
                 "date": snapshot.get("as_of_date"),
@@ -1185,11 +1186,14 @@ class WebCoreDataMcpGateway:
         with self._connect() as conn:
             identity = self._sku_identity(conn, sku_or_nm_id)
             if identity.get("status") == "ambiguous":
-                return {"status": "ambiguous", "identity": identity, "metrics": []}
-            selector = str(identity.get("nomenclature", {}).get("nm_id") or sku_or_nm_id)
+                return {"status": "ambiguous", "sku_or_nm_id": sku_or_nm_id, "date": date_value,
+                        "snapshot_id": None, "refreshed_at": None, "identity": identity, "metrics": [],
+                        "missing_source_flags": ["sku_ambiguous"]}
             snapshot = self._ready_snapshot(conn, date_value)
             metrics: list[dict[str, Any]] = []
-            if snapshot is not None:
+            nm = (identity.get("nomenclature") or {}).get("nm_id")
+            if snapshot is not None and (nm or (not identity and sku_or_nm_id.isascii() and sku_or_nm_id.isdecimal())):
+                selector = str(nm or sku_or_nm_id)
                 target_date = date_value or str(snapshot.get("as_of_date") or "")
                 metrics, _, _ = self._metric_rows_for_range(
                     conn,
@@ -2799,6 +2803,20 @@ class WebCoreDataMcpGateway:
         return {"nomenclature": {key: matches[0].get(key) for key in fields},
                 "catalog_version": snapshot.version}
 
+    def _metric_sku_selector(self, conn, selector):
+        if not selector:
+            return None
+        match = self._sku_identity(conn, selector)
+        if match.get("status") == "ambiguous":
+            raise WebCoreDataMcpError("Несколько карточек: " + ", ".join(match["item_ids"]), code="sku_ambiguous")
+        nm = (match.get("nomenclature") or {}).get("nm_id")
+        if nm:
+            return str(nm)
+        if not match and selector.isascii() and selector.isdecimal() and int(selector) > 0:
+            # A historical fact can predate its entry in nomenclature.
+            return str(int(selector))
+        raise WebCoreDataMcpError("Карточка отсутствует в справочнике", code="sku_not_found")
+
     def _metric_catalog(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
         if not _table_exists(conn, "registry_upload_metrics_v2"):
             return {}
@@ -2821,7 +2839,14 @@ class WebCoreDataMcpGateway:
     def _sku_catalog(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
         if not _table_exists(conn, sku_catalog.ITEMS):
             return {}
-        return {str(row["nm_id"]): row for row in sku_catalog.sku_rows(sku_catalog.read_catalog_snapshot(conn))}
+        from collections import Counter
+        snapshot = sku_catalog.read_catalog_snapshot(conn)
+        counts = Counter(row.get("nm_id") for row in snapshot.items)
+        groups = {row["group_key"]: row["label"] for row in snapshot.groups}
+        # An unmatched or ambiguous label must not hide a published operation.
+        return {str(row["nm_id"]): {"display_name": row.get("nomenclature_name") or str(row["nm_id"]),
+                                    "group_name": groups.get(row.get("product_type"), row.get("product_type"))}
+                for row in snapshot.items if row.get("nm_id") and counts[row["nm_id"]] == 1}
 
     def _resolve_metric_selector(
         self,
@@ -2894,6 +2919,7 @@ class WebCoreDataMcpGateway:
         sku_or_nm_id: str | None,
         limit: int,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        sku_or_nm_id = self._metric_sku_selector(conn, sku_or_nm_id)
         metric_meta = self._metric_catalog(conn)
         sku_meta = self._sku_catalog(conn)
         source_snapshots: list[dict[str, Any]] = []
@@ -4760,18 +4786,18 @@ def _extract_named_metrics(value: Any, sku_or_nm_id: str | None, *, name_markers
             next_context = dict(context)
             for key in ("nm_id", "nmId", "sku", "sku_id", "object_id", "id"):
                 if key in node and node[key] not in (None, ""):
-                    next_context.setdefault("nm_id", str(node[key]))
-            if sku_or_nm_id and next_context.get("nm_id") not in {None, sku_or_nm_id}:
-                return
+                    next_context["nm_id"] = str(node[key])
+                    break
             metrics = node.get("metrics")
-            if isinstance(metrics, dict):
+            selected = not sku_or_nm_id or next_context.get("nm_id") == sku_or_nm_id
+            if selected and isinstance(metrics, dict):
                 for key, metric_value in metrics.items():
                     if _metric_name_matches(str(key), name_markers):
                         results.append({"metric_key": str(key), "value": metric_value, **next_context})
             for key, item in node.items():
-                if isinstance(item, (int, float)) and _metric_name_matches(str(key), name_markers):
+                if selected and isinstance(item, (int, float)) and _metric_name_matches(str(key), name_markers):
                     results.append({"metric_key": str(key), "value": item, **next_context})
-                elif isinstance(item, (dict, list)):
+                elif key != "metrics" and isinstance(item, (dict, list)):
                     visit(item, next_context)
         elif isinstance(node, list):
             for item in node[:500]:
@@ -4791,16 +4817,16 @@ def _extract_metric_values(value: Any, metric_key: str, sku_or_nm_id: str | None
             next_context = dict(context)
             for key in ("nm_id", "nmId", "sku", "sku_id", "object_id", "id"):
                 if key in node and node[key] not in (None, ""):
-                    next_context.setdefault("nm_id", str(node[key]))
-            if sku_or_nm_id and next_context.get("nm_id") not in {None, sku_or_nm_id}:
-                return
+                    next_context["nm_id"] = str(node[key])
+                    break
             metrics = node.get("metrics")
-            if isinstance(metrics, dict) and metric_key in metrics:
+            selected = not sku_or_nm_id or next_context.get("nm_id") == sku_or_nm_id
+            if selected and isinstance(metrics, dict) and metric_key in metrics:
                 results.append({"metric_key": metric_key, "value": metrics[metric_key], **next_context})
-            if metric_key in node and isinstance(node[metric_key], (int, float)):
+            if selected and metric_key in node and isinstance(node[metric_key], (int, float)):
                 results.append({"metric_key": metric_key, "value": node[metric_key], **next_context})
-            for item in node.values():
-                if isinstance(item, (dict, list)):
+            for key, item in node.items():
+                if key != "metrics" and isinstance(item, (dict, list)):
                     visit(item, next_context)
         elif isinstance(node, list):
             for item in node[:500]:
@@ -4862,7 +4888,7 @@ def _extract_ready_snapshot_metric_rows(
             row_sku = str(parsed.get("sku_or_nm_id") or "")
             if sku_or_nm_id and row_sku != str(sku_or_nm_id):
                 continue
-            row_sku_meta = sku_meta.get(row_sku) if row_sku else {}
+            row_sku_meta = sku_meta.get(row_sku, {})
             for date_idx, date_key in date_columns:
                 if date_from and date_key < date_from:
                     continue

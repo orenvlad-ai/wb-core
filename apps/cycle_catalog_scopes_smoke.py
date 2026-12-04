@@ -166,12 +166,16 @@ class ScopeTests(unittest.TestCase):
     def test_all_dated_stock_observations_preserve_positive_and_exclude_transit(self):
         from packages.application.wb_fbs_warehouse_registry import dated_stock_observations, _fingerprint, COMPLETE_CATALOG_OMISSION_ZERO_POLICY
         from packages.application.official_wb_physical_read import read_official_wb_day_observations
-        from packages.application.warehouse_functional import _hash
+        from packages.application.warehouse_functional import _hash, _stable_id
         conn = sqlite3.connect(':memory:')
         conn.execute('CREATE TABLE sheet_vitrina_v1_wb_fbs_stock_snapshot_runs(run_id,registry_run_id,seller_warehouse_id,status,complete,snapshot_at,requested_chrt_count,identity_scope_json,source_digest,policy_version)')
         conn.execute('CREATE TABLE sheet_vitrina_v1_wb_fbs_stock_snapshot_rows(run_id,seller_warehouse_id,chrt_id,nm_id,amount,provenance,evidence_digest)')
-        scope = {'complete': True}
+        conn.execute('CREATE TABLE sheet_vitrina_v1_wb_fbs_warehouse_registry_runs(run_id,status,complete,policy_version,catalog_digest,source_digest,generation_digest)')
+        scope = {'complete': True, 'scope_digest': 'test_catalog'}
+
         for run_id, stamp, amount in [('before','2026-12-02T18:59:59Z',99), ('positive','2026-12-02T19:00:00Z',7), ('last','2026-12-03T10:00:00Z',0)]:
+            conn.execute("INSERT INTO sheet_vitrina_v1_wb_fbs_warehouse_registry_runs VALUES(?,'success',1,?,'test_catalog','test_generation','test_generation')",
+                         ('generation-'+run_id, COMPLETE_CATALOG_OMISSION_ZERO_POLICY))
             row = {'seller_warehouse_id': 1, 'chrt_id': 11, 'nm_id': 101, 'amount': amount, 'provenance': 'explicit_wb_row'}
             row['evidence_digest'] = _fingerprint(row)
             digest = _fingerprint({'requested': [11], 'returned': [row], 'identity_scope': scope})
@@ -181,18 +185,32 @@ class ScopeTests(unittest.TestCase):
         values = dated_stock_observations(conn, business_date='2026-12-03', nm_ids=[101, 202])
         self.assertEqual([row['value'] for row in values[101]], [7, 0])
         self.assertEqual(values[202], [])
+        conn.execute("UPDATE sheet_vitrina_v1_wb_fbs_warehouse_registry_runs SET status='partial' WHERE run_id='generation-last'")
+        self.assertEqual([row['value'] for row in dated_stock_observations(conn, business_date='2026-12-03', nm_ids=[101])[101]], [7])
+        conn.execute("UPDATE sheet_vitrina_v1_wb_fbs_warehouse_registry_runs SET status='success' WHERE run_id='generation-last'")
         conn.execute("UPDATE sheet_vitrina_v1_wb_fbs_stock_snapshot_rows SET amount=999 WHERE run_id='positive'")
         self.assertEqual([row['value'] for row in dated_stock_observations(conn, business_date='2026-12-03', nm_ids=[101])[101]], [0])
         conn.execute('CREATE TABLE sheet_vitrina_v1_warehouse_wb_snapshots(snapshot_id,version_id,snapshot_date,fetched_at,pagination_complete,requested_nm_ids_json,items_json,raw_rows_json,page_offsets_json,page_count,raw_row_count,raw_rows_digest)')
+        conn.execute('CREATE TABLE sheet_vitrina_v1_warehouse_functional_versions(version_id,status,business_effective_date,source_watermarks_json)')
+        now = datetime(2026, 12, 4, tzinfo=timezone.utc)
         for stamp, quantity, transit in [('2026-12-03T01:00:00Z', 2, 3), ('2026-12-03T03:00:00Z', 0, 3)]:
             raw = [{'nmId': 101, 'chrtId': 11, 'warehouseId': 1, 'quantity': quantity, 'inWayToClient': transit, 'inWayFromClient': 0}]
             items = [{'nm_id': 101, 'quantity': quantity, 'in_way_to_client': transit, 'in_way_from_client': 0, 'wb_contour_quantity': quantity+transit}]
+            version_id = 'version-'+stamp
+            snapshot_id = _stable_id('wbsnapv', {'source_snapshot_id': stamp, 'version_id': version_id})
+            watermark = {'snapshot_id': stamp, 'fetched_at': stamp, 'requested_count': 1,
+                         'raw_row_count': 1, 'digest': 'sha256:'+_hash(raw), 'pagination_complete': True}
+            conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_versions VALUES(?,'good','2026-12-03',?)",
+                         (version_id, json.dumps({'wb_snapshot': watermark})))
             conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_wb_snapshots VALUES(?,?,?,?,1,?,?,?,'[0]',1,1,?)",
-                         (stamp, 'version', '2026-12-03', stamp, '[101]', json.dumps(items), json.dumps(raw), 'sha256:'+_hash(raw)))
-        values = read_official_wb_day_observations(conn, day='2026-12-03', nm_ids=[101,202])
+                         (snapshot_id, version_id, '2026-12-03', stamp, '[101]', json.dumps(items), json.dumps(raw), 'sha256:'+_hash(raw)))
+        values = read_official_wb_day_observations(conn, day='2026-12-03', nm_ids=[101,202], now=now)
         self.assertEqual([row['value'] for row in values[101]], [2,0])
         self.assertEqual(values[202], [])
         self.assertTrue(all(row['day_coverage'] == 'observations_only' for row in values[101]))
+        conn.execute("UPDATE sheet_vitrina_v1_warehouse_functional_versions SET status='revoked' WHERE version_id LIKE '%01:00:00Z'")
+        conn.execute("UPDATE sheet_vitrina_v1_warehouse_wb_snapshots SET snapshot_id='wrong-parent' WHERE fetched_at LIKE '%03:00:00Z'")
+        self.assertEqual(read_official_wb_day_observations(conn, day='2026-12-03', nm_ids=[101], now=now), {101: []})
 
     def test_yekaterinburg_day_boundary(self):
         self.assertEqual(current_business_date_iso(datetime(2026,12,2,18,59,tzinfo=timezone.utc)), '2026-12-02')
