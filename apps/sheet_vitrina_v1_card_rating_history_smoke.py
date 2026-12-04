@@ -22,6 +22,18 @@ from packages.application.web_vitrina_compact_table import CELL_FIELDS
 NOW = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
 DAYS = [(date(2026, 3, 1) + timedelta(days=i)).isoformat() for i in range(219)]
 VALUE = 4.75123456789123
+# Keep the last two raw values distinct while both displayed precisions agree.
+RATING_VALUES = {
+    '2026-09-27': 4.5,
+    '2026-09-29': 4.7,
+    '2026-09-30': 4.8,
+    '2026-10-01': 4.6,
+    '2026-10-02': 4.6,
+    '2026-10-03': VALUE - 0.00000001,
+    '2026-10-04': VALUE,
+}
+TREND_LABELS = {'up': 'Рейтинг вырос', 'down': 'Рейтинг снизился',
+                'flat': 'Рейтинг без изменений'}
 
 
 def rating_cell(day, value, quality):
@@ -40,7 +52,7 @@ def vector(units, epoch):
             'dates': {day: digest(unit) for day, unit in units.items()}}
 
 
-def browser(base, *, edition, rating_expected):
+def browser(base, *, edition, rating_expected, rating_ids=()):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         instance = p.chromium.launch(headless=True)
@@ -59,11 +71,58 @@ def browser(base, *, edition, rating_expected):
             assert page.locator(selector).inner_text() == '4,75123'
             assert page.locator(selector).get_attribute('aria-label').startswith('4,75123')
             assert page.locator('[data-table-body] td[data-row-id="TOTAL|avg_card_rating"][data-col-id="date:2026-10-05"]').inner_text() == '—'
+            page.locator('[data-filters-toggle]').click()
+            page.locator('[data-block-master="all"]').check()
+            page.locator('[data-filters-apply]').click()
+            page.wait_for_function('historySnapshotState.busy === false && historySnapshotState.selection.skus.length > 0')
+            # Inspect rendered cells, including lazy-loaded SKU/group blocks.
+            assert any(rid.startswith('SKU:') for rid in rating_ids), rating_ids
+            for rid in sorted(rating_ids):
+                def cell(day):
+                    return page.locator(f'[data-table-body] td[data-row-id="{rid}"][data-col-id="date:{day}"]')
+                decimals = 5 if rid.endswith('|avg_card_rating') else 2
+                for day, trend in [('2026-09-28', None), ('2026-09-29', None),
+                                   ('2026-09-30', 'up'), ('2026-10-01', 'down'),
+                                   ('2026-10-02', 'flat'), ('2026-10-03', 'up'),
+                                   ('2026-10-04', 'up'), ('2026-10-05', None)]:
+                    node = cell(day)
+                    expected = (f'{RATING_VALUES[day]:.{decimals}f}'.replace('.', ',')
+                                if day in RATING_VALUES else '—')
+                    assert node.inner_text() == expected, (rid, day, node.inner_text())
+                    marker = node.locator('[data-rating-trend]')
+                    assert marker.count() == (1 if trend else 0), (rid, day, node.evaluate('node => node.outerHTML'))
+                    label = node.get_attribute('aria-label')
+                    assert label.startswith(expected), (rid, day, label)
+                    if trend:
+                        assert marker.get_attribute('data-rating-trend') == trend, (rid, day)
+                        assert TREND_LABELS[trend] in label, (rid, day, label)
+                        assert marker.get_attribute('aria-hidden') == 'true'
+                    else:
+                        assert not any(text in label for text in TREND_LABELS.values()), (rid, day, label)
+                assert cell('2026-10-03').inner_text() == cell('2026-10-04').inner_text()
+            unrelated = page.locator('[data-table-body] td[data-row-id="TOTAL|total_view_count"][data-col-id="date:2026-10-04"]')
+            assert unrelated.inner_text() == str(DAYS.index('2026-10-04') + 100)
+            assert unrelated.locator('[data-rating-trend]').count() == 0
             page.locator('[data-metrics-settings-open]').click()
             # Pairing is a catalog assertion, independent of the modal list filter.
             page.locator('[data-metric-list-filter]').select_option('all')
             logical = page.locator('[data-metric-config-row]').evaluate_all('rows => rows.map(row => ({sku:row.dataset.skuMetricKey,total:row.dataset.totalMetricKey}))')
             assert any(item == {'sku': 'card_rating', 'total': 'avg_card_rating'} for item in logical), logical
+            # A single displayed day still compares with the preceding calendar
+            # day from the pinned edition, without exposing a second column.
+            page.goto(base + '/sheet-vitrina-v1/vitrina?history_mode=explicit&date_from=2026-10-04&date_to=2026-10-04',
+                      wait_until='domcontentloaded')
+            page.wait_for_selector('[data-history-summary-load-ms]', timeout=30000)
+            assert page.locator('[data-history-summary-load-ms]').get_attribute('data-history-summary-edition') == edition
+            page.locator('[data-filters-toggle]').click()
+            page.locator('[data-block-master="all"]').check()
+            page.locator('[data-filters-apply]').click()
+            page.wait_for_function('historySnapshotState.busy === false && historySnapshotState.selection.skus.length > 0')
+            assert page.locator('[data-table-head] th[data-col-id^="date:"]').count() == 1
+            for rid in sorted(rating_ids):
+                node = page.locator(f'[data-table-body] td[data-row-id="{rid}"][data-col-id="date:2026-10-04"]')
+                assert node.locator('[data-rating-trend="up"]').count() == 1, rid
+                assert TREND_LABELS['up'] in node.get_attribute('aria-label'), rid
         else:
             assert page.locator(selector).count() == 0
         assert not errors, errors
@@ -75,12 +134,31 @@ def main():
                                           history_snapshot=True, now=NOW)
     with fixture as base:
         table = _build(fixture, '2026-04-19', '2026-04-20', compact=True)['table_surface']
+        # The older ready fixture supplies TOTAL and SKU rows. Add one explicit
+        # group rating in an existing SKU group to cover the group renderer too.
+        total_rating = next(row for row in table['rows'] if row['row_id'] == 'TOTAL|avg_card_rating')
+        sku_rating = next(row for row in table['rows'] if row['row_id'].endswith('|card_rating'))
+        group_id = sku_rating['group_id']
+        group_scope = 'GROUP:' + group_id.removeprefix('group:')
+        group_rating = deepcopy(total_rating)
+        group_rating.update(row_id=group_scope + '|avg_card_rating', row_kind='group', group_id=group_id)
+        column_ids = {column['id']: index for index, column in enumerate(table['columns'])}
+        group_label = next(cell[1] for cell in sku_rating['values'] if cell[0] == column_ids['group'])
+        for cell in group_rating['values']:
+            key = table['columns'][cell[0]]['id']
+            replacement = {'scope_kind': 'GROUP', 'scope_key': group_scope,
+                           'scope_label': group_label, 'group': group_label,
+                           'row_order': len(table['rows']) + 1}.get(key)
+            if replacement is not None:
+                cell[1:3] = [replacement, str(replacement)]
+        table['rows'].append(group_rating)
         new_catalog, dated = unpack_table(table)
         new_catalog['order'] = [row['row_id'] for row in table['rows']]
         new_catalog['context_epoch'] = 'new-reviewed-catalog'
         include_card_rating_catalog_presentation(new_catalog)
         rating_ids = {rid for rid in new_catalog['rows'] if rid.endswith(('|card_rating', '|avg_card_rating'))}
         assert 'TOTAL|avg_card_rating' in rating_ids
+        assert any(rid.startswith('GROUP:') for rid in rating_ids), rating_ids
         old_catalog = deepcopy(new_catalog)
         old_catalog['context_epoch'] = 'previous-reviewed-catalog'
         old_catalog['order'] = [rid for rid in old_catalog['order'] if rid not in rating_ids]
@@ -99,9 +177,9 @@ def main():
                 'members': list(old_catalog['order']), 'cells': cells}
             new_cells = deepcopy(cells)
             new_cells.update({rid: rating_cell(day, '', 'missing') for rid in rating_ids})
-            if day == '2026-10-04':
+            if day in RATING_VALUES:
                 for rid in rating_ids:
-                    new_cells[rid] = rating_cell(day, VALUE, 'exact')
+                    new_cells[rid] = rating_cell(day, RATING_VALUES[day], 'exact')
             new_units[day] = {**old_units[day], 'context_epoch': new_catalog['context_epoch'],
                 'members': list(new_catalog['order']), 'cells': new_cells}
         store = HistoryStore(fixture.history_snapshot_store)
@@ -156,9 +234,9 @@ def main():
         assert any(item['renderer_id'] == 'renderer:number:rating' for item in after['table_surface']['renderers'])
         rows = {row['row_id']: row for row in _dense(after['table_surface']['rows'], after['table_surface']['columns'])}
         assert rows['TOTAL|avg_card_rating']['values']['date:2026-10-04']['value'] == VALUE
-        assert rows['TOTAL|avg_card_rating']['values']['date:2026-10-03']['value'] == ''
+        assert rows['TOTAL|avg_card_rating']['values']['date:2026-10-03']['value'] == RATING_VALUES['2026-10-03']
         assert rows['TOTAL|avg_card_rating']['values']['date:2026-10-05']['quality_state'] == 'missing'
-        browser(base, edition=result['edition_id'], rating_expected=True)
+        browser(base, edition=result['edition_id'], rating_expected=True, rating_ids=rating_ids)
         status, pinned = _read(base, date_from=DAYS[0], date_to=DAYS[-1], edition_id=previous, limit=128)
         assert status == 200 and pinned['history_snapshot']['edition_id'] == previous
         assert all(row['row_id'] not in rating_ids for row in pinned['table_surface']['rows'])
@@ -172,7 +250,7 @@ def main():
         browser(base, edition=previous, rating_expected=False)
         assert store.edition()['days'] == old_refs
         assert len(store.edition(result['edition_id'])['days']) == 219
-    print('card rating: old CURRENT/default UI without native fallback; 219-day bounded pending/failure/atomic transition; exact16/times/pins/rollback; missing-template numeric renderer/precision/settings PASS')
+    print('card rating: old CURRENT/default UI without native fallback; 219-day bounded pending/failure/atomic transition; exact16/times/pins/rollback; missing-template numeric renderer/precision/settings; raw day trends/missing pairs/single-day boundary PASS')
 
 
 if __name__ == '__main__':

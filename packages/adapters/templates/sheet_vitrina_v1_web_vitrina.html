@@ -3901,6 +3901,48 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .card-rating-value {
+      display: inline-flex;
+      align-items: center;
+      column-gap: 3px;
+      vertical-align: middle;
+    }
+    .card-rating-value [data-rating-trend] {
+      position: relative;
+      display: inline-grid;
+      place-items: center;
+      width: 7px;
+      height: 8px;
+      color: white;
+    }
+    .card-rating-value [data-rating-trend]:not([data-rating-trend="flat"])::before {
+      content: "";
+      width: 1px;
+      height: 7px;
+      border-radius: 1px;
+      background: currentColor;
+    }
+    .card-rating-value [data-rating-trend]:not([data-rating-trend="flat"])::after {
+      content: "";
+      position: absolute;
+      top: 1px;
+      left: 50%;
+      width: 4px;
+      height: 4px;
+      box-sizing: border-box;
+      border-top: 1px solid currentColor;
+      border-left: 1px solid currentColor;
+      transform: translateX(-50%) rotate(45deg);
+    }
+    .card-rating-value [data-rating-trend="down"] { transform: rotate(180deg); }
+    .card-rating-value [data-rating-trend="flat"]::after {
+      content: "";
+      width: 2px;
+      height: 2px;
+      border-radius: 50%;
+      background: rgb(255 255 255 / 55%);
+    }
+
     .cell-badge,
     .cell-row-kind {
       display: inline-flex;
@@ -17915,9 +17957,18 @@
       const metricKey = String(cellValue(row, "metric_key") || "");
       const metricExplanation = column.id === "metric_label" && metricKey === "ctr"
         ? webVitrinaMetricExplanation(metricKey) : "";
-      const title = metricExplanation
+      const trend = cellDate && cell.formatter_id === "rating"
+        && (metricKey === "card_rating" || metricKey === "avg_card_rating")
+        ? cardRatingTrend(row, cellDate, cell) : "";
+      let title = metricExplanation
         ? webVitrinaMetricCaption(metricKey, formatCellValue(cell, row)) + ". " + metricExplanation
         : formatCellTitle(column, row, cell);
+      let content = formatCellContent(column, row, cell);
+      if (trend) {
+        const label = {up: "Рейтинг вырос", down: "Рейтинг снизился", flat: "Рейтинг без изменений"}[trend];
+        title += " · " + label + " по сравнению с предыдущим днём";
+        content = '<span class="card-rating-value">' + content + '<span data-rating-trend="' + trend + '" aria-hidden="true"></span></span>';
+      }
       const ariaLabel = title || formatCellValue(cell, row);
       return (
         '<td class="' +
@@ -17945,9 +17996,23 @@
         '" aria-label="' +
         escapeHtml(ariaLabel) +
         '">' +
-        formatCellContent(column, row, cell) +
+        content +
         "</td>"
       );
+    }
+
+    function cardRatingTrend(row, day, cell) {
+      const previousDay = shiftIsoDate(day, -1);
+      const previous = row.values["date:" + previousDay];
+      const boundary = row.rating_predecessor;
+      const priorValue = previous
+        ? (previous.presentation_state === "unavailable" ? null : previous.value)
+        : (boundary && boundary.date === previousDay ? boundary.value : null);
+      const current = toComparableNumber(cell.value);
+      const prior = toComparableNumber(priorValue);
+      if (cell.presentation_state === "unavailable" || !(current > 0 && current <= 5 && prior > 0 && prior <= 5)) return "";
+      if (current === prior) return "flat";
+      return current > prior ? "up" : "down";
     }
 
     function skuMetricHighlightIndexForCell(column, row, cell) {
@@ -25028,7 +25093,21 @@
       const rowIndexes = Array.from(new Set(shownSlots.filter(function(slot) { return !slot.separator; }).map(function(slot) {
         return slot.rowIndex;
       })));
+      const dataDateIndexes = new Set(dateIndexes);
+      const hasRatingRows = rowIndexes.some(function(rowIndex) {
+        const row = state.windowV3.catalogRows[rowIndex];
+        const metricKey = cellValue(row, "metric_key");
+        return metricKey === "card_rating" || metricKey === "avg_card_rating";
+      });
+      if (hasRatingRows) {
+        dateIndexes.forEach(function(dateIndex) {
+          const day = state.windowV3.manifest.dates[dateIndex].date;
+          const previousIndex = dateIndexByIso.get(shiftIsoDate(day, -1));
+          if (typeof previousIndex === "number") dataDateIndexes.add(previousIndex);
+        });
+      }
       return {staticColumns: staticColumns, dateColumns: visibleDateColumns, dateIndexes: dateIndexes,
+        dataDateIndexes: Array.from(dataDateIndexes).sort(function(left, right) { return left - right; }),
         leftWidth: leftWidth, rightWidth: rightWidth, firstSlot: firstSlot, lastSlot: lastSlot,
         slots: shownSlots, rowIndexes: rowIndexes, totalSlots: slots.length};
     }
@@ -25130,8 +25209,9 @@
         Object.entries(row.values || {}).forEach(function(item) {
           values[item[0]] = windowV3StaticCell(item[1]);
         });
-        viewport.dateColumns.forEach(function(column, index) {
-          values[column.id] = windowV3CellForPaint(slot.rowIndex, viewport.dateIndexes[index]);
+        viewport.dataDateIndexes.forEach(function(dateIndex) {
+          const date = state.windowV3.manifest.dates[dateIndex].date;
+          values["date:" + date] = windowV3CellForPaint(slot.rowIndex, dateIndex);
         });
         const transient = Object.assign({}, row, {values: values});
         const parts = [buildDataRow(transient, viewport.staticColumns, offsets)];
@@ -25154,14 +25234,14 @@
       const windowState = state.windowV3;
       const viewport = windowV3Viewport();
       const key = viewport.firstSlot + ":" + viewport.lastSlot + ":" + viewport.dateIndexes.join(",")
-        + ":" + viewport.rowIndexes.join(",");
+        + ":" + viewport.rowIndexes.join(",") + ":" + viewport.dataDateIndexes.join(",");
       if (key !== windowState.visibleKey) {
         windowState.visibleKey = key;
         windowState.viewportGeneration += 1;
         if (windowState.viewportController) windowState.viewportController.abort();
         const permitted = new Set();
         viewport.rowIndexes.forEach(function(rowIndex) {
-          viewport.dateIndexes.forEach(function(dateIndex) {
+          viewport.dataDateIndexes.forEach(function(dateIndex) {
             permitted.add(windowV3CellKey(rowIndex, dateIndex));
           });
         });
@@ -25224,8 +25304,8 @@
       };
       let currentPair = [];
       try {
-        for (let offset = 0; offset < viewport.dateIndexes.length && current();) {
-          currentPair = viewport.dateIndexes.slice(offset, offset + 2);
+        for (let offset = 0; offset < viewport.dataDateIndexes.length && current();) {
+          currentPair = viewport.dataDateIndexes.slice(offset, offset + 2);
           let coveredDateCount = currentPair.length;
           let pending = viewport.rowIndexes.filter(function(rowIndex) {
             return currentPair.some(function(dateIndex) {

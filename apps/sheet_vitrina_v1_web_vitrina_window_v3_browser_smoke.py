@@ -99,6 +99,8 @@ def main() -> None:
         base_cells = [next((cell for key, cell in row["values"].items() if key.startswith("date:")), blank)
                       for row in original_rows]
         base_cells.append(blank)
+        rating_row_index = next(index for index, row in enumerate(original_rows)
+                                if row["values"]["metric_key"]["value"] == "avg_card_rating")
         filters = deepcopy(table["filter_surface"])
         filters["sort_options"].append({
             "value": "oldest_desc", "column_id": "date:" + dates[0], "direction": "desc", "label": "Старая дата"
@@ -130,6 +132,10 @@ def main() -> None:
         version_stale = {"enabled": False}
 
         def cell_for(row_index: int, date_index: int) -> dict:
+            if row_index == rating_row_index:
+                return dict(blank, value=4 + date_index / 1000, display_text="",
+                            cell_kind="number", formatter_id="rating",
+                            renderer_id="renderer:number:rating", presentation_state="", quality_state="exact")
             if row_index == len(rows) - 1:
                 if date_index != 364:
                     return blank
@@ -273,7 +279,7 @@ def main() -> None:
                   view.transferChunks.clear(); view.transferBytes = 0;
                   const dateIndex = 5;
                   const column = state.composition.table_surface.columns.find(item => item.id === 'date:' + view.manifest.dates[dateIndex].date);
-                  const viewport = {...view.lastViewport, dateColumns: [column], dateIndexes: [dateIndex],
+                  const viewport = {...view.lastViewport, dateColumns: [column], dateIndexes: [dateIndex], dataDateIndexes: [dateIndex],
                     rowIndexes: [0], slots: [{rowIndex: 0, separator: false}]};
                   await windowV3FillViewport(viewport, view.generation, view.viewportGeneration, new AbortController().signal);
                   const result = {requested: view.visibleCells.has('0:5'), extra: view.visibleCells.has('0:6')};
@@ -282,6 +288,39 @@ def main() -> None:
                 }""")
                 if extra_date != {"requested": True, "extra": False}:
                     raise AssertionError(f"extra adjacent chunk date escaped visible window: {extra_date}")
+                rating_dependency = page.evaluate("""async () => {
+                  const view = state.windowV3;
+                  if (view.viewportController) view.viewportController.abort();
+                  view.viewportGeneration += 1;
+                  view.visibleCells.clear(); view.visibleBytes = 0;
+                  view.transferChunks.clear(); view.transferBytes = 0;
+                  const previousSlots = view.displaySlots;
+                  const previousLeft = tableScrollNode.scrollLeft;
+                  const rowIndex = view.catalogRows.findIndex(row => cellValue(row, 'metric_key') === 'avg_card_rating');
+                  view.displaySlots = [{rowIndex, separator: false}];
+                  tableScrollNode.scrollLeft = 1200;
+                  view.visibleKey = '';
+                  renderWindowV3Viewport();
+                  const viewport = view.lastViewport;
+                  const firstDate = viewport.dateIndexes[0];
+                  const deadline = Date.now() + 30000;
+                  while (viewport.dataDateIndexes.some(index => view.visibleCells.get(rowIndex + ':' + index)?.status !== 'loaded')) {
+                    if (view.error || Date.now() > deadline) throw new Error(view.error || 'Rating dependencies did not load');
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                  }
+                  const previousDate = view.manifest.dates[firstDate - 1].date;
+                  const firstCell = document.querySelector('[data-table-body] td[data-row-id="' + view.catalogRows[rowIndex].row_id + '"][data-col-id="date:' + view.manifest.dates[firstDate].date + '"]');
+                  const result = {hiddenDependency: viewport.dataDateIndexes.includes(firstDate - 1),
+                    loaded: view.visibleCells.get(rowIndex + ':' + (firstDate - 1))?.status === 'loaded',
+                    hidden: !document.querySelector('[data-table-body] td[data-col-id="date:' + previousDate + '"]'),
+                    trend: firstCell?.querySelector('[data-rating-trend]')?.dataset.ratingTrend};
+                  view.displaySlots = previousSlots;
+                  tableScrollNode.scrollLeft = previousLeft;
+                  view.visibleKey = ''; scheduleWindowV3Viewport();
+                  return result;
+                }""")
+                if rating_dependency != {"hiddenDependency": True, "loaded": True, "hidden": True, "trend": "up"}:
+                    raise AssertionError(f"rating predecessor outside painted columns: {rating_dependency}")
                 page.wait_for_function("() => document.querySelectorAll('[data-table-head] th[data-col-id^=\"date:\"]').length > 4", timeout=30000)
                 gap_v3 = page.evaluate("""() => {
                   state.history.availableDateSet.delete('2026-04-10');
