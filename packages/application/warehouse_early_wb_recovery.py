@@ -49,7 +49,7 @@ from packages.application.warehouse_historical_recovery import (
     _apply_ready_updates,
     _before_image,
     _connect,
-    _configured_nm_ids as _active_configured_nm_ids,
+    _published_catalog_dates,
     _fingerprint,
     _set_ready_cell,
     _set_ready_presentation,
@@ -105,7 +105,17 @@ def build_early_wb_recovery_plan(
             ).fetchall()
         ]
         _validate_daily_rows(rows)
-        configured_nm_ids = _configured_nm_ids(conn)
+        snapshots = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM sheet_vitrina_v1_ready_snapshots "
+                "ORDER BY bundle_version,as_of_date"
+            ).fetchall()
+        ]
+        published = _published_catalog_dates(snapshots, DATES)
+        if set(published) != set(DATES) or any(len(ids) != EXPECTED_CONFIGURED_SKU_COUNT for ids in published.values()):
+            raise WarehouseEarlyWbRecoveryError("unknown historical warehouse publication scope")
+        configured_nm_ids = set.intersection(*published.values())
         source_nm_ids = sorted({int(row["nm_id"]) for row in rows})
         configured_source_nm_ids = sorted(set(source_nm_ids) & configured_nm_ids)
         if len(configured_source_nm_ids) != EXPECTED_CONFIGURED_SKU_COUNT:
@@ -138,13 +148,6 @@ def build_early_wb_recovery_plan(
             rows,
             source_digest=source_digest,
         )
-        snapshots = [
-            dict(row)
-            for row in conn.execute(
-                "SELECT * FROM sheet_vitrina_v1_ready_snapshots "
-                "ORDER BY bundle_version,as_of_date"
-            ).fetchall()
-        ]
         ready_updates = _ready_updates(
             conn,
             snapshots=snapshots,
@@ -966,10 +969,6 @@ def _batch_a_prerequisite(
         "operation_id": str(operation["operation_id"]),
         "lifecycle": str(operation["lifecycle"]),
     }
-
-
-def _configured_nm_ids(conn: sqlite3.Connection) -> set[int]:
-    return _active_configured_nm_ids(conn)
 
 
 def _non_target_digest(conn: sqlite3.Connection) -> str:

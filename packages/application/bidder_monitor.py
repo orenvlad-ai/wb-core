@@ -11,6 +11,7 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
+from packages.application.sku_catalog import unified_readers
 from packages.adapters.bidder_catalog import CLEAN, LEGACY_CARD, daily
 from packages.adapters.bidder_weights import load_weights
 from packages.contracts.wb_regional_supply import DISTRICT_LABELS_RU, DISTRICT_SHORT_LABELS_RU
@@ -116,6 +117,8 @@ class MonitorStore:
     def sku_options(self):
         day = last_closed_day()
         catalog = self.catalog(day)
+        if unified_readers() and not (catalog or {}).get("catalog_version"):
+            return {"skus": [], "catalog_version": None, "note": "Версия справочника за выбранный день ещё не подтверждена"}
         if catalog is None:
             legacy = load_weights(self.root, day)[0]
             available = any(legacy.get("clusters", {}).values())
@@ -135,9 +138,9 @@ class MonitorStore:
                 reason = "Нет показов по доступным ключам за период"
             options.append(dict(nm=row["nm"], name=row["name"], category=row["category"],
                                 available=available, reason=reason))
-        return {"skus": options, "note": ""}
+        return {"skus": options, "note": "", "catalog_version": catalog.get("catalog_version")}
 
-    def submit(self, run_id, owner, selected, coverage, skus=(CLEAN,)):
+    def submit(self, run_id, owner, selected, coverage, skus=(CLEAN,), catalog_version=None):
         if skus == (CLEAN,):
             skus = [CLEAN]
         if (not isinstance(skus, list) or not skus or any(type(nm) is not int or nm <= 0 for nm in skus)
@@ -154,6 +157,7 @@ class MonitorStore:
             if before:
                 saved = json.loads(before["settings"])
                 if (before["owner"] != owner or saved["coverage"] != coverage
+                        or saved.get("catalog_version") != catalog_version
                         or set(saved.get("skus", [CLEAN])) != set(skus)
                         or {p["key"] for p in saved["pickups"]} != set(selected)):
                     raise BidderError("Этот номер запуска уже использован с другими параметрами", 409)
@@ -166,6 +170,9 @@ class MonitorStore:
             snapshot = self.catalog(day)
             wanted_skus = set(skus)
             prepared = None
+            if unified_readers() or catalog_version is not None:
+                if not catalog_version or not snapshot or snapshot.get("catalog_version") != catalog_version:
+                    raise BidderError("Справочник изменился. Обновите список карточек", 409)
             if snapshot is None:
                 if wanted_skus != {CLEAN}:
                     raise BidderError("Для этих карточек ещё нет снимка за период")
@@ -174,7 +181,8 @@ class MonitorStore:
                 if len(rows) != len(skus) or not all(any(r.get("clusters", {}).values()) for r in rows):
                     raise BidderError("Для выбранных карточек недоступны веса поиска")
                 prepared = encoded(plan(rows, coverage))
-            settings = encoded({"pickups": points, "coverage": coverage, "skus": sorted(skus)})
+            settings = encoded({"pickups": points, "coverage": coverage, "skus": sorted(skus),
+                                **({"catalog_version": catalog_version} if catalog_version else {})})
             if not self.online(db):
                 raise BidderError("Исполнитель Bidder не подключён", 503)
             if db.execute("SELECT 1 FROM runs WHERE state IN ('queued','running')").fetchone():
