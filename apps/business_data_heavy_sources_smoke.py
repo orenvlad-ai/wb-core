@@ -317,7 +317,7 @@ class HeavySourcesTests(unittest.TestCase):
         self.assertEqual(daily.build_daily_payload()['days'][-1]['metrics']['cogs'], '300.0000')
         supplier = SupplierShipmentsBlock.__new__(SupplierShipmentsBlock)
         supplier.runtime = runtime; supplier.timestamp_factory = lambda: '2026-09-29T09:01:00Z'
-        supplier.create_sku_group({'group_key':'clear','label':'Clean'})
+        supplier.create_sku_group({'group_key':'clear','label':'Clear fixture'})
         supplier._validate_nomenclature_group = lambda *_, **kw: None
         supplier._validate_nomenclature_unique = lambda *_, **kw: None
         supplier._sync_nomenclature_barcode_item = lambda item, **kw: (item, {})

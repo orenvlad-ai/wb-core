@@ -302,13 +302,42 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
         return super()._aggregate_own_product_capital_confirmed_share(slot) if self._complete_share_inputs(OWN_PRODUCT_CAPITAL_STAGES, slot, "confirmed_qty") else None
 
 
+def published_group_membership(*, catalog_scopes, groups, config, dates):
+    """Use a publication's exact group roster; unknown history stays unknown."""
+    from packages.application.vitrina_catalog import catalog_read_mode
+    proof = catalog_scopes or {}
+    require_published = catalog_read_mode() == 'unified'
+    by_date = {}
+    known_groups = {group['group_key']: dict(group) for group in groups}
+    for day in dates:
+        mode = proof.get('mode_by_date', {}).get(day, proof.get('mode'))
+        if mode != 'unified' and not require_published:
+            by_date[day] = list(config)
+            continue
+        roster = proof.get('group_membership_by_date', {}).get(day)
+        if not isinstance(roster, dict):
+            by_date[day] = None
+            continue
+        for group in proof.get('groups_by_date', {}).get(day, []):
+            known_groups.setdefault(group['group_key'], dict(group))
+        # All WB identities remain catalogued. If a proof refers to an identity
+        # absent from that catalog, do not silently publish a smaller group.
+        if not set(roster) <= {str(item.nm_id) for item in config}:
+            by_date[day] = None
+            continue
+        by_date[day] = [replace(item, group=roster[str(item.nm_id)]) for item in config if str(item.nm_id) in roster]
+    ordered = sorted(known_groups.values(), key=lambda group: (group.get('display_order', 0), group['group_key']))
+    return ordered, by_date
+
+
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                        runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None,
-                       rating_results=None):
+                       rating_results=None, catalog_scopes=None):
     totals = [row for row in rows if row.scope_kind == 'TOTAL']
     # Replace any pre-existing legacy GROUP projections with this single path.
     result = [row for row in rows if row.scope_kind != 'GROUP']
-    members = {g['group_key']: [x for x in config if x.group == g['group_key']] for g in groups}
+    groups, published_members = published_group_membership(
+        catalog_scopes=catalog_scopes, groups=groups, config=config, dates=dates)
     conn = borrowed_operational_connection(runtime.db_path)
     if conn is None:
         raise ValueError('group_blocks_requires_pinned_context')
@@ -334,23 +363,46 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
         nm_ids=[x.nm_id for x in config], require_mature_capture=True)
     for group in groups:
         key = group['group_key']
-        selected = members[key]
-        if not selected:
-            continue  # Empty registry groups are declared in metadata, not zero rows.
-        selected_ids = {x.nm_id for x in selected}
-        group_rows = [r for r in rows if r.scope_kind == 'SKU' and r.nm_id in selected_ids]
-        lookups = {day: SimpleNamespace(column_date=day, our_wb_cost_lookup={},
-            own_product_capital_lookup=own[day], fin_storage_fee_total=None,
-            order_price_lookup=accepted_order_price_lookup(group_rows, selected, day)) for day in dates}
-        evaluator = AcceptedGroupEvaluator(rows=group_rows, cost_basis=cost_basis, enabled_config=selected,
-            metrics_by_key=metrics, formulas_by_id=formulas,
-            live_sources=TemporalLiveSources([], [SimpleNamespace(**s) for s in source_statuses], lookups, {}),
-            proxy_parameters_resolver=parameters3, proxy_v4_parameters_resolver=parameters4)
+        members_by_day = {day: ([item for item in members if item.group == key] if members is not None else None)
+                          for day, members in published_members.items()}
+        if not any(members for members in members_by_day.values()) and all(members is not None for members in members_by_day.values()):
+            continue
+        base_evaluators = {}
+        def evaluator_for(selected, group_rows):
+            lookups = {day: SimpleNamespace(column_date=day, our_wb_cost_lookup={},
+                own_product_capital_lookup=own[day], fin_storage_fee_total=None,
+                order_price_lookup=accepted_order_price_lookup(group_rows, selected, day)) for day in dates}
+            return AcceptedGroupEvaluator(rows=group_rows, cost_basis=cost_basis, enabled_config=selected,
+                metrics_by_key=metrics, formulas_by_id=formulas,
+                live_sources=TemporalLiveSources([], [SimpleNamespace(**s) for s in source_statuses], lookups, {}),
+                proxy_parameters_resolver=parameters3, proxy_v4_parameters_resolver=parameters4)
+        working_evaluators = {}
         for total in totals:
             metric = total.metric_key
             values, presentation = {}, {}
             for day in dates:
-                if metric == RATING_TOTAL and day in (rating_results or {}):
+                unknown_group_scope = members_by_day[day] is None
+                selected = members_by_day[day] or []
+                selected_ids = {item.nm_id for item in selected}
+                group_rows = [row for row in rows if row.scope_kind == 'SKU' and row.nm_id in selected_ids]
+                if day not in base_evaluators:
+                    base_evaluators[day] = evaluator_for(selected, group_rows)
+                evaluator = base_evaluators[day]
+                from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
+                unknown_working_scope = False
+                if ((catalog_scopes or {}).get('mode_by_date', {}).get(day, (catalog_scopes or {}).get('mode')) == 'unified'
+                        and metric in WORKING_FUNNEL_METRICS):
+                    roster = catalog_scopes.get('working_nm_ids_by_date', {}).get(day)
+                    unknown_working_scope = (roster is None or bool(catalog_scopes.get('unknown_assortment_nm_ids_by_date', {}).get(day)))
+                    if not unknown_working_scope:
+                        if day not in working_evaluators:
+                            working = [item for item in selected if item.nm_id in set(roster)]
+                            working_evaluators[day] = AcceptedGroupEvaluator(rows=group_rows, cost_basis=cost_basis,
+                                enabled_config=working, metrics_by_key=metrics, formulas_by_id=formulas,
+                                live_sources=base_evaluators[day].live_sources,
+                                proxy_parameters_resolver=parameters3, proxy_v4_parameters_resolver=parameters4)
+                        evaluator = working_evaluators[day]
+                if not unknown_group_scope and metric == RATING_TOTAL and day in (rating_results or {}):
                     from packages.application.rating_star_history import rating_presentation
                     proof = rating_results[day].get(key)
                     value, details = proof if proof is not None else rating_presentation(day, "", None)
@@ -361,7 +413,11 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                 operand_key = metric.removeprefix('total_')
                 operands = [r for r in group_rows if r.metric_key == operand_key]
                 numeric_operands = [accepted_number(r, day) for r in operands]
-                if metric in UNALLOCATED_METRICS:
+                if unknown_group_scope:
+                    value, reason = None, 'Состав группы в принятой публикации на дату не подтверждён.'
+                elif unknown_working_scope:
+                    value, reason = None, 'Исторический состав рабочего ассортимента требует сверки.'
+                elif metric in UNALLOCATED_METRICS:
                     value, reason = None, 'Нет подтверждённого распределения по группам.'
                 elif metric == BUYOUT_PERCENT_METRIC_KEY:
                     pairs = [buyout.get(x.nm_id, {}).get(day) for x in selected]
@@ -387,7 +443,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     evaluator.visited_operands.clear()
                     value = evaluator.resolve_total(metric, day)
                     operands = [evaluator.accepted[k] for k in evaluator.visited_operands if k in evaluator.accepted]
-                    reason = CTR_REASON if metric == 'ctr' else 'Нативный итог по текущему составу группы и окончательным дневным SKU-операндам.'
+                    reason = CTR_REASON if metric == 'ctr' else 'Нативный итог по составу группы в принятой публикации и окончательным дневным SKU-операндам.'
                     evidence_key = PROXY_TOTALS[metric][0] if metric in PROXY_TOTALS else 'cost' if metric == 'total_our_wb_unit_cost_rub' else 'confirmed_cost' if metric == 'total_our_wb_cost_confirmed_share_pct' else 'ctr' if metric == 'ctr' else None
                     evidence = evaluator.aggregation_evidence.get((day, evidence_key), {})
                     if evidence.get('missing_nm_ids'):
@@ -405,7 +461,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     missing_members.update(nm for nm, key in evaluator.visited_operands if (nm, key) not in evaluator.accepted)
                 missing_members.update(r.nm_id for r in operands if accepted_number(r, day) is None)
                 missing_members.update(r.nm_id for r in operands if input_incomplete(r.presentation_by_date.get(day, {})))
-                unknown_scope = any(p.get('completeness_state') == 'unknown_scope'
+                unknown_scope = unknown_group_scope or unknown_working_scope or any(p.get('completeness_state') == 'unknown_scope'
                     or ('missing_sku_count' in p and p['missing_sku_count'] is None) for p in affected)
                 partial = bool(missing_members) or partial_ads or unknown_scope
                 preliminary = any(p.get('state') == 'unconfirmed' or p.get('quality_state') in {'preliminary', 'management_estimate'} for p in affected)
@@ -426,7 +482,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     'completeness_state': 'unknown_scope' if unknown_scope else 'partial' if partial else 'complete',
                     'missing_sku_count': None if unknown_scope else len(missing_members),
                     'reason': reason, 'quality_reason': reason,
-                    'group_key': key, 'aggregation_evidence': aggregation, 'calculation_scope': [f'SKU:{x.nm_id}' for x in selected]}
+                    'group_key': key, 'aggregation_evidence': aggregation, 'calculation_scope': [f'SKU:{x.nm_id}' for x in evaluator.enabled_config]}
             result.append(replace(total, row_id=f'GROUP:{key}|{metric}', scope_kind='GROUP',
                 scope_key=f'GROUP:{key}', scope_label=group['label'], group=key, nm_id=None,
                 row_order=len(result)+1, metric_label=CTR_LABEL if metric == 'ctr' else total.metric_label,

@@ -294,6 +294,10 @@ class ClosedBacklog:
         enabled = (live.reporting_config(self.runtime.db_path, current.config_v2)[0]
             if live.current_business_date_iso(now) >= EFFECTIVE_DATE
             else sorted((v for v in current.config_v2 if v.enabled), key=lambda v: v.display_order))
+        # Backlog keeps the legacy admitted IDs until family policy approval.
+        # Record the catalogue used by this attempt without rewriting accepted
+        # source anchors or the immutable catalogue metadata in old ready rows.
+        from packages.application.cycle_catalog_scopes import load_cycle_scopes
         value = self.status()
         if value is None or all(item['state'] == 'acknowledged' for item in value['dates'].values()):
             selected = {} if retained_only else self._due()
@@ -317,6 +321,9 @@ class ClosedBacklog:
             if not selected:
                 return value
             self._write(value)  # Demand precedes any source capture.
+        cycle_catalog = load_cycle_scopes(self.runtime.db_path,
+            legacy_config=enabled, registry_config=current.config_v2, dates=list(value['dates']))
+        value["catalog_attempt"] = cycle_catalog.public()
         if not self._reconcile_publication_context(value, current, enabled):
             return deepcopy(value)
         for day, item in value['dates'].items():

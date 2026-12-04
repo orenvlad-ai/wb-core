@@ -18,6 +18,8 @@ CATALOG = "sheet_vitrina_v1_nomenclature_items"
 
 
 def _fingerprint(value: Any) -> str:
+    from packages.application.sku_catalog import source_revision_row
+    value = source_revision_row(value)
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 

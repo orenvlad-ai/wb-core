@@ -86,15 +86,21 @@ def _sheet(plan: SheetVitrinaV1Envelope, name: str) -> SheetVitrinaWriteTarget:
     return result
 
 
-def _enabled_nm_ids(runtime: RegistryUploadDbBackedRuntime) -> list[int]:
-    current = runtime.load_current_state()
-    result = sorted({int(item.nm_id) for item in current.config_v2 if item.enabled})
-    if len(result) != EXPECTED_SKU_COUNT:
-        raise ValueError(
-            "Finance daily recovery requires exact active SKU roster "
-            f"{EXPECTED_SKU_COUNT}, got {len(result)}"
-        )
-    return result
+def _published_nm_ids(plan: SheetVitrinaV1Envelope) -> list[int]:
+    # These bounded repairs may only touch the originally published Finance cells.
+    by_metric = {metric: set() for metric in SKU_METRICS}
+    for row in _sheet(plan, DATA_SHEET_NAME).rows:
+        key = str(row[1]) if len(row) > 1 else ""
+        identity, separator, metric = key.partition("|")
+        if separator and metric in by_metric and identity.startswith("SKU:"):
+            nm = int(identity[4:])
+            if nm <= 0 or nm in by_metric[metric]:
+                raise ValueError(f"invalid or duplicate published Finance identity {key}")
+            by_metric[metric].add(nm)
+    result = by_metric[SKU_METRICS[0]]
+    if len(result) != EXPECTED_SKU_COUNT or any(ids != result for ids in by_metric.values()):
+        raise ValueError("incomplete historical Finance publication roster")
+    return sorted(result)
 
 
 def _source_result(
@@ -379,7 +385,13 @@ def build_finance_daily_recovery_plan(
     if len(exact_sha) != 40 or any(char not in "0123456789abcdef" for char in exact_sha):
         raise ValueError("Finance daily plan requires exact deployed SHA")
     timestamp = str(generated_at or _now())
-    nm_ids = _enabled_nm_ids(runtime)
+    record = runtime.load_sheet_vitrina_ready_snapshot_record_covering_date_any_bundle(
+        column_date=exact_date
+    )
+    before = record["plan"]
+    if not isinstance(before, SheetVitrinaV1Envelope):
+        raise ValueError("Finance daily ready snapshot record is invalid")
+    nm_ids = _published_nm_ids(before)
     source = _source_result(
         runtime,
         target_date=exact_date,
@@ -387,12 +399,6 @@ def build_finance_daily_recovery_plan(
         block=block,
     )
     expected = _expected_values(source, nm_ids=nm_ids)
-    record = runtime.load_sheet_vitrina_ready_snapshot_record_covering_date_any_bundle(
-        column_date=exact_date
-    )
-    before = record["plan"]
-    if not isinstance(before, SheetVitrinaV1Envelope):
-        raise ValueError("Finance daily ready snapshot record is invalid")
     before_manifest = _target_manifest(
         before, target_date=exact_date, expected_values=expected
     )

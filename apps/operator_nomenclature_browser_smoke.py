@@ -22,6 +22,7 @@ def run():
         entry=RegistryUploadHttpEntrypoint(runtime_dir=runtime.runtime_dir,runtime=runtime,
             activated_at_factory=lambda:'2026-10-08T09:00:00Z')
         entry.supplier_shipments_block.barcode_source=FakeBarcodeSource()
+        entry.supplier_shipments_block._ensure_sku_groups_ready()  # Explicit synthetic fixture bootstrap.
         config=RegistryUploadHttpEntrypointConfig(host='127.0.0.1',port=_reserve_free_port(),upload_path=DEFAULT_UPLOAD_PATH,
             sheet_plan_path=DEFAULT_SHEET_PLAN_PATH,sheet_refresh_path='/v1/sheet-vitrina-v1/refresh',sheet_status_path=DEFAULT_SHEET_STATUS_PATH,
             sheet_operator_ui_path=DEFAULT_SHEET_OPERATOR_UI_PATH,runtime_dir=runtime.runtime_dir)
@@ -83,7 +84,8 @@ def scenario(browser,base,entry):
     page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")
     page.wait_for_function("document.querySelector('#nomenclatureMessage').textContent.indexOf('Читаем')<0")
     page.wait_for_function("document.querySelector('#skuGroupsMessage').textContent.indexOf('Читаем')<0")
-    page.click('#addItemButton');row=page.locator('#nomenclatureRows tr[data-item-id=""]').first
+    page.click('#addItemButton');row=page.locator('#skuCardBody tr[data-item-id=""]').first
+    row.locator('[data-field="product_type"]').select_option("clean")
     row.locator('[data-field="is_active"]').uncheck()
     row.locator('[data-field="nomenclature_name"]').fill('Synthetic iPhone 16')
     row.locator('[data-field="nm_id"]').fill('101')
@@ -106,12 +108,15 @@ def scenario(browser,base,entry):
     close_acceptance(page,identity,writes)
     # Foreign receipt with right ID may not produce green; exact read only.
     control['lose']=False;control['foreign']=True
-    row=page.locator('#nomenclatureRows tr[data-item-id]').first
+    page.locator("#nomenclatureRows [data-card-item]").first.click()
+    row=page.locator("#skuCardBody tr[data-item-id]").first
     row.locator('[data-field="purchase_price_yuan"]').fill('0.00002');row.locator('[data-save-item]').click()
     page.wait_for_function("document.querySelector('#nomenclatureMessage').textContent.includes('Подтверждение ещё не получено')")
     page.wait_for_load_state('networkidle')
     assert page.locator('#nomenclatureAcceptance .ff-operation-receipt').count()==0
     second=writes[-1];assert len(writes)==2 and reads[-1]==second
+    page.locator('#nomenclatureRows [data-card-item]').first.click()
+    row=page.locator('#skuCardBody tr')
     row.locator('[data-save-item]').click();page.wait_for_timeout(100)
     assert len(writes)==2
     # Close/reload and unknown GET must retain same identity and forbid mutation.
@@ -119,9 +124,10 @@ def scenario(browser,base,entry):
     page.wait_for_load_state('networkidle')
     assert len(writes)==2 and reads[-1]==second
     expect(page.locator('dialog.ff-operation-popup[open]')).to_have_count(0)
-    page.click('#addItemButton');page.locator('#nomenclatureRows tr[data-item-id=""]').first.locator('[data-save-item]').click()
+    page.click('#addItemButton');page.locator('#skuCardBody tr[data-item-id=""]').first.locator('[data-save-item]').click()
     assert len(writes)==2
     control['unknown']=False;control['foreign']=False
+    if page.locator('#skuCardDialog[open]').count():page.locator('#skuCardClose').click()
     page.get_by_role('button',name='Проверить сохранение',exact=True).click()
     page.wait_for_selector('#nomenclatureAcceptance .ff-operation-receipt')
     page.wait_for_load_state('networkidle')
@@ -132,7 +138,8 @@ def scenario(browser,base,entry):
     page.wait_for_function("document.querySelector('#nomenclatureMessage').textContent.indexOf('Читаем')<0")
     current=entry.runtime.list_nomenclature_items()[0]
     entry.handle_nomenclature_patch_request(current['item_id'],{'comment':'concurrent edit'},actor='local_operator')
-    row=page.locator('#nomenclatureRows tr[data-item-id="'+current['item_id']+'"]')
+    page.locator('[data-card-item="'+current['item_id']+'"]').click()
+    row=page.locator("#skuCardBody tr")
     row.locator('[data-field="purchase_price_yuan"]').fill('0.00003');row.locator('[data-save-item]').click()
     # The prior dialog is already dismissed; wait for this request's native
     # rejection, not that old hidden state, before checking its no-write proof.
@@ -238,7 +245,8 @@ def two_tabs_scenario(browser,base,entry):
         page.wait_for_function("document.querySelector('#nomenclatureMessage').textContent.indexOf('Читаем')<0")
         page.wait_for_function("document.querySelector('#skuGroupsMessage').textContent.indexOf('Читаем')<0")
     def fill(page,nm,price='1'):
-        page.click('#addItemButton');row=page.locator('#nomenclatureRows tr[data-item-id=""]').first
+        page.click('#addItemButton');row=page.locator('#skuCardBody tr[data-item-id=""]').first
+        row.locator('[data-field="product_type"]').select_option("clean")
         row.locator('[data-field="is_active"]').uncheck()
         row.locator('[data-field="nomenclature_name"]').fill('Synthetic two tabs '+str(nm))
         row.locator('[data-field="nm_id"]').fill(str(nm))
@@ -284,7 +292,8 @@ def two_tabs_scenario(browser,base,entry):
     # is an explicit new identity, without replaying any accepted command.
     current=next(item for item in entry.runtime.list_nomenclature_items() if item['nm_id']==202)
     entry.handle_nomenclature_patch_request(current['item_id'],{'comment':'concurrent native edit'},actor='local_operator')
-    row=b.locator('#nomenclatureRows tr[data-item-id="'+current['item_id']+'"]')
+    b.locator('[data-card-item="'+current['item_id']+'"]').click()
+    row=b.locator("#skuCardBody tr")
     row.locator('[data-field="purchase_price_yuan"]').fill('2');row.locator('[data-save-item]').click()
     b.wait_for_function("document.querySelector('#nomenclatureMessage').classList.contains('error')")
     b.wait_for_load_state('networkidle');rejected=writes[-1]
@@ -292,7 +301,8 @@ def two_tabs_scenario(browser,base,entry):
     assert len(entry.runtime.list_nomenclature_items())==baseline+2
     loaded(b);b.wait_for_selector('#nomenclatureAcceptance .ff-operation-receipt')
     close_acceptance(b,second,writes)
-    row=b.locator('#nomenclatureRows tr[data-item-id="'+current['item_id']+'"]')
+    b.locator('[data-card-item="'+current['item_id']+'"]').click()
+    row=b.locator("#skuCardBody tr")
     row.locator('[data-field="purchase_price_yuan"]').fill('2');row.locator('[data-save-item]').click()
     b.wait_for_function("document.querySelector('#nomenclatureMessage').classList.contains('success')")
     b.wait_for_load_state('networkidle');third=writes[-1]

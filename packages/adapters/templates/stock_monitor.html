@@ -135,7 +135,7 @@
       (Array.isArray(metric.details)?metric.details:[]).forEach(function(item){lines.push('Кампания '+item.advert_id+' · '+({search:'Поиск',recommendations:'Рекомендации',combined:'Поиск и рекомендации'}[item.placement] || item.placement || 'Площадка не указана')+' · '+marketNumber(typeof item.bid==='number'?item.bid:null,column.key)+' ₽');});
       return lines.join('\n');
     }
-    function categoryLabel(row){const raw=String(row.category || '');return ({'no frame clean':'NF Clean','no frame matte':'NF Mate','no frame anti-spy':'NF Anti-Spy'}[raw.trim().replace(/\s+/g,' ').toLowerCase()] || raw);}
+    function categoryLabel(row){return String(row.category || 'Без группы');}
     function widthFor(key){return state.widths[key];}
     function resizeHandle(key,index){const label=key==='day'?'всех дат':columns.find(function(c){return c.key===key;}).label;return '<button type="button" class="sm-resize" data-sm-resize="'+key+'"'+(index!=null?' data-sm-resize-index="'+index+'"':'')+' role="separator" aria-orientation="vertical" aria-label="Ширина '+escape(label)+'" aria-valuemin="'+widthLimits[key][0]+'" aria-valuemax="'+widthLimits[key][1]+'" aria-valuenow="'+widthFor(key)+'" title="Изменить ширину: перетащите или нажмите ← / →"></button>'; }
     function updateSkuChecks(){let selected=0;root.querySelectorAll('[data-sm-sku]').forEach(function(node){node.checked=!state.hiddenSkus.has(node.dataset.smSku);if(node.checked)selected++;});root.querySelectorAll('[data-sm-sku-category]').forEach(function(node){const rows=state.skuGroups[Number(node.dataset.smSkuCategory)].rows;const count=rows.filter(function(row){return !state.hiddenSkus.has(String(row.nm_id));}).length;node.checked=count===rows.length;node.indeterminate=count>0&&count<rows.length;});root.querySelector('[data-sm-sku-summary]').textContent='SKU ('+selected+'/'+(state.data.rows || []).length+')';}
@@ -144,7 +144,7 @@
       const focusedSku=active&&active.dataset.smSku;
       const focusedCategory=active&&active.hasAttribute('data-sm-sku-category')&&state.skuGroups[Number(active.dataset.smSkuCategory)]?.name;
       const groups=new Map();(state.data.rows || []).forEach(function(row){const category=categoryLabel(row) || 'Без категории';if(!groups.has(category))groups.set(category,[]);groups.get(category).push(row);});
-      state.skuGroups=Array.from(groups,function(entry){return {name:entry[0],rows:entry[1].sort(function(a,b){return String(a.name || '').localeCompare(String(b.name || ''),'ru') || String(a.nm_id).localeCompare(String(b.nm_id),'ru',{numeric:true});})};}).sort(function(a,b){return a.name.localeCompare(b.name,'ru');});
+      state.skuGroups=Array.from(groups,function(entry){return {name:entry[0],order:Math.min(...entry[1].map(function(row){return Number.isInteger(row.group_order)?row.group_order:Number.MAX_SAFE_INTEGER;})),rows:entry[1].sort(function(a,b){return String(a.name || '').localeCompare(String(b.name || ''),'ru') || String(a.nm_id).localeCompare(String(b.nm_id),'ru',{numeric:true});})};}).sort(function(a,b){return a.order-b.order;});
       const signature=JSON.stringify(state.skuGroups.map(function(group){return [group.name,group.rows.map(function(row){return [String(row.nm_id),row.name];})];}));
       if(signature===state.skuSignature){updateSkuChecks();return;}
       const top=list.scrollTop;state.skuSignature=signature;

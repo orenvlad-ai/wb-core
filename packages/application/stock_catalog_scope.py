@@ -37,12 +37,9 @@ def read_stock_catalog_scope(conn: sqlite3.Connection) -> dict[str, Any]:
         (NOMENCLATURE_TABLE,),
     ).fetchone() is None:
         raise StockCatalogScopeError("stock_nomenclature_unavailable")
-    cursor = conn.execute(
-        f"SELECT * FROM {NOMENCLATURE_TABLE} "
-        "WHERE (is_active=1 AND is_hidden=0) OR is_hidden=1 ORDER BY item_id"
-    )
-    columns = [column[0] for column in cursor.description]
-    items = [dict(zip(columns, row)) for row in cursor]
+    from packages.application.sku_catalog import read_catalog_snapshot
+    snapshot = read_catalog_snapshot(conn)
+    items = sorted(snapshot.select("stock"), key=lambda row: row["item_id"])
     identities = []
     invalid = []
     by_nm: dict[int, list[str]] = {}
@@ -64,7 +61,7 @@ def read_stock_catalog_scope(conn: sqlite3.Connection) -> dict[str, Any]:
         material, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
     ).encode()).hexdigest()
     return {
-        "policy": SCOPE_POLICY, "complete": bool(items) and not invalid and not duplicates,
+        "catalog_version": snapshot.version, "policy": SCOPE_POLICY, "complete": bool(items) and not invalid and not duplicates,
         "nm_ids": sorted(by_nm), "items": items, "identities": identities,
         "scope_digest": digest,
         "main_count": sum(not row["is_hidden"] for row in identities),

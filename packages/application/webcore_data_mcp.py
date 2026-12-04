@@ -16,6 +16,7 @@ import time
 from typing import Any, Iterable, Mapping
 from urllib.parse import quote
 
+from packages.application import sku_catalog
 from packages.application.webcore_ops_diagnostics import (
     OPS_TOOL_NAMES,
     WebCoreOpsDiagnostics,
@@ -607,8 +608,8 @@ class WebCoreDataMcpGateway:
         like = f"%{query}%"
         hits: list[dict[str, Any]] = []
         with self._connect() as conn:
-            if "sku" in normalized_types and _table_exists(conn, "registry_upload_config_v2"):
-                hits.extend(self._search_skus(conn, like, limit=10))
+            if "sku" in normalized_types and _table_exists(conn, sku_catalog.ITEMS):
+                hits.extend(self._search_skus(conn, query, limit=10))
             if "nomenclature" in normalized_types and _table_exists(conn, "sheet_vitrina_v1_nomenclature_items"):
                 hits.extend(self._search_nomenclature(conn, like, limit=10))
             if "shipment" in normalized_types and _table_exists(conn, "sheet_vitrina_v1_supplier_shipments"):
@@ -1168,7 +1169,8 @@ class WebCoreDataMcpGateway:
             )
             if not stock_metrics:
                 payload = _safe_json_loads(snapshot.get("plan_json"))
-                stock_metrics = _extract_named_metrics(payload, sku_or_nm_id, name_markers=("stock", "остат", "qty"))
+                stock_metrics = _extract_named_metrics(payload, self._metric_sku_selector(conn, sku_or_nm_id),
+                                                       name_markers=("stock", "остат", "qty"))
             return {
                 "status": "ok" if stock_metrics else "structured_stock_projection_unavailable",
                 "date": snapshot.get("as_of_date"),
@@ -1183,9 +1185,15 @@ class WebCoreDataMcpGateway:
     def get_sku_snapshot(self, *, sku_or_nm_id: str, date_value: str | None = None) -> dict[str, Any]:
         with self._connect() as conn:
             identity = self._sku_identity(conn, sku_or_nm_id)
+            if identity.get("status") == "ambiguous":
+                return {"status": "ambiguous", "sku_or_nm_id": sku_or_nm_id, "date": date_value,
+                        "snapshot_id": None, "refreshed_at": None, "identity": identity, "metrics": [],
+                        "missing_source_flags": ["sku_ambiguous"]}
             snapshot = self._ready_snapshot(conn, date_value)
             metrics: list[dict[str, Any]] = []
-            if snapshot is not None:
+            nm = (identity.get("nomenclature") or {}).get("nm_id")
+            if snapshot is not None and (nm or (not identity and sku_or_nm_id.isascii() and sku_or_nm_id.isdecimal())):
+                selector = str(nm or sku_or_nm_id)
                 target_date = date_value or str(snapshot.get("as_of_date") or "")
                 metrics, _, _ = self._metric_rows_for_range(
                     conn,
@@ -1193,11 +1201,11 @@ class WebCoreDataMcpGateway:
                     date_to=target_date,
                     metric_keys=set(),
                     metric_query=None,
-                    sku_or_nm_id=sku_or_nm_id,
+                    sku_or_nm_id=selector,
                     limit=80,
                 )
                 if not metrics:
-                    metrics = _extract_named_metrics(_safe_json_loads(snapshot.get("plan_json")), sku_or_nm_id, name_markers=())
+                    metrics = _extract_named_metrics(_safe_json_loads(snapshot.get("plan_json")), selector, name_markers=())
             return {
                 "status": "ok" if identity or metrics else "not_found",
                 "sku_or_nm_id": sku_or_nm_id,
@@ -2508,19 +2516,18 @@ class WebCoreDataMcpGateway:
         ).fetchone()
         return _row_dict(row) if row else {}
 
-    def _search_skus(self, conn: sqlite3.Connection, like: str, *, limit: int) -> list[dict[str, Any]]:
-        rows = conn.execute(
-            """
-            SELECT 'sku' AS object_type, c.nm_id AS id, c.display_name AS title, c.group_name,
-                   c.enabled, c.display_order
-            FROM registry_upload_config_v2 c
-            WHERE CAST(c.nm_id AS TEXT) LIKE ? OR c.display_name LIKE ? OR c.group_name LIKE ?
-            ORDER BY c.enabled DESC, c.display_order, c.nm_id
-            LIMIT ?
-            """,
-            (like, like, like, limit),
-        ).fetchall()
-        return [_row_dict(row) for row in rows]
+    def _search_skus(self, conn: sqlite3.Connection, query: str, *, limit: int) -> list[dict[str, Any]]:
+        snapshot = sku_catalog.read_catalog_snapshot(conn)
+        projected = {r["item_id"]: r for r in sku_catalog.sku_rows(snapshot)}
+        hits = []
+        term = query.strip().casefold()
+        for row in snapshot.items:
+            sku = projected.get(row["item_id"])
+            if sku and any(term in value for value in sku_catalog.identity_tokens(row) | {sku["group_name"].casefold()}):
+                hits.append({**sku, "object_type": "sku", "id": sku["nm_id"], "title": sku["display_name"]})
+                if len(hits) >= limit:
+                    break
+        return hits
 
     def _search_nomenclature(self, conn: sqlite3.Connection, like: str, *, limit: int) -> list[dict[str, Any]]:
         rows = conn.execute(
@@ -2781,35 +2788,34 @@ class WebCoreDataMcpGateway:
         return _row_dict(row) if row else None
 
     def _sku_identity(self, conn: sqlite3.Connection, sku_or_nm_id: str) -> dict[str, Any]:
-        identity: dict[str, Any] = {}
-        if _table_exists(conn, "registry_upload_config_v2"):
-            row = conn.execute(
-                """
-                SELECT nm_id, enabled, display_name, group_name, display_order
-                FROM registry_upload_config_v2
-                WHERE CAST(nm_id AS TEXT) = ? OR display_name = ?
-                ORDER BY enabled DESC
-                LIMIT 1
-                """,
-                (sku_or_nm_id, sku_or_nm_id),
-            ).fetchone()
-            if row:
-                identity["registry_config"] = _row_dict(row)
-        if _table_exists(conn, "sheet_vitrina_v1_nomenclature_items"):
-            row = conn.execute(
-                """
-                SELECT item_id, is_active, our_sku, nm_id, nomenclature_name, product_type,
-                       purchase_price_yuan, updated_at
-                FROM sheet_vitrina_v1_nomenclature_items
-                WHERE CAST(nm_id AS TEXT) = ? OR our_sku = ? OR item_id = ?
-                ORDER BY is_active DESC, updated_at DESC
-                LIMIT 1
-                """,
-                (sku_or_nm_id, sku_or_nm_id, sku_or_nm_id),
-            ).fetchone()
-            if row:
-                identity["nomenclature"] = _row_dict(row)
-        return identity
+        if not _table_exists(conn, sku_catalog.ITEMS):
+            return {}
+        snapshot = sku_catalog.read_catalog_snapshot(conn)
+        term = sku_or_nm_id.strip().casefold()
+        matches = [r for r in snapshot.items if term in sku_catalog.identity_tokens(r)]
+        if len(matches) > 1:
+            return {"status": "ambiguous", "item_ids": [r["item_id"] for r in matches],
+                    "catalog_version": snapshot.version}
+        if not matches:
+            return {}
+        fields = ("item_id", "is_active", "is_hidden", "our_sku", "nm_id", "nomenclature_name",
+                  "product_type", "purchase_price_yuan", "updated_at")
+        return {"nomenclature": {key: matches[0].get(key) for key in fields},
+                "catalog_version": snapshot.version}
+
+    def _metric_sku_selector(self, conn, selector):
+        if not selector:
+            return None
+        match = self._sku_identity(conn, selector)
+        if match.get("status") == "ambiguous":
+            raise WebCoreDataMcpError("Несколько карточек: " + ", ".join(match["item_ids"]), code="sku_ambiguous")
+        nm = (match.get("nomenclature") or {}).get("nm_id")
+        if nm:
+            return str(nm)
+        if not match and selector.isascii() and selector.isdecimal() and int(selector) > 0:
+            # A historical fact can predate its entry in nomenclature.
+            return str(int(selector))
+        raise WebCoreDataMcpError("Карточка отсутствует в справочнике", code="sku_not_found")
 
     def _metric_catalog(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
         if not _table_exists(conn, "registry_upload_metrics_v2"):
@@ -2831,22 +2837,16 @@ class WebCoreDataMcpGateway:
         return catalog
 
     def _sku_catalog(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-        if not _table_exists(conn, "registry_upload_config_v2"):
+        if not _table_exists(conn, sku_catalog.ITEMS):
             return {}
-        rows = conn.execute(
-            """
-            SELECT nm_id, enabled, display_name, group_name, display_order
-            FROM registry_upload_config_v2
-            ORDER BY enabled DESC, display_order, nm_id
-            """
-        ).fetchall()
-        catalog: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            item = _row_dict(row)
-            nm_id = str(item.get("nm_id") or "")
-            if nm_id and nm_id not in catalog:
-                catalog[nm_id] = item
-        return catalog
+        from collections import Counter
+        snapshot = sku_catalog.read_catalog_snapshot(conn)
+        counts = Counter(row.get("nm_id") for row in snapshot.items)
+        groups = {row["group_key"]: row["label"] for row in snapshot.groups}
+        # An unmatched or ambiguous label must not hide a published operation.
+        return {str(row["nm_id"]): {"display_name": row.get("nomenclature_name") or str(row["nm_id"]),
+                                    "group_name": groups.get(row.get("product_type"), row.get("product_type"))}
+                for row in snapshot.items if row.get("nm_id") and counts[row["nm_id"]] == 1}
 
     def _resolve_metric_selector(
         self,
@@ -2919,6 +2919,7 @@ class WebCoreDataMcpGateway:
         sku_or_nm_id: str | None,
         limit: int,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        sku_or_nm_id = self._metric_sku_selector(conn, sku_or_nm_id)
         metric_meta = self._metric_catalog(conn)
         sku_meta = self._sku_catalog(conn)
         source_snapshots: list[dict[str, Any]] = []
@@ -3551,7 +3552,7 @@ def _business_table_catalog() -> dict[str, dict[str, Any]]:
         "sheet_vitrina_v1_ready_snapshots": _table_spec("metrics", "Persisted ready snapshot envelopes.", ["snapshot_id"], ["as_of_date", "refreshed_at"], raw=["plan_json"]),
         "temporal_source_snapshots": _table_spec("freshness", "Temporal source snapshots.", ["source_key", "snapshot_date"], ["snapshot_date", "captured_at"], raw=["payload_json"]),
         "temporal_source_slot_snapshots": _table_spec("freshness", "Temporal source slot snapshots.", ["source_key", "snapshot_date", "snapshot_role"], ["snapshot_date", "captured_at"], raw=["payload_json"]),
-        "registry_upload_config_v2": _table_spec("sku", "Active registry SKU configuration.", ["nm_id"], [], order="display_order ASC, nm_id ASC"),
+        "registry_upload_config_v2": _table_spec("sku", "Historical uploaded configuration by bundle version. The current SKU catalog is sheet_vitrina_v1_nomenclature_items.", ["nm_id"], [], order="display_order ASC, nm_id ASC"),
         "registry_upload_metrics_v2": _table_spec("metrics", "Metric registry with Russian labels and calc references.", ["metric_key"], [], order="display_order ASC, metric_key ASC"),
         "registry_upload_formulas_v2": _table_spec("metrics", "Metric formula registry.", ["formula_id"], [], order="row_order ASC, formula_id ASC"),
         "sheet_vitrina_v1_wb_supplies": _table_spec("wb_supplies", "Cached WB FBW supplies rows.", ["supply_id"], ["supply_date", "fact_date", "updated_date", "synced_at"], raw=["normalized_row_json", "raw_detail_json", "raw_goods_json", "raw_package_json"], sensitive=["raw_list_hash", "raw_detail_hash", "raw_goods_hash", "raw_package_hash"]),
@@ -4785,18 +4786,18 @@ def _extract_named_metrics(value: Any, sku_or_nm_id: str | None, *, name_markers
             next_context = dict(context)
             for key in ("nm_id", "nmId", "sku", "sku_id", "object_id", "id"):
                 if key in node and node[key] not in (None, ""):
-                    next_context.setdefault("nm_id", str(node[key]))
-            if sku_or_nm_id and next_context.get("nm_id") not in {None, sku_or_nm_id}:
-                return
+                    next_context["nm_id"] = str(node[key])
+                    break
             metrics = node.get("metrics")
-            if isinstance(metrics, dict):
+            selected = not sku_or_nm_id or next_context.get("nm_id") == sku_or_nm_id
+            if selected and isinstance(metrics, dict):
                 for key, metric_value in metrics.items():
                     if _metric_name_matches(str(key), name_markers):
                         results.append({"metric_key": str(key), "value": metric_value, **next_context})
             for key, item in node.items():
-                if isinstance(item, (int, float)) and _metric_name_matches(str(key), name_markers):
+                if selected and isinstance(item, (int, float)) and _metric_name_matches(str(key), name_markers):
                     results.append({"metric_key": str(key), "value": item, **next_context})
-                elif isinstance(item, (dict, list)):
+                elif key != "metrics" and isinstance(item, (dict, list)):
                     visit(item, next_context)
         elif isinstance(node, list):
             for item in node[:500]:
@@ -4816,16 +4817,16 @@ def _extract_metric_values(value: Any, metric_key: str, sku_or_nm_id: str | None
             next_context = dict(context)
             for key in ("nm_id", "nmId", "sku", "sku_id", "object_id", "id"):
                 if key in node and node[key] not in (None, ""):
-                    next_context.setdefault("nm_id", str(node[key]))
-            if sku_or_nm_id and next_context.get("nm_id") not in {None, sku_or_nm_id}:
-                return
+                    next_context["nm_id"] = str(node[key])
+                    break
             metrics = node.get("metrics")
-            if isinstance(metrics, dict) and metric_key in metrics:
+            selected = not sku_or_nm_id or next_context.get("nm_id") == sku_or_nm_id
+            if selected and isinstance(metrics, dict) and metric_key in metrics:
                 results.append({"metric_key": metric_key, "value": metrics[metric_key], **next_context})
-            if metric_key in node and isinstance(node[metric_key], (int, float)):
+            if selected and metric_key in node and isinstance(node[metric_key], (int, float)):
                 results.append({"metric_key": metric_key, "value": node[metric_key], **next_context})
-            for item in node.values():
-                if isinstance(item, (dict, list)):
+            for key, item in node.items():
+                if key != "metrics" and isinstance(item, (dict, list)):
                     visit(item, next_context)
         elif isinstance(node, list):
             for item in node[:500]:
@@ -4887,7 +4888,7 @@ def _extract_ready_snapshot_metric_rows(
             row_sku = str(parsed.get("sku_or_nm_id") or "")
             if sku_or_nm_id and row_sku != str(sku_or_nm_id):
                 continue
-            row_sku_meta = sku_meta.get(row_sku) if row_sku else {}
+            row_sku_meta = sku_meta.get(row_sku, {})
             for date_idx, date_key in date_columns:
                 if date_from and date_key < date_from:
                     continue

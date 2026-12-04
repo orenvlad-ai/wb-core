@@ -8,6 +8,7 @@ import math
 from typing import Any, Mapping
 from uuid import uuid4
 
+from packages.application import sku_catalog
 from packages.adapters.sales_funnel_history_block import HttpBackedSalesFunnelHistorySource
 from packages.adapters.stocks_block import HttpBackedStocksSource
 from packages.application.demand_estimation import (
@@ -439,7 +440,8 @@ class FactoryOrderSupplyBlock:
 
     def calculate(self, settings_input: Mapping[str, Any]) -> FactoryOrderCalculationResult:
         settings = _parse_settings(settings_input)
-        active_skus = self._load_active_skus()
+        active_skus = (self._load_active_skus(settings.report_date_override or current_business_date_iso(self.now_factory()))
+                       if sku_catalog.unified_readers() else self._load_active_skus())
         if not active_skus:
             raise ValueError("current registry config_v2 does not contain enabled rows for расчёта")
 
@@ -764,7 +766,10 @@ class FactoryOrderSupplyBlock:
             filename,
         )
 
-    def _load_active_skus(self) -> list[tuple[int, str]]:
+    def _load_active_skus(self, day=None) -> list[tuple[int, str]]:
+        if sku_catalog.unified_readers():
+            day = day or current_business_date_iso(self.now_factory())
+            return [(r["nm_id"], r["display_name"]) for r in sku_catalog.load_sku_rows(self.runtime, "working", day)]
         current_state = self.runtime.load_current_state()
         enabled = sorted(
             [item for item in current_state.config_v2 if item.enabled],

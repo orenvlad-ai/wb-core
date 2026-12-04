@@ -3325,16 +3325,13 @@ class PartnerReportBlock:
         return [item.isoformat() for item in parsed]
 
     def _nomenclature_items(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        rows = conn.execute(
-            """SELECT nm_id,nomenclature_name,wb_title,vendor_code,barcode,is_active,is_hidden,
-                      created_at
-               FROM sheet_vitrina_v1_nomenclature_items
-               WHERE nm_id IS NOT NULL AND nm_id>0
-               ORDER BY is_active DESC,is_hidden ASC,created_at,nm_id"""
-        ).fetchall()
+        from packages.application.sku_catalog import read_catalog_snapshot
+        rows = read_catalog_snapshot(conn).select("full")
         by_nm: dict[str, dict[str, Any]] = {}
         for row in rows:
-            nm_id = str(row["nm_id"])
+            nm_id = str(row.get("nm_id") or "")
+            if not nm_id.isdigit() or int(nm_id) <= 0:
+                continue
             by_nm.setdefault(
                 nm_id,
                 {

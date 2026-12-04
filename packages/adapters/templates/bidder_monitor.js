@@ -9,6 +9,7 @@
         partial:'Частичный результат', interrupted:'Замер прерван', failed:'Замер завершён с ошибкой'};
       const basis = {search_impressions_with_known_position:'Показы с известной позицией',
         fullstats_search_direct_impressions:'Все поисковые показы'};
+      let catalogVersion = null;
       let catalog = [], chosenSkus = new Set(), points = [], selected = new Set(), run = null, online = false, submitting = false, touched = false;
       let timer, generation = 0, pending = null, verifyingId = null, restoredId = false;
       let optionsDirty=true, catalogReady=false, loadedAt=0;
@@ -84,7 +85,7 @@
           for (const id of ids) { if (checked) chosenSkus.add(id); else chosenSkus.delete(id); }
           skuOptions(focus); controls();
         }
-        for (const [name,cards] of [...groups].sort(([a],[b])=>a.localeCompare(b,'ru'))) {
+        for (const [name,cards] of groups) {
           const field = group(box,name), available = cards.filter(c=>c.available).map(c=>c.nm);
           const checked = available.filter(nm=>chosenSkus.has(nm)).length;
           const heading = checkbox(name, !!available.length && checked===available.length,
@@ -144,9 +145,11 @@
           const cell=body.insertRow().insertCell();cell.colSpan=columns;
           cell.textContent=busy()?'Готовим замер…':'Запустите замер для выбранных карточек и ПВЗ';return;
         }
-        const category=c=>c.category || (c.nm===210183919?'Clean':'Другое');
-        const name=c=>c.nm===210183919&&c.name==='Clean'?'iPhone 14':c.name;
-        const ordered=[...cards].sort((a,b)=>category(a).localeCompare(category(b),'ru') ||
+        const category=c=>c.category || 'Без группы';
+        const name=c=>c.name || String(c.nm);
+        const categoryRank=new Map();
+        catalog.forEach(c=>{if(!categoryRank.has(category(c)))categoryRank.set(category(c),categoryRank.size);});
+        const ordered=[...cards].sort((a,b)=>(categoryRank.get(category(a))??Number.MAX_SAFE_INTEGER)-(categoryRank.get(category(b))??Number.MAX_SAFE_INTEGER) ||
           name(a).localeCompare(name(b),'ru',{numeric:true}) || a.nm-b.nm);
         let previous;
         for (const c of ordered) {
@@ -250,14 +253,14 @@
             catalogReady=cards.status==='fulfilled';
             optionsDirty=!catalogReady || !points.length;
             if (catalogReady) {
-              catalog=cards.value.skus; loadedAt=Date.now();
+              catalog=cards.value.skus; catalogVersion=cards.value.catalog_version??null; loadedAt=Date.now();
               const available=catalog.filter(c=>c.available);
               chosenSkus=new Set(available.filter(c=>chosenSkus.has(c.nm)).map(c=>c.nm));
               if (!touched && run) {
                 const saved=new Set(run.settings.skus || [210183919]);
                 chosenSkus=new Set(available.filter(c=>saved.has(c.nm)).map(c=>c.nm));
               } else if (!touched && !chosenSkus.size) {
-                const first=available.find(c=>c.nm===210183919) || available[0];
+                const first=available[0];
                 if (first) chosenSkus.add(first.nm);
               }
               get('catalog-note').textContent=cards.value.note || '';
@@ -291,7 +294,7 @@
       }
       get('start').onclick = async () => {
         if (submitting || verifyingId || busy() || !get('coverage').checkValidity()) return;
-        const args={coverage:Number(get('coverage').value),pickups:[...selected].sort(),skus:[...chosenSkus].sort((a,b)=>a-b)};
+        const args={coverage:Number(get('coverage').value),pickups:[...selected].sort(),skus:[...chosenSkus].sort((a,b)=>a-b),...(catalogVersion?{catalog_version:catalogVersion}:{})};
         if (!pending || JSON.stringify(args)!==JSON.stringify(pending.args)) pending={args,id:crypto.randomUUID()};
         submitting=true; clearTimeout(timer); ++generation; controls();
         get('status').textContent='Запускаем замер…';

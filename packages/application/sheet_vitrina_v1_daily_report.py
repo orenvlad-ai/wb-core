@@ -177,9 +177,12 @@ class SheetVitrinaV1DailyReportBlock:
                 "reason": f"Ежедневный отчёт пока недоступен: {exc}",
             }
 
+        from packages.application.vitrina_catalog import catalog_read_mode, reporting_config
+        report_config = (reporting_config(self.runtime.db_path, current_state.config_v2)[0]
+                         if catalog_read_mode() == "unified" else current_state.config_v2)
         config_by_nm_id = {
             item.nm_id: item
-            for item in current_state.config_v2
+            for item in report_config
             if item.enabled
         }
         metric_labels = {

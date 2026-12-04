@@ -134,16 +134,27 @@ def evaluator_scope_presentation(*, rows, slots, evaluator, current_date):
         return sorted({dep for ref in refs for dep in dependencies(ref, visited | {key})})
     result = {}
     for slot in slots:
-        if slot.column_date != current_date:
+        if slot.column_date != current_date and getattr(evaluator, 'working_config_by_slot', None) is None:
             continue
         for row in rows:
             scope, key = row[1].split('|', 1)
+            if slot.column_date != current_date:
+                from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
+                if key not in WORKING_FUNNEL_METRICS:
+                    continue
             if not (scope == 'TOTAL' or scope.startswith('GROUP:')):
                 continue
             keys = dependencies(key)
             if not keys:
                 continue
-            members = evaluator.enabled_config if scope == 'TOTAL' else evaluator.grouped_config.get(scope[6:], [])
+            selected = (evaluator.config_for_metric(key, slot.slot_key)
+                        if hasattr(evaluator, 'config_for_metric') else evaluator.enabled_config)
+            if selected is None:
+                result.setdefault(row[1], {})[slot.column_date] = {
+                    'completeness_state': 'unknown_scope', 'missing_sku_count': None,
+                    'quality_reason': 'Состав рабочего ассортимента на дату требует сверки.'}
+                continue
+            members = selected if scope == 'TOTAL' else [item for item in selected if item.group == scope[6:]]
             applicable = ['SKU:' + str(item.nm_id) for item in members]
             missing = ['SKU:' + str(item.nm_id) for item in members
                        if any(evaluator.resolve_sku(k, item.nm_id, slot.slot_key) is None for k in keys)]

@@ -39,7 +39,7 @@ class Tests(unittest.TestCase):
 
     def test_empty_catalog_default_groups_are_readonly(self):
         self.assertEqual([], self.assert_reads_do_not_write()['items'])
-        self.assertTrue(self.block.list_sku_groups()['groups'])
+        self.assertEqual([], self.block.list_sku_groups()['groups'])
         self.assertEqual([], self.runtime.list_sku_groups(read_only=True))
 
     def test_legacy_models_display_without_backfill_or_source_drift(self):
@@ -54,16 +54,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(before['operator_source_revision'], view['operator_source_revision'])
         self.assertEqual([], self.runtime.list_nomenclature_items(read_only=True)[0]['compatible_model_keys'])
 
-    def test_config_seed_is_virtual_until_explicit_write(self):
-        from apps.registry_upload_db_backed_runtime_smoke import INPUT_BUNDLE_FIXTURE, ACTIVATED_AT
-        self.runtime.ingest_bundle_from_path(INPUT_BUNDLE_FIXTURE, activated_at=ACTIVATED_AT)
-        view = self.assert_reads_do_not_write()['items']
-        self.assertTrue(view)
-        self.assertEqual([], self.runtime.list_nomenclature_items(read_only=True))
-        first = view[0]
-        updated = self.block.update_nomenclature_item(first['item_id'], {'comment':'explicit edit'})
-        self.assertEqual('explicit edit', updated['item']['comment'])
-        self.assertEqual(len(view), len(self.runtime.list_nomenclature_items(read_only=True)))
+    def test_legacy_config_only_creates_items_on_explicit_bootstrap(self):
+        candidates = self.seed_config()
+        self.assertTrue(candidates)
+        self.block.bootstrap_nomenclature_from_config()
+        self.assertEqual({r["item_id"] for r in candidates},
+                         {r["item_id"] for r in self.assert_reads_do_not_write()["items"]})
+        self.block.bootstrap_nomenclature_from_config()
+        self.assertEqual(len(candidates), len(self.runtime.list_nomenclature_items(read_only=True)))
 
     def test_new_and_existing_wb_cards_fill_models_in_write_candidate(self):
         card = dict(nm_id=101, vendor_code='Clean iPhone 16 Pro', title='Glass', barcodes=[])
@@ -77,18 +75,18 @@ class Tests(unittest.TestCase):
     def seed_config(self):
         from apps.registry_upload_db_backed_runtime_smoke import INPUT_BUNDLE_FIXTURE, ACTIVATED_AT
         self.runtime.ingest_bundle_from_path(INPUT_BUNDLE_FIXTURE, activated_at=ACTIVATED_AT)
-        return self.assert_reads_do_not_write()['items']
+        self.assertEqual([], self.assert_reads_do_not_write()['items'])
+        return self.block._seed_nomenclature_candidates()
 
-    def test_create_preserves_entire_virtual_catalog_without_immediate_activation(self):
+    def test_manual_create_on_empty_catalog_does_not_import_config(self):
         before = self.seed_config()
         with patch('packages.application.nomenclature_activation_intents.drain_nomenclature_activation_intents',
                    side_effect=AssertionError('HTTP bootstrap ran heavy activation')):
             added = self.block.create_nomenclature_item(dict(nm_id=999999, is_active=False,
                 product_type='clean', nomenclature_name='Synthetic iPhone 16',
                 match_key='clean|synthetic-extra', barcode='4600000999999'))['item']
-        actual = self.runtime.list_nomenclature_items(read_only=True)
-        self.assertEqual({r['item_id'] for r in before} | {added['item_id']}, {r['item_id'] for r in actual})
-        self.assertEqual(len(before) + 1, len(actual))
+        self.assertTrue(before)
+        self.assertEqual([added["item_id"]], [r["item_id"] for r in self.runtime.list_nomenclature_items(read_only=True)])
 
     def test_single_barcode_http_bootstrap_callback_and_ordinary_activation(self):
         from apps.nomenclature_barcode_smoke import FakeBarcodeSource
@@ -97,6 +95,7 @@ class Tests(unittest.TestCase):
         from packages.application import operator_nomenclature as operator
         from packages.application.business_data_heavy_admission import heavy_admitted
         before = self.seed_config()
+        self.block.bootstrap_nomenclature_from_config()
         item = before[0]
         provider = FakeBarcodeSource({item['nm_id']: ['4600000999998']})
         self.block.barcode_source = provider
@@ -124,9 +123,9 @@ class Tests(unittest.TestCase):
             raise RuntimeError('fixture interruption before commit')
         with patch.object(database, '_upsert_nomenclature_rows', side_effect=fail):
             with self.assertRaisesRegex(RuntimeError, 'fixture interruption'):
-                self.block._seed_nomenclature_from_current_config_if_empty()
+                self.block.bootstrap_nomenclature_from_config()
         self.assertEqual([], self.runtime.list_nomenclature_items(read_only=True))
-        self.block._seed_nomenclature_from_current_config_if_empty()
+        self.block.bootstrap_nomenclature_from_config()
         self.assertEqual({r['item_id'] for r in before},
                          {r['item_id'] for r in self.runtime.list_nomenclature_items(read_only=True)})
 

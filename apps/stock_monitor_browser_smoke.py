@@ -40,6 +40,8 @@ def fixture(period=14, horizon=60, date_offset=0):
         rows.append(row)
     for row in rows:
         nm = row["nm_id"]
+        row["category"] = "Поздняя группа" if nm == 1 else "Ранняя группа"
+        row["group_order"] = 1 if nm == 1 else 0
         if nm == 95:  # A cached snapshot made before the additive market fields.
             continue
         def metric(value, source, status="ready", warning="", captured="2026-10-08T10:30:00+05:00"):
@@ -127,6 +129,9 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto("http://127.0.0.1:%d/" % server.server_port)
             page.wait_for_selector('[data-sm-expand="1"]')
+            page.locator('[data-sm-sku-summary]').click()
+            assert page.locator('.sm-sku-category').all_text_contents()==['Ранняя группа','Поздняя группа']
+            page.locator('[data-sm-sku-summary]').click()
             assert page.locator('[data-sm-table] tbody tr').first.locator('td').nth(1).inner_text() == "Без прогноза !"
             assert page.locator('[data-sm-row="1"][data-sm-cell="1"]').inner_text() == "—"
             assert page.locator('[data-sm-row="1"][data-sm-cell="0"]').inner_text() == "100"

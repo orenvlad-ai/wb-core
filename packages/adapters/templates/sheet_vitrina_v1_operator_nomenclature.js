@@ -39,6 +39,7 @@
     }
     function show(receipt) {
       container.hidden = false;
+      document.dispatchEvent(new CustomEvent("wbc:nomenclature-receipt", {detail:receipt}));
       OperatorAcceptance.renderReceipt(container, receipt, {onClose: () => {container.hidden = true;}});
     }
     function showUnknown(id) {

@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
+from packages.application import sku_catalog
 from packages.adapters.wb_promotion import (
     HttpBackedWbPromotionSource,
     WbPromotionApiError,
@@ -1288,6 +1289,8 @@ class SheetVitrinaV1AdsBlock:
         return _parse_fullstats(payload)
 
     def _load_sku_universe(self) -> list[dict[str, Any]]:
+        if sku_catalog.unified_readers():
+            return [{**r, "source": sku_catalog.ITEMS} for r in sku_catalog.load_sku_rows(self.runtime, "full")]
         try:
             current_state = self.runtime.load_current_state()
         except Exception:
