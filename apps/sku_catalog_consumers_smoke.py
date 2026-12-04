@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps import finance_daily_historical_recovery_smoke as recovery
 from apps.ready_publication_fixture import save_ready_fixture
 from apps.nomenclature_activation_intents_smoke import fixture

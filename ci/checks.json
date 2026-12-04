@@ -367,7 +367,7 @@
         "packages/application/ready_publication.py", "packages/adapters/templates/sheet_vitrina_v1_settings.html"
       ],
       "commands": [
-        ["python3", "apps/sku_catalog_groups_smoke.py"],
+        ["python3", "apps/sku_catalog_groups_smoke.py"], ["python3", "apps/sku_catalog_consumers_smoke.py"],
         ["python3", "apps/sku_catalog_ui_browser_smoke.py"],
         ["python3", "apps/cycle_catalog_scopes_smoke.py"], ["python3", "apps/sku_cycle_review_smoke.py"], ["python3", "apps/sku_catalog_snapshot_ui_smoke.py"],
         ["python3", "apps/operator_nomenclature_smoke.py"]
