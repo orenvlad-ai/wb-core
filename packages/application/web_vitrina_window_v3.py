@@ -633,7 +633,9 @@ def _input_material(
     planning_etag = InventoryPlanningReadModel(db_path=context.operational_db_path).current(
         **planning_options,
     )["etag"]
+    from packages.application.vitrina_catalog import catalog_read_mode
     material = {
+        "sku_catalog_read_mode": catalog_read_mode(),
         "operational_generation": context.operational_generation,
         "business_date": business_date,
         "default_as_of_date": default_as_of_date,
@@ -763,6 +765,9 @@ def _catalog_core_rows(
     separate metadata selectors.  This base family has unconditional IDs.
     """
     current = block.runtime.load_current_state()
+    from packages.application.vitrina_catalog import catalog_read_mode, reporting_config
+    if catalog_read_mode() == 'unified':
+        current = replace(current, config_v2=reporting_config(block.runtime.db_path, current.config_v2)[0])
     enabled = [item for item in current.config_v2 if item.enabled]
     metrics = {item.metric_key: item for item in _effective_web_vitrina_metrics(current.metrics_v2)}
     rows = _normalize_rows(
@@ -953,6 +958,9 @@ def _catalog_planning_rows(
         else:
             raise WindowV3Error("window_catalog_inconsistent", 409, "Legacy WB row пропал из каталога.")
     current = block.runtime.load_current_state()
+    from packages.application.vitrina_catalog import catalog_read_mode, reporting_config
+    if catalog_read_mode() == 'unified':
+        current = replace(current, config_v2=reporting_config(block.runtime.db_path, current.config_v2)[0])
     completed = extend_rows_with_inventory_planning(
         prepared, planning=planning, history=dict(history_catalog or {}),
         date_columns=[catalog_date],
@@ -971,7 +979,12 @@ def _catalog_finalize_rows(
             block.runtime.load_current_state().metrics_v2
         )
     }
-    rows = include_card_rating_rows(rows, config=block.runtime.load_current_state().config_v2, dates=[], metrics=metrics)
+    from packages.application.vitrina_catalog import catalog_read_mode, reporting_config, filter_visible_rows
+    config = block.runtime.load_current_state().config_v2
+    if catalog_read_mode() == 'unified':
+        config = reporting_config(block.runtime.db_path, config)[0]
+    rows = include_card_rating_rows(rows, config=config, dates=[], metrics=metrics)
+    rows = filter_visible_rows(block.runtime.db_path, rows)
     rows = _apply_funnel_operator_presentation(rows, date_columns=[])
     return _include_authenticated_discount_total_row(
         rows, date_columns=[], metric=metrics[AVG_EFFECTIVE_DISCOUNT_METRIC_KEY],

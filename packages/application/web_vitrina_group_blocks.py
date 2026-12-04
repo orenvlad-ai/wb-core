@@ -304,7 +304,7 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
 
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                        runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None,
-                       rating_results=None):
+                       rating_results=None, catalog_scopes=None):
     totals = [row for row in rows if row.scope_kind == 'TOTAL']
     # Replace any pre-existing legacy GROUP projections with this single path.
     result = [row for row in rows if row.scope_kind != 'GROUP']
@@ -346,10 +346,27 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
             metrics_by_key=metrics, formulas_by_id=formulas,
             live_sources=TemporalLiveSources([], [SimpleNamespace(**s) for s in source_statuses], lookups, {}),
             proxy_parameters_resolver=parameters3, proxy_v4_parameters_resolver=parameters4)
+        base_evaluator = evaluator
+        working_evaluators = {}
         for total in totals:
             metric = total.metric_key
             values, presentation = {}, {}
             for day in dates:
+                evaluator = base_evaluator
+                from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
+                unknown_working_scope = False
+                if ((catalog_scopes or {}).get('mode_by_date', {}).get(day, (catalog_scopes or {}).get('mode')) == 'unified'
+                        and metric in WORKING_FUNNEL_METRICS):
+                    roster = catalog_scopes.get('working_nm_ids_by_date', {}).get(day)
+                    unknown_working_scope = (roster is None or bool(catalog_scopes.get('unknown_assortment_nm_ids_by_date', {}).get(day)))
+                    if not unknown_working_scope:
+                        if day not in working_evaluators:
+                            working = [item for item in selected if item.nm_id in set(roster)]
+                            working_evaluators[day] = AcceptedGroupEvaluator(rows=group_rows, cost_basis=cost_basis,
+                                enabled_config=working, metrics_by_key=metrics, formulas_by_id=formulas,
+                                live_sources=base_evaluator.live_sources,
+                                proxy_parameters_resolver=parameters3, proxy_v4_parameters_resolver=parameters4)
+                        evaluator = working_evaluators[day]
                 if metric == RATING_TOTAL and day in (rating_results or {}):
                     from packages.application.rating_star_history import rating_presentation
                     proof = rating_results[day].get(key)
@@ -361,7 +378,9 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                 operand_key = metric.removeprefix('total_')
                 operands = [r for r in group_rows if r.metric_key == operand_key]
                 numeric_operands = [accepted_number(r, day) for r in operands]
-                if metric in UNALLOCATED_METRICS:
+                if unknown_working_scope:
+                    value, reason = None, 'Исторический состав рабочего ассортимента требует сверки.'
+                elif metric in UNALLOCATED_METRICS:
                     value, reason = None, 'Нет подтверждённого распределения по группам.'
                 elif metric == BUYOUT_PERCENT_METRIC_KEY:
                     pairs = [buyout.get(x.nm_id, {}).get(day) for x in selected]
@@ -405,7 +424,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     missing_members.update(nm for nm, key in evaluator.visited_operands if (nm, key) not in evaluator.accepted)
                 missing_members.update(r.nm_id for r in operands if accepted_number(r, day) is None)
                 missing_members.update(r.nm_id for r in operands if input_incomplete(r.presentation_by_date.get(day, {})))
-                unknown_scope = any(p.get('completeness_state') == 'unknown_scope'
+                unknown_scope = unknown_working_scope or any(p.get('completeness_state') == 'unknown_scope'
                     or ('missing_sku_count' in p and p['missing_sku_count'] is None) for p in affected)
                 partial = bool(missing_members) or partial_ads or unknown_scope
                 preliminary = any(p.get('state') == 'unconfirmed' or p.get('quality_state') in {'preliminary', 'management_estimate'} for p in affected)
@@ -426,7 +445,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     'completeness_state': 'unknown_scope' if unknown_scope else 'partial' if partial else 'complete',
                     'missing_sku_count': None if unknown_scope else len(missing_members),
                     'reason': reason, 'quality_reason': reason,
-                    'group_key': key, 'aggregation_evidence': aggregation, 'calculation_scope': [f'SKU:{x.nm_id}' for x in selected]}
+                    'group_key': key, 'aggregation_evidence': aggregation, 'calculation_scope': [f'SKU:{x.nm_id}' for x in evaluator.enabled_config]}
             result.append(replace(total, row_id=f'GROUP:{key}|{metric}', scope_kind='GROUP',
                 scope_key=f'GROUP:{key}', scope_label=group['label'], group=key, nm_id=None,
                 row_order=len(result)+1, metric_label=CTR_LABEL if metric == 'ctr' else total.metric_label,

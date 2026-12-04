@@ -274,22 +274,18 @@ SKU_GROUPS_LEGACY_COLUMNS = (
 )
 
 
-def _sku_groups_revision_trigger_upgrade(conn):
-    """Recognize only the producer's seven-column -> display_order upgrade.
-
-    This preflight is read-only. Unknown SQL is never replaced merely because
-    its trigger name matches; fresh tables keep the ordinary bootstrap path.
-    """
-    trigger = "ready_input_" + SKU_GROUPS_TABLE + "_update"
+def _known_column_revision_trigger_upgrade(conn, table, allowed_previous):
+    """Upgrade only exact SQL emitted by this producer for known old schemas."""
+    trigger = "ready_input_" + table + "_update"
     actual = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (trigger,)).fetchone()
     if actual is None:
         return None
-    columns = tuple(row[1] for row in conn.execute(f'PRAGMA table_info("{SKU_GROUPS_TABLE}")'))
+    columns = tuple(row[1] for row in conn.execute(f'PRAGMA table_info("{table}")'))
 
     def sql_for(names):
         different = " OR ".join(f'old."{column}" IS NOT new."{column}"' for column in names)
-        return (f'CREATE TRIGGER "{trigger}" AFTER UPDATE ON "{SKU_GROUPS_TABLE}" WHEN {different} '
-                f"BEGIN UPDATE {REVISIONS} SET revision=revision+1 WHERE source_table='{SKU_GROUPS_TABLE}'; END")
+        return (f'CREATE TRIGGER "{trigger}" AFTER UPDATE ON "{table}" WHEN {different} '
+                f"BEGIN UPDATE {REVISIONS} SET revision=revision+1 WHERE source_table='{table}'; END")
 
     def normalized(sql):
         return "".join(sql.lower().split()).replace('"', '')
@@ -297,24 +293,40 @@ def _sku_groups_revision_trigger_upgrade(conn):
     current = sql_for(columns)
     if normalized(actual[0]) == normalized(current):
         return None
-    if (columns == (*SKU_GROUPS_LEGACY_COLUMNS, "display_order") and
-            normalized(actual[0]) == normalized(sql_for(SKU_GROUPS_LEGACY_COLUMNS))):
+    if any(normalized(actual[0]) == normalized(sql_for(previous)) for previous in allowed_previous(columns)):
         return trigger, current
     raise ValueError("ready_source_revision_trigger_unknown:" + trigger)
+
+
+def _sku_groups_revision_trigger_upgrade(conn):
+    def previous(columns):
+        known = (*SKU_GROUPS_LEGACY_COLUMNS, "display_order", "visible_on_site", "is_deleted")
+        if columns != known[:len(columns)] or len(columns) < len(SKU_GROUPS_LEGACY_COLUMNS):
+            return ()
+        return tuple(known[:size] for size in range(len(SKU_GROUPS_LEGACY_COLUMNS), len(columns)))
+    return _known_column_revision_trigger_upgrade(conn, SKU_GROUPS_TABLE, previous)
+
+
+def _nomenclature_revision_trigger_upgrade(conn):
+    def previous(columns):
+        return (columns[:-1],) if columns and columns[-1] == "catalog_settings_json" else ()
+    return _known_column_revision_trigger_upgrade(conn, "sheet_vitrina_v1_nomenclature_items", previous)
 
 
 def ensure_material_revisions(conn) -> None:
     """Also called by the three lazy source-schema owners before their first write."""
     was_in_transaction = conn.in_transaction
-    upgrade = _sku_groups_revision_trigger_upgrade(conn)
-    if upgrade is not None:
-        trigger, sql = upgrade
+    upgrades = [upgrade for upgrade in (
+        _sku_groups_revision_trigger_upgrade(conn), _nomenclature_revision_trigger_upgrade(conn),
+    ) if upgrade is not None]
+    if upgrades:
         # DDL replacement belongs to this schema owner, and rolls back as a
         # pair even when invoked inside an existing source transaction.
         conn.execute("SAVEPOINT ready_sku_groups_trigger_upgrade")
         try:
-            conn.execute(f'DROP TRIGGER "{trigger}"')
-            conn.execute(sql)
+            for trigger, sql in upgrades:
+                conn.execute(f'DROP TRIGGER "{trigger}"')
+                conn.execute(sql)
             conn.execute("RELEASE SAVEPOINT ready_sku_groups_trigger_upgrade")
         except BaseException:
             conn.execute("ROLLBACK TO SAVEPOINT ready_sku_groups_trigger_upgrade")
@@ -363,7 +375,8 @@ def material_revisions_schema_ready(conn) -> bool:
             for event in ("insert", "update", "delete")
         ):
             return False
-    return _sku_groups_revision_trigger_upgrade(conn) is None
+    return (_sku_groups_revision_trigger_upgrade(conn) is None
+            and _nomenclature_revision_trigger_upgrade(conn) is None)
 
 
 def capture_history(conn, bundle_version=None):
