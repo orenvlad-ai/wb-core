@@ -360,7 +360,7 @@
     "operator_cash": {"patterns": ["packages/application/operator_cash_operations.py", "packages/adapters/finance_liquidity_http.py", "packages/adapters/finance_liquidity_static/**", "packages/adapters/templates/sheet_vitrina_v1_operator_acceptance.js"], "commands": [["python3", "apps/operator_cash_operations_smoke.py"]], "pip": ["apsw==3.53.4.0", "openpyxl==3.1.5", "playwright==1.58.0"]},
     "unified_sku_catalog": {
       "patterns": [
-        "apps/sku_catalog_*", "apps/cycle_catalog_scopes_smoke.py",
+        "apps/sku_catalog_*", "apps/cycle_catalog_scopes_smoke.py", "apps/sku_cycle_review_smoke.py",
         "packages/application/sku_catalog*.py", "packages/application/cycle_catalog_scopes.py",
         "packages/application/registry_upload_db_backed_runtime.py", "packages/application/supplier_shipments.py",
         "packages/application/vitrina_catalog.py", "packages/application/sheet_vitrina_v1_live_plan.py",
@@ -369,7 +369,7 @@
       "commands": [
         ["python3", "apps/sku_catalog_groups_smoke.py"],
         ["python3", "apps/sku_catalog_ui_browser_smoke.py"],
-        ["python3", "apps/cycle_catalog_scopes_smoke.py"],
+        ["python3", "apps/cycle_catalog_scopes_smoke.py"], ["python3", "apps/sku_cycle_review_smoke.py"], ["python3", "apps/sku_catalog_snapshot_ui_smoke.py"],
         ["python3", "apps/operator_nomenclature_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]

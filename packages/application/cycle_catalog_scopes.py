@@ -98,6 +98,20 @@ def load_cycle_scopes(db_path, *, legacy_config, registry_config, dates):
     return build_scopes(snapshot, legacy_config=legacy_config, registry_config=registry_config, dates=dates, mode=mode)
 
 
+def observed_stock_or_order(observations):
+    """Describe what dated readings establish, independently of roster and closure policy."""
+    positive, missing = [], []
+    for source in ('wb_stock', 'fbs_stock', 'orders'):
+        item = observations.get(source, {})
+        value = item.get('value')
+        if not (item.get('known') and item.get('row_present') and type(value) in (int, float) and value >= 0):
+            missing.append(source)
+        elif value > 0:
+            positive.append(source)
+    state = 'positive' if positive else 'undetermined' if missing else 'zero_in_retained_observations'
+    return {'state': state, 'positive_sources': positive, 'missing_or_unconfirmed_sources': missing}
+
+
 def obligation(settings, observations):
     """Observations are explicit: source -> {known, row_present, value}.
 
@@ -211,6 +225,8 @@ def shadow_completeness(scopes, live_sources, *, db_path=None):
                     'missing_row_semantics': 'unapproved',
                     'affects_closure': False,
                 }
-            day[str(nm)] = {**obligation(settings, observations), 'observations': observations, 'families': family_results}
+            day[str(nm)] = {**obligation(settings, observations),
+                            'observed_stock_or_order': observed_stock_or_order(observations),
+                            'observations': observations, 'families': family_results}
         result[slot.column_date] = day
     return {'catalog_version': scopes.version, 'approved_closure_families': [], 'by_date': result}

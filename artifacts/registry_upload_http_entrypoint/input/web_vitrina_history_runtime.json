@@ -2,10 +2,10 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:ecb55ccb058c74c061c1c26bff1ab5fe7952c5a20d05bfd0ef9047392ec09cb8",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:e18e337086ca3a28523b33448356385b648fa7a9f0afb49aed23b484884ff63a",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "8a24e9f105d3ace2fe7dcd245c568476d77ae9a35f01299a63b531ed5d183f3e",
-    "packages/application/sheet_vitrina_v1_web_vitrina.py": "bcf1c257c446dfc8fa445f56a4967832d055a3ecb74870cff59bf9d5ab16cabc",
+    "packages/application/sheet_vitrina_v1_web_vitrina.py": "1015bd6740f45c14d1ba23fd643818af0708afbe38c6e8c217451252ef5fa90f",
     "packages/application/sheet_vitrina_v1_inventory_planning.py": "379b513e50bc13c4c4bc616e9c17a6b7d37ec5253bc08c303964fcc6d5ec1701",
     "packages/application/management_inventory_history.py": "8fd19d91d31f8682da44cf7c87f38a5faf22d1c5430b7a81fb946ec01bd6cbd2",
     "packages/application/inventory_planning_read_model.py": "ac20c696878d0b726be074f873f7084463cef3352761f92e553789b44b9619ca",
@@ -24,8 +24,8 @@
     "packages/application/web_vitrina_view_model.py": "6111ca481b561d24f98a74cf1be075070318430408749985b18e81b21185e460",
     "packages/application/web_vitrina_gravity_table_adapter.py": "1b971891e53a0ae468540db90b2d65814b26c603823e9f55e6390fbd3bdbf95e",
     "packages/application/sheet_vitrina_v1_temporal_policy.py": "dbf20c46d57526a4c7db72f8dd089d99e2a12ac0fad9eb435c6cd854835e5e47",
-    "packages/application/sheet_vitrina_v1_live_plan.py": "12deb30c471cddfd80660f8c5d8908e4c052be3bda29e131a46e57c7b1b476f5",
-    "packages/application/web_vitrina_group_blocks.py": "7512e161e1c73c57859f0f7f1480059a217402745f45211ddceb3185141e8702",
+    "packages/application/sheet_vitrina_v1_live_plan.py": "3f27e646e3319f47a2f24b5318df2ba15f7e34dfc0132135fa51d1bccd1098cc",
+    "packages/application/web_vitrina_group_blocks.py": "b0b8f66c8fedf9273fb0151ca2f9ec618048a5a9b6365529128d06a61cc79d01",
     "packages/application/vitrina_catalog.py": "dcf672d1faf0e18b842adc20aca7e4ba9a7f642ab3580d07eeae3a1583f4eb02",
     "packages/application/promo_historical_recovery.py": "9b97deeb91faa662cd89023b2dc197fabfc9a6ee17a519f92f30c57d167d6f55",
     "packages/application/fbs_accounting_historical_history.py": "b7176006b91d533bd1a20a984a2524d669254de69331441a61178caae8b6f067",
@@ -59,7 +59,7 @@
     "packages/application/rating_star_history.py": "a1543ea0fe4971840f724eab70ab100fa5a71f302c2bc54dfebfc00b7f65b84c",
     "packages/application/card_rating.py": "d06788700279e03f056da07a639259e1d5eb683a14e464849b8d0fd368eff259",
     "packages/application/sku_catalog.py": "a4530176b837f4141454e29a9feedeaefdd6f51d82f200331a5c767339093cd7",
-    "packages/application/cycle_catalog_scopes.py": "000cb820d55692b202d9efa34ff94f56f039887675709434fa1817f63d719fcc",
+    "packages/application/cycle_catalog_scopes.py": "cfcd0d3235ecc146eed43d44575909bf95ce04a01c47e6d7c1cd7af71fa6ece6",
     "packages/application/stock_catalog_scope.py": "b42a63f3749cac3c1a23052baa98af1c3a7e85c25df21b7a302a80f3d3ff85f1"
   },
   "group_migration_root": "/mnt/wb-core-extra100/web-vitrina-history-groups-candidate",
@@ -67,7 +67,7 @@
     "apps/web_vitrina_history_group_repair.py": "a11da087ee9ef6287c3e29456215395f0bba6b36dea5b6fb485f1e21210407c0",
     "packages/application/web_vitrina_history_group_repair.py": "55980d00f189b7adb210bafa94f29be4fd77d7dc1831111fe00bfb7ebd4ffab4",
     "packages/application/web_vitrina_group_repair_inputs.py": "493ffb5ec2ec96861027071ef0d1a71c180aabaffe93511359abb82e7394c161",
-    "packages/application/web_vitrina_group_blocks.py": "7512e161e1c73c57859f0f7f1480059a217402745f45211ddceb3185141e8702",
+    "packages/application/web_vitrina_group_blocks.py": "b0b8f66c8fedf9273fb0151ca2f9ec618048a5a9b6365529128d06a61cc79d01",
     "packages/application/web_vitrina_history_live_adapter.py": "b873d9eb422b686c42f2a40df3a744985e0043dc8dfa9d46affeac99244dedd5",
     "packages/application/owned_history_mismatch_diagnostics.py": "ddbc72d7928e40afcb11778218dac86b7919f2de6396e9ccf92308b9294b529f"
   }

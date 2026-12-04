@@ -212,6 +212,19 @@ class ScopeTests(unittest.TestCase):
         conn.execute("UPDATE sheet_vitrina_v1_warehouse_wb_snapshots SET snapshot_id='wrong-parent' WHERE fetched_at LIKE '%03:00:00Z'")
         self.assertEqual(read_official_wb_day_observations(conn, day='2026-12-03', nm_ids=[101], now=now), {101: []})
 
+    def test_retained_zero_missing_and_positive_are_independent_of_schedule_approval(self):
+        from packages.application.cycle_catalog_scopes import observed_stock_or_order, obligation
+        zero = {'known': True, 'row_present': True, 'value': 0, 'day_coverage': 'observations_only'}
+        observations = {name: zero for name in ('orders', 'fbs_stock', 'wb_stock')}
+        settings = {'in_assortment': True, 'completeness_rule': 'stock_or_order'}
+        self.assertEqual(observed_stock_or_order(observations)['state'], 'zero_in_retained_observations')
+        self.assertEqual(obligation(settings, observations)['state'], 'requires_reconciliation')
+        observations['orders'] = {'known': True, 'row_present': False, 'value': None}
+        self.assertEqual(observed_stock_or_order(observations)['missing_or_unconfirmed_sources'], ['orders'])
+        observations['orders'] = {**zero, 'value': 1}
+        self.assertEqual(observed_stock_or_order(observations)['positive_sources'], ['orders'])
+        self.assertEqual(obligation(settings, observations)['state'], 'required')
+
     def test_yekaterinburg_day_boundary(self):
         self.assertEqual(current_business_date_iso(datetime(2026,12,2,18,59,tzinfo=timezone.utc)), '2026-12-02')
         self.assertEqual(current_business_date_iso(datetime(2026,12,2,19,0,tzinfo=timezone.utc)), '2026-12-03')
