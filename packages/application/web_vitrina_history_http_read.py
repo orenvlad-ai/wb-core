@@ -1,7 +1,7 @@
 """Lossless presentation of finished daystore pages; no business runtime dependency."""
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import time
 import json
 
@@ -32,15 +32,31 @@ def _history_metric_label(row):
 def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=None,
                       offset=0, limit=64, group_id=None):
     today = current_business_date_iso()
+    deadline = time.monotonic() + 10
     page = store.read(date_from=date_from, date_to=date_to, scope=scope,
         edition_id=edition_id, offset=offset, limit=limit, group_id=group_id,
-        deadline_monotonic=time.monotonic() + 10, business_today=today)
+        deadline_monotonic=deadline, business_today=today)
     edition = store.edition(page["edition_id"])
     catalog = _read(store.root / "catalogs" / (edition["catalog"] + ".json"))
     if digest(catalog) != edition["catalog"]:
         raise HistoryUnavailable("history_catalog_corrupt")
     if any(key not in catalog for key in ("presentation", "date_column_template", "row_order_cell_template")):
         raise HistoryUnavailable("history_presentation_unavailable")
+    # Keep the selected columns and their membership intact. Only rating rows
+    # with a first-day observation need a comparison outside this range.
+    rating_rows = {row["row_id"]: row for row in page["rows"]
+                   if row["cells"][date_from][3] == "rating"
+                   and row["cells"][date_from][0] not in (None, "")}
+    if rating_rows and date_from > min(edition["days"]):
+        previous = (date.fromisoformat(date_from) - timedelta(days=1)).isoformat()
+        if previous in edition["days"]:
+            prior = store.read(date_from=previous, date_to=previous, scope=scope,
+                row_ids=list(rating_rows), limit=len(rating_rows), edition_id=page["edition_id"],
+                deadline_monotonic=deadline, business_today=today)
+            for row in prior["rows"]:
+                cell = row["cells"][previous]
+                if cell[3] == "rating" and cell[5] != "unavailable" and cell[0] not in (None, ""):
+                    rating_rows[row["row_id"]]["rating_predecessor"] = {"date": previous, "value": cell[0]}
     columns = deepcopy(catalog["columns"])
     for day in page["dates"]:
         column = json.loads(json.dumps(catalog["date_column_template"], ensure_ascii=False).replace("{date}", day))
