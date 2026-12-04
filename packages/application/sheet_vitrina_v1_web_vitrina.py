@@ -709,15 +709,16 @@ class SheetVitrinaV1WebVitrinaBlock:
         if management_book_mode and self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_official_fbs import restore_official_quantity_groups
             from packages.application.web_vitrina_group_blocks import published_group_membership
+            quantity_scopes = (snapshot.metadata or {}).get("sku_catalog_scopes")
             for quantity_day in snapshot.date_columns:
                 quantity_groups, quantity_members = published_group_membership(
-                    catalog_scopes=dict(snapshot.metadata or {}).get("sku_catalog_scopes"),
+                    catalog_scopes=quantity_scopes,
                     groups=self.reporting_groups, config=[x for x in current_state.config_v2 if x.enabled],
                     dates=[quantity_day])
                 if quantity_members[quantity_day] is not None:
                     rows = restore_official_quantity_groups(rows, groups=quantity_groups,
                         config=quantity_members[quantity_day], metrics=metrics_by_key,
-                        runtime=self.runtime, day=quantity_day)
+                        runtime=self.runtime, day=quantity_day, catalog_scopes=quantity_scopes)
         from packages.application.ads_spend_presentation import verified_presentation
         from packages.application.ads_spend_verification import verified_days
         from packages.application.ready_publication import readonly

@@ -2,7 +2,8 @@
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dataclasses import asdict
+from dataclasses import asdict, replace
+import os
 from datetime import datetime,timezone
 from decimal import Decimal
 import unittest
@@ -21,6 +22,9 @@ class GroupsTest(unittest.TestCase):
         fixture=degraded_fixture.DegradedTests();fixture.setUp();self.addCleanup(fixture.doCleanups)
         day='2026-09-10';now=datetime(2026,9,10,14,tzinfo=timezone.utc)
         plan=make_plan(as_of_date='2026-09-09',day=day)
+        plan=replace(plan, metadata={**plan.metadata, 'sku_catalog_scopes': {
+            'mode': 'shadow', 'group_membership_by_date': {day: {'1': 'a'}},
+            'groups_by_date': {day: [{'group_key':'a','label':'A','display_order':1}]}}})
         model=dict(available=True,quantity_only=True,date=day,source=SOURCE,
             generation_id='complete-generation',generation_digest='sha256:complete',
             captured_at='2026-09-10T13:59:00Z',functional_version_id='',facilities=['ff-1'],
@@ -53,6 +57,12 @@ class GroupsTest(unittest.TestCase):
             self.assertEqual(before[key].values_by_date[day],'')
             self.assertEqual(after[key].values_by_date[day],value)
             self.assertEqual(after[key].presentation_by_date[day]['member_nm_ids'],[1])
+        with patch.dict(os.environ, {'WBC_SKU_CATALOG_CYCLE_MODE':'unified'}):
+            unified = {row.row_id: row for row in read().rows}
+        for metric,value in expected.items():
+            row = unified['GROUP:a|'+metric]
+            self.assertEqual(row.values_by_date[day], value)
+            self.assertEqual(row.presentation_by_date[day]['member_nm_ids'], [1])
         for key,row in before.items():
             changed=row.scope_kind=='GROUP' and is_official_inventory_quantity_metric(row.metric_key)
             if not changed:self.assertEqual(asdict(after[key]),asdict(row),key)

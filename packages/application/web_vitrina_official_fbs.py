@@ -631,7 +631,7 @@ def restore_frozen_wb_components(rows, *, presentation):
     return result
 
 
-def restore_official_quantity_groups(rows, *, groups, config, metrics, runtime, day):
+def restore_official_quantity_groups(rows, *, groups, config, metrics, runtime, day, catalog_scopes=None):
     """Reproject only exact dated quantity GROUP cells after the accounting mask.
 
     Use the canonical group aggregator, but require exact official operands for
@@ -641,7 +641,7 @@ def restore_official_quantity_groups(rows, *, groups, config, metrics, runtime, 
     quantities = [r for r in rows if is_official_inventory_quantity_metric(r.metric_key)]
     projected = include_group_rows(quantities, groups=groups, config=config, metrics=metrics,
         formulas={}, dates=[day], runtime=runtime, today=day,
-        parameters3=lambda _: None, parameters4=lambda _: None)
+        parameters3=lambda _: None, parameters4=lambda _: None, catalog_scopes=catalog_scopes)
     sku = {(r.nm_id, r.metric_key): r for r in quantities if r.scope_kind == 'SKU'}
     replacements = {}
     for row in projected:

@@ -89,6 +89,13 @@ class ReviewTests(unittest.TestCase):
                 (False,'proven_no_activity_projection',True))
             self.assertTrue(active['primary_row_present'])
             self.assertEqual(active['value'],100)
+            # Native SQLite deserialization returns namespaces for the retained
+            # report and its diagnostics. Their proof must survive every replay.
+            with patch.object(lookup, 'fin_report_daily_result', retained[1]):
+                replay = shadow_completeness(scopes, sources)['by_date'][DAY]
+            for nm in ROSTER:
+                self.assertEqual(replay[str(nm)]['families']['fin_report_daily'],
+                                 proof[str(nm)]['families']['fin_report_daily'])
 
     def test_closed_promo_fetches_full_catalog_without_changing_closure_scope(self):
         with TemporaryDirectory() as directory:

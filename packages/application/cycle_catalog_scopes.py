@@ -155,6 +155,7 @@ def shadow_completeness(scopes, live_sources, *, db_path=None):
                     'wb_stock': read_official_wb_day_observations(conn, day=day, nm_ids=scopes.facts),
                 }
     from packages.domain.finance_daily_report import FIN_FIELDS, validate_finance_daily_projection
+    from packages.application.sheet_vitrina_v1_live_plan import _payload_diagnostics
     fields = {
         'sales_funnel_history': ('history_lookup', ('orderCount', 'orderSum', 'openCount', 'cartCount')),
         'stocks': ('stocks_lookup', ('stock_total',)),
@@ -173,8 +174,7 @@ def shadow_completeness(scopes, live_sources, *, db_path=None):
         statuses = {status.source_key: status for status in live_sources.statuses if status.temporal_slot == slot.slot_key}
         finance_proof = None
         finance_payload = getattr(lookups, 'fin_report_daily_result', None)
-        diagnostics = getattr(finance_payload, 'diagnostics', {}) or {}
-        report = diagnostics.get('finance_report') if isinstance(diagnostics, dict) else None
+        report = _payload_diagnostics(finance_payload).get('finance_report')
         if isinstance(report, dict):
             try:
                 finance_proof = validate_finance_daily_projection(finance_payload,
