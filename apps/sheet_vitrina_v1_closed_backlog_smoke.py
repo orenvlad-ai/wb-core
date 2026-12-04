@@ -36,15 +36,13 @@ CYCLE = '1' * 32
 class Source(CountingBlock):
     def execute(self, request):
         result = super().execute(request).result
-        if self.source_key != 'stocks':
+        if self.source_key not in {'stocks', 'fin_report_daily'}:
             prototype = vars(result.items[0]) if result.items else {}
             result.items = [SimpleNamespace(**{**prototype, 'nm_id': nm}) for nm in request.nm_ids]
             if self.source_key == 'seller_funnel_snapshot':
                 for item in result.items: item.view_count = 100 + int(result.snapshot_date[-2:])
             if self.source_key == 'spp_proxy':
                 for item in result.items: setattr(item, live.SPP_PROXY_METRIC_KEY, 5)
-            if self.source_key == 'fin_report_daily':
-                result.diagnostics = {'pagination': {'complete': True, 'terminal_status': 204}}
         return SimpleNamespace(result=result)
 
 
