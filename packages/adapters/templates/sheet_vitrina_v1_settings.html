@@ -2000,13 +2000,21 @@
         } catch (_) { /* Cross-origin embeds keep the native dialog viewport. */ }
         return hosts;
       }
+      function skuMaintenanceInset(host) {
+        // The maintenance controller owns this reserved visual space; reading
+        // it changes neither protection nor the banner's stacking priority.
+        return parseFloat(host.getComputedStyle(host.document.body).getPropertyValue('--wb-core-maintenance-height')) || 0;
+      }
+      let skuViewportObserver = null;
       function positionSkuCard() {
         if (!skuDialog.open) return;
         const hosts = skuViewportHosts();
-        skuDialog.classList.toggle('is-viewport-positioned', hosts.length > 1);
-        if (hosts.length < 2) return;
+        const inset = skuMaintenanceInset(window);
+        skuDialog.classList.toggle('is-viewport-positioned', hosts.length > 1 || inset > 0);
+        if (hosts.length < 2 && inset <= 0) return;
         const viewport = window.visualViewport;
-        let top = viewport?.offsetTop || 0, bottom = top + (viewport?.height || innerHeight);
+        const start = viewport?.offsetTop || 0;
+        let top = Math.max(start, inset), bottom = start + (viewport?.height || innerHeight);
         let offset = 0, scale = 1;
         // Map every accessible parent's visible viewport back into this iframe.
         // The frame's painted/layout height ratio also accounts for CSS zoom.
@@ -2017,14 +2025,20 @@
           scale *= zoom;
           const parent = hosts[index], visible = parent.visualViewport;
           const start = visible?.offsetTop || 0;
-          top = Math.max(top, (start - offset) / scale);
+          top = Math.max(top, (Math.max(start, skuMaintenanceInset(parent)) - offset) / scale);
           bottom = Math.min(bottom, (start + (visible?.height || parent.innerHeight) - offset) / scale);
         }
         skuDialog.style.setProperty('--sku-card-top', (top + 12) + 'px');
         skuDialog.style.setProperty('--sku-card-height', Math.max(0, bottom - top - 24) + 'px');
       }
       function watchSkuViewport(enabled) {
+        skuViewportObserver?.disconnect();
+        skuViewportObserver = enabled ? new MutationObserver(positionSkuCard) : null;
         for (const {host} of skuReturnScroll?.hosts || []) {
+          host[enabled ? 'addEventListener' : 'removeEventListener']('wb-core-maintenance-visual', positionSkuCard);
+          // Native banner ResizeObserver updates this canonical body property
+          // when its text wraps, even without a window resize/visual event.
+          skuViewportObserver?.observe(host.document.body, {attributes:true, attributeFilter:['style']});
           for (const event of ['scroll', 'resize']) {
             host[enabled ? 'addEventListener' : 'removeEventListener'](event, positionSkuCard, true);
             host.visualViewport?.[enabled ? 'addEventListener' : 'removeEventListener'](event, positionSkuCard);
