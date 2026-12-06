@@ -1,4 +1,4 @@
-"""SKU card stays inside the visible native shell; synthetic local data only."""
+"""Imported by sku_catalog_ui_browser_smoke; synthetic local shell checks only."""
 from __future__ import annotations
 
 import json
@@ -14,6 +14,7 @@ from playwright.sync_api import expect, sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from apps.ff_pool_surfaces_browser_smoke import _reserve_free_port
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
 from apps.nomenclature_activation_intents_smoke import fixture
 from packages.adapters.registry_upload_http_entrypoint import (
     DEFAULT_NOMENCLATURE_PATH, DEFAULT_SETTINGS_UI_PATH, DEFAULT_SKU_GROUPS_PATH,
@@ -78,7 +79,7 @@ def run():
         thread.start()
         try:
             with sync_playwright() as pw:
-                browser = pw.chromium.launch()
+                browser = _launch_chromium(pw)
                 context = browser.new_context()
                 errors, external = [], []
                 def route(request):
@@ -174,8 +175,4 @@ def run():
             server.shutdown()
             server.server_close()
             thread.join(5)
-    print("sku_catalog_iframe_browser_smoke: OK (97 synthetic SKU, native shell, desktop/low/narrow, scroll, focus, Escape/button, reopen, resize, zoom, direct/cross-origin fallback)")
-
-
-if __name__ == "__main__":
-    run()
+    print("sku_catalog_iframe_browser_checks: OK (97 synthetic SKU, native shell, desktop/low/narrow, scroll, focus, Escape/button, reopen, resize, zoom, direct/cross-origin fallback)")
