@@ -7,6 +7,7 @@ from playwright.sync_api import expect,sync_playwright
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.ff_pool_surfaces_browser_smoke import _reserve_free_port
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
 from apps.nomenclature_activation_intents_smoke import fixture
 from packages.adapters.registry_upload_http_entrypoint import DEFAULT_SETTINGS_UI_PATH,DEFAULT_NOMENCLATURE_PATH,DEFAULT_SKU_GROUPS_PATH,DEFAULT_UPLOAD_PATH,DEFAULT_SHEET_PLAN_PATH,DEFAULT_SHEET_STATUS_PATH,DEFAULT_SHEET_OPERATOR_UI_PATH,build_registry_upload_http_server
 from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
@@ -23,7 +24,7 @@ def run():
         server=build_registry_upload_http_server(config,entrypoint=entry);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
             with sync_playwright() as pw:
-                browser=pw.chromium.launch()
+                browser=_launch_chromium(pw)
                 context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[]
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 def route(r):
@@ -99,4 +100,7 @@ def run():
                 context.close();browser.close()
         finally:server.shutdown();server.server_close();thread.join(5)
     print('sku_catalog_ui_browser_smoke: OK (native HTTP, date preview, 65 IDs, pagination, modal focus/scroll, eight columns, group CRUD/hide, partial source display, narrow and low viewport)')
-if __name__=='__main__':run()
+if __name__=='__main__':
+    run()
+    from apps.sku_catalog_iframe_browser_checks import run as run_iframe
+    run_iframe()
