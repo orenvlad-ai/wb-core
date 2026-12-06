@@ -1959,6 +1959,7 @@ def test_cleaner_completion_exact_evidence_and_no_replay(run_id=recovery.CLEANER
         recovery.CLEANER_BOUNDED_LISTENER_RUN_ID, recovery.PR1628_CLEANER_RELEASE_RUN_ID,
         recovery.PR1639_CLEANER_RELEASE_RUN_ID, recovery.PR1651_CLEANER_RELEASE_RUN_ID,
         recovery.PR1660_CLEANER_RELEASE_RUN_ID, recovery.PR1662_CLEANER_RELEASE_RUN_ID,
+        recovery.PR1681_CLEANER_RELEASE_RUN_ID,
     }
     assert recovery.recovery_case(run_id) is case
     assert recovery.recovery_case(run_id + 1) is recovery.RecoveryCase.STORAGE_TAIL
@@ -1971,7 +1972,7 @@ subprocess.CalledProcessError: Command ['ssh', '{profile['operation_id']}', 'app
 '''.encode()
     deploy_line = b'1282'
     if bounded_listener:
-        deploy_line = b'1286' if run_id in {46451169205, 46675851230, 46820628028} else b'1285'
+        deploy_line = b'1286' if run_id in {46451169205, 46675851230, 46820628028, 47629450094} else b'1285'
         expected = {45429927905: {
             'pull_request': 1621, 'gate_run_id': 45425668063,
             'base_sha': '62ef453c55f2faddc86c0661960d350084b9fbfd',
@@ -2008,6 +2009,12 @@ subprocess.CalledProcessError: Command ['ssh', '{profile['operation_id']}', 'app
             'head_sha': 'c3d9abed278062a400fdfe8180c5ae05ec8cf81b',
             'merge_sha': 'd5d0a4ad7d29aeef0a7e7591e261302fd3d0d6db',
             'operation_id': 'release-v3-0a7ba1ba642ade35595865412bad267e',
+        }, 47629450094: {
+            'pull_request': 1681, 'gate_run_id': 47346718307,
+            'base_sha': 'e72e497e03b3c2186ccc1781531baf56b313d040',
+            'head_sha': '53e10db4f7c75cb694c68529d0c6d0eca8844ac1',
+            'merge_sha': 'dd285aae4b726afe89b26f82675230c9711a1b19',
+            'operation_id': 'release-v3-3654850cde6de7b62156f85eb323c686',
         }}
         assert profile == expected[run_id]
         command = 'python3 ci/github_release_runner.py run --workflow-run-id "$GATE_RUN_ID" --output "$RUNNER_TEMP/release-receipt.json"'
