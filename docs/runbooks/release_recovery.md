@@ -224,6 +224,25 @@ Gate `46671851291` связан с merge `0670450e9db15b26c6902214905c47a9df8bce
 точный отпечаток в `apply`, проверьте завершение исходной операции
 и после сверки установленной версии восстановите расписание командой `resume`.
 
+Для выпуска справочника SKU PR1681 тот же completion-путь ограничен запуском
+`47629450094`, Gate `47346718307`, base
+`e72e497e03b3c2186ccc1781531baf56b313d040`, head
+`53e10db4f7c75cb694c68529d0c6d0eca8844ac1` и merge
+`dd285aae4b726afe89b26f82675230c9711a1b19`. Immutable job log подтверждает
+единственный SSH exit 1 на строке 1286 установщика и строке 30 listener:
+`cleaner listener not ready for before_complete` после `skipped_maintenance`.
+В `preview` требуются готовая служба и cleaner, исходный `mutation_started`
+owner `release-v3-3654850cde6de7b62156f85eb323c686`, прежнее held/quiet окно
+`wbc0245-pr1681-sku-catalog-20261206` и baseline
+`sha256:9a942e3062a6c70e4cbac6c1ce33220723f31812a42cf81bf82d9f2b61baef80`.
+Передайте проверенный fingerprint этого preview в единственный `apply`.
+Продолжаются только чтение уже завершённой activation, обязательный cleaner
+probe, metadata CAS и конечные readbacks той же операции. Sync, restart,
+activation, зависимости и повтор Release Runner не допускаются; существующий
+claim остаётся только для readback. Recovery не назначает рабочий ассортимент,
+не меняет коммерческие факты и не возобновляет цикл. После complete receipt
+штатный `resume` исходного окна выполняется отдельно.
+
 Для выпуска 42687135829 (PR 1604, Gate 42622619635, head
 `d88aff18833213ae4be3d48bbe8d86d905359f2a`, merge
 `8f32cd7f6fbc436770d4d297b7fb4dbc3486b719`, operation
