@@ -243,6 +243,26 @@ claim остаётся только для readback. Recovery не назнач�
 не меняет коммерческие факты и не возобновляет цикл. После complete receipt
 штатный `resume` исходного окна выполняется отдельно.
 
+Для PR1684 тот же completion-путь ограничен **автоматическим** Release Runner
+`47638073254`, Gate `47637108819`, base
+`42fff6ae967043a6f02fc8f5ebfa4dc550a2b816`, head
+`42605c8f63c2bf4643e458d4fa2a391dfd13fd84`, merge
+`0171cd278ac2cd11c13fd7aa05fe8a003b8d5cc2` и исходным owner
+`release-v3-72a35521d040a53e88c1065f7b0ed18c`. Immutable job log подтверждает
+единственный SSH exit 1 на строке 1286 установщика и строке 30 listener после
+`skipped_maintenance`: `cleaner listener not ready for before_complete`.
+Ручной запуск `47638091640` не вошёл в deploy и этим профилем не допускается.
+В `preview` сверьте готовую службу и cleaner, исходный `mutation_started`
+owner, окно `wbc0245-owner-service-20261206-0953` и baseline
+`sha256:566062197ac9cf52c25d1c0a67949c27e1f6efe9627a7bb7137bf138c7113f13`.
+Единственный `apply` принимает проверенный fingerprint и продолжает только
+чтение уже завершённой activation, cleaner probe, metadata CAS и конечные
+readbacks той же операции. Sync, restart, activation, зависимости и повтор
+Release Runner не допускаются; существующий claim остаётся только для readback.
+По просьбе владельца окно **остаётся held и после complete receipt**:
+recovery не выполняет `resume` и не запускает цикл. Снятие режима требует
+отдельного решения владельца и штатного `resume` исходного окна.
+
 Для выпуска 42687135829 (PR 1604, Gate 42622619635, head
 `d88aff18833213ae4be3d48bbe8d86d905359f2a`, merge
 `8f32cd7f6fbc436770d4d297b7fb4dbc3486b719`, operation
