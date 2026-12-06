@@ -42,6 +42,15 @@ class WeightsSmoke(unittest.TestCase):
         self.assertEqual(rows[0]['period_start'],DAYS[0])
         self.assertEqual(build_weights(values,DAY,total_source='flat')[0]['total'],84)
 
+    def test_stock_catalog_uses_canonical_group_order_without_admitting_unconfirmed_campaigns(self):
+        from packages.adapters.bidder_catalog import stock_cards
+        snapshot=dict(contract_name="stock_monitor",period_days=14,report_date=DAY.isoformat(),rows=[
+            dict(nm_id=999,name='Unknown incoming',category='Late',group_key='late',group_order=9,market={}),
+            dict(nm_id=111,name='Active',category='First',group_key='first',group_order=1,market={})])
+        cards=stock_cards(snapshot,DAY)
+        self.assertEqual([row['nm'] for row in cards],[111,999])
+        self.assertTrue(all(not row['campaigns'] and row['campaign_status']=='search_cpm_unconfirmed' for row in cards))
+
     def test_published_catalog_recovery_and_group_reader(self):
         from packages.adapters.bidder_catalog import daily, prepare, snapshot_path
         t = TARGETS[0]

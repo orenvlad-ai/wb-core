@@ -241,14 +241,6 @@ def build_historical_recovery_plan(
             changed_rows=changed_rows,
             version_manifest=version_manifest,
         )
-        configured_nm_ids = _configured_nm_ids(conn)
-        ready_pairs = sorted(
-            {
-                (str(item["business_date"]), int(item["nm_id"]))
-                for item in changed_rows
-                if int(item["nm_id"]) in configured_nm_ids
-            }
-        )
         active = dict(
             conn.execute(
                 "SELECT * FROM sheet_vitrina_v1_warehouse_functional_active "
@@ -262,6 +254,12 @@ def build_historical_recovery_plan(
                 "ORDER BY bundle_version,as_of_date"
             ).fetchall()
         ]
+        # Accepted row topology establishes which historical SKU/date cells exist.
+        # Current catalog edits cannot widen a historical correction.
+        published = _published_catalog_dates(ready_snapshots, DATES)
+        configured_nm_ids = set().union(*published.values()) if published else set()
+        ready_pairs = sorted({(str(item["business_date"]), int(item["nm_id"])) for item in changed_rows
+                              if int(item["nm_id"]) in published.get(str(item["business_date"]), ())})
         source_material = {
             "contract_name": CONTRACT_NAME,
             "date_from": DATE_FROM,
@@ -2433,31 +2431,23 @@ def _apply_ready_updates(
             )
 
 
-def _configured_nm_ids(conn: sqlite3.Connection) -> set[int]:
-    columns = {
-        str(row["name"])
-        for row in conn.execute(
-            "PRAGMA table_info(registry_upload_config_v2)"
-        ).fetchall()
-    }
-    nm_column = "nm_id" if "nm_id" in columns else "nmid"
-    enabled_column = (
-        "enabled" if "enabled" in columns else "is_enabled"
-    )
-    bundle_clause = (
-        "AND bundle_version=(SELECT bundle_version FROM "
-        "registry_upload_current_state WHERE slot=1)"
-        if "bundle_version" in columns
-        else ""
-    )
-    return {
-        int(row[0])
-        for row in conn.execute(
-            f"SELECT DISTINCT {nm_column} FROM registry_upload_config_v2 "
-            f"WHERE {enabled_column}=1 {bundle_clause}"
-        ).fetchall()
-        if row[0] is not None and int(row[0]) > 0
-    }
+def _published_catalog_dates(snapshots, requested_days):
+    dates = {}
+    for snapshot in snapshots:
+        plan = json.loads(snapshot["plan_json"])
+        days = set(_date_columns(plan)) & set(requested_days)
+        if not days:
+            continue
+        ids = set()
+        for row in _data_sheet(plan).get("rows", []):
+            if len(row) < 2:
+                continue
+            scope, _, metric = str(row[1]).partition("|")
+            if scope.startswith("SKU:") and metric in OWN_PRODUCT_CAPITAL_SKU_METRIC_KEYS:
+                ids.add(int(scope[4:]))
+        for day in days:
+            dates.setdefault(day, set()).update(ids)
+    return dates
 
 
 def _non_target_digest(

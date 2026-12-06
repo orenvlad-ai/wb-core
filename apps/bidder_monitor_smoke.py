@@ -25,7 +25,7 @@ from packages.contracts.wb_regional_supply import DISTRICT_KEYS
 
 
 def weights(_root, _day):
-    return [dict(t, total=100, total_basis="search_impressions_with_known_position",
+    return [dict(t, category="Clean", name="iPhone 14", total=100, total_basis="search_impressions_with_known_position",
                  clusters={"стекло": 70, "плёнка": 15}) for t in TARGETS]
 
 

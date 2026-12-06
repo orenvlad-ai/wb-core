@@ -19,6 +19,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Iterable, Mapping
 
+from packages.application import sku_catalog
 from packages.business_time import business_date_from_timestamp
 from packages.application.calculation_parameters import CalculationParametersBlock
 from packages.application.canonical_cost_engine import CanonicalCostEngine
@@ -10800,6 +10801,20 @@ def _nomenclature_names_from_connection(
 ) -> dict[int, dict[str, str]]:
     """Resolve UI identities through a query-only connection."""
 
+    if sku_catalog.unified_readers():
+        result = {}
+        for row in sku_catalog.read_catalog_snapshot(conn).select("full"):
+            nm = row.get("nm_id")
+            if not nm:
+                continue
+            if nm in result:
+                result[nm] = {"sku": str(nm), "name": "", "barcode": "", "source": "nm_id",
+                              "warning": "Неоднозначная номенклатура — требуется проверка"}
+            else:
+                result[nm] = {"sku": row.get("our_sku") or row.get("vendor_code") or str(nm),
+                              "name": row.get("nomenclature_name") or row.get("wb_title") or "",
+                              "barcode": row.get("barcode") or "", "source": sku_catalog.ITEMS, "warning": ""}
+        return result
     result: dict[int, dict[str, str]] = {}
     current = conn.execute(
         "SELECT bundle_version FROM registry_upload_current_state WHERE slot=1"

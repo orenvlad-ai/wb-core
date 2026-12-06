@@ -324,6 +324,10 @@ class SheetVitrinaV1WebVitrinaBlock:
             else self.lifecycle_quality_resolver
         )
         current_state = self.runtime.load_current_state()
+        from packages.application.vitrina_catalog import catalog_read_mode, reporting_config
+        if catalog_read_mode() == 'unified':
+            config, _ = reporting_config(self.runtime.db_path, current_state.config_v2, canonical_groups=True)
+            current_state = replace(current_state, config_v2=config)
         if self.group_blocks:
             from packages.application.vitrina_catalog import reporting_config, reporting_groups
             from packages.application.web_vitrina_window_read_context import borrowed_operational_connection
@@ -674,6 +678,7 @@ class SheetVitrinaV1WebVitrinaBlock:
             from packages.application.web_vitrina_group_blocks import include_group_rows, accepted_source_statuses, accepted_cost_basis
             from packages.application.calculation_parameters import CalculationParametersBlock
             rows = include_group_rows(rows, groups=self.reporting_groups,
+                catalog_scopes=dict(snapshot.metadata or {}).get("sku_catalog_scopes"),
                 config=[x for x in current_state.config_v2 if x.enabled], metrics=metrics_by_key,
                 formulas={x.formula_id: x for x in current_state.formulas_v2},
                 dates=snapshot.date_columns, runtime=self.runtime, today=current_business_date_iso(now),
@@ -703,10 +708,17 @@ class SheetVitrinaV1WebVitrinaBlock:
             rows = apply_current_official_fbs_estimate(rows, estimate=quantity, compact_operands=window_operands)
         if management_book_mode and self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_official_fbs import restore_official_quantity_groups
+            from packages.application.web_vitrina_group_blocks import published_group_membership
+            quantity_scopes = (snapshot.metadata or {}).get("sku_catalog_scopes")
             for quantity_day in snapshot.date_columns:
-                rows = restore_official_quantity_groups(rows, groups=self.reporting_groups,
-                    config=[x for x in current_state.config_v2 if x.enabled], metrics=metrics_by_key,
-                    runtime=self.runtime, day=quantity_day)
+                quantity_groups, quantity_members = published_group_membership(
+                    catalog_scopes=quantity_scopes,
+                    groups=self.reporting_groups, config=[x for x in current_state.config_v2 if x.enabled],
+                    dates=[quantity_day])
+                if quantity_members[quantity_day] is not None:
+                    rows = restore_official_quantity_groups(rows, groups=quantity_groups,
+                        config=quantity_members[quantity_day], metrics=metrics_by_key,
+                        runtime=self.runtime, day=quantity_day, catalog_scopes=quantity_scopes)
         from packages.application.ads_spend_presentation import verified_presentation
         from packages.application.ads_spend_verification import verified_days
         from packages.application.ready_publication import readonly
@@ -714,6 +726,8 @@ class SheetVitrinaV1WebVitrinaBlock:
         with readonly(self.runtime.db_path) as spend_conn:
             proofs = verified_days(spend_conn, canonical_seller_id(), snapshot.date_columns)
         rows = verified_presentation(rows, proofs)
+        from packages.application.vitrina_catalog import filter_visible_rows
+        rows = filter_visible_rows(self.runtime.db_path, rows)
         if output_row_ids is not None:
             rows = [row for row in rows if row.row_id in output_row_ids]
         source_temporal_policies = effective_source_temporal_policies(snapshot.source_temporal_policies)
@@ -1088,6 +1102,23 @@ def _build_period_snapshot(
         for status in accepted_source_statuses(snapshots_by_as_of_date[binding.storage_key],
             column_date=binding.column_date, requested_date=binding.requested_date)]
 
+    catalog_scopes = {"mode": "legacy", "mode_by_date": {}, "catalog_versions_by_date": {},
+                      "working_nm_ids_by_date": {}, "unknown_assortment_nm_ids_by_date": {},
+                      "group_membership_by_date": {}, "groups_by_date": {}}
+    for binding in materialized_bindings:
+        proof = dict(snapshots_by_as_of_date[binding.storage_key].metadata or {}).get("sku_catalog_scopes") or {}
+        day = binding.requested_date
+        catalog_scopes["mode_by_date"][day] = proof.get("mode", "legacy")
+        if proof.get("mode") == "unified":
+            catalog_scopes["mode"] = "unified"
+        if proof.get("catalog_version"):
+            catalog_scopes["catalog_versions_by_date"][day] = proof["catalog_version"]
+            # Covering data does not establish an assortment or group on another date.
+            if binding.column_date == day:
+                for key in ("working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date"):
+                    if day in proof.get(key, {}):
+                        catalog_scopes[key][day] = proof[key][day]
+
     combined_rows: list[list[Any]] = []
     for row in template_rows:
         row_id = str(row[1] or "").strip()
@@ -1129,6 +1160,7 @@ def _build_period_snapshot(
         metadata={
             "server_cell_presentation": combined_presentation,
             "group_source_statuses": group_source_statuses,
+            "sku_catalog_scopes": catalog_scopes,
             "fbs_accounting_bindings": {
                 binding.requested_date: dict(snapshots_by_as_of_date[binding.storage_key].metadata or {})
                     .get("fbs_accounting_bindings", {})[binding.requested_date]

@@ -516,12 +516,10 @@ def _wb_card_sync_smoke(runtime: RegistryUploadDbBackedRuntime) -> None:
         raise AssertionError(f"hidden repeat sync must not create duplicate: before={before_count} after={after_count} repeat={repeat}")
     rows = runtime.list_nomenclature_items()
     by_vendor = {row["vendor_code"]: row for row in rows if row.get("vendor_code")}
-    if by_vendor["No Frame Clean iPhone 17 Pro"]["product_type"] != "no_frame_clean":
-        raise AssertionError("No Frame Clean vendorCode must auto-detect no_frame_clean")
-    if by_vendor["No Frame Anti-Spy iPhone 16 Pro Max"]["product_type"] != "no_frame_anti_spy":
-        raise AssertionError("No Frame Anti-Spy vendorCode must auto-detect no_frame_anti_spy")
-    if by_vendor["No Frame Matte iPhone 18 Pro"]["product_type"] != "no_frame_matte":
-        raise AssertionError("No Frame Matte vendorCode must auto-detect no_frame_matte")
+    for name in ("No Frame Clean iPhone 17 Pro", "No Frame Anti-Spy iPhone 16 Pro Max", "No Frame Matte iPhone 18 Pro"):
+        item = by_vendor[name]
+        if item["product_type"] != "other" or item["is_active"] or item["wb_sync_status"] != "needs_review":
+            raise AssertionError("new WB cards must await manual distribution")
     if by_vendor["Mystery iPhone 19 Pro"]["product_type"] != "other" or by_vendor["Mystery iPhone 19 Pro"]["wb_sync_status"] != "needs_review":
         raise AssertionError("unknown vendorCode must become other/needs_review")
 

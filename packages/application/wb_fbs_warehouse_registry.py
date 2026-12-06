@@ -1916,3 +1916,61 @@ def _freshness(snapshot_at: str, observed_at: str, *, max_age_seconds: int = 30 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def dated_stock_observations(conn, *, business_date, nm_ids):
+    """All confirmed per-warehouse FBS observations on a business date.
+
+    A positive observation proves applicability even if another warehouse is
+    unavailable. Zero observations do not prove all-day absence: scheduling
+    coverage is deliberately unknown. No generation or business row is written.
+    """
+    from packages.business_time import CANONICAL_BUSINESS_TIMEZONE
+    from datetime import date, time
+    day = date.fromisoformat(business_date)
+    start = datetime.combine(day, time(), tzinfo=CANONICAL_BUSINESS_TIMEZONE)
+    end = start + timedelta(days=1)
+    observations = {int(nm): [] for nm in nm_ids}
+    if not {REGISTRY_RUNS_TABLE, STOCK_RUNS_TABLE, STOCK_ROWS_TABLE} <= _table_names(conn):
+        return observations
+    if not {'generation_digest', 'catalog_digest', 'policy_version'} <= _column_names(conn, REGISTRY_RUNS_TABLE):
+        return observations
+    cursor = conn.execute(
+        f'SELECT s.*, g.generation_digest, g.catalog_digest FROM {STOCK_RUNS_TABLE} s '
+        f'JOIN {REGISTRY_RUNS_TABLE} g ON g.run_id=s.registry_run_id '
+        "WHERE g.status='success' AND g.complete=1 AND g.policy_version=? "
+        "AND g.generation_digest!='' AND g.generation_digest=g.source_digest "
+        'AND julianday(s.snapshot_at)>=julianday(?) AND julianday(s.snapshot_at)<julianday(?) '
+        'ORDER BY s.snapshot_at,s.run_id', (COMPLETE_CATALOG_OMISSION_ZERO_POLICY, start.isoformat(), end.isoformat()))
+    columns = [column[0] for column in cursor.description]
+    for record in cursor:
+        run = dict(zip(columns, record))
+        if run['status'] != 'success' or not run['complete'] or run.get('policy_version') != COMPLETE_CATALOG_OMISSION_ZERO_POLICY:
+            continue
+        try:
+            scope = json.loads(run['identity_scope_json'])
+            cursor_rows = conn.execute(f'SELECT * FROM {STOCK_ROWS_TABLE} WHERE run_id=? ORDER BY chrt_id', (run['run_id'],))
+            names = [column[0] for column in cursor_rows.description]
+            rows = [{key: value for key, value in zip(names, record) if key != 'run_id'} for record in cursor_rows]
+            if (not scope.get('complete') or not run['catalog_digest'] or scope.get('scope_digest') != run['catalog_digest']
+                    or len(rows) != run['requested_chrt_count']):
+                continue
+            if any(row.get('evidence_digest') != _fingerprint({k: v for k, v in row.items() if k != 'evidence_digest'}) for row in rows):
+                continue
+            if _fingerprint({'requested': [row['chrt_id'] for row in rows], 'returned': rows, 'identity_scope': scope}) != run['source_digest']:
+                continue
+            totals = {}
+            for row in rows:
+                amount = row['amount']
+                if type(amount) is not int or amount < 0:
+                    raise ValueError('invalid_fbs_observation_quantity')
+                totals[row['nm_id']] = totals.get(row['nm_id'], 0) + amount
+            for nm, quantity in totals.items():
+                if nm in observations:
+                    observations[nm].append({'value': quantity, 'observed_at': run['snapshot_at'],
+                        'run_id': run['run_id'], 'generation_id': run['registry_run_id'], 'generation_digest': run['generation_digest'],
+                        'seller_warehouse_id': run['seller_warehouse_id'], 'source_digest': run['source_digest'],
+                        'scope': 'confirmed_warehouse_observation', 'day_coverage': 'observations_only'})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return observations

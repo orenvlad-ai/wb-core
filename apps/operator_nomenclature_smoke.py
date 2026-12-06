@@ -28,7 +28,7 @@ class Tests(unittest.TestCase):
         self.provider=FakeBarcodeSource()
         self.supplier=SupplierShipmentsBlock(runtime=self.runtime,barcode_source=self.provider,timestamp_factory=lambda:NOW)
         self.supplier.list_sku_groups()
-        self.supplier.create_sku_group({"group_key":"clear","label":"Clean"})
+        self.supplier.create_sku_group({"group_key":"clear","label":"Synthetic Clear"})
         self.entry=Entry.__new__(Entry);self.entry.runtime=self.runtime;self.entry.supplier_shipments_block=self.supplier
         self.counter=0
     def identity(self):
@@ -238,6 +238,12 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'used'):
             self.entry.handle_sku_groups_delete_request('clear',actor='tester',request_id=self.identity())
         self.assertTrue(self.runtime.load_sku_group('clear')['is_active'])
+    def test_two_rows_cannot_introduce_the_same_wb_identity(self):
+        first = self.create()
+        with self.assertRaisesRegex(ValueError, 'wb_card_identity_conflict: 101'):
+            self.create(nomenclature_name='Second product', match_key='clear|second', barcode='4600000000202')
+        self.assertEqual([row['item_id'] for row in self.runtime.list_nomenclature_items()], [first['item']['item_id']])
+
     def test_import_exact_file_atomic_invalid_and_same_identity(self):
         first=self.create();self.finance().recalculate_stale_cost_weeks()
         body,filename,_type=self.supplier.export_nomenclature_xlsx();book=load_workbook(BytesIO(body))
@@ -326,6 +332,65 @@ class Tests(unittest.TestCase):
         ordinary(self.runtime);self.finance().recalculate_stale_cost_weeks()
         self.assertEqual(self.read(accepted)['state'],'completed')
         with heavy_admitted(self.runtime.runtime_dir,operation='fixture'):self.assertEqual(op.drain_external(self.runtime,block=self.supplier),[])
+    def test_dated_settings_on_same_day_future_and_retroactive_edits(self):
+        from packages.application import sku_catalog
+        from packages.application.ready_publication import readonly
+        item = self.create(tags=["ручная"], visible_in_table=False,
+                           assortment_change={"effective_date": "2026-12-03",
+                                              "in_assortment": True, "completeness_rule": "stock_or_order"})["item"]
+        def edit(day, **changes):
+            old = self.runtime.load_nomenclature_item(item["item_id"])
+            payload = {"_operator_request_id": self.identity(),
+                       "_operator_expected_revision": old["operator_source_revision"],
+                       "assortment_change": {"effective_date": day, **changes}}
+            saved = self.entry.handle_nomenclature_patch_request(item["item_id"], payload, actor="tester")
+            replay = self.entry.handle_nomenclature_patch_request(item["item_id"], payload, actor="tester")
+            self.assertEqual(saved["item"]["operator_source_revision"], replay["item"]["operator_source_revision"])
+            self.assertEqual(saved["item"]["assortment_history"], replay["item"]["assortment_history"])
+        with readonly(self.runtime.db_path) as conn:
+            original = sku_catalog.read_catalog_snapshot(conn)
+        edit("2026-12-07", in_assortment=False)
+        edit("2026-12-03", completeness_rule="always")
+        edit("2026-12-01", in_assortment=False)
+        with readonly(self.runtime.db_path) as conn:
+            updated = sku_catalog.read_catalog_snapshot(conn)
+        self.assertNotEqual(original.version, updated.version)
+        self.assertEqual([101], [r["nm_id"] for r in original.select("unresolved", "2026-12-01")])
+        self.assertEqual([], list(updated.select("visible")))
+        self.assertEqual([], list(updated.select("working", "2026-12-02")))
+        r, = updated.select("working", "2026-12-06")
+        self.assertEqual((["ручная"], "always"), (r["tags"], updated.settings_on(r, "2026-12-06")["completeness_rule"]))
+        self.assertEqual([], list(updated.select("working", "2026-12-07")))
+        self.assertEqual("stock_or_order", original.settings_on(original.items[0], "2026-12-06")["completeness_rule"])
+
+    def test_wb_operator_sync_retries_only_unavailable_stock_source(self):
+        self.provider.cards = [{"nm_id": 101, "vendor_code": "Clean iPhone 17",
+                                "title": "iPhone 17", "barcodes": ["4600000000101"]}]
+        calls = []
+        def provider(runtime, key, accepted_at):
+            calls.append(key)
+            if key == "fbs" and calls.count(key) == 1:
+                raise ValueError("unavailable")
+            return {"observed_at": NOW, "source_digest": "sha256:test", "quantities": {"101": "0"}}
+        request = self.entry.handle_nomenclature_barcode_sync_request(
+            {"include_stocks": True, "_operator_request_id": self.identity()}, actor="tester")
+        with heavy_admitted(self.runtime.runtime_dir, operation="fixture"), patch(
+                "packages.application.sku_catalog_stock_sync.read_source", side_effect=provider):
+            op.drain_external(self.runtime, block=self.supplier)
+            first = self.read(request)["processing_receipt"]["external"]["native_result"]["sources"]
+            self.assertEqual("ok", first["cards"]["status"])
+            self.assertEqual("unavailable", first["fbs"]["status"])
+            self.assertNotIn("quantities", first["fbs"])
+            self.assertEqual("0", first["wb"]["quantities"]["101"])
+            op.drain_external(self.runtime, block=self.supplier)
+            result = self.read(request)["processing_receipt"]["external"]["native_result"]["sources"]
+        self.assertEqual(["wb", "fbs", "fbs"], calls)
+        self.assertEqual(first["wb"], result["wb"])
+        self.assertEqual(1, len(self.provider.card_calls))
+        item, = self.runtime.list_nomenclature_items(read_only=True)
+        self.assertEqual(("other", False, [], []),
+                         (item["product_type"], item["is_active"], item["assortment_history"], item["tags"]))
+
     def test_barcode_explicit_task_stale_and_manual_no_change(self):
         first=self.create();identity=first['item']['item_id'];self.finance().recalculate_stale_cost_weeks()
         accepted=self.entry.handle_nomenclature_item_barcode_sync_request(identity,actor='tester',request_id=self.identity())

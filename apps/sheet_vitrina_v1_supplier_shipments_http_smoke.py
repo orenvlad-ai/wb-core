@@ -1013,6 +1013,10 @@ def main() -> None:
                 "Совместимые модели",
                 "Ключи совместимости",
                 "Обновлено",
+                "В таблице",
+                "Метки JSON",
+                "Правила по датам JSON",
+                "Версия строки",
             ]
             if exported_headers != expected_headers:
                 raise AssertionError(f"nomenclature export headers changed unexpectedly: {exported_headers}")

@@ -531,21 +531,13 @@ def _nomenclature_identity_index(
     ).fetchone()
     if table_exists is None:
         return {}, set(), {}, {}
-    columns = {
-        str(row["name"])
-        for row in conn.execute(
-            "PRAGMA table_info(sheet_vitrina_v1_nomenclature_items)"
-        ).fetchall()
-    }
-    rows = conn.execute("SELECT * FROM sheet_vitrina_v1_nomenclature_items").fetchall()
+    from packages.application.sku_catalog import read_catalog_snapshot
+    snapshot = read_catalog_snapshot(conn)
+    rows = snapshot.select("full")
     aliases: dict[str, set[str]] = {}
     groups: dict[str, str] = {}
     items: dict[str, dict[str, Any]] = {}
-    product_type_groups = {
-        "clear": "Clean",
-        "anti_spy": "Anti-Spy",
-        "matte": "Matte",
-    }
+    product_type_groups = {str(g["group_key"]).casefold(): g["label"] for g in snapshot.groups}
     scalar_fields = (
         "nm_id",
         "vendor_code",
@@ -555,6 +547,7 @@ def _nomenclature_identity_index(
     )
     json_fields = ("barcodes_json", "aliases_json")
     for row in rows:
+        columns = row.keys()
         nm = str(row["nm_id"] or "") if "nm_id" in columns else ""
         if not nm or nm == "0":
             continue
@@ -873,6 +866,7 @@ class WbFinanceWeeklyBlock:
         self._canonical_cost_resolution_cache: dict[
             tuple[str, ...], dict[str, Any]
         ] = {}
+        self._nomenclature_cache_key = None
         self._nomenclature_cache_connection: sqlite3.Connection | None = None
         self._nomenclature_cache: tuple[
             dict[str, str], set[str], dict[str, str], dict[str, dict[str, Any]]
@@ -3069,9 +3063,18 @@ class WbFinanceWeeklyBlock:
     def _nomenclature_identity_index(
         self, conn: sqlite3.Connection
     ) -> tuple[dict[str, str], set[str], dict[str, str], dict[str, dict[str, Any]]]:
-        if self._nomenclature_cache_connection is not conn:
+        from packages.application.ready_publication import REVISIONS
+        from packages.application.sku_catalog import ITEMS, GROUPS
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (REVISIONS,)).fetchone():
+            key = tuple(tuple(r) for r in conn.execute(
+                f"SELECT source_table,revision FROM {REVISIONS} WHERE source_table IN (?,?) ORDER BY source_table",
+                (ITEMS, GROUPS)))
+        else:
+            key = ()
+        if len(key) != 2 or self._nomenclature_cache_connection is not conn or self._nomenclature_cache_key != key:
             self._nomenclature_cache = _nomenclature_identity_index(conn)
             self._nomenclature_cache_connection = conn
+            self._nomenclature_cache_key = key
         return self._nomenclature_cache
 
     def _resolve_canonical_cost(
@@ -3335,8 +3338,7 @@ class WbFinanceWeeklyBlock:
             if resolution.get("status") != "resolved":
                 unmatched_units += gross_qty
                 sku = nm_id or str(
-                    row.get("nmId")
-                    or row.get("vendorCode")
+                    row.get("vendorCode")
                     or row.get("sku")
                     or "unknown"
                 )
@@ -6589,7 +6591,9 @@ class WbFinanceWeeklyBlock:
                 "ORDER BY nm_id,rowid"
             ).fetchall():
                 check_deadline()
-                add("nomenclature", str(row["nm_id"] or ""), dict(row))
+                # Commercial display/assortment decisions do not change historical costing.
+                material = {k: row[k] for k in row.keys() if k != "catalog_settings_json"}
+                add("nomenclature", str(row["nm_id"] or ""), material)
 
         relevant_wb_keys: set[tuple[str, str]] = set()
         relevant_wb_nm_ids: set[int] = set()

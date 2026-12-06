@@ -69,6 +69,17 @@ class CountingBlock:
                 items=[StocksItem(nm_id, 7, 7, 0, 0, 0, 0, 0) for nm_id in nm_ids],
                 warehouse_granularity_complete=False,
             ))
+        if self.source_key == "fin_report_daily":
+            from apps.finance_daily_report_contract_smoke import Fixtures, row
+            # Exercise the real finance adapter and proof validator with a full
+            # requested roster and terminal 204 after the observed report page.
+            with TemporaryDirectory(prefix="refresh-read-finance-") as directory:
+                payload = Fixtures(Path(directory)).run(
+                    [row(index + 1, nm_id, rrDate=request_date)
+                     for index, nm_id in enumerate(request.nm_ids)],
+                    roster=request.nm_ids, snapshot_date=request_date,
+                )
+            return SimpleNamespace(result=payload)
         payload = SimpleNamespace(
             kind="success",
             items=_build_items(self.source_key),
@@ -133,7 +144,7 @@ def _build_items(source_key: str) -> list[SimpleNamespace]:
         return [SimpleNamespace(nm_id=PROBE_NM_ID, card_rating=4.75, card_rating_raw="4.75", observed_at=REFRESHED_AT)]
     if source_key == "ads_bids":
         return [SimpleNamespace(nm_id=PROBE_NM_ID, ads_bid_search=12.0, ads_bid_recommendations=9.0)]
-    if source_key in {"sf_period", "spp", "stocks", "ads_compact", "fin_report_daily"}:
+    if source_key in {"sf_period", "spp", "ads_compact"}:
         return [SimpleNamespace(nm_id=PROBE_NM_ID)]
     return []
 

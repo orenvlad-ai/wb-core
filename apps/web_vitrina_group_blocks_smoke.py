@@ -591,7 +591,11 @@ def main():
     with server:
         runtime=server.entrypoint.runtime
         block=server.entrypoint.supplier_shipments_block
-        items=block.list_nomenclature()['items']
+        # A GET is side-effect free. Prepare the same configured identities as a
+        # deployed installation before testing the grouped History compiler.
+        block.bootstrap_nomenclature_from_config()
+        from packages.application.nomenclature_activation_intents import drain_nomenclature_activation_intents
+        drain_nomenclature_activation_intents(runtime, raise_errors=True)
         block.update_sku_group('clean',{'display_order':7,'label':'Clean renamed'})
         block.update_sku_group('matte',{'display_order':2})
         before=hashlib.sha256(runtime.db_path.read_bytes()).hexdigest()

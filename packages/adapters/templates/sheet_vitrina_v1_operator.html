@@ -14447,8 +14447,7 @@
       }
 
       function fbsSkuCategoryLabel(row) {
-        const raw = String(row.category || "");
-        return ({"no frame clean":"NF Clean", "no frame matte":"NF Mate", "no frame anti-spy":"NF Anti-Spy"}[raw.trim().replace(/\s+/g, " ").toLowerCase()] || raw || "Без категории");
+        return String(row.category || "Без группы");
       }
 
       function updateFbsSkuChecks() {
@@ -14485,7 +14484,7 @@
           if (!groups.has(category)) groups.set(category, []);
           groups.get(category).push(row);
         });
-        fbsSkuSelection.groups = Array.from(groups, ([name, rows]) => ({name, rows:rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "ru") || a.nm_id - b.nm_id)})).sort((a, b) => a.name.localeCompare(b.name, "ru"));
+        fbsSkuSelection.groups = Array.from(groups, ([name, rows]) => ({name, rows:rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "ru") || a.nm_id - b.nm_id)}));
         const signature = JSON.stringify(fbsSkuSelection.groups.map((group) => [group.name, group.rows.map((row) => [row.nm_id, row.name])]));
         if (signature !== fbsSkuSelection.signature) {
           const top = list.scrollTop;
@@ -15486,11 +15485,16 @@
         statusElement.textContent = (daily ? "Загружено дней: " : "Загружено недель: ") + weeks.length + "; отчётов: " + weeks.reduce((sum, week) => sum + Number(week.report_count || 0), 0) +
           "; строк: " + new Intl.NumberFormat("ru-RU").format(weeks.reduce((sum, week) => sum + Number(week.raw_row_count || 0), 0)) + ".";
         statusElement.className = incompleteWeeks.length || sourceProblemWeeks.length ? "section-message error" : "section-message success";
+        const matchingProblems = weeks.flatMap((week) => (week.cost_coverage && week.cost_coverage.problem_skus || []).map((problem) => ({week, problem})));
+        const matchingMarkup = matchingProblems.length ? '<details class="wb-finance-matching"><summary>SKU для сверки себестоимости и идентичности · ' + matchingProblems.length + '</summary><ul>' + matchingProblems.map(({week, problem}) => {
+          const identity = problem.nm_id ? 'nmId ' + problem.nm_id : 'Идентификатор ' + (problem.sku || 'не передан');
+          return '<li>' + escapeHtml(formatPeriod(week) + ' · ' + identity + (problem.operation_date ? ' · операция ' + problem.operation_date : '') + (problem.reason ? ' · ' + problem.reason : '')) + '</li>';
+        }).join('') + '</ul></details>' : '';
         notesElement.innerHTML =
           "<p>Единый источник себестоимости выбирается построчно: стоимость того же nmId на 01.07 проецируется на более ранние операции; с 01.07 используется стоимость на дату операции. При её отсутствии допускается явно утверждённая оценка того же товара с указанием исходной даты. Выручка учитывается полностью; прибыль после себестоимости доступна только при полном покрытии стоимости. Legacy COST_PRICE и отдельный Finance retro-map в расчёте не участвуют.</p>" +
           "<p>Агентское вознаграждение и эквайринг показаны отдельно и учитываются по одному разу. Приёмка/транзит исключаются из расходов периода только при exact Finance↔supply cost-layer lineage; неподтверждённая сумма остаётся расходом.</p>" +
           "<p>СПП FBO/FBS: средний процент по количеству проданных единиц в России; неизвестный канал или отсутствующий СПП не приравниваются к нулю. Покрытие указано в подсказке периода.</p>" +
-          (incompleteWeeks.length ? "<p class=\"wb-finance-warning\">Не удалось полностью рассчитать себестоимость для периодов: " + incompleteWeeks.map(formatPeriod).join(", ") + ". Откройте tooltip периода для списка SKU и причин.</p>" : "") +
+          (incompleteWeeks.length ? "<p class=\"wb-finance-warning\">Не удалось полностью рассчитать себестоимость для периодов: " + incompleteWeeks.map(formatPeriod).join(", ") + ". Список SKU и причин приведён ниже.</p>" : "") + matchingMarkup +
           (sourceProblemWeeks.length ? "<p class=\"wb-finance-warning\">Finance source требует внимания: " + sourceProblemWeeks.map((week) => formatPeriod(week) + " — " + financeStatusLabel(week.status, false)).join("; ") + ".</p>" : "");
         window.requestAnimationFrame(() => { tableElement.scrollLeft = tableElement.scrollWidth; });
         scheduleEmbeddedHeightPost();

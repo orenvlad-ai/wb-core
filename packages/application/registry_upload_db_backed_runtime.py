@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from packages.business_time import business_date_from_timestamp
 
+from packages.application import sku_catalog
 from packages.application.change_registry import ensure_change_registry_schema
 from packages.application.ready_publication import record_source, ExpectedReady, replace_ready
 from packages.application.cost_price_upload import CostPriceUploadBlock, parse_cost_price_upload_payload
@@ -8321,6 +8322,30 @@ class RegistryUploadDbBackedRuntime:
             conn.commit()
             return cursor.rowcount > 0
 
+    def nomenclature_catalog_view(self):
+        """Project the settings page and both CAS tokens from the same read transaction."""
+        from packages.application.ready_publication import readonly
+        from packages.application.nomenclature_activation_intents import source_statuses
+        from packages.application.operator_nomenclature import digest
+        from collections import Counter
+        mode = sku_catalog.catalog_read_mode()
+        if not self.db_path.exists():
+            return {"items": [], "sku_groups": [], "catalog_version": None, "cycle_mode": mode}
+        with readonly(self.db_path) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (sku_catalog.ITEMS,)).fetchone():
+                return {"items": [], "sku_groups": [], "catalog_version": None, "cycle_mode": mode}
+            snapshot = sku_catalog.read_catalog_snapshot(conn)
+            statuses = source_statuses(conn)
+            items = []
+            for row in snapshot.items:
+                raw = {k: v for k, v in row.items() if k not in {"visible_in_table", "tags", "assortment_history"}}
+                items.append({**_nomenclature_item_to_dict(raw), **statuses.get(raw["item_id"], {}),
+                              "operator_source_revision": digest(raw)})
+            counts = Counter(row.get("product_type") for row in snapshot.items)
+            groups = [{**_sku_group_to_dict(g), "usage_count": counts[g["group_key"]], "operator_source_revision": digest(g)}
+                      for g in snapshot.groups if not g.get("is_deleted")]
+        return {"items": items, "sku_groups": groups, "catalog_version": snapshot.version, "cycle_mode": mode}
+
     def list_nomenclature_items(self, *, active_only: bool = False, read_only: bool = False) -> list[dict[str, Any]]:
         from packages.application.ready_publication import readonly
         if read_only and not self.db_path.exists():
@@ -8506,12 +8531,12 @@ class RegistryUploadDbBackedRuntime:
                 existing = {
                     str(row["item_id"]): row
                     for row in conn.execute(
-                        "SELECT item_id,is_active,is_hidden,nm_id,updated_at "
-                        "FROM sheet_vitrina_v1_nomenclature_items "
+                        "SELECT * FROM sheet_vitrina_v1_nomenclature_items "
                         f"WHERE item_id IN ({','.join('?' for _ in prepared_items)})",
                         [str(item["item_id"]) for item in prepared_items],
                     ).fetchall()
                 } if prepared_items else {}
+                sku_catalog.validate_new_wb_identities(conn, prepared_items, existing)
                 if operator_request is not None:
                     from packages.application import operator_nomenclature as operator
                     before_rows={str(item['item_id']):conn.execute('SELECT * FROM sheet_vitrina_v1_nomenclature_items WHERE item_id=?',(item['item_id'],)).fetchone() for item in prepared_items}
@@ -8560,6 +8585,17 @@ class RegistryUploadDbBackedRuntime:
                     else:
                         staged_rows.append(prepared)
                 _upsert_nomenclature_rows(conn, staged_rows)
+                for item in items:
+                    prior = existing.get(item["item_id"])
+                    settings = sku_catalog.merge_settings(
+                        dict(prior) if prior is not None else {}, item.get("_catalog_patch", {}),
+                        hidden=bool(item.get("is_hidden")),
+                    )
+                    if prior is None and settings == "{}":
+                        continue
+                    if prior is None or prior["catalog_settings_json"] != settings:
+                        conn.execute(f"UPDATE {sku_catalog.ITEMS} SET catalog_settings_json=? WHERE item_id=?",
+                                     (settings, item["item_id"]))
                 record_source_write(
                     conn, desired_items=prepared_items,
                     staged_item_ids={item["item_id"] for item in activation_items},
@@ -8653,7 +8689,7 @@ class RegistryUploadDbBackedRuntime:
             raise ValueError(f"nomenclature item not found: {item_id}")
         return loaded
 
-    def list_sku_groups(self, *, include_inactive: bool = True, read_only: bool = False) -> list[dict[str, Any]]:
+    def list_sku_groups(self, *, include_inactive: bool = True, read_only: bool = False, include_deleted: bool = False) -> list[dict[str, Any]]:
         from packages.application.ready_publication import readonly
         if read_only and not self.db_path.exists():
             return []
@@ -8664,13 +8700,15 @@ class RegistryUploadDbBackedRuntime:
                 _ensure_schema(conn)
             elif not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", ("sheet_vitrina_v1_sku_groups",)).fetchone():
                 return []
-            where_clause = "" if include_inactive else "WHERE is_active = 1"
+            group_columns = {column[1] for column in conn.execute("PRAGMA table_info(sheet_vitrina_v1_sku_groups)")}
+            predicates = ([] if include_inactive else ["is_active = 1"]) + (["is_deleted = 0"] if "is_deleted" in group_columns and not include_deleted else [])
+            where_clause = "WHERE " + " AND ".join(predicates) if predicates else ""
             rows = conn.execute(
                 f"""
                 SELECT *
                 FROM sheet_vitrina_v1_sku_groups
                 {where_clause}
-                ORDER BY display_order ASC, group_key ASC
+                ORDER BY {"display_order ASC," if "display_order" in group_columns else ""} group_key ASC
                 """
             ).fetchall()
             from packages.application.operator_nomenclature import digest as operator_digest
@@ -8708,8 +8746,14 @@ class RegistryUploadDbBackedRuntime:
                 from packages.application import operator_nomenclature as operator
                 before_row=conn.execute('SELECT * FROM sheet_vitrina_v1_sku_groups WHERE group_key=?',(group_key,)).fetchone()
                 operator.before_write(conn,operator_request,{group_key:dict(before_row) if before_row else None})
-                if not group.get('is_active',True):
-                    operator.require_group_unused(conn,group_key)
+            label = str(group.get("label") or group_key).strip()
+            if not group.get("is_deleted") and any(row["label"].casefold() == label.casefold() for row in conn.execute("SELECT label FROM sheet_vitrina_v1_sku_groups WHERE group_key != ? AND is_deleted = 0", (group_key,))):
+                raise ValueError("sku group label already exists")
+            from packages.application import operator_nomenclature as group_operator
+            if group.get("is_deleted"):
+                group_operator.require_group_unused(conn, group_key, all_references=True)
+            elif not group.get("is_active", True):
+                group_operator.require_group_unused(conn, group_key)
             conn.execute(
                 """
                 INSERT INTO sheet_vitrina_v1_sku_groups(
@@ -8719,25 +8763,31 @@ class RegistryUploadDbBackedRuntime:
                     is_active,
                     is_system,
                     display_order,
+                    visible_on_site,
+                    is_deleted,
                     created_at,
                     updated_at
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_key) DO UPDATE SET
                     label = excluded.label,
                     aliases_json = excluded.aliases_json,
                     is_active = excluded.is_active,
                     is_system = excluded.is_system,
                     display_order = excluded.display_order,
+                    visible_on_site = excluded.visible_on_site,
+                    is_deleted = excluded.is_deleted,
                     updated_at = excluded.updated_at
                 """,
                 (
                     group_key,
-                    str(group.get("label") or group_key),
+                    label,
                     json.dumps([str(alias) for alias in aliases if str(alias or "").strip()], ensure_ascii=False),
                     1 if bool(group.get("is_active", True)) else 0,
                     1 if bool(group.get("is_system")) else 0,
                     int(group.get("display_order", 0)),
+                    int(bool(group.get("visible_on_site", True))),
+                    int(bool(group.get("is_deleted", False))),
                     created_at,
                     updated_at,
                 ),
@@ -11203,6 +11253,7 @@ def _nomenclature_item_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     if barcode and barcode not in barcodes:
         barcodes = [barcode, *barcodes]
     return {
+        **sku_catalog.public_settings(dict(row)),
         "item_id": row["item_id"],
         "is_active": bool(row["is_active"]),
         "is_hidden": bool(row["is_hidden"]),
@@ -11246,7 +11297,9 @@ def _nomenclature_item_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 def _sku_group_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "group_key": row["group_key"],
-        "display_order": row["display_order"],
+        "display_order": row["display_order"] if "display_order" in row.keys() else 0,
+        "visible_on_site": bool(row["visible_on_site"]) if "visible_on_site" in row.keys() else True,
+        "is_deleted": bool(row["is_deleted"]) if "is_deleted" in row.keys() else False,
         "label": row["label"] or row["group_key"],
         "aliases": [str(item) for item in _loads_json_list(row["aliases_json"]) if str(item or "").strip()],
         "is_active": bool(row["is_active"]),
@@ -13781,6 +13834,8 @@ def _ensure_schema_uncached(
         """
     )
     _ensure_column(conn, table_name="sheet_vitrina_v1_sku_groups", column_name="display_order", column_sql="INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, table_name="sheet_vitrina_v1_sku_groups", column_name="visible_on_site", column_sql="INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(conn, table_name="sheet_vitrina_v1_sku_groups", column_name="is_deleted", column_sql="INTEGER NOT NULL DEFAULT 0")
     ensure_ff_pool_foundation_schema(conn)
     ensure_ff_pool_document_schema(conn)
     ensure_ff_pool_fbs_applicability_schema(conn)
@@ -13937,6 +13992,7 @@ def _ensure_schema_uncached(
         ("wb_synced_at", "TEXT NOT NULL DEFAULT ''"),
         ("wb_sync_status", "TEXT NOT NULL DEFAULT ''"),
         ("wb_sync_evidence_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("catalog_settings_json", "TEXT NOT NULL DEFAULT '{}'"),
     ):
         _ensure_column(
             conn,

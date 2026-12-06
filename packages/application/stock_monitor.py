@@ -394,7 +394,13 @@ class StockMonitorService:
             scope = read_stock_catalog_scope(conn)
             if not scope['complete']:
                 raise ValueError('Каталог SKU неполон; предыдущий снимок мониторинга сохранён.')
-            items = scope['items']
+            from packages.application.sku_catalog import read_catalog_snapshot
+            catalog = read_catalog_snapshot(conn)
+            if catalog.version != scope['catalog_version']:
+                raise ValueError('Версия справочника изменилась во время чтения мониторинга.')
+            admitted_ids = {row['item_id'] for row in scope['items']}
+            items = [row for row in catalog.items if row['item_id'] in admitted_ids]
+            group_order = {group['group_key']: index for index, group in enumerate(catalog.groups)}
             nm_ids = scope['nm_ids']
             national = read_national_samples(conn, nm_ids=nm_ids, report_date=today)
             tables = _tables(conn)
@@ -410,8 +416,7 @@ class StockMonitorService:
             facilities = official.get('facilities') or []
             if not facilities:
                 raise ValueError('Официальный источник складов FBS недоступен; предыдущий снимок мониторинга сохранён.')
-            categories = {row['group_key']: row['label'] for row in
-                conn.execute('SELECT group_key,label FROM sheet_vitrina_v1_sku_groups')} if 'sheet_vitrina_v1_sku_groups' in tables else {}
+            categories = {group['group_key']: group['label'] for group in catalog.groups}
             moscow = next((f['facility_id'] for f in facilities if 'москва' in (str(f.get('city', '')) + ' ' + str(f.get('name', ''))).casefold()), '')
             delivery_days = 30
             settings_source = 'defaults'
@@ -449,6 +454,8 @@ class StockMonitorService:
             if any(value is None for value in quantities):
                 row_warnings.append('Общий остаток недоступен: нет полного допустимого снимка одного из складов.')
             rows.append({'nm_id': nm, 'name': _sku_name(item),
+                'group_key': item.get('product_type') or '',
+                'group_order': group_order.get(item.get('product_type'), len(group_order)),
                 'category': categories.get(item.get('product_type'), str(item.get('product_type') or item.get('wb_subject_name') or '')),
                 'current_stock': sum(quantities) if all(value is not None for value in quantities) else None,
                 'avg_daily_sales': estimate.daily_demand, 'demand_source': 'national_orderCount',
@@ -465,7 +472,8 @@ class StockMonitorService:
             'contract_version': SCHEMA_VERSION, 'status': 'ready' if all(r['current_stock'] is not None and r['avg_daily_sales'] is not None for r in rows) else 'partial',
             'generated_at': now.isoformat(), 'report_date': today.isoformat(), 'period_days': period_days,
             'rows': rows, 'inbounds': inbounds, 'warnings': warnings,
-            'source_fingerprint': fingerprint,
+            'source_fingerprint': fingerprint, 'catalog_version': scope['catalog_version'],
+            'catalog_purpose': 'stock',
             'delivery_days': delivery_days, 'delivery_settings_source': settings_source,
             'freshness': {'fbs_captured_at': official.get('captured_at'), 'wb_captured_at': wb_source.get('captured_at')},
             'fbs_coverage': history.coverage,

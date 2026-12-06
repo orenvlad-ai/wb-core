@@ -14,6 +14,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping
 
+from packages.application import sku_catalog
 from packages.adapters.seller_portal_transit_costs import (
     SELLER_PORTAL_SUPPLY_COST_ENDPOINT_PATH,
     SELLER_PORTAL_TRANSIT_COST_EVIDENCE_TYPE,
@@ -1068,6 +1069,8 @@ class OurWbCostBlock:
         }
 
     def _load_active_sku_names(self) -> dict[int, str]:
+        if sku_catalog.unified_readers():
+            return {r["nm_id"]: r["display_name"] for r in sku_catalog.load_sku_rows(self.runtime, "full")}
         try:
             state = self.runtime.load_current_state()
         except Exception:

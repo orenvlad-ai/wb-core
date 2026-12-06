@@ -10,6 +10,7 @@ import re
 from typing import Any, Mapping
 from uuid import uuid4
 
+from packages.application import sku_catalog
 from packages.application.fbs_demand_history import load_daily_fbs_demand, estimate_fbs_demand
 from packages.application.official_fbs_stock_read import current_official_fbs_facilities
 from packages.application.factory_order_recommendation_export import (
@@ -147,7 +148,8 @@ class FbsFulfillmentOrderBlock:
         if report_date > current_business_date:
             raise ValueError("Дата расчёта не может быть в будущем")
 
-        active_skus = self._load_active_skus()
+        active_skus = (self._load_active_skus(report_date)
+                       if sku_catalog.unified_readers() else self._load_active_skus())
         if not active_skus:
             raise ValueError("Нет active SKU для расчёта")
         active_skus = _selected_skus(active_skus, settings.excluded_nm_ids)
@@ -527,7 +529,10 @@ class FbsFulfillmentOrderBlock:
             "accepted_or_inactive_excluded": True,
         }
 
-    def _load_active_skus(self) -> list[tuple[int, str]]:
+    def _load_active_skus(self, day=None) -> list[tuple[int, str]]:
+        if sku_catalog.unified_readers():
+            day = day or current_business_date_iso(self.now_factory())
+            return [(r["nm_id"], r["display_name"]) for r in sku_catalog.load_sku_rows(self.runtime, "working", day)]
         state = self.runtime.load_current_state()
         enabled = sorted(
             (item for item in state.config_v2 if item.enabled),
@@ -537,6 +542,9 @@ class FbsFulfillmentOrderBlock:
 
     def _sku_catalog(self, active_skus: list[tuple[int, str]]) -> list[dict[str, Any]]:
         """Metadata never expands the existing recommendation eligibility scope."""
+        if sku_catalog.unified_readers():
+            labels = {r["nm_id"]: r["group_name"] for r in sku_catalog.load_sku_rows(self.runtime, "full")}
+            return [{"nm_id": nm, "name": name, "category": labels.get(nm, "")} for nm, name in active_skus]
         labels = {}
         for group in self.runtime.list_sku_groups():
             label = str(group.get("label") or group["group_key"])

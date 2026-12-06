@@ -54,11 +54,12 @@ def dispatch(handler, parsed, *, user, same_origin, write_json):
         if not (0 < length <= 4096) or headers.get("Transfer-Encoding"):
             raise BidderError("Некорректный размер запроса", 413)
         data = json.loads(handler.rfile.read(length))
-        if not isinstance(data, dict) or set(data) not in ({"id", "pickups", "coverage"}, {"id", "pickups", "coverage", "skus"}):
+        if not isinstance(data, dict) or set(data) not in ({"id", "pickups", "coverage"}, {"id", "pickups", "coverage", "skus"}, {"id", "pickups", "coverage", "skus", "catalog_version"}):
             raise BidderError("Проверьте параметры замера")
         if not isinstance(data["id"], str) or str(UUID(data["id"])) != data["id"]:
             raise BidderError("Некорректный номер запуска")
-        run_id = store.submit(data["id"], user["username"], data["pickups"], data["coverage"], **({"skus": data["skus"]} if "skus" in data else {}))
+        selection = {key: data[key] for key in ("skus", "catalog_version") if key in data}
+        run_id = store.submit(data["id"], user["username"], data["pickups"], data["coverage"], **selection)
         respond(202, store.status(run_id))
     except BidderError as exc:
         respond(exc.status, {"error": str(exc)})
