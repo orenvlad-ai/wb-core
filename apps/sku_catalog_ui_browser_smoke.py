@@ -99,4 +99,7 @@ def run():
                 context.close();browser.close()
         finally:server.shutdown();server.server_close();thread.join(5)
     print('sku_catalog_ui_browser_smoke: OK (native HTTP, date preview, 65 IDs, pagination, modal focus/scroll, eight columns, group CRUD/hide, partial source display, narrow and low viewport)')
-if __name__=='__main__':run()
+if __name__=='__main__':
+    run()
+    from apps.sku_catalog_iframe_browser_smoke import run as run_iframe
+    run_iframe()
