@@ -20,6 +20,7 @@ from playwright.sync_api import expect,sync_playwright
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.ff_pool_surfaces_browser_smoke import _reserve_free_port
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
 from apps.nomenclature_activation_intents_smoke import fixture
 from packages.adapters.registry_upload_http_entrypoint import DEFAULT_SETTINGS_UI_PATH,DEFAULT_NOMENCLATURE_PATH,DEFAULT_SKU_GROUPS_PATH,DEFAULT_UPLOAD_PATH,DEFAULT_SHEET_PLAN_PATH,DEFAULT_SHEET_STATUS_PATH,DEFAULT_SHEET_OPERATOR_UI_PATH,build_registry_upload_http_server
 from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
@@ -51,7 +52,7 @@ def run(snapshot_path,evidence):
         base=f'http://127.0.0.1:{config.port}';url=base+DEFAULT_SETTINGS_UI_PATH+'?embedded=1'
         try:
             with sync_playwright() as pw:
-                browser=pw.chromium.launch();context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[];external=[]
+                browser=_launch_chromium(pw);context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[];external=[]
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 delayed_readback = {'enabled': False, 'request': None}
                 older_read = {'capture': False, 'request': None, 'response': None}
