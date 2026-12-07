@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.search_cluster_cleaner_write_fixture import fixture
 from apps.search_cluster_cleaner_separation_smoke import split
 from packages.application import operator_operations as journal
+from packages.application import operator_cleaner_operations as requests
 from packages.application import change_registry_search_cluster as cluster
 from packages.application.change_registry import ChangeRegistryRepository
 from packages.application.change_registry_observer import ChangeRegistryReadSurface
@@ -128,6 +129,27 @@ class ModuleHistoryTests(unittest.TestCase):
             page = self.page()
             self.assertEqual((page['unavailable_domains'], page['total']), (['wb_prices'], 2))
             self.assertEqual(self.detail('new-cleaner-id')['confirmed_count'], 2)
+
+    def test_missing_runtime_markers_do_not_expose_frozen_requests(self):
+        from packages.contracts.search_cluster_cleaner import CleanerError
+        store = self.f.store
+        account = self.f.account
+        scope = requests.CleanerScope(store.registry.runtime_dir, account.key, account.seller_id,
+                                      account.account_scope, 'g1', 'owner')
+        args = dict(allowed_domains={requests.DOMAIN}, cleaner_scope=scope)
+        self.assertEqual(journal.journal(self.db, **args)['status'], 'ready')
+        config = self.f.guard.directory / 'stage-e-config.json'
+        marker = store.registry.runtime_dir / 'cleaner_storage_transition.json'
+        with patch.dict(os.environ, {'CLEANER_STAGE_E_CONFIG_PATH': str(config)}), hidden(store.manifest_path), hidden(marker):
+            page = journal.journal(self.db, **args)
+            self.assertEqual((page['status'], page['unavailable_domains']), ('partial', [requests.DOMAIN]))
+            with self.assertRaises(journal.HistoryUnavailable):
+                journal.read_acceptance(self.db, 'cleaner-request:previous', **args)
+            with self.assertRaises(CleanerError):
+                requests.separated_items(selected={requests.DOMAIN}, scope=scope)
+            with store.registry.session('operational', mode='ro', operation='restored_request_fixture') as old:
+                with self.assertRaises(CleanerError):
+                    requests.source(old, selected={requests.DOMAIN}, scope=scope, db_path=self.db)
 
     def test_same_identity_in_different_sources_requires_domain(self):
         with self.f.store.transaction() as conn:

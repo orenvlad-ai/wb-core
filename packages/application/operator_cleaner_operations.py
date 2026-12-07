@@ -44,7 +44,12 @@ def source(conn,*,selected,scope,db_path):
     from packages.application.search_cluster_cleaner_store import CleanerStore
     from packages.contracts.search_cluster_cleaner import Account
     registry=StoreRegistry(scope.runtime_dir)
-    expected=CleanerStore(registry).path.resolve()
+    store = CleanerStore(registry)
+    store._verified_owner_manifest()
+    expected = store.path.resolve()
+    main = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == 'main'), '')
+    if not main or Path(main).resolve() != Path(db_path).resolve():
+        raise ValueError('operator_cleaner_source_binding_invalid')
     if Path(db_path).resolve()==registry.resolve('operational').resolve() and expected!=Path(db_path).resolve():
         return None  # The old copy is frozen migration evidence, never a live receipt.
     if Path(db_path).resolve()!=expected or scope.account!=Account(scope.seller_id,scope.account_scope).key:
@@ -188,8 +193,8 @@ def separated_items(*,selected,scope,identity=None):
     from packages.application.storage_registry import StoreRegistry
     from packages.application.search_cluster_cleaner_store import CleanerStore
     store=CleanerStore(StoreRegistry(scope.runtime_dir))
-    if not store.separated:return []
     with store.read() as conn:
+        if not store.separated:return []
         spec=source(conn,selected=selected,scope=scope,db_path=store.path)
         if not spec:return []
         table,key,columns,where,values,reader=spec
