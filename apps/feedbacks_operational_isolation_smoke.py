@@ -366,6 +366,118 @@ class Isolation(unittest.TestCase):
                 writer.rollback()
             print(json.dumps(dict(case='automatic_reply_cli',operational_write_attempts=len(proof['write_attempts']),wb_post_count=len(effects),state='published')))
 
+    def test_due_timer_manual_and_actual_cycle_sources_both_orders(self):
+        """A true due CLI admission crosses real search/funnel entrypoints."""
+        import argparse
+        import time
+        from apps import feedbacks_complaints_isolation_smoke as fixture
+        from apps import feedbacks_complaints_worker as worker_entry
+        from apps.sheet_vitrina_v1_feedbacks_auto_complaints_smoke import FakeFeedbacksBlock,FakeAiBlock,_row
+        from packages.application import feedback_complaints_dispatch as dispatch
+        from packages.application.secondary_service_entrypoints import complaints_service_entrypoint
+        from packages.application.sheet_vitrina_v1_feedbacks_auto_complaints import JsonFileFeedbacksAutoComplaintsStore
+
+        for kind in ('search','funnel'):
+            for source_first in (True,False):
+                with self.subTest(source=kind,source_first=source_first),TemporaryDirectory() as tmp,fixture.simulator() as (upstream,effects),loopback_only(),patch.dict(os.environ,{'SELLER_PORTAL_CANONICAL_SUPPLIER_ID':'fixture'}):
+                    runtime=Path(tmp);owner=user(runtime);manual=fixture.fixture(runtime,upstream)
+                    receipt=manual.submit_selected(fixture.body('manual','exact-manual'))
+                    store=JsonFileFeedbacksAutoComplaintsStore(runtime,now_factory=lambda:datetime.now(timezone.utc)-timedelta(days=2))
+                    store.save_schedules([dict(id='due-crossing',enabled=True,local_time_hhmm='00:00')])
+                    queue=dispatch.ComplaintDispatch(runtime)
+                    scheduled=None
+                    def due_tick():
+                        nonlocal scheduled
+                        tick,_=run_cli(runtime,'sheet_vitrina_v1_feedbacks_auto_complaints_tick.py')
+                        self.assertEqual(tick['status'],'started')
+                        scheduled=tick['started_runs'][0]['run_id']
+                    def factory(path):
+                        app=complaints_service_entrypoint(path)
+                        app.feedbacks_complaints_block.status_sync_runner=manual.status_sync_runner
+                        fixture.block_holder[:]=[app.feedbacks_complaints_block]
+                        due=datetime.fromisoformat(store.get_run(scheduled)['due_at'].replace('Z','+00:00'))
+                        app.feedbacks_auto_complaints_block.feedbacks_block=FakeFeedbacksBlock([_row('automatic',(due-timedelta(hours=2)).isoformat(),1)])
+                        app.feedbacks_auto_complaints_block.feedbacks_ai_block=FakeAiBlock({'automatic':'yes'})
+                        return app
+                    class WorkerParser(argparse.ArgumentParser):
+                        def parse_args(self,args=None,namespace=None):
+                            # Bind only this CLI's arguments, leaving the real
+                            # source collector's argv untouched in its thread.
+                            return super().parse_args(['--runtime-dir',str(runtime),'--once'],namespace)
+                    def worker():
+                        with patch.object(worker_entry,'argparse',SimpleNamespace(ArgumentParser=WorkerParser)),patch.object(worker_entry,'complaints_service_entrypoint',side_effect=factory):
+                            worker_entry.main()
+                    entered=threading.Event();release=threading.Event()
+                    sent=threading.Event();finish=threading.Event()
+                    seen=[];errors=[];threads=[]
+                    def launch(fn):
+                        def checked():
+                            try:fn()
+                            except BaseException as exc:errors.append(exc)
+                        thread=threading.Thread(target=checked);thread.start();threads.append(thread);return thread
+                    def after_post(identity):
+                        if identity=='manual':
+                            sent.set()
+                            if not source_first:self.assertTrue(finish.wait(3))
+                    started=time.monotonic()
+                    with closing(sqlite3.connect(owner.db_path)) as writer:
+                        writer.execute('BEGIN IMMEDIATE')
+                        with observed(runtime) as proof:
+                            try:
+                                with fixture.actual_source(kind,runtime,entered,release,seen) as source:
+                                    if source_first:
+                                        source_thread=launch(source);self.assertTrue(entered.wait(2))
+                                        # The actual timer runs while the real
+                                        # cycle source owns the seller cabinet.
+                                        due_tick()
+                                        with fixture.dom_transport(upstream,runtime):worker()
+                                        self.assertEqual(effects,[])
+                                        self.assertEqual(queue.status()['pending'],2)
+                                        release.set();source_thread.join(3)
+                                        with queue.connect() as local:local.execute('UPDATE jobs SET ready_after=0')
+                                        with fixture.dom_transport(upstream,runtime,lose=True):worker()
+                                        self.assertEqual(effects,['manual'])
+                                    else:
+                                        due_tick()
+                                        with fixture.dom_transport(upstream,runtime,after_post=after_post):
+                                            complaint_thread=launch(worker);self.assertTrue(sent.wait(2))
+                                            source_thread=launch(source)
+                                            ticket_path=fixture.guard.seller_portal_automation_lock_path(runtime).with_suffix('.waiters.json')
+                                            deadline=time.monotonic()+1.5
+                                            while time.monotonic()<deadline:
+                                                tickets=json.loads(ticket_path.read_text()) if ticket_path.exists() else {}
+                                                if any(item.get('priority')==0 for item in tickets.values()):break
+                                                time.sleep(0.01)
+                                            self.assertTrue(any(item.get('priority')==0 for item in tickets.values()),tickets)
+                                            self.assertFalse(entered.is_set())
+                                            finish.set();self.assertTrue(entered.wait(2))
+                                            self.assertEqual(effects,['manual'])
+                                            complaint_thread.join(2)
+                                            self.assertFalse(complaint_thread.is_alive())
+                                            release.set();source_thread.join(3)
+                                self.assertFalse(errors,errors)
+                                self.assertEqual(seen,[kind])
+                                # Fresh worker reconstructs exact accepted IDs;
+                                # source-first includes a lost manual POST reply.
+                                with queue.connect() as local:local.execute('UPDATE jobs SET ready_after=0')
+                                with fixture.dom_transport(upstream,runtime):worker()
+                                self.assertEqual(effects,['manual','automatic'])
+                                self.assertEqual(queue.status()['pending'],0)
+                                self.assertEqual(manual.get_submit_job(receipt['run_id'])['status'],'success')
+                                self.assertEqual(store.get_run(scheduled)['status'],'completed')
+                                repeat,_=run_cli(runtime,'sheet_vitrina_v1_feedbacks_auto_complaints_tick.py')
+                                self.assertEqual(repeat['status'],'no_due_schedules')
+                                with fixture.dom_transport(upstream,runtime):worker()
+                                self.assertEqual(effects,['manual','automatic'])
+                            finally:
+                                finish.set();release.set()
+                                for thread in threads:thread.join(4)
+                                self.assertTrue(all(not thread.is_alive() for thread in threads))
+                        writer.rollback()
+                    print(json.dumps(dict(case='due_timer_cycle_source',source=kind,source_first=source_first,
+                        elapsed_seconds=round(time.monotonic()-started,3),operational_write_attempts=len(proof['write_attempts']),
+                        wb_effects=effects,pending=queue.status()['pending'],scheduled_id=scheduled,manual_id=receipt['run_id'])))
+
     def test_real_review_sync_HTTP_manual_reply_worker_lost_response(self):
         from apps.registry_upload_http_entrypoint_auth_smoke import _password_hash
         from apps.wb_autoanswers_runtime_test import successful_result
