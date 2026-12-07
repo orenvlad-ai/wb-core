@@ -16,6 +16,7 @@ from apps.search_cluster_cleaner_write_fixture import fixture
 from apps.search_cluster_cleaner_separation_smoke import split, common_count, drain_audit, Crash
 from packages.application import search_cluster_cleaner_audit_stage as stage
 from packages.application import change_registry_search_cluster as domain
+from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
 from packages.application.search_cluster_cleaner_audit_transport import CleanerAuditOutbox, deliver_audit
 from packages.application.change_registry import ChangeRegistryRepository
 from packages.contracts.search_cluster_cleaner import CleanerError, Target
@@ -260,6 +261,10 @@ class SmallPublicationTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError) as err:
                     deliver_audit(f.store, limit=1)
                 self.assertEqual(err.exception.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                with patch("packages.application.search_cluster_cleaner_audit_transport._quota_recovery_pause",
+                           side_effect=AuditCpuWait("quota unavailable")):
+                    with self.assertRaises(AuditCpuWait):
+                        deliver_audit(f.store, limit=1)
                 self.assertEqual(common_count(f, domain.DOMAIN_TABLE), 0)
                 self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
                 with commits(f) as trace:

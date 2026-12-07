@@ -490,7 +490,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                 )
             event["payload_bytes"] = len(event["payload"].encode("utf-8"))
             stage_path, payload = materialize(store, meta, event)
-            small = small_publication(stage_path, compact_prepare=wait_reason != "audit_storage_wait")
+            small = small_publication(stage_path, compact_prepare=not wait_reason)
             hook("after_stage", event)
             staged_queries = stage_queries(store, stage_path, meta, event, hook=hook, small=small)
             transaction_ms.extend(staged_queries["transaction_ms"])
