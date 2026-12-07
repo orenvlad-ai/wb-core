@@ -175,6 +175,16 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 reason += "Сохранено более раннее дневное измерение с его исходным временем. "
             if failed:
                 reason += "Последняя попытка: " + "; ".join(f"{a['measured_at']} — {a['reason']}" for a in failed[:3]) + ". "
+            stage = dict(diagnostics.get("stage_result") or {})
+            pending = set(stage.get("pending_nm_ids") or [])
+            unvisited = [nm_id for nm_id in ids if nm_id in pending]
+            stage_reason = str(stage.get("reason") or stage.get("status") or "")
+            if unvisited and stage_reason:
+                reason += f"Не проверено в этом окне: {len(unvisited)}/{len(ids)} SKU; причина: {stage_reason}. "
+                if stage.get("next_retry_at"):
+                    reason += f"Следующий повтор: {stage['next_retry_at']}. "
+                elif stage.get("next_retry") == "next_calendar_slot":
+                    reason += "Повтор — в следующем плановом запуске. "
             reason += "Личность покупателя не подтверждена. Правила обязательности и допустимого возраста — теневые."
             cell = {
                 "source": SOURCE_KEY, "source_as_of_date": slot.column_date,
@@ -201,6 +211,10 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 "slot_started_at": diagnostics.get("slot_started_at", ""),
                 "publication_cutoff_at": diagnostics.get("cutoff_at", ""),
                 "frozen_input_digest": diagnostics.get("frozen_input_digest", ""),
+                "unvisited_nm_ids": unvisited,
+                "queue_reason": stage_reason if unvisited else "",
+                "next_retry_at": str(stage.get("next_retry_at") or "") if unvisited else "",
+                "next_retry": str(stage.get("next_retry") or "") if unvisited else "",
             }
             result.setdefault(row_id, {})[slot.column_date] = cell
     return result

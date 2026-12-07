@@ -1595,6 +1595,9 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/wb_buyer_authenticated_observations.py",
+        "packages/application/sheet_vitrina_v1_authenticated_buyer.py",
+        "packages/application/wb_buyer_projection_history.py",
         "packages/application/sku_catalog.py",
         "packages/application/cycle_catalog_scopes.py",
         "packages/application/stock_catalog_scope.py",

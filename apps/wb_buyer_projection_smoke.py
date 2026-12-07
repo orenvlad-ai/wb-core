@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from packages.application.sheet_vitrina_v1_authenticated_buyer import authenticated_buyer_presentation, projection_payload
 from packages.application.wb_buyer_authenticated_observations import (
     append_observation, begin_run, buyer_projection_scope, classify_observation,
     current_buyer_projection_scope, finish_run, freeze_daily_projection, load_daily_projection,
@@ -58,7 +59,7 @@ def main():
         assert projection["diagnostics"]["metric_coverage"]["effective_nonwallet_discount"] == {"covered_count": 1, "fresh_count": 0, "requested_count": 2}
         with buyer_projection_scope(publication_key="slot-15", business_date=DAY,
                                     cutoff_at="2026-12-06T15:10:00Z", slot_started_at="2026-12-06T15:05:00Z",
-                                    stage_result={"reason": "budget_exhausted", "pending_nm_ids": [2]}):
+                                    stage_result={"reason": "budget_exhausted", "pending_nm_ids": [2], "next_retry": "next_calendar_slot"}):
             frozen = load_daily_projection(runtime, DAY, [1, 2])
             assert frozen["diagnostics"]["frozen_input_digest"]
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -67,6 +68,18 @@ def main():
             record(runtime, "after-cutoff", "2026-12-06T15:10:00.000001Z", nm=2)
             assert load_daily_projection(runtime, DAY, [1, 2]) == frozen
             assert load_daily_projection(runtime, "2026-12-05", [1, 2])["diagnostics"]["slot_started_at"] == ""
+        payload = projection_payload(frozen, business_date=DAY)
+        source = SimpleNamespace(authenticated_buyer_lookup={item.nm_id: item for item in payload.items})
+        live_sources = SimpleNamespace(statuses=[SimpleNamespace(source_key="wb_buyer_authenticated", temporal_slot="today_current", diagnostics=payload.diagnostics)],
+            slot_lookups={"today_current": source})
+        slots = [SimpleNamespace(slot_key="today_current", column_date=DAY)]
+        evaluator = SimpleNamespace(config_for_metric=lambda *_: [SimpleNamespace(nm_id=1), SimpleNamespace(nm_id=2)])
+        presentations = authenticated_buyer_presentation(rows=[["visited", "SKU:1|buyer_wallet_price_rub", 399],
+            ["waiting", "SKU:2|buyer_wallet_price_rub", ""]], slots=slots, live_sources=live_sources, evaluator=evaluator)
+        waiting = presentations["SKU:2|buyer_wallet_price_rub"][DAY]
+        assert "budget_exhausted" in waiting["reason"] and "следующем плановом" in waiting["reason"]
+        assert waiting["source_provenance"]["unvisited_nm_ids"] == [2]
+        assert "Не проверено в этом окне" not in presentations["SKU:1|buyer_wallet_price_rub"][DAY]["reason"]
         assert current_buyer_projection_scope() is None
         assert load_daily_projection(runtime, DAY, [1, 2], cutoff_at="2026-12-06T15:10:00Z")["covered_count"] == 2
         before = load_daily_projection(runtime, DAY, [1, 2], cutoff_at="2026-12-06T15:09:59.999999Z")
