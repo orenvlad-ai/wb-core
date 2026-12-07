@@ -1222,8 +1222,13 @@ class ChangeRegistryRepository:
 
     def read_search_cluster_evidence(self, operation_id):
         from packages.application.change_registry_search_cluster import read_operation_evidence
-        with self._read_session('read_search_cluster_evidence') as conn:
-            return read_operation_evidence(conn, operation_id)
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+
+        with CleanerStore(self.store_registry).audit_source() as local:
+            if local is not None:
+                return read_operation_evidence(local, operation_id)
+            with self._read_session('read_search_cluster_evidence') as conn:
+                return read_operation_evidence(conn, operation_id)
 
     def prepare_search_cluster_operation_in_transaction(self, conn, **kwargs):
         """No connection, BEGIN, commit or network; caller owns atomic dispatch."""
@@ -2022,6 +2027,34 @@ class ChangeRegistryRepository:
         )
         return None
 
+    @contextmanager
+    def _annotation_transaction(self, kind, identity):
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+
+        keys = {"operation": (OPERATIONS_TABLE, "operation_id"),
+                "change_item": (ITEMS_TABLE, "change_item_id"), "fact": (FACTS_TABLE, "fact_id")}
+        if kind not in keys:
+            with self._transaction("append_annotation_revision") as conn:
+                yield conn
+            return
+        table, key = keys[kind]
+        store = CleanerStore(self.store_registry)
+        with store.audit_source() as local:
+            if local is None or not local.execute(
+                f"SELECT 1 FROM {table} WHERE {key}=?", (identity,),
+            ).fetchone():
+                with self._transaction("append_annotation_revision") as conn:
+                    yield conn
+                return
+        # End the reader before taking the writer in DELETE mode. Pin the
+        # owner again; a completed rollback has copied this exact subject.
+        with store.audit_source_transaction() as local:
+            if local is not None:
+                yield local
+            else:
+                with self._transaction("append_annotation_revision") as conn:
+                    yield conn
+
     def append_annotation_revision(
         self,
         *,
@@ -2047,7 +2080,7 @@ class ChangeRegistryRepository:
             },
         )
         exact_subject_id = _identifier(subject_id, "subject_id", maximum=160)
-        with self._transaction("append_annotation_revision") as conn:
+        with self._annotation_transaction(kind, exact_subject_id) as conn:
             _require_annotation_subject(conn, kind, exact_subject_id)
             existing = conn.execute(
                 f"""SELECT * FROM {ANNOTATION_REVISIONS_TABLE}
@@ -2902,8 +2935,18 @@ class ChangeRegistryRepository:
                 raise ChangeRegistryError("borrowed operation reader requires the pinned query-only operational store")
             _require_initialized_schema(connection)
             return self._read_operation_conn(connection, exact_id)
-        with self._read_session("read_operation") as conn:
-            return self._read_operation_conn(conn, exact_id)
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+        with CleanerStore(self.store_registry).audit_source() as local:
+            if local is not None and local.execute(
+                f"SELECT 1 FROM {OPERATIONS_TABLE} WHERE operation_id=? AND source_surface='search_cluster_cleaner'",
+                (exact_id,),
+            ).fetchone():
+                return self._read_operation_conn(local, exact_id)
+            with self._read_session("read_operation") as conn:
+                native = self._read_operation_conn(conn, exact_id)
+                if local is not None and native['operation']['source_surface'] == 'search_cluster_cleaner':
+                    raise ChangeRegistryError("cleaner operation missing from its authoritative history")
+                return native
 
     def _read_operation_conn(self, conn: sqlite3.Connection, exact_id: str) -> dict[str, Any]:
         operation = self._required_row(

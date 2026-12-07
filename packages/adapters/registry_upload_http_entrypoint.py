@@ -5421,16 +5421,19 @@ def _build_handler(
                 return
 
             if parsed.path == "/v1/sheet-vitrina-v1/operations" or parsed.path.startswith("/v1/sheet-vitrina-v1/operations/"):
+                import sqlite3
+                from packages.application.operator_journal_sources import HistoryUnavailable
                 try:
                     from packages.application.operator_operations import journal, read_acceptance
                     from packages.application.operator_feedback_operations import FeedbackSurface
-                    feedback_scope=FeedbackSurface.from_entrypoint(entrypoint,actor=_current_web_user_actor(self))
                     auth_config = _web_auth_config()
                     if auth_config["enabled"]:
                         allowed_domains = _operator_domains_for_user(_authenticated_web_user(self, auth_config) or {})
                     else:
                         from packages.application.operator_operations import DOMAIN_LABELS
                         allowed_domains = frozenset(DOMAIN_LABELS) - {'keyword_cleaner','buyer_support','cleaner_operations'}
+                    feedback_scope = (FeedbackSurface.from_entrypoint(entrypoint,actor=_current_web_user_actor(self))
+                                      if allowed_domains.intersection({'feedback_reply','buyer_support','feedback_complaint'}) else None)
                     from packages.application.operator_cleaner_operations import CleanerScope
                     cleaner_scope=CleanerScope.from_entrypoint(entrypoint,actor=_current_web_user_actor(self)) if auth_config['enabled'] and 'cleaner_operations' in allowed_domains else None
                     from packages.application.operator_business_settings import SettingsScope,NATIVE_PATHS
@@ -5488,6 +5491,9 @@ def _build_handler(
                             _write_json_response(self, HTTPStatus.NOT_FOUND, {"code": "operation_not_found"})
                             return
                         payload = {"contract_name": "operator_operations_v1", "status": "ready", "operation": acceptance}
+                except (HistoryUnavailable, sqlite3.Error, OSError):
+                    _write_json_response(self, HTTPStatus.SERVICE_UNAVAILABLE, {"code": "operation_history_unavailable"})
+                    return
                 except (ValueError, TypeError) as exc:
                     _write_json_response(self, HTTPStatus.UNPROCESSABLE_ENTITY, {"code": "operation_journal_invalid", "error": str(exc)})
                     return

@@ -3,6 +3,7 @@
 Only application-owned, fixed source paths enter this surface. Buyer support
 remains cabinet-bound; publication requires the saved native readback evidence.
 """
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
 import sqlite3
@@ -39,6 +40,17 @@ class FeedbackSurface:
         return cls(runtime, runtime/Path(entrypoint.autoanswers_repository.db_path).name,
                    runtime/'buyer-support'/'pilot.sqlite3',str(entrypoint.buyer_support_pilot.config.cabinet),actor,
                    str(getattr(getattr(entrypoint,'change_registry_read_surface',None),'seller_id','') or ''))
+
+
+@contextmanager
+def history_reader():
+    # Only fixed mode=ro module files are attached. The common DB need not
+    # even be available to resolve an already authorized reply receipt.
+    with closing(sqlite3.connect(":memory:", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        yield conn
 
 
 def _attach(conn, path, alias):
@@ -205,16 +217,21 @@ def read_native(db_path, *, domain, native_id, allowed_domains, scope):
     if domain not in DOMAINS or not isinstance(native_id,str) or not native_id or len(native_id)>256:
         raise ValueError('operator_feedback_native_identity_invalid')
     if domain not in set(allowed_domains):return None
-    from contextlib import closing
-    from packages.application.operator_ff_overhead import readonly
+    from packages.application.operator_journal_sources import HistoryUnavailable
     from packages.application.operator_operations import _common
     if domain=='feedback_complaint':
-        found=[item for item in complaint_items(selected={domain},scope=scope) if item['source_ref']['request_key']==native_id]
+        try:
+            found=[item for item in complaint_items(selected={domain},scope=scope) if item['source_ref']['request_key']==native_id]
+        except (ValueError, OSError) as exc:
+            raise HistoryUnavailable({domain}) from exc
         if len(found)>1:raise ValueError('operator_feedback_native_identity_ambiguous')
         return _common(found[0]) if found else None
-    with closing(readonly(db_path)) as conn:
+    with history_reader() as conn:
         specs=sources(conn,selected={domain},scope=scope)
-        if not specs:return None
+        if not specs:
+            if isinstance(scope, FeedbackSurface) and scope.actor:
+                raise HistoryUnavailable({domain})
+            return None
         table,key,columns,where,values,reader=specs[0]
         selector='processing_key=?' if domain=='feedback_reply' else "json_extract(data,'$.request_id')=?"
         lookup=(native_id,)

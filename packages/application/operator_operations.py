@@ -1,5 +1,7 @@
 """Query-only common projection. Domain receipts remain authoritative."""
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
+from packages.application.operator_journal_sources import FileHistory, HistoryUnavailable, JournalSources, SqlHistory
 from packages.application import operator_ff_overhead as overhead
 from packages.application import operator_warehouse_documents as warehouse
 from packages.application import operator_report_source_versions as report_sources
@@ -94,112 +96,6 @@ def _contract_sources(conn, *, selected, request_scope, supplier_safe):
         lambda connection, row: contracts._public(connection, row)['acceptance'])]
 
 
-def journal(db_path, *, page=1, limit=25, allowed_domains=None, allowed_sections=None, domain='all', search='', request_scope='', supplier_safe=False, runtime_dir=None, actor='', external_scope=None, feedback_scope=None, settings_scope=None, ai_settings_scope=None, analysis_settings_scope=None, complaint_schedules_scope=None, complaint_runs_scope=None, cleaner_scope=None, balance_scope=None, spp_scope=None):
-    if type(page) is not int or type(limit) is not int or not 1<=page<=100000 or not 1<=limit<=100:
-        raise ValueError('invalid_operation_journal_page')
-    allowed = _allowed(allowed_domains, allowed_sections)
-    if domain not in ('', 'all', *DOMAIN_LABELS):
-        raise ValueError('invalid_operation_domain')
-    search = str(search or '').strip()
-    if len(search) > 200:
-        raise ValueError('invalid_operation_search')
-    selected = allowed if domain in ('', 'all') else allowed.intersection({domain})
-    file_items = facilities.journal_entries(db_path, request_scope=request_scope) if request_scope and not supplier_safe and facilities.DOMAIN in selected else []
-    file_items.extend(spp_jobs.items(selected=selected,scope=spp_scope,db_path=db_path))
-    file_items.extend(cleaner.separated_items(selected=selected,scope=cleaner_scope))
-    with closing(overhead.readonly(db_path)) as conn:
-        sources=supplier_journal.sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe, db_path=db_path, runtime_dir=runtime_dir)
-        sources.extend(_trade_sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe))
-        sources.extend(_contract_sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe))
-        sources.extend(feedback.sources(conn,selected=selected,scope=feedback_scope))
-        file_items.extend(feedback.complaint_items(selected=selected,scope=feedback_scope))
-        file_items.extend(analysis_settings.items(selected=selected,scope=analysis_settings_scope))
-        file_items.extend(complaint_schedules.items(selected=selected,scope=complaint_schedules_scope))
-        file_items.extend(complaint_runs.items(selected=selected,scope=complaint_runs_scope))
-        external_source=external.source(conn,selected=selected,scope=external_scope,db_path=db_path)
-        if external_source:sources.append(external_source)
-        settings_source=business_settings.source(conn,selected=selected,scope=settings_scope)
-        if settings_source:sources.append(settings_source)
-        ai_source=ai_settings.source(conn,selected=selected,scope=ai_settings_scope)
-        if ai_source:sources.append(ai_source)
-        cleaner_source=cleaner.source(conn,selected=selected,scope=cleaner_scope,db_path=db_path)
-        if cleaner_source:sources.append(cleaner_source)
-        balance_source=balance_jobs.source(conn,selected=selected,scope=balance_scope,db_path=db_path)
-        if balance_source:sources.append(balance_source)
-        if actor and nomenclature.DOMAIN in selected and nomenclature.exists(conn):
-            sources.append((nomenclature.TABLE, 'operation_id', '*', 'actor=?', (actor,), nomenclature.public))
-        policies = tuple(sorted(selected.intersection(policy.KINDS)))
-        if actor and policies and policy.exists(conn):
-            sources.append((policy.TABLE, 'operation_id', '*',
-                'actor=? AND kind IN (' + ','.join('?' for _ in policies) + ')',
-                (actor, *policies), policy.public))
-        if 'ff_pool_document' in selected:
-            if overhead._exists(conn):
-                sources.append((overhead.TABLE, 'request_id', '*', '1', (), _overhead_public))
-            if warehouse.exists(conn):
-                sources.append((warehouse.TABLE, 'request_id', '*', '1', (), warehouse._public))
-        if fulfillment.DOMAIN in selected and fulfillment._exists(conn, fulfillment.TABLE):
-            sources.append((fulfillment.TABLE, 'operation_id', '*', '1', (), fulfillment._public))
-        compatibility = tuple(sorted(selected.intersection(compat_uploads.DOMAINS)))
-        if compatibility and compat_uploads.exists(conn):
-            sources.append((compat_uploads.TABLE, 'operation_id', '*',
-                'domain IN (' + ','.join('?' for _ in compatibility) + ')', compatibility, compat_uploads.public))
-        reports = tuple(sorted(selected.intersection(report_sources.DOMAINS)))
-        if partner_report.DOMAIN in selected and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (partner_report.TABLE,)).fetchone():
-            sources.append((partner_report.TABLE, 'operation_id', '*', '1', (), partner_report.public))
-        if reports and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (report_sources.TABLE,)).fetchone():
-            sources.append((report_sources.TABLE, 'operation_id', report_sources.PUBLIC_COLUMNS,
-                'domain IN (' + ','.join('?' for _ in reports) + ')', reports,
-                lambda connection, row: report_sources.public(dict(row))))
-        if search:
-            file_items=[item for item in file_items if search.casefold() in json_search(item).casefold()]
-            value = '%' + search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
-            search_columns = {report_sources.TABLE: 'after_json', partner_report.TABLE: "product_name || ' ' || nm_id", external.TABLE: external.SEARCH_COLUMNS}
-            search_columns.update({feedback.AUTO_TABLE: "processing_key || ' ' || feedback_id", feedback.BUYER_TABLE: "id || ' ' || kind || ' ' || item_id"})
-            search_columns[ai_settings.TABLE] = "event_id || ' ' || json_extract(details_json,'$.saved_settings.mode')"
-            search_columns[trade.TABLE] = "coalesce(json_extract(source_json,'$.document.number'),'') || ' ' || coalesce(json_extract(source_json,'$.document.file_original_name'),'') || ' ' || action"
-            search_columns[business_settings.TABLE] = "operation_id || ' ' || config_key"
-            search_columns[cleaner.TABLE] = "request_id || ' ' || route"
-            search_columns[CONTRACT_SOURCE] = "shipment_id || ' ' || action || ' ' || coalesce(json_extract(order_json,'$.header.invoice_no'),'')"
-            financial = supplier_journal.financial
-            search_columns[financial.REQUESTS] = ("shipment_id || ' ' || action || ' ' || coalesce((SELECT group_concat(child.subject_id,' ') FROM "
-                + financial.CHILDREN + ' child WHERE child.request_scope=' + financial.REQUESTS + '.request_scope AND child.request_id='
-                + financial.REQUESTS + ".request_id),'')")
-            if supplier_safe:
-                # Safe supplier routes must not reveal internal operands through
-                # search existence/counts even when rows themselves are redacted.
-                search_columns[supplier_journal.shipments.TABLE] = (
-                    "coalesce(json_extract(source_json,'$.header.invoice_no'),'') || ' ' || "
-                    "coalesce(json_extract(source_json,'$.header.shipment_date'),'')")
-            search_columns[balance_jobs.TABLE] = "client_request_id || ' ' || calculation_id || ' ' || job_id"
-            sources = [(table, key, columns, where + " AND lower(" + search_columns.get(table, 'source_json') + ") LIKE lower(?) ESCAPE '\\'",
-                        (*params, value), reader) for table, key, columns, where, params, reader in sources]
-        total = sum(conn.execute(f'SELECT count(*) FROM {table} WHERE {where}', params).fetchone()[0]
-                    for table, _, _, where, params, _ in sources)+len(file_items)
-        # Distinct action families may share one native table. Keep the
-        # exact scoped reader paired with its own UNION arm.
-        sql = ' UNION ALL '.join(f"SELECT {identity} AS operation_id,{'created_at' if table in (external.TABLE,balance_jobs.TABLE) else 'accepted_at'} AS accepted_at,'{index}' source_table FROM {table} WHERE {where}"
-            for index, (table, identity, _, where, _, _) in enumerate(sources))
-        params = tuple(value for _, _, _, _, values, _ in sources for value in values)
-        offset=(page-1)*limit
-        db_offset=max(0,offset-len(file_items))
-        rows = conn.execute('SELECT * FROM (' + sql + ') ORDER BY accepted_at DESC,operation_id DESC LIMIT ? OFFSET ?',
-            (*params, limit+len(file_items), db_offset)).fetchall() if sources else []
-        readers = {str(index): item for index, item in enumerate(sources)}
-        items = []
-        for row in rows:
-            table, identity, columns, where, values, reader = readers[row['source_table']]
-            native = conn.execute(f'SELECT {columns} FROM {table} WHERE {identity}=? AND ({where})',
-                                  (row['operation_id'], *values)).fetchone()
-            items.append(_common(reader(conn, native)))
-        items.extend(_common(item) for item in file_items)
-        items.sort(key=lambda item:(item['accepted_at'],item['operation_id']),reverse=True)
-        items=items[offset-db_offset:offset-db_offset+limit]
-    return {'contract_name':'operator_operations_v1','status':'ready','items':items,'page':page,'limit':limit,
-        'total':total,'has_more':page*limit<total,
-        'available_domains':[{'domain':key,'label_ru':DOMAIN_LABELS[key]} for key in sorted(allowed)]}
-
-
 def json_search(item):
     """Only public identifiers/fields participate in file-source search."""
     values = (item.get('operation_id'), item.get('actor'), item.get('native_state'),
@@ -207,109 +103,208 @@ def json_search(item):
     return ' '.join(str(value or '') for value in values)
 
 
-def read_acceptance(db_path, identity, *, allowed_domains=None, allowed_sections=None, domain='', request_scope='', supplier_safe=False, runtime_dir=None, actor='', external_scope=None, feedback_scope=None, settings_scope=None, ai_settings_scope=None, analysis_settings_scope=None, complaint_schedules_scope=None, complaint_runs_scope=None, cleaner_scope=None, balance_scope=None, spp_scope=None):
+def _shared_specs(conn, db_path, selected, *, request_scope, supplier_safe, runtime_dir, actor, external_scope, settings_scope, cleaner_scope, balance_scope):
+    sources=supplier_journal.sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe, db_path=db_path, runtime_dir=runtime_dir)
+    sources.extend(_trade_sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe))
+    sources.extend(_contract_sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe))
+    external_source=external.source(conn,selected=selected,scope=external_scope,db_path=db_path)
+    if external_source:sources.append(external_source)
+    settings_source=business_settings.source(conn,selected=selected,scope=settings_scope)
+    if settings_source:sources.append(settings_source)
+    cleaner_source=cleaner.source(conn,selected=selected,scope=cleaner_scope,db_path=db_path)
+    if cleaner_source:sources.append(cleaner_source)
+    balance_source=balance_jobs.source(conn,selected=selected,scope=balance_scope,db_path=db_path)
+    if balance_source:sources.append(balance_source)
+    if actor and nomenclature.DOMAIN in selected and nomenclature.exists(conn):
+        sources.append((nomenclature.TABLE, 'operation_id', '*', 'actor=?', (actor,), nomenclature.public))
+    policies = tuple(sorted(selected.intersection(policy.KINDS)))
+    if actor and policies and policy.exists(conn):
+        sources.append((policy.TABLE, 'operation_id', '*',
+            'actor=? AND kind IN (' + ','.join('?' for _ in policies) + ')',
+            (actor, *policies), policy.public))
+    if 'ff_pool_document' in selected:
+        if overhead._exists(conn):
+            sources.append((overhead.TABLE, 'request_id', '*', '1', (), _overhead_public))
+        if warehouse.exists(conn):
+            sources.append((warehouse.TABLE, 'request_id', '*', '1', (), warehouse._public))
+    if fulfillment.DOMAIN in selected and fulfillment._exists(conn, fulfillment.TABLE):
+        sources.append((fulfillment.TABLE, 'operation_id', '*', '1', (), fulfillment._public))
+    compatibility = tuple(sorted(selected.intersection(compat_uploads.DOMAINS)))
+    if compatibility and compat_uploads.exists(conn):
+        sources.append((compat_uploads.TABLE, 'operation_id', '*',
+            'domain IN (' + ','.join('?' for _ in compatibility) + ')', compatibility, compat_uploads.public))
+    reports = tuple(sorted(selected.intersection(report_sources.DOMAINS)))
+    if partner_report.DOMAIN in selected and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (partner_report.TABLE,)).fetchone():
+        sources.append((partner_report.TABLE, 'operation_id', '*', '1', (), partner_report.public))
+    if reports and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (report_sources.TABLE,)).fetchone():
+        sources.append((report_sources.TABLE, 'operation_id', report_sources.PUBLIC_COLUMNS,
+            'domain IN (' + ','.join('?' for _ in reports) + ')', reports,
+            lambda connection, row: report_sources.public(dict(row))))
+    return sources
+
+
+def _search_columns(supplier_safe):
+    search_columns = {report_sources.TABLE: 'after_json', partner_report.TABLE: "product_name || ' ' || nm_id", external.TABLE: external.SEARCH_COLUMNS}
+    search_columns.update({feedback.AUTO_TABLE: "processing_key || ' ' || feedback_id", feedback.BUYER_TABLE: "id || ' ' || kind || ' ' || item_id"})
+    search_columns[ai_settings.TABLE] = "event_id || ' ' || json_extract(details_json,'$.saved_settings.mode')"
+    search_columns[trade.TABLE] = "coalesce(json_extract(source_json,'$.document.number'),'') || ' ' || coalesce(json_extract(source_json,'$.document.file_original_name'),'') || ' ' || action"
+    search_columns[business_settings.TABLE] = "operation_id || ' ' || config_key"
+    search_columns[cleaner.TABLE] = "request_id || ' ' || route"
+    search_columns[CONTRACT_SOURCE] = "shipment_id || ' ' || action || ' ' || coalesce(json_extract(order_json,'$.header.invoice_no'),'')"
+    financial = supplier_journal.financial
+    search_columns[financial.REQUESTS] = ("shipment_id || ' ' || action || ' ' || coalesce((SELECT group_concat(child.subject_id,' ') FROM "
+        + financial.CHILDREN + ' child WHERE child.request_scope=' + financial.REQUESTS + '.request_scope AND child.request_id='
+        + financial.REQUESTS + ".request_id),'')")
+    if supplier_safe:
+        # Safe supplier routes must not reveal internal operands through
+        # search existence/counts even when rows themselves are redacted.
+        search_columns[supplier_journal.shipments.TABLE] = (
+            "coalesce(json_extract(source_json,'$.header.invoice_no'),'') || ' ' || "
+            "coalesce(json_extract(source_json,'$.header.shipment_date'),'')")
+    search_columns[balance_jobs.TABLE] = "client_request_id || ' ' || calculation_id || ' ' || job_id"
+    return search_columns
+
+
+def _shared_alias(conn, identity, allowed, db_path, request_scope, supplier_safe, runtime_dir):
+    if request_scope and not supplier_safe and runtime_dir is not None:
+        for family in sorted(allowed.intersection(supplier_journal.FINANCIAL_DOMAINS)):
+            value = supplier_journal.financial_acceptance(conn, runtime_dir, db_path, identity,
+                request_scope=request_scope, domain=family)
+            if value:
+                return _common(value)
+    if 'ff_pool_document' in allowed:
+        canonical=overhead._resolve(conn,identity) if (overhead._exists(conn) or warehouse.exists(conn)) else identity
+        for table,reader in ((overhead.TABLE,_overhead_public),(warehouse.TABLE,warehouse._public)):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'",(table,)).fetchone():
+                row=conn.execute(f'SELECT * FROM {table} WHERE request_id=?',(canonical,)).fetchone()
+                if row:
+                    return _common(reader(conn,row))
+    return None
+
+
+@contextmanager
+def _histories(db_path, selected, *, identity=None, search='', request_scope='', supplier_safe=False,
+               runtime_dir=None, actor='', external_scope=None, feedback_scope=None,
+               settings_scope=None, ai_settings_scope=None, analysis_settings_scope=None,
+               complaint_schedules_scope=None, complaint_runs_scope=None, cleaner_scope=None,
+               balance_scope=None, spp_scope=None):
+    from packages.application.search_cluster_cleaner_store import CleanerStore
+    from packages.application.storage_registry import StoreRegistry
+
+    histories = JournalSources()
+    shared = set(selected)
+    columns = _search_columns(supplier_safe)
+
+    def add_sql(conn, domains, spec):
+        if spec:
+            table = spec[0]
+            date = 'created_at' if table in (external.TABLE, balance_jobs.TABLE) else 'accepted_at'
+            histories.add(domains, SqlHistory(conn, spec, date=date, search_column=columns.get(table, 'source_json'), search=search))
+
+    def files(domain, source, scope, exact=None):
+        shared.discard(domain)
+        if domain in selected and scope is not None:
+            with histories.opening({domain}):
+                if identity is not None and exact is not None:
+                    value = exact(identity)
+                    items = [value] if value is not None else []
+                else:
+                    items = source(selected={domain}, scope=scope)
+                if search:
+                    items = [item for item in items if search.casefold() in json_search(item).casefold()]
+                histories.add({domain}, FileHistory(items))
+
+    files('feedback_complaint', feedback.complaint_items, feedback_scope)
+    files(analysis_settings.DOMAIN, analysis_settings.items, analysis_settings_scope)
+    files(complaint_schedules.DOMAIN, complaint_schedules.items, complaint_schedules_scope)
+    files(complaint_runs.DOMAIN, complaint_runs.items, complaint_runs_scope)
+    files(spp_jobs.DOMAIN, lambda **kw: spp_jobs.items(db_path=db_path, **kw), spp_scope,
+          lambda key: spp_jobs.read(identity=key, selected=selected, scope=spp_scope, db_path=db_path))
+    if facilities.DOMAIN in shared and request_scope and not supplier_safe:
+        files(facilities.DOMAIN, lambda **kw: facilities.journal_entries(db_path, request_scope=request_scope), request_scope,
+              lambda key: facilities.read(db_path, request_scope=request_scope, operation_id=key).get('acceptance'))
+
+    with ExitStack() as stack:
+        for domain in ('feedback_reply', 'buyer_support', ai_settings.DOMAIN):
+            shared.discard(domain)
+            scope = ai_settings_scope if domain == ai_settings.DOMAIN else feedback_scope
+            if domain not in selected or scope is None or not scope.actor:
+                continue
+            with histories.opening({domain}):
+                conn = stack.enter_context(feedback.history_reader())
+                specs = ([ai_settings.source(conn, selected={domain}, scope=scope)] if domain == ai_settings.DOMAIN
+                         else feedback.sources(conn, selected={domain}, scope=scope))
+                if not specs or specs == [None]:
+                    raise HistoryUnavailable({domain})
+                for spec in specs:
+                    add_sql(conn, {domain}, spec)
+
+        if cleaner.DOMAIN in shared and cleaner_scope is not None:
+            shared.remove(cleaner.DOMAIN)
+            with histories.opening({cleaner.DOMAIN}):
+                store = CleanerStore(StoreRegistry(cleaner_scope.runtime_dir))
+                if Path(db_path).resolve() != store.registry.resolve('operational').resolve():
+                    raise ValueError('operator_cleaner_source_binding_invalid')
+                conn = stack.enter_context(store.read())
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                add_sql(conn, {cleaner.DOMAIN}, cleaner.source(conn, selected=selected, scope=cleaner_scope, db_path=store.path))
+
+        if 'keyword_cleaner' in shared and external_scope is not None:
+            shared.remove('keyword_cleaner')
+            with histories.opening({'keyword_cleaner'}):
+                conn = stack.enter_context(external.cleaner_history(db_path, external_scope))
+                if conn is None:
+                    shared.add('keyword_cleaner')
+                else:
+                    add_sql(conn, {'keyword_cleaner'}, external.source(
+                        conn, selected={'keyword_cleaner'}, scope=external_scope, db_path=db_path, local_cleaner=True))
+
+        common = None
+        if shared:
+            with histories.opening(shared):
+                common = stack.enter_context(closing(overhead.readonly(db_path)))
+                specs = _shared_specs(common, db_path, shared, request_scope=request_scope, supplier_safe=supplier_safe,
+                                      runtime_dir=runtime_dir, actor=actor, external_scope=external_scope,
+                                      settings_scope=settings_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope)
+                for spec in specs:
+                    add_sql(common, shared, spec)
+        yield histories, common, shared
+
+
+def journal(db_path, *, page=1, limit=25, allowed_domains=None, allowed_sections=None,
+            domain='all', search='', **scopes):
+    if type(page) is not int or type(limit) is not int or not 1 <= page <= 100000 or not 1 <= limit <= 100:
+        raise ValueError('invalid_operation_journal_page')
+    if domain not in ('', 'all', *DOMAIN_LABELS):
+        raise ValueError('invalid_operation_domain')
+    search = str(search or '').strip()
+    if len(search) > 200:
+        raise ValueError('invalid_operation_search')
+    allowed = _allowed(allowed_domains, allowed_sections)
+    selected = allowed if domain in ('', 'all') else allowed.intersection({domain})
+    with _histories(db_path, selected, search=search, **scopes) as (sources, _, __):
+        items, total = sources.page((page - 1) * limit, limit)
+        unavailable = sorted(sources.unavailable)
+    return dict(contract_name='operator_operations_v1', status='partial' if unavailable else 'ready',
+                unavailable_domains=unavailable, items=[_common(item) for item in items], page=page, limit=limit,
+                total=total, has_more=page * limit < total,
+                available_domains=[dict(domain=key, label_ru=DOMAIN_LABELS[key]) for key in sorted(allowed)])
+
+
+def read_acceptance(db_path, identity, *, allowed_domains=None, allowed_sections=None, domain='',
+                    request_scope='', supplier_safe=False, runtime_dir=None, **scopes):
     allowed = _allowed(allowed_domains, allowed_sections)
     if domain:
         if domain not in DOMAIN_LABELS:
             raise ValueError('invalid_operation_domain')
         allowed.intersection_update({domain})
-    spp_receipt=spp_jobs.read(identity=identity,selected=allowed,scope=spp_scope,db_path=db_path)
-    if spp_receipt:return _common(spp_receipt)
-    cleaner_receipts=cleaner.separated_items(selected=allowed,scope=cleaner_scope,identity=identity)
-    if cleaner_receipts:return _common(cleaner_receipts[0])
-    if request_scope and not supplier_safe and facilities.DOMAIN in allowed:
-        result = facilities.read(db_path, request_scope=request_scope, operation_id=identity)
-        if result.get('status') == 'accepted' and result.get('acceptance'):
-            return _common(result['acceptance'])
-    with closing(overhead.readonly(db_path)) as conn:
-        for item in analysis_settings.items(selected=allowed,scope=analysis_settings_scope):
-            if item['operation_id']==identity:return _common(item)
-        spec=balance_jobs.source(conn,selected=allowed,scope=balance_scope,db_path=db_path)
-        if spec:
-            table,key,columns,where,values,reader=spec
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})',(identity,*values)).fetchone()
-            if row:return _common(reader(conn,row))
-        if request_scope and not supplier_safe and runtime_dir is not None:
-            for family in sorted(allowed.intersection(supplier_journal.FINANCIAL_DOMAINS)):
-                value = supplier_journal.financial_acceptance(conn, runtime_dir, db_path, identity,
-                    request_scope=request_scope, domain=family)
-                if value:
-                    return _common(value)
-        for table, key, columns, where, values, reader in supplier_journal.sources(conn,
-                selected=allowed, request_scope=request_scope, supplier_safe=supplier_safe, db_path=db_path, runtime_dir=runtime_dir):
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})', (identity,*values)).fetchone()
-            if row is not None:
-                value=reader(conn,row)
-                return _common(value) if value else None
-        spec=cleaner.source(conn,selected=allowed,scope=cleaner_scope,db_path=db_path)
-        if spec:
-            table,key,columns,where,values,reader=spec
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})',(identity,*values)).fetchone()
-            if row:return _common(reader(conn,row))
-        for table,key,columns,where,values,reader in feedback.sources(conn,selected=allowed,scope=feedback_scope):
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})',(identity,*values)).fetchone()
-            if row:return _common(reader(conn,row))
-        for item in complaint_runs.items(selected=allowed,scope=complaint_runs_scope):
-            if item['operation_id']==identity:return _common(item)
-        for item in complaint_schedules.items(selected=allowed,scope=complaint_schedules_scope):
-            if item['operation_id']==identity:return _common(item)
-        for item in feedback.complaint_items(selected=allowed,scope=feedback_scope):
-            if item['operation_id']==identity:return _common(item)
-        spec=ai_settings.source(conn,selected=allowed,scope=ai_settings_scope)
-        if spec:
-            table,key,columns,where,values,reader=spec
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})',(identity,*values)).fetchone()
-            if row:return _common(reader(conn,row))
-        spec=external.source(conn,selected=allowed,scope=external_scope,db_path=db_path)
-        if spec:
-            table,key,columns,where,values,reader=spec
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})',(identity,*values)).fetchone()
-            if row:return _common(reader(conn,row))
-        spec=business_settings.source(conn,selected=allowed,scope=settings_scope)
-        if spec:
-            table,key,columns,where,values,reader=spec
-            row=conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})',(identity,*values)).fetchone()
-            if row:return _common(reader(conn,row))
-        if actor and nomenclature.DOMAIN in allowed and nomenclature.exists(conn):
-            row = conn.execute(f'SELECT * FROM {nomenclature.TABLE} WHERE operation_id=? AND actor=?', (identity, actor)).fetchone()
-            if row is not None:
-                return _common(nomenclature.public(conn, row))
-        policies = tuple(sorted(allowed.intersection(policy.KINDS)))
-        if actor and policies and policy.exists(conn):
-            row = conn.execute(f"SELECT * FROM {policy.TABLE} WHERE operation_id=? AND actor=? AND kind IN ({','.join('?' for _ in policies)})",
-                (identity, actor, *policies)).fetchone()
-            if row is not None:
-                return _common(policy.public(conn, row))
-        if fulfillment.DOMAIN in allowed and fulfillment._exists(conn, fulfillment.TABLE):
-            row = conn.execute(f'SELECT * FROM {fulfillment.TABLE} WHERE operation_id=?', (identity,)).fetchone()
-            if row:
-                return _common(fulfillment._public(conn, row))
-        for table, key, columns, where, values, reader in (
-                _trade_sources(conn, selected=allowed, request_scope=request_scope, supplier_safe=supplier_safe)
-                + _contract_sources(conn, selected=allowed, request_scope=request_scope, supplier_safe=supplier_safe)):
-            row = conn.execute(f'SELECT {columns} FROM {table} WHERE {key}=? AND ({where})', (identity, *values)).fetchone()
-            if row is not None:
-                return _common(reader(conn, row))
-        if 'ff_pool_document' in allowed:
-            canonical=overhead._resolve(conn,identity) if (overhead._exists(conn) or warehouse.exists(conn)) else identity
-            for table,reader in ((overhead.TABLE,_overhead_public),(warehouse.TABLE,warehouse._public)):
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'",(table,)).fetchone():
-                    row=conn.execute(f'SELECT * FROM {table} WHERE request_id=?',(canonical,)).fetchone()
-                    if row:
-                        return _common(reader(conn,row))
-        compatibility = tuple(sorted(allowed.intersection(compat_uploads.DOMAINS)))
-        if compatibility and compat_uploads.exists(conn):
-            row = conn.execute(f"SELECT * FROM {compat_uploads.TABLE} WHERE operation_id=? AND domain IN ({','.join('?' for _ in compatibility)})", (identity, *compatibility)).fetchone()
-            if row is not None:
-                return _common(compat_uploads.public(conn, row))
-        reports = tuple(sorted(allowed.intersection(report_sources.DOMAINS)))
-        if partner_report.DOMAIN in allowed and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (partner_report.TABLE,)).fetchone():
-            row=conn.execute(f'SELECT * FROM {partner_report.TABLE} WHERE operation_id=?', (identity,)).fetchone()
-            if row is not None:
-                return _common(partner_report.public(conn,row))
-        if reports and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (report_sources.TABLE,)).fetchone():
-            row = conn.execute(f"SELECT {report_sources.PUBLIC_COLUMNS} FROM {report_sources.TABLE} WHERE operation_id=? AND domain IN ({','.join('?' for _ in reports)})",
-                               (identity, *reports)).fetchone()
-            if row:
-                return _common(report_sources.public(dict(row)))
-    return None
+    with _histories(db_path, allowed, identity=identity, request_scope=request_scope, supplier_safe=supplier_safe,
+                    runtime_dir=runtime_dir, **scopes) as (sources, common, shared):
+        if common is not None:
+            with sources.opening(shared):
+                item = _shared_alias(common, identity, shared, db_path, request_scope, supplier_safe, runtime_dir)
+                if item is not None:
+                    return _common(item)
+        item = sources.lookup(identity)
+        return _common(item) if item is not None else None

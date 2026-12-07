@@ -48,7 +48,7 @@
   function element(tag, text, cls) { const node=document.createElement(tag); node.textContent=String(text || ""); if(cls)node.className=cls; return node; }
   function message(text, error) { nodes.message.textContent=text; nodes.message.className=error?"journal-error":""; }
   function time(value) { const date=new Date(value); return Number.isNaN(date.getTime())?String(value || ""):date.toLocaleString("ru-RU"); }
-  async function get(path) { const response=await fetch(path,{headers:{Accept:"application/json"},cache:"no-store"}); if(!response.ok)throw new Error(response.status===404?"Операция не найдена или недоступна.":"Не удалось получить журнал. Обновите страницу позже."); return response.json(); }
+  async function get(path) { const response=await fetch(path,{headers:{Accept:"application/json"},cache:"no-store"}); if(!response.ok)throw new Error(response.status===404?"Операция не найдена или недоступна.":response.status===503?"История источника временно недоступна. Обновите страницу позже.":"Не удалось получить журнал. Обновите страницу позже."); return response.json(); }
   function closeDetail() { ++detailGeneration; selected=""; nodes.detail.hidden=true; nodes.detail.replaceChildren(); history.replaceState(null,"",location.pathname); }
   async function detail(identity) {
     const generation=++detailGeneration; selected=identity; nodes.detail.hidden=false;
@@ -83,7 +83,10 @@
         const button=element("button","Подробнее"); button.type="button";
         button.addEventListener("click",()=>detail(receipt.operation_id)); row.append(copy,button); nodes.list.append(row);
       });
-      message(payload.total?"Всего операций: "+payload.total:"Пока нет операций.");
+      const unavailable=new Set(payload.unavailable_domains || []);
+      const missing=(payload.available_domains || []).filter(item=>unavailable.has(item.domain)).map(item=>item.label_ru);
+      if(missing.length)message("Доступно операций: "+payload.total+". Временно недоступна история: "+missing.join(", ")+".",true);
+      else message(payload.total?"Всего операций: "+payload.total:"Пока нет операций.");
       nodes.page.textContent="Страница "+page; nodes.prev.disabled=page<=1; nodes.next.disabled=!payload.has_more;
     } catch(error) { if(generation===listGeneration)message(error.message,true); }
     finally { if(generation===listGeneration)nodes.refresh.disabled=false; }

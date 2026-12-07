@@ -1637,6 +1637,15 @@ class ChangeRegistryReadSurface:
                     (subject_id, self.seller_id, self.account_scope),
                 ).fetchone()
             return row is not None
+        if subject_kind == "fact" and subject_id:
+            from packages.application.search_cluster_cleaner_store import CleanerStore
+            with CleanerStore(self.store_registry).audit_source() as local:
+                if local is not None:
+                    row = local.execute(
+                        f"SELECT seller_id, account_scope FROM {FACTS_TABLE} WHERE fact_id=?", (subject_id,)
+                    ).fetchone()
+                    if row is not None:
+                        return tuple(row) == (self.seller_id, self.account_scope)
         table_and_id = {
             "fact": (FACTS_TABLE, "fact_id"),
             "checkpoint": (CHECKPOINTS_TABLE, "checkpoint_id"),
