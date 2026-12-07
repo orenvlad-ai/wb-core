@@ -13910,6 +13910,7 @@ def _merge_source_group_ready_snapshot(
         row_id for row_id in merged_row_ids
         if row_id == WEIGHTED_PRICE_ROW_ID
         or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating"}
+        or _metric_key_from_row_id(row_id) in AUTHENTICATED_BUYER_METRIC_KEYS
     }
     if presentation_row_ids:
         presentation = deepcopy(previous_metadata.get("server_cell_presentation", {}))

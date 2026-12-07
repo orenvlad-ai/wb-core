@@ -339,7 +339,7 @@ def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
     covered = {nm for nm, row in by_nm.items() if accepted_number(row, day) is not None}
     slot_starts = {str(proof.get("slot_started_at")) for proof in proofs.values() if proof.get("slot_started_at")}
     fresh_known = bound and len(slot_starts) == 1
-    facts, attempts, states = [], [], []
+    facts, attempts, states, metric_states = [], [], [], []
     fresh = 0
     for nm in sorted(selected_ids):
         proof = proofs.get(nm, {})
@@ -348,6 +348,7 @@ def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
         fresh += int(nm in covered and any(fact.get("fresh_in_slot") is True for fact in nm_facts))
         attempts.extend(proof.get("latest_attempts", []))
         states.extend(proof.get("current_slot_item_states", []))
+        metric_states.extend(proof.get("current_slot_metric_states", []))
     unvisited = sorted({nm for proof in proofs.values() for nm in proof.get("unvisited_nm_ids", []) if nm in selected_ids})
     return {"source_key": "wb_buyer_authenticated", "business_date": day,
         "metric_key": EFFECTIVE_DISCOUNT_METRIC_KEY, "scope_kind": "GROUP", "group_key": group_key,
@@ -355,11 +356,12 @@ def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
         "requested_count": len(selected_ids), "daily_covered_count": len(covered),
         "fresh_in_slot_count": fresh if fresh_known else None,
         "slot_started_at": next(iter(slot_starts)) if fresh_known else "",
-        "slot_state": "partial" if unvisited or any(state.get("state") != "observed" for state in states) else "complete" if states else "unknown",
+        "slot_state": "partial" if unvisited or any(state.get("state") != "observed" for state in (metric_states or states))
+            or (fresh_known and fresh < len(selected_ids)) else "complete" if fresh_known or metric_states or states else "unknown",
         "frozen_input_digest": bindings[0] if bound else "", "frozen_input_digests": bindings,
         "source_binding_state": "exact" if bound else "unknown",
         "metric_observations": facts, "latest_attempts": attempts,
-        "current_slot_item_states": states, "unvisited_nm_ids": unvisited}
+        "current_slot_item_states": states, "current_slot_metric_states": metric_states, "unvisited_nm_ids": unvisited}
 
 
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,

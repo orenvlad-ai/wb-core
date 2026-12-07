@@ -114,6 +114,17 @@ def projection_payload(projection: Mapping[str, Any], *, business_date: str) -> 
     )
 
 
+def _plain_projection_value(value):
+    """Canonical cached payloads hydrate nested dictionaries as namespaces."""
+    if isinstance(value, Mapping):
+        return {key: _plain_projection_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_projection_value(item) for item in value]
+    if isinstance(value, SimpleNamespace):
+        return _plain_projection_value(vars(value))
+    return value
+
+
 def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
     """Persist per-metric factual time, slot freshness and failed attempt in cells.
 
@@ -128,7 +139,7 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
         status = statuses.get(slot.slot_key)
         if status is None:
             continue
-        diagnostics = dict(status.diagnostics or {})
+        diagnostics = _plain_projection_value(status.diagnostics or {})
         lookup = live_sources.slot_lookups[slot.slot_key].authenticated_buyer_lookup
         selected = evaluator.config_for_metric(AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, slot.slot_key)
         members = [item.nm_id for item in (selected or [])]
@@ -153,14 +164,15 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
             attempts = []
             for nm_id in ids:
                 item = lookup.get(nm_id)
-                item_dict = vars(item) if item is not None else {}
+                item_dict = _plain_projection_value(item) if item is not None else {}
                 fact = dict(item_dict.get("metric_observations", {}).get(key, {}))
                 if item_dict.get(key) is not None:
                     # Legacy accepted payloads retain their source time; they do
                     # not invent freshness for a slot that was never recorded.
                     fact.setdefault("measured_at", item_dict.get("measured_at", ""))
                     facts.append(fact)
-                attempt_reason = str(diagnostics.get("latest_attempt_reason_by_nm_id", {}).get(str(nm_id), ""))
+                attempt_reason = str(diagnostics.get("latest_metric_attempt_reason_by_nm_id", {}).get(key,
+                    diagnostics.get("latest_attempt_reason_by_nm_id", {})).get(str(nm_id), ""))
                 attempt_at = str(diagnostics.get("latest_attempt_measured_at_by_nm_id", {}).get(str(nm_id), ""))
                 attempts.append({"nm_id": nm_id, "reason": attempt_reason, "measured_at": attempt_at})
             covered = len(facts)
@@ -195,6 +207,13 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 elif stage.get("next_retry") == "next_calendar_slot":
                     reason += "Повтор — в следующем плановом запуске. "
             reason += "Личность покупателя не подтверждена. Правила обязательности и допустимого возраста — теневые."
+            metric_slot_states = [dict(state.get("metric_states", {}).get(key) or {
+                "state": "unavailable" if key == EFFECTIVE_DISCOUNT_METRIC_KEY and state.get("discount_reason") else state["state"],
+                "reason": state.get("discount_reason") if key == EFFECTIVE_DISCOUNT_METRIC_KEY and state.get("discount_reason") else state.get("reason", ""),
+                "attempted_at": state.get("attempted_at", ""), "attempted_in_slot": state.get("attempted_in_slot", False),
+            }, nm_id=state["nm_id"]) for state in slot_states]
+            slot_state = ("partial" if unvisited or any(s["state"] != "observed" for s in metric_slot_states)
+                          or (slot_known and fresh < len(ids)) else "complete" if slot_known or metric_slot_states else "unknown")
             cell = {
                 "source": SOURCE_KEY, "source_as_of_date": slot.column_date,
                 "source_observed_at": measured, "source_oldest_observed_at": oldest,
@@ -209,7 +228,8 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 "projection_policy": diagnostics.get("projection_policy", "legacy"),
                 "metric_observations": facts, "latest_attempts": attempts,
                 "current_slot_item_states": slot_states,
-                "slot_state": "partial" if unvisited or any(s["state"] != "observed" for s in slot_states) else "complete" if slot_states else "unknown",
+                "current_slot_metric_states": metric_slot_states,
+                "slot_state": slot_state,
             }
             cell["source_provenance"] = {
                 "source_key": SOURCE_KEY, "business_date": slot.column_date,
@@ -223,6 +243,7 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 "publication_cutoff_at": diagnostics.get("cutoff_at", ""),
                 "frozen_input_digest": diagnostics.get("frozen_input_digest", ""),
                 "current_slot_item_states": slot_states,
+                "current_slot_metric_states": metric_slot_states, "slot_state": slot_state,
                 "unvisited_nm_ids": unvisited,
                 "queue_reason": stage_reason if unvisited else "",
                 "next_retry_at": str(stage.get("next_retry_at") or "") if unvisited else "",

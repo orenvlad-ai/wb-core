@@ -241,6 +241,44 @@ class StageSmoke(unittest.TestCase):
         self.assertEqual(set(result['pending_nm_ids']), {1,2,3})
         self.assertEqual(result['observed_nm_ids'], [])
         self.assertEqual(result['auth_run_reference'], '')
+    def test_unbound_generation_keeps_pairs_out_of_accepted_rows(self):
+        for auth_ref, profile in (('', 'profile'), ('auth', '')):
+            result = self.run_stage(auth_run_reference=auth_ref, profile_reference=profile)
+            self.assertEqual(result['status'], 'partial')
+            self.assertEqual(result['reason'], 'buyer_generation_unconfirmed')
+            self.assertEqual(set(result['pending_nm_ids']), {1, 2, 3})
+            self.assertFalse(result['observed_nm_ids'])
+            self.assertTrue(all(row['reason'] == 'buyer_generation_unconfirmed' for row in result['item_states']))
+            with stage.connect(self.runtime) as con:
+                self.assertEqual(con.execute('SELECT count(*) FROM wb_buyer_authenticated_observations').fetchone()[0], 0)
+            self.clock.advance(3 * 3600)
+
+    def test_new_debt_starts_after_prior_success(self):
+        first = self.run_stage(buyer_read=lambda *a, **kw: [])
+        self.clock.advance(3 * 3600)
+        complete = self.run_stage()
+        self.assertEqual(complete['status'], 'complete')
+        self.assertEqual({r['origin_slot'] for r in complete['item_states']}, {first['slot_utc']})
+        self.clock.advance(3 * 3600)
+        third = self.run_stage(buyer_read=lambda *a, **kw: [])
+        self.assertEqual({r['origin_slot'] for r in third['item_states']}, {third['slot_utc']})
+
+    def test_verified_new_auth_closes_only_its_profile_notice(self):
+        def sms(ids, **kwargs):
+            return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat()) for nm in ids]
+        self.run_stage(buyer_read=sms)
+        self.clock.advance(3 * 3600)
+        self.run_stage(buyer_read=sms, profile_reference='other-profile')
+        with heavy_admitted(self.root, operation='confirm'):
+            stage.confirm_session(self.runtime, auth_run_reference='auth-B', profile_reference='profile', now=self.clock.now)
+        notices = stage.queue_readback(self.runtime)['human_attention']
+        self.assertEqual([json.loads(n['context_key']) for n in notices], [['auth', 'other-profile']])
+        with stage.connect(self.runtime) as con:
+            resolved = con.execute("SELECT resolved_by_context FROM wb_buyer_cycle_sessions WHERE paused=0").fetchone()
+            self.assertEqual(json.loads(resolved[0]), ['auth-B', 'profile'])
+        self.clock.advance(3 * 3600)
+        self.assertTrue(self.run_stage(buyer_read=sms, auth_run_reference='auth-B')['notification_required'])
+
     def test_new_human_incident_notifies_once_again(self):
         def sms(ids, **kwargs):
             return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat()) for nm in ids]

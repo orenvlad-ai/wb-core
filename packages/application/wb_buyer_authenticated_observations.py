@@ -609,7 +609,9 @@ def _read_daily_projection(runtime: Any, business_date: str, wanted: list[int], 
         item["price_observation_reference"] = f"{price_row['run_id']}:{nm_id}"
         item["discount_observation_reference"] = f"{discount_row['run_id']}:{nm_id}" if discount_row else ""
         item["last_attempt_at"] = str(attempts[nm_id].get("measured_at") or "")
-        item["last_attempt_reason"] = str(attempts[nm_id].get("reason") or attempts[nm_id].get("effective_discount_reason") or "")
+        item["last_attempt_reason"] = str(attempts[nm_id].get("reason") or "")
+        item["last_discount_attempt_at"] = item["last_attempt_at"]
+        item["last_discount_attempt_reason"] = str(attempts[nm_id].get("reason") or attempts[nm_id].get("effective_discount_reason") or "")
         item["metric_observations"] = {}
         for key in metric_coverage:
             is_discount = key == "effective_nonwallet_discount"
@@ -637,7 +639,10 @@ def _read_daily_projection(runtime: Any, business_date: str, wanted: list[int], 
         "current_auth_run_reference": latest_context[0] if latest_context else "",
         "current_profile_reference": latest_context[1] if latest_context else "",
         "metric_coverage": metric_coverage,
-        "latest_attempt_reason_by_nm_id": {str(nm): str(p.get("reason") or p.get("effective_discount_reason") or "") for nm, p in attempts.items()},
+        "latest_attempt_reason_by_nm_id": {str(nm): str(p.get("reason") or "") for nm, p in attempts.items()},
+        "latest_metric_attempt_reason_by_nm_id": {key: {
+            str(nm): str(p.get("reason") or (p.get("effective_discount_reason") if key == "effective_nonwallet_discount" else "") or "")
+            for nm, p in attempts.items()} for key in metric_coverage},
         "latest_attempt_measured_at_by_nm_id": {str(nm): str(p.get("measured_at") or "") for nm, p in attempts.items()},
     }
     return {"snapshot_date": business_date, "kind": "success" if items and not missing and healthy and all_metrics else "incomplete" if items else "empty",
@@ -661,14 +666,21 @@ def _apply_stage_projection(projection: dict[str, Any], stage: Mapping[str, Any]
             raise ValueError("buyer stage attempt after projection cutoff")
         attempted_in_slot = bool(attempted_at and (slot_start is None or _timestamp(attempted_at) >= slot_start))
         state = {key: str(raw.get(key) or "") for key in
-                 ("state", "reason", "attempted_at", "last_observation_at", "origin_slot", "run_id")}
+                 ("state", "reason", "discount_reason", "attempted_at", "last_observation_at", "origin_slot", "run_id")}
         state.update({"nm_id": nm_id, "attempted_in_slot": attempted_in_slot})
+        state["metric_states"] = {key: {
+            "state": "unavailable" if key == "effective_nonwallet_discount" and state["discount_reason"] else state["state"],
+            "reason": state["discount_reason"] if key == "effective_nonwallet_discount" and state["discount_reason"] else state["reason"],
+            "attempted_at": attempted_at, "attempted_in_slot": attempted_in_slot,
+        } for key in diagnostics["metric_coverage"]}
         if nm_id in item_states:
             raise ValueError("duplicate buyer stage item state")
         item_states[nm_id] = state
         if attempted_in_slot:
             diagnostics["latest_attempt_reason_by_nm_id"][str(nm_id)] = state["reason"]
             diagnostics["latest_attempt_measured_at_by_nm_id"][str(nm_id)] = attempted_at
+            for key, metric_state in state["metric_states"].items():
+                diagnostics["latest_metric_attempt_reason_by_nm_id"][key][str(nm_id)] = metric_state["reason"]
     diagnostics["current_slot_item_states_by_nm_id"] = {str(nm): state for nm, state in sorted(item_states.items())}
     diagnostics["stage_status"] = str(stage.get("status") or "")
     diagnostics["stage_reason"] = str(stage.get("reason") or "")
@@ -679,8 +691,10 @@ def _apply_stage_projection(projection: dict[str, Any], stage: Mapping[str, Any]
             if state["attempted_in_slot"]:
                 item["last_attempt_at"] = state["attempted_at"]
                 item["last_attempt_reason"] = state["reason"]
+                item["last_discount_attempt_at"] = state["attempted_at"]
+                item["last_discount_attempt_reason"] = state["metric_states"]["effective_nonwallet_discount"]["reason"]
     interrupted = (bool(stage.get("status")) and stage["status"] not in {"complete", "completed", "success"}) or bool(stage.get("pending_nm_ids"))
-    interrupted = interrupted or any(state["state"] != "observed" for state in item_states.values())
+    interrupted = interrupted or any(state["state"] != "observed" or state["discount_reason"] for state in item_states.values())
     if interrupted and projection["kind"] == "success":
         projection["kind"] = "incomplete"
 

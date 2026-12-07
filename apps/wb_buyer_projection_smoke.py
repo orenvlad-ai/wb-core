@@ -82,6 +82,11 @@ def main():
         assert "budget_exhausted" in waiting["reason"] and "следующем плановом" in waiting["reason"]
         assert waiting["source_provenance"]["unvisited_nm_ids"] == [2]
         assert "Не проверено в этом окне" not in presentations["SKU:1|buyer_wallet_price_rub"][DAY]["reason"]
+        source.authenticated_buyer_lookup[1].metric_observations = SimpleNamespace(**{
+            key: SimpleNamespace(**value) for key, value in vars(source.authenticated_buyer_lookup[1])["metric_observations"].items()})
+        hydrated = authenticated_buyer_presentation(rows=[["cached", "SKU:1|buyer_wallet_price_rub", 399]],
+            slots=slots, live_sources=live_sources, evaluator=evaluator)
+        assert hydrated["SKU:1|buyer_wallet_price_rub"][DAY]["source_observed_at"] == "2026-12-06T15:10:00Z"
         partial_status, partial_payload = _capture_live_source(source_key="wb_buyer_authenticated", temporal_slot="yesterday_closed",
             temporal_policy="dual_day", column_date=DAY, requested_nm_ids=[1, 2], loader=lambda: payload)
         candidate = dict(source_key="wb_buyer_authenticated", status=partial_status, payload=partial_payload,
