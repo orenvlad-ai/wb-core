@@ -159,6 +159,80 @@ class SecondaryStartup(unittest.TestCase):
                 self.assertIsNotNone(complaints_service_entrypoint(runtime))
             self.assertEqual(snapshot(runtime), before)
 
+    def test_running_service_reads_grant_from_new_operational_generation(self):
+        import sqlite3
+        from contextlib import closing
+        from packages.application.storage_registry import (
+            build_manifest,
+            atomic_write_manifest,
+        )
+        from packages.application.registry_upload_db_backed_runtime import (
+            RegistryUploadDbBackedRuntime,
+        )
+        from packages.application.secondary_service_entrypoints import (
+            RuntimeUserReadEntrypoint,
+        )
+
+        with TemporaryDirectory() as tmp:
+            runtime = Path(tmp)
+            RegistryUploadDbBackedRuntime(runtime).save_sheet_vitrina_user(
+                dict(
+                    user_id="fixture-operator",
+                    username="operator",
+                    display_name="Operator",
+                    role="operator",
+                    allowed_sections=["feedbacks"],
+                    is_active=True,
+                    password_hash="unused",
+                    created_at="2026-01-01T00:00:00Z",
+                    updated_at="2026-01-01T00:00:00Z",
+                )
+            )
+            app = RuntimeUserReadEntrypoint(runtime)
+            old = app.runtime.resolve("operational")
+            self.assertTrue(
+                app.load_sheet_vitrina_runtime_user_by_username("operator")["is_active"]
+            )
+            manifest = build_manifest(
+                state="cutover",
+                canonical_source="split",
+                generation_epoch="authority-epoch",
+                raw_generation_id="raw-next",
+                raw_relative_path="raw.sqlite3",
+                raw_watermark="0",
+                operational_generation_id="op-next",
+                operational_relative_path="op.sqlite3",
+                operational_watermark="0",
+                rollback_generation_id="op-old",
+                source_fingerprint="a" * 64,
+            )
+            current = runtime / manifest.operational.relative_path
+            with closing(sqlite3.connect(current)) as db:
+                db.execute(
+                    "CREATE TABLE finance_operational_schema_meta(singleton INTEGER PRIMARY KEY, schema_revision TEXT,logical_store TEXT,generation_id TEXT,generation_epoch TEXT,source_fingerprint TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO finance_operational_schema_meta VALUES(1,?,?,?,?,?)",
+                    (
+                        manifest.operational.schema_revision,
+                        "operational",
+                        manifest.operational.generation_id,
+                        manifest.generation_epoch,
+                        manifest.source_fingerprint,
+                    ),
+                )
+                db.execute("ATTACH DATABASE ? AS previous", (str(old),))
+                db.execute(
+                    "CREATE TABLE sheet_vitrina_v1_users AS SELECT * FROM previous.sheet_vitrina_v1_users"
+                )
+                db.execute("UPDATE sheet_vitrina_v1_users SET is_active=0")
+                db.commit()
+            atomic_write_manifest(app.runtime.manifest_path, manifest)
+            self.assertNotEqual(app.runtime.resolve("operational"), old)
+            self.assertFalse(
+                app.load_sheet_vitrina_runtime_user_by_username("operator")["is_active"]
+            )
+
     def test_narrow_worker_resumes_accepted_lost_reply_with_live_grants(self):
         from apps.feedbacks_complaints_isolation_smoke import (
             fixture as complaint_fixture,
@@ -201,7 +275,9 @@ class SecondaryStartup(unittest.TestCase):
                 import sqlite3
                 from contextlib import closing
 
-                with closing(sqlite3.connect(app.runtime.db_path)) as warehouse:
+                with closing(
+                    sqlite3.connect(app.runtime.resolve("operational"))
+                ) as warehouse:
                     warehouse.execute("BEGIN IMMEDIATE")
                     user = app.load_sheet_vitrina_runtime_user_by_username("operator")
                     self.assertTrue(user["is_active"])

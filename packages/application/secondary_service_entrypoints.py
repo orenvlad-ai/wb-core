@@ -4,9 +4,7 @@ The canonical HTTP owner keeps its existing lifecycle. These services construct
 only their own blocks and read live user grants without initializing schemas.
 """
 
-from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
 import sqlite3
 
 from packages.application.storage_registry import StoreRegistry
@@ -14,10 +12,7 @@ from packages.application.storage_registry import StoreRegistry
 
 class RuntimeUserReadEntrypoint:
     def __init__(self, runtime_dir):
-        registry = StoreRegistry(Path(runtime_dir))
-        self.runtime = SimpleNamespace(
-            runtime_dir=Path(runtime_dir), db_path=registry.resolve("operational")
-        )
+        self.runtime = StoreRegistry(Path(runtime_dir))
 
     def load_sheet_vitrina_runtime_user_by_username(self, username):
         from packages.application.registry_upload_db_backed_runtime import (
@@ -26,13 +21,12 @@ class RuntimeUserReadEntrypoint:
         )
 
         normalized = _normalize_username_storage_value(username)
-        if not normalized or not self.runtime.db_path.exists():
+        if not normalized or not self.runtime.resolve("operational").is_file():
             return None
-        with closing(
-            sqlite3.connect(self.runtime.db_path.as_uri() + "?mode=ro", uri=True)
+        with self.runtime.session(
+            "operational", mode="ro", operation="secondary_user_authority"
         ) as conn:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only=ON")
             if not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_vitrina_v1_users'"
             ).fetchone():

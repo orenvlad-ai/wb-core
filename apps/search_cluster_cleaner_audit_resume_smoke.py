@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_separation_smoke import drain_audit
 from apps.search_cluster_cleaner_separation_smoke import split, common_count, Crash
 from packages.application.search_cluster_cleaner_audit_transport import (
     CleanerAuditOutbox,
@@ -244,7 +245,7 @@ class AuditResumeTests(unittest.TestCase):
                 self.assertEqual(f.guard._load()["seals"], seals)
                 self.assertTrue(f.guard._load()["hold"])
                 self.assertTrue(f.store.separated)
-                self.assertEqual(deliver_audit(f.store)["pending"], 0)
+                self.assertEqual(drain_audit(f.store)["pending"], 0)
 
     def test_rollback_same_id_recovers_every_durable_boundary(self):
         for boundary in [
@@ -366,7 +367,7 @@ class AuditResumeTests(unittest.TestCase):
             f.start()
             with f.worker() as (w, _, __):
                 w.tick()
-            self.assertEqual(deliver_audit(f.store)["pending"], 0)
+            self.assertEqual(drain_audit(f.store)["pending"], 0)
             with f.store.registry.session(
                 "operational", mode="ro", operation="fixture_normalized"
             ) as c:

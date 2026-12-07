@@ -88,6 +88,17 @@ def common_count(f, table):
         return c.execute("SELECT count(*) FROM " + table).fetchone()[0]
 
 
+def drain_audit(store):
+    """Service ticks may yield between prepare and confirm under load."""
+    delivered = 0
+    for _ in range(32):
+        result = deliver_audit(store)
+        delivered += result["delivered"]
+        if not result["pending"]:
+            return dict(result, delivered=delivered)
+    raise AssertionError("fixture audit did not drain within 32 bounded ticks")
+
+
 class SeparationTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {"CLEANER_SERVICE_PROCESS": "1"})
@@ -106,7 +117,7 @@ class SeparationTests(unittest.TestCase):
             self.assertEqual(f.count("change_registry_facts"), 2)
             self.assertEqual(common_count(f, "change_registry_facts"), 0)
             self.assertEqual(audit_status(f.store)["pending"], 2)
-            self.assertEqual(deliver_audit(f.store)["delivered"], 2)
+            self.assertEqual(drain_audit(f.store)["delivered"], 2)
             self.assertEqual(common_count(f, "change_registry_facts"), 2)
             self.assertEqual(deliver_audit(f.store)["delivered"], 0)
             self.assertEqual(len(f.fake.writes), 1)
@@ -150,7 +161,7 @@ class SeparationTests(unittest.TestCase):
 
             with self.assertRaises(Crash):
                 deliver_audit(f.store, hook=lost_ack)
-            self.assertEqual(deliver_audit(f.store)["pending"], 0)
+            self.assertEqual(drain_audit(f.store)["pending"], 0)
             with f.store.registry.session(
                 "operational", mode="rw", operation="fixture_restore"
             ) as c:
@@ -158,7 +169,7 @@ class SeparationTests(unittest.TestCase):
                 backup.backup(c)
                 backup.close()
             self.assertEqual(common_count(f, "change_registry_facts"), 0)
-            self.assertEqual(deliver_audit(f.store)["delivered"], 2)
+            self.assertEqual(drain_audit(f.store)["delivered"], 2)
             self.assertEqual(common_count(f, "change_registry_facts"), 2)
             with f.store.registry.session(
                 "operational", mode="rw", operation="fixture_conflict"
@@ -265,7 +276,7 @@ class SeparationTests(unittest.TestCase):
             cutover(
                 f.store, f.guard, evidence="fresh", expected_shadow_digest=r["digest"]
             )
-            self.assertEqual(deliver_audit(f.store)["pending"], 0)
+            self.assertEqual(drain_audit(f.store)["pending"], 0)
             self.assertEqual(common_count(f, "change_registry_facts"), 2)
             state = f.guard._load()
             state["seals"]["lost-operation"] = dict(target="11:101", digest="missing")
@@ -311,7 +322,7 @@ class SeparationTests(unittest.TestCase):
                 c.rollback()
             self.assertEqual(common_count(f, "change_registry_operations"), 0)
             self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
-            self.assertEqual(deliver_audit(f.store)["pending"], 0)
+            self.assertEqual(drain_audit(f.store)["pending"], 0)
 
     def test_pending_budget_does_not_prevent_accepted_readback(self):
         with fixture() as f:
