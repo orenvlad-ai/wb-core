@@ -28,4 +28,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    from packages.procedure_journal import cli_scope
+
+    with cli_scope('wb_buyer_cycle_seller_reader'):
+        main()

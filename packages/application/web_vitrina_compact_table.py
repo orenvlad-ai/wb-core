@@ -58,7 +58,7 @@ def compact_adapter_payload(adapter: WebVitrinaGravityTableAdapterV1) -> dict[st
             "search_text": row.search_text,
             "filter_tokens": row.filter_tokens,
             "values": packed,
-            **({"source_provenance_by_date": row.source_provenance_by_date} if row.source_provenance_by_date else {}),
+            "source_provenance_by_date": row.source_provenance_by_date,
         })
     payload["rows"] = rows
     return payload
