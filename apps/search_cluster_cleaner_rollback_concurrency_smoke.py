@@ -2,7 +2,8 @@
 """Real loopback acceptance, receiver restore, and bounded rollback contention."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -116,6 +117,62 @@ with open(sys.argv[1], 'a+b') as lock:
                 result = rollback(f.store, f.guard, evidence="lost command response")
             self.assertEqual(result["state"], "rollback")
             self.assertEqual(f.guard._load(), before)
+
+    def test_cpu_wait_cli_keeps_original_transition_retryable(self):
+        from apps import search_cluster_cleaner_storage_migration as cli
+        from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
+        from packages.application import search_cluster_cleaner_audit_transport as transport
+
+        with fixture() as f:
+            self.accepted_restored_receiver(f)
+            args = ["migration", "rollback", "--runtime-dir", str(f.store.registry.runtime_dir),
+                    "--admission-dir", str(f.guard.directory), "--evidence", "cpu wait retry"]
+            output = StringIO()
+            with patch.object(sys, "argv", args), redirect_stdout(output):
+                with patch.object(transport, "_quota_recovery_pause", side_effect=AuditCpuWait("fixture")):
+                    with self.assertRaises(SystemExit) as error:
+                        cli.main()
+            response = json.loads(output.getvalue())
+            self.assertEqual(error.exception.code, 75)
+            self.assertEqual(response["status"], "waiting")
+            self.assertEqual(response["reason"], "audit_cpu_wait")
+            self.assertFalse(response["owner_transferred"])
+            self.assertTrue(response["transition_id"])
+            self.assertTrue(f.store.separated)
+            self.assert_recovered_rollback(f)
+            manifest = json.loads(f.store.manifest_path.read_text())
+            self.assertEqual(manifest["transition_id"], response["transition_id"])
+
+    def test_restored_receiver_needs_space_for_replayed_legacy_proofs(self):
+        import shutil
+        from packages.application.search_cluster_cleaner_migration import _inline_restore_bytes
+        from packages.application.search_cluster_cleaner_storage_budget import storage_budget
+
+        with fixture() as f:
+            f.fake.targets[11]["minus"].append("x" * 1500)
+            self.accepted_restored_receiver(f)
+            directory = f.store.registry.runtime_dir
+            real_usage = shutil.disk_usage(directory)
+            available = [real_usage.free]
+            measured = []
+
+            def reserve_only_compact_space(stage, transition):
+                if stage == "after_drain":
+                    with f.store.registry.session("operational", mode="ro", operation="fixture_replayed_size") as c:
+                        measured.append(_inline_restore_bytes(c))
+                    available[0] = storage_budget(f.store, migration=True)["required_bytes"]
+
+            with patch.object(shutil, "disk_usage", side_effect=lambda _: real_usage._replace(free=available[0])):
+                with self.assertRaises(CleanerError) as waiting:
+                    rollback(f.store, f.guard, evidence="restored receiver disk budget", hook=reserve_only_compact_space)
+            self.assertEqual(waiting.exception.code, "audit_storage_budget")
+            self.assertGreater(measured[0], 0)
+            self.assertTrue(f.store.separated)
+            self.assertTrue(f.guard._load()["hold"])
+            marker = json.loads((directory / "cleaner_storage_transition.json").read_text())
+            self.assertTrue(marker["pending"])
+            self.assert_recovered_rollback(f)
+            self.assertEqual(json.loads(f.store.manifest_path.read_text())["transition_id"], marker["transition_id"])
 
     def test_no_progress_yields_same_transition_then_real_ticks_finish(self):
         from packages.application import search_cluster_cleaner_migration as migration

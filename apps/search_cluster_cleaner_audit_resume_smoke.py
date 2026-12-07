@@ -204,6 +204,49 @@ class AuditResumeTests(unittest.TestCase):
                 )
         print("REAL_AUDIT_TIMINGS " + json.dumps(timings), flush=True)
 
+    def test_cpu_discovery_distinguishes_unlimited_inherited_and_unreadable(self):
+        from packages.application import search_cluster_cleaner_audit_cpu as cpu
+        root = Path("/fixture-cgroup")
+        files = {
+            "/proc/self/mountinfo": "36 25 0:32 / /fixture-cgroup rw - cgroup2 cgroup rw\n",
+            "/proc/self/cgroup": "0::/parent/leaf\n",
+            str(root / "cgroup.controllers"): "cpu memory pids",
+            str(root / "cgroup.subtree_control"): "cpu memory",
+            str(root / "parent/cgroup.subtree_control"): "memory",
+            str(root / "parent/cpu.max"): "max 100000",
+        }
+        def read(path, *args, **kwargs):
+            value = files.get(str(path), FileNotFoundError(str(path)))
+            if isinstance(value, Exception):
+                raise value
+            return value
+        def stat(path, *args, **kwargs):
+            if path not in {root, root / "parent", root / "parent/leaf"}:
+                raise FileNotFoundError(str(path))
+            return SimpleNamespace()
+        with patch.object(cpu.sys, "platform", "linux"), patch.object(cpu, "_ROOT", root), \
+                patch.object(Path, "read_text", read), patch.object(Path, "stat", stat):
+            # A real ordinary systemd scope has precisely this no-local-controller shape.
+            self.assertIsNone(cpu._current())
+            self.assertEqual(cpu.recover(2000, body_bytes=8_000_000), 0)
+            files[str(root / "parent/cpu.max")] = "250000 1000000"
+            files[str(root / "parent/cpu.stat")] = "nr_periods 10\nusage_usec 200000\n"
+            limits = cpu._current()
+            self.assertEqual([(r[0], r[1], r[2]) for r in limits], [(root / "parent", 250000, 1000000)])
+            files[str(root / "parent/leaf/cpu.max")] = "125000 500000"
+            files[str(root / "parent/leaf/cpu.stat")] = "nr_periods 20\nusage_usec 100000\n"
+            self.assertEqual(len(cpu._current()), 2)
+            files[str(root / "parent/leaf/cpu.max")] = PermissionError("fixture")
+            with self.assertRaises(cpu.AuditCpuWait):
+                cpu._current()
+            del files[str(root / "parent/leaf/cpu.max")]
+            files[str(root / "parent/cgroup.subtree_control")] = "cpu memory"
+            with self.assertRaises(cpu.AuditCpuWait):
+                cpu._current()
+            files["/proc/self/mountinfo"] = "36 25 0:32 / /fixture-cgroup rw - tmpfs tmpfs rw\n"
+            with self.assertRaises(cpu.AuditCpuWait):
+                cpu._current()
+
     def test_cpu_wait_visible_preserves_new_dispatch_and_existing_queue(self):
         from packages.application import search_cluster_cleaner_audit_transport as transport
         from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait

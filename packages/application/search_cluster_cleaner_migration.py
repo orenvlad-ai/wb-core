@@ -518,6 +518,16 @@ def _inline_restore_bytes(connection):
     ]
 
 
+def _check_rollback_budget(store, receiver, transition):
+    from packages.application.search_cluster_cleaner_storage_budget import require_headroom
+
+    expansion = _inline_restore_bytes(receiver)
+    transition["storage_budget"] = require_headroom(
+        store, migration=True, incoming_bytes=expansion
+    )
+    transition["inline_evidence_growth_bytes"] = expansion
+
+
 def _restore_legacy_evidence(connection):
     """Governed rollback only: restore raw JSON for the pre-split binary.
 
@@ -686,22 +696,6 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             _verify_seals(state, source)
         finally:
             source.close()
-        from packages.application.search_cluster_cleaner_storage_budget import (
-            require_headroom,
-        )
-
-        with store.registry.session(
-            "operational", mode="ro", operation="rollback_evidence_budget"
-        ) as c:
-            expansion = _inline_restore_bytes(c)
-        value["storage_budget"] = require_headroom(
-            store, migration=True, incoming_bytes=expansion
-        )
-        value["inline_evidence_growth_bytes"] = expansion
-        _freeze(store, guard, value, hook)
-        state.update(hold=True, reason="cleaner_rollback")
-        state.pop("manual_capability", None)
-        guard._save(state)
         # A retry can already route to legacy. The immutable transition identifies
         # the retained source, so receiver restore can still replay the same IDs.
         from packages.application.search_cluster_cleaner_store import CleanerStore
@@ -712,6 +706,14 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
                 return source_path
 
         retained = RetainedSource(store.registry)
+        with store.registry.session(
+            "operational", mode="ro", operation="rollback_evidence_budget"
+        ) as c:
+            _check_rollback_budget(retained, c, value)
+        _freeze(store, guard, value, hook)
+        state.update(hold=True, reason="cleaner_rollback")
+        state.pop("manual_capability", None)
+        guard._save(state)
         # Drain automatically while each bounded tick really commits new work.
         # The immutable source is pinned: there are at most MAX_ITEMS dictionary
         # rows and MAX_EVENT_BYTES/chunk-size payload parts per source event.
@@ -740,6 +742,9 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("BEGIN IMMEDIATE")
             _verify_rollback_receiver(source, target)
+            # Replay into a restored receiver can reintroduce large proofs.
+            # Measure their legacy expansion on the snapshot about to be copied.
+            _check_rollback_budget(retained, target, value)
             _copy_cleaner(source, target, replace=True)
             _restore_legacy_evidence(target)
             if _inventory(target) != inventory:
