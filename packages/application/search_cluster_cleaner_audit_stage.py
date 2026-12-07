@@ -43,8 +43,17 @@ def _small_publication(c, schema="main"):
     uses stored byte counts, so rejecting a large stage needs no text scan.
     The private stage is immutable between this decision and publication.
     """
-    limits = ((domain.DOMAIN_TABLE, 16), (domain.CHUNKS_TABLE, 4),
-              (domain.PAYLOAD_TABLE, 4))
+    from packages.application.search_cluster_cleaner_audit_transport import MAX_ITEMS
+
+    # A preparation has no proof to copy. A whole compact dictionary can be
+    # inserted with its public items in one indexed statement, eliminating
+    # up to eight FULL commits with the warehouse writer held.
+    has_proof = any(
+        c.execute(f'SELECT 1 FROM {schema}."{table}" LIMIT 1').fetchone()
+        for table in (domain.CHUNKS_TABLE, domain.PAYLOAD_TABLE)
+    )
+    limits = ((domain.DOMAIN_TABLE, 16 if has_proof else MAX_ITEMS),
+              (domain.CHUNKS_TABLE, 4), (domain.PAYLOAD_TABLE, 4))
     for table, limit in limits:
         count = c.execute(
             f'SELECT count(*) FROM (SELECT 1 FROM {schema}."{table}" LIMIT ?)',
@@ -57,6 +66,8 @@ def _small_publication(c, schema="main"):
         "length(CAST(seller_id AS BLOB)) + length(CAST(account_scope AS BLOB)) "
         f"+ length(query_hash) + 128),0) FROM {schema}.{domain.DOMAIN_TABLE}"
     ).fetchone()[0]
+    if not has_proof:
+        return total <= 512 * 1024
     total += c.execute(
         "SELECT coalesce(sum(length(payload) + length(evidence_digest) + "
         f"length(content_sha256) + 128),0) FROM {schema}.{domain.CHUNKS_TABLE}"
@@ -264,7 +275,7 @@ def publish(c, *, meta, event, payload, small=False):
     if event["sequence"] != cursor + 1:
         raise CleanerError("audit_sequence_gap", "Нужна предыдущая квитанция", 409)
     if small:
-        # Tiny prerequisites become visible atomically with the fact and receipt.
+        # Bounded prerequisites become visible together with the public rows and receipt.
         # There is no weaker synchronous mode or acknowledgement boundary.
         _copy_immutable(c, domain.DOMAIN_TABLE)
         _copy_immutable(c, domain.CHUNKS_TABLE)

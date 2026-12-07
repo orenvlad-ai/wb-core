@@ -22,7 +22,7 @@ from packages.contracts.search_cluster_cleaner import CleanerError, Target
 
 
 @contextmanager
-def prepared(journal, *, queries=None, evidence=None):
+def prepared(journal, *, queries=None, returns=(), evidence=None):
     with fixture() as f:
         with f.store.registry.session("operational", mode="rw", operation="fixture_journal") as c:
             assert c.execute("PRAGMA journal_mode=" + journal).fetchone()[0] == journal
@@ -37,7 +37,7 @@ def prepared(journal, *, queries=None, evidence=None):
             with f.store.transaction() as c:
                 outbox.prepare_search_cluster_operation_in_transaction(
                     c, operation_id="bounded-event", account=f.account, target=Target(11, 101),
-                    queries=queries, returns=[], created_at=f.clock(), before_at=f.clock(),
+                    queries=queries, returns=returns, created_at=f.clock(), before_at=f.clock(),
                     provenance={"fixture": "small-publication"},
                 )
                 outbox.confirm_search_cluster_items_in_transaction(
@@ -217,19 +217,32 @@ class SmallPublicationTests(unittest.TestCase):
 
     def test_budget_fallback_rows_and_bytes(self):
         for journal in ("wal", "delete"):
-            for queries, evidence in ((["query " + str(i) for i in range(17)], None),
+            for queries, evidence in ((["😀" * 1800 + str(i) for i in range(80)], None),
                                       (["one"], {"proof": "x" * 40000})):
                 with self.subTest(journal=journal, count=len(queries)), prepared(journal, queries=queries, evidence=evidence) as f:
                     with commits(f) as trace:
                         drain_audit(f.store)
                     self.assertIn("cleaner_audit_payload_chunk", trace)
                     self.assertEqual(trace.count("cleaner_audit_event"), 2)
-                    if len(queries) == 17:
+                    if len(queries) == 80:
                         self.assertIn("cleaner_audit_query_chunk", trace)
                     repo = ChangeRegistryRepository(f.store.registry.runtime_dir)
                     restored = repo.read_search_cluster_evidence("bounded-event")
                     self.assertEqual(len(restored), len(queries))
                     self.assertTrue(all(r["evidence"] == (evidence or {"minus": queries}) for r in restored))
+
+    def test_compact_full_dictionary_commits_with_preparation(self):
+        added = [f"new {i}" for i in range(1000)]
+        removed = [f"old {i}" for i in range(1000)]
+        for journal in ("wal", "delete"):
+            with self.subTest(journal=journal), prepared(journal, queries=added, returns=removed) as f:
+                with commits(f) as trace:
+                    deliver_audit(f.store, limit=1)
+                self.assertEqual(trace, ["cleaner_audit_event"])
+                self.assertEqual(common_count(f, domain.DOMAIN_TABLE), 2000)
+                self.assertEqual(common_count(f, "change_registry_items"), 2000)
+                self.assertEqual(common_count(f, "cleaner_audit_inbox"), 1)
+                self.assertEqual(drain_audit(f.store)["pending"], 0)
 
     def test_near_budget_atomic_publication_and_lost_ack(self):
         for journal in ("wal", "delete"):
