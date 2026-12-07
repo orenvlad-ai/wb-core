@@ -201,7 +201,7 @@ def _printed_rows_survive_failed_cleanup_without_healthy_run() -> None:
         patch.object(price.runtime, "ensure_runtime"),
         patch.object(price.runtime, "PROFILE", ROOT),
         patch.object(price.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())),
-        patch.object(price.subprocess, "Popen", return_value=Child()),
+        patch.object(price, "run_inherited_reader", return_value=(output, 1)),
     ):
         rows = price.read_prices([1, 2])
     assert len(rows) == 2 and all(row["status"] == "observed" for row in rows)

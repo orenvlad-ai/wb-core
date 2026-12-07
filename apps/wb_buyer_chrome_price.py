@@ -285,6 +285,15 @@ def _read_in_runner(nm_id: int) -> dict[str, Any]:
             raise RuntimeError("buyer price browser cleanup failed")
 
 
+def _session_failure(nm_id: int, surface: str) -> dict[str, Any]:
+    # Only the existing visible DOM classifier establishes a human challenge.
+    # An unknown/loading surface permits a bounded recheck; it is not OTP proof.
+    reason = {'sms': 'buyer_two_factor_required', 'challenge': 'buyer_security_challenge',
+              'phone': 'buyer_human_login_required'}.get(surface, 'buyer_login_required')
+    return dict(_unknown(nm_id, reason), session_status='login_redirect',
+                session_surface=surface, card_attempted=False)
+
+
 def _read_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id: str, *, batch_deadline: float) -> dict[str, Any]:
     """Read one card without closing the shared authenticated Chrome process."""
     result = _unknown(nm_id)
@@ -303,11 +312,10 @@ def _read_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id:
                 break
             time.sleep(0.5)
         if not proved:
-            result.update(status="login_redirect", reason="buyer_login_required", session_status="login_redirect",
-                          authenticated_session_proof=False)
-            return result
+            return _session_failure(nm_id, pipe.visible_surface())
         result.update(session_status="authenticated_surface", authenticated_session_proof=True,
                       session_checked_at=datetime.now(timezone.utc).isoformat())
+        result['card_attempted'] = True
         pipe.call("Page.navigate", {"url": f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx"}, session=session)
     finally:
         pipe.call("Target.detachFromTarget", {"sessionId": session})
@@ -340,7 +348,7 @@ def _read_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id:
     return result
 
 
-def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None) -> list[dict[str, Any]]:
+def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None, budget_seconds: float = 300) -> list[dict[str, Any]]:
     """One headed Chrome, one login proof, then bounded sequential card reads."""
     if os.geteuid() == 0 or not 1 <= len(nm_ids) <= 40 or any(not 0 < nm_id < 1_000_000_000_000 for nm_id in nm_ids):
         return [_unknown(nm_id, "invalid_nm_id") for nm_id in nm_ids]
@@ -357,7 +365,7 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None) -> list[d
                 on_result(row)
         return rows
     try:
-        batch_deadline = time.monotonic() + 300
+        batch_deadline = time.monotonic() + min(300, budget_seconds)
         xauth = runtime.STATE / "price.Xauthority"
         xauth.touch(mode=0o600)
         os.chmod(xauth, 0o600)
@@ -370,12 +378,16 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None) -> list[d
         openbox = auth._spawn(["openbox", "--sm-disable"], "price-openbox.log", env=env)
         chrome, pipe = auth._launch_chrome(runtime.CHROME, env, run_id="buyer-price-batch", generation=1, diagnostic=False)
         deadline = min(time.monotonic() + 35, batch_deadline)
+        surface = 'unknown'
         while time.monotonic() < deadline:
-            if pipe.visible_surface() == "account":
+            surface = pipe.visible_surface()
+            if surface == "account":
                 break
+            if surface in {'phone', 'sms', 'challenge'}:
+                return emit([_session_failure(nm_id, surface) for nm_id in nm_ids])
             time.sleep(1)
         else:
-            return emit([dict(_unknown(nm_id, "buyer_login_required"), session_status="login_redirect") for nm_id in nm_ids])
+            return emit([_session_failure(nm_id, surface) for nm_id in nm_ids])
         targets = pipe.call("Target.getTargets").get("targetInfos") or []
         account = next((target for target in targets[:30] if target.get("type") == "page" and
                         urlparse(str(target.get("url") or "")).hostname == "www.wildberries.ru" and
@@ -409,7 +421,7 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None) -> list[d
                 on_result(row)
             consecutive_failures = 0 if row.get("status") == "observed" else consecutive_failures + 1
             if row.get("session_status") == "login_redirect" or row.get("status") in {"login_redirect", "security_challenge"}:
-                rest = [_unknown(item, "buyer_login_required") for item in nm_ids[position + 1:]]
+                rest = [_session_failure(item, str(row.get('session_surface') or 'unknown')) for item in nm_ids[position + 1:]]
                 results.extend(rest)
                 if on_result is not None:
                     for remaining in rest:
@@ -450,12 +462,80 @@ def _parse_batch_lines(output: str | bytes, nm_ids: list[int]) -> dict[int, dict
     return rows
 
 
+def run_inherited_reader(runtime_dir: Path, command: list[str], *, budget_seconds: float,
+                         input_payload: dict | None = None, extra_fds: tuple[int, ...] = (),
+                         env: dict | None = None) -> tuple[str, int | None]:
+    """Bound spawn/read/TERM/KILL/reap by one deadline; retain parent EX/SH.
+
+    A new process group includes Chrome descendants. No child may reacquire
+    admission. A textual cycle ID is deliberately absent from this contract.
+    """
+    if not 0 < budget_seconds <= 3600:
+        return '', None
+    root = Path(runtime_dir).resolve()
+    owner = require_heavy_owner(root)
+    assert owner.fd is not None and owner._maintenance is not None and owner._maintenance.fd is not None
+    fds = (owner.fd, owner._maintenance.fd)
+    lock_proof(fds[0], root / '.business-data-heavy-admission.lock', mode='WRITE', parent_pid=os.getpid())
+    lock_proof(fds[1], root / '.business-data-procedure-admission.lock', mode='READ', parent_pid=os.getpid())
+    argv = [*command, '--runtime-dir', str(root), '--heavy-fd', str(fds[0]), '--maintenance-fd', str(fds[1])]
+    deadline = time.monotonic() + budget_seconds
+    cleanup = min(30.0, budget_seconds * .2)
+    kill_reserve = min(1.0, budget_seconds * .1)
+    child = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE if input_payload is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             pass_fds=(*extra_fds, *fds), start_new_session=True)
+    output = ''
+    timed_out = False
+    def terminate_group(sig):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+    try:
+        try:
+            output, _ = child.communicate(json.dumps(input_payload) if input_payload is not None else None,
+                                          timeout=max(.001, deadline - time.monotonic() - cleanup))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            terminate_group(signal.SIGTERM)
+            try:
+                output, _ = child.communicate(timeout=max(.001, deadline - time.monotonic() - kill_reserve))
+            except subprocess.TimeoutExpired as error:
+                output = error.stdout or ''
+                terminate_group(signal.SIGKILL)
+                child.communicate(timeout=max(.001, deadline - time.monotonic()))
+    finally:
+        # Also reap descendants after an unexpectedly successful supervisor exit.
+        terminate_group(signal.SIGKILL)
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=1)
+        if child.stdout is not None:
+            child.stdout.close()
+        if child.stdin is not None:
+            child.stdin.close()
+    if isinstance(output, bytes):
+        output = output.decode('utf-8', 'replace')
+    return output, (75 if timed_out and child.returncode == 0 else child.returncode)
+
+
+def read_cycle_seller(nm_ids, *, business_date, runtime_dir, budget_seconds):
+    command = [sys.executable, str(ROOT / 'apps/wb_buyer_cycle_seller_reader.py')]
+    output, code = run_inherited_reader(runtime_dir, command, budget_seconds=budget_seconds,
+        input_payload={'nm_ids': nm_ids, 'business_date': business_date, 'timeout_seconds': min(10, budget_seconds)})
+    return json.loads(output) if code == 0 else {}
+
+
 def read_price(nm_id: int, *, runtime_dir: Path | None = None) -> dict[str, Any]:
     if os.geteuid() != 0:
         return _unknown(nm_id, "authenticated_price_probe_failed")
     root = _collection_runtime(runtime_dir)
     try:
-        with heavy_admitted(root, operation="buyer-authenticated-collect"):
+        with heavy_admitted(root, operation="buyer-authenticated-collect") as owner:
+            from packages.application.wb_buyer_cycle_stage import legacy_refusal
+            if legacy_refusal(root) and owner.operation != 'cycle':
+                return _unknown(nm_id, 'cycle_managed')
             return _read_price(nm_id, runtime_dir=root)
     except HeavyAdmissionBusy:
         return _unknown(nm_id, "heavy_producer_running")
@@ -496,7 +576,7 @@ def _read_price(nm_id: int, *, runtime_dir: Path) -> dict[str, Any]:
         return _unknown(nm_id, "authenticated_price_probe_failed")
 
 
-def read_prices(nm_ids: list[int], *, runtime_dir: Path | None = None) -> list[dict[str, Any]]:
+def read_prices(nm_ids: list[int], *, runtime_dir: Path | None = None, budget_seconds: float | None = None) -> list[dict[str, Any]]:
     """Admit every parent collection path, including direct application calls."""
     if not 1 <= len(nm_ids) <= 40 or len(set(nm_ids)) != len(nm_ids) or any(not 0 < item < 1_000_000_000_000 for item in nm_ids):
         raise ValueError("buyer price batch requires 1..40 distinct nm_ids")
@@ -507,15 +587,18 @@ def read_prices(nm_ids: list[int], *, runtime_dir: Path | None = None) -> list[d
         return unavailable("authenticated_price_probe_failed")
     root = _collection_runtime(runtime_dir)
     try:
-        with heavy_admitted(root, operation="buyer-authenticated-collect"):
-            return _read_prices(nm_ids, runtime_dir=root)
+        with heavy_admitted(root, operation="buyer-authenticated-collect") as owner:
+            from packages.application.wb_buyer_cycle_stage import legacy_refusal
+            if legacy_refusal(root) and owner.operation != 'cycle':
+                return unavailable('cycle_managed')
+            return _read_prices(nm_ids, runtime_dir=root, budget_seconds=budget_seconds)
     except HeavyAdmissionBusy:
         return unavailable("heavy_producer_running")
     except (OSError, RuntimeError, ValueError):
         return unavailable("authenticated_price_probe_failed")
 
 
-def _read_prices(nm_ids: list[int], *, runtime_dir: Path) -> list[dict[str, Any]]:
+def _read_prices(nm_ids: list[int], *, runtime_dir: Path, budget_seconds: float | None = None) -> list[dict[str, Any]]:
     """Read a bounded batch while holding the durable profile lock throughout."""
     if not 1 <= len(nm_ids) <= 40 or len(set(nm_ids)) != len(nm_ids) or any(not 0 < item < 1_000_000_000_000 for item in nm_ids):
         raise ValueError("buyer price batch requires 1..40 distinct nm_ids")
@@ -524,46 +607,42 @@ def _read_prices(nm_ids: list[int], *, runtime_dir: Path) -> list[dict[str, Any]
         return [{**_unknown(nm_id, reason), **references} for nm_id in nm_ids]
     if os.geteuid() != 0:
         return unavailable("authenticated_price_probe_failed")
+    entered_at = time.monotonic()
     try:
         with runtime.profile_operation_lock() as guard_fd:
             with auth._shared_start_lock():
-                if auth.raw_status().get("running") or legacy.read_recovery_status(legacy.load_recovery_config_from_env(), with_probe=False).get("running"):
+                current_auth = auth.raw_status()
+                if current_auth.get('status') == 'awaiting_human':
+                    return unavailable('buyer_human_login_required')
+                if current_auth.get("running") or legacy.read_recovery_status(legacy.load_recovery_config_from_env(), with_probe=False).get("running"):
                     return unavailable("buyer_session_automation_busy")
                 runtime.ensure_runner_idle()
             if runtime._available(Path("/")) < runtime._root_reserve():
                 return unavailable("buyer_chrome_storage_reserve")
-            runtime.ensure_runtime()
+            if budget_seconds is None:
+                runtime.ensure_runtime()
+            else:
+                # Provisioning/RAM extraction is an explicit operation outside
+                # the source budget, never an unbounded installation in a cycle.
+                marker = runtime.RUNTIME / '.package-sha256'
+                if (not runtime.CHROME.is_file() or not os.access(runtime.CHROME, os.X_OK)
+                        or not marker.is_file() or marker.read_text() != runtime.PACKAGE_SHA256):
+                    return unavailable('buyer_chrome_runtime_not_prepared')
             user = pwd.getpwnam(runtime.USER)
             command = ["setpriv", "--reuid", str(user.pw_uid), "--regid", str(user.pw_gid), "--clear-groups",
                        sys.executable, str(Path(__file__).resolve()), "read-batch", "--nm-ids", ",".join(map(str, nm_ids))]
-            fds = _reader_fds(guard_fd, runtime_dir)
-            command.extend(["--runtime-dir", str(runtime_dir.resolve()), "--heavy-fd", str(fds[1]),
-                            "--maintenance-fd", str(fds[2])])
             output: str | bytes = ""
             child_returncode: int | None = None
             try:
-                child = subprocess.Popen(command, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1"},
-                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                         pass_fds=fds)
-                try:
-                    output, _ = child.communicate(timeout=390)
-                    child_returncode = child.returncode
-                except subprocess.TimeoutExpired:
-                    # The child handles SIGTERM by unwinding through its
-                    # staged Chrome/X cleanup before its lock is released.
-                    child.terminate()
-                    try:
-                        output, _ = child.communicate(timeout=90)
-                        child_returncode = child.returncode
-                    except subprocess.TimeoutExpired as error:
-                        output = error.stdout or ""
-                        child.kill()
-                        try:
-                            child.communicate(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        child_returncode = child.returncode
-            except OSError:
+                if budget_seconds is None:
+                    allowed = 485.0
+                else:
+                    allowed = max(0.0, budget_seconds - (time.monotonic() - entered_at))
+                command.extend(['--budget-seconds', str(max(.001, allowed * .8))])
+                output, child_returncode = run_inherited_reader(runtime_dir, command,
+                    budget_seconds=allowed, extra_fds=(guard_fd,),
+                    env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1"})
+            except (OSError, subprocess.SubprocessError):
                 output = ""
             # A failed child may already have measured useful rows.  Preserve
             # those rows and mark only the unmeasured remainder unavailable.
@@ -614,6 +693,7 @@ def main() -> None:
     parser.add_argument("command", choices=("read", "read-batch"))
     parser.add_argument("--nm-id", type=int)
     parser.add_argument("--nm-ids", default="")
+    parser.add_argument("--budget-seconds", type=float, default=300)
     parser.add_argument("--runtime-dir", type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument("--heavy-fd", type=int, required=True, help=argparse.SUPPRESS)
     parser.add_argument("--maintenance-fd", type=int, required=True, help=argparse.SUPPRESS)
@@ -638,7 +718,7 @@ def main() -> None:
             def interrupt_batch(_signum: int, _frame: Any) -> None:
                 raise BatchInterrupted()
             signal.signal(signal.SIGTERM, interrupt_batch)
-            _read_batch_in_runner(nm_ids, on_result=lambda row: print(json.dumps(row, separators=(",", ":")), flush=True))
+            _read_batch_in_runner(nm_ids, budget_seconds=arguments.budget_seconds, on_result=lambda row: print(json.dumps(row, separators=(",", ":")), flush=True))
         except BatchInterrupted:
             raise SystemExit(75)  # Gracefully unwound through staged cleanup.
         except Exception:
