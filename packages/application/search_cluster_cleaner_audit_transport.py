@@ -7,12 +7,15 @@ commit with the complete item set; sender acknowledgements are only a UI cache.
 
 from __future__ import annotations
 from dataclasses import asdict
+from contextlib import contextmanager
 import json
+import fcntl
 import sqlite3
 import time
 import uuid
 
 from packages.application import change_registry_search_cluster as domain
+from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
 from packages.contracts.search_cluster_cleaner import (
     Account,
     Target,
@@ -351,7 +354,35 @@ def audit_status(store):
     return dict(mode="outbox", pending=pending[0], oldest_pending_at=pending[1], **meta)
 
 
+def _quota_recovery_pause(item_count=0, *, body_bytes=0):
+    from packages.application.search_cluster_cleaner_audit_cpu import recover
+    return recover(item_count, body_bytes=body_bytes)
+
+
+@contextmanager
+def audit_delivery_lock(store):
+    """Delivery precedes storage locks, including the migration exclusive pin."""
+    path = store.registry.runtime_dir / "cleaner-audit-delivery.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise CleanerError("audit_delivery_busy", "Доставка журнала занята", 423) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
+    # Busy is never evidence of an empty receiver, even if the sender's cached
+    # acknowledgement predates a receiver restore. Callers retry, never spin.
+    with audit_delivery_lock(store):
+        return _deliver_audit(store, limit=limit, budget_ms=budget_ms, hook=hook)
+
+
+def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
     """Receiver cursor is authoritative, including after either DB is restored.
 
     No transaction spans databases or a network wait. Max 16 events per tick,
@@ -417,10 +448,14 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
             ]
         began = time.monotonic()
         transaction_ms = []
+        lock_wait_ms = []
+        quota_wait_ms = []
+        publication_ms = []
         from packages.application.search_cluster_cleaner_audit_stage import (
             materialize,
             publish,
             stage_payloads,
+            stage_queries,
         )
 
         for header in events:
@@ -433,8 +468,18 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                         (header["sequence"],),
                     ).fetchone()
                 )
+            event["payload_bytes"] = len(event["payload"].encode("utf-8"))
             stage_path, payload = materialize(store, meta, event)
             hook("after_stage", event)
+            staged_queries = stage_queries(store, stage_path, meta, event, hook=hook)
+            transaction_ms.extend(staged_queries["transaction_ms"])
+            if not staged_queries["complete"]:
+                return dict(
+                    delivered=delivered, acknowledged=cursor, pending=maximum - cursor,
+                    transaction_ms=transaction_ms,
+                    staged_chunks=staged_queries["staged_chunks"],
+                    pending_chunks=staged_queries["pending_chunks"],
+                )
             staged = stage_payloads(store, stage_path, meta, event, hook=hook)
             transaction_ms.extend(staged["transaction_ms"])
             if not staged["complete"]:
@@ -446,6 +491,7 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     pending_chunks=staged["pending_chunks"],
                     transaction_ms=transaction_ms,
                 )
+            quota_wait_ms.append(_quota_recovery_pause(len(payload["item_ids"]), body_bytes=event["payload_bytes"]))
             with store.registry.session(
                 "operational",
                 mode="rw",
@@ -457,24 +503,45 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     "ATTACH DATABASE ? AS cleaner_stage",
                     (stage_path.as_uri() + "?mode=ro",),
                 )
-                transaction_started = time.monotonic()
-                deadline = transaction_started + TRANSACTION_BUDGET_MS / 1000
-                c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+                lock_started = time.monotonic()
+                transaction_started = None
+                committed = False
                 try:
                     # This background consumer yields its turn after one short
                     # lock attempt. The generic connection otherwise spends a
                     # full interactive retry interval before checking its budget.
                     sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+                    sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+                    hook("before_write_transaction", event)
                     sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
+                    transaction_started = time.monotonic()
+                    lock_wait_ms.append((transaction_started - lock_started) * 1000)
+                    # Reserve 50ms for COMMIT/rollback and filesystem scheduling.
+                    deadline = transaction_started + (TRANSACTION_BUDGET_MS - 50) / 1000
+                    c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
                     publish(c, meta=meta, event=event, payload=payload)
                     hook("before_receiver_commit", event)
+                    commit_started = time.monotonic()
                     c.commit()
+                    committed = True
+                    publication_ms.append(dict(
+                        kind=event["kind"],
+                        sql_ms=(commit_started - transaction_started) * 1000,
+                        commit_ms=(time.monotonic() - commit_started) * 1000,
+                    ))
                     transaction_ms.append(
                         (time.monotonic() - transaction_started) * 1000
                     )
-                except BaseException:
+                    c.set_progress_handler(None, 0)
+                    hook("after_write_transaction", dict(event, audit_write_hold_ms=transaction_ms[-1], audit_phase="publication", audit_sql_ms=publication_ms[-1]["sql_ms"], audit_commit_ms=publication_ms[-1]["commit_ms"]))
+                    hook("after_event_commit_before_checkpoint", event)
+                    sqlite3.Connection.execute(c, "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                except BaseException as exc:
                     c.set_progress_handler(None, 0)
                     c.rollback()
+                    if transaction_started is not None and not committed:
+                        exc.audit_write_hold_ms = (time.monotonic() - transaction_started) * 1000
+                        exc.audit_phase = "publication"
                     raise
                 finally:
                     c.set_progress_handler(None, 0)
@@ -503,7 +570,17 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
             acknowledged=cursor,
             pending=maximum - cursor,
             transaction_ms=transaction_ms,
+            lock_wait_ms=lock_wait_ms,
+            quota_wait_ms=quota_wait_ms,
+            publication_ms=publication_ms,
+            receiver_verified=True,
         )
+    except AuditCpuWait:
+        with store.transaction(timeout_ms=50) as c:
+            c.execute(
+                "UPDATE cleaner_audit_delivery_state SET reason='audit_cpu_wait' WHERE singleton=1"
+            )
+        raise
     except CleanerError as exc:
         with store.transaction(timeout_ms=50) as c:
             c.execute(

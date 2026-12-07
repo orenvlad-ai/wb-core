@@ -16,6 +16,7 @@ RestartSec=5s
 KillMode=control-group
 TimeoutStopSec=45s
 CPUQuota=25%
+CPUQuotaPeriodSec=1s
 MemoryMax=512M
 TasksMax=32
 Nice=10

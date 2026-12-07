@@ -16,6 +16,7 @@ from packages.application.search_cluster_cleaner_migration import (
     cutover,
     rollback,
 )
+from packages.contracts.search_cluster_cleaner import CleanerError
 
 
 def main():
@@ -40,7 +41,20 @@ def main():
             expected_shadow_digest=args.expected_shadow_digest,
         )
     else:
-        result = rollback(store, guard, evidence=args.evidence)
+        try:
+            result = rollback(store, guard, evidence=args.evidence)
+        except CleanerError as exc:
+            if exc.code not in {"audit_delivery_busy", "audit_backlog"}:
+                raise
+            marker = args.runtime_dir / "cleaner_storage_transition.json"
+            transition = json.loads(marker.read_text()) if marker.exists() else {}
+            print(json.dumps(dict(
+                status="waiting", reason=exc.code, message=str(exc),
+                next_action="Повторите ту же команду rollback после освобождения доставки",
+                transition_id=transition.get("transition_id"),
+                owner_transferred=False,
+            ), ensure_ascii=False, sort_keys=True))
+            raise SystemExit(75) from None
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
 
 

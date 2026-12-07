@@ -21,7 +21,8 @@ from packages.application.search_cluster_cleaner_audit_transport import (
     initialize_audit_receiver,
     initialize_outbox,
     CleanerAuditOutbox,
-    deliver_audit,
+    audit_delivery_lock,
+    _deliver_audit,
     audit_status,
 )
 from packages.contracts.search_cluster_cleaner import CleanerError, canonical, digest
@@ -573,8 +574,71 @@ def _restore_legacy_evidence(connection):
 def rollback(store, guard, *, evidence, hook=None):
     if not evidence.strip():
         raise ValueError("evidence required")
+    # The delivery owner may need a shared storage pin. Never take storage EX
+    # before delivery EX, nor interpret a competing owner's cached sender cursor
+    # as proof that this receiver contains the accepted operations.
+    with guard._lock():
+        completed = _completed(store, guard, "rollback")
+        if completed:
+            return completed
+        state = guard._load()
+        guard._previous_stopped(state)
+        try:
+            with audit_delivery_lock(store):
+                return _rollback_owned(store, guard, evidence=evidence, hook=hook)
+        except CleanerError as exc:
+            if exc.code == "audit_delivery_busy":
+                state = guard._load()
+                state.update(hold=True, reason="audit_delivery_busy")
+                state.pop("manual_capability", None)
+                guard._save(state)
+            raise
+
+
+def _verify_rollback_receiver(source, target):
+    """Check the owning receiver inside its final copy transaction.
+
+    Sender acknowledgement is only a cache and may predate a receiver restore.
+    Immutable receipts are committed with the complete public event; every
+    retained event must have its exact receipt before legacy can own the state.
+    """
+    sender = source.execute("SELECT * FROM cleaner_audit_source").fetchone()
+    receiver = target.execute("SELECT generation FROM cleaner_audit_receiver").fetchone()
+    if not sender or not receiver or sender["receiver_generation"] != receiver[0]:
+        raise CleanerError("audit_generation_mismatch", "Получатель отката изменился", 409)
+    events = source.execute(
+        "SELECT sequence,operation_id,fingerprint,payload FROM cleaner_audit_outbox ORDER BY sequence"
+    )
+    maximum = 0
+    for event in events:
+        maximum = event["sequence"]
+        receipt = target.execute(
+            "SELECT operation_id,fingerprint,item_ids FROM cleaner_audit_inbox WHERE stream_id=? AND sequence=?",
+            (sender["stream_id"], maximum),
+        ).fetchone()
+        expected_ids = json.loads(event["payload"])["item_ids"]
+        if not receipt:
+            raise CleanerError("audit_backlog", "Получатель ещё не принял полный журнал", 423)
+        actual_ids = sorted(r[0] for r in target.execute(
+            "SELECT change_item_id FROM change_registry_items WHERE operation_id=?",
+            (event["operation_id"],),
+        ))
+        if (receipt["operation_id"] != event["operation_id"]
+                or receipt["fingerprint"] != event["fingerprint"]
+                or json.loads(receipt["item_ids"]) != expected_ids
+                or actual_ids != expected_ids):
+            raise CleanerError("audit_identity_conflict", "Получатель отката имеет иной состав", 409)
+    cursor = target.execute(
+        "SELECT coalesce(max(sequence),0) FROM cleaner_audit_inbox WHERE stream_id=?",
+        (sender["stream_id"],),
+    ).fetchone()[0]
+    if cursor != maximum:
+        raise CleanerError("audit_generation_mismatch", "Курсор получателя отката отличается", 409)
+
+
+def _rollback_owned(store, guard, *, evidence, hook=None):
     hook = hook or (lambda stage, transition: None)
-    with guard._lock(), _exclusive(store):
+    with _exclusive(store):
         completed = _completed(store, guard, "rollback")
         if completed:
             return completed
@@ -648,18 +712,34 @@ def rollback(store, guard, *, evidence, hook=None):
                 return source_path
 
         retained = RetainedSource(store.registry)
-        for _ in range(10000):
-            result = deliver_audit(retained)
+        # Drain automatically while each bounded tick really commits new work.
+        # The immutable source is pinned: there are at most MAX_ITEMS dictionary
+        # rows and MAX_EVENT_BYTES/chunk-size payload parts per source event.
+        # A stalled tick yields immediately, rather than spinning on cached zero
+        # or making operators rerun once for every accepted operation.
+        from packages.application.search_cluster_cleaner_audit_transport import MAX_ITEMS, MAX_EVENT_BYTES
+        from packages.application.change_registry_search_cluster import EVIDENCE_CHUNK_BYTES
+
+        with retained.read() as c:
+            event_count = c.execute("SELECT count(*) FROM cleaner_audit_outbox").fetchone()[0]
+        progress_budget = 1 + event_count * (1 + MAX_ITEMS + (MAX_EVENT_BYTES // EVIDENCE_CHUNK_BYTES + 1))
+        while progress_budget > 0:
+            result = _deliver_audit(retained)
             if result["pending"] == 0:
                 break
+            progress = result.get("delivered", 0) + result.get("staged_chunks", 0)
+            if progress <= 0:
+                raise CleanerError("audit_backlog", "Откат ожидает журнал; повторите ту же команду", 423)
+            progress_budget -= progress
         else:
-            raise CleanerError("audit_backlog", "Журнал не догнал чистку", 409)
+            raise CleanerError("audit_backlog", "Доставка исчерпала бюджет перехода; повторите ту же команду", 423)
         hook("after_drain", value)
         source = _connect(source_path, ro=True)
         target = _connect(destination)
         try:
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("BEGIN IMMEDIATE")
+            _verify_rollback_receiver(source, target)
             _copy_cleaner(source, target, replace=True)
             _restore_legacy_evidence(target)
             if _inventory(target) != inventory:

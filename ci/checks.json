@@ -641,6 +641,7 @@
         ],
         ["python3", "apps/search_cluster_cleaner_write_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_separation_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_rollback_concurrency_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_audit_resume_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_capacity_resume_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_service_smoke.py"],

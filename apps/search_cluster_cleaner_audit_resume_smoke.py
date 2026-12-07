@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.search_cluster_cleaner_write_fixture import fixture
@@ -48,14 +49,24 @@ class AuditResumeTests(unittest.TestCase):
 
     def test_full_1000_2000_items_and_long_proof_atomic_publication(self):
         timings = []
-        for count, long in [(1000, False), (2000, False), (2000, True)]:
+        for count, long in [(1, False), (127, False), (999, True), (1000, False), (2000, False), (2000, True)]:
             with self.subTest(count=count, long=long), fixture() as f:
+                journal = os.environ.get("CLEANER_AUDIT_TEST_JOURNAL", "delete")
+                self.assertIn(journal, {"wal", "delete"})
+                with f.store.registry.session("operational", mode="rw", operation="fixture_journal_mode") as setup:
+                    self.assertEqual(setup.execute("PRAGMA journal_mode=" + journal).fetchone()[0], journal)
                 split(f)
+                with f.store.registry.session("operational", mode="ro", operation="fixture_journal_check") as setup:
+                    self.assertEqual(setup.execute("PRAGMA journal_mode").fetchone()[0], journal)
+                with f.store.registry.session("operational", mode="rw", operation="fixture_warehouse_probe") as setup:
+                    setup.execute("CREATE TABLE audit_warehouse_commit_probe(value INTEGER NOT NULL)")
+                    setup.execute("INSERT INTO audit_warehouse_commit_probe VALUES(0)")
+                    setup.commit()
                 out = CleanerAuditOutbox(f.store)
                 repo = ChangeRegistryRepository(f.store.registry.runtime_dir)
                 suffix = "😀" * 1980 if long else ""
-                additions = ["new " + str(i) + suffix for i in range(1000)]
-                returns = ["old " + str(i) + suffix for i in range(count - 1000)]
+                additions = ["new " + str(i) + suffix for i in range(min(1000, count))]
+                returns = ["old " + str(i) + suffix for i in range(max(0, count - 1000))]
                 now = f.clock()
                 operation = "large-operation"
                 evidence = {"minus": additions, "proof": "loopback fixed inputs"}
@@ -81,10 +92,38 @@ class AuditResumeTests(unittest.TestCase):
                     )
                 began = time.monotonic()
                 chunk_interrupts = []
+                query_interrupts = []
+                observed_transactions = []
+                cpu_begin = [0.0]
 
                 def inspect(stage, event):
+                    if stage == "before_write_transaction":
+                        cpu_begin[0] = time.process_time()
+                    if stage == "after_write_transaction":
+                        observed_transactions.append(dict(
+                            phase=event["audit_phase"], hold_ms=event["audit_write_hold_ms"],
+                            process_cpu_ms=(time.process_time() - cpu_begin[0]) * 1000,
+                            sql_ms=event["audit_sql_ms"], commit_ms=event["audit_commit_ms"],
+                        ))
+                    if stage in {"after_event_commit_before_checkpoint", "after_chunk_commit_before_checkpoint", "after_query_commit_before_checkpoint", "before_payload_hash"}:
+                        # A separate writer must already be able to acquire the
+                        # warehouse database before PASSIVE checkpoint work.
+                        with f.store.registry.session("operational", mode="rw", operation="fixture_checkpoint_writer_witness", timeout_ms=50, isolation_level=None) as witness:
+                            sqlite3.Connection.execute(witness, "BEGIN IMMEDIATE")
+                            witness.execute("UPDATE audit_warehouse_commit_probe SET value=value+1")
+                            witness.commit()
                     if stage == "after_stage" and event["kind"] == "prepare":
                         self.assertEqual(common_count(f, "change_registry_items"), 0)
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            with self.assertRaises(CleanerError) as competing:
+                                pool.submit(deliver_audit, f.store).result(timeout=2)
+                        self.assertEqual(competing.exception.code, "audit_delivery_busy")
+                    if stage == "after_query_chunk":
+                        self.assertEqual(common_count(f, "change_registry_items"), 0)
+                        self.assertEqual(common_count(f, "change_registry_operations"), 0)
+                        if long and not query_interrupts:
+                            query_interrupts.append(1)
+                            raise Crash()
                     if stage == "after_payload_chunk":
                         public = repo.read_operation(operation)
                         self.assertEqual(len(public["items"]), count)
@@ -100,15 +139,27 @@ class AuditResumeTests(unittest.TestCase):
                             raise Crash()
 
                 transactions = []
+                publications = []
                 calls = 0
+                sqlite_interrupts = 0
+                aborted_holds = []
                 while audit_status(f.store)["pending"]:
                     try:
                         result = deliver_audit(f.store, budget_ms=50, hook=inspect)
                     except Crash:
                         continue
+                    except sqlite3.OperationalError as exc:
+                        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+                            raise
+                        sqlite_interrupts += 1
+                        aborted_holds.append(dict(phase=exc.audit_phase, hold_ms=exc.audit_write_hold_ms))
+                        self.assertLess(exc.audit_write_hold_ms, 250, aborted_holds)
+                        self.assertLessEqual(sqlite_interrupts, 8, "audit made no progress after eight real deadline retries")
+                        continue
                     calls += 1
                     transactions.extend(result["transaction_ms"])
-                    self.assertLess(calls, 10)
+                    publications.extend(result.get("publication_ms", []))
+                    self.assertLess(calls, 32)
                 public = repo.read_operation(operation)
                 self.assertEqual(len(public["items"]), count)
                 self.assertEqual(
@@ -117,7 +168,9 @@ class AuditResumeTests(unittest.TestCase):
                 restored = repo.read_search_cluster_evidence(operation)
                 self.assertEqual(len(restored), count)
                 self.assertTrue(all(row["evidence"] == evidence for row in restored))
-                self.assertLess(max(transactions), 250)
+                maximum_hold = max(observed_transactions, key=lambda row: row["hold_ms"])
+                self.assertLess(maximum_hold["hold_ms"], 250, (maximum_hold, publications))
+                self.assertLess(max(transactions), 250, publications)
                 self.assertEqual(deliver_audit(f.store, budget_ms=50)["delivered"], 0)
                 # A subsequent event passes the former head-of-line operation.
                 with f.store.transaction() as c:
@@ -134,10 +187,15 @@ class AuditResumeTests(unittest.TestCase):
                 self.assertEqual(deliver_audit(f.store, budget_ms=50)["pending"], 0)
                 timings.append(
                     dict(
+                        journal_mode=journal,
                         items=count,
                         long_queries=long,
                         calls=calls,
-                        max_transaction_ms=max(transactions),
+                        sqlite_interrupts=sqlite_interrupts,
+                        aborted_holds=aborted_holds,
+                        max_transaction_ms=max(max(transactions), maximum_hold["hold_ms"]),
+                        longest_transaction=maximum_hold,
+                        publications=publications,
                         wall_seconds=time.monotonic() - began,
                         proof_bytes=len(
                             json.dumps(evidence, ensure_ascii=False).encode()
@@ -145,6 +203,63 @@ class AuditResumeTests(unittest.TestCase):
                     )
                 )
         print("REAL_AUDIT_TIMINGS " + json.dumps(timings), flush=True)
+
+    def test_cpu_wait_visible_preserves_new_dispatch_and_existing_queue(self):
+        from packages.application import search_cluster_cleaner_audit_transport as transport
+        from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
+        with fixture() as f:
+            split(f)
+            out = CleanerAuditOutbox(f.store)
+            with f.store.transaction() as c:
+                out.prepare_search_cluster_operation_in_transaction(
+                    c, operation_id="cpu-wait-original", account=f.account,
+                    target=Target(11, 101), queries=["wait without losing identity"],
+                    created_at=f.clock(), before_at=f.clock(), provenance={},
+                )
+            with patch.object(transport, "_quota_recovery_pause", side_effect=AuditCpuWait("fixture")):
+                with self.assertRaises(AuditCpuWait):
+                    deliver_audit(f.store)
+            status = audit_status(f.store)
+            self.assertEqual(status["delivery_wait_reason"], "audit_cpu_wait")
+            self.assertEqual(status["hold_reason"], "")
+            self.assertEqual(status["pending"], 1)
+            f.start()
+            with f.worker() as (worker, _, __):
+                worker.tick()
+            self.assertEqual(len(f.fake.writes), 1)
+            drain_audit(f.store)
+            self.assertEqual(audit_status(f.store)["pending"], 0)
+            self.assertEqual(audit_status(f.store)["delivery_wait_reason"], "")
+            self.assertEqual(len(f.fake.writes), 1)
+            self.assertEqual(len(ChangeRegistryRepository(f.store.registry.runtime_dir).read_operation("cpu-wait-original")["items"]), 1)
+
+    def test_sqlite_interrupt_is_delivery_retry_and_keeps_original_receipt(self):
+        from packages.application import search_cluster_cleaner_audit_stage as stage
+        with fixture() as f:
+            split(f)
+            out = CleanerAuditOutbox(f.store)
+            with f.store.transaction() as c:
+                out.prepare_search_cluster_operation_in_transaction(
+                    c, operation_id="interrupted-audit", account=f.account,
+                    target=Target(11, 101), queries=["retry same item"],
+                    created_at=f.clock(), before_at=f.clock(), provenance={},
+                )
+            original = stage.publish
+            def interrupt(c, **kwargs):
+                c.set_progress_handler(lambda: 1, 1)
+                c.execute("SELECT 1")
+                return original(c, **kwargs)
+            with patch.object(stage, "publish", interrupt):
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    deliver_audit(f.store)
+            self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+            self.assertLess(caught.exception.audit_write_hold_ms, 250)
+            self.assertEqual(common_count(f, "change_registry_items"), 0)
+            self.assertEqual(audit_status(f.store)["hold_reason"], "")
+            self.assertEqual(audit_status(f.store)["delivery_wait_reason"], "audit_storage_wait")
+            self.assertEqual(deliver_audit(f.store)["pending"], 0)
+            self.assertEqual(common_count(f, "change_registry_items"), 1)
+            self.assertEqual(deliver_audit(f.store)["delivered"], 0)
 
     def test_legacy_inline_full_evidence_read_api(self):
         with fixture() as f:

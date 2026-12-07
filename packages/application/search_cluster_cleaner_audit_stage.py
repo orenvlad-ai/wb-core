@@ -21,6 +21,7 @@ from packages.contracts.search_cluster_cleaner import (
     CleanerError,
     canonical,
     digest,
+    query_hash,
 )
 
 TABLES = (
@@ -203,7 +204,25 @@ def publish(c, *, meta, event, payload):
                 "Части доказательства ещё не доставлены",
                 409,
             )
-    for table in TABLES:
+    # A non-prepare event can only follow its acknowledged immutable prepare.
+    # Its private stage recreates that same fingerprint-verified lineage. The
+    # operation, exact query text and item identities cannot change, so copying
+    # and comparing them again adds large text scans without new validation.
+    # Exact dictionary text was verified before BEGIN and is immutable. Only
+    # completeness of its composite keys is needed under the publication lock.
+    missing_query = c.execute(
+        f"SELECT 1 FROM cleaner_stage.{domain.DOMAIN_TABLE} s "
+        f"LEFT JOIN main.{domain.DOMAIN_TABLE} m "
+        "USING(seller_id,account_scope,advert_id,nm_id,query_hash) "
+        "WHERE m.query_hash IS NULL LIMIT 1"
+    ).fetchone()
+    if missing_query:
+        raise CleanerError("audit_payload_incomplete", "Словарь запросов неполон", 409)
+    excluded = {domain.DOMAIN_TABLE}
+    if event["kind"] != "prepare":
+        excluded.update({"change_registry_operations", "change_registry_items"})
+    tables = (table for table in TABLES if table not in excluded)
+    for table in tables:
         info = list(c.execute(f'PRAGMA cleaner_stage.table_info("{table}")'))
         columns = [row["name"] for row in info]
         keys = [
@@ -248,12 +267,95 @@ def publish(c, *, meta, event, payload):
     return "accepted"
 
 
+def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
+    """Preload only immutable dictionary rows; no operation/item/fact is visible."""
+    import time
+    from packages.application.search_cluster_cleaner_audit_transport import (
+        _quota_recovery_pause, TRANSACTION_BUDGET_MS,
+    )
+    hook = hook or (lambda stage, event: None)
+    keys = "seller_id=? AND account_scope=? AND advert_id=? AND nm_id=? AND query_hash=?"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as stage:
+        rows = list(stage.execute(f"SELECT * FROM {domain.DOMAIN_TABLE}"))
+    pending = []
+    with store.registry.session(
+        "operational", mode="ro", operation="cleaner_audit_query_check", timeout_ms=50,
+    ) as receiver:
+        for row in rows:
+            if query_hash(row[5]) != row[4]:
+                raise CleanerError("audit_identity_conflict", "Отпечаток запроса отличается", 409)
+            old = receiver.execute(
+                f"SELECT query FROM {domain.DOMAIN_TABLE} WHERE {keys}", row[:5],
+            ).fetchone()
+            if old and old[0] != row[5]:
+                raise CleanerError("audit_identity_conflict", "Словарь запросов отличается", 409)
+            if not old:
+                pending.append(row)
+    batches = []
+    batch, size = [], 0
+    for row in pending:
+        weight = len(canonical(row).encode("utf-8"))
+        if batch and (size + weight > 512 * 1024 or len(batch) >= 256):
+            batches.append((batch, size))
+            batch, size = [], 0
+        batch.append(row)
+        size += weight
+    if batch:
+        batches.append((batch, size))
+    times = []
+    for batch, body_bytes in batches[:max_transactions]:
+        _quota_recovery_pause(len(batch), body_bytes=body_bytes)
+        with store.registry.session(
+            "operational", mode="rw", operation="cleaner_audit_query_chunk",
+            timeout_ms=50, isolation_level=None,
+        ) as c:
+            sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+            sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+            hook("before_write_transaction", event)
+            sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
+            began = time.monotonic()
+            deadline = began + (TRANSACTION_BUDGET_MS - 50) / 1000
+            c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+            try:
+                generation = c.execute("SELECT generation FROM cleaner_audit_receiver").fetchone()
+                if not generation or generation[0] != meta["receiver_generation"]:
+                    raise CleanerError("audit_generation_mismatch", "Поколение получателя изменилось", 409)
+                for row in batch:
+                    old = c.execute(
+                        f"SELECT query FROM {domain.DOMAIN_TABLE} WHERE {keys}", row[:5],
+                    ).fetchone()
+                    if old and old[0] != row[5]:
+                        raise CleanerError("audit_identity_conflict", "Словарь запросов отличается", 409)
+                    if not old:
+                        c.execute(f"INSERT INTO {domain.DOMAIN_TABLE} VALUES(?,?,?,?,?,?)", row)
+                commit_started = time.monotonic()
+                c.commit()
+                times.append((time.monotonic() - began) * 1000)
+            except BaseException as exc:
+                c.set_progress_handler(None, 0)
+                c.rollback()
+                exc.audit_write_hold_ms = (time.monotonic() - began) * 1000
+                exc.audit_phase = "query_chunk"
+                raise
+            finally:
+                c.set_progress_handler(None, 0)
+            hook("after_write_transaction", dict(event, audit_write_hold_ms=times[-1], audit_phase="query_chunk", audit_sql_ms=(commit_started-began)*1000, audit_commit_ms=times[-1]-(commit_started-began)*1000))
+            hook("after_query_commit_before_checkpoint", event)
+            sqlite3.Connection.execute(c, "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        hook("after_query_chunk", event)
+    return dict(
+        complete=len(batches) <= max_transactions, transaction_ms=times,
+        staged_chunks=min(len(batches), max_transactions),
+        pending_chunks=max(0, len(batches) - max_transactions),
+    )
+
+
 def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
     """Private immutable blobs arrive in bounded transactions, without public facts."""
     import hashlib
     import time
     from packages.application.search_cluster_cleaner_audit_transport import (
-        TRANSACTION_BUDGET_MS,
+        TRANSACTION_BUDGET_MS, _quota_recovery_pause,
     )
 
     hook = hook or (lambda stage, event: None)
@@ -290,8 +392,10 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                     )
             else:
                 pending.append(tuple(row))
+        item_count = stage.execute("SELECT count(*) FROM change_registry_items").fetchone()[0]
         for start in range(0, min(len(pending), max_transactions * 8), 8):
             batch = pending[start : start + 8]
+            _quota_recovery_pause(item_count, body_bytes=sum(len(row[2]) for row in batch))
             with store.registry.session(
                 "operational",
                 mode="rw",
@@ -299,12 +403,16 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                 timeout_ms=50,
                 isolation_level=None,
             ) as c:
-                began = time.monotonic()
-                deadline = began + TRANSACTION_BUDGET_MS / 1000
-                c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+                began = None
+                committed = False
                 try:
                     sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+                    sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+                    hook("before_write_transaction", event)
                     sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
+                    began = time.monotonic()
+                    deadline = began + (TRANSACTION_BUDGET_MS - 50) / 1000
+                    c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
                     generation = c.execute(
                         "SELECT generation FROM cleaner_audit_receiver"
                     ).fetchone()
@@ -330,11 +438,20 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                                 f"INSERT INTO {domain.CHUNKS_TABLE} VALUES(?,?,?,?)",
                                 row,
                             )
+                    commit_started = time.monotonic()
                     c.commit()
+                    committed = True
                     times.append((time.monotonic() - began) * 1000)
-                except BaseException:
+                    c.set_progress_handler(None, 0)
+                    hook("after_write_transaction", dict(event, audit_write_hold_ms=times[-1], audit_phase="payload_chunk", audit_sql_ms=(commit_started-began)*1000, audit_commit_ms=times[-1]-(commit_started-began)*1000))
+                    hook("after_chunk_commit_before_checkpoint", event)
+                    sqlite3.Connection.execute(c, "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                except BaseException as exc:
                     c.set_progress_handler(None, 0)
                     c.rollback()
+                    if began is not None and not committed:
+                        exc.audit_write_hold_ms = (time.monotonic() - began) * 1000
+                        exc.audit_phase = "payload_chunk"
                     raise
                 finally:
                     c.set_progress_handler(None, 0)
@@ -342,51 +459,71 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
             hook("after_payload_chunk", event)
         complete = delivered == len(pending)
         if complete:
-            # Hash outside the warehouse write transaction; immutable rows cannot
-            # change between this validation and atomic publication.
-            with store.registry.session(
-                "operational",
-                mode="ro",
-                operation="cleaner_audit_payload_verify",
-                timeout_ms=50,
-            ) as c:
-                for expected in stage.execute(f"SELECT * FROM {domain.PAYLOAD_TABLE}"):
-                    checksum = hashlib.sha256()
-                    count = 0
-                    size = 0
-                    for row in c.execute(
-                        f"SELECT chunk_no,payload,content_sha256 FROM {domain.CHUNKS_TABLE} WHERE evidence_digest=? ORDER BY chunk_no",
-                        (expected["evidence_digest"],),
-                    ):
+            # DELETE readers must release their SH lock before Python hashing.
+            # Each keyset page is <=8 * 32KiB and its cursor/connection is closed
+            # before verification, checkpoints, or a cooperative CPU wait.
+            for expected in stage.execute(f"SELECT * FROM {domain.PAYLOAD_TABLE}"):
+                checksum = hashlib.sha256()
+                count = 0
+                size = 0
+                while True:
+                    _quota_recovery_pause()
+                    with store.registry.session(
+                        "operational", mode="ro",
+                        operation="cleaner_audit_payload_verify_page", timeout_ms=50,
+                    ) as c:
+                        page = c.execute(
+                            f"SELECT chunk_no,payload,content_sha256 FROM {domain.CHUNKS_TABLE} "
+                            "WHERE evidence_digest=? AND chunk_no>=? ORDER BY chunk_no LIMIT 8",
+                            (expected["evidence_digest"], count),
+                        ).fetchall()
+                    if not page:
+                        break
+                    hook("before_payload_hash", event)
+                    for row in page:
                         if (
                             row["chunk_no"] != count
                             or hashlib.sha256(row["payload"]).hexdigest()
                             != row["content_sha256"]
                         ):
                             raise CleanerError(
-                                "audit_identity_conflict",
-                                "Часть доказательства повреждена",
-                                409,
+                                "audit_identity_conflict", "Часть доказательства повреждена", 409,
                             )
                         checksum.update(row["payload"])
                         size += len(row["payload"])
                         count += 1
-                    if (count, size, checksum.hexdigest()) != (
-                        expected["chunk_count"],
-                        expected["byte_count"],
-                        expected["content_sha256"],
-                    ):
-                        raise CleanerError(
-                            "audit_payload_incomplete", "Доказательство неполно", 409
-                        )
-                # Validate older inline proofs once, retaining their original rows.
-                for row in c.execute(
-                    f"SELECT DISTINCT r.evidence_json,r.evidence_digest FROM {domain.EVIDENCE_TABLE} r JOIN change_registry_items i USING(change_item_id) WHERE i.operation_id=?",
-                    (event["operation_id"],),
+                if (count, size, checksum.hexdigest()) != (
+                    expected["chunk_count"], expected["byte_count"], expected["content_sha256"],
                 ):
-                    domain.resolve_evidence(
-                        c, row["evidence_json"], row["evidence_digest"]
-                    )
+                    raise CleanerError("audit_payload_incomplete", "Доказательство неполно", 409)
+            # Select identities without sorting or deduplicating multi-MiB JSON.
+            # Old inline data is decoded only AFTER closing the shared reader.
+            with store.registry.session(
+                "operational", mode="ro", operation="cleaner_audit_old_proof_ids", timeout_ms=50,
+            ) as c:
+                originals = c.execute(
+                    f"SELECT min(r.evidence_id),r.evidence_digest FROM {domain.EVIDENCE_TABLE} r "
+                    "JOIN change_registry_items i USING(change_item_id) "
+                    "WHERE i.operation_id=? GROUP BY r.evidence_digest",
+                    (event["operation_id"],),
+                ).fetchall()
+            for evidence_id, evidence_digest in originals:
+                _quota_recovery_pause()
+                with store.registry.session(
+                    "operational", mode="ro", operation="cleaner_audit_old_proof_read", timeout_ms=50,
+                ) as c:
+                    encoded = c.execute(
+                        f"SELECT evidence_json FROM {domain.EVIDENCE_TABLE} WHERE evidence_id=?",
+                        (evidence_id,),
+                    ).fetchone()[0]
+                hook("before_payload_hash", event)
+                try:
+                    # Normalized proof bytes in main were already verified above.
+                    # Resolve against the complete private stage, never hold a
+                    # shared DELETE reader during JSON/hash work.
+                    domain.resolve_evidence(stage, encoded, evidence_digest)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise CleanerError("audit_identity_conflict", "Доказательство отличается", 409) from exc
         return dict(
             complete=complete,
             staged_chunks=delivered,
