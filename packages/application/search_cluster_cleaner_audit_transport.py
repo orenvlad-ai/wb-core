@@ -452,8 +452,10 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
         quota_wait_ms = []
         publication_ms = []
         from packages.application.search_cluster_cleaner_audit_stage import (
+            commit_receiver,
             materialize,
             publish,
+            small_publication,
             stage_payloads,
             stage_queries,
         )
@@ -470,8 +472,9 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                 )
             event["payload_bytes"] = len(event["payload"].encode("utf-8"))
             stage_path, payload = materialize(store, meta, event)
+            small = small_publication(stage_path)
             hook("after_stage", event)
-            staged_queries = stage_queries(store, stage_path, meta, event, hook=hook)
+            staged_queries = stage_queries(store, stage_path, meta, event, hook=hook, small=small)
             transaction_ms.extend(staged_queries["transaction_ms"])
             if not staged_queries["complete"]:
                 return dict(
@@ -480,7 +483,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     staged_chunks=staged_queries["staged_chunks"],
                     pending_chunks=staged_queries["pending_chunks"],
                 )
-            staged = stage_payloads(store, stage_path, meta, event, hook=hook)
+            staged = stage_payloads(store, stage_path, meta, event, hook=hook, small=small)
             transaction_ms.extend(staged["transaction_ms"])
             if not staged["complete"]:
                 return dict(
@@ -519,10 +522,10 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     # Reserve 50ms for COMMIT/rollback and filesystem scheduling.
                     deadline = transaction_started + (TRANSACTION_BUDGET_MS - 50) / 1000
                     c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
-                    publish(c, meta=meta, event=event, payload=payload)
+                    publish(c, meta=meta, event=event, payload=payload, small=small)
                     hook("before_receiver_commit", event)
                     commit_started = time.monotonic()
-                    c.commit()
+                    commit_receiver(c)
                     committed = True
                     publication_ms.append(dict(
                         kind=event["kind"],

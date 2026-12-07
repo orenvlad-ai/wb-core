@@ -7,7 +7,7 @@ operation or the complete next event plus its receipt, never a partial chunk.
 
 from __future__ import annotations
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -34,6 +34,69 @@ TABLES = (
     "change_registry_search_cluster_readbacks",
     "change_registry_attempt_events",
 )
+
+
+def _small_publication(c, schema="main"):
+    """Bound the whole dictionary/proof addition, not each individual batch.
+
+    Counts are bounded before reading any long values. SQLite's BLOB length
+    uses stored byte counts, so rejecting a large stage needs no text scan.
+    The private stage is immutable between this decision and publication.
+    """
+    limits = ((domain.DOMAIN_TABLE, 16), (domain.CHUNKS_TABLE, 4),
+              (domain.PAYLOAD_TABLE, 4))
+    for table, limit in limits:
+        count = c.execute(
+            f'SELECT count(*) FROM (SELECT 1 FROM {schema}."{table}" LIMIT ?)',
+            (limit + 1,),
+        ).fetchone()[0]
+        if count > limit:
+            return False
+    total = c.execute(
+        f"SELECT coalesce(sum(length(CAST(query AS BLOB)) + "
+        "length(CAST(seller_id AS BLOB)) + length(CAST(account_scope AS BLOB)) "
+        f"+ length(query_hash) + 128),0) FROM {schema}.{domain.DOMAIN_TABLE}"
+    ).fetchone()[0]
+    total += c.execute(
+        "SELECT coalesce(sum(length(payload) + length(evidence_digest) + "
+        f"length(content_sha256) + 128),0) FROM {schema}.{domain.CHUNKS_TABLE}"
+    ).fetchone()[0]
+    total += c.execute(
+        "SELECT coalesce(sum(length(evidence_digest) + length(content_sha256) "
+        f"+ 128),0) FROM {schema}.{domain.PAYLOAD_TABLE}"
+    ).fetchone()[0]
+    return total <= 32 * 1024
+
+
+def small_publication(path):
+    """Decide once on the private image, before obtaining any receiver write lock."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as c:
+        return _small_publication(c)
+
+
+def _copy_immutable(c, table):
+    """Exact conflict detection and insert share the final receiver transaction."""
+    info = list(c.execute(f'PRAGMA cleaner_stage.table_info("{table}")'))
+    columns = [row["name"] for row in info]
+    keys = [row["name"] for row in sorted(info, key=lambda row: row["pk"]) if row["pk"]]
+    join = " AND ".join(f'm."{key}"=s."{key}"' for key in keys)
+    different = " OR ".join(
+        f'm."{col}" IS NOT s."{col}"' for col in columns
+        if not (table == domain.EVIDENCE_TABLE and col == "evidence_json")
+    )
+    # Existing immutable IDs must be identical; never hide conflicts with OR IGNORE.
+    if c.execute(
+        f'SELECT 1 FROM cleaner_stage."{table}" s JOIN main."{table}" m '
+        f'ON {join} WHERE {different} LIMIT 1'
+    ).fetchone():
+        raise CleanerError("audit_identity_conflict", "Неизменяемые строки журнала различаются", 409)
+    names = ",".join(f'"{col}"' for col in columns)
+    selected = ",".join(f's."{col}"' for col in columns)
+    c.execute(
+        f'INSERT INTO main."{table}"({names}) SELECT {selected} '
+        f'FROM cleaner_stage."{table}" s WHERE NOT EXISTS('
+        f'SELECT 1 FROM main."{table}" m WHERE {join})'
+    )
 
 
 def materialize(store, meta, event):
@@ -79,6 +142,12 @@ def materialize(store, meta, event):
     c = sqlite3.connect(temporary)
     c.row_factory = sqlite3.Row
     try:
+        # This new file has no readers and is never a recovery source. Installing
+        # the schema otherwise syncs a rollback journal for every DDL statement
+        # on the same volume as the warehouse. Publish only the closed, fsynced
+        # image below. An interrupted .tmp is never selected for delivery.
+        c.execute("PRAGMA journal_mode=MEMORY")
+        c.execute("PRAGMA synchronous=OFF")
         ensure_change_registry_schema(c)
         c.execute("CREATE TABLE event_identity(fingerprint TEXT,lineage TEXT)")
         c.execute(
@@ -162,7 +231,7 @@ def materialize(store, meta, event):
     return path, payload
 
 
-def publish(c, *, meta, event, payload):
+def publish(c, *, meta, event, payload, small=False):
     """The attached stage is private and read-only; only main receives writes."""
     from packages.application.search_cluster_cleaner_audit_transport import _ids
 
@@ -193,6 +262,11 @@ def publish(c, *, meta, event, payload):
         return "duplicate"
     if event["sequence"] != cursor + 1:
         raise CleanerError("audit_sequence_gap", "Нужна предыдущая квитанция", 409)
+    if small:
+        # Tiny prerequisites become visible atomically with the fact and receipt.
+        # There is no weaker synchronous mode or acknowledgement boundary.
+        _copy_immutable(c, domain.DOMAIN_TABLE)
+        _copy_immutable(c, domain.CHUNKS_TABLE)
     for row in c.execute(f"SELECT * FROM cleaner_stage.{domain.PAYLOAD_TABLE}"):
         actual = c.execute(
             f"SELECT count(*),coalesce(sum(length(payload)),0) FROM main.{domain.CHUNKS_TABLE} WHERE evidence_digest=?",
@@ -223,32 +297,7 @@ def publish(c, *, meta, event, payload):
         excluded.update({"change_registry_operations", "change_registry_items"})
     tables = (table for table in TABLES if table not in excluded)
     for table in tables:
-        info = list(c.execute(f'PRAGMA cleaner_stage.table_info("{table}")'))
-        columns = [row["name"] for row in info]
-        keys = [
-            row["name"] for row in sorted(info, key=lambda row: row["pk"]) if row["pk"]
-        ]
-        join = " AND ".join(f'm."{key}"=s."{key}"' for key in keys)
-        different = " OR ".join(
-            f'm."{col}" IS NOT s."{col}"'
-            for col in columns
-            if not (table == domain.EVIDENCE_TABLE and col == "evidence_json")
-        )
-        # Existing immutable IDs must be identical; never hide conflicts with OR IGNORE.
-        conflict = c.execute(
-            f'SELECT 1 FROM cleaner_stage."{table}" s JOIN main."{table}" m ON {join} WHERE {different} LIMIT 1'
-        ).fetchone()
-        if conflict:
-            raise CleanerError(
-                "audit_identity_conflict",
-                "Неизменяемые строки журнала различаются",
-                409,
-            )
-        names = ",".join('"' + col + '"' for col in columns)
-        selected = ",".join('s."' + col + '"' for col in columns)
-        c.execute(
-            f'INSERT INTO main."{table}"({names}) SELECT {selected} FROM cleaner_stage."{table}" s WHERE NOT EXISTS(SELECT 1 FROM main."{table}" m WHERE {join})'
-        )
+        _copy_immutable(c, table)
     ids = _ids(c, event["operation_id"])
     if ids != payload["item_ids"]:
         raise CleanerError(
@@ -267,7 +316,36 @@ def publish(c, *, meta, event, payload):
     return "accepted"
 
 
-def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
+def commit_receiver(c):
+    """Yield a rollback-journal reservation immediately if a reader blocks COMMIT."""
+    # The general connection retries BUSY while it still owns the database
+    # reservation. Here the durable outbox can retry the entire event later.
+    # The caller rolls back on failure and measures through lock release.
+    sqlite3.Connection.execute(c, "PRAGMA busy_timeout=0")
+    try:
+        sqlite3.Connection.commit(c)
+    finally:
+        sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+
+
+@contextmanager
+def _chunk_writer(store, operation, pending):
+    """One connection per bounded batch, with a separate commit for every chunk."""
+    if not pending:
+        yield None
+        return
+    with store.registry.session(
+        "operational", mode="rw", operation=operation, timeout_ms=50, isolation_level=None,
+    ) as c:
+        sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+        sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+        yield c
+        # Transactions have ended before the warehouse witness or the CPU wait
+        # between chunks. Backfill the WAL once after this group of <=16 commits.
+        sqlite3.Connection.execute(c, "PRAGMA main.wal_checkpoint(PASSIVE)").fetchone()
+
+
+def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, small=False):
     """Preload only immutable dictionary rows; no operation/item/fact is visible."""
     import time
     from packages.application.search_cluster_cleaner_audit_transport import (
@@ -291,6 +369,8 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
                 raise CleanerError("audit_identity_conflict", "Словарь запросов отличается", 409)
             if not old:
                 pending.append(row)
+    if small:
+        return dict(complete=True, transaction_ms=[], staged_chunks=0, pending_chunks=0)
     batches = []
     batch, size = [], 0
     for row in pending:
@@ -303,14 +383,9 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
     if batch:
         batches.append((batch, size))
     times = []
-    for batch, body_bytes in batches[:max_transactions]:
-        _quota_recovery_pause(len(batch), body_bytes=body_bytes)
-        with store.registry.session(
-            "operational", mode="rw", operation="cleaner_audit_query_chunk",
-            timeout_ms=50, isolation_level=None,
-        ) as c:
-            sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
-            sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+    with _chunk_writer(store, "cleaner_audit_query_chunk", batches) as c:
+        for batch, body_bytes in batches[:max_transactions]:
+            _quota_recovery_pause(len(batch), body_bytes=body_bytes)
             hook("before_write_transaction", event)
             sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
             began = time.monotonic()
@@ -329,7 +404,7 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
                     if not old:
                         c.execute(f"INSERT INTO {domain.DOMAIN_TABLE} VALUES(?,?,?,?,?,?)", row)
                 commit_started = time.monotonic()
-                c.commit()
+                commit_receiver(c)
                 times.append((time.monotonic() - began) * 1000)
             except BaseException as exc:
                 c.set_progress_handler(None, 0)
@@ -341,8 +416,7 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
                 c.set_progress_handler(None, 0)
             hook("after_write_transaction", dict(event, audit_write_hold_ms=times[-1], audit_phase="query_chunk", audit_sql_ms=(commit_started-began)*1000, audit_commit_ms=times[-1]-(commit_started-began)*1000))
             hook("after_query_commit_before_checkpoint", event)
-            sqlite3.Connection.execute(c, "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-        hook("after_query_chunk", event)
+            hook("after_query_chunk", event)
     return dict(
         complete=len(batches) <= max_transactions, transaction_ms=times,
         staged_chunks=min(len(batches), max_transactions),
@@ -350,7 +424,7 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None):
     )
 
 
-def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
+def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None, small=False):
     """Private immutable blobs arrive in bounded transactions, without public facts."""
     import hashlib
     import time
@@ -392,22 +466,18 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                     )
             else:
                 pending.append(tuple(row))
+        if small:
+            # Validate the complete private proof below; copy and exact conflict
+            # checks occur together with the public rows in publish().
+            pending = []
         item_count = stage.execute("SELECT count(*) FROM change_registry_items").fetchone()[0]
-        for start in range(0, min(len(pending), max_transactions * 8), 8):
-            batch = pending[start : start + 8]
-            _quota_recovery_pause(item_count, body_bytes=sum(len(row[2]) for row in batch))
-            with store.registry.session(
-                "operational",
-                mode="rw",
-                operation="cleaner_audit_payload_chunk",
-                timeout_ms=50,
-                isolation_level=None,
-            ) as c:
+        with _chunk_writer(store, "cleaner_audit_payload_chunk", pending) as c:
+            for start in range(0, min(len(pending), max_transactions * 8), 8):
+                batch = pending[start : start + 8]
+                _quota_recovery_pause(item_count, body_bytes=sum(len(row[2]) for row in batch))
                 began = None
                 committed = False
                 try:
-                    sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
-                    sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
                     hook("before_write_transaction", event)
                     sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
                     began = time.monotonic()
@@ -439,13 +509,12 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                                 row,
                             )
                     commit_started = time.monotonic()
-                    c.commit()
+                    commit_receiver(c)
                     committed = True
                     times.append((time.monotonic() - began) * 1000)
                     c.set_progress_handler(None, 0)
                     hook("after_write_transaction", dict(event, audit_write_hold_ms=times[-1], audit_phase="payload_chunk", audit_sql_ms=(commit_started-began)*1000, audit_commit_ms=times[-1]-(commit_started-began)*1000))
                     hook("after_chunk_commit_before_checkpoint", event)
-                    sqlite3.Connection.execute(c, "PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 except BaseException as exc:
                     c.set_progress_handler(None, 0)
                     c.rollback()
@@ -455,8 +524,8 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                     raise
                 finally:
                     c.set_progress_handler(None, 0)
-            delivered += len(batch)
-            hook("after_payload_chunk", event)
+                delivered += len(batch)
+                hook("after_payload_chunk", event)
         complete = delivered == len(pending)
         if complete:
             # DELETE readers must release their SH lock before Python hashing.
@@ -468,15 +537,22 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None):
                 size = 0
                 while True:
                     _quota_recovery_pause()
-                    with store.registry.session(
-                        "operational", mode="ro",
-                        operation="cleaner_audit_payload_verify_page", timeout_ms=50,
-                    ) as c:
-                        page = c.execute(
+                    if small:
+                        page = stage.execute(
                             f"SELECT chunk_no,payload,content_sha256 FROM {domain.CHUNKS_TABLE} "
                             "WHERE evidence_digest=? AND chunk_no>=? ORDER BY chunk_no LIMIT 8",
                             (expected["evidence_digest"], count),
                         ).fetchall()
+                    else:
+                        with store.registry.session(
+                            "operational", mode="ro",
+                            operation="cleaner_audit_payload_verify_page", timeout_ms=50,
+                        ) as c:
+                            page = c.execute(
+                                f"SELECT chunk_no,payload,content_sha256 FROM {domain.CHUNKS_TABLE} "
+                                "WHERE evidence_digest=? AND chunk_no>=? ORDER BY chunk_no LIMIT 8",
+                                (expected["evidence_digest"], count),
+                            ).fetchall()
                     if not page:
                         break
                     hook("before_payload_hash", event)

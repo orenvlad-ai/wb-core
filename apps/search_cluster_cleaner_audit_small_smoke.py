@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Count real receiver commits; tiny prerequisites share atomic publication."""
+from __future__ import annotations
+
+from contextlib import contextmanager, nullcontext
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_separation_smoke import split, common_count, drain_audit, Crash
+from packages.application import search_cluster_cleaner_audit_stage as stage
+from packages.application import change_registry_search_cluster as domain
+from packages.application.search_cluster_cleaner_audit_transport import CleanerAuditOutbox, deliver_audit
+from packages.application.change_registry import ChangeRegistryRepository
+from packages.contracts.search_cluster_cleaner import CleanerError, Target
+
+
+@contextmanager
+def prepared(journal, *, queries=None, evidence=None):
+    with fixture() as f:
+        with f.store.registry.session("operational", mode="rw", operation="fixture_journal") as c:
+            assert c.execute("PRAGMA journal_mode=" + journal).fetchone()[0] == journal
+        split(f)
+        if queries is None:
+            f.start()
+            with f.worker() as (worker, _, __):
+                worker.tick()
+            assert len(f.fake.writes) == 1
+        else:
+            outbox = CleanerAuditOutbox(f.store)
+            with f.store.transaction() as c:
+                outbox.prepare_search_cluster_operation_in_transaction(
+                    c, operation_id="bounded-event", account=f.account, target=Target(11, 101),
+                    queries=queries, returns=[], created_at=f.clock(), before_at=f.clock(),
+                    provenance={"fixture": "small-publication"},
+                )
+                outbox.confirm_search_cluster_items_in_transaction(
+                    c, operation_id="bounded-event", present_queries=queries,
+                    observed_at=f.clock(), before_at=f.clock(), evidence=evidence or {"minus": queries},
+                )
+        yield f
+
+
+@contextmanager
+def commits(f):
+    """Trace actual SQLite COMMIT SQL, not application instrumentation hooks."""
+    connect = f.store.registry.connect
+    recorded = []
+
+    def traced(logical, **kw):
+        c = connect(logical, **kw)
+        if logical == "operational" and kw["operation"].startswith("cleaner_audit_"):
+            c.set_trace_callback(lambda sql: recorded.append(kw["operation"])
+                                 if sql.strip().upper() == "COMMIT" else None)
+        return c
+
+    with patch.object(f.store.registry, "connect", side_effect=traced):
+        yield recorded
+
+
+def local_stage(f, event):
+    with f.store.read() as c:
+        meta = dict(c.execute("SELECT * FROM cleaner_audit_source").fetchone())
+    path, _ = stage.materialize(f.store, meta, event)
+    return sqlite3.connect(path)
+
+
+class SmallPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {"CLEANER_SERVICE_PROCESS": "1"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def test_real_commits_and_loopback_effect(self):
+        for journal in ("wal", "delete"):
+            counts = {}
+            for optimized in (False, True):
+                with self.subTest(journal=journal, optimized=optimized), prepared(journal) as f:
+                    switch = nullcontext() if optimized else patch.object(stage, "_small_publication", return_value=False)
+                    with switch, commits(f) as trace:
+                        self.assertEqual(drain_audit(f.store)["delivered"], 2)
+                        counts[optimized] = list(trace)
+                        self.assertEqual(common_count(f, "change_registry_facts"), 2)
+                        self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
+                        self.assertEqual(deliver_audit(f.store)["delivered"], 0)
+                        self.assertEqual(trace, counts[optimized])
+                    self.assertEqual(len(f.fake.writes), 1)
+            self.assertEqual(len(counts[False]), 4, counts)
+            self.assertEqual(counts[True], ["cleaner_audit_event"] * 2)
+            print(json.dumps({"journal": journal, "receiver_commits_control": counts[False],
+                              "receiver_commits_small": counts[True], "wb_writes_each": 1}), flush=True)
+
+    def test_crash_before_commit_rolls_back_dictionary_and_proof(self):
+        for journal in ("wal", "delete"):
+            for kind in ("prepare", "confirm"):
+                with self.subTest(journal=journal, kind=kind), prepared(journal) as f:
+                    if kind == "confirm":
+                        self.assertEqual(deliver_audit(f.store, limit=1)["delivered"], 1)
+
+                    def crash(boundary, event):
+                        if boundary == "before_receiver_commit" and event["kind"] == kind:
+                            # An independent shared reader sees the prior whole event.
+                            self.assertEqual(common_count(f, "change_registry_facts"), 0)
+                            self.assertEqual(common_count(f, domain.CHUNKS_TABLE), 0)
+                            if kind == "prepare":
+                                self.assertEqual(common_count(f, domain.DOMAIN_TABLE), 0)
+                            raise Crash()
+
+                    with self.assertRaises(Crash):
+                        deliver_audit(f.store, hook=crash)
+                    self.assertEqual(common_count(f, domain.CHUNKS_TABLE), 0)
+                    self.assertEqual(common_count(f, "change_registry_facts"), 0)
+                    self.assertEqual(common_count(f, "cleaner_audit_inbox"), int(kind == "confirm"))
+                    if kind == "prepare":
+                        self.assertEqual(common_count(f, domain.DOMAIN_TABLE), 0)
+                    self.assertEqual(drain_audit(f.store)["pending"], 0)
+                    self.assertEqual(common_count(f, "change_registry_facts"), 2)
+                    self.assertEqual(len(f.fake.writes), 1)
+
+    def test_conflicting_existing_rows_cannot_be_ignored(self):
+        for journal in ("wal", "delete"):
+            for table in (domain.DOMAIN_TABLE, domain.CHUNKS_TABLE):
+                with self.subTest(journal=journal, table=table), prepared(journal) as f:
+                    if table == domain.CHUNKS_TABLE:
+                        deliver_audit(f.store, limit=1)
+                    inserted = []
+
+                    def corrupt(boundary, event):
+                        if boundary != "after_stage" or inserted:
+                            return
+                        c = local_stage(f, event)
+                        try:
+                            row = list(c.execute("SELECT * FROM " + table + " LIMIT 1").fetchone())
+                        finally:
+                            c.close()
+                        if table == domain.DOMAIN_TABLE:
+                            row[5] = "conflicting exact text"
+                        else:
+                            # Same advertised hash and byte length: only exact bytes expose this.
+                            row[2] = b"x" * len(row[2])
+                        with f.store.registry.session("operational", mode="rw", operation="fixture_conflict") as receiver:
+                            receiver.execute("INSERT INTO " + table + " VALUES(" + ",".join("?" for _ in row) + ")", row)
+                            receiver.commit()
+                        inserted.append(True)
+
+                    with self.assertRaises(CleanerError) as failure:
+                        deliver_audit(f.store, hook=corrupt)
+                    self.assertEqual(failure.exception.code, "audit_identity_conflict")
+                    self.assertEqual(common_count(f, "change_registry_facts"), 0)
+                    self.assertEqual(common_count(f, "cleaner_audit_inbox"), int(table == domain.CHUNKS_TABLE))
+                    self.assertEqual(len(f.fake.writes), 1)
+
+    def test_budget_fallback_rows_and_bytes(self):
+        for journal in ("wal", "delete"):
+            for queries, evidence in ((["query " + str(i) for i in range(17)], None),
+                                      (["one"], {"proof": "x" * 40000})):
+                with self.subTest(journal=journal, count=len(queries)), prepared(journal, queries=queries, evidence=evidence) as f:
+                    with commits(f) as trace:
+                        drain_audit(f.store)
+                    self.assertIn("cleaner_audit_payload_chunk", trace)
+                    self.assertEqual(trace.count("cleaner_audit_event"), 2)
+                    if len(queries) == 17:
+                        self.assertIn("cleaner_audit_query_chunk", trace)
+                    repo = ChangeRegistryRepository(f.store.registry.runtime_dir)
+                    restored = repo.read_search_cluster_evidence("bounded-event")
+                    self.assertEqual(len(restored), len(queries))
+                    self.assertTrue(all(r["evidence"] == (evidence or {"minus": queries}) for r in restored))
+
+    def test_near_budget_atomic_publication_and_lost_ack(self):
+        for journal in ("wal", "delete"):
+            queries = ["query " + str(i) for i in range(16)]
+            evidence = {"proof": "x" * 28000}
+            with self.subTest(journal=journal), prepared(journal, queries=queries, evidence=evidence) as f:
+                def crash(boundary, event):
+                    if boundary == "after_receiver_commit" and event["kind"] == "confirm":
+                        raise Crash()
+
+                with commits(f) as trace:
+                    # Deliver prepare first; the following crash loses confirm ACK.
+                    deliver_audit(f.store, limit=1)
+                    with self.assertRaises(Crash):
+                        deliver_audit(f.store, hook=crash)
+                    self.assertEqual(trace, ["cleaner_audit_event"] * 2)
+                    self.assertEqual(drain_audit(f.store)["delivered"], 0)
+                    self.assertEqual(trace, ["cleaner_audit_event"] * 2)
+                repo = ChangeRegistryRepository(f.store.registry.runtime_dir)
+                restored = repo.read_search_cluster_evidence("bounded-event")
+                self.assertEqual(len(restored), 16)
+                self.assertTrue(all(r["evidence"] == evidence for r in restored))
+
+    def test_restore_receiver_replays_without_another_wb_send(self):
+        for journal in ("wal", "delete"):
+            with self.subTest(journal=journal), prepared(journal) as f:
+                backup = sqlite3.connect(f.root / "before-delivery.sqlite3")
+                try:
+                    with f.store.registry.session("operational", mode="ro", operation="fixture_backup") as c:
+                        c.backup(backup)
+                    drain_audit(f.store)
+                    with f.store.registry.session("operational", mode="rw", operation="fixture_restore") as c:
+                        backup.backup(c)
+                    self.assertEqual(common_count(f, "change_registry_facts"), 0)
+                    with commits(f) as trace:
+                        self.assertEqual(drain_audit(f.store)["delivered"], 2)
+                    self.assertEqual(trace, ["cleaner_audit_event"] * 2)
+                    self.assertEqual(common_count(f, "change_registry_facts"), 2)
+                    self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
+                    self.assertEqual(len(f.fake.writes), 1)
+                finally:
+                    backup.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

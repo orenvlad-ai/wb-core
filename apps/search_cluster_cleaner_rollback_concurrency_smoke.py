@@ -69,6 +69,33 @@ class RollbackConcurrencyTests(unittest.TestCase):
         self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
         self.assertEqual(len(f.fake.writes), 1)
 
+    def test_busy_delete_commit_yields_writer_and_preserves_rollback(self):
+        with fixture() as f:
+            self.accepted_restored_receiver(f)
+            registry = f.store.registry
+            with registry.session("operational", mode="rw", operation="fixture_delete") as setup:
+                self.assertEqual(setup.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+            with registry.session("operational", mode="ro", operation="fixture_active_reader") as reader:
+                reader.execute("BEGIN")
+                self.assertEqual(reader.execute("SELECT count(*) FROM cleaner_audit_inbox").fetchone()[0], 0)
+                with self.assertRaises(sqlite3.OperationalError) as blocked:
+                    deliver_audit(f.store)
+                self.assertEqual(blocked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertGreater(audit_status(f.store)["pending"], 0)
+                self.assertEqual(audit_status(f.store)["hold_reason"], "")
+                with registry.session("operational", mode="rw", operation="fixture_next_writer") as writer:
+                    sqlite3.Connection.execute(writer, "PRAGMA busy_timeout=0")
+                    sqlite3.Connection.execute(writer, "BEGIN IMMEDIATE")
+                    writer.rollback()
+                with self.assertRaises(CleanerError) as waiting:
+                    rollback(f.store, f.guard, evidence="receiver reader active")
+                self.assertEqual(waiting.exception.code, "audit_backlog")
+                self.assertTrue(waiting.exception.transition_id)
+                self.assertFalse(waiting.exception.owner_transferred)
+            self.assert_recovered_rollback(f)
+            receipt = json.loads(f.store.manifest_path.read_text())
+            self.assertEqual(receipt["transition_id"], waiting.exception.transition_id)
+
     def test_cached_zero_never_authorizes_busy_rollback(self):
         with fixture() as f:
             self.accepted_restored_receiver(f)

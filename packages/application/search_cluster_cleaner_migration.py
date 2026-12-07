@@ -17,6 +17,7 @@ import sqlite3
 import uuid
 
 from packages.application.change_registry import ensure_change_registry_schema
+from packages.application.sqlite_contention import is_sqlite_contention_error
 from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
 from packages.application.search_cluster_cleaner_audit_transport import (
     initialize_audit_receiver,
@@ -770,7 +771,14 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             event_count = c.execute("SELECT count(*) FROM cleaner_audit_outbox").fetchone()[0]
         progress_budget = 1 + event_count * (1 + MAX_ITEMS + (MAX_EVENT_BYTES // EVIDENCE_CHUNK_BYTES + 1))
         while progress_budget > 0:
-            result = _deliver_audit(retained)
+            try:
+                result = _deliver_audit(retained)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_contention_error(exc):
+                    raise
+                raise CleanerError(
+                    "audit_backlog", "Общий журнал занят; повторите тот же откат", 423,
+                ) from exc
             if result["pending"] == 0:
                 break
             progress = result.get("delivered", 0) + result.get("staged_chunks", 0)
