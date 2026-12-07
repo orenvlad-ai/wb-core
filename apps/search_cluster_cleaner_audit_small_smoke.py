@@ -72,6 +72,44 @@ def local_stage(f, event):
 
 
 class SmallPublicationTests(unittest.TestCase):
+    def test_look_up_stage_keys_in_analyzed_receiver(self):
+        table = domain.DOMAIN_TABLE
+        with prepared("delete") as f, f.store.registry.session(
+            "operational", mode="rw", operation="fixture_analyzed_dictionary",
+        ) as c:
+            ddl = c.execute("SELECT sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()[0]
+            c.execute("ATTACH ':memory:' AS cleaner_stage")
+            c.execute(ddl.replace("CREATE TABLE ", "CREATE TABLE cleaner_stage.", 1))
+            c.execute(
+                f"WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<20000) "
+                f"INSERT INTO main.{table} SELECT 's','a',11,101,printf('%064x',n),printf('q%d',n) FROM numbers"
+            )
+            c.execute(f"ANALYZE main.{table}")
+            c.execute(f"INSERT INTO cleaner_stage.{table} SELECT * FROM main.{table} LIMIT 1")
+            c.commit()
+            c.begin_immediate_once()
+            # A full scan of the analyzed receiver cannot fit in 5000 VM steps.
+            c.set_progress_handler(lambda: 1, 5000)
+            try:
+                stage._copy_immutable(c, table)
+            finally:
+                c.set_progress_handler(None, 0)
+                c.rollback()
+
+    def test_minimum_receiver_sync_and_tracked_single_commit(self):
+        with prepared("wal") as f, f.store.registry.session(
+            "operational", mode="rw", operation="fixture_receiver_policy", isolation_level=None,
+        ) as c:
+            for before, expected in (("NORMAL", 2), ("EXTRA", 3)):
+                c.execute("PRAGMA main.synchronous=" + before)
+                stage.configure_receiver(c)
+                self.assertEqual(c.execute("PRAGMA main.synchronous").fetchone()[0], expected)
+                c.begin_immediate_once()
+                self.assertIsNotNone(c._transaction_write_phase_at)
+                c.commit_nowait()
+                self.assertIsNone(c._transaction_write_phase_at)
+                self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 50)
+
     def setUp(self):
         self.env = patch.dict(os.environ, {"CLEANER_SERVICE_PROCESS": "1"})
         self.env.start()

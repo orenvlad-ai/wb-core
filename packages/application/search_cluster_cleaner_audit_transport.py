@@ -452,7 +452,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
         quota_wait_ms = []
         publication_ms = []
         from packages.application.search_cluster_cleaner_audit_stage import (
-            commit_receiver,
+            configure_receiver,
             materialize,
             publish,
             small_publication,
@@ -513,10 +513,9 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     # This background consumer yields its turn after one short
                     # lock attempt. The generic connection otherwise spends a
                     # full interactive retry interval before checking its budget.
-                    sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
-                    sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+                    configure_receiver(c)
                     hook("before_write_transaction", event)
-                    sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
+                    c.begin_immediate_once()
                     transaction_started = time.monotonic()
                     lock_wait_ms.append((transaction_started - lock_started) * 1000)
                     # Reserve 50ms for COMMIT/rollback and filesystem scheduling.
@@ -525,7 +524,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     publish(c, meta=meta, event=event, payload=payload, small=small)
                     hook("before_receiver_commit", event)
                     commit_started = time.monotonic()
-                    commit_receiver(c)
+                    c.commit_nowait()
                     committed = True
                     publication_ms.append(dict(
                         kind=event["kind"],

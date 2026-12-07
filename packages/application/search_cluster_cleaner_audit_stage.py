@@ -84,9 +84,10 @@ def _copy_immutable(c, table):
         f'm."{col}" IS NOT s."{col}"' for col in columns
         if not (table == domain.EVIDENCE_TABLE and col == "evidence_json")
     )
-    # Existing immutable IDs must be identical; never hide conflicts with OR IGNORE.
+    # Drive indexed lookups from the bounded stage. After ANALYZE SQLite may
+    # otherwise choose a full scan of years of receiver history under the lock.
     if c.execute(
-        f'SELECT 1 FROM cleaner_stage."{table}" s JOIN main."{table}" m '
+        f'SELECT 1 FROM cleaner_stage."{table}" s CROSS JOIN main."{table}" m '
         f'ON {join} WHERE {different} LIMIT 1'
     ).fetchone():
         raise CleanerError("audit_identity_conflict", "Неизменяемые строки журнала различаются", 409)
@@ -316,16 +317,14 @@ def publish(c, *, meta, event, payload, small=False):
     return "accepted"
 
 
-def commit_receiver(c):
-    """Yield a rollback-journal reservation immediately if a reader blocks COMMIT."""
-    # The general connection retries BUSY while it still owns the database
-    # reservation. Here the durable outbox can retry the entire event later.
-    # The caller rolls back on failure and measures through lock release.
-    sqlite3.Connection.execute(c, "PRAGMA busy_timeout=0")
-    try:
-        sqlite3.Connection.commit(c)
-    finally:
-        sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+def configure_receiver(c):
+    """Keep durable shared commits even on SQLite builds with a lower WAL default."""
+    if c.execute("PRAGMA main.synchronous").fetchone()[0] < 2:
+        c.execute("PRAGMA main.synchronous=FULL")
+        if c.execute("PRAGMA main.synchronous").fetchone()[0] < 2:
+            raise sqlite3.OperationalError("receiver cannot enable durable commits")
+    sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
+    sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
 
 
 @contextmanager
@@ -337,8 +336,7 @@ def _chunk_writer(store, operation, pending):
     with store.registry.session(
         "operational", mode="rw", operation=operation, timeout_ms=50, isolation_level=None,
     ) as c:
-        sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
-        sqlite3.Connection.execute(c, "PRAGMA wal_autocheckpoint=0")
+        configure_receiver(c)
         yield c
         # Transactions have ended before the warehouse witness or the CPU wait
         # between chunks. Backfill the WAL once after this group of <=16 commits.
@@ -387,7 +385,7 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, s
         for batch, body_bytes in batches[:max_transactions]:
             _quota_recovery_pause(len(batch), body_bytes=body_bytes)
             hook("before_write_transaction", event)
-            sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
+            c.begin_immediate_once()
             began = time.monotonic()
             deadline = began + (TRANSACTION_BUDGET_MS - 50) / 1000
             c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
@@ -404,7 +402,7 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, s
                     if not old:
                         c.execute(f"INSERT INTO {domain.DOMAIN_TABLE} VALUES(?,?,?,?,?,?)", row)
                 commit_started = time.monotonic()
-                commit_receiver(c)
+                c.commit_nowait()
                 times.append((time.monotonic() - began) * 1000)
             except BaseException as exc:
                 c.set_progress_handler(None, 0)
@@ -479,7 +477,7 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None, 
                 committed = False
                 try:
                     hook("before_write_transaction", event)
-                    sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
+                    c.begin_immediate_once()
                     began = time.monotonic()
                     deadline = began + (TRANSACTION_BUDGET_MS - 50) / 1000
                     c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
@@ -509,7 +507,7 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None, 
                                 row,
                             )
                     commit_started = time.monotonic()
-                    commit_receiver(c)
+                    c.commit_nowait()
                     committed = True
                     times.append((time.monotonic() - began) * 1000)
                     c.set_progress_handler(None, 0)

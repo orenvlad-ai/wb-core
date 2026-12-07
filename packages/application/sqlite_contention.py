@@ -273,6 +273,26 @@ class ObservedSQLiteConnection(sqlite3.Connection):
         self._track_write_phase("schema", sql=sql_script)
         return cursor
 
+    def begin_immediate_once(self) -> None:
+        """Use one native lock attempt but keep the normal transaction observations."""
+        already_open = self.in_transaction
+        sqlite3.Connection.execute(self, "BEGIN IMMEDIATE")
+        self._track_transaction_after_statement(already_open)
+        self._track_write_phase("begin", sql="BEGIN IMMEDIATE")
+
+    def commit_nowait(self) -> None:
+        """Commit once. The caller must roll back promptly if a reader is busy."""
+        started_at = self._transaction_started_at
+        old_timeout = sqlite3.Connection.execute(self, "PRAGMA busy_timeout").fetchone()[0]
+        sqlite3.Connection.execute(self, "PRAGMA busy_timeout=0")
+        try:
+            sqlite3.Connection.commit(self)
+        finally:
+            sqlite3.Connection.execute(self, f"PRAGMA busy_timeout={int(old_timeout)}")
+        # A failed COMMIT can still own the writer lock. Its caller's rollback()
+        # finishes the observation when that lock is actually released.
+        self._finish_transaction_observation(started_at, outcome="commit")
+
     def commit(self) -> None:
         started_at = self._transaction_started_at
         try:
