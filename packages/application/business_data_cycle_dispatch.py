@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 from packages.application import business_data_schedule_profile as profile
@@ -337,8 +338,23 @@ def dispatch(entrypoint, payload):
         return (_still_current(entrypoint, value)
                 and (manual or policy(runtime, entrypoint.now_factory, expected_slot=value['slot']) is None))
     start_kwargs = {'recovery_as_of_date': value['recovery_as_of_date']} if value['schema'] == 3 else {}
-    result = entrypoint._start_sheet_cycle_job(request_key=value['request_key'], slot_utc=value['slot'], history_config=history_config(),
-        _dispatch_guard=admission_guard, _dispatch_id=payload['dispatch_id'], **start_kwargs)
+    def start():
+        return entrypoint._start_sheet_cycle_job(request_key=value['request_key'], slot_utc=value['slot'],
+            history_config=history_config(), _dispatch_guard=admission_guard,
+            _dispatch_id=payload['dispatch_id'], **start_kwargs)
+    result = start()
+    if not manual and (result.get('status') == 'heavy_busy' or result.get('single_flight')):
+        from packages.application.wb_buyer_cycle_stage import load_policy
+        if load_policy(runtime)['mode'] == 'cycle':
+            # The first admission was positively refused before any source or
+            # receipt write. Both job and heavy locks have left their scopes.
+            # One retry in the same journaled POST preserves unknown-POST rules.
+            time.sleep(1)
+            prior = readback(runtime, payload['dispatch_id'])
+            if prior['accepted'] is True:
+                return prior
+            if admission_guard():
+                result = start()
     # Actual acceptance is proved by the canonical receipt, not a matching job name.
     proof = readback(runtime, payload['dispatch_id'])
     if proof['accepted'] is True:

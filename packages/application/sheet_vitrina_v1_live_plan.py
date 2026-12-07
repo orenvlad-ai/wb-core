@@ -80,6 +80,7 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     METRIC_KEYS as AUTHENTICATED_BUYER_METRIC_KEYS,
     AUTHENTICATED_SPP_METRIC_KEY,
     extend_metrics_with_authenticated_buyer,
+    authenticated_buyer_presentation,
     projection_payload as authenticated_buyer_projection_payload,
 )
 from packages.application.wb_buyer_authenticated_observations import (
@@ -1671,6 +1672,8 @@ class SheetVitrinaV1LivePlanBlock:
                     evaluator_scope_presentation(rows=data_rows, slots=temporal_slots,
                         evaluator=evaluator, current_date=current_date),
                     card_rating_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
+                    authenticated_buyer_presentation(rows=data_rows, slots=temporal_slots,
+                        live_sources=live_sources, evaluator=evaluator),
                     _promo_composite_cell_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     _finance_daily_cell_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, nm_ids=[item.nm_id for item in enabled_config]),
@@ -1993,6 +1996,7 @@ class SheetVitrinaV1LivePlanBlock:
                         projection = load_authenticated_buyer_daily_projection(
                             self.runtime, business_date=slot.column_date,
                             requested_nm_ids=list(nm_ids),
+                            preserve_historical=slot.slot_key == TEMPORAL_SLOT_YESTERDAY_CLOSED,
                         )
                         projection["diagnostics"] = {
                             **dict(projection.get("diagnostics") or {}),

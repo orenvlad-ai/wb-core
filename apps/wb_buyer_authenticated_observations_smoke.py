@@ -109,9 +109,9 @@ def main() -> None:
         receipt = import_verified_prior_evidence(prior_runtime, prior)
         assert receipt["business_date"] == date
         imported = load_daily_projection(prior_runtime, date, [497416931, 497416932])
-        assert imported["kind"] == "incomplete" and imported["covered_count"] == 1
-        assert imported["items"][0]["buyer_source"] == "verified_prior_live_diagnostic_evidence"
-        assert imported["items"][0]["destination_context"]["dest_id"] == 123589313
+        assert imported["kind"] == "empty" and imported["covered_count"] == 0
+        with sqlite3.connect(prior_db) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM wb_buyer_authenticated_observations").fetchone()[0] == 1
         assert "not persisted" not in str(imported)
     print("wb_buyer_authenticated_observations_smoke: OK")
 

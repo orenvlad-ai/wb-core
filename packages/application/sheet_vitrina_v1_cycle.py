@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from packages import procedure_journal as journal_log
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, asdict
 from datetime import date, datetime, timedelta, timezone
 import fcntl
 import json
 import os
+import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
@@ -581,6 +582,44 @@ def run_cycle(entrypoint, store, receipt, history_config, log):
                 raise
 
 
+def _buyer_source_input(entrypoint, receipt):
+    """Measure only on the selected calendar. Historical/manual runs read saved inputs."""
+    from packages.application import wb_buyer_cycle_stage as buyer
+    from packages.application.business_data_cycle_dispatch import latest_slot
+    from packages.application.business_data_heavy_admission import require_heavy_owner
+    from packages.application.wb_buyer_authenticated_observations import buyer_projection_scope
+
+    runtime = entrypoint.runtime
+    owner = require_heavy_owner(runtime.runtime_dir)
+    if owner.operation != 'cycle':
+        raise CycleStageFailure('buyer_requires_cycle_owner')
+    slot = receipt['slot_utc']
+    date = receipt['business_date']
+    in_slot = latest_slot(entrypoint.now_factory()) == slot
+    try:
+        if buyer.load_policy(runtime.runtime_dir)['mode'] != 'cycle':
+            return nullcontext(), None
+        if receipt.get('recovery_as_of_date') or receipt.get('trigger_kind') != 'scheduled' or not in_slot:
+            result = {'status': 'saved_input_only', 'source_effects_started': False}
+        else:
+            # The calendar boundary is absolute even when closed-source work took time.
+            deadline = datetime.fromisoformat(slot) + timedelta(hours=3)
+            result = buyer.collect_cycle_stage(runtime, cycle_id=receipt['cycle_id'], slot_utc=slot,
+                business_date=date, publication_cutoff=deadline, now=entrypoint.now_factory)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        # The durable queue owns any already committed work; do not retry an
+        # unknown batch here. Verify our capability before continuing the cycle.
+        if require_heavy_owner(runtime.runtime_dir) is not owner:
+            raise CycleStageFailure('buyer_cycle_owner_changed') from exc
+        result = {'status': 'unavailable', 'reason': 'buyer_source_' + type(exc).__name__,
+                  'auth_run_reference': '', 'profile_reference': ''}
+    cutoff = entrypoint.now_factory()
+    require_cycle_business_date(date, cutoff)
+    scope = buyer_projection_scope(publication_key=receipt['cycle_id'], business_date=date,
+        cutoff_at=cutoff.isoformat(), slot_started_at=slot if in_slot else '', stage_result=result)
+    return scope, result
+
+
 def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
     """Only the owning admitted worker calls this; no external-stage retries."""
     from packages.application.business_data_heavy_admission import require_heavy_owner
@@ -614,15 +653,28 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             'closed_selected_dates': canonical(tuple(sorted(value['dates'])))}, tuple(warnings))
     def sources():
         nonlocal handle, summary
-        handle = source_adapter.collect_sources(as_of_date=recovery_day or entrypoint._cycle_as_of_date(),
-            log=log, execution_mode='manual_operator' if recovery_day else 'auto_daily')
+        scope, buyer = _buyer_source_input(entrypoint, receipt)
+        with scope:
+            handle = source_adapter.collect_sources(as_of_date=recovery_day or entrypoint._cycle_as_of_date(),
+                log=log, execution_mode='manual_operator' if recovery_day else 'auto_daily')
         # The signed dated manual request changes only the closed date/retry
         # policy. Every source group and both temporal slots remain mandatory.
         summary = source_adapter.collected_source_summary(handle, **(
             {'allow_manual_full_scope': True} if recovery_day else {}))
         if summary['business_date'] not in {receipt['business_date'], current_business_date_iso(entrypoint.now_factory())}:
             raise CycleStageFailure('cycle_business_date_changed')
-        return validate_collection(summary, require_full_scope=True)
+        proof = validate_collection(summary, require_full_scope=True)
+        if buyer is None:
+            return proof
+        warnings = proof.warnings
+        if buyer['status'] in {'partial', 'unavailable'}:
+            warnings += ({'source_key': 'wb_buyer_authenticated', 'policy': buyer['reason'],
+                          'date': receipt['business_date'], 'pending_count': (len(buyer['pending_nm_ids'])
+                          if 'pending_nm_ids' in buyer else None)},)
+        # Detailed debt is in the source-owned queue. Keep the cycle receipt bounded.
+        return StageProof({**proof.versions, 'buyer_slot_status': buyer['status'],
+            'buyer_slot_result_digest': digest(canonical(buyer)),
+            'buyer_slot_pending_count': str(len(buyer['pending_nm_ids'])) if 'pending_nm_ids' in buyer else 'unknown'}, warnings)
     def finance_sources():
         nonlocal finance
         proof = entrypoint._cycle_finance_sources()

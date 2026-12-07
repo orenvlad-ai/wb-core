@@ -186,7 +186,16 @@ class NativeDatedCompiler:
                 display_text=labels[row.group_id]) if cell.column_id == "group" and row.group_id in labels else cell
                 for cell in row.cells]) for row in model.rows],
                 groups=[replace(g, label=labels.get(g.group_id, g.label)) for g in model.groups])
-        return compact_adapter_payload(build_web_vitrina_gravity_table_adapter(model))
+        table = compact_adapter_payload(build_web_vitrina_gravity_table_adapter(model))
+        # Source-owned, dated evidence stays outside the fixed 16-field cell
+        # encoding. Legacy objects with no evidence retain their exact hash.
+        provenance = {row.row_id: {day: details["source_provenance"]
+            for day, details in row.presentation_by_date.items()
+            if isinstance(details.get("source_provenance"), dict)} for row in contract.rows}
+        provenance = {row_id: dated for row_id, dated in provenance.items() if dated}
+        if provenance:
+            table["source_metric_provenance"] = provenance
+        return table
 
     def compile(self, day: str) -> dict:
         if active_window_read_context() is None or day not in self.availability:
@@ -212,9 +221,12 @@ class NativeDatedCompiler:
             from packages.application.web_vitrina_dated_source_quality import verified_source_quality
             dated_cells, source_quality = verified_source_quality(
                 self.runtime, day, dated_cells, self.source_scope_reader(day))
+        provenance = {row_id: dated[day] for row_id, dated in table.get("source_metric_provenance", {}).items()
+                      if row_id in dated_cells and day in dated}
         return {"contract": CONTRACT, "date": day,
             "context_epoch": self.context_epoch,
             "accepted_ready_available": self.availability[day],
             "members": membership,
             **({'source_metric_quality': source_quality} if source_quality is not None else {}),
+            **({'source_metric_provenance': provenance} if provenance else {}),
             "cells": dated_cells}

@@ -7,6 +7,8 @@ non-wallet difference is not the separately identifiable WB discount (SPP).
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -472,66 +474,210 @@ def append_observation(runtime: Any, *, run_id: str, observation: Mapping[str, A
                            (run_id, nm_id, business_date, measured_at, str(observation.get("status") or "unavailable"), serialized))
 
 
-def load_daily_projection(runtime: Any, business_date: str, requested_nm_ids: list[int]) -> dict[str, Any]:
-    """Latest same-day valid value plus separate latest attempt, never public fallback."""
-    wanted = list(dict.fromkeys(int(item) for item in requested_nm_ids))
-    empty = {"snapshot_date": business_date, "kind": "empty", "requested_count": len(wanted),
-             "covered_count": 0, "missing_nm_ids": wanted, "items": [],
-             "diagnostics": {"first_observed_business_date": "", "first_run_business_date": "",
-                             "latest_attempt_reason_by_nm_id": {}}}
+PROJECTION_POLICY = "authenticated_daily_independent_v2"
+_BUYER_PROJECTION_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar("buyer_projection_scope", default=None)
+
+
+@contextmanager
+def buyer_projection_scope(*, publication_key: str, cutoff_at: str, slot_started_at: str,
+                           business_date: str, stage_result: Mapping[str, Any] | None = None):
+    """Bind the admitted cycle's immutable input to its source-collection thread.
+
+    A scope is not a browser permit. Yesterday and recovery dates do not acquire
+    the current slot's freshness boundary. The caller keeps its normal cycle
+    permit through both publications.
+    """
+    if not publication_key or len(publication_key) > 200:
+        raise ValueError("invalid buyer projection publication key")
+    cutoff = _timestamp(cutoff_at)
+    if slot_started_at and _timestamp(slot_started_at) > cutoff:
+        raise ValueError("buyer projection slot starts after cutoff")
+    if slot_started_at and business_date_from_timestamp(slot_started_at) != business_date:
+        raise ValueError("buyer projection slot date mismatch")
+    datetime.fromisoformat(business_date)
+    token = _BUYER_PROJECTION_SCOPE.set({
+        "publication_key": publication_key, "cutoff_at": cutoff_at,
+        "slot_started_at": slot_started_at, "business_date": business_date,
+        "stage_result": deepcopy(dict(stage_result or {})),
+    })
+    try:
+        yield
+    finally:
+        _BUYER_PROJECTION_SCOPE.reset(token)
+
+
+def current_buyer_projection_scope() -> dict[str, Any] | None:
+    return deepcopy(_BUYER_PROJECTION_SCOPE.get())
+
+
+def _projection_context(payload: Mapping[str, Any]) -> tuple[str, str]:
+    return (str(payload.get("auth_run_reference") or ""), str(payload.get("profile_reference") or ""))
+
+
+def _same_price_variant(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    if str(left.get("currency") or "RUB") != str(right.get("currency") or "RUB"):
+        return False
+    # Existing classifier proves a single size or uniform seller prices for a
+    # single nm_id. Explicit variant identities, when present, must also agree.
+    for key in ("variant_reference", "seller_size_ids"):
+        if (left.get(key) or right.get(key)) and left.get(key) != right.get(key):
+            return False
+    return True
+
+
+def _read_daily_projection(runtime: Any, business_date: str, wanted: list[int], *,
+                           cutoff_at: str = "", slot_started_at: str = "",
+                           active_context: tuple[str, str] | None = None) -> dict[str, Any]:
+    cutoff = _timestamp(cutoff_at) if cutoff_at else None
+    slot_start = _timestamp(slot_started_at) if slot_started_at else None
+    rows = []
+    first_run = first_observed = ""
     try:
         with _connect(runtime) as connection:
             first_run = connection.execute("SELECT MIN(business_date) FROM wb_buyer_authenticated_runs").fetchone()[0] or ""
             first_observed = connection.execute("SELECT MIN(business_date) FROM wb_buyer_authenticated_observations WHERE status='observed'").fetchone()[0] or ""
-            rows = connection.execute("""SELECT o.nm_id,o.payload_json,o.status,o.measured_at,r.status AS run_status
+            raw_rows = connection.execute("""SELECT o.nm_id,o.payload_json,o.status,o.measured_at,o.run_id,r.status AS run_status
                 FROM wb_buyer_authenticated_observations o JOIN wb_buyer_authenticated_runs r ON r.run_id=o.run_id
-                WHERE o.business_date=? ORDER BY o.measured_at DESC,o.run_id DESC""", (business_date,)).fetchall()
+                WHERE o.business_date=?""", (business_date,)).fetchall()
+            rows = [row for row in raw_rows if cutoff is None or _timestamp(row["measured_at"]) <= cutoff]
     except sqlite3.OperationalError as error:
-        if "no such table" in str(error).lower():
-            return empty
-        raise
-    # A new completed login run is a new account context even if the same
-    # profile directory is reused. Never compose one daily current snapshot
-    # out of rows measured in two different login contexts.
-    latest_context: tuple[str, str] | None = None
-    for row in rows:
-        payload = json.loads(row["payload_json"])
-        if not payload.get("auth_run_reference"):
-            continue
-        latest_context = (str(payload.get("auth_run_reference") or ""),
-                          str(payload.get("profile_reference") or ""))
-        break
-    if latest_context is None:
-        for row in rows:
-            if row["status"] != "observed":
-                continue
-            payload = json.loads(row["payload_json"])
-            latest_context = ("", str(payload.get("profile_reference") or ""))
-            break
+        if "no such table" not in str(error).lower():
+            raise
+    rows.sort(key=lambda row: (_timestamp(row["measured_at"]), row["run_id"]), reverse=True)
+    parsed = [(row, json.loads(row["payload_json"])) for row in rows]
+    # Either reference changing invalidates the entire old generation, including
+    # when the first attempt in the new generation failed. Partial proof cannot
+    # compose a value from an older context.
+    latest_context = active_context if active_context is not None else _projection_context(parsed[0][1]) if parsed else None
     attempts: dict[int, dict[str, Any]] = {}
-    observed: dict[int, dict[str, Any]] = {}
-    for row in rows:
+    prices: dict[int, tuple[Any, dict[str, Any]]] = {}
+    discounts: dict[int, tuple[Any, dict[str, Any]]] = {}
+    wanted_set = set(wanted)
+    for row, payload in parsed:
         nm_id = int(row["nm_id"])
-        if nm_id not in wanted:
+        if nm_id not in wanted_set:
             continue
-        payload = json.loads(row["payload_json"])
         attempts.setdefault(nm_id, payload)
-        context = (str(payload.get("auth_run_reference") or ""),
-                   str(payload.get("profile_reference") or ""))
-        if row["status"] == "observed" and payload.get("buyer_nonwallet_price_rub") is not None and context == latest_context:
-            observed.setdefault(nm_id, payload)
-    items = [observed[nm_id] for nm_id in wanted if nm_id in observed]
-    missing = [nm_id for nm_id in wanted if nm_id not in observed]
+        context = _projection_context(payload)
+        if not latest_context or not all(latest_context) or context != latest_context:
+            continue
+        if row["status"] != "observed" or _positive(payload.get("buyer_nonwallet_price_rub")) is None or _positive(payload.get("buyer_wallet_price_rub")) is None:
+            continue
+        prices.setdefault(nm_id, (row, payload))
+        if (payload.get("effective_nonwallet_discount") is not None
+                and _same_price_variant(prices[nm_id][1], payload)
+                and (all(latest_context or ()) or row["run_id"] == prices[nm_id][0]["run_id"])):
+            discounts.setdefault(nm_id, (row, payload))
+    items = []
+    metric_coverage = {key: {"covered_count": 0, "fresh_count": 0, "requested_count": len(wanted)}
+                       for key in ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub", "effective_nonwallet_discount")}
+    for nm_id in wanted:
+        if nm_id not in prices:
+            continue
+        price_row, price = prices[nm_id]
+        item = dict(price)
+        discount_row, discount = discounts.get(nm_id, (None, {}))
+        item["effective_nonwallet_discount"] = discount.get("effective_nonwallet_discount")
+        item["effective_discount_reason"] = discount.get("effective_discount_reason", price.get("effective_discount_reason", "seller_context_unavailable"))
+        item["authenticated_spp"] = None
+        item["account_identity"] = "unverified"
+        item["price_measured_at"] = str(price["measured_at"])
+        item["discount_measured_at"] = str(discount.get("measured_at") or "")
+        item["discount_seller_measured_at"] = str(discount.get("seller_measured_at") or "")
+        item["discount_seller_discounted_price_rub"] = discount.get("seller_discounted_price_rub")
+        item["price_observation_reference"] = f"{price_row['run_id']}:{nm_id}"
+        item["discount_observation_reference"] = f"{discount_row['run_id']}:{nm_id}" if discount_row else ""
+        item["last_attempt_at"] = str(attempts[nm_id].get("measured_at") or "")
+        item["last_attempt_reason"] = str(attempts[nm_id].get("reason") or attempts[nm_id].get("effective_discount_reason") or "")
+        item["metric_observations"] = {}
+        for key in metric_coverage:
+            is_discount = key == "effective_nonwallet_discount"
+            measured = item["discount_measured_at" if is_discount else "price_measured_at"]
+            present = item.get(key) is not None
+            fresh = bool(present and slot_start is not None and _timestamp(measured) >= slot_start)
+            metric_coverage[key]["covered_count"] += int(present)
+            metric_coverage[key]["fresh_count"] += int(fresh)
+            item["metric_observations"][key] = {
+                "measured_at": measured, "observation_reference": item["discount_observation_reference" if is_discount else "price_observation_reference"],
+                "fresh_in_slot": fresh if slot_start is not None else None,
+                "age_seconds": max(0, (cutoff - _timestamp(measured)).total_seconds()) if measured and cutoff else None,
+                "state": "missing" if not present else "fresh" if fresh else "daily_preserved" if slot_start is not None else "daily",
+            }
+        items.append(item)
+    missing = [nm_id for nm_id in wanted if nm_id not in prices]
     latest_run_status = str(rows[0]["run_status"] or "") if rows else ""
-    healthy = latest_run_status == "completed" or (
-        latest_run_status == "batch_completed" and all(item.get("effective_nonwallet_discount") is not None for item in items)
-    )
-    return {"snapshot_date": business_date, "kind": "success" if items and not missing and healthy else "incomplete" if items else "empty",
-            "requested_count": len(wanted), "covered_count": len(items), "missing_nm_ids": missing, "items": items,
-            "diagnostics": {"first_observed_business_date": first_observed, "first_run_business_date": first_run,
-                            "latest_run_status": latest_run_status,
-                            "current_auth_run_reference": latest_context[0] if latest_context else "",
-                            "latest_attempt_reason_by_nm_id": {str(nm_id): str(payload.get("reason") or payload.get("effective_discount_reason") or "")
-                                                               for nm_id, payload in attempts.items()},
-                            "latest_attempt_measured_at_by_nm_id": {str(nm_id): str(payload.get("measured_at") or "")
-                                                                   for nm_id, payload in attempts.items()}}}
+    healthy = latest_run_status in {"completed", "batch_completed"}
+    all_metrics = all(coverage["covered_count"] == len(wanted) for coverage in metric_coverage.values())
+    diagnostics = {
+        "projection_policy": PROJECTION_POLICY,
+        "first_observed_business_date": first_observed, "first_run_business_date": first_run,
+        "latest_run_status": latest_run_status, "cutoff_at": cutoff_at, "slot_started_at": slot_started_at,
+        "account_identity": "unverified", "business_completeness_mode": "shadow",
+        "current_auth_run_reference": latest_context[0] if latest_context else "",
+        "current_profile_reference": latest_context[1] if latest_context else "",
+        "metric_coverage": metric_coverage,
+        "latest_attempt_reason_by_nm_id": {str(nm): str(p.get("reason") or p.get("effective_discount_reason") or "") for nm, p in attempts.items()},
+        "latest_attempt_measured_at_by_nm_id": {str(nm): str(p.get("measured_at") or "") for nm, p in attempts.items()},
+    }
+    return {"snapshot_date": business_date, "kind": "success" if items and not missing and healthy and all_metrics else "incomplete" if items else "empty",
+            "requested_count": len(wanted), "covered_count": len(items), "missing_nm_ids": missing,
+            "items": items, "diagnostics": diagnostics}
+
+
+def load_daily_projection(runtime: Any, business_date: str, requested_nm_ids: list[int], *,
+                          cutoff_at: str = "", slot_started_at: str = "", preserve_historical: bool = False) -> dict[str, Any]:
+    """Independent same-day metrics, actual times and separate slot freshness.
+
+    An admitted cycle binds a single immutable input. Late observations and
+    source retries cannot change that input between Ready and History.
+    """
+    wanted = list(dict.fromkeys(int(item) for item in requested_nm_ids))
+    scope = _BUYER_PROJECTION_SCOPE.get()
+    if scope is not None and scope["business_date"] == business_date:
+        return freeze_daily_projection(runtime, requested_nm_ids=wanted, **scope)
+    if preserve_historical or (scope is not None and business_date < scope["business_date"]):
+        from packages.application.wb_buyer_projection_history import preserved_historical_projection
+        preserved = preserved_historical_projection(runtime, business_date, wanted)
+        if preserved is not None:
+            return preserved
+    return _read_daily_projection(runtime, business_date, wanted,
+                                  cutoff_at=cutoff_at, slot_started_at=slot_started_at)
+
+
+def freeze_daily_projection(runtime: Any, *, publication_key: str, business_date: str,
+                            requested_nm_ids: list[int], cutoff_at: str, slot_started_at: str = "",
+                            stage_result: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Freeze once by admitted publication key; never overwrite completed input."""
+    wanted = list(dict.fromkeys(int(item) for item in requested_nm_ids))
+    _timestamp(cutoff_at)
+    roster = json.dumps(wanted, separators=(",", ":"))
+    with _connect(runtime, write=True) as connection:
+        connection.execute("""CREATE TABLE IF NOT EXISTS wb_buyer_authenticated_projection_inputs (
+            publication_key TEXT NOT NULL, business_date TEXT NOT NULL, cutoff_at TEXT NOT NULL,
+            slot_started_at TEXT NOT NULL, requested_nm_ids_json TEXT NOT NULL,
+            payload_json TEXT NOT NULL, payload_digest TEXT NOT NULL,
+            PRIMARY KEY(publication_key,business_date))""")
+        prior = connection.execute("SELECT * FROM wb_buyer_authenticated_projection_inputs WHERE publication_key=? AND business_date=?",
+                                   (publication_key, business_date)).fetchone()
+    if prior is not None:
+        if prior["requested_nm_ids_json"] != roster or prior["cutoff_at"] != cutoff_at or prior["slot_started_at"] != slot_started_at:
+            raise ValueError("buyer projection frozen input identity changed")
+        return json.loads(prior["payload_json"])
+    stage = dict(stage_result or {})
+    active_context = ((str(stage.get("auth_run_reference") or ""), str(stage.get("profile_reference") or ""))
+                      if "auth_run_reference" in stage or "profile_reference" in stage else None)
+    projection = _read_daily_projection(runtime, business_date, wanted, cutoff_at=cutoff_at,
+                                        slot_started_at=slot_started_at, active_context=active_context)
+    projection["diagnostics"].update({"publication_key": publication_key, "stage_result": deepcopy(dict(stage_result or {}))})
+    serialized = json.dumps(projection, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(serialized.encode()).hexdigest()
+    projection["diagnostics"]["frozen_input_digest"] = digest
+    serialized = json.dumps(projection, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    with _connect(runtime, write=True) as connection:
+        connection.execute("INSERT OR IGNORE INTO wb_buyer_authenticated_projection_inputs VALUES(?,?,?,?,?,?,?)",
+                           (publication_key, business_date, cutoff_at, slot_started_at, roster, serialized, digest))
+        saved = connection.execute("SELECT * FROM wb_buyer_authenticated_projection_inputs WHERE publication_key=? AND business_date=?",
+                                   (publication_key, business_date)).fetchone()
+        if saved["requested_nm_ids_json"] != roster or saved["cutoff_at"] != cutoff_at or saved["slot_started_at"] != slot_started_at:
+            raise ValueError("buyer projection frozen input identity changed")
+        return json.loads(saved["payload_json"])

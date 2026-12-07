@@ -360,3 +360,38 @@ ID for the full-cycle pilot; unknown POST means same-ID GET, never old POST rese
 Prove terminal ready/CURRENT/native acknowledgement and measure production phases.
 The target receipt proves scheduling configuration, not successful data update;
 code readiness and restore RTO do not provide a backup or cycle duration SLA.
+
+### Buyer prices in the selected cycle
+
+The buyer collector has an additional, opt-in owner setting. An absent private
+`.wb-buyer-cycle-policy.json` selects the existing standalone collector. In
+cycle mode the accepted scheduled worker measures before it collects the inputs
+for Ready. The cycle keeps its existing heavy and procedure leases through
+History. The legacy timer and manual collector read the same owner setting.
+Historical recovery and manual full-cycle requests use saved observations.
+
+For a disposable stand with the three-hour profile already selected, use
+`python3 apps/wb_buyer_cycle_control.py --runtime-dir "$STAND" switch cycle`.
+The switch acquires exclusive admission, reconciles outstanding batches and
+records the transition. A busy result leaves the current owner in place. The
+reverse switch is `switch legacy`. The control command changes the local owner
+setting. The systemd calendar stays under its existing operator controls.
+
+The stand defaults give the buyer up to 600 seconds, with 9,060 seconds
+reserved before the next calendar boundary for other sources, warehouse, Ready
+and History. In the reference sample, 34 buyer batches took 25–307 seconds and
+27 terminal scheduled cycles took 4,731–9,001 seconds. These stand values can
+be overridden with `--budget-seconds` and `--reserve-seconds` on the switch.
+Production values require separate acceptance.
+
+`status` reads recent slots, outstanding SKU IDs and pending login requests.
+When login is required, the operator completes the existing buyer login, then
+uses `confirm-session` for the verified current generation. The next scheduled
+slot picks up eligible work and retains the measurement's actual date and time.
+The status of a previously finished slot remains evidence of that slot.
+
+Positive dated orders or physical WB / available FBS stock raise the SKU's
+measurement priority. Missing rows, observed zeroes and confirmed activity have
+separate states. Assortment and business-completeness results are diagnostic.
+Daily buyer prices and the calculated non-wallet discount each keep their own
+observation reference. Slot freshness is computed from the measurement clock.

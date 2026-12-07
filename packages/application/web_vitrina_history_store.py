@@ -668,6 +668,7 @@ class HistoryStore:
                 raise HistoryUnavailable("history_read_deadline")
         check_deadline()
         members, availability = set(), {}
+        source_provenance_by_day = {}
         day_catalogs = self.day_catalogs(edition)
         catalogs = {edition["catalog"]: catalog}
         def day_catalog(day):
@@ -692,6 +693,7 @@ class HistoryStore:
                 raise HistoryUnavailable("history_day_members_invalid")
             members.update(meta["members"])
             availability[day] = meta["accepted_ready_available"]
+            source_provenance_by_day[day] = meta.get("source_metric_provenance", {})
         selected = [rid for rid in catalog["order"] if rid in members]
         order_by_id = {rid: i for i, rid in enumerate(selected, 1)}
         scope_totals = {"summary": 0, "sku": 0, "total": 0, "group": 0}
@@ -717,6 +719,10 @@ class HistoryStore:
         selected = selected[offset:offset + limit]
         rows = {rid: {**catalog["rows"][rid], "row_order": order_by_id[rid],
                       "cells": {}} for rid in selected}
+        for rid in selected:
+            dated = {day: provenance[rid] for day, provenance in source_provenance_by_day.items() if rid in provenance}
+            if dated:
+                rows[rid]["source_provenance_by_date"] = dated
         response_bytes = len(_json(rows))
         for day in days:
             check_deadline()

@@ -153,6 +153,32 @@ class DispatchSmoke(unittest.TestCase):
         with heavy_admitted(self.root,operation='finance'):
             self.assertEqual(current_heavy_owner(self.root).operation,'finance')
 
+    def test_busy_managed_slot_retries_once_without_holding_worker_admission(self):
+        from packages.application import wb_buyer_cycle_stage as buyer
+        from packages.application.business_data_heavy_admission import HeavyAdmissionLease
+        fake = CycleFake(self.root, fail='closed_sources')
+        fake.now_factory = lambda: NOW
+        identity = d.prepare(self.root, NOW)['dispatch_id']
+        policy_path = self.root / buyer.POLICY
+        policy_path.write_text(json.dumps({'schema': 1, 'mode': 'cycle', 'profile': p.fingerprint(p.PROFILE),
+            'budget_seconds': 1, 'reserve_seconds': 30}))
+        policy_path.chmod(0o600)
+        old = HeavyAdmissionLease(self.root, operation='legacy-buyer', independent=True)
+        self.addCleanup(old.close)
+        pauses = []
+        def release(seconds):
+            self.assertIsNone(current_heavy_owner(self.root))
+            pauses.append(seconds)
+            old.close()
+        with patch.object(d, 'time', SimpleNamespace(sleep=release)):
+            accepted = d.dispatch(fake, {'dispatch_id': identity})
+            self.assertTrue(accepted['accepted'])
+            fake.operator_jobs._threads[accepted['receipt']['job_id']].join(10)
+            repeated = d.dispatch(fake, {'dispatch_id': identity})
+        self.assertEqual(pauses, [1])
+        self.assertEqual(repeated['receipt']['cycle_id'], accepted['receipt']['cycle_id'])
+        self.assertEqual(fake.events, ['closed_sources'])
+
     def test_unknown_post_restart_and_rollover_read_same_identity_without_resend(self):
         identity=d.prepare(self.root,NOW)['dispatch_id'];calls=[]
         def request(method, dispatch_id=None):
