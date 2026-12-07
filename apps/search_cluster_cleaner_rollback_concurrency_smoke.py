@@ -96,6 +96,7 @@ with open(sys.argv[1], 'a+b') as lock:
                     self.assertEqual(waiting["status"], "waiting")
                     self.assertEqual(waiting["reason"], "audit_delivery_busy")
                     self.assertFalse(waiting["owner_transferred"])
+                    self.assertIsNone(waiting["transition_id"])
                     self.assertIsNone(other.poll())
                     self.assertEqual(common_count(f, "change_registry_facts"), 0)
                     self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
@@ -117,6 +118,53 @@ with open(sys.argv[1], 'a+b') as lock:
                 result = rollback(f.store, f.guard, evidence="lost command response")
             self.assertEqual(result["state"], "rollback")
             self.assertEqual(f.guard._load(), before)
+
+    def test_disk_wait_reports_only_the_current_rollback_id(self):
+        import shutil
+        from apps import search_cluster_cleaner_storage_migration as cli
+
+        with fixture() as f:
+            self.accepted_restored_receiver(f)
+            directory = f.store.registry.runtime_dir
+            marker = directory / "cleaner_storage_transition.json"
+            cutover_id = json.loads(marker.read_text())["transition_id"]
+            args = ["migration", "rollback", "--runtime-dir", str(directory),
+                    "--admission-dir", str(f.guard.directory), "--evidence", "early wait retry"]
+            free_zero = shutil.disk_usage(directory)._replace(free=0)
+
+            def wait_without_space():
+                output = StringIO()
+                with patch.object(sys, "argv", args), redirect_stdout(output):
+                    with patch.object(shutil, "disk_usage", return_value=free_zero):
+                        with self.assertRaises(SystemExit) as error:
+                            cli.main()
+                response = json.loads(output.getvalue())
+                self.assertEqual(error.exception.code, 75)
+                self.assertEqual(response["reason"], "audit_storage_budget")
+                self.assertEqual(response["external_hold"], f.guard._load()["hold"])
+                return response
+
+            early = wait_without_space()
+            self.assertIsNone(early["transition_id"])
+            self.assertFalse(early["owner_transferred"])
+            self.assertEqual(json.loads(marker.read_text()), dict(pending=False, transition_id=cutover_id))
+
+            for boundary in ("after_freeze", "after_guard", "after_manifest"):
+                def stop_at_boundary(stage, transition):
+                    if stage == boundary:
+                        raise InterruptedError(stage)
+
+                with self.assertRaises(InterruptedError):
+                    rollback(f.store, f.guard, evidence="interrupted rollback", hook=stop_at_boundary)
+                pending_id = json.loads(marker.read_text())["transition_id"]
+                self.assertNotEqual(pending_id, cutover_id)
+                waiting = wait_without_space()
+                self.assertEqual(waiting["transition_id"], pending_id)
+                self.assertEqual(waiting["owner_transferred"], boundary == "after_manifest")
+                if boundary == "after_manifest":
+                    self.assertTrue(waiting["external_hold"])
+            self.assert_recovered_rollback(f)
+            self.assertEqual(json.loads(f.store.manifest_path.read_text())["transition_id"], pending_id)
 
     def test_cpu_wait_cli_keeps_original_transition_retryable(self):
         from apps import search_cluster_cleaner_storage_migration as cli

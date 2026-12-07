@@ -11,13 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from packages.application.storage_registry import StoreRegistry
 from packages.application.search_cluster_cleaner_store import CleanerStore
 from packages.application.search_cluster_cleaner_admission import AdmissionGuard
-from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
 from packages.application.search_cluster_cleaner_migration import (
+    RollbackWait,
     shadow_import,
     cutover,
     rollback,
 )
-from packages.contracts.search_cluster_cleaner import CleanerError
 
 
 def main():
@@ -44,22 +43,13 @@ def main():
     else:
         try:
             result = rollback(store, guard, evidence=args.evidence)
-        except (AuditCpuWait, CleanerError) as exc:
-            retry_after = {
-                "audit_delivery_busy": "освобождения доставки",
-                "audit_backlog": "возобновления доставки",
-                "audit_cpu_wait": "проверки доступности квоты CPU",
-                "audit_storage_budget": "восстановления свободного места под оба журнала и откат",
-            }
-            if exc.code not in retry_after:
-                raise
-            marker = args.runtime_dir / "cleaner_storage_transition.json"
-            transition = json.loads(marker.read_text()) if marker.exists() else {}
+        except RollbackWait as exc:
             print(json.dumps(dict(
                 status="waiting", reason=exc.code, message=str(exc),
-                next_action="Повторите ту же команду rollback после " + retry_after[exc.code],
-                transition_id=transition.get("transition_id"),
-                owner_transferred=False,
+                next_action="Повторите ту же команду rollback после " + exc.retry_after[exc.code],
+                transition_id=exc.transition_id,
+                owner_transferred=exc.owner_transferred,
+                external_hold=exc.external_hold,
             ), ensure_ascii=False, sort_keys=True))
             raise SystemExit(75) from None
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))

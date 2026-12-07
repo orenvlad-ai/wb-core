@@ -17,6 +17,7 @@ import sqlite3
 import uuid
 
 from packages.application.change_registry import ensure_change_registry_schema
+from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
 from packages.application.search_cluster_cleaner_audit_transport import (
     initialize_audit_receiver,
     initialize_outbox,
@@ -335,7 +336,7 @@ def _freeze(store, guard, value, hook):
                 "Незавершённое переключение имеет другой ID",
                 409,
             )
-    _save(marker, dict(pending=True, transition_id=value["id"]))
+    _save(marker, dict(pending=True, kind=value["kind"], transition_id=value["id"]))
     hook("after_freeze", value)
     _save(journal, value)
     hook("after_intent", value)
@@ -581,6 +582,47 @@ def _restore_legacy_evidence(connection):
         connection.execute(row[0])
 
 
+class RollbackWait(CleanerError):
+    """Retryable rollback result captured while the admission lock is held."""
+
+    retry_after = {
+        "audit_delivery_busy": "освобождения доставки",
+        "audit_backlog": "возобновления доставки",
+        "audit_cpu_wait": "проверки доступности квоты CPU",
+        "audit_storage_budget": "восстановления свободного места под оба журнала и откат",
+    }
+
+    def __init__(self, cause, store, guard):
+        super().__init__(cause.code, str(cause), 423)
+        self.transition_id = _pending_rollback_id(store, guard)
+        manifest = json.loads(store.manifest_path.read_text()) if store.manifest_path.exists() else {}
+        state = guard._load()
+        self.external_hold = bool(state.get("hold"))
+        self.owner_transferred = bool(
+            self.transition_id
+            and manifest.get("state") == "rollback"
+            and manifest.get("transition_id") == self.transition_id
+            and state.get("storage_path") == str(store.registry.resolve("operational"))
+        )
+
+
+def _pending_rollback_id(store, guard):
+    marker_path, _ = _transition_paths(store, guard)
+    marker = json.loads(marker_path.read_text()) if marker_path.exists() else {}
+    journal = _transition(store, guard)
+    if journal and journal["phase"] == "intent":
+        if journal["kind"] == "rollback" and (
+            not marker.get("pending") or marker["transition_id"] == journal["id"]
+        ):
+            return journal["id"]
+        return None
+    # The freeze marker can precede the external intent by one durable write.
+    if marker.get("pending") and marker.get("kind") == "rollback":
+        if not journal or marker["transition_id"] != journal["id"]:
+            return marker["transition_id"]
+    return None
+
+
 def rollback(store, guard, *, evidence, hook=None):
     if not evidence.strip():
         raise ValueError("evidence required")
@@ -596,12 +638,14 @@ def rollback(store, guard, *, evidence, hook=None):
         try:
             with audit_delivery_lock(store):
                 return _rollback_owned(store, guard, evidence=evidence, hook=hook)
-        except CleanerError as exc:
+        except (AuditCpuWait, CleanerError) as exc:
             if exc.code == "audit_delivery_busy":
                 state = guard._load()
                 state.update(hold=True, reason="audit_delivery_busy")
                 state.pop("manual_capability", None)
                 guard._save(state)
+            if exc.code in RollbackWait.retry_after:
+                raise RollbackWait(exc, store, guard) from exc
             raise
 
 
