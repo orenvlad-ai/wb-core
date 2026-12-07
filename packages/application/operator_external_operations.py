@@ -61,10 +61,8 @@ def source(conn, *, selected, scope, db_path, local_cleaner=False):
                 or Path(main).resolve() == Path(db_path).resolve()):
             raise ValueError('operator_external_source_binding_invalid')
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
-        if local_cleaner:
-            from packages.application.operator_journal_sources import HistoryUnavailable
-            raise HistoryUnavailable({'keyword_cleaner'})
-        return None
+        from packages.application.operator_journal_sources import HistoryUnavailable
+        raise HistoryUnavailable(set(selected).intersection(SURFACES))
     where='seller_id=? AND account_scope=? AND source_surface IN ('+','.join('?' for _ in surfaces)+')'
     values=(scope.seller_id,scope.account_scope,*surfaces)
     repository=ChangeRegistryRepository(scope.runtime_dir)

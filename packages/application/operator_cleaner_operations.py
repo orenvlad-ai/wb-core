@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 from urllib.parse import quote
+from packages.application.operator_journal_sources import HistoryUnavailable
 
 DOMAIN='cleaner_operations'
 LABEL='Чистка ключей: настройки и задания'
@@ -36,7 +37,9 @@ class CleanerScope:
 
 
 def source(conn,*,selected,scope,db_path):
-    if DOMAIN not in selected or not isinstance(scope,CleanerScope) or not scope.actor or not scope.generation:return None
+    if DOMAIN not in selected or not isinstance(scope,CleanerScope) or not scope.actor:return None
+    if not scope.generation:
+        raise HistoryUnavailable({DOMAIN})
     from packages.application.storage_registry import StoreRegistry
     from packages.application.search_cluster_cleaner_store import CleanerStore
     from packages.contracts.search_cluster_cleaner import Account
@@ -46,10 +49,12 @@ def source(conn,*,selected,scope,db_path):
         return None  # The old copy is frozen migration evidence, never a live receipt.
     if Path(db_path).resolve()!=expected or scope.account!=Account(scope.seller_id,scope.account_scope).key:
         raise ValueError('operator_cleaner_source_binding_invalid')
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleaner_requests'").fetchone():return None
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleaner_requests'").fetchone():
+        raise HistoryUnavailable({DOMAIN})
     # Check the native runtime/account binding before counts, search or details.
     if not conn.execute('SELECT 1 FROM cleaner_settings WHERE account=? AND seller_id=? AND account_scope=? AND generation=?',
-            (scope.account,scope.seller_id,scope.account_scope,scope.generation)).fetchone():return None
+            (scope.account,scope.seller_id,scope.account_scope,scope.generation)).fetchone():
+        raise HistoryUnavailable({DOMAIN})
     return (TABLE,'operation_id','*','account=? AND actor=?',(scope.account,scope.actor),public)
 
 

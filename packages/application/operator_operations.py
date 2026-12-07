@@ -241,9 +241,11 @@ def _histories(db_path, selected, *, identity=None, search='', request_scope='',
                 for spec in specs:
                     add_sql(conn, {domain}, spec)
 
-        if cleaner.DOMAIN in shared and cleaner_scope is not None:
+        if cleaner.DOMAIN in shared:
             shared.remove(cleaner.DOMAIN)
             with histories.opening({cleaner.DOMAIN}):
+                if cleaner_scope is None:
+                    raise HistoryUnavailable({cleaner.DOMAIN})
                 store = CleanerStore(StoreRegistry(cleaner_scope.runtime_dir))
                 if Path(db_path).resolve() != store.registry.resolve('operational').resolve():
                     raise ValueError('operator_cleaner_source_binding_invalid')
@@ -268,11 +270,14 @@ def _histories(db_path, selected, *, identity=None, search='', request_scope='',
         if shared:
             with histories.opening(shared):
                 common = stack.enter_context(closing(overhead.readonly(db_path)))
-                specs = _shared_specs(common, db_path, shared, request_scope=request_scope, supplier_safe=supplier_safe,
-                                      runtime_dir=runtime_dir, actor=actor, external_scope=external_scope,
-                                      settings_scope=settings_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope)
-                for spec in specs:
-                    add_sql(common, shared, spec)
+            if common is not None:
+                for domain in sorted(shared):
+                    with histories.opening({domain}):
+                        specs = _shared_specs(common, db_path, {domain}, request_scope=request_scope, supplier_safe=supplier_safe,
+                                              runtime_dir=runtime_dir, actor=actor, external_scope=external_scope,
+                                              settings_scope=settings_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope)
+                        for spec in specs:
+                            add_sql(common, {domain}, spec)
         yield histories, common, shared
 
 
