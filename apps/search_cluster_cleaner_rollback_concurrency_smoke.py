@@ -193,7 +193,7 @@ with open(sys.argv[1], 'a+b') as lock:
             early = wait_without_space()
             self.assertIsNone(early["transition_id"])
             self.assertFalse(early["owner_transferred"])
-            self.assertEqual(json.loads(marker.read_text()), dict(pending=False, transition_id=cutover_id))
+            self.assertEqual(json.loads(marker.read_text()), dict(pending=False, transition_id=cutover_id, admission_dir=str(f.guard.directory)))
 
             for boundary in ("after_freeze", "after_guard", "after_manifest"):
                 def stop_at_boundary(stage, transition):
@@ -282,7 +282,7 @@ with open(sys.argv[1], 'a+b') as lock:
             original = json.loads(path.read_text())["transition_id"]
             # Each real tick is restricted to one event, proving automatic
             # progress continuation without operator calls for prepare/confirm.
-            with patch.object(migration, "_deliver_audit", side_effect=lambda store: _deliver_audit(store, limit=1)) as ticks:
+            with patch.object(migration, "_deliver_audit", side_effect=lambda store, **options: _deliver_audit(store, limit=1, **options)) as ticks:
                 self.assert_recovered_rollback(f)
             self.assertEqual(ticks.call_count, 2)
             self.assertEqual(json.loads(path.read_text())["transition_id"], original)

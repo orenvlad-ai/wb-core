@@ -697,6 +697,42 @@ def _verify_rollback_receiver(source, target):
         raise CleanerError("audit_generation_mismatch", "Курсор получателя отката отличается", 409)
 
 
+def _verify_rollback_source(store, state, transition, connection):
+    """Verify the retained physical source against the accepted prior owner.
+
+    A retry can already publish legacy in the live manifest/guard. Its external
+    transition still binds the original source owner; never infer transport mode
+    from a restored SQLite file which lost its local-authority metadata.
+    """
+    from packages.application.search_cluster_cleaner_store import CleanerStore
+    from packages.application.search_cluster_cleaner_audit_transport import local_authority
+    expected = transition.get('previous_manifest')
+    source_path = Path(transition['source']).resolve()
+    if (not isinstance(expected, dict) or expected.get('state') != 'cutover'
+            or (store.registry.runtime_dir / expected.get('path', '')).resolve() != source_path):
+        raise CleanerError('storage_owner_unavailable', 'Не подтверждён исходный владелец отката', 409)
+    seal = state.get('storage_owner')
+    # During after_guard/after_manifest recovery the external seal can already
+    # name this exact rollback destination, while source evidence stays retained.
+    transferred = (isinstance(seal, dict) and seal.get('state') == 'rollback'
+                   and seal.get('transition_id') == transition['id']
+                   and (store.registry.runtime_dir / seal.get('path', '')).resolve()
+                       == Path(transition['destination']).resolve())
+    if seal is not None and seal != expected and not transferred:
+        raise CleanerError('storage_owner_unavailable', 'Внешний владелец не соответствует принятому откату', 409)
+
+    class RetainedOwner(CleanerStore):
+        @property
+        def path(self):
+            return source_path
+
+    if expected.get('audit_mode') == 'local':
+        RetainedOwner(store.registry)._validate_audit_source(connection, expected)
+    elif local_authority(connection) is not None:
+        raise CleanerError('audit_generation_mismatch', 'Физический источник не соответствует прежнему transport-владельцу', 409)
+    _verify_seals(state, connection)
+
+
 def _rollback_owned(store, guard, *, evidence, hook=None):
     hook = hook or (lambda stage, transition: None)
     with _exclusive(store):
@@ -717,6 +753,7 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
         else:
             if not store.separated:
                 raise CleanerError("not_separated", "Нет отдельного владельца", 409)
+            prior_owner = store._verified_owner_manifest()
             source = _connect(store.path, ro=True)
             try:
                 inventory = _inventory(source)
@@ -729,6 +766,7 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
                 destination=str(store.registry.resolve("operational")),
                 digest=inventory["digest"],
                 evidence=evidence,
+                previous_manifest=prior_owner,
             )
             value["id"] = digest(
                 {k: value[k] for k in ("kind", "source", "destination", "digest")}
@@ -739,12 +777,13 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             raise CleanerError("external_hold", "Иной владелец внешнего допуска", 409)
         source = _connect(source_path, ro=True)
         try:
+            source.execute('BEGIN')
             inventory = _inventory(source)
             if inventory["digest"] != value["digest"]:
                 raise CleanerError(
                     "transition_identity_conflict", "Исходная копия изменилась", 409
                 )
-            _verify_seals(state, source)
+            _verify_rollback_source(store, state, value, source)
         finally:
             source.close()
         # A retry can already route to legacy. The immutable transition identifies
@@ -799,8 +838,13 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             raise CleanerError("audit_backlog", "Доставка исчерпала бюджет перехода; повторите ту же команду", 423)
         hook("after_drain", value)
         source = _connect(source_path, ro=True)
-        target = _connect(destination)
+        target = None
         try:
+            source.execute('BEGIN')
+            _verify_rollback_source(store, state, value, source)
+            if _inventory(source) != inventory:
+                raise CleanerError('transition_identity_conflict', 'Исходная копия изменилась перед переносом', 409)
+            target = _connect(destination)
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("BEGIN IMMEDIATE")
             _verify_rollback_receiver(source, target)
@@ -823,11 +867,13 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             ]
             target.commit()
         except BaseException:
-            target.rollback()
+            if target is not None:
+                target.rollback()
             raise
         finally:
             source.close()
-            target.close()
+            if target is not None:
+                target.close()
         hook("after_copy", value)
         state.update(
             rollback_reconcile_ids=pending_ids,
