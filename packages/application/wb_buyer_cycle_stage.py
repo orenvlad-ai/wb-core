@@ -95,6 +95,10 @@ def ensure_queue(runtime):
           run_id TEXT NOT NULL DEFAULT '', origin_slot TEXT NOT NULL, last_attempt_at TEXT NOT NULL DEFAULT '',
           actual_attempt_at TEXT NOT NULL DEFAULT '', last_observation_at TEXT NOT NULL DEFAULT '',
           PRIMARY KEY(slot_key,nm_id));
+        CREATE TABLE IF NOT EXISTS wb_buyer_cycle_batches(
+          run_id TEXT PRIMARY KEY,slot_key TEXT NOT NULL,batch_number INTEGER NOT NULL,
+          business_date TEXT NOT NULL,started_at TEXT NOT NULL,requested_nm_ids_json TEXT NOT NULL,
+          batch_nm_ids_json TEXT NOT NULL,reconciled_at TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS wb_buyer_cycle_sessions(
           context_key TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0,
           notification_count INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
@@ -239,13 +243,80 @@ def switch_owner(runtime, *, mode, budget_seconds=DEFAULT_BUDGET_SECONDS,
     return dict(value, reconciled_runs=reconciled)
 
 
-def queue_readback(runtime):
+def _slot_expiry(slot):
+    from packages.application.business_data_cycle_dispatch import latest_slot
+    return min(stamp(slot['cutoff']), stamp(latest_slot(stamp(slot['slot_utc']))) + timedelta(hours=3))
+
+
+def _reconcile_expired_slots(runtime, *, active_slot_utc, detected_at):
+    """Administrative closure under the next accepted cycle's real EX.
+
+    Accepted rows, actual attempt times and publications remain untouched.
+    A run may close only with its atomic batch acceptance proof, never by a
+    name prefix or a possibly unrelated legacy/catalog run.
+    """
+    if require_heavy_owner(Path(runtime.runtime_dir)).operation != 'cycle':
+        raise RuntimeError('buyer expiry requires the admitted cycle worker')
+    instant, active = stamp(detected_at), stamp(active_slot_utc)
+    with connect(runtime, True) as con:
+        slots = con.execute("SELECT * FROM wb_buyer_cycle_slots WHERE status='collecting'").fetchall()
+        for slot in slots:
+            if stamp(slot['slot_utc']) >= active or _slot_expiry(slot) > instant:
+                continue
+            batches = con.execute("""SELECT b.*,r.business_date AS run_date,r.started_at AS run_started,
+                r.requested_nm_ids_json AS run_roster,r.status AS run_status
+                FROM wb_buyer_cycle_batches b JOIN wb_buyer_authenticated_runs r USING(run_id)
+                WHERE b.slot_key=?""", (slot['slot_key'],)).fetchall()
+            closed = []
+            for batch in batches:
+                expected_id = f"buyer-cycle-{slot['slot_key']}-{batch['batch_number']}"
+                roster = json.loads(batch['requested_nm_ids_json'])
+                proven = (batch['run_id'] == expected_id and batch['business_date'] == batch['run_date'] == slot['business_date']
+                          and batch['started_at'] == batch['run_started']
+                          and batch['requested_nm_ids_json'] == batch['run_roster']
+                          and set(json.loads(batch['batch_nm_ids_json'])) <= set(roster))
+                if batch['run_status'] == 'running' and proven:
+                    con.execute("UPDATE wb_buyer_authenticated_runs SET status='partial',finished_at=? WHERE run_id=? AND status='running'",
+                                (instant.isoformat(), batch['run_id']))
+                    con.execute("UPDATE wb_buyer_cycle_batches SET reconciled_at=?,reason='cycle_slot_expired' WHERE run_id=?",
+                                (instant.isoformat(), batch['run_id']))
+                    closed.append(batch['run_id'])
+            jobs = [dict(r) for r in con.execute('SELECT * FROM wb_buyer_cycle_queue WHERE slot_key=? ORDER BY priority DESC,position,nm_id', (slot['slot_key'],))]
+            pending = [r['nm_id'] for r in jobs if r['state'] == 'pending']
+            from packages.application.business_data_cycle_dispatch import latest_slot
+            retry_at = stamp(latest_slot(stamp(slot['slot_utc']))) + timedelta(hours=3)
+            result = dict(status='partial',reason='cycle_slot_expired',interrupted=True,
+                interruption_detected_at=instant.isoformat(),actual_finished_at_unknown=True,
+                reconciled_by_cycle_slot=active_slot_utc,closed_unfinished_run_ids=closed,
+                slot_key=slot['slot_key'],cycle_id=slot['cycle_id'],slot_utc=slot['slot_utc'],business_date=slot['business_date'],
+                expected_nm_ids=[r['nm_id'] for r in jobs],pending_nm_ids=pending,
+                observed_nm_ids=[r['nm_id'] for r in jobs if r['state']=='observed'],
+                unavailable_nm_ids=[r['nm_id'] for r in jobs if r['state']=='unavailable'],
+                run_ids=sorted({r['run_id'] for r in jobs if r['run_id']}|{r['run_id'] for r in batches}),
+                auth_run_reference=slot['auth_reference'],profile_reference=slot['profile_reference'],
+                completeness_policy='shadow',finished_at=instant.isoformat(),
+                next_retry='next_calendar_slot' if pending else '',next_retry_at=retry_at.isoformat() if pending else '',
+                historical_debt=bool(pending and business_date_from_timestamp(retry_at.isoformat()) != slot['business_date']),
+                item_states=[dict(nm_id=r['nm_id'],state=r['state'],reason=r['reason'],discount_reason=r['discount_reason'],
+                                  attempted_at=r['actual_attempt_at'],last_observation_at=r['last_observation_at'],
+                                  origin_slot=r['origin_slot'],run_id=r['run_id']) for r in jobs])
+            con.execute("UPDATE wb_buyer_cycle_slots SET status='partial',reason='cycle_slot_expired',finished_at=?,result_json=? WHERE slot_key=? AND status='collecting'",
+                        (instant.isoformat(),json.dumps(result,sort_keys=True),slot['slot_key']))
+
+
+def queue_readback(runtime, *, now=utc_now):
     """Operator diagnostic read; persistent human notices never send messages."""
     with connect(runtime) as con:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE name='wb_buyer_cycle_slots'").fetchone():
             return {'slots': [], 'human_attention': []}
         slots = [dict(row) for row in con.execute('SELECT slot_key,cycle_id,slot_utc,business_date,status,reason,cutoff,finished_at FROM wb_buyer_cycle_slots ORDER BY slot_utc DESC LIMIT 16')]
+        observed_at = stamp(now())
         for slot in slots:
+            slot['stored_status'] = slot['status']
+            slot['expires_at'] = _slot_expiry(slot).isoformat()
+            if slot['status'] == 'collecting' and _slot_expiry(slot) <= observed_at:
+                slot.update(status='partial',reason='cycle_slot_expired',interrupted=True,
+                            readback_observed_at=observed_at.isoformat(),administrative_closure_pending=True)
             slot['pending_nm_ids'] = [row[0] for row in con.execute("SELECT nm_id FROM wb_buyer_cycle_queue WHERE slot_key=? AND state='pending' ORDER BY priority DESC,position", (slot['slot_key'],))]
         notices = [dict(row) for row in con.execute('SELECT context_key,reason,notification_count,confirmed_at FROM wb_buyer_cycle_sessions WHERE paused=1')]
         return {'slots': slots, 'human_attention': notices}
@@ -310,6 +381,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
     if business_date != business_date_from_timestamp(started.isoformat()):
         return {'status': 'saved_input_only', 'source_effects_started': False}
     ensure_queue(runtime)
+    _reconcile_expired_slots(runtime, active_slot_utc=slot_utc, detected_at=started)
     slot_key = _key(slot_utc, business_date)
     with connect(runtime) as con:
         prior = con.execute('SELECT status,result_json FROM wb_buyer_cycle_slots WHERE slot_key=?', (slot_key,)).fetchone()
@@ -398,8 +470,13 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
         batch = slot['next_batch']
         run_id = f'buyer-cycle-{slot_key}-{batch}'
         with connect(runtime, True) as con:
-            con.execute("INSERT OR IGNORE INTO wb_buyer_authenticated_runs(run_id,business_date,started_at,status,requested_nm_ids_json) VALUES(?,?,?,'running',?)",
-                        (run_id, business_date, stamp(now()).isoformat(), json.dumps(roster)))
+            admitted_at = stamp(now()).isoformat()
+            encoded_roster = json.dumps(roster)
+            accepted_run = con.execute("INSERT OR IGNORE INTO wb_buyer_authenticated_runs(run_id,business_date,started_at,status,requested_nm_ids_json) VALUES(?,?,?,'running',?)",
+                        (run_id, business_date, admitted_at, encoded_roster))
+            if accepted_run.rowcount == 1:
+                con.execute('INSERT INTO wb_buyer_cycle_batches(run_id,slot_key,batch_number,business_date,started_at,requested_nm_ids_json,batch_nm_ids_json) VALUES(?,?,?,?,?,?,?)',
+                            (run_id, slot_key, batch, business_date, admitted_at, encoded_roster, json.dumps(ids)))
             # Restart observes the accepted batch before retry; committed rows
             # are never requested or counted a second time.
             persisted = {r[0] for r in con.execute('SELECT nm_id FROM wb_buyer_authenticated_observations WHERE run_id=?', (run_id,))}

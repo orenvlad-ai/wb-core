@@ -306,6 +306,92 @@ class StageSmoke(unittest.TestCase):
         result = self.run_stage(buyer_read=lambda ids,**kwargs: [])
         self.assertEqual(result['next_retry_at'], '2026-12-07T19:00:00+00:00')
         self.assertTrue(result['historical_debt'])
+    def _expired_crash_case(self, *, saved):
+        from packages.application.wb_buyer_authenticated_observations import begin_run
+        class ProcessDeath(BaseException):
+            pass
+        original = stage._state
+        reads = 0
+        def after_commit(runtime, key):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise ProcessDeath()
+            return original(runtime, key)
+        def reader(ids, **kwargs):
+            if not saved:
+                raise ProcessDeath()
+            return self.read(ids[:1])
+        with patch.object(stage, '_state', side_effect=after_commit):
+            with self.assertRaises(ProcessDeath):
+                self.run_stage(buyer_read=reader)
+        with stage.connect(self.runtime) as con:
+            old = dict(con.execute('SELECT * FROM wb_buyer_cycle_slots').fetchone())
+            before_queue = [tuple(r) for r in con.execute('SELECT * FROM wb_buyer_cycle_queue WHERE slot_key=? ORDER BY nm_id',(old['slot_key'],))]
+            before_obs = [tuple(r) for r in con.execute('SELECT * FROM wb_buyer_authenticated_observations ORDER BY run_id,nm_id')]
+            own_run = dict(con.execute('SELECT * FROM wb_buyer_authenticated_runs').fetchone())
+        sentinel = self.root/'canonical-cycle-receipt.json'
+        sentinel.write_text('{"status":"running","owner":"dead-process"}')
+        before_receipt = sentinel.read_bytes()
+        # Neither an unrelated legacy run nor a prefix lookalike owns the
+        # atomic cycle-batch record, so expiry must leave both untouched.
+        foreign = ('legacy-still-running', f"buyer-cycle-{old['slot_key']}-999")
+        for name in foreign:
+            begin_run(self.runtime,run_id=name,requested_nm_ids=[1,2,3],started_at=self.clock.now().isoformat())
+        self.clock.advance(3*3600-.001)
+        just_before = stage.queue_readback(self.runtime,now=self.clock.now)['slots'][0]
+        self.assertEqual(just_before['status'], 'collecting')
+        self.clock.advance(.001)
+        on_boundary = stage.queue_readback(self.runtime,now=self.clock.now)['slots'][0]
+        self.assertEqual(on_boundary['status'], 'partial')
+        self.assertEqual(on_boundary['stored_status'], 'collecting')
+        self.assertTrue(on_boundary['administrative_closure_pending'])
+        with stage.connect(self.runtime) as con:
+            self.assertEqual(con.execute('SELECT status FROM wb_buyer_cycle_slots WHERE slot_key=?',(old['slot_key'],)).fetchone()[0], 'collecting')
+        detected = self.clock.now().isoformat()
+        result = self.run_stage()
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(result['pending_nm_ids'], [])
+        with stage.connect(self.runtime) as con:
+            after_queue = [tuple(r) for r in con.execute('SELECT * FROM wb_buyer_cycle_queue WHERE slot_key=? ORDER BY nm_id',(old['slot_key'],))]
+            self.assertEqual(after_queue,before_queue)
+            after_obs = [tuple(r) for r in con.execute('SELECT * FROM wb_buyer_authenticated_observations WHERE run_id=? ORDER BY run_id,nm_id',(own_run['run_id'],))]
+            self.assertEqual(after_obs,before_obs)
+            after_run = dict(con.execute('SELECT * FROM wb_buyer_authenticated_runs WHERE run_id=?',(own_run['run_id'],)).fetchone())
+            retired = dict(con.execute('SELECT * FROM wb_buyer_cycle_slots WHERE slot_key=?',(old['slot_key'],)).fetchone())
+            for name in foreign:
+                self.assertEqual(con.execute('SELECT status FROM wb_buyer_authenticated_runs WHERE run_id=?',(name,)).fetchone()[0], 'running')
+            batch = dict(con.execute('SELECT * FROM wb_buyer_cycle_batches WHERE run_id=?',(own_run['run_id'],)).fetchone())
+        self.assertEqual(retired['status'], 'partial')
+        self.assertEqual(retired['reason'], 'cycle_slot_expired')
+        proof = json.loads(retired['result_json'])
+        self.assertTrue(proof['actual_finished_at_unknown'])
+        self.assertEqual(proof['interruption_detected_at'],detected)
+        self.assertEqual(sentinel.read_bytes(),before_receipt)
+        if saved:
+            self.assertEqual(after_run,own_run)
+            self.assertEqual(proof['closed_unfinished_run_ids'],[])
+            self.assertEqual(batch['reconciled_at'],'')
+        else:
+            self.assertEqual(after_run['status'],'partial')
+            self.assertEqual(after_run['finished_at'],detected)
+            self.assertEqual(proof['closed_unfinished_run_ids'],[own_run['run_id']])
+            self.assertEqual(batch['reconciled_at'],detected)
+            self.assertTrue(all(r['attempted_at']=='' for r in proof['item_states']))
+        # A repeated tick only reads the already terminal metadata.
+        self.assertEqual(self.run_stage(),result)
+        with stage.connect(self.runtime) as con:
+            self.assertEqual(dict(con.execute('SELECT * FROM wb_buyer_cycle_slots WHERE slot_key=?',(old['slot_key'],)).fetchone()),retired)
+    def test_expiry_after_crash_before_batch_save(self):
+        self._expired_crash_case(saved=False)
+    def test_expiry_after_crash_after_batch_save(self):
+        self._expired_crash_case(saved=True)
+    def test_expiry_requires_cycle_ownership(self):
+        with self.assertRaises(RuntimeError):
+            stage._reconcile_expired_slots(self.runtime,active_slot_utc=self.clock.now().isoformat(),detected_at=self.clock.now())
+        with heavy_admitted(self.root,operation='unrelated'):
+            with self.assertRaises(RuntimeError):
+                stage._reconcile_expired_slots(self.runtime,active_slot_utc=self.clock.now().isoformat(),detected_at=self.clock.now())
     def test_missing_and_session_rows_are_queue_only(self):
         first = self.run_stage(buyer_read=lambda ids, **kwargs: [])
         self.assertEqual(set(first['pending_nm_ids']), {1, 2, 3})
