@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 import sys
@@ -40,7 +41,8 @@ from packages.application.sheet_vitrina_v1_incident_stocks import (  # noqa: E40
 )
 
 
-STORAGE_KEY = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1"
+STORAGE_KEY = ("wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1:user:webcore_user_"
+               + hashlib.sha256(b"admin:local_operator").hexdigest()[:32])
 
 
 def main() -> int:

@@ -72,10 +72,12 @@ from packages.application.sheet_vitrina_v1_weighted_seller_price import (  # noq
 )
 from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock  # noqa: E402
 from packages.application.web_vitrina_gravity_table_adapter import build_web_vitrina_gravity_table_adapter  # noqa: E402
-from packages.application.web_vitrina_page_composition import build_web_vitrina_page_composition  # noqa: E402
+from packages.application.web_vitrina_page_composition import (  # noqa: E402
+    build_web_vitrina_page_composition, build_web_vitrina_page_shell_composition,
+)
 from packages.application.web_vitrina_view_model import build_web_vitrina_view_model  # noqa: E402
 
-STORAGE_KEY = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1"
+STORAGE_KEY = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1:user:local_operator"
 BUYOUT_LOGICAL_METRIC_ID = (
     f"pair::{BUYOUT_PERCENT_METRIC_KEY}::{BUYOUT_PERCENT_METRIC_KEY}"
 )
@@ -1703,7 +1705,23 @@ class FixtureServer:
                     _write(self, HTTPStatus.OK, "text/html; charset=utf-8", html)
                     return
                 if parsed.path == DEFAULT_SHEET_WEB_VITRINA_READ_PATH:
-                    _write(self, HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(server.composition, ensure_ascii=False))
+                    query = urllib_parse.parse_qs(parsed.query)
+                    payload = server.composition
+                    if query.get("shell_format") == ["metadata_v2"]:
+                        dates = server.composition["historical_access"]["options"]
+                        available_dates = [item["value"] for item in dates]
+                        payload = build_web_vitrina_page_shell_composition(
+                            page_route=DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
+                            read_route=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
+                            operator_route="/sheet-vitrina-v1/operator",
+                            available_snapshot_dates=available_dates,
+                            default_as_of_date=max(available_dates),
+                            selected_as_of_date=None, selected_date_from=None, selected_date_to=None,
+                            default_date_from=min(available_dates), default_date_to=max(available_dates),
+                            source_status_snapshot_as_of_date=max(available_dates),
+                            metric_catalog=_active_incident_metric_catalog(),
+                        )
+                    _write(self, HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False))
                     return
                 if parsed.path == DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH:
                     payload = {

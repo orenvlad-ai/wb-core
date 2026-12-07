@@ -20,7 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from packages.business_time import business_date_from_timestamp
 
-from packages.application import sku_catalog
+from packages.application import personal_ui_store, sku_catalog
 from packages.application.change_registry import ensure_change_registry_schema
 from packages.application.ready_publication import record_source, ExpectedReady, replace_ready
 from packages.application.cost_price_upload import CostPriceUploadBlock, parse_cost_price_upload_payload
@@ -1958,6 +1958,8 @@ class RegistryUploadDbBackedRuntime:
     ) -> dict[str, Any]:
         normalized_user_key = _normalize_required_storage_key(user_key, field_name="user_key")
         normalized_config_key = _normalize_required_storage_key(config_key, field_name="config_key")
+        if normalized_config_key in personal_ui_store.KEYS:
+            return personal_ui_store.load(self, normalized_user_key, normalized_config_key)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
@@ -1998,25 +2000,18 @@ class RegistryUploadDbBackedRuntime:
         if normalized_schema_version < 1:
             raise ValueError("schema_version must be a positive integer")
         _validate_timestamp(updated_at, field_name="updated_at")
-        command = None
+        if normalized_config_key in personal_ui_store.KEYS:
+            return personal_ui_store.save(
+                self, normalized_user_key, normalized_config_key, normalized_schema_version,
+                payload, updated_at, expected_revision, operator_command,
+            )
         if operator_command is not None:
-            from packages.application import operator_business_settings as business_settings
-            command = business_settings.command(normalized_user_key,normalized_config_key,dict(payload),expected_revision,
-                operator_command.get('operation_id'),operator_command.get('actor'),operator_command.get('seller_id'),normalized_schema_version)
+            raise ValueError("business_settings_identity_invalid")
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
-            # Serialize native read-CAS-write; append the business source proof
-            # in this same transaction, never via a journal executor.
             if not conn.in_transaction:
                 conn.execute('BEGIN IMMEDIATE')
-            if command is not None:
-                business_settings.ensure(conn)
-                previous = business_settings.previous(conn,command)
-                if previous is not None:
-                    return dict(status='ok',user_key=normalized_user_key,config_key=normalized_config_key,
-                        schema_version=normalized_schema_version,revision=previous['revision'],
-                        updated_at=previous['accepted_at'],config=dict(payload),acceptance=business_settings.public(previous))
             current = conn.execute(
                 """
                 SELECT user_key, config_key, schema_version, payload_json, updated_at, revision
@@ -2071,16 +2066,10 @@ class RegistryUploadDbBackedRuntime:
                     next_revision,
                 ),
             )
-            acceptance = None
-            if command is not None:
-                before = json.loads(current['payload_json']) if current is not None else {}
-                acceptance = business_settings.save(conn,command,revision=next_revision,before=before,
-                    after=dict(payload),accepted_at=updated_at,schema_version=normalized_schema_version)
             saved = conn.execute('SELECT user_key,config_key,schema_version,payload_json,updated_at,revision '
                 'FROM sheet_vitrina_v1_user_configs WHERE user_key=? AND config_key=?',
                 (normalized_user_key,normalized_config_key)).fetchone()
             result = _sheet_vitrina_user_config_row_to_dict(saved)
-            if acceptance is not None:result['acceptance']=acceptance
             conn.commit()
         return result
 
@@ -2088,6 +2077,8 @@ class RegistryUploadDbBackedRuntime:
         """Read every legacy per-user value for one config key without mutating it."""
 
         normalized_config_key = _normalize_required_storage_key(config_key, field_name="config_key")
+        if normalized_config_key in personal_ui_store.KEYS:
+            return personal_ui_store.list_records(self, normalized_config_key)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)
@@ -2587,9 +2578,19 @@ class RegistryUploadDbBackedRuntime:
         normalized_username = _normalize_username_storage_value(username)
         if not normalized_username:
             return None
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        with _connect(self.db_path) as conn:
-            _ensure_schema(conn)
+        # Authentication must never bootstrap/migrate the operational store.
+        # A missing first-run store has no runtime accounts yet.
+        if not os.path.lexists(self.db_path):
+            return None
+        with _OPERATIONAL_STORE_REGISTRIES_LOCK:
+            registry = _OPERATIONAL_STORE_REGISTRIES.get(self.db_path.resolve())
+        conn = (registry.connect("operational", mode="ro", operation="web-auth-user-read")
+                if registry is not None else sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True))
+        with closing(conn):
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_vitrina_v1_users'").fetchone() is None:
+                return None
             row = conn.execute(
                 """
                 SELECT *
@@ -12135,13 +12136,17 @@ def _sku_action_event_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 def _sheet_vitrina_user_row_to_dict(row: sqlite3.Row, *, include_password_hash: bool) -> dict[str, Any]:
     role = row["role"] or ""
+    # The former schema migration backfilled both grants if either column was
+    # absent. Reproduce that historical policy in memory for older stores.
+    legacy_access = not {"allowed_sections_json", "manage_users"}.issubset(row.keys())
     payload = {
         "user_id": row["user_id"],
         "username": row["username"] or "",
         "display_name": row["display_name"] or "",
         "role": role,
-        "allowed_sections": _normalize_sheet_vitrina_user_sections(row["allowed_sections_json"], role=role),
-        "manage_users": bool(row["manage_users"]),
+        "allowed_sections": (_default_sheet_vitrina_sections_for_role(role) if legacy_access
+                             else _normalize_sheet_vitrina_user_sections(row["allowed_sections_json"], role=role)),
+        "manage_users": (_default_sheet_vitrina_manage_users_for_role(role) if legacy_access else bool(row["manage_users"])),
         "is_active": bool(row["is_active"]),
         "created_at": row["created_at"] or "",
         "updated_at": row["updated_at"] or "",

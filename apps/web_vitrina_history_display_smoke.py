@@ -182,8 +182,15 @@ def main():
             common = [r for r in records if r["total"] and r["sku"]]
             assert len(common) >= 3, records
             anchor, collapsed, hidden = common[-3:]
-            config = page.evaluate("key => JSON.parse(localStorage.getItem(key))",
-                WEB_VITRINA_PAGE_STATE_NAMESPACE + ":metric-presentation:v1")
+            # Settle the first profile's bounded initial migration before
+            # intercepting saves made by the following document.
+            page.clock.run_for(1000)
+            page.wait_for_timeout(100)
+            config = page.evaluate("""() => {
+                const key = Object.keys(localStorage).find(key => key.includes(':metric-presentation:v1:user:'));
+                if (!key) throw new Error('Current user presentation cache missing');
+                return JSON.parse(localStorage.getItem(key));
+            }""")
             config["presentation"]["order"] = [anchor["id"], collapsed["id"], hidden["id"]] + [
                 r["id"] for r in records if r not in (anchor, collapsed, hidden)]
             config["presentation"]["display"].update({anchor["id"]: "shown", collapsed["id"]: "collapsed",
