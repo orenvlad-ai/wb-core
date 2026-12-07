@@ -386,6 +386,74 @@ class StageSmoke(unittest.TestCase):
         self._expired_crash_case(saved=False)
     def test_expiry_after_crash_after_batch_save(self):
         self._expired_crash_case(saved=True)
+    def test_expiry_after_skipped_slots_uses_detection_date_and_no_past_promise(self):
+        class ProcessDeath(BaseException):
+            pass
+        for hours in (9, 24):
+            with self.subTest(hours=hours):
+                # Each source slot is a real accepted SQLite batch without a
+                # returned observation; unrelated previous cases are terminal.
+                self.clock.value = datetime(2026,12,7,1,tzinfo=timezone.utc)+timedelta(days=hours)
+                day = self.clock.now().date().isoformat()
+                start = self.clock.now()
+                def die(ids, **kwargs):
+                    raise ProcessDeath()
+                with self.assertRaises(ProcessDeath):
+                    self.run_stage(business_date=day,buyer_read=die)
+                with stage.connect(self.runtime) as con:
+                    old = dict(con.execute("SELECT * FROM wb_buyer_cycle_slots WHERE status='collecting'").fetchone())
+                    old_queue = [tuple(r) for r in con.execute('SELECT * FROM wb_buyer_cycle_queue WHERE slot_key=? ORDER BY nm_id',(old['slot_key'],))]
+                self.clock.advance(hours*3600)
+                target_day = self.clock.now().date().isoformat()
+                before = next(row for row in stage.queue_readback(self.runtime,now=self.clock.now)['slots'] if row['slot_key']==old['slot_key'])
+                self.assertEqual(before['historical_debt'],hours==24)
+                self.assertTrue(before['actual_finished_at_unknown'])
+                self.assertEqual(before['interruption_detected_at'],'')
+                result = self.run_stage(business_date=target_day)
+                self.assertEqual(result['status'],'complete')
+                with stage.connect(self.runtime) as con:
+                    retired = dict(con.execute('SELECT * FROM wb_buyer_cycle_slots WHERE slot_key=?',(old['slot_key'],)).fetchone())
+                    self.assertEqual(old_queue,[tuple(r) for r in con.execute('SELECT * FROM wb_buyer_cycle_queue WHERE slot_key=? ORDER BY nm_id',(old['slot_key'],))])
+                proof = json.loads(retired['result_json'])
+                self.assertEqual(proof['original_next_retry_at'],(start+timedelta(hours=3)).isoformat())
+                self.assertEqual(proof['next_retry_at'],'')
+                self.assertEqual(proof['historical_debt'],hours==24)
+                self.assertEqual(proof['next_retry'],'historical_diagnostic_only' if hours==24 else 'carried_to_accepted_cycle')
+                public = next(row for row in stage.queue_readback(self.runtime,now=self.clock.now)['slots'] if row['slot_key']==old['slot_key'])
+                self.assertTrue(public['actual_finished_at_unknown'])
+                self.assertEqual(public['interruption_detected_at'],self.clock.now().isoformat())
+                self.assertEqual(public['finished_at'],public['interruption_detected_at'])
+                self.assertEqual(public['next_retry_at'],'')
+    def test_expiry_after_all_measurements_has_no_historical_debt(self):
+        class ProcessDeath(BaseException):
+            pass
+        original = stage._state
+        reads = 0
+        def after_commit(runtime, key):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise ProcessDeath()
+            return original(runtime,key)
+        with patch.object(stage,'_state',side_effect=after_commit):
+            with self.assertRaises(ProcessDeath):
+                self.run_stage()
+        with stage.connect(self.runtime) as con:
+            old = dict(con.execute('SELECT * FROM wb_buyer_cycle_slots').fetchone())
+        self.clock.advance(24*3600)
+        before = stage.queue_readback(self.runtime,now=self.clock.now)['slots'][0]
+        self.assertEqual(before['pending_nm_ids'],[])
+        self.assertFalse(before['historical_debt'])
+        self.assertTrue(before['actual_finished_at_unknown'])
+        self.run_stage(business_date=self.clock.now().date().isoformat())
+        public = next(row for row in stage.queue_readback(self.runtime,now=self.clock.now)['slots'] if row['slot_key']==old['slot_key'])
+        self.assertEqual(public['status'],'partial')
+        self.assertFalse(public['historical_debt'])
+        self.assertEqual(public['next_retry'],'')
+        self.assertEqual(public['next_retry_at'],'')
+        self.assertEqual(public['original_next_retry_at'],'')
+        self.assertTrue(public['actual_finished_at_unknown'])
+        self.assertEqual(public['interruption_detected_at'],self.clock.now().isoformat())
     def test_expiry_requires_cycle_ownership(self):
         with self.assertRaises(RuntimeError):
             stage._reconcile_expired_slots(self.runtime,active_slot_utc=self.clock.now().isoformat(),detected_at=self.clock.now())

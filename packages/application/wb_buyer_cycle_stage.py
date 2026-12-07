@@ -295,8 +295,10 @@ def _reconcile_expired_slots(runtime, *, active_slot_utc, detected_at):
                 run_ids=sorted({r['run_id'] for r in jobs if r['run_id']}|{r['run_id'] for r in batches}),
                 auth_run_reference=slot['auth_reference'],profile_reference=slot['profile_reference'],
                 completeness_policy='shadow',finished_at=instant.isoformat(),
-                next_retry='next_calendar_slot' if pending else '',next_retry_at=retry_at.isoformat() if pending else '',
-                historical_debt=bool(pending and business_date_from_timestamp(retry_at.isoformat()) != slot['business_date']),
+                original_next_retry_at=retry_at.isoformat() if pending else '',next_retry_at='',
+                next_retry=('historical_diagnostic_only' if business_date_from_timestamp(instant.isoformat()) != slot['business_date']
+                            else 'carried_to_accepted_cycle') if pending else '',
+                historical_debt=bool(pending and business_date_from_timestamp(instant.isoformat()) != slot['business_date']),
                 item_states=[dict(nm_id=r['nm_id'],state=r['state'],reason=r['reason'],discount_reason=r['discount_reason'],
                                   attempted_at=r['actual_attempt_at'],last_observation_at=r['last_observation_at'],
                                   origin_slot=r['origin_slot'],run_id=r['run_id']) for r in jobs])
@@ -309,15 +311,23 @@ def queue_readback(runtime, *, now=utc_now):
     with connect(runtime) as con:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE name='wb_buyer_cycle_slots'").fetchone():
             return {'slots': [], 'human_attention': []}
-        slots = [dict(row) for row in con.execute('SELECT slot_key,cycle_id,slot_utc,business_date,status,reason,cutoff,finished_at FROM wb_buyer_cycle_slots ORDER BY slot_utc DESC LIMIT 16')]
+        slots = [dict(row) for row in con.execute("SELECT slot_key,cycle_id,slot_utc,business_date,status,reason,cutoff,finished_at,CASE WHEN reason='cycle_slot_expired' THEN result_json ELSE '{}' END AS result_json FROM wb_buyer_cycle_slots ORDER BY slot_utc DESC LIMIT 16")]
         observed_at = stamp(now())
         for slot in slots:
+            result = json.loads(slot.pop('result_json'))
+            if slot['reason'] == 'cycle_slot_expired':
+                for name in ('actual_finished_at_unknown', 'interruption_detected_at', 'original_next_retry_at',
+                             'next_retry', 'next_retry_at', 'historical_debt', 'reconciled_by_cycle_slot'):
+                    if name in result:
+                        slot[name] = result[name]
+            slot['pending_nm_ids'] = [row[0] for row in con.execute("SELECT nm_id FROM wb_buyer_cycle_queue WHERE slot_key=? AND state='pending' ORDER BY priority DESC,position", (slot['slot_key'],))]
             slot['stored_status'] = slot['status']
             slot['expires_at'] = _slot_expiry(slot).isoformat()
             if slot['status'] == 'collecting' and _slot_expiry(slot) <= observed_at:
                 slot.update(status='partial',reason='cycle_slot_expired',interrupted=True,
-                            readback_observed_at=observed_at.isoformat(),administrative_closure_pending=True)
-            slot['pending_nm_ids'] = [row[0] for row in con.execute("SELECT nm_id FROM wb_buyer_cycle_queue WHERE slot_key=? AND state='pending' ORDER BY priority DESC,position", (slot['slot_key'],))]
+                            readback_observed_at=observed_at.isoformat(),administrative_closure_pending=True,
+                            actual_finished_at_unknown=True,interruption_detected_at='',
+                            historical_debt=bool(slot['pending_nm_ids'] and business_date_from_timestamp(observed_at.isoformat()) != slot['business_date']))
         notices = [dict(row) for row in con.execute('SELECT context_key,reason,notification_count,confirmed_at FROM wb_buyer_cycle_sessions WHERE paused=1')]
         return {'slots': slots, 'human_attention': notices}
 
