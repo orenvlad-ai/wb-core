@@ -51,6 +51,21 @@ CREATE TRIGGER IF NOT EXISTS cleaner_audit_outbox_no_update BEFORE UPDATE ON cle
 CREATE TRIGGER IF NOT EXISTS cleaner_audit_outbox_no_delete BEFORE DELETE ON cleaner_audit_outbox
  BEGIN SELECT RAISE(ABORT,'immutable audit event'); END;
 """
+LOCAL_AUTHORITY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cleaner_audit_authority(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation TEXT NOT NULL,
+ storage_path TEXT NOT NULL,accounts TEXT NOT NULL,stream_id TEXT NOT NULL,
+ committed_sequence INTEGER NOT NULL DEFAULT 0);
+"""
+
+
+def local_authority(c):
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE name='cleaner_audit_authority'").fetchone():
+        return None
+    row = c.execute('SELECT * FROM cleaner_audit_authority WHERE singleton=1').fetchone()
+    return dict(row) if row else None
+
+
 INBOX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cleaner_audit_receiver(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cleaner_audit_inbox(
@@ -111,13 +126,14 @@ class CleanerAuditOutbox:
             raise CleanerError(
                 "audit_uninitialized", "Журнал чистки не инициализирован", 409
             )
-        if kind == "prepare":
+        authority = local_authority(c)
+        if kind == "prepare" and self.store:
             pending = c.execute(
                 "SELECT count(*) FROM cleaner_audit_outbox WHERE sequence>?",
-                (meta["acknowledged"],),
+                (authority['committed_sequence'] if authority else meta["acknowledged"],),
             ).fetchone()[0]
             if (
-                meta["hold_reason"] and meta["hold_reason"] != "audit_storage_wait"
+                not authority and meta["hold_reason"] and meta["hold_reason"] != "audit_storage_wait"
             ) or pending >= MAX_PENDING:
                 raise CleanerError(
                     "audit_backpressure", "Новые отправки ожидают сверки журнала", 423
@@ -155,6 +171,11 @@ class CleanerAuditOutbox:
                 args.get("created_at", args.get("observed_at")),
             ),
         )
+
+        if authority:
+            # Public local rows and their receipt commit atomically with intent.
+            # The old receiver cursor is retained for explicit rollback export.
+            c.execute("UPDATE cleaner_audit_authority SET committed_sequence=(SELECT max(sequence) FROM cleaner_audit_outbox) WHERE singleton=1")
 
     def prepare_search_cluster_operation_in_transaction(self, c, **kwargs):
         result = domain.prepare_in_transaction(c, **kwargs)
@@ -344,6 +365,14 @@ def audit_status(store):
         return dict(mode="legacy", pending=0, acknowledged=0)
     with store.read() as c:
         meta = dict(c.execute("SELECT * FROM cleaner_audit_source").fetchone())
+        authority = local_authority(c)
+        if authority:
+            maximum = c.execute('SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox').fetchone()[0]
+            store._validate_audit_source(c, store._audit_manifest())
+            return dict(mode='local', pending=maximum-authority['committed_sequence'],
+                        acknowledged=authority['committed_sequence'], legacy_acknowledged=meta['acknowledged'],
+                        generation=authority['generation'], stream_id=meta['stream_id'],
+                        hold_reason='', delivery_wait_reason='')
         delivery = c.execute(
             "SELECT reason FROM cleaner_audit_delivery_state WHERE singleton=1"
         ).fetchone()
@@ -379,11 +408,14 @@ def audit_delivery_lock(store):
 def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
     # Busy is never evidence of an empty receiver, even if the sender's cached
     # acknowledgement predates a receiver restore. Callers retry, never spin.
+    with store.audit_source() as source:
+        if source is not None:
+            return dict(delivered=0, pending=0, mode='local', receiver_verified=False)
     with audit_delivery_lock(store):
         return _deliver_audit(store, limit=limit, budget_ms=budget_ms, hook=hook)
 
 
-def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
+def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administrative_export=False):
     """Receiver cursor is authoritative, including after either DB is restored.
 
     No transaction spans databases or a network wait. Max 16 events per tick,
@@ -393,6 +425,8 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
         return dict(delivered=0, mode="legacy")
     hook = hook or (lambda stage, event: None)
     with store.read() as c:
+        if local_authority(c) and not administrative_export:
+            return dict(delivered=0, pending=0, mode='local', receiver_verified=False)
         meta = dict(c.execute("SELECT * FROM cleaner_audit_source").fetchone())
         # A deadline can interrupt an enlarged preparation and roll back its
         # entire dictionary. On retry use the original independently committed
@@ -633,7 +667,10 @@ class CleanerRegistryRouter:
 
         def call(c, **kwargs):
             if self.store.separated:
-                if name == "prepare_search_cluster_operation_in_transaction":
+                authority = local_authority(c)
+                if authority:
+                    self.store._validate_audit_source(c, self.store._audit_manifest())
+                if name == "prepare_search_cluster_operation_in_transaction" and not authority:
                     expected = c.execute(
                         "SELECT receiver_generation FROM cleaner_audit_source"
                     ).fetchone()[0]
@@ -671,12 +708,15 @@ def require_dispatch_capacity(store):
         return
     with store.read() as c:
         meta = c.execute("SELECT * FROM cleaner_audit_source").fetchone()
+        authority = local_authority(c)
+        if authority:
+            store._validate_audit_source(c, store._audit_manifest())
         pending = c.execute(
             "SELECT count(*) FROM cleaner_audit_outbox WHERE sequence>?",
-            (meta["acknowledged"],),
+            (authority['committed_sequence'] if authority else meta["acknowledged"],),
         ).fetchone()[0]
     if (
-        meta["hold_reason"] and meta["hold_reason"] != "audit_storage_wait"
+        not authority and meta["hold_reason"] and meta["hold_reason"] != "audit_storage_wait"
     ) or pending >= MAX_PENDING:
         raise CleanerError(
             "audit_backpressure", "Отправка ожидает свободного журнала", 423

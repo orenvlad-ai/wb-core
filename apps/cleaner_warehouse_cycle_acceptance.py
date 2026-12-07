@@ -1,7 +1,7 @@
 """Offline process barriers around persisted cleaner, warehouse, Ready and History."""
 
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 import multiprocessing
@@ -52,6 +52,7 @@ def run_cleaner(pipe, root, runtime, mode, split, network_timeout=20):
         with (
             fake.server() as url,
             patch.object(cleaner, "StoreRegistry", lambda _: StoreRegistry(runtime)),
+            ExitStack() as trace_setup,
         ):
             f = cleaner.Fixture(root, url, fake)
             if split:
@@ -115,6 +116,19 @@ def run_cleaner(pipe, root, runtime, mode, split, network_timeout=20):
                         if aid != 12
                     ],
                 )
+            operational_write_attempts = []
+            real_session = StoreRegistry.session
+            @contextmanager
+            def trace_session(registry, store, **options):
+                if store == 'operational' and options.get('mode') == 'rw':
+                    operational_write_attempts.append(options.get('operation'))
+                    if split:
+                        raise AssertionError('cleaner attempted operational write: ' + str(options.get('operation')))
+                with real_session(registry, store, **options) as connection:
+                    yield connection
+            # Administrative fixture setup is finished. Instrument the real
+            # registry boundary for every subsequent cleaner runtime connection.
+            trace_setup.enter_context(patch.object(StoreRegistry, 'session', trace_session))
             with f.store.read() as c:
                 path = c.execute("pragma database_list").fetchone()[2]
             send(pipe, "ready", file=path)
@@ -166,21 +180,20 @@ def run_cleaner(pipe, root, runtime, mode, split, network_timeout=20):
                     deliver_audit,
                 )
 
-                debt = audit_status(f.store)["pending"]
-                assert debt == 2 * len(expected_targets)
-                send(pipe, "backlog", pending=debt)
+                assert split, 'audit scenario requires the separate authoritative owner'
+                status = audit_status(f.store)
+                assert status['mode'] == 'local' and status['pending'] == 0
+                with f.store.audit_source() as db:
+                    assert db is not None
+                    retained = db.execute('SELECT count(*) FROM cleaner_audit_outbox').fetchone()[0]
+                assert retained == 2 * len(expected_targets)
+                send(pipe, "backlog", pending=0, retained_events=retained)
                 receive(pipe, "deliver")
-                # The receiver must release its attempted write during a real uncommitted warehouse transaction.
-                try:
-                    attempt = deliver_audit(f.store)
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc):
-                        raise
-                else:
-                    assert not attempt["delivered"], attempt
-                assert audit_status(f.store)["pending"] == debt
-                # The warehouse still has not committed. Introduce one already
-                # approved campaign only now, after the receiver met contention.
+                # Calling the obsolete deliverer while warehouse owns its real
+                # writer is a read-only no-op; there is no runtime export debt.
+                attempt = deliver_audit(f.store)
+                assert attempt['mode'] == 'local' and attempt['delivered'] == 0
+                assert audit_status(f.store)['pending'] == 0
                 fake.targets[22] = later_campaign
                 second = f.start()
                 assert second != first
@@ -188,51 +201,35 @@ def run_cleaner(pipe, root, runtime, mode, split, network_timeout=20):
                 with f.worker() as (worker, _, __):
                     second_result = worker.tick()
                 assert len(fake.writes) == len(effects) + 1, second_result
-                assert fake.writes[-1]["advert_id"] == 22
-                assert sorted(fake.targets[22]["minus"]) == sorted(
-                    [" Старое исключение  ", "OLD", cleaner.Q1, cleaner.Q2]
+                assert fake.writes[-1]['advert_id'] == 22
+                assert sorted(fake.targets[22]['minus']) == sorted(
+                    [' Старое исключение  ', 'OLD', cleaner.Q1, cleaner.Q2]
                 )
                 effects = list(fake.writes)
-                debt_before_new_send = debt
-                debt = audit_status(f.store)["pending"]
-                assert debt == debt_before_new_send + 2
-                send(
-                    pipe,
-                    "busy",
-                    initial_debt=debt_before_new_send,
-                    total_debt=debt,
-                    additional_effects=1,
-                    original_run=first,
-                    additional_run=second,
-                )
-                receive(pipe, "retry")
-                batches = []
-                while audit_status(f.store)["pending"]:
-                    batch = deliver_audit(f.store)
-                    assert 0 < batch["delivered"] <= 16
-                    batches.append(batch["delivered"])
-                with f.store.registry.session(
-                    "operational", mode="ro", operation="fixture_audit_read"
-                ) as db:
-                    receipts = [
-                        v[0]
-                        for v in db.execute(
-                            "SELECT sequence FROM cleaner_audit_inbox ORDER BY sequence"
-                        )
-                    ]
-                    facts = db.execute(
-                        "SELECT count(*) FROM change_registry_facts WHERE target_kind='search_cluster'"
-                    ).fetchone()[0]
-                assert receipts == list(range(1, debt + 1)) and facts == debt
+                with f.store.audit_source() as db:
+                    total_retained = db.execute('SELECT count(*) FROM cleaner_audit_outbox').fetchone()[0]
+                assert total_retained == retained + 2
+                send(pipe, 'busy', initial_retained_events=retained,
+                     total_retained_events=total_retained, pending=0,
+                     additional_effects=1, original_run=first, additional_run=second)
+                receive(pipe, 'retry')
+                # The product source API owns this read snapshot. Its receipt
+                # cursor and all items/facts committed in the same physical DB.
+                with f.store.audit_source() as db:
+                    receipts = [v[0] for v in db.execute('SELECT sequence FROM cleaner_audit_outbox ORDER BY sequence')]
+                    committed = db.execute('SELECT committed_sequence FROM cleaner_audit_authority').fetchone()[0]
+                    facts = db.execute("SELECT count(*) FROM change_registry_facts WHERE target_kind='search_cluster'").fetchone()[0]
+                assert receipts == list(range(1, total_retained + 1))
+                assert committed == total_retained and facts == total_retained
                 assert len(fake.writes) == len(effects)
-                delivery = dict(
-                    debt=debt,
-                    debt_before_new_send=debt_before_new_send,
-                    sent_while_warehouse_held=1,
-                    batches=batches,
-                    facts=facts,
-                    receipts=receipts,
-                )
+                with f.store.registry.session('operational', mode='ro', operation='fixture_common_unchanged') as db:
+                    common_receipts = db.execute('SELECT count(*) FROM cleaner_audit_inbox').fetchone()[0]
+                    common_facts = db.execute("SELECT count(*) FROM change_registry_facts WHERE target_kind='search_cluster'").fetchone()[0]
+                assert common_receipts == common_facts == 0
+                delivery = dict(mode='local', pending=0, retained_events=total_retained,
+                    initial_retained_events=retained, sent_while_warehouse_held=1,
+                    facts=facts, receipts=receipts, committed_sequence=committed,
+                    common_receipts=common_receipts, common_facts=common_facts)
             dispatch_counts = [row["dispatch_count"] for row in f.rows("cleaner_write_operations")]
             assert dispatch_counts == [1] * len(effects)
             send(
@@ -240,6 +237,8 @@ def run_cleaner(pipe, root, runtime, mode, split, network_timeout=20):
                 "done",
                 effects=effects,
                 audit=delivery,
+                operational_write_attempts=operational_write_attempts,
+                audit_source=f.store.audit_source_descriptor() if split else {'mode': 'legacy'},
                 control=fake.targets[12]["minus"],
                 methods=[(m, p) for m, p, _ in fake.calls],
                 catalog=(
@@ -536,8 +535,9 @@ def run(mode, split):
                     )
                     assert during_write["additional_effects"] == 1
                     assert (
-                        during_write["initial_debt"] == 20
-                        and during_write["total_debt"] == 22
+                        during_write["initial_retained_events"] == 20
+                        and during_write["total_retained_events"] == 22
+                        and during_write["pending"] == 0
                     )
                 if mode == "warehouse_tx":
                     send(parent, "go")

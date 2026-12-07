@@ -57,6 +57,15 @@ def _config(runtime_dir:Path, *, bootstrap:bool, admission_dir:Path) -> tuple[St
             seller,scope,configured_generation,owner=stored['seller_id'],stored['account_scope'],stored['generation'],stored['owner_username']
             package=Path(stored['approved_package_path']).expanduser()
         except (OSError,ValueError,KeyError,TypeError):pass
+    # The approved business generation remains bound to the cleaner's own
+    # settings and external guard after separation. An unrelated operational
+    # restore must not substitute a generation for this authoritative source.
+    with CleanerStore(registry).audit_source() as local:
+        if local is not None:
+            settings=local.execute('SELECT generation FROM cleaner_settings WHERE account=?',
+                                   (Account(seller,scope).key,)).fetchone() if seller and scope else None
+            if not settings:_fail('cleaner_stage_e_config_invalid')
+            generation=settings['generation']
     if not seller or not scope or not owner or configured_generation != generation or not package.is_absolute() or not package.is_file():_fail('cleaner_stage_e_config_invalid')
     return registry,Account(seller,scope),generation,owner,package.resolve()
 

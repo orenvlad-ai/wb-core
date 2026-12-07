@@ -28,14 +28,11 @@ from packages.application.business_data_procedure_admission import (
 from packages.application.search_cluster_cleaner_web import STAGE_E_CONFIG_PATH
 
 
-def maintain_inputs_and_audit(cleaner, stop, admission_dir=None):
-    """Bounded best-effort receiver traffic is independent of WB execution."""
+def maintain_inputs(cleaner, stop, admission_dir=None):
+    """Refresh the read-only common SKU snapshot; audit is already local."""
     from packages.application.search_cluster_cleaner_authority import (
         CleanerAuthority,
         SNAPSHOT_REFRESH_SECONDS,
-    )
-    from packages.application.search_cluster_cleaner_audit_transport import (
-        deliver_audit,
     )
 
     authority = CleanerAuthority(
@@ -53,11 +50,6 @@ def maintain_inputs_and_audit(cleaner, stop, admission_dir=None):
                         "cleaner catalog unavailable:", type(exc).__name__, flush=True
                     )
                 next_catalog = time.monotonic() + SNAPSHOT_REFRESH_SECONDS
-            try:
-                with admitted_write(cleaner.store.registry.runtime_dir):
-                    deliver_audit(cleaner.store, limit=16, budget_ms=50)
-            except Exception as exc:
-                print("cleaner audit pending:", type(exc).__name__, flush=True)
         stop.wait(2)
 
 
@@ -83,8 +75,8 @@ def main():
     entrypoint = cleaner_service_entrypoint(config.runtime_dir)
     entrypoint.cleaner_web.service_owner = True
     cleaner = entrypoint.cleaner_web.require_service()
-    if not cleaner.store.separated and not cleaner.store.manifest_path.exists():
-        raise RuntimeError("cleaner service requires verified separate-store cutover")
+    if cleaner.store.audit_source_descriptor()['mode'] != 'local':
+        raise RuntimeError("cleaner service requires explicit local-authority migration")
     # Reuse the established auth/session/CSRF contract. The temporary factory
     # server never accepts requests; the narrow listener exposes cleaner only.
     factory = build_registry_upload_http_server(
@@ -107,7 +99,7 @@ def main():
         if server is None:
             raise RuntimeError("cleaner configuration not ready")
         maintenance = threading.Thread(
-            target=maintain_inputs_and_audit,
+            target=maintain_inputs,
             args=(cleaner, stop, args.admission_dir),
             daemon=True,
         )

@@ -401,7 +401,7 @@ def _stopped_legacy(store, guard):
             )
 
 
-def cutover(store, guard, *, evidence, expected_shadow_digest, hook=None):
+def _cutover_transport(store, guard, *, evidence, expected_shadow_digest, hook=None):
     if not evidence.strip():
         raise ValueError("evidence required")
     hook = hook or (lambda stage, transition: None)
@@ -772,7 +772,7 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
         progress_budget = 1 + event_count * (1 + MAX_ITEMS + (MAX_EVENT_BYTES // EVIDENCE_CHUNK_BYTES + 1))
         while progress_budget > 0:
             try:
-                result = _deliver_audit(retained)
+                result = _deliver_audit(retained, administrative_export=True)
             except sqlite3.OperationalError as exc:
                 interrupted_write = (
                     getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
@@ -798,6 +798,9 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("BEGIN IMMEDIATE")
             _verify_rollback_receiver(source, target)
+            # Offline owner transfer also preserves annotations and legacy-only
+            # history, neither of which is represented in the WB outbox.
+            merge_cleaner_history(source, target)
             # Replay into a restored receiver can reintroduce large proofs.
             # Measure their legacy expansion on the snapshot about to be copied.
             _check_rollback_budget(retained, target, value)
@@ -838,4 +841,165 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             admission_dir=str(guard.directory),
             transition_id=value["id"],
         )
+        return _finish(store, guard, state, value, manifest, hook)
+
+
+
+def _history_queries():
+    from packages.application.change_registry_search_cluster import PAYLOAD_TABLE, CHUNKS_TABLE
+    operations = "SELECT operation_id FROM change_registry_operations WHERE source_surface='search_cluster_cleaner'"
+    items = f"SELECT change_item_id FROM change_registry_items WHERE operation_id IN({operations})"
+    facts = f"SELECT fact_id FROM change_registry_fact_links WHERE change_item_id IN({items})"
+    evidence = f"SELECT evidence_digest FROM change_registry_search_cluster_readbacks WHERE change_item_id IN({items})"
+    return {
+        CHUNKS_TABLE: f"SELECT * FROM {CHUNKS_TABLE} WHERE evidence_digest IN({evidence})",
+        PAYLOAD_TABLE: f"SELECT * FROM {PAYLOAD_TABLE} WHERE evidence_digest IN({evidence})",
+        'change_registry_operations': f"SELECT * FROM change_registry_operations WHERE operation_id IN({operations})",
+        'change_registry_search_cluster_queries': f"SELECT q.* FROM change_registry_search_cluster_queries q WHERE EXISTS(SELECT 1 FROM change_registry_items i WHERE i.change_item_id IN({items}) AND i.seller_id=q.seller_id AND i.account_scope=q.account_scope AND i.advert_id=q.advert_id AND i.nm_id=q.nm_id AND i.query_hash=q.query_hash)",
+        'change_registry_items': f"SELECT * FROM change_registry_items WHERE change_item_id IN({items})",
+        'change_registry_facts': f"SELECT * FROM change_registry_facts WHERE fact_id IN({facts})",
+        'change_registry_fact_links': f"SELECT * FROM change_registry_fact_links WHERE change_item_id IN({items})",
+        'change_registry_search_cluster_readbacks': f"SELECT * FROM change_registry_search_cluster_readbacks WHERE change_item_id IN({items})",
+        'change_registry_attempt_events': f"SELECT * FROM change_registry_attempt_events WHERE change_item_id IN({items}) ORDER BY sequence_no,attempt_event_id",
+        'change_registry_annotation_revisions': f"SELECT * FROM change_registry_annotation_revisions WHERE (subject_kind='operation' AND subject_id IN({operations})) OR (subject_kind='change_item' AND subject_id IN({items})) OR (subject_kind='fact' AND subject_id IN({facts})) ORDER BY revision_no,annotation_revision_id",
+    }
+
+
+def merge_cleaner_history(source, target):
+    """Administrative union of immutable cleaner history across all scopes.
+
+    Existing identities must match, including annotation ancestry. Normalized
+    and inline representations of the same proven evidence compare by bytes
+    after resolution. Conflicts abort the whole caller-owned transaction.
+    """
+    from packages.application.change_registry_search_cluster import resolve_evidence
+    counts = {}
+    for table, query in _history_queries().items():
+        if not source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            continue
+        keys = sorted((r for r in source.execute(f'PRAGMA table_info("{table}")') if r['pk']), key=lambda r: r['pk'])
+        if not keys:
+            raise CleanerError('migration_history_identity', 'Нет ключа исторической записи', 409)
+        where = ' AND '.join('"' + r['name'] + '"=?' for r in keys)
+        count = 0
+        for row in source.execute(query):
+            values = dict(row)
+            existing = target.execute(f'SELECT * FROM "{table}" WHERE {where}', tuple(row[r['name']] for r in keys)).fetchone()
+            if existing:
+                before, after = dict(existing), values.copy()
+                if table == 'change_registry_search_cluster_readbacks':
+                    before['evidence_json'] = resolve_evidence(target, before['evidence_json'], before['evidence_digest'])
+                    after['evidence_json'] = resolve_evidence(source, after['evidence_json'], after['evidence_digest'])
+                if before != after:
+                    raise CleanerError('migration_history_conflict', 'Исторический ID содержит другие доказательства: ' + table, 409)
+                continue
+            columns = ','.join('"'+k+'"' for k in values)
+            placeholders = ','.join('?' for _ in values)
+            try:
+                target.execute(f'INSERT INTO "{table}"({columns}) VALUES({placeholders})', tuple(values.values()))
+            except sqlite3.IntegrityError as exc:
+                raise CleanerError('migration_history_conflict', 'Конфликт идентичности или цепочки истории: ' + table, 409) from exc
+            count += 1
+        counts[table] = count
+    return counts
+
+
+def cutover(store, guard, *, evidence, expected_shadow_digest, hook=None, audit_mode='local'):
+    """New ownership is local-authoritative; transport mode is an explicit legacy rehearsal."""
+    if audit_mode not in {'local', 'legacy_transport'}:
+        raise ValueError('unknown audit mode')
+    previous = _transition(store, guard)
+    resuming_cutover = previous and previous['kind'] == 'cutover' and previous['phase'] != 'done'
+    if audit_mode == 'local' and store.separated and not resuming_cutover:
+        manifest = json.loads(store.manifest_path.read_text())
+        if manifest.get('digest') != expected_shadow_digest:
+            raise CleanerError('transition_identity_conflict', 'Другая исходная копия', 409)
+        return localize(store, guard, evidence=evidence, hook=hook)
+    result = _cutover_transport(store, guard, evidence=evidence,
+                               expected_shadow_digest=expected_shadow_digest, hook=hook)
+    return localize(store, guard, evidence=evidence, hook=hook) if audit_mode == 'local' else result
+
+
+def localize(store, guard, *, evidence, hook=None):
+    """Explicit held upgrade of an existing separated owner; never sends WB.
+
+    All common cleaner history is merged before the generation is published.
+    A partial switch remains frozen and the same transition can be resumed.
+    Ordinary paths never migrate, drain or open an operational writer.
+    """
+    from packages.application.search_cluster_cleaner_audit_transport import LOCAL_AUTHORITY_SCHEMA
+    from packages.application.search_cluster_cleaner_storage_budget import require_headroom
+    hook = hook or (lambda stage, transition: None)
+    if not evidence.strip():
+        raise ValueError('evidence required')
+    with guard._lock(), audit_delivery_lock(store), _exclusive(store):
+        completed = _completed(store, guard, 'localize')
+        if completed:
+            with store.read() as c:
+                store._validate_audit_source(c, completed)
+            return completed
+        if not store.separated:
+            raise CleanerError('not_separated', 'Сначала отделите БД чистки', 409)
+        state = guard._load()
+        guard._previous_stopped(state)
+        _stopped_legacy(store, guard)
+        old_manifest = json.loads(store.manifest_path.read_text())
+        previous = _transition(store, guard)
+        if previous and previous['phase'] != 'done':
+            if previous['kind'] != 'localize':
+                raise CleanerError('transition_identity_conflict', 'Завершите принятое переключение', 409)
+            value = previous
+        else:
+            with store.read() as c:
+                inventory = _inventory(c)
+            transition_id = digest(dict(kind='localize', source=str(store.path), inventory=inventory['digest'],
+                                        previous=old_manifest['transition_id']))
+            value = dict(id=transition_id, kind='localize', phase='intent',
+                         source=str(store.path), destination=str(store.path), digest=inventory['digest'],
+                         generation=digest(dict(transition_id=transition_id, kind='local-generation')),
+                         evidence=evidence, manifest=old_manifest)
+        if state.get('storage_path') != str(store.path):
+            raise CleanerError('external_hold', 'Внешний допуск принадлежит другому пути', 409)
+        value['storage_budget'] = require_headroom(store, migration=True)
+        _freeze(store, guard, value, hook)
+        state.update(hold=True, owner=None, reason='cleaner_local_authority', evidence=evidence)
+        state.pop('manual_capability', None)
+        guard._save(state)
+        source = _connect(store.registry.resolve('operational'), ro=True)
+        target = _connect(store.path)
+        try:
+            source.execute('BEGIN')
+            target.executescript(LOCAL_AUTHORITY_SCHEMA)
+            target.execute('BEGIN IMMEDIATE')
+            _verify_seals(state, target)
+            if _inventory(target)['digest'] != value['digest']:
+                raise CleanerError('transition_identity_conflict', 'Исходная копия изменилась', 409)
+            counts = merge_cleaner_history(source, target)
+            stream = target.execute('SELECT stream_id FROM cleaner_audit_source WHERE singleton=1').fetchone()[0]
+            maximum = target.execute('SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox').fetchone()[0]
+            # Every retained event must name the exact durable local item set.
+            previous_sequence = 0
+            for event in target.execute('SELECT * FROM cleaner_audit_outbox ORDER BY sequence'):
+                payload = json.loads(event['payload'])
+                ids = sorted(r[0] for r in target.execute('SELECT change_item_id FROM change_registry_items WHERE operation_id=?', (event['operation_id'],)))
+                if (event['sequence'] != previous_sequence + 1
+                        or payload['arguments']['operation_id'] != event['operation_id']
+                        or ids != payload['item_ids'] or not ids
+                        or digest(dict(kind=event['kind'], payload=payload)) != event['fingerprint']):
+                    raise CleanerError('migration_history_conflict', 'Локальная квитанция не соответствует доказательствам', 409)
+                previous_sequence = event['sequence']
+            accounts = sorted(r[0] for r in target.execute('SELECT account FROM cleaner_settings'))
+            target.execute('INSERT OR REPLACE INTO cleaner_audit_authority VALUES(1,?,?,?,?,?)',
+                           (value['generation'], str(store.path), canonical(accounts), stream, maximum))
+            target.execute("UPDATE cleaner_audit_reservations SET released=1 WHERE operation_id IN(SELECT operation_id FROM cleaner_write_operations WHERE state IN('confirmed','rejected'))")
+            target.commit()
+        except BaseException:
+            target.rollback()
+            raise
+        finally:
+            source.close()
+            target.close()
+        hook('after_local_copy', value)
+        manifest = dict(value['manifest'], audit_mode='local', audit_generation=value['generation'],
+                        audit_accounts=accounts, transition_id=value['id'], history_import=counts)
         return _finish(store, guard, state, value, manifest, hook)

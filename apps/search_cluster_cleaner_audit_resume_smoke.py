@@ -24,7 +24,7 @@ from packages.application.search_cluster_cleaner_audit_transport import (
 )
 from packages.application.search_cluster_cleaner_migration import (
     shadow_import,
-    cutover,
+    _cutover_transport as cutover,
     rollback,
 )
 from packages.application.search_cluster_cleaner_storage_budget import (

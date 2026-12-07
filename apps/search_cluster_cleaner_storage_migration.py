@@ -16,12 +16,13 @@ from packages.application.search_cluster_cleaner_migration import (
     shadow_import,
     cutover,
     rollback,
+    localize,
 )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["shadow", "cutover", "rollback"])
+    parser.add_argument("action", choices=["shadow", "cutover", "localize", "rollback"])
     parser.add_argument("--runtime-dir", type=Path, required=True)
     parser.add_argument("--admission-dir", type=Path, required=True)
     parser.add_argument("--evidence", required=True)
@@ -40,6 +41,8 @@ def main():
             evidence=args.evidence,
             expected_shadow_digest=args.expected_shadow_digest,
         )
+    elif args.action == "localize":
+        result = localize(store, guard, evidence=args.evidence)
     else:
         try:
             result = rollback(store, guard, evidence=args.evidence)

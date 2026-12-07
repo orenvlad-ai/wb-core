@@ -20,7 +20,12 @@ def file_bytes(path):
 
 
 def storage_budget(store, *, incoming_bytes=0, item_count=0, migration=False):
-    paths = {store.path, store.registry.resolve("operational")}
+    authoritative = False
+    if store.separated:
+        with store.read() as c:
+            from packages.application.search_cluster_cleaner_audit_transport import local_authority
+            authoritative = bool(local_authority(c))
+    paths = {store.path} if authoritative and not migration else {store.path, store.registry.resolve("operational")}
     journals = sum(file_bytes(p) for p in paths)
     staging = store.registry.runtime_dir / "cleaner-audit-staging"
     stage_bytes = (
@@ -32,8 +37,10 @@ def storage_budget(store, *, incoming_bytes=0, item_count=0, migration=False):
     reservations = 0
     if store.separated:
         with store.read() as c:
+            authority = local_authority(c)
             backlog = c.execute(
-                "SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM cleaner_audit_outbox WHERE sequence>(SELECT acknowledged FROM cleaner_audit_source)"
+                "SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM cleaner_audit_outbox WHERE sequence>?",
+                (authority['committed_sequence'] if authority else c.execute('SELECT acknowledged FROM cleaner_audit_source').fetchone()[0],)
             ).fetchone()[0]
             if c.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='cleaner_audit_reservations'"

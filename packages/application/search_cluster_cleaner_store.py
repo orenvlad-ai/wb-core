@@ -18,6 +18,7 @@ from packages.application.storage_registry import StoreRegistry
 
 
 _MIGRATION_PIN = ContextVar('cleaner_storage_migration_pin', default=None)
+_AUDIT_READ_PIN = ContextVar('cleaner_audit_read_pin', default=None)
 
 
 class CleanerTransactionRolledBack(sqlite3.OperationalError):
@@ -264,6 +265,98 @@ class CleanerStore:
             finally:
                 if lock: fcntl.flock(lock, fcntl.LOCK_UN)
 
+    def _audit_manifest(self):
+        if not self.manifest_path.exists():
+            return None
+        from packages.contracts.search_cluster_cleaner import CleanerError
+        try:
+            manifest = json.loads(self.manifest_path.read_text())
+            if manifest.get('audit_mode') != 'local':
+                return None
+            if manifest['state'] != 'cutover' or not self.separated:
+                raise ValueError('local source has no separate owner')
+            return manifest
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise CleanerError('audit_generation_mismatch', 'Источник журнала чистки не подтверждён', 409) from exc
+
+    def _validate_audit_source(self, conn, manifest):
+        from packages.contracts.search_cluster_cleaner import CleanerError
+        try:
+            local = dict(conn.execute('SELECT * FROM cleaner_audit_authority WHERE singleton=1').fetchone())
+            accounts = sorted(r[0] for r in conn.execute('SELECT account FROM cleaner_settings'))
+            if (local['generation'] != manifest['audit_generation']
+                    or local['storage_path'] != str(self.path)
+                    or json.loads(local['accounts']) != accounts
+                    or manifest['audit_accounts'] != accounts):
+                raise ValueError('source binding differs')
+            stream = conn.execute('SELECT stream_id FROM cleaner_audit_source WHERE singleton=1').fetchone()[0]
+            if local['stream_id'] != stream:
+                raise ValueError('source stream differs')
+            maximum = conn.execute('SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox').fetchone()[0]
+            if local['committed_sequence'] != maximum:
+                raise ValueError('local receipt differs from atomic event commit')
+            return dict(owner='cleaner', mode='local', generation=local['generation'],
+                        path=str(self.path), accounts=accounts, stream_id=stream)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            raise CleanerError('audit_generation_mismatch', 'Поколение, продавец или путь журнала чистки изменились', 409) from exc
+
+    @contextmanager
+    def audit_source(self):
+        """Pinned query-only authoritative source, or pinned legacy fallback.
+
+        Hold this context through the fallback query too: an ownership switch
+        cannot intervene between source selection and the result. Nested reads
+        reuse the same connection and snapshot without taking a second lock.
+        """
+        nested = _AUDIT_READ_PIN.get()
+        if nested and nested[0] == str(self.registry.runtime_dir):
+            yield nested[1]
+            return
+        with self._session(mode='ro', operation='cleaner_audit_source') as conn:
+            manifest = self._audit_manifest()
+            if not manifest:
+                token = _AUDIT_READ_PIN.set((str(self.registry.runtime_dir), None))
+                try:
+                    yield None
+                finally:
+                    _AUDIT_READ_PIN.reset(token)
+                return
+            conn.execute('BEGIN')
+            self._validate_audit_source(conn, manifest)
+            token = _AUDIT_READ_PIN.set((str(self.registry.runtime_dir), conn))
+            try:
+                yield conn
+            finally:
+                _AUDIT_READ_PIN.reset(token)
+                conn.rollback()
+
+    def audit_source_descriptor(self):
+        with self.audit_source() as conn:
+            if conn is None:
+                return dict(owner='operational', mode='legacy')
+            return self._validate_audit_source(conn, self._audit_manifest())
+
+    @contextmanager
+    def audit_source_transaction(self):
+        """Route annotation writes under the same pin as owner selection.
+
+        A legacy result yields None without opening an operational writer; the
+        caller owns that fallback. Authoritative writes use only the local DB.
+        """
+        if _AUDIT_READ_PIN.get():
+            raise RuntimeError('cannot upgrade a query-only audit source')
+        # A read session pins ownership; the nested local writer holds no
+        # operational connection and cannot move across a migration.
+        with self._session(mode='ro', operation='cleaner_annotation_owner') as check:
+            manifest = self._audit_manifest()
+            if not manifest:
+                yield None
+                return
+            self._validate_audit_source(check, manifest)
+            with self.transaction() as conn:
+                self._validate_audit_source(conn, manifest)
+                yield conn
+
     def initialize(self) -> None:
         with self._session(mode='rw', operation='cleaner_schema') as conn:
             install_schema(conn)
@@ -292,6 +385,10 @@ class CleanerStore:
                 raise
             try:
                 yield conn
+                if self.separated:
+                    from packages.application.search_cluster_cleaner_audit_transport import local_authority
+                    if local_authority(conn):
+                        conn.execute("UPDATE cleaner_audit_reservations SET released=1 WHERE released=0 AND operation_id IN(SELECT operation_id FROM cleaner_write_operations WHERE state IN('confirmed','rejected'))")
                 conn.commit()
             except sqlite3.Error as exc:
                 # SQLite BUSY at COMMIT leaves the transaction active. Only a
