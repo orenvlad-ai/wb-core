@@ -146,6 +146,7 @@ class SettingsTests(unittest.TestCase):
         from apps.operator_business_settings_fixture import native_server
         from packages.adapters import registry_upload_http_entrypoint as web
         from playwright.sync_api import sync_playwright
+        import time
         with native_server() as (base,app,f,job),sync_playwright() as pw:
             browser=pw.chromium.launch();context=browser.new_context()
             try:
@@ -168,12 +169,19 @@ class SettingsTests(unittest.TestCase):
                 settings=first.evaluate('async path=>(await fetch(path)).json()',path)
                 args=['sku_management',path,dict(base_revision=settings['revision'],forecast=settings['forecast'],table=settings['table']),settings['operator_scope']]
                 run='args=>{window.settingsOutcome=null;saveNativeBusinessSettings(...args).then(value=>window.settingsOutcome={ok:true,value},error=>window.settingsOutcome={error:error.message});}'
-                first.evaluate(run,args);first.wait_for_function('window.settingsOutcome===null')
-                first.wait_for_timeout(100)
+                first.evaluate(run,args)
+                deadline = time.monotonic() + 10
+                while not held and time.monotonic() < deadline:
+                    first.wait_for_timeout(20)
                 self.assertEqual(len(held),1);identity=posts[0]['operation_id']
-                second.evaluate(run,args);second.wait_for_timeout(100)
-                self.assertIsNone(second.evaluate('window.settingsOutcome'));self.assertEqual(len(posts),1)
                 key=first.evaluate('args=>businessSettingsFenceKey(args[0],args[3])',args)
+                second.evaluate(run,args)
+                deadline = time.monotonic() + 10
+                pending = "async key => (await navigator.locks.query()).pending.some(lock => lock.name === key)"
+                while not second.evaluate(pending, key):
+                    self.assertLess(time.monotonic(), deadline, "Second tab did not queue for the native lock")
+                    second.wait_for_timeout(20)
+                self.assertIsNone(second.evaluate('window.settingsOutcome'));self.assertEqual(len(posts),1)
                 self.assertEqual(second.evaluate('key=>JSON.parse(localStorage.getItem(key)).identity',key),identity)
                 held[0].abort('failed')
                 first.wait_for_function('window.settingsOutcome!==null');second.wait_for_function('window.settingsOutcome!==null')

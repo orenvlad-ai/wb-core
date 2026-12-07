@@ -7,6 +7,7 @@ import json
 import multiprocessing
 from pathlib import Path
 import resource
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -37,7 +38,7 @@ def receive(pipe, label, timeout=100):
     return stamp, data
 
 
-def run_cleaner(pipe, root, runtime, mode, split):
+def run_cleaner(pipe, root, runtime, mode, split, network_timeout=20):
     try:
         fake = cleaner.FakeWB()
         # Second campaign has no candidates and is outside the operation.
@@ -122,6 +123,7 @@ def run_cleaner(pipe, root, runtime, mode, split):
                 return
             later_campaign = fake.targets.pop(22) if mode == "audit" else None
             first = f.start()
+            accepted_at = time.monotonic()
             send(pipe, "queued", run_id=first)
             receive(pipe, "go")
 
@@ -131,7 +133,9 @@ def run_cleaner(pipe, root, runtime, mode, split):
                     receive(pipe, "release")
 
             if mode in ("wb_delay", "combined"):
-                f.source.timeout = 20
+                # Keep the synthetic HTTP reply held through the full 27 s
+                # publication budget and the post-publication checks.
+                f.source.timeout = network_timeout
                 original = fake.response
 
                 def response(method, path, body):
@@ -155,6 +159,7 @@ def run_cleaner(pipe, root, runtime, mode, split):
             )
             assert fake.targets[12]["minus"] == ["контроль"]
             delivery = {}
+            runs = [first]
             if mode == "audit":
                 from packages.application.search_cluster_cleaner_audit_transport import (
                     audit_status,
@@ -179,6 +184,7 @@ def run_cleaner(pipe, root, runtime, mode, split):
                 fake.targets[22] = later_campaign
                 second = f.start()
                 assert second != first
+                runs.append(second)
                 with f.worker() as (worker, _, __):
                     second_result = worker.tick()
                 assert len(fake.writes) == len(effects) + 1, second_result
@@ -227,6 +233,8 @@ def run_cleaner(pipe, root, runtime, mode, split):
                     facts=facts,
                     receipts=receipts,
                 )
+            dispatch_counts = [row["dispatch_count"] for row in f.rows("cleaner_write_operations")]
+            assert dispatch_counts == [1] * len(effects)
             send(
                 pipe,
                 "done",
@@ -234,8 +242,21 @@ def run_cleaner(pipe, root, runtime, mode, split):
                 audit=delivery,
                 control=fake.targets[12]["minus"],
                 methods=[(m, p) for m, p, _ in fake.calls],
+                catalog=(
+                    {
+                        "version": snapshot["catalog_version"],
+                        "age_at_completion_s": round(
+                            time.time() - snapshot["published_at"], 4
+                        ),
+                    }
+                    if split
+                    else None
+                ),
                 result=result["state"],
-                count=f.rows("cleaner_write_operations")[0]["dispatch_count"],
+                count=dispatch_counts[0],
+                dispatch_counts=dispatch_counts,
+                run_ids=runs,
+                oldest_run_elapsed_s=round(time.monotonic() - accepted_at, 4),
             )
     except BaseException:
         traceback.print_exc()
@@ -257,6 +278,7 @@ def run_complaints(pipe, runtime):
                 for n in (1, 2)
             ]
             assert queue.status()["pending"] == 2
+            retained_age = []
 
             def pause_after_effect(identity):
                 if identity == "joint-1":
@@ -267,11 +289,19 @@ def run_complaints(pipe, runtime):
                         queued=queue.status()["pending"],
                     )
                     receive(pipe, "continue")
+                    retained_age.append(queue.status()["oldest_age_seconds"])
 
             with complaint.dom_transport(base, runtime, after_post=pause_after_effect):
                 complaint.dispatch.drain(runtime)
             assert effects == ["joint-1", "joint-2"] and queue.status()["pending"] == 0
-            send(pipe, "settled", jobs=jobs, effects=effects, queue_pending=0)
+            send(
+                pipe,
+                "settled",
+                jobs=jobs,
+                effects=effects,
+                queue_pending=0,
+                oldest_seconds_at_resume=round(retained_age[0], 4),
+            )
     except BaseException:
         send(pipe, "error", error=traceback.format_exc())
         raise
@@ -418,6 +448,8 @@ def run(mode, split):
             patch.object(wiring.closed_fixture, "FIXTURE_BUNDLE", bundle)
         )
         case.setUp()
+        fixture_directories = [case.case.root]
+        free_before = shutil.disk_usage(case.case.root).free
         entry = wiring.FixedDomainEntry(case.case)
         runtime = entry.runtime
         ctx = multiprocessing.get_context("spawn")
@@ -442,8 +474,13 @@ def run(mode, split):
         if mode != "off":
             parent, child = ctx.Pipe()
             box = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            fixture_directories.append(box)
             proc = ctx.Process(
-                target=run_cleaner, args=(child, box, runtime.runtime_dir, mode, split)
+                target=run_cleaner,
+                args=(child, box, runtime.runtime_dir, mode, split),
+                kwargs={"network_timeout": 90}
+                if mode in {"wb_delay", "combined"}
+                else {},
             )
             proc.start()
             child.close()
@@ -560,7 +597,10 @@ def run(mode, split):
             cp.join(5)
             assert cp.exitcode == 0
         if mode in ("cleaner_tx", "wb_delay", "combined"):
-            assert not parent.poll(0.01)
+            if parent.poll(0.01):
+                raise AssertionError(
+                    ("cleaner completed before barrier release", parent.recv())
+                )
             send(parent, "release")
             stamps["cleaner_done"], details = receive(parent, "done")
             cleaner_result.update(details)
@@ -580,10 +620,15 @@ def run(mode, split):
             complaints=complaint_result,
             relative_s={k: round(v - initial, 4) for k, v in stamps.items()},
             cpu_s=round(rss.ru_utime + rss.ru_stime, 3),
-            rss_bytes=rss.ru_maxrss,
+            rss_bytes=rss.ru_maxrss * (1024 if sys.platform.startswith("linux") else 1),
             disk_bytes=sum(
-                v.stat().st_size for v in case.case.root.rglob("*") if v.is_file()
+                v.stat().st_size
+                for directory in fixture_directories
+                for v in directory.rglob("*")
+                if v.is_file()
             ),
+            free_before_bytes=free_before,
+            free_after_bytes=shutil.disk_usage(case.case.root).free,
         )
 
 
