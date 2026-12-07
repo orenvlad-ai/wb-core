@@ -198,8 +198,8 @@ def key_lock(runtime, user, key, exclusive):
     return file_lock(runtime.runtime_dir / (".personal_ui.key-" + digest([user, key])[:2]), exclusive)
 
 
-def marker(runtime):
-    path = runtime.runtime_dir / MARKER
+def marker(runtime, filename=MARKER):
+    path = runtime.runtime_dir / filename
     if not os.path.lexists(path):
         return None
     safe_file(path)
@@ -287,6 +287,12 @@ def current_records(db, domain):
 def activate(runtime, *, explicit):
     """Exclusive lifecycle lock held. Legacy writers must be quiesced for explicit migration."""
     state = marker(runtime)
+    if state is None:
+        witness = marker(runtime, WITNESS)
+        # The first witness can outlive a crash before the very first pointer
+        # publication. No request was admitted while this phase was pending.
+        if witness and witness["phase"] == "initializing":
+            state = witness
     if state and state["phase"] == "active":
         with open_module(runtime, state) as db:
             if explicit:
@@ -301,8 +307,13 @@ def activate(runtime, *, explicit):
         raise StoreError("missing personal UI marker; restore verified identity")
     with source_reader(runtime) as conn:
         initial = records(conn)
+    from packages.application.sku_management import SKU_MANAGEMENT_CONFIG_SCHEMA_VERSION
+    from packages.application.sku_inventory_balance import CONFIG_SCHEMA_VERSION
+    supported = {"sku_management": SKU_MANAGEMENT_CONFIG_SCHEMA_VERSION, "sku_inventory_balance": CONFIG_SCHEMA_VERSION}
     for row in initial:
         key = row["config_key"]
+        if key in supported and row["schema_version"] > supported[key]:
+            raise StoreError(f"unsupported {key} schema version {row['schema_version']} for user {row['user_key']}")
         if key in FIELDS and set(row["config"]) - {FIELDS[key], "table"}:
             raise StoreError("unsupported mixed document fields; inspect before migration")
     initial_hash = digest(initial)

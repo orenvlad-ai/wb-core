@@ -97,7 +97,18 @@ def _personal_for_save(payload, current, key):
         if key == 'sku_inventory_balance':
             known.add('preset')
         opaque = {name: value for name, value in prior.items() if name not in known}
-        personal['table'] = dict(opaque, **supplied)
+        table = dict(opaque, **supplied)
+        if key == 'sku_inventory_balance':
+            from packages.application.sku_inventory_balance import BALANCE_COLUMNS
+            nested_keys = {'filters': {'status', 'search'}, 'column_widths': set(BALANCE_COLUMNS)}
+        else:
+            from packages.application.sku_management import TABLE_COLUMN_KEYS, TABLE_FILTER_KEYS
+            nested_keys = {'filters': TABLE_FILTER_KEYS, 'column_widths': TABLE_COLUMN_KEYS}
+        for name, available in nested_keys.items():
+            if isinstance(prior.get(name), dict) and isinstance(table.get(name), dict):
+                unknown = {k: v for k, v in prior[name].items() if k not in available}
+                table[name] = {**unknown, **table[name]}
+        personal['table'] = table
     return personal
 
 

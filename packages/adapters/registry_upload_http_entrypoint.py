@@ -4558,7 +4558,7 @@ def _build_handler(
                     try:
                         # This initial calendar/catalog read must not migrate the
                         # cycle DB when an operator opens their personal view.
-                        context = (window_read_context(entrypoint.runtime.db_path)
+                        context = (window_read_context(entrypoint.runtime.db_path, store_registry=entrypoint.runtime.store_registry)
                                    if shell_format == "metadata_v2" and not include_source_status
                                    else nullcontext())
                         with context:

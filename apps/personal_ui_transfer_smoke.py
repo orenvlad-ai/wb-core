@@ -74,6 +74,30 @@ class Transfer(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT * FROM stand_pending").fetchone(), ("in-flight", "sent"))
             self.assertEqual(conn.execute(f"SELECT revision FROM {ui.TABLE} WHERE config_key='wb_warehouse_exclusions'").fetchone(), (3,))
 
+    def test_future_mixed_format_refused_before_pointer(self):
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f"UPDATE {ui.TABLE} SET schema_version=9 WHERE config_key='sku_management'")
+        with self.assertRaisesRegex(ui.StoreError, "unsupported sku_management schema version 9"):
+            self.activate()
+        self.assertFalse((self.root / ui.MARKER).exists())
+        self.assertFalse((self.root / ui.WITNESS).exists())
+
+    def test_first_witness_crash_before_pointer(self):
+        original = ui.atomic_json
+
+        def interrupt_first_pointer(path, state):
+            if path.name == ui.MARKER and state["phase"] == "initializing":
+                raise InterruptedError("first pointer")
+            original(path, state)
+
+        with patch.object(ui, "atomic_json", interrupt_first_pointer), self.assertRaises(InterruptedError):
+            self.activate()
+        witness = ui.marker(self.runtime, ui.WITNESS)
+        self.assertEqual(witness["phase"], "initializing")
+        self.assertIsNone(ui.marker(self.runtime))
+        self.assertEqual(self.activate()["id"], witness["id"])
+        self.assertEqual(self.load()["revision"], 4)
+
     def test_interrupted_activation_and_reverse_commit(self):
         original = ui.atomic_json
 

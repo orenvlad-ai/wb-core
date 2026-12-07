@@ -77,6 +77,14 @@ class MixedTests(unittest.TestCase):
     def module(self):
         return ui.open_module(self.runtime, ui.marker(self.runtime))
 
+    def test_older_table_fields_survive_known_filter_and_width_reset(self):
+        self.seed(self.payload(table={'filters': {'search': 'a', 'old_filter': 20},
+                                      'column_widths': {'product': 124, 'old_width': 139}}))
+        self.activate()
+        saved = self.save(self.payload(table={'filters': {}, 'column_widths': {}}), base=1)
+        self.assertEqual(saved['config']['table'],
+                         {'filters': {'old_filter': 20}, 'column_widths': {'old_width': 139}})
+
     def test_first_default_view_never_opens_operational_writer_and_export_has_defaults(self):
         for key in business.FIELDS:
             with patch.object(native, '_connect', side_effect=AssertionError('operational writer')):

@@ -127,16 +127,35 @@ def check_first_run_user_config() -> None:
             status, payload, _seconds = _get_json(
                 f"http://127.0.0.1:{config.port}", DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
             )
-            if status != HTTPStatus.OK or payload.get("status") != "missing" or not db_path.is_file():
+            if status != HTTPStatus.OK or payload.get("status") != "missing" or os.path.lexists(db_path):
                 raise AssertionError(f"first-run user config changed: {status} {payload}")
-            with sqlite3.connect(db_path) as conn:
-                conn.execute("DROP TABLE registry_upload_current_state")
-            damaged_before = _sha256(db_path)
-            status, _payload, _seconds = _get_json(
+            # Personal settings activate their own module without creating the
+            # operational store. Once active, reads do not depend on its schema.
+            with runtime_module._connect(db_path) as conn:
+                runtime_module._ensure_schema(conn)
+            conn.close()
+            healthy_before = _sha256(db_path)
+            status, payload, _seconds = _get_json(
                 f"http://127.0.0.1:{config.port}", DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
             )
-            if status != HTTPStatus.INTERNAL_SERVER_ERROR or _sha256(db_path) != damaged_before:
-                raise AssertionError("existing damaged store fell back to schema bootstrap")
+            if status != HTTPStatus.OK or payload.get("status") != "missing" or _sha256(db_path) != healthy_before:
+                raise AssertionError("active personal settings changed the healthy operational store")
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DROP TABLE registry_upload_current_state")
+            conn.close()
+            damaged_before = _sha256(db_path)
+            status, payload, _seconds = _get_json(
+                f"http://127.0.0.1:{config.port}", DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
+            )
+            if status != HTTPStatus.OK or payload.get("status") != "missing" or _sha256(db_path) != damaged_before:
+                raise AssertionError("active personal settings depended on or bootstrapped the damaged operational schema")
+            db_path.write_bytes(b"not a sqlite database")
+            corrupt_before = _sha256(db_path)
+            status, payload, _seconds = _get_json(
+                f"http://127.0.0.1:{config.port}", DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
+            )
+            if status != HTTPStatus.OK or payload.get("status") != "missing" or _sha256(db_path) != corrupt_before:
+                raise AssertionError("active personal settings depended on or changed corrupt operational bytes")
         finally:
             server.shutdown()
             server.server_close()
@@ -146,7 +165,7 @@ def check_first_run_user_config() -> None:
 def main() -> None:
     check_concurrent_delete_reader()
     check_first_run_user_config()
-    print("window_v3_control_http: DELETE reader and first-run parity ok")
+    print("window_v3_control_http: DELETE reader, first-run isolation and active module independence ok")
 
 
 if __name__ == "__main__":

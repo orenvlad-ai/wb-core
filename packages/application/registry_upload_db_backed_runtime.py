@@ -1341,9 +1341,11 @@ class RegistryUploadDbBackedRuntime:
         the potentially large persisted plan_json or its row matrix.
         """
         bundle_version = self.load_current_state().bundle_version
-        with sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only=ON")
+        from packages.application.web_vitrina_window_read_context import borrowed_operational_connection
+        borrowed = borrowed_operational_connection(self.db_path)
+        with (nullcontext(borrowed) if borrowed is not None else self.store_registry.session(
+            "operational", mode="ro", operation="default_ready_date_columns",
+        )) as conn:
             row = conn.execute(
                 """
                 SELECT json_extract(plan_json, '$.date_columns') AS dates_json
