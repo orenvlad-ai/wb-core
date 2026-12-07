@@ -1,6 +1,7 @@
 """Read the already bound historical buyer input without silently restating it."""
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 import json
 import hashlib
@@ -11,7 +12,7 @@ KEYS = ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub", "effective_nonwal
 
 
 def preserved_historical_projection(runtime: Any, business_date: str, requested_nm_ids: list[int]):
-    with sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True)) as connection:
         connection.execute("PRAGMA query_only=ON")
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "sheet_vitrina_v1_ready_snapshots" not in tables:
@@ -49,7 +50,7 @@ def preserved_historical_projection(runtime: Any, business_date: str, requested_
             binding = next(iter(bindings))
             if "wb_buyer_authenticated_projection_inputs" not in tables:
                 raise ValueError("historical buyer published frozen input missing")
-            with sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True) as connection:
+            with closing(sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True)) as connection:
                 connection.execute("PRAGMA query_only=ON")
                 frozen = connection.execute("SELECT payload_json FROM wb_buyer_authenticated_projection_inputs "
                     "WHERE business_date=? AND payload_digest=? LIMIT 1", (business_date, binding)).fetchone()
