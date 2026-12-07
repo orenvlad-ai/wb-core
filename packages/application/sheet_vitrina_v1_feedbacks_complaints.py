@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from apps.seller_portal_automation_guard import current_lock_status, busy_response_payload
 from packages.application import feedback_complaints_dispatch as dispatch
+from packages.application.feedback_complaints_readback import browser_wait_reason
 
 
 CONTRACT_NAME = "sheet_vitrina_v1_feedbacks_complaints"
@@ -250,13 +251,15 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
         journal: JsonFileFeedbacksComplaintJournal,
         dirname: str = DEFAULT_SYNC_JOB_DIRNAME,
         now_factory: Any | None = None,
+        recover_interrupted: bool = True,
     ) -> None:
         self.runtime_dir = runtime_dir
         self.path = runtime_dir / dirname / "jobs.json"
         self.journal = journal
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
         self._lock = dispatch.NativeFileLock(self.path)
-        self._mark_interrupted_active_jobs()
+        if recover_interrupted:
+            self._mark_interrupted_active_jobs()
 
     def start(
         self,
@@ -349,6 +352,8 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
                 current_job = self._find_job_unlocked(run_id) or {}
                 journal_record_count_before = _safe_int(current_job.get("journal_record_count_before"))
             report = dict(runner({**dict(payload), "run_id": run_id}))
+            if dispatch.isolated(self.runtime_dir) and report.get('errors'):
+                raise dispatch.ComplaintDeferred('complaint_status_readback_unavailable')
             after_count = len(self.journal.list_records())
             patch = _sync_job_patch_from_report(
                 report,
@@ -471,13 +476,15 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         journal: JsonFileFeedbacksComplaintJournal,
         dirname: str = DEFAULT_SUBMIT_JOB_DIRNAME,
         now_factory: Any | None = None,
+        recover_interrupted: bool = True,
     ) -> None:
         self.runtime_dir = runtime_dir
         self.path = runtime_dir / dirname / "jobs.json"
         self.journal = journal
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
         self._lock = dispatch.NativeFileLock(self.path)
-        self._mark_interrupted_active_jobs()
+        if recover_interrupted:
+            self._mark_interrupted_active_jobs()
 
     def start(
         self,
@@ -496,7 +503,7 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
             existing=self._request(store_payload,request_payload,normalized_requested_by)
             if existing is not None:
                 if dispatch.isolated(self.runtime_dir) and existing.get('status') in JOB_ACTIVE_STATUSES:
-                    dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(existing['run_id'], "manual", {**existing['request_payload'], "requested_by": existing['requested_by']})
+                    dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(existing['run_id'], "manual", {**existing['request_payload'], "requested_by": existing['requested_by']}, created_at=existing.get("created_at"))
                 return _public_submit_job(existing,already_running=False)
             if not dispatch.isolated(self.runtime_dir):
                 active = self._active_job(store_payload)
@@ -623,6 +630,8 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         )
         try:
             report = dict(runner({**dict(payload), "run_id": run_id}))
+            if dispatch.isolated(self.runtime_dir) and browser_wait_reason(report):
+                raise dispatch.ComplaintDeferred(browser_wait_reason(report))
             patch = _submit_job_patch_from_report(report)
         except dispatch.ComplaintDeferred as exc:
             self._update_job(run_id, {"status": "queued", "error": str(exc), "finished_at": ""})
@@ -802,10 +811,10 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
         dispatch.register(self.runtime_dir, "status", lambda identity, data: self.status_sync_jobs._run(identity,data,self._run_status_sync))
         for job in self.status_sync_jobs._read_payload_unlocked().get("jobs", []):
             if job.get("status") in JOB_ACTIVE_STATUSES:
-                dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(job["run_id"], "status", job.get("dispatch_payload") or {})
+                dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(job["run_id"], "status", job.get("dispatch_payload") or {}, created_at=job.get("created_at"))
         for job in self.submit_jobs._read_payload_unlocked().get("jobs", []):
             if job.get("status") in JOB_ACTIVE_STATUSES and job.get("request_payload"):
-                dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(job["run_id"], "manual", {**job["request_payload"], "requested_by": job["requested_by"]})
+                dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(job["run_id"], "manual", {**job["request_payload"], "requested_by": job["requested_by"]}, created_at=job.get("created_at"))
 
     def build_table(self) -> dict[str, Any]:
         rows = sorted(
@@ -865,6 +874,19 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
         return self.submit_jobs.get(run_id,actor=actor,account_id=account_id)
 
     def _run_status_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            result = self._run_status_sync_transport(payload)
+        except dispatch.ComplaintDeferred:
+            raise
+        except Exception as exc:
+            if dispatch.isolated(self.runtime_dir):
+                raise dispatch.ComplaintDeferred('complaint_status_readback_unavailable') from exc
+            raise
+        if dispatch.isolated(self.runtime_dir) and (result.get('errors') or browser_wait_reason(result)):
+            raise dispatch.ComplaintDeferred(browser_wait_reason(result) or 'complaint_status_readback_unavailable')
+        return result
+
+    def _run_status_sync_transport(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.status_sync_runner is not None:
             result = dict(self.status_sync_runner(payload))
             return result
@@ -872,7 +894,7 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
             from apps.seller_portal_feedbacks_complaints_status_sync import run_status_sync_for_runtime
         except Exception as exc:  # pragma: no cover - import fallback
             raise SheetVitrinaV1FeedbacksComplaintsError(f"status sync runner unavailable: {exc}") from exc
-        return dict(
+        result = dict(
             run_status_sync_for_runtime(
                 runtime_dir=self.runtime_dir,
                 max_complaint_rows=int(payload.get("max_complaint_rows") or 500),
@@ -881,8 +903,11 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
                 timeout_ms=max(5000, int(payload.get("timeout_ms") or 20000)),
                 output_dir=self.runtime_dir / DEFAULT_SYNC_REPORT_DIRNAME,
                 run_id=str(payload.get("run_id") or "").strip() or None,
+                exact_feedback_id=str(payload.get("exact_feedback_id") or ""),
+                expected_seller_id=str(payload.get("expected_seller_id") or ""),
             )
         )
+        return result
 
     def _run_submit_selected(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.submit_runner is not None:
@@ -1306,6 +1331,12 @@ def _run_guarded_submit_selected_for_runtime(
             },
         )
 
+    queue = dispatch.ComplaintDispatch(runtime_dir)
+    with queue.connect() as db:
+        own_effects = [dict(row) for row in db.execute('SELECT feedback_id FROM effects WHERE operation_id=?', (run_id,))]
+    reserved_ids = {row['feedback_id'] for row in own_effects}
+    if not reserved_ids.issubset(set(selected_ids)) or len(reserved_ids) > max_submit:
+        raise dispatch.ComplaintDeferred('complaint_accepted_send_budget_conflict')
     for feedback_id in selected_ids:
         if report["aggregate"]["submitted_count"] >= max_submit:
             break
@@ -1317,14 +1348,22 @@ def _run_guarded_submit_selected_for_runtime(
         if effect and effect['state'] != 'confirmed':
             # Recovery observes this feedback; neither a missing row nor a lost
             # readback authorizes a second external click.
+            request_id = run_id + "_reconcile_" + uuid4().hex
+            intent = json.loads(effect['evidence'])
+            seller_id = str(intent.get('seller_id') or '')
             try:
-                status_sync_runner({"run_id": run_id + "_reconcile", "record_statuses": "all", "max_complaint_rows": 500})
+                fresh_report = dict(status_sync_runner({"run_id": request_id,
+                    "record_statuses": "all", "max_complaint_rows": 500,
+                    "exact_feedback_id": feedback_id, "expected_seller_id": seller_id}))
             except Exception as exc:
                 raise dispatch.ComplaintDeferred('complaint_readback_unavailable:' + feedback_id) from exc
+            from packages.application.feedback_complaints_readback import exact_fresh_confirmation
+            proof = exact_fresh_confirmation(fresh_report, feedback_id=feedback_id,
+                seller_id=seller_id, request_id=request_id)
+            queue.confirm_effect(feedback_id, proof)
+            journal.update_status(feedback_id, status=proof['status'], status_sync_run_id=request_id,
+                last_error='', checked_at=proof['observed_at'])
             existing = journal.find_by_feedback_id(feedback_id)
-            if not existing or existing.get('complaint_status') not in {'waiting_response', 'satisfied', 'rejected'}:
-                raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + feedback_id)
-            queue.confirm_effect(feedback_id, existing)
             effect = queue.effect(feedback_id)
         if effect and effect['state'] == 'confirmed' and effect['operation_id'] == run_id:
             submitted_ids.append(feedback_id)
@@ -1361,6 +1400,10 @@ def _run_guarded_submit_selected_for_runtime(
                 report["aggregate"]["skipped_count"] += 1
                 publish()
                 continue
+        if feedback_id not in reserved_ids and len(reserved_ids) >= max_submit:
+            report['rows'].append({'feedback_id': feedback_id, 'status': 'skipped', 'skip_reason': 'original_operation_send_budget_consumed'})
+            report['aggregate']['skipped_count'] += 1
+            continue
         config = SubmitConfig(
             date_from=str(request_payload.get("date_from") or ""),
             date_to=str(request_payload.get("date_to") or ""),
@@ -1387,9 +1430,11 @@ def _run_guarded_submit_selected_for_runtime(
         )
         try:
             submit_report = dict(run_submit(config))
-            if any(item.get("code") == "seller_portal_automation_busy" for item in submit_report.get("errors", [])):
-                raise dispatch.ComplaintDeferred("seller_portal_automation_busy")
+            wait_reason = browser_wait_reason(submit_report)
+            if wait_reason and (dispatch.isolated(runtime_dir) or wait_reason == 'seller_portal_automation_busy'):
+                raise dispatch.ComplaintDeferred(wait_reason)
             effect_after = queue.effect(feedback_id)
+            if effect_after and effect_after['operation_id'] == run_id:reserved_ids.add(feedback_id)
             if effect_after and effect_after['state'] != 'confirmed':
                 raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + feedback_id)
             artifact_paths = write_report_artifacts(submit_report, output_root)
@@ -1400,6 +1445,8 @@ def _run_guarded_submit_selected_for_runtime(
             effect_after = queue.effect(feedback_id)
             if effect_after and effect_after['state'] != 'confirmed':
                 raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + feedback_id) from exc
+            if dispatch.isolated(runtime_dir):
+                raise dispatch.ComplaintDeferred('complaint_submit_transport_unavailable:' + feedback_id) from exc
             error = _safe_text(str(exc), 1000)
             row_result = {"feedback_id": feedback_id, "status": "error", "error": error}
             report["rows"].append(row_result)
@@ -1461,6 +1508,8 @@ def _run_guarded_submit_selected_for_runtime(
                     status="success",
                 )
             )
+        except dispatch.ComplaintDeferred:
+            raise
         except Exception as exc:  # pragma: no cover - live fallback
             report["status_sync"] = {"error": _safe_text(str(exc), 1000)}
             report["events"].append(

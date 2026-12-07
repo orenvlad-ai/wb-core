@@ -17,7 +17,7 @@ from apps.production_apply_launcher import execute as production_apply
 from packages.application.search_cluster_cleaner import KeywordCleaner
 from packages.application.search_cluster_cleaner_store import CleanerTransactionRolledBack,is_proven_local_contention
 from packages.application.storage_registry import StorageRegistryError
-from packages.contracts.search_cluster_cleaner import CleanerError, Principal, RETRYABLE_PREVIEW_CODES
+from packages.contracts.search_cluster_cleaner import CleanerError, Principal, RETRYABLE_PREVIEW_CODES, RESOURCE_WAIT_CODES
 
 
 ADAPTER_NAME='search_cluster_cleaner_manual_v1'
@@ -212,6 +212,20 @@ class ManualCleanerCoordinator:
                 return
             if job.get('authority_wait_reason'):
                 self._save(job_id,state='running',authority_wait_reason=None,error_code=None,error=None)
+        if self.cleaner.store.separated and not stage.endswith('_apply_claimed'):
+            from packages.application.search_cluster_cleaner_audit_transport import require_dispatch_capacity
+            try:require_dispatch_capacity(self.cleaner.store)
+            except CleanerError as exc:
+                if exc.code not in RESOURCE_WAIT_CODES:raise
+                if job.get('resource_wait_reason')!=exc.code:
+                    self._save(job_id,state='waiting',resource_wait_reason=exc.code,resource_wait_at=time.time(),error_code=exc.code,error=str(exc))
+                return
+            if job.get('resource_wait_reason'):
+                paused=max(0,time.time()-float(job.get('resource_wait_at') or time.time()))
+                update=dict(state='running',resource_wait_reason=None,resource_wait_at=None,error_code=None,error=None)
+                if job.get('batch_write_deadline_at'):update['batch_write_deadline_at']=float(job['batch_write_deadline_at'])+paused
+                self._save(job_id,**update)
+                job=self._job(job_id)
         if stage=='fetching':
             if float(job.get('next_readback_at') or 0)>time.time():return
             preview=self._launch('preview',scan_op,scan)
@@ -378,6 +392,11 @@ class ManualCleanerCoordinator:
                 return False
             preview_stage='fetching' if phase=='scan' else 'write_previewing'
         else:return False
+        if receipt.get('read_error') in RESOURCE_WAIT_CODES:
+            self._save(job_id,state='waiting',stage=preview_stage,can_recheck=False,readback_attempts=0,
+                       resource_wait_reason=receipt['read_error'],resource_wait_at=time.time(),
+                       next_readback_at=0,error_code=receipt['read_error'],error='Та же работа ожидает ресурс или действующее право')
+            return True
         if phase=='prepare' and job.get('batch_id'):
             self._save(job_id,state='failed',stage='finished',can_recheck=False,local_retry_phase='prepare',
                        error_code=receipt.get('read_error') or 'local_not_submitted_retry',

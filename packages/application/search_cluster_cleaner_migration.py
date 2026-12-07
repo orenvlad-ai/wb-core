@@ -112,7 +112,15 @@ def _copy_registry(source, target):
     )
     item_scope = f"SELECT change_item_id FROM change_registry_items WHERE operation_id IN({operation_scope})"
     fact_scope = f"SELECT fact_id FROM change_registry_fact_links WHERE change_item_id IN({item_scope})"
+    from packages.application.change_registry_search_cluster import (
+        PAYLOAD_TABLE,
+        CHUNKS_TABLE,
+    )
+
+    evidence_scope = f"SELECT evidence_digest FROM change_registry_search_cluster_readbacks WHERE change_item_id IN({item_scope})"
     queries = {
+        CHUNKS_TABLE: f"SELECT * FROM {CHUNKS_TABLE} WHERE evidence_digest IN({evidence_scope})",
+        PAYLOAD_TABLE: f"SELECT * FROM {PAYLOAD_TABLE} WHERE evidence_digest IN({evidence_scope})",
         "change_registry_operations": f"SELECT * FROM change_registry_operations WHERE source_surface='search_cluster_cleaner' AND operation_id IN({operation_scope})",
         "change_registry_search_cluster_queries": f"SELECT q.* FROM change_registry_search_cluster_queries q WHERE EXISTS(SELECT 1 FROM change_registry_items i WHERE i.change_item_id IN({item_scope}) AND i.seller_id=q.seller_id AND i.account_scope=q.account_scope AND i.advert_id=q.advert_id AND i.nm_id=q.nm_id AND i.query_hash=q.query_hash)",
         "change_registry_items": f"SELECT * FROM change_registry_items WHERE change_item_id IN({item_scope})",
@@ -122,6 +130,10 @@ def _copy_registry(source, target):
         "change_registry_attempt_events": f"SELECT * FROM change_registry_attempt_events WHERE change_item_id IN({item_scope})",
     }
     for table, query in queries.items():
+        if not source.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone():
+            continue
         _transfer_rows(source.execute(query), target, table)
 
 
@@ -164,12 +176,16 @@ def _seed_history(c):
         )
         outbox._append(c, "prepare", args)
         rows = c.execute(
-            """SELECT DISTINCT r.observed_at,r.evidence_json FROM change_registry_search_cluster_readbacks r
+            """SELECT DISTINCT r.observed_at,r.evidence_json,r.evidence_digest FROM change_registry_search_cluster_readbacks r
             JOIN change_registry_items i USING(change_item_id) WHERE i.operation_id=? ORDER BY r.observed_at""",
             (op["operation_id"],),
         ).fetchall()
         for row in rows:
-            evidence = json.loads(row["evidence_json"])
+            from packages.application.change_registry_search_cluster import (
+                resolve_evidence,
+            )
+
+            evidence = resolve_evidence(c, row["evidence_json"], row["evidence_digest"])
             if op["state"] == "rejected":
                 outbox._append(
                     c,
@@ -224,6 +240,11 @@ def _exclusive(store):
 
 
 def shadow_import(store, guard=None, *, evidence):
+    marker = store.registry.runtime_dir / "cleaner_storage_transition.json"
+    if marker.exists() and json.loads(marker.read_text()).get("pending"):
+        raise CleanerError(
+            "storage_transition_pending", "Сначала завершите исходное переключение", 423
+        )
     if store.separated:
         raise CleanerError("already_separated", "Чистка уже отделена", 409)
     if not evidence.strip():
@@ -233,11 +254,11 @@ def shadow_import(store, guard=None, *, evidence):
     destination = store.registry.runtime_dir / (
         "cleaner-shadow-" + uuid.uuid4().hex + ".sqlite3"
     )
-    required = source_path.stat().st_size * 3 + 16 * 1024 * 1024
-    if shutil.disk_usage(destination.parent).free < required:
-        raise CleanerError(
-            "migration_disk_budget", "Недостаточно места для копии и возврата", 423
-        )
+    from packages.application.search_cluster_cleaner_storage_budget import (
+        require_headroom,
+    )
+
+    budget = require_headroom(store, migration=True)
     source = _connect(source_path, ro=True)
     target = _connect(destination)
     try:
@@ -264,6 +285,7 @@ def shadow_import(store, guard=None, *, evidence):
         path=destination.name,
         source=str(source_path),
         receiver_generation=receiver,
+        storage_budget=budget,
         evidence=evidence,
         **inventory,
     )
@@ -271,178 +293,408 @@ def shadow_import(store, guard=None, *, evidence):
     return receipt
 
 
-def cutover(store, guard, *, evidence, expected_shadow_digest):
-    if not evidence.strip():
-        raise ValueError("evidence required")
-    with guard._lock():
-        state = guard._load()
-        guard._previous_stopped(state)
-        from packages.application.search_cluster_cleaner_admission import (
-            process_identity,
+def _transition_paths(store, guard):
+    return (
+        store.registry.runtime_dir / "cleaner_storage_transition.json",
+        guard.directory / "cleaner-storage-transition.json",
+    )
+
+
+def _transition(store, guard):
+    _, journal = _transition_paths(store, guard)
+    return json.loads(journal.read_text()) if journal.exists() else None
+
+
+def _completed(store, guard, kind, expected=None):
+    previous = _transition(store, guard)
+    if not previous or previous["kind"] != kind:
+        return None
+    if expected and previous["digest"] != expected:
+        if previous["phase"] != "done":
+            raise CleanerError(
+                "transition_identity_conflict", "Уже принято другое переключение", 409
+            )
+        return None
+    if previous["phase"] == "done" and store.manifest_path.exists():
+        manifest = json.loads(store.manifest_path.read_text())
+        if manifest.get("transition_id") == previous["id"]:
+            marker, _ = _transition_paths(store, guard)
+            _save(marker, dict(pending=False, transition_id=previous["id"]))
+            return previous["result"]
+    return None
+
+
+def _freeze(store, guard, value, hook):
+    marker, journal = _transition_paths(store, guard)
+    if marker.exists():
+        old = json.loads(marker.read_text())
+        if old.get("pending") and old.get("transition_id") != value["id"]:
+            raise CleanerError(
+                "transition_identity_conflict",
+                "Незавершённое переключение имеет другой ID",
+                409,
+            )
+    _save(marker, dict(pending=True, transition_id=value["id"]))
+    hook("after_freeze", value)
+    _save(journal, value)
+    hook("after_intent", value)
+
+
+def _finish(store, guard, state, value, manifest, hook):
+    marker, journal = _transition_paths(store, guard)
+    guard._save(state)
+    hook("after_guard", value)
+    _save(store.manifest_path, manifest)
+    hook("after_manifest", value)
+    value = dict(value, phase="done", result=manifest)
+    _save(journal, value)
+    hook("after_done", value)
+    _save(marker, dict(pending=False, transition_id=value["id"]))
+    hook("after_unfreeze", value)
+    return manifest
+
+
+def _verify_seals(state, connection):
+    for operation, seal in state["seals"].items():
+        row = connection.execute(
+            "SELECT account,target,candidate_digest,dispatch_count FROM cleaner_write_operations WHERE operation_id=?",
+            (operation,),
+        ).fetchone()
+        if not row or tuple(row) != (
+            state["account"],
+            seal["target"],
+            seal["digest"],
+            1,
+        ):
+            raise CleanerError(
+                "restore_journal_gap", "Копия потеряла исходный принятый допуск", 409
+            )
+
+
+def _stopped_legacy(store, guard):
+    from packages.application.search_cluster_cleaner_admission import process_identity
+
+    health_path = guard.directory / "self-service-worker-health.json"
+    if not health_path.exists():
+        return
+    health = json.loads(health_path.read_text())
+    identity = process_identity(health.get("pid")) if health.get("pid") else None
+    recorded = health.get("identity") or health.get("process_identity")
+    if identity and (not recorded or recorded == identity):
+        raise CleanerError(
+            "legacy_worker_alive", "Сначала остановите прежнюю службу чистки", 409
+        )
+    supervisor = health.get("supervisor_identity")
+    if supervisor and process_identity(supervisor.get("pid")) == supervisor:
+        from packages.application.search_cluster_cleaner_lifecycle import (
+            parent_released,
         )
 
-        health_path = guard.directory / "self-service-worker-health.json"
-        if health_path.exists():
-            health = json.loads(health_path.read_text())
-            identity = (
-                process_identity(health.get("pid")) if health.get("pid") else None
+        if not parent_released(store.registry.runtime_dir, supervisor):
+            raise CleanerError(
+                "legacy_supervisor_alive",
+                "Прежний supervisor ещё владеет исполнителем",
+                409,
             )
-            recorded_identity = health.get("identity") or health.get("process_identity")
-            if identity and (not recorded_identity or recorded_identity == identity):
+
+
+def cutover(store, guard, *, evidence, expected_shadow_digest, hook=None):
+    if not evidence.strip():
+        raise ValueError("evidence required")
+    hook = hook or (lambda stage, transition: None)
+    with guard._lock(), _exclusive(store):
+        completed = _completed(store, guard, "cutover", expected_shadow_digest)
+        if completed:
+            return completed
+        state = guard._load()
+        guard._previous_stopped(state)
+        _stopped_legacy(store, guard)
+        previous = _transition(store, guard)
+        if previous and previous["phase"] != "done":
+            if (
+                previous["kind"] != "cutover"
+                or previous["digest"] != expected_shadow_digest
+            ):
                 raise CleanerError(
-                    "legacy_worker_alive",
-                    "Сначала остановите прежнюю службу чистки",
+                    "transition_identity_conflict",
+                    "Нужно продолжить исходный переход",
                     409,
                 )
-            supervisor = health.get("supervisor_identity")
-            if supervisor and process_identity(supervisor.get("pid")) == supervisor:
-                from packages.application.search_cluster_cleaner_lifecycle import (
-                    parent_released,
-                )
-
-                if not parent_released(store.registry.runtime_dir, supervisor):
-                    raise CleanerError(
-                        "legacy_supervisor_alive",
-                        "Прежний supervisor ещё может возобновить исполнителя",
-                        409,
-                    )
-        state.update(hold=True, reason="cleaner_cutover")
-        state.pop("manual_capability", None)
-        guard._save(state)
-        with _exclusive(store):
+            value = previous
+        else:
             if store.separated:
                 raise CleanerError("already_separated", "Чистка уже отделена", 409)
             receipt = json.loads(
                 (store.registry.runtime_dir / "cleaner_shadow_receipt.json").read_text()
             )
-            source = _connect(store.path, ro=True)
             destination = (store.registry.runtime_dir / receipt["path"]).resolve()
             if not destination.is_relative_to(store.registry.runtime_dir):
                 raise ValueError("invalid shadow path")
-            target = _connect(destination, ro=True)
-            try:
-                current = _inventory(source)
-                if (
-                    current["digest"] != expected_shadow_digest
-                    or receipt["digest"] != expected_shadow_digest
-                    or _inventory(target) != current
-                ):
-                    raise CleanerError(
-                        "shadow_stale",
-                        "Повторите теневой импорт: исходные задания изменились",
-                        409,
-                    )
-                guard._reconcile(state, source)
-                # Explicitly compare seals without store.path (which switches below).
-                for operation, seal in state["seals"].items():
-                    row = target.execute(
-                        "SELECT target,candidate_digest,dispatch_count FROM cleaner_write_operations WHERE operation_id=?",
-                        (operation,),
-                    ).fetchone()
-                    if not row or tuple(row) != (seal["target"], seal["digest"], 1):
-                        raise CleanerError(
-                            "restore_journal_gap",
-                            "Теневая копия потеряла принятый допуск",
-                            409,
-                        )
-            finally:
-                source.close()
-                target.close()
-            state.update(
-                storage_path=str(destination),
-                hold=True,
-                reason="cleaner_cutover_verified",
-                owner=None,
-                evidence=evidence,
-            )
-            guard._save(state)  # old path fenced before new path is exposed
-            manifest = dict(
-                version=1,
-                state="cutover",
-                path=destination.name,
+            value = dict(
+                kind="cutover",
+                phase="intent",
+                source=str(store.path),
+                destination=str(destination),
                 digest=expected_shadow_digest,
                 evidence=evidence,
-                admission_dir=str(guard.directory),
+                receipt=receipt,
             )
-            _save(store.manifest_path, manifest)
-            return manifest
+            value["id"] = digest(
+                {k: value[k] for k in ("kind", "source", "destination", "digest")}
+            )
+        source_path = Path(value["source"])
+        destination = Path(value["destination"])
+        source = _connect(source_path, ro=True)
+        target = _connect(destination, ro=True)
+        try:
+            current = _inventory(source)
+            if (
+                current["digest"] != expected_shadow_digest
+                or value["receipt"]["digest"] != expected_shadow_digest
+                or _inventory(target) != current
+            ):
+                raise CleanerError(
+                    "shadow_stale", "Исходный состав отличается от теневой копии", 409
+                )
+            if state.get("storage_path", str(source_path)) not in {
+                str(source_path),
+                str(destination),
+            }:
+                raise CleanerError(
+                    "external_hold", "Иной владелец внешнего допуска", 409
+                )
+            _verify_seals(state, source)
+            _verify_seals(state, target)
+            receiver = source.execute(
+                "SELECT generation FROM cleaner_audit_receiver"
+            ).fetchone()
+            sender = target.execute(
+                "SELECT receiver_generation FROM cleaner_audit_source"
+            ).fetchone()
+            if not receiver or not sender or receiver[0] != sender[0]:
+                raise CleanerError(
+                    "audit_generation_mismatch", "Поколения копий требуют сверки", 409
+                )
+        finally:
+            source.close()
+            target.close()
+        from packages.application.search_cluster_cleaner_storage_budget import (
+            require_headroom,
+        )
+
+        value["storage_budget"] = require_headroom(store, migration=True)
+        _freeze(store, guard, value, hook)
+        state.update(
+            storage_path=str(destination),
+            hold=True,
+            reason="cleaner_cutover_verified",
+            owner=None,
+            evidence=value["evidence"],
+        )
+        state.pop("manual_capability", None)
+        manifest = dict(
+            version=1,
+            state="cutover",
+            path=destination.name,
+            digest=value["digest"],
+            evidence=value["evidence"],
+            admission_dir=str(guard.directory),
+            transition_id=value["id"],
+        )
+        return _finish(store, guard, state, value, manifest, hook)
 
 
-def rollback(store, guard, *, evidence):
-    if not store.separated:
-        raise CleanerError("not_separated", "Нет отдельного владельца", 409)
+def _inline_restore_bytes(connection):
+    from packages.application.change_registry_search_cluster import (
+        EVIDENCE_TABLE,
+        PAYLOAD_TABLE,
+    )
+
+    return connection.execute(f"""SELECT coalesce(sum(max(0,p.byte_count-length(CAST(r.evidence_json AS BLOB)))),0)
+        FROM {EVIDENCE_TABLE} r JOIN {PAYLOAD_TABLE} p USING(evidence_digest)
+        WHERE json_extract(r.evidence_json,'$.cleaner_evidence_ref') IS NOT NULL""").fetchone()[
+        0
+    ]
+
+
+def _restore_legacy_evidence(connection):
+    """Governed rollback only: restore raw JSON for the pre-split binary.
+
+    Normal operation never duplicates these payloads. The separate source and
+    immutable chunks remain retained, and the full rebuild commits with state.
+    """
+    from collections import OrderedDict
+    from packages.application.change_registry_search_cluster import (
+        EVIDENCE_TABLE,
+        resolve_evidence,
+    )
+
+    if not connection.execute(
+        f"SELECT 1 FROM {EVIDENCE_TABLE} WHERE json_extract(evidence_json,'$.cleaner_evidence_ref') IS NOT NULL LIMIT 1"
+    ).fetchone():
+        return
+    objects = list(
+        connection.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN('trigger','index') AND sql IS NOT NULL",
+            (EVIDENCE_TABLE,),
+        )
+    )
+    ddl = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (EVIDENCE_TABLE,)
+    ).fetchone()[0]
+    temporary = EVIDENCE_TABLE + "_legacy_restore"
+    connection.execute(ddl.replace(EVIDENCE_TABLE, temporary, 1))
+    cache = OrderedDict()
+    for row in connection.execute(
+        f"SELECT * FROM {EVIDENCE_TABLE} ORDER BY evidence_digest,evidence_id"
+    ):
+        record = dict(row)
+        encoded = record["evidence_json"]
+        if "cleaner_evidence_ref" in encoded:
+            key = (record["evidence_digest"], encoded)
+            if key not in cache:
+                cache[key] = canonical(
+                    resolve_evidence(connection, encoded, record["evidence_digest"])
+                )
+                if len(cache) > 4:
+                    cache.popitem(last=False)
+            record["evidence_json"] = cache[key]
+        names = ",".join(record)
+        marks = ",".join("?" for _ in record)
+        connection.execute(
+            f"INSERT INTO {temporary}({names}) VALUES({marks})", tuple(record.values())
+        )
+    connection.execute(f"DROP TABLE {EVIDENCE_TABLE}")
+    connection.execute(f"ALTER TABLE {temporary} RENAME TO {EVIDENCE_TABLE}")
+    for row in objects:
+        connection.execute(row[0])
+
+
+def rollback(store, guard, *, evidence, hook=None):
     if not evidence.strip():
         raise ValueError("evidence required")
-    guard.hold(reason="cleaner_rollback")
-    with guard._lock():
+    hook = hook or (lambda stage, transition: None)
+    with guard._lock(), _exclusive(store):
+        completed = _completed(store, guard, "rollback")
+        if completed:
+            return completed
         state = guard._load()
         guard._previous_stopped(state)
-        with _exclusive(store):
-            # The same routing pin freezes intake, readback, and delivery peers
-            # until drain + state copy + owner switch are all complete.
-            for _ in range(10000):
-                result = deliver_audit(store)
-                if result["pending"] == 0:
-                    break
-            else:
-                raise CleanerError("audit_backlog", "Журнал не догнал чистку", 409)
+        previous = _transition(store, guard)
+        if previous and previous["phase"] != "done":
+            if previous["kind"] != "rollback":
+                raise CleanerError(
+                    "transition_identity_conflict",
+                    "Сначала завершите исходный cutover",
+                    409,
+                )
+            value = previous
+        else:
+            if not store.separated:
+                raise CleanerError("not_separated", "Нет отдельного владельца", 409)
             source = _connect(store.path, ro=True)
-            destination = store.registry.resolve("operational")
-            target = _connect(destination)
             try:
                 inventory = _inventory(source)
-                target.execute("PRAGMA foreign_keys=OFF")
-                target.execute("BEGIN IMMEDIATE")
-                _copy_cleaner(source, target, replace=True)
-                if _inventory(target) != inventory:
-                    raise RuntimeError("rollback inventory mismatch")
-                # External marker newer than a restored local copy must stop here.
-                for operation, seal in state["seals"].items():
-                    row = target.execute(
-                        "SELECT target,candidate_digest,dispatch_count FROM cleaner_write_operations WHERE operation_id=?",
-                        (operation,),
-                    ).fetchone()
-                    if not row or tuple(row) != (seal["target"], seal["digest"], 1):
-                        raise CleanerError(
-                            "restore_journal_gap",
-                            "Возврат потерял принятый допуск",
-                            409,
-                        )
-                pending_ids = [
-                    row[0]
-                    for row in target.execute(
-                        "SELECT operation_id FROM cleaner_write_operations WHERE dispatch_count=1 "
-                        "AND state NOT IN ('confirmed','rejected') ORDER BY operation_id"
-                    )
-                ]
-                uncertain = len(pending_ids)
-                target.commit()
-            except BaseException:
-                target.rollback()
-                raise
             finally:
                 source.close()
-                target.close()
-            state.update(
-                rollback_reconcile_ids=pending_ids,
-                storage_path=str(destination),
-                hold=True,
-                reason="rollback_readback_required"
-                if uncertain
-                else "rollback_verified",
-                owner=None,
-                evidence=evidence,
-            )
-            state.pop("manual_capability", None)
-            guard._save(state)
-            manifest = dict(
-                version=1,
-                state="rollback",
-                path=str(destination.relative_to(store.registry.runtime_dir)),
+            value = dict(
+                kind="rollback",
+                phase="intent",
+                source=str(store.path),
+                destination=str(store.registry.resolve("operational")),
                 digest=inventory["digest"],
                 evidence=evidence,
-                unresolved_operations=uncertain,
-                admission_dir=str(guard.directory),
             )
-            _save(store.manifest_path, manifest)
-            return manifest
+            value["id"] = digest(
+                {k: value[k] for k in ("kind", "source", "destination", "digest")}
+            )
+        source_path = Path(value["source"])
+        destination = Path(value["destination"])
+        if state.get("storage_path") not in {str(source_path), str(destination)}:
+            raise CleanerError("external_hold", "Иной владелец внешнего допуска", 409)
+        source = _connect(source_path, ro=True)
+        try:
+            inventory = _inventory(source)
+            if inventory["digest"] != value["digest"]:
+                raise CleanerError(
+                    "transition_identity_conflict", "Исходная копия изменилась", 409
+                )
+            _verify_seals(state, source)
+        finally:
+            source.close()
+        from packages.application.search_cluster_cleaner_storage_budget import (
+            require_headroom,
+        )
+
+        with store.registry.session(
+            "operational", mode="ro", operation="rollback_evidence_budget"
+        ) as c:
+            expansion = _inline_restore_bytes(c)
+        value["storage_budget"] = require_headroom(
+            store, migration=True, incoming_bytes=expansion
+        )
+        value["inline_evidence_growth_bytes"] = expansion
+        _freeze(store, guard, value, hook)
+        state.update(hold=True, reason="cleaner_rollback")
+        state.pop("manual_capability", None)
+        guard._save(state)
+        # A retry can already route to legacy. The immutable transition identifies
+        # the retained source, so receiver restore can still replay the same IDs.
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+
+        class RetainedSource(CleanerStore):
+            @property
+            def path(self):
+                return source_path
+
+        retained = RetainedSource(store.registry)
+        for _ in range(10000):
+            result = deliver_audit(retained)
+            if result["pending"] == 0:
+                break
+        else:
+            raise CleanerError("audit_backlog", "Журнал не догнал чистку", 409)
+        hook("after_drain", value)
+        source = _connect(source_path, ro=True)
+        target = _connect(destination)
+        try:
+            target.execute("PRAGMA foreign_keys=OFF")
+            target.execute("BEGIN IMMEDIATE")
+            _copy_cleaner(source, target, replace=True)
+            _restore_legacy_evidence(target)
+            if _inventory(target) != inventory:
+                raise RuntimeError("rollback inventory mismatch")
+            _verify_seals(state, target)
+            pending_ids = [
+                r[0]
+                for r in target.execute(
+                    "SELECT operation_id FROM cleaner_write_operations WHERE dispatch_count=1 AND state NOT IN('confirmed','rejected') ORDER BY operation_id"
+                )
+            ]
+            target.commit()
+        except BaseException:
+            target.rollback()
+            raise
+        finally:
+            source.close()
+            target.close()
+        hook("after_copy", value)
+        state.update(
+            rollback_reconcile_ids=pending_ids,
+            storage_path=str(destination),
+            hold=True,
+            reason="rollback_readback_required" if pending_ids else "rollback_verified",
+            owner=None,
+            evidence=value["evidence"],
+        )
+        manifest = dict(
+            version=1,
+            state="rollback",
+            path=str(destination.relative_to(store.registry.runtime_dir)),
+            digest=inventory["digest"],
+            evidence=value["evidence"],
+            unresolved_operations=len(pending_ids),
+            admission_dir=str(guard.directory),
+            transition_id=value["id"],
+        )
+        return _finish(store, guard, state, value, manifest, hook)

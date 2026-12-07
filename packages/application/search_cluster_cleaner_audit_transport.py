@@ -23,14 +23,21 @@ from packages.contracts.search_cluster_cleaner import (
 
 MAX_BATCH = 16
 MAX_PENDING = 10000
-MAX_EVENT_BYTES = 8 * 1024 * 1024
+MAX_EVENT_BYTES = 64 * 1024 * 1024
+TRANSACTION_BUDGET_MS = 250
 MAX_ITEMS = 2000
 
 OUTBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cleaner_audit_normalized_evidence(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+INSERT OR IGNORE INTO cleaner_audit_normalized_evidence VALUES(1);
+CREATE TABLE IF NOT EXISTS cleaner_audit_delivery_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),reason TEXT NOT NULL);
+INSERT OR IGNORE INTO cleaner_audit_delivery_state VALUES(1,'');
 CREATE TABLE IF NOT EXISTS cleaner_audit_source(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), stream_id TEXT NOT NULL,
  receiver_generation TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0,
  hold_reason TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS cleaner_audit_reservations(
+ operation_id TEXT PRIMARY KEY,reserved_bytes INTEGER NOT NULL,released INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS cleaner_audit_outbox(
  sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL,
  kind TEXT NOT NULL CHECK(kind IN('prepare','confirm','reject')), payload TEXT NOT NULL,
@@ -56,6 +63,9 @@ def initialize_audit_receiver(registry):
     ) as c:
         ensure_change_registry_schema(c)
         c.executescript(INBOX_SCHEMA)
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS cleaner_audit_fact_link_item ON change_registry_fact_links(change_item_id,fact_id)"
+        )
         c.execute(
             "INSERT OR IGNORE INTO cleaner_audit_receiver VALUES(1,?)",
             (uuid.uuid4().hex,),
@@ -86,6 +96,9 @@ def _ids(c, operation):
 class CleanerAuditOutbox:
     """Drop-in transaction seam; no extra connection inside an operation."""
 
+    def __init__(self, store=None):
+        self.store = store
+
     def _append(self, c, kind, args):
         meta = c.execute(
             "SELECT * FROM cleaner_audit_source WHERE singleton=1"
@@ -99,7 +112,9 @@ class CleanerAuditOutbox:
                 "SELECT count(*) FROM cleaner_audit_outbox WHERE sequence>?",
                 (meta["acknowledged"],),
             ).fetchone()[0]
-            if meta["hold_reason"] or pending >= MAX_PENDING:
+            if (
+                meta["hold_reason"] and meta["hold_reason"] != "audit_storage_wait"
+            ) or pending >= MAX_PENDING:
                 raise CleanerError(
                     "audit_backpressure", "Новые отправки ожидают сверки журнала", 423
                 )
@@ -112,6 +127,20 @@ class CleanerAuditOutbox:
                 "audit_event_limit", "Событие превышает бюджет журнала", 423
             )
         encoded = canonical(payload)
+        if kind == "prepare" and self.store:
+            from packages.application.search_cluster_cleaner_storage_budget import (
+                require_headroom,
+            )
+
+            budget = require_headroom(
+                self.store,
+                incoming_bytes=len(encoded.encode()),
+                item_count=len(payload["item_ids"]),
+            )
+            c.execute(
+                "INSERT INTO cleaner_audit_reservations(operation_id,reserved_bytes) VALUES(?,?)",
+                (args["operation_id"], budget["incoming_growth_bytes"]),
+            )
         c.execute(
             "INSERT INTO cleaner_audit_outbox(operation_id,kind,payload,fingerprint,created_at) VALUES(?,?,?,?,?)",
             (
@@ -311,6 +340,10 @@ def audit_status(store):
         return dict(mode="legacy", pending=0, acknowledged=0)
     with store.read() as c:
         meta = dict(c.execute("SELECT * FROM cleaner_audit_source").fetchone())
+        delivery = c.execute(
+            "SELECT reason FROM cleaner_audit_delivery_state WHERE singleton=1"
+        ).fetchone()
+        meta["delivery_wait_reason"] = delivery[0] if delivery else ""
         pending = c.execute(
             "SELECT count(*),min(created_at) FROM cleaner_audit_outbox WHERE sequence>?",
             (meta["acknowledged"],),
@@ -378,14 +411,41 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
             events = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT * FROM cleaner_audit_outbox WHERE sequence>? ORDER BY sequence LIMIT ?",
+                    "SELECT sequence FROM cleaner_audit_outbox WHERE sequence>? ORDER BY sequence LIMIT ?",
                     (cursor, min(MAX_BATCH, max(1, int(limit)))),
                 )
             ]
         began = time.monotonic()
-        for event in events:
+        transaction_ms = []
+        from packages.application.search_cluster_cleaner_audit_stage import (
+            materialize,
+            publish,
+            stage_payloads,
+        )
+
+        for header in events:
             if delivered and (time.monotonic() - began) * 1000 >= budget_ms:
                 break
+            with store.read() as c:
+                event = dict(
+                    c.execute(
+                        "SELECT * FROM cleaner_audit_outbox WHERE sequence=?",
+                        (header["sequence"],),
+                    ).fetchone()
+                )
+            stage_path, payload = materialize(store, meta, event)
+            hook("after_stage", event)
+            staged = stage_payloads(store, stage_path, meta, event, hook=hook)
+            transaction_ms.extend(staged["transaction_ms"])
+            if not staged["complete"]:
+                return dict(
+                    delivered=delivered,
+                    acknowledged=cursor,
+                    pending=maximum - cursor,
+                    staged_chunks=staged["staged_chunks"],
+                    pending_chunks=staged["pending_chunks"],
+                    transaction_ms=transaction_ms,
+                )
             with store.registry.session(
                 "operational",
                 mode="rw",
@@ -393,7 +453,12 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                 timeout_ms=50,
                 isolation_level=None,
             ) as c:
-                deadline = time.monotonic() + min(250, max(1, budget_ms)) / 1000
+                c.execute(
+                    "ATTACH DATABASE ? AS cleaner_stage",
+                    (stage_path.as_uri() + "?mode=ro",),
+                )
+                transaction_started = time.monotonic()
+                deadline = transaction_started + TRANSACTION_BUDGET_MS / 1000
                 c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
                 try:
                     # This background consumer yields its turn after one short
@@ -401,14 +466,12 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                     # full interactive retry interval before checking its budget.
                     sqlite3.Connection.execute(c, "PRAGMA busy_timeout=50")
                     sqlite3.Connection.execute(c, "BEGIN IMMEDIATE")
-                    accept_event(
-                        c,
-                        stream_id=meta["stream_id"],
-                        receiver_generation=meta["receiver_generation"],
-                        event=event,
-                    )
+                    publish(c, meta=meta, event=event, payload=payload)
                     hook("before_receiver_commit", event)
                     c.commit()
+                    transaction_ms.append(
+                        (time.monotonic() - transaction_started) * 1000
+                    )
                 except BaseException:
                     c.set_progress_handler(None, 0)
                     c.rollback()
@@ -423,12 +486,37 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                 "UPDATE cleaner_audit_source SET acknowledged=?,hold_reason='' WHERE singleton=1",
                 (cursor,),
             )
-        return dict(delivered=delivered, acknowledged=cursor, pending=maximum - cursor)
+            c.execute(
+                "UPDATE cleaner_audit_delivery_state SET reason='' WHERE singleton=1"
+            )
+            c.execute(
+                "UPDATE cleaner_audit_reservations SET released=1 WHERE operation_id IN (SELECT operation_id FROM cleaner_audit_outbox GROUP BY operation_id HAVING max(sequence)<=?) AND operation_id IN (SELECT operation_id FROM cleaner_write_operations WHERE state IN('confirmed','rejected'))",
+                (cursor,),
+            )
+        # Canonical immutable events remain; disposable materializations can be rebuilt.
+        directory = store.registry.runtime_dir / "cleaner-audit-staging"
+        for path in directory.glob(meta["stream_id"] + ".*.sqlite3"):
+            if int(path.name.split(".")[1]) <= cursor:
+                path.unlink(missing_ok=True)
+        return dict(
+            delivered=delivered,
+            acknowledged=cursor,
+            pending=maximum - cursor,
+            transaction_ms=transaction_ms,
+        )
     except CleanerError as exc:
         with store.transaction(timeout_ms=50) as c:
             c.execute(
                 "UPDATE cleaner_audit_source SET hold_reason=? WHERE singleton=1",
                 (exc.code,),
+            )
+        raise
+    except sqlite3.Error:
+        # Ordinary warehouse contention/time slicing is delivery lag only.
+        # It cannot revoke an otherwise current right to submit a new operation.
+        with store.transaction(timeout_ms=50) as c:
+            c.execute(
+                "UPDATE cleaner_audit_delivery_state SET reason='audit_storage_wait' WHERE singleton=1"
             )
         raise
 
@@ -471,7 +559,7 @@ class CleanerRegistryRouter:
                             "Поколение общего журнала не подтверждено",
                             409,
                         ) from exc
-                return getattr(CleanerAuditOutbox(), name)(c, **kwargs)
+                return getattr(CleanerAuditOutbox(self.store), name)(c, **kwargs)
             from packages.application.change_registry import ChangeRegistryRepository
 
             return getattr(
@@ -479,3 +567,26 @@ class CleanerRegistryRouter:
             )(c, **kwargs)
 
         return call
+
+
+def require_dispatch_capacity(store):
+    """Early wait gate; final local transaction repeats exact capacity admission."""
+    if not store.separated:
+        return
+    with store.read() as c:
+        meta = c.execute("SELECT * FROM cleaner_audit_source").fetchone()
+        pending = c.execute(
+            "SELECT count(*) FROM cleaner_audit_outbox WHERE sequence>?",
+            (meta["acknowledged"],),
+        ).fetchone()[0]
+    if (
+        meta["hold_reason"] and meta["hold_reason"] != "audit_storage_wait"
+    ) or pending >= MAX_PENDING:
+        raise CleanerError(
+            "audit_backpressure", "Отправка ожидает свободного журнала", 423
+        )
+    from packages.application.search_cluster_cleaner_storage_budget import (
+        require_headroom,
+    )
+
+    require_headroom(store)

@@ -2741,15 +2741,21 @@ class RegistryUploadHttpEntrypoint:
                 for item in payload.get("schedules", []) if isinstance(item, Mapping)
             ], "schedule_policy": payload.get("schedule_policy", {})}
         jobs = self.operator_jobs.maintenance_live_jobs()
-        jobs.extend({"operation": "feedback_complaints", "job_id": str(run.get("run_id") or "")}
-                    for run in feedback.get("recent_runs", [])
-                    if str(run.get("status") or "") in ACTIVE_RUN_STATUSES)
+        from packages.application.feedback_complaints_dispatch import ComplaintDispatch
+        active_complaints = [str(run.get("run_id") or "") for run in feedback.get("recent_runs", [])
+                             if str(run.get("status") or "") in ACTIVE_RUN_STATUSES]
+        queue = ComplaintDispatch(self.runtime.runtime_dir)
+        retained = queue.retained_job_ids(active_complaints)
+        jobs.extend({"operation": "feedback_complaints", "job_id": job_id}
+                    for job_id in active_complaints if job_id not in retained)
         spp = self.spp_tester_block.status({}, reconcile=False)
         for store in (self.feedbacks_complaints_block.status_sync_jobs, self.feedbacks_complaints_block.submit_jobs):
             with store._lock:
                 active = store._active_job(store._read_payload_unlocked())
             if active:
-                jobs.append({"operation": "feedback_manual", "job_id": str(active.get("run_id") or "")})
+                job_id = str(active.get("run_id") or "")
+                if job_id not in queue.retained_job_ids([job_id]):
+                    jobs.append({"operation": "feedback_manual", "job_id": job_id})
         spp_job = spp.get("active_job") or spp.get("job") or {}
         if isinstance(spp_job, Mapping) and spp_job.get("status") in SPP_TEST_ACTIVE_STATUSES:
             jobs.append({"operation": "spp", "job_id": str(spp_job.get("job_id") or "")})

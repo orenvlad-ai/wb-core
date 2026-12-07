@@ -170,7 +170,9 @@ class ServiceChecks(unittest.TestCase):
             )
 
     def test_authenticated_http_proxy_to_separate_queue_and_loopback_wb(self):
-        import copy
+        from packages.application.secondary_service_entrypoints import (
+            cleaner_service_entrypoint,
+        )
         from dataclasses import replace
         from apps.search_cluster_cleaner_web_fixture import running_fixture
         from apps.search_cluster_cleaner_separation_smoke import split
@@ -182,7 +184,7 @@ class ServiceChecks(unittest.TestCase):
 
         with running_fixture() as httpf, fixture() as f:
             split(f)
-            service_entrypoint = copy.copy(httpf.entrypoint)
+            service_entrypoint = cleaner_service_entrypoint(httpf.runtime_dir)
             service_entrypoint.cleaner_web = CleanerWeb(
                 f.app, generation="g1", origin=httpf.base_url
             )
@@ -192,12 +194,23 @@ class ServiceChecks(unittest.TestCase):
                 port=0,
                 runtime_dir=httpf.runtime_dir,
             )
-            server = build_registry_upload_http_server(
+            factory = build_registry_upload_http_server(
                 config, entrypoint=service_entrypoint
             )
-            server.RequestHandlerClass.log_message = lambda *args: None
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
+            factory.RequestHandlerClass.log_message = lambda *args: None
+            with (
+                patch.object(live, "_cleaner_contour_configured", return_value=True),
+                patch.object(live, "CleanerWorkerSupervisor") as supervisor,
+            ):
+                supervisor.return_value.status.return_value = "idle"
+                supervisor.return_value.alive.return_value = True
+                server, thread, _ = live.start_cleaner_contour(
+                    factory,
+                    service_entrypoint,
+                    httpf.runtime_dir,
+                    service_owner=True,
+                    port=0,
+                )
             httpf.entrypoint.cleaner_web = SimpleNamespace(
                 service_address=server.server_address
             )
@@ -222,10 +235,43 @@ class ServiceChecks(unittest.TestCase):
                     403,
                 )
                 self.assertEqual(len(f.fake.writes), 1)
+                reader_result = httpf.request("/summary", opener=httpf.login("reader"))
+                self.assertEqual(reader_result[0], 200, reader_result)
+                self.assertEqual(
+                    httpf.request("/summary", opener=httpf.login("noads"))[0], 403
+                )
+                self.assertEqual(
+                    httpf.request(
+                        "/runs",
+                        dict(request_id="bad-csrf"),
+                        headers={"X-WB-Keyword-Cleaner-CSRF": None},
+                    )[0],
+                    403,
+                )
+                # Every verb is bounded at the dedicated listener, before
+                # inherited primary handlers can access foreign subsystems.
+                import urllib.request
+                import urllib.error
+
+                for method in ("GET", "POST", "PATCH", "DELETE"):
+                    request = urllib.request.Request(
+                        "http://127.0.0.1:"
+                        + str(server.server_port)
+                        + "/v1/settings/users/foreign",
+                        data=b"{}" if method != "GET" else None,
+                        method=method,
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        httpf.owner.open(request)
+                    self.assertEqual(denied.exception.code, 404)
+                server.service_actions()
+                self.assertIsNone(getattr(server, "_maintenance_cycle_wakeup", None))
+                self.assertEqual(len(f.fake.writes), 1)
             finally:
                 server.shutdown()
                 server.server_close()
                 thread.join()
+                factory.server_close()
 
     def test_http_proxy_preserves_command_and_never_retries_lost_response(self):
         from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -352,6 +398,47 @@ class ServiceChecks(unittest.TestCase):
             with self.assertRaises(CleanerError):
                 with authority.permit(f.guard._load(), "11:101", actor="owner"):
                     pass
+
+    def test_restored_runtime_cannot_bypass_external_transition(self):
+        from apps.search_cluster_cleaner_separation_smoke import Crash
+        from packages.application.search_cluster_cleaner_migration import (
+            cutover,
+            shadow_import,
+        )
+
+        with fixture() as f:
+            shadow = shadow_import(f.store, f.guard, evidence="fixture transition")
+
+            def stop_after_intent(stage, _transition):
+                if stage == "after_intent":
+                    raise Crash()
+
+            with self.assertRaises(Crash):
+                cutover(
+                    f.store,
+                    f.guard,
+                    evidence="fixture transition",
+                    expected_shadow_digest=shadow["digest"],
+                    hook=stop_after_intent,
+                )
+            # Restore the runtime to before the freeze while retaining the
+            # separately durable admission directory, as in a business restore.
+            (f.store.registry.runtime_dir / "cleaner_storage_transition.json").unlink()
+            with self.assertRaises(CleanerError) as caught:
+                f.guard.activate(
+                    account=f.account, generation="g1", evidence="fixture restore"
+                )
+            self.assertEqual(caught.exception.code, "storage_transition_pending")
+            cutover(
+                f.store,
+                f.guard,
+                evidence="fixture transition",
+                expected_shadow_digest=shadow["digest"],
+            )
+            f.guard.activate(
+                account=f.account, generation="g1", evidence="fixture reconciled"
+            )
+            self.assertFalse(f.fake.writes)
 
     def test_separated_receipts_read_new_owner_not_frozen_copy(self):
         from apps.search_cluster_cleaner_separation_smoke import split

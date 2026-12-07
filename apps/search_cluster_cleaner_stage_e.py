@@ -610,7 +610,9 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
         guard=AdmissionGuard(admission_dir.resolve(),service.store)
         if guard.recover_unsubmitted_manual_run(cleaner=service,generation=generation,
                 production_operation_id=operation_id,run_id=request['run_id']):
-            return dict(operation_id=operation_id,state='not_submitted')
+            with service.store.read() as c:
+                wait=c.execute("SELECT json_extract(facts,'$.reason') FROM cleaner_events WHERE account=? AND run_id=? AND kind='resource_wait' ORDER BY sequence DESC LIMIT 1",(service.key,request['run_id'])).fetchone()
+            return dict(operation_id=operation_id,state='not_submitted',**({'read_error':wait[0]} if wait else {}))
     except CleanerError:
         pass
     with service.store.read() as c:

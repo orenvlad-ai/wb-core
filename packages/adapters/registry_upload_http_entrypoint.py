@@ -10846,7 +10846,8 @@ def _load_login_payload(handler: BaseHTTPRequestHandler) -> dict[str, str]:
 
 def _handler_runtime_entrypoint(handler: BaseHTTPRequestHandler) -> RegistryUploadHttpEntrypoint | None:
     candidate = getattr(handler, "runtime_entrypoint", None)
-    return candidate if isinstance(candidate, RegistryUploadHttpEntrypoint) else None
+    from packages.application.secondary_service_entrypoints import RuntimeUserReadEntrypoint
+    return candidate if isinstance(candidate, (RegistryUploadHttpEntrypoint, RuntimeUserReadEntrypoint)) else None
 
 
 def _match_web_auth_principal(

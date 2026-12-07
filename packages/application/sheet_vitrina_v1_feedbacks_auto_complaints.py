@@ -76,13 +76,14 @@ class SheetVitrinaV1FeedbacksAutoComplaintsError(RuntimeError):
 
 
 class JsonFileFeedbacksAutoComplaintsStore:
-    def __init__(self, runtime_dir: Path, *, now_factory: Callable[[], datetime] | None = None) -> None:
+    def __init__(self, runtime_dir: Path, *, now_factory: Callable[[], datetime] | None = None, recover_interrupted: bool = True) -> None:
         self.runtime_dir = runtime_dir
         self.path = runtime_dir.resolve() / DEFAULT_STATE_FILENAME
         self.report_root = runtime_dir.resolve() / DEFAULT_REPORT_DIRNAME
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
         self._lock = operator_schedules.NativePromptLock(self.path)
-        self._mark_interrupted_runs()
+        if recover_interrupted:
+            self._mark_interrupted_runs()
 
     def read(self) -> dict[str, Any]:
         # Writers replace atomically; a current GET needs no file lock creation.
@@ -357,7 +358,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 if not schedule:
                     schedule = next((item for item in self.store.read()["schedules"] if item["id"] == run.get("schedule_id")), None)
                 if schedule:
-                    dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(run["run_id"], "automatic", dict(schedule))
+                    dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(run["run_id"], "automatic", dict(schedule), created_at=run.get("created_at"))
 
     def build_schedules(self) -> dict[str, Any]:
         payload = self.store.read()
@@ -484,13 +485,21 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 "checked_at": _iso_datetime(now),
             }
         started: list[dict[str, Any]] = []
-        schedule, due_at = due[0]
-        started_run = self._start_run(schedule, trigger_source="scheduled", due_at=due_at, async_run=async_run)
-        started.append(_public_run(_reconcile_run_with_journal(started_run, self._journal_by_feedback_id())))
+        candidates = due if dispatch.isolated(self.runtime_dir) else due[:1]
+        queue_full = False
+        for schedule, due_at in candidates:
+            try:
+                started_run = self._start_run(schedule, trigger_source="scheduled", due_at=due_at, async_run=async_run)
+            except ValueError as exc:
+                if str(exc) != 'complaint_queue_capacity_exceeded':raise
+                queue_full = True
+                break
+            started.append(_public_run(_reconcile_run_with_journal(started_run, self._journal_by_feedback_id())))
         return {
             "contract_name": TICK_CONTRACT_NAME,
             "contract_version": CONTRACT_VERSION,
-            "status": "started",
+            "status": "queue_full" if queue_full else "started",
+            "reason": "complaint_queue_capacity_exceeded" if queue_full else "",
             "started_runs": started,
             "due_count": len(due),
         }
@@ -518,7 +527,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 if prior:
                     if dispatch.isolated(self.runtime_dir) and prior.get('status') in ACTIVE_RUN_STATUSES:
                         prior_schedule=(prior.get(operator_runs.META) or {}).get('schedule') or prior.get('dispatch_schedule')
-                        dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(prior['run_id'], "automatic", dict(prior_schedule))
+                        dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(prior['run_id'], "automatic", dict(prior_schedule), created_at=prior.get("created_at"))
                     return prior
                 if operator_schedules.revision(source)!=operator_command['request']['expected_source_revision']:
                     raise operator_runs.NotSaved('complaint_run_source_revision_stale')
@@ -623,6 +632,9 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             self.store.update_run(run_id, {"status": "queued", "blocker_reason": "seller_portal_automation_busy", "finished_at": ""})
             raise
         except SellerPortalAutomationBusy as exc:
+            if dispatch.isolated(self.runtime_dir):
+                self.store.update_run(run_id, {"status":"queued", "finished_at":"", "blocker_reason":"seller_portal_automation_busy"})
+                raise dispatch.ComplaintDeferred('seller_portal_automation_busy') from exc
             return self.store.update_run(
                 run_id,
                 _finish_patch(
@@ -636,6 +648,9 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             )
         except Exception as exc:
             code = "seller_portal_session_invalid" if "storage_state" in str(exc) or "Seller Portal" in str(exc) else "error"
+            if dispatch.isolated(self.runtime_dir) and code == 'seller_portal_session_invalid':
+                self.store.update_run(run_id, {"status":"queued", "finished_at":"", "blocker_reason":code})
+                raise dispatch.ComplaintDeferred(code) from exc
             return self.store.update_run(
                 run_id,
                 _finish_patch(
@@ -658,184 +673,203 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         storage_state_path: str,
     ) -> dict[str, Any]:
         queue = dispatch.ComplaintDispatch(self.runtime_dir)
-        with queue.connect() as db:
-            unresolved = [dict(row) for row in db.execute("SELECT * FROM effects WHERE state!='confirmed' AND operation_id=?", (run_id + "_submit",))]
-        if unresolved:
+        selection = queue.selection(run_id + "_submit") if dispatch.isolated(self.runtime_dir) else None
+        if selection is None:
+            if dispatch.isolated(self.runtime_dir):
+                with queue.connect() as db:
+                    has_effects = db.execute("SELECT 1 FROM effects WHERE operation_id=? LIMIT 1", (run_id + "_submit",)).fetchone()
+                if has_effects:
+                    raise dispatch.ComplaintDeferred('complaint_selection_missing_after_send')
+            window_fetch_from = _parse_iso_required(str(run.get("window_fetch_from") or ""))
+            window_to = _parse_iso_required(str(run.get("window_to") or ""))
+            date_from = window_fetch_from.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
+            date_to = window_to.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
             try:
-                self.complaints_block._run_status_sync({"run_id": run_id + "_reconcile", "record_statuses": "all", "max_complaint_rows": 500})
+                feedbacks_payload = self.feedbacks_block.build(
+                    date_from=date_from,
+                    date_to=date_to,
+                    stars=[1, 2],
+                    is_answered="all",
+                )
             except Exception as exc:
-                raise dispatch.ComplaintDeferred('complaint_readback_unavailable') from exc
-            for effect in unresolved:
-                record = self.complaints_block.journal.find_by_feedback_id(effect['feedback_id'])
-                if not record or record.get('complaint_status') not in {'waiting_response', 'satisfied', 'rejected'}:
-                    raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + effect['feedback_id'])
-                queue.confirm_effect(effect['feedback_id'], record)
-        window_fetch_from = _parse_iso_required(str(run.get("window_fetch_from") or ""))
-        window_to = _parse_iso_required(str(run.get("window_to") or ""))
-        date_from = window_fetch_from.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
-        date_to = window_to.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
-        try:
-            feedbacks_payload = self.feedbacks_block.build(
-                date_from=date_from,
-                date_to=date_to,
-                stars=[1, 2],
-                is_answered="all",
-            )
-        except Exception as exc:
-            return self.store.update_run(
-                run_id,
-                _finish_patch(
-                    "window_fetch_failed",
-                    now_factory=self.now_factory,
-                    blocker_reason="window_fetch_failed",
-                    sanitized_error_message=_safe_text(str(exc), 1000),
-                    reason_counts={"window_fetch_failed": 1},
-                    events=[_event("window_fetch_failed", str(exc), status="error")],
-                ),
-            )
-        loaded_rows = feedbacks_payload.get("rows") if isinstance(feedbacks_payload.get("rows"), list) else []
-        rows = [row for row in loaded_rows if isinstance(row, Mapping) and _row_in_window(row, window_fetch_from, window_to)]
-        low_rating_rows = [row for row in rows if _safe_int(row.get("product_valuation")) in {1, 2}]
-        if not rows:
-            return self.store.update_run(
-                run_id,
-                _finish_patch(
-                    "no_new_feedbacks",
-                    now_factory=self.now_factory,
-                    loaded_feedbacks_count=0,
-                    low_rating_feedbacks_count=0,
-                    events=[_event("no_new_feedbacks", "No feedbacks in computed window", status="success")],
-                ),
-            )
-        if not low_rating_rows:
-            return self.store.update_run(
-                run_id,
-                _finish_patch(
-                    "no_low_rating_feedbacks",
-                    now_factory=self.now_factory,
-                    loaded_feedbacks_count=len(rows),
-                    low_rating_feedbacks_count=0,
-                    events=[_event("no_low_rating_feedbacks", "No 1-2 star feedbacks in computed window", status="success")],
-                ),
-            )
-        try:
-            ai_results = self._analyze_rows(low_rating_rows)
-        except Exception as exc:
-            return self.store.update_run(
-                run_id,
-                _finish_patch(
-                    "ai_parser_failed",
-                    now_factory=self.now_factory,
-                    loaded_feedbacks_count=len(rows),
-                    low_rating_feedbacks_count=len(low_rating_rows),
-                    blocker_reason="ai_parser_failed",
-                    sanitized_error_message=_safe_text(str(exc), 1000),
-                    reason_counts={"ai_parser_failed": 1},
-                    events=[_event("ai_parser_failed", str(exc), status="error")],
-                ),
-            )
-        ai_by_id = {str(item.get("feedback_id") or ""): item for item in ai_results}
-        candidate_ids = [
-            str(row.get("feedback_id") or "")
-            for row in low_rating_rows
-            if _is_ai_candidate(ai_by_id.get(str(row.get("feedback_id") or "")) or {})
-        ]
-        reason_counts: Counter[str] = Counter()
-        attempts: list[dict[str, Any]] = []
-        journal_by_id = {
-            str(record.get("feedback_id") or "").strip(): record
-            for record in self.complaints_block.journal.list_records()
-            if isinstance(record, Mapping) and str(record.get("feedback_id") or "").strip()
-        }
-        prior_non_retryable_ids = self.store.non_retryable_attempt_feedback_ids()
-        prior_retryable_ids = self.store.retryable_attempt_feedback_ids()
-        diagnostic_events: list[dict[str, Any]] = []
-        selected_ids: list[str] = []
-        retry_errors_for_selected = False
-        unconfirmed_existing_count = 0
-        for feedback_id in candidate_ids:
-            if not feedback_id:
-                continue
-            journal_record = journal_by_id.get(feedback_id)
-            if journal_record is not None:
-                existing = _classify_journal_record(journal_record)
-                if existing["terminal_confirmed"]:
-                    attempts.append(
-                        _attempt(
-                            run_id,
-                            feedback_id,
-                            action=str(existing["action"]),
-                            reason=str(existing["reason"]),
-                            ai=ai_by_id.get(feedback_id),
-                            complaint_journal_ref=str(existing["complaint_journal_ref"]),
-                            evidence_refs=list(existing["evidence_refs"]),
-                        )
-                    )
-                    diagnostic_events.append(
-                        _event(
-                            "candidate_already_confirmed",
-                            f"Already confirmed feedback_id={feedback_id} reason={existing['reason']}",
-                            status="skipped",
-                        )
-                    )
+                return self.store.update_run(
+                    run_id,
+                    _finish_patch(
+                        "window_fetch_failed",
+                        now_factory=self.now_factory,
+                        blocker_reason="window_fetch_failed",
+                        sanitized_error_message=_safe_text(str(exc), 1000),
+                        reason_counts={"window_fetch_failed": 1},
+                        events=[_event("window_fetch_failed", str(exc), status="error")],
+                    ),
+                )
+            loaded_rows = feedbacks_payload.get("rows") if isinstance(feedbacks_payload.get("rows"), list) else []
+            rows = [row for row in loaded_rows if isinstance(row, Mapping) and _row_in_window(row, window_fetch_from, window_to)]
+            low_rating_rows = [row for row in rows if _safe_int(row.get("product_valuation")) in {1, 2}]
+            if not rows:
+                return self.store.update_run(
+                    run_id,
+                    _finish_patch(
+                        "no_new_feedbacks",
+                        now_factory=self.now_factory,
+                        loaded_feedbacks_count=0,
+                        low_rating_feedbacks_count=0,
+                        events=[_event("no_new_feedbacks", "No feedbacks in computed window", status="success")],
+                    ),
+                )
+            if not low_rating_rows:
+                return self.store.update_run(
+                    run_id,
+                    _finish_patch(
+                        "no_low_rating_feedbacks",
+                        now_factory=self.now_factory,
+                        loaded_feedbacks_count=len(rows),
+                        low_rating_feedbacks_count=0,
+                        events=[_event("no_low_rating_feedbacks", "No 1-2 star feedbacks in computed window", status="success")],
+                    ),
+                )
+            try:
+                ai_results = self._analyze_rows(low_rating_rows)
+            except Exception as exc:
+                return self.store.update_run(
+                    run_id,
+                    _finish_patch(
+                        "ai_parser_failed",
+                        now_factory=self.now_factory,
+                        loaded_feedbacks_count=len(rows),
+                        low_rating_feedbacks_count=len(low_rating_rows),
+                        blocker_reason="ai_parser_failed",
+                        sanitized_error_message=_safe_text(str(exc), 1000),
+                        reason_counts={"ai_parser_failed": 1},
+                        events=[_event("ai_parser_failed", str(exc), status="error")],
+                    ),
+                )
+            ai_by_id = {str(item.get("feedback_id") or ""): item for item in ai_results}
+            candidate_ids = [
+                str(row.get("feedback_id") or "")
+                for row in low_rating_rows
+                if _is_ai_candidate(ai_by_id.get(str(row.get("feedback_id") or "")) or {})
+            ]
+            reason_counts: Counter[str] = Counter()
+            attempts: list[dict[str, Any]] = []
+            journal_by_id = {
+                str(record.get("feedback_id") or "").strip(): record
+                for record in self.complaints_block.journal.list_records()
+                if isinstance(record, Mapping) and str(record.get("feedback_id") or "").strip()
+            }
+            prior_non_retryable_ids = self.store.non_retryable_attempt_feedback_ids()
+            prior_retryable_ids = self.store.retryable_attempt_feedback_ids()
+            diagnostic_events: list[dict[str, Any]] = []
+            selected_ids: list[str] = []
+            retry_errors_for_selected = False
+            unconfirmed_existing_count = 0
+            for feedback_id in candidate_ids:
+                if not feedback_id:
                     continue
-                if existing["retryable"]:
-                    retry_errors_for_selected = True
-                    diagnostic_events.append(
-                        _event(
-                            "candidate_retry",
-                            f"Retrying feedback_id={feedback_id} after non-terminal journal status={existing['journal_status']}",
-                            status="running",
+                journal_record = journal_by_id.get(feedback_id)
+                if journal_record is not None:
+                    existing = _classify_journal_record(journal_record)
+                    if existing["terminal_confirmed"]:
+                        attempts.append(
+                            _attempt(
+                                run_id,
+                                feedback_id,
+                                action=str(existing["action"]),
+                                reason=str(existing["reason"]),
+                                ai=ai_by_id.get(feedback_id),
+                                complaint_journal_ref=str(existing["complaint_journal_ref"]),
+                                evidence_refs=list(existing["evidence_refs"]),
+                            )
                         )
-                    )
-                else:
-                    unconfirmed_existing_count += 1
-                    attempts.append(
-                        _attempt(
-                            run_id,
-                            feedback_id,
-                            action=str(existing["action"]),
-                            reason=str(existing["reason"]),
-                            ai=ai_by_id.get(feedback_id),
-                            complaint_journal_ref=str(existing["complaint_journal_ref"]),
-                            evidence_refs=list(existing["evidence_refs"]),
+                        diagnostic_events.append(
+                            _event(
+                                "candidate_already_confirmed",
+                                f"Already confirmed feedback_id={feedback_id} reason={existing['reason']}",
+                                status="skipped",
+                            )
                         )
-                    )
-                    diagnostic_events.append(
-                        _event(
-                            "candidate_requires_confirmation_probe",
-                            f"Skipped feedback_id={feedback_id} reason={existing['reason']}",
-                            status="error",
+                        continue
+                    if existing["retryable"]:
+                        retry_errors_for_selected = True
+                        diagnostic_events.append(
+                            _event(
+                                "candidate_retry",
+                                f"Retrying feedback_id={feedback_id} after non-terminal journal status={existing['journal_status']}",
+                                status="running",
+                            )
                         )
-                    )
+                    else:
+                        unconfirmed_existing_count += 1
+                        attempts.append(
+                            _attempt(
+                                run_id,
+                                feedback_id,
+                                action=str(existing["action"]),
+                                reason=str(existing["reason"]),
+                                ai=ai_by_id.get(feedback_id),
+                                complaint_journal_ref=str(existing["complaint_journal_ref"]),
+                                evidence_refs=list(existing["evidence_refs"]),
+                            )
+                        )
+                        diagnostic_events.append(
+                            _event(
+                                "candidate_requires_confirmation_probe",
+                                f"Skipped feedback_id={feedback_id} reason={existing['reason']}",
+                                status="error",
+                            )
+                        )
+                        continue
+                if feedback_id in prior_non_retryable_ids:
+                    attempts.append(_attempt(run_id, feedback_id, action="already_confirmed_in_prior_run", reason="already_confirmed_in_prior_run", ai=ai_by_id.get(feedback_id)))
+                    diagnostic_events.append(_event("candidate_already_confirmed", f"Skipped feedback_id={feedback_id} reason=already_confirmed_in_prior_run", status="skipped"))
                     continue
-            if feedback_id in prior_non_retryable_ids:
-                attempts.append(_attempt(run_id, feedback_id, action="already_confirmed_in_prior_run", reason="already_confirmed_in_prior_run", ai=ai_by_id.get(feedback_id)))
-                diagnostic_events.append(_event("candidate_already_confirmed", f"Skipped feedback_id={feedback_id} reason=already_confirmed_in_prior_run", status="skipped"))
-                continue
-            if feedback_id in prior_retryable_ids:
-                diagnostic_events.append(_event("candidate_retry", f"Retrying feedback_id={feedback_id} after retryable prior attempt", status="running"))
-            if len(selected_ids) >= hard_cap or len(selected_ids) >= SUBMIT_JOB_MAX_SELECTED_IDS:
-                attempts.append(_attempt(run_id, feedback_id, action="skipped_due_to_hard_cap", reason="skipped_due_to_hard_cap", ai=ai_by_id.get(feedback_id)))
-                diagnostic_events.append(_event("candidate_skipped", f"Skipped feedback_id={feedback_id} reason=skipped_due_to_hard_cap", status="skipped"))
-                continue
-            selected_ids.append(feedback_id)
-            diagnostic_events.append(_event("candidate_selected", f"Selected feedback_id={feedback_id} for guarded submit", status="running"))
-        if not candidate_ids:
-            return self.store.update_run(
-                run_id,
-                _finish_patch(
-                    "no_ai_candidates",
-                    now_factory=self.now_factory,
-                    loaded_feedbacks_count=len(rows),
-                    low_rating_feedbacks_count=len(low_rating_rows),
-                    ai_candidates_count=0,
-                    attempts=attempts,
-                    reason_counts=dict(reason_counts),
-                    events=[_event("no_ai_candidates", "AI returned no yes/review candidates", status="success")],
-                    session={"storage_state_path": storage_state_path, "route_specific_checks": "deferred_to_guarded_submit_if_candidates"},
-                ),
-            )
+                if feedback_id in prior_retryable_ids:
+                    diagnostic_events.append(_event("candidate_retry", f"Retrying feedback_id={feedback_id} after retryable prior attempt", status="running"))
+                if len(selected_ids) >= hard_cap or len(selected_ids) >= SUBMIT_JOB_MAX_SELECTED_IDS:
+                    attempts.append(_attempt(run_id, feedback_id, action="skipped_due_to_hard_cap", reason="skipped_due_to_hard_cap", ai=ai_by_id.get(feedback_id)))
+                    diagnostic_events.append(_event("candidate_skipped", f"Skipped feedback_id={feedback_id} reason=skipped_due_to_hard_cap", status="skipped"))
+                    continue
+                selected_ids.append(feedback_id)
+                diagnostic_events.append(_event("candidate_selected", f"Selected feedback_id={feedback_id} for guarded submit", status="running"))
+            if not candidate_ids:
+                return self.store.update_run(
+                    run_id,
+                    _finish_patch(
+                        "no_ai_candidates",
+                        now_factory=self.now_factory,
+                        loaded_feedbacks_count=len(rows),
+                        low_rating_feedbacks_count=len(low_rating_rows),
+                        ai_candidates_count=0,
+                        attempts=attempts,
+                        reason_counts=dict(reason_counts),
+                        events=[_event("no_ai_candidates", "AI returned no yes/review candidates", status="success")],
+                        session={"storage_state_path": storage_state_path, "route_specific_checks": "deferred_to_guarded_submit_if_candidates"},
+                    ),
+                )
+            if dispatch.isolated(self.runtime_dir):
+                selection = queue.freeze_selection(run_id + "_submit", {
+                    "selected_ids": selected_ids, "hard_cap": hard_cap,
+                    "date_from": date_from, "date_to": date_to,
+                    "loaded_count": len(rows), "low_rating_count": len(low_rating_rows),
+                    "candidate_count": len(candidate_ids),
+                    "ai_by_id": {identity: ai_by_id[identity] for identity in selected_ids},
+                    "attempts": attempts, "diagnostic_events": diagnostic_events,
+                    "retry_errors_for_selected": retry_errors_for_selected,
+                    "unconfirmed_existing_count": unconfirmed_existing_count,
+                })
+        else:
+            # No new source fetch or AI analysis can broaden an accepted run.
+            selected_ids = list(selection['selected_ids'])
+            hard_cap = selection['hard_cap']
+            date_from, date_to = selection['date_from'], selection['date_to']
+            rows, low_rating_rows = range(selection['loaded_count']), range(selection['low_rating_count'])
+            candidate_ids = range(selection['candidate_count'])
+            ai_by_id = dict(selection['ai_by_id'])
+            attempts = list(selection['attempts'])
+            diagnostic_events = list(selection['diagnostic_events'])
+            retry_errors_for_selected = selection['retry_errors_for_selected']
+            unconfirmed_existing_count = selection['unconfirmed_existing_count']
+            reason_counts = Counter()
         pre_submit_attempt_count = len(attempts)
         submit_report: dict[str, Any] = {}
         if selected_ids:
@@ -853,6 +887,9 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     "requested_by": "auto_complaints",
                 }
             )
+            from packages.application.feedback_complaints_readback import browser_wait_reason
+            if dispatch.isolated(self.runtime_dir) and browser_wait_reason(submit_report):
+                raise dispatch.ComplaintDeferred(browser_wait_reason(submit_report))
             attempts.extend(_attempts_from_submit_report(run_id, submit_report, ai_by_id=ai_by_id))
         submitted_count = _safe_int(((submit_report.get("aggregate") or {}) if isinstance(submit_report.get("aggregate"), Mapping) else {}).get("submitted_count"))
         pre_submit_attempts = attempts[:pre_submit_attempt_count]
@@ -933,14 +970,23 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
 
     def _due_schedules(self, now: datetime) -> list[tuple[dict[str, Any], datetime]]:
         due: list[tuple[dict[str, Any], datetime]] = []
+        isolated_owner = dispatch.isolated(self.runtime_dir)
         active = self.store.active_run()
-        if active is not None:
+        if active is not None and not isolated_owner:
             return []
-        for schedule in self.store.read().get("schedules", []):
+        source = self.store.read()
+        accepted_pairs = {(str(run.get('schedule_id') or ''), str(run.get('due_at') or ''))
+            for run in source.get('runs', [])}
+        for schedule in source.get("schedules", []):
             if not bool(schedule.get("enabled")):
                 continue
             latest_due = _latest_due_at(schedule, now)
             if latest_due is None:
+                continue
+            if isolated_owner and (
+                (str(schedule.get('id') or ''), _iso_datetime(latest_due)) in accepted_pairs
+                or str(schedule.get('last_due_at') or '') == _iso_datetime(latest_due)
+            ):
                 continue
             due_cutoff = _parse_iso(str(schedule.get("enabled_since_at") or schedule.get("created_at") or ""))
             if due_cutoff is not None and latest_due < due_cutoff:

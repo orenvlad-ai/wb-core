@@ -597,13 +597,20 @@
     },
     "feedbacks_complaints_isolation": {
       "patterns": [
-        "packages/application/feedback_complaints_dispatch.py",
+        "packages/application/feedback_complaints_*.py",
+        "packages/application/secondary_service_entrypoints.py",
+        "apps/secondary_services_startup_smoke.py",
         "packages/application/sheet_vitrina_v1_feedbacks*complaints.py",
         "apps/seller_portal_automation_guard.py",
         "apps/seller_portal_feedbacks_complaint*.py",
         "apps/feedbacks_complaints*.py"
       ],
-      "commands": [["python3", "apps/feedbacks_complaints_isolation_smoke.py"]],
+      "commands": [
+        ["python3", "apps/feedbacks_complaints_isolation_smoke.py"],
+        ["python3", "apps/feedbacks_complaints_maintenance_smoke.py"],
+        ["python3", "apps/secondary_services_startup_smoke.py"],
+        ["python3", "apps/feedbacks_complaints_recovery_identity_smoke.py"]
+      ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "search_cluster_cleaner": {
@@ -634,6 +641,8 @@
         ],
         ["python3", "apps/search_cluster_cleaner_write_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_separation_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_audit_resume_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_capacity_resume_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_service_smoke.py"],
         ["python3", "apps/cleaner_warehouse_cycle_acceptance.py", "cleaner_tx", "--split"],
         ["python3", "apps/search_cluster_cleaner_unknown_minus_smoke.py"],

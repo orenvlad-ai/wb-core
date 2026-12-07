@@ -181,11 +181,12 @@ def fixture(runtime, base):
         ):
             with urlopen(base + "/status", timeout=2) as response:
                 ids = json.load(response)
-            for identity in ids:
-                block_holder[0].journal.update_status(
-                    identity, status="waiting_response"
-                )
-        return {"aggregate": {}, "errors": []}
+        from datetime import datetime, timezone
+        return {"aggregate": {}, "errors": [], "run_id": payload["run_id"],
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "readback_contract": "seller_feedback_exact_v1",
+            "session": {"ok": True, "live_supplier_context": {"current_supplier_id": "fixture"}},
+            "my_complaints": {"success": True, "pending": {"rows": [{"feedback_id": identity} for identity in ids]}, "answered": {"rows": []}}}
 
     block = SheetVitrinaV1FeedbacksComplaintsBlock(
         runtime_dir=runtime, status_sync_runner=readback

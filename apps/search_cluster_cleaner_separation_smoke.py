@@ -398,7 +398,8 @@ class SeparationTests(unittest.TestCase):
             with f.worker() as (w, _, __):
                 w.tick()
             self.assertEqual(len(f.fake.writes), 0)
-            self.assertEqual(f.count("cleaner_write_operations"), 1)
+            self.assertEqual(f.count("cleaner_write_operations"), 0)
+            self.assertEqual(f.rows("cleaner_runs")[0]["state"], "queued")
 
 
 if __name__ == "__main__":

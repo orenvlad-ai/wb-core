@@ -1220,6 +1220,11 @@ class ChangeRegistryRepository:
             ensure_change_registry_schema(conn)
             conn.commit()
 
+    def read_search_cluster_evidence(self, operation_id):
+        from packages.application.change_registry_search_cluster import read_operation_evidence
+        with self._read_session('read_search_cluster_evidence') as conn:
+            return read_operation_evidence(conn, operation_id)
+
     def prepare_search_cluster_operation_in_transaction(self, conn, **kwargs):
         """No connection, BEGIN, commit or network; caller owns atomic dispatch."""
         from packages.application.change_registry_search_cluster import prepare_in_transaction

@@ -7,7 +7,9 @@ import hashlib
 import json
 from typing import Any, Mapping, Protocol
 
-RETRYABLE_READ_CODES={'source_temporarily_unavailable','rate_limited','read_budget','target_budget','local_not_submitted_retry'}
+RESOURCE_WAIT_CODES=frozenset({'audit_backpressure','audit_storage_budget','audit_storage_wait','audit_generation_mismatch',
+    'dispatch_authority_unavailable','dispatch_authority_revoked','dispatch_actor_revoked'})
+RETRYABLE_READ_CODES=set(RESOURCE_WAIT_CODES)|{'source_temporarily_unavailable','rate_limited','read_budget','target_budget','local_not_submitted_retry'}
 CARD_LOOKUP_ERRORS = {
     'current_card_missing': 'WB не вернул карточку с точным артикулом',
     'current_card_listing_incomplete': 'WB не подтвердил полный список карточек',

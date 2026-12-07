@@ -72,7 +72,24 @@ class AdmissionGuard:
         if old and process_identity(old['pid'])==old:
             raise CleanerError('writer_alive','Старый PID и время старта ещё существуют',409)
 
+    def _verify_storage_transition(self):
+        journal = self.directory / "cleaner-storage-transition.json"
+        try:
+            manifest = json.loads(self.store.manifest_path.read_text()) if self.store.manifest_path.exists() else {}
+            if not journal.exists() and not manifest.get("transition_id"):
+                return
+            transition = json.loads(journal.read_text())
+            if (transition["phase"] != "done" or not transition["id"]
+                    or transition["id"] != manifest.get("transition_id")
+                    or transition["result"] != manifest):
+                raise ValueError("storage transition mismatch")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CleanerError(
+                "storage_transition_pending", "Внешний журнал и владелец хранилища требуют сверки", 423
+            ) from exc
+
     def _reconcile(self,state,conn):
+        self._verify_storage_transition()
         if state.get('storage_path') and Path(state['storage_path']).resolve()!=self.store.path.resolve():
             raise CleanerError('external_hold','Право записи передано другому хранилищу',409)
         for operation in state.get('rollback_reconcile_ids', ()):

@@ -240,6 +240,14 @@ class CleanerStore:
         with context as lock:
             if lock: fcntl.flock(lock, fcntl.LOCK_SH)
             try:
+                if mode == 'rw' and not pinned:
+                    transition_path=self.registry.runtime_dir/'cleaner_storage_transition.json'
+                    if transition_path.exists():
+                        from packages.contracts.search_cluster_cleaner import CleanerError
+                        try: pending=json.loads(transition_path.read_text())['pending']
+                        except (OSError,ValueError,KeyError,TypeError): pending=True
+                        if pending:
+                            raise CleanerError('storage_transition_pending','Переключение чистки ожидает завершения; история доступна',423)
                 path = self.path
                 if path == self.registry.resolve('operational'):
                     with self.registry.session('operational', mode=mode, operation=operation,
@@ -259,6 +267,12 @@ class CleanerStore:
     def initialize(self) -> None:
         with self._session(mode='rw', operation='cleaner_schema') as conn:
             install_schema(conn)
+            if self.separated:
+                from packages.application.change_registry import ensure_change_registry_schema
+                ensure_change_registry_schema(conn)
+                from packages.application.search_cluster_cleaner_audit_transport import OUTBOX_SCHEMA
+                conn.executescript(OUTBOX_SCHEMA)
+                conn.commit()
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

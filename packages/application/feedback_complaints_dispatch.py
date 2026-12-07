@@ -7,6 +7,7 @@ External writes additionally require the durable per-feedback intent below.
 
 from __future__ import annotations
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 import fcntl
 import hashlib
@@ -23,6 +24,15 @@ DEFAULT_WAIT_SECONDS = 120
 
 class ComplaintDeferred(RuntimeError):
     pass
+
+
+@contextmanager
+def _owner_gate(runtime, *, exclusive=False):
+    runtime = Path(runtime)
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / ".feedbacks-complaints-owner.lock").open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
 
 
 class ComplaintDispatch:
@@ -43,6 +53,7 @@ class ComplaintDispatch:
               kind TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL,
               state TEXT NOT NULL DEFAULT 'queued', reason TEXT NOT NULL DEFAULT '',
               created REAL NOT NULL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, ready_after REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS selections (operation_id TEXT PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS effects (
               feedback_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL, state TEXT NOT NULL,
               evidence TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
@@ -109,7 +120,11 @@ class ComplaintDispatch:
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
         digest = hashlib.sha256((kind + "\n" + encoded).encode()).hexdigest()
-        with admitted_write(self.runtime_dir), self.connect() as db:
+        with (
+            admitted_write(self.runtime_dir),
+            _owner_gate(self.runtime_dir),
+            self.connect() as db,
+        ):
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT * FROM jobs WHERE operation_id=?", (operation_id,)
@@ -119,6 +134,8 @@ class ComplaintDispatch:
                     raise ValueError("complaint_operation_identity_conflict")
                 return persist()
             require_send_owner(self.runtime_dir)
+            if not isolated(self.runtime_dir):
+                raise ComplaintDeferred("complaint_owner_not_isolated")
             if (
                 db.execute(
                     "SELECT count(*) FROM jobs WHERE state!='completed'"
@@ -133,8 +150,25 @@ class ComplaintDispatch:
             )
             return persist()
 
-    def import_accepted(self, operation_id, kind, payload):
-        """An existing native receipt is never subject to a new-work limit."""
+    def import_accepted(self, operation_id, kind, payload, *, created_at=None):
+        """Repair an accepted native ID only while this owner may write."""
+        from packages.application.business_data_procedure_admission import (
+            MaintenanceAdmissionBlocked,
+            admitted_write,
+        )
+
+        try:
+            with admitted_write(self.runtime_dir), _owner_gate(self.runtime_dir):
+                if isolated(self.runtime_dir):
+                    self._import_accepted(
+                        operation_id, kind, payload, created_at=created_at
+                    )
+        except MaintenanceAdmissionBlocked:
+            # HTTP duplicates still return their native receipt. The worker
+            # repairs the same missing queue row after this window resumes.
+            return
+
+    def _import_accepted(self, operation_id, kind, payload, *, created_at=None):
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -149,9 +183,14 @@ class ComplaintDispatch:
                     raise ValueError("complaint_operation_identity_conflict")
                 return
             now = time.time()
+            try:
+                original = datetime.fromisoformat(created_at)
+                created = min(original.timestamp(), now) if original.tzinfo else now
+            except (TypeError, ValueError, OSError, OverflowError):
+                created = now
             db.execute(
                 "INSERT INTO jobs(operation_id,kind,payload,digest,created,updated) VALUES (?,?,?,?,?,?)",
-                (operation_id, kind, encoded, digest, now, now),
+                (operation_id, kind, encoded, digest, created, now),
             )
 
     def status(self):
@@ -164,7 +203,7 @@ class ComplaintDispatch:
             rows = [
                 dict(row)
                 for row in db.execute(
-                    "SELECT operation_id,kind,state,reason,created,updated,attempts FROM jobs WHERE state != 'completed' ORDER BY sequence"
+                    "SELECT operation_id,kind,state,reason,created,updated,attempts FROM jobs WHERE state != 'completed' ORDER BY created, sequence"
                 )
             ]
         finally:
@@ -181,7 +220,57 @@ class ComplaintDispatch:
             "jobs": rows,
         }
 
+    def retained_job_ids(self, native_ids):
+        """Pure read for maintenance. The worker flock fences in-flight activity."""
+        if execution_mode(self.runtime_dir) not in {"isolated", "draining", "paused"}:
+            return set()
+        ids = {key for key in native_ids if key}
+        retained = set()
+        if ids and self.path.exists():
+            db = sqlite3.connect(
+                self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1
+            )
+            try:
+                db.execute("PRAGMA query_only=ON")
+                retained.update(
+                    key
+                    for key in ids
+                    if db.execute(
+                        "SELECT 1 FROM jobs WHERE operation_id=? AND state!='completed'",
+                        (key,),
+                    ).fetchone()
+                )
+            finally:
+                db.close()
+        missing = ids - retained
+        if missing:
+            # A crash between the native JSON commit and queue commit leaves a
+            # valid parked receipt. Recovery of queued requests happens on resume.
+            for relative in NATIVE_SOURCES[:3]:
+                path = self.runtime_dir / relative
+                if path.exists():
+                    native = json.loads(path.read_text())
+                    for job in native.get("jobs", native.get("runs", [])):
+                        if (
+                            job.get("status") == "queued"
+                            and job.get("run_id") in missing
+                        ):
+                            retained.add(job["run_id"])
+        return retained
+
     def run_one(self, handlers):
+        from packages.application.business_data_procedure_admission import (
+            MaintenanceAdmissionBlocked,
+            admitted_write,
+        )
+
+        try:
+            with admitted_write(self.runtime_dir):
+                return self._run_admitted(handlers)
+        except MaintenanceAdmissionBlocked:
+            return {"status": "waiting", "reason": "skipped_maintenance"}
+
+    def _run_admitted(self, handlers):
         if not isolated(self.runtime_dir):
             return {"status": "waiting", "reason": "complaint_owner_not_isolated"}
         if barrier_status(self.runtime_dir)["active"]:
@@ -197,9 +286,15 @@ class ComplaintDispatch:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {"status": "waiting", "reason": "complaint_worker_busy"}
+            # switch_owner uses this same flock. The pre-lock check is only
+            # a fast path: owner authority must be decided while holding it.
+            if not isolated(self.runtime_dir):
+                return {"status": "waiting", "reason": "complaint_owner_not_isolated"}
+            if barrier_status(self.runtime_dir)["active"]:
+                return {"status": "waiting", "reason": "skipped_maintenance"}
             with self.connect() as db:
                 row = db.execute(
-                    "SELECT * FROM jobs WHERE state IN ('queued','waiting','running') AND ready_after<=? ORDER BY sequence LIMIT 1",
+                    "SELECT * FROM jobs WHERE state IN ('queued','waiting','running') AND ready_after<=? ORDER BY created, sequence LIMIT 1",
                     (time.time(),),
                 ).fetchone()
                 if not row:
@@ -275,6 +370,38 @@ class ComplaintDispatch:
                 "SELECT * FROM effects WHERE feedback_id=?", (feedback_id,)
             ).fetchone()
             return dict(row) if row else None
+
+    def selection(self, operation_id):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT payload,digest FROM selections WHERE operation_id=?",
+                (operation_id,),
+            ).fetchone()
+            if not row:
+                return None
+            if hashlib.sha256(row["payload"].encode()).hexdigest() != row["digest"]:
+                raise ComplaintDeferred("complaint_selection_corrupt")
+            return json.loads(row["payload"])
+
+    def freeze_selection(self, operation_id, selection):
+        encoded = json.dumps(
+            selection, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        if len(encoded.encode()) > 256 * 1024:
+            raise ValueError("complaint_selection_capacity_exceeded")
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT digest FROM selections WHERE operation_id=?", (operation_id,)
+            ).fetchone()
+            if existing and existing["digest"] != digest:
+                raise ValueError("complaint_selection_immutable")
+            db.execute(
+                "INSERT OR IGNORE INTO selections VALUES(?,?,?)",
+                (operation_id, encoded, digest),
+            )
+        return selection
 
     def confirm_effect(self, feedback_id, evidence):
         with self.connect() as db:
@@ -376,6 +503,11 @@ def switch_owner(runtime_dir, mode):
     Legacy rollback is refused while accepted requests/effects need the new
     worker. Safe rollback is paused execution plus all readable native history.
     """
+    with _owner_gate(runtime_dir, exclusive=True):
+        return _switch_owner(runtime_dir, mode)
+
+
+def _switch_owner(runtime_dir, mode):
     if mode not in {"legacy", "shadow", "isolated", "paused", "draining"}:
         raise ValueError("complaint_owner_mode_invalid")
     runtime = Path(runtime_dir)
@@ -410,7 +542,7 @@ def switch_owner(runtime_dir, mode):
                     raise ValueError(
                         "complaint_rollback_requires_reconciliation; use paused"
                     )
-        if mode in {"isolated", "draining"}:
+        if mode in {"isolated", "draining", "legacy"}:
             # A legacy active native record cannot bypass the shadow importer.
             for relative in NATIVE_SOURCES[:3]:
                 source = runtime / relative
@@ -498,9 +630,11 @@ def bind_entrypoint(app):
 
 
 def require_authority(runtime_dir, session=None):
-    if not isolated(runtime_dir):
-        return
     context = _EXECUTION.get()
+    if not isolated(runtime_dir):
+        if context is not None:
+            raise ComplaintDeferred("complaint_execution_owner_changed")
+        return
     authorize = _AUTHORIZERS.get(str(Path(runtime_dir).resolve()))
     if not context or not authorize:
         raise ComplaintDeferred("complaint_execution_authority_required")
@@ -517,6 +651,7 @@ def require_authority(runtime_dir, session=None):
         } - {""}
         if not session.get("ok") or observed != {expected}:
             raise ComplaintDeferred("complaint_seller_session_unconfirmed")
+    return expected
 
 
 NATIVE_SOURCES = (
@@ -534,7 +669,11 @@ def shadow_import(runtime_dir):
     the original send set. Keep those IDs explicitly fenced instead of rerunning
     today's candidate selection under yesterday's acceptance.
     """
-    runtime = Path(runtime_dir)
+    with _owner_gate(runtime_dir, exclusive=True):
+        return _shadow_import(Path(runtime_dir))
+
+
+def _shadow_import(runtime):
     if execution_mode(runtime) not in {"shadow", "paused"}:
         raise ValueError("complaint_migration_requires_frozen_owner")
     queue = ComplaintDispatch(runtime)
@@ -553,10 +692,12 @@ def shadow_import(runtime_dir):
                 identity = record.get("feedback_id")
                 if not identity:
                     continue
-                queue.prepare_effect(
+                imported_new_history = queue.prepare_effect(
                     identity, record.get("submit_run_id") or "legacy-import", record
                 )
-                if record.get("complaint_status") in {
+                # Existing uncertain sends require fresh exact readback; a
+                # historical import cannot promote them from local status.
+                if imported_new_history and record.get("complaint_status") in {
                     "waiting_response",
                     "satisfied",
                     "rejected",
@@ -597,7 +738,9 @@ def shadow_import(runtime_dir):
                 }
             else:
                 request = item.get("dispatch_payload") or {}
-            queue.import_accepted(identity, kind, request)
+            queue._import_accepted(
+                identity, kind, request, created_at=item.get("created_at")
+            )
             imported.append(identity)
             # A legacy executing run has no durable pre-click proof. Require
             # explicit migration reconciliation before granting it execution.

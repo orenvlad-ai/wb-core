@@ -12,8 +12,6 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
-from packages.application.business_data_procedure_admission import admitted_write
-from packages.application.feedback_complaints_dispatch import ComplaintDispatch, require_send_owner, require_authority
 import os
 from pathlib import Path
 import re
@@ -26,6 +24,9 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from packages.application.business_data_procedure_admission import admitted_write
+from packages.application.feedback_complaints_dispatch import ComplaintDispatch, require_send_owner, require_authority
 
 from playwright.sync_api import Error as PlaywrightError, Page, Request, Response, sync_playwright  # noqa: E402
 
@@ -326,7 +327,13 @@ def _run_submit_locked(
         report["finished_at"] = iso_now()
         return report
 
-    ai_report = analyze_feedback_rows(dry_config, api_rows)
+    frozen = ComplaintDispatch(config.runtime_dir).selection(config.operation_id) if config.operation_id else None
+    if frozen:
+        if config.target_feedback_id not in frozen['selected_ids']:
+            raise RuntimeError('complaint_target_outside_frozen_selection')
+        ai_report = {'success': True, 'results': list(frozen['ai_by_id'].values()), 'source': 'immutable_operation_selection'}
+    else:
+        ai_report = analyze_feedback_rows(dry_config, api_rows)
     report["ai"] = ai_report
     if not ai_report.get("success"):
         report["errors"].append({"stage": "ai_analyze", "code": str(ai_report.get("error_code") or ""), "message": str(ai_report.get("blocker") or "")})
@@ -888,9 +895,10 @@ def submit_one_candidate(
             target_feedback_id=feedback_id,
         ),
     )
-    require_authority(config.runtime_dir)
+    seller_id = require_authority(config.runtime_dir)
     dispatch = ComplaintDispatch(config.runtime_dir)
     intent_record = journal_record_for_submit(api_row, candidate, result, status="error", run_id=run_id)
+    intent_record["seller_id"] = seller_id or str(os.environ.get("SELLER_PORTAL_CANONICAL_SUPPLIER_ID") or "")
     intent_record["submit_result"] = "unconfirmed_before_click"
     intent_record["last_error"] = "Accepted send intent; exact WB readback required before another send"
     if not dispatch.prepare_effect(feedback_id, run_id, intent_record):

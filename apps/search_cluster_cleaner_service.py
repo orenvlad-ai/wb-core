@@ -19,9 +19,7 @@ from packages.adapters.registry_upload_http_entrypoint import (
     build_registry_upload_http_server,
     load_registry_upload_http_entrypoint_config,
 )
-from packages.application.registry_upload_http_entrypoint import (
-    RegistryUploadHttpEntrypoint,
-)
+from packages.application.secondary_service_entrypoints import cleaner_service_entrypoint
 from packages.application.business_data_procedure_admission import (
     initialize_admission,
     business_write_is_blocked,
@@ -82,7 +80,7 @@ def main():
     if args.runtime_dir:
         config = replace(config, runtime_dir=args.runtime_dir.resolve())
     initialize_admission(config.runtime_dir)
-    entrypoint = RegistryUploadHttpEntrypoint(runtime_dir=config.runtime_dir)
+    entrypoint = cleaner_service_entrypoint(config.runtime_dir)
     entrypoint.cleaner_web.service_owner = True
     cleaner = entrypoint.cleaner_web.require_service()
     if not cleaner.store.separated and not cleaner.store.manifest_path.exists():

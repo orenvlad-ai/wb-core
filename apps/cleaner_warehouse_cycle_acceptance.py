@@ -120,6 +120,7 @@ def run_cleaner(pipe, root, runtime, mode, split):
             if mode == "idle":
                 receive(pipe, "finish")
                 return
+            later_campaign = fake.targets.pop(22) if mode == "audit" else None
             first = f.start()
             send(pipe, "queued", run_id=first)
             receive(pipe, "go")
@@ -166,15 +167,38 @@ def run_cleaner(pipe, root, runtime, mode, split):
                 receive(pipe, "deliver")
                 # The receiver must release its attempted write during a real uncommitted warehouse transaction.
                 try:
-                    deliver_audit(f.store)
+                    attempt = deliver_audit(f.store)
                 except sqlite3.OperationalError as exc:
                     if "locked" not in str(exc):
                         raise
                 else:
-                    raise AssertionError(
-                        "receiver unexpectedly overtook warehouse transaction"
-                    )
-                send(pipe, "busy")
+                    assert not attempt["delivered"], attempt
+                assert audit_status(f.store)["pending"] == debt
+                # The warehouse still has not committed. Introduce one already
+                # approved campaign only now, after the receiver met contention.
+                fake.targets[22] = later_campaign
+                second = f.start()
+                assert second != first
+                with f.worker() as (worker, _, __):
+                    second_result = worker.tick()
+                assert len(fake.writes) == len(effects) + 1, second_result
+                assert fake.writes[-1]["advert_id"] == 22
+                assert sorted(fake.targets[22]["minus"]) == sorted(
+                    [" Старое исключение  ", "OLD", cleaner.Q1, cleaner.Q2]
+                )
+                effects = list(fake.writes)
+                debt_before_new_send = debt
+                debt = audit_status(f.store)["pending"]
+                assert debt == debt_before_new_send + 2
+                send(
+                    pipe,
+                    "busy",
+                    initial_debt=debt_before_new_send,
+                    total_debt=debt,
+                    additional_effects=1,
+                    original_run=first,
+                    additional_run=second,
+                )
                 receive(pipe, "retry")
                 batches = []
                 while audit_status(f.store)["pending"]:
@@ -196,7 +220,12 @@ def run_cleaner(pipe, root, runtime, mode, split):
                 assert receipts == list(range(1, debt + 1)) and facts == debt
                 assert len(fake.writes) == len(effects)
                 delivery = dict(
-                    debt=debt, batches=batches, facts=facts, receipts=receipts
+                    debt=debt,
+                    debt_before_new_send=debt_before_new_send,
+                    sent_while_warehouse_held=1,
+                    batches=batches,
+                    facts=facts,
+                    receipts=receipts,
                 )
             send(
                 pipe,
@@ -465,7 +494,14 @@ def run(mode, split):
                 )
                 if mode == "audit":
                     send(parent, "deliver")
-                    stamps["receiver_busy"], _ = receive(parent, "busy", 5)
+                    stamps["receiver_busy_and_new_effect"], during_write = receive(
+                        parent, "busy", 5
+                    )
+                    assert during_write["additional_effects"] == 1
+                    assert (
+                        during_write["initial_debt"] == 20
+                        and during_write["total_debt"] == 22
+                    )
                 if mode == "warehouse_tx":
                     send(parent, "go")
                     if split:

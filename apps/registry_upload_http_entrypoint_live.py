@@ -248,7 +248,18 @@ def start_cleaner_contour(server,entrypoint,runtime_dir:Path,*,service_owner=Fal
         def do_POST(self):  # noqa: N802
             if not cleaner_handles(urlsplit(self.path).path):self.send_error(404);return
             super().do_POST()
-    cleaner_server=RegistryUploadHttpServer(('127.0.0.1',port),CleanerOnlyHandler)
+        def do_PATCH(self):  # noqa: N802
+            if not cleaner_handles(urlsplit(self.path).path):self.send_error(404);return
+            super().do_PATCH()
+        def do_DELETE(self):  # noqa: N802
+            if not cleaner_handles(urlsplit(self.path).path):self.send_error(404);return
+            super().do_DELETE()
+    class CleanerOnlyServer(RegistryUploadHttpServer):
+        def service_actions(self):
+            # The primary server alone owns cycle wakeups. Cleaner HTTP must
+            # never dispatch a pending cycle simply because it is serving.
+            pass
+    cleaner_server=CleanerOnlyServer(('127.0.0.1',port),CleanerOnlyHandler)
     cleaner_thread=threading.Thread(target=cleaner_server.serve_forever,name='cleaner-http',daemon=True)
     cleaner_thread.start()
     try:
