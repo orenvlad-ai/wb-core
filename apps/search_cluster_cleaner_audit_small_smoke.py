@@ -244,6 +244,30 @@ class SmallPublicationTests(unittest.TestCase):
                 self.assertEqual(common_count(f, "cleaner_audit_inbox"), 1)
                 self.assertEqual(drain_audit(f.store)["pending"], 0)
 
+    def test_interrupted_compact_publication_retries_in_chunks(self):
+        queries = [f"new {i}" for i in range(800)]
+        publish = stage.publish
+
+        def constrained(c, **kwargs):
+            if kwargs["small"] and kwargs["event"]["kind"] == "prepare":
+                c.set_progress_handler(lambda: 1, 1)
+            return publish(c, **kwargs)
+
+        for journal in ("wal", "delete"):
+            with self.subTest(journal=journal), prepared(journal, queries=queries) as f, patch.object(
+                stage, "publish", side_effect=constrained,
+            ):
+                with self.assertRaises(sqlite3.OperationalError) as err:
+                    deliver_audit(f.store, limit=1)
+                self.assertEqual(err.exception.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                self.assertEqual(common_count(f, domain.DOMAIN_TABLE), 0)
+                self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
+                with commits(f) as trace:
+                    self.assertEqual(drain_audit(f.store)["pending"], 0)
+                self.assertIn("cleaner_audit_query_chunk", trace)
+                self.assertEqual(common_count(f, "change_registry_items"), 800)
+                self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
+
     def test_near_budget_atomic_publication_and_lost_ack(self):
         for journal in ("wal", "delete"):
             queries = ["query " + str(i) for i in range(16)]

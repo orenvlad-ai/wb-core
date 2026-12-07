@@ -394,6 +394,12 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
     hook = hook or (lambda stage, event: None)
     with store.read() as c:
         meta = dict(c.execute("SELECT * FROM cleaner_audit_source").fetchone())
+        # A deadline can interrupt an enlarged preparation and roll back its
+        # entire dictionary. On retry use the original independently committed
+        # chunks, so a tight but sufficient CPU budget can still make progress.
+        wait_reason = c.execute(
+            "SELECT reason FROM cleaner_audit_delivery_state WHERE singleton=1"
+        ).fetchone()[0]
         maximum = c.execute(
             "SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox"
         ).fetchone()[0]
@@ -484,7 +490,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                 )
             event["payload_bytes"] = len(event["payload"].encode("utf-8"))
             stage_path, payload = materialize(store, meta, event)
-            small = small_publication(stage_path)
+            small = small_publication(stage_path, compact_prepare=wait_reason != "audit_storage_wait")
             hook("after_stage", event)
             staged_queries = stage_queries(store, stage_path, meta, event, hook=hook, small=small)
             transaction_ms.extend(staged_queries["transaction_ms"])

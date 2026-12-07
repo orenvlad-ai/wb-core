@@ -36,7 +36,7 @@ TABLES = (
 )
 
 
-def _small_publication(c, schema="main"):
+def _small_publication(c, schema="main", *, compact_prepare=True):
     """Bound the whole dictionary/proof addition, not each individual batch.
 
     Counts are bounded before reading any long values. SQLite's BLOB length
@@ -48,11 +48,11 @@ def _small_publication(c, schema="main"):
     # A preparation has no proof to copy. A whole compact dictionary can be
     # inserted with its public items in one indexed statement, eliminating
     # up to eight FULL commits with the warehouse writer held.
-    has_proof = any(
+    combine_dictionary = compact_prepare and not any(
         c.execute(f'SELECT 1 FROM {schema}."{table}" LIMIT 1').fetchone()
         for table in (domain.CHUNKS_TABLE, domain.PAYLOAD_TABLE)
     )
-    limits = ((domain.DOMAIN_TABLE, 16 if has_proof else MAX_ITEMS),
+    limits = ((domain.DOMAIN_TABLE, MAX_ITEMS if combine_dictionary else 16),
               (domain.CHUNKS_TABLE, 4), (domain.PAYLOAD_TABLE, 4))
     for table, limit in limits:
         count = c.execute(
@@ -66,7 +66,7 @@ def _small_publication(c, schema="main"):
         "length(CAST(seller_id AS BLOB)) + length(CAST(account_scope AS BLOB)) "
         f"+ length(query_hash) + 128),0) FROM {schema}.{domain.DOMAIN_TABLE}"
     ).fetchone()[0]
-    if not has_proof:
+    if combine_dictionary:
         return total <= 512 * 1024
     total += c.execute(
         "SELECT coalesce(sum(length(payload) + length(evidence_digest) + "
@@ -79,10 +79,10 @@ def _small_publication(c, schema="main"):
     return total <= 32 * 1024
 
 
-def small_publication(path):
+def small_publication(path, *, compact_prepare=True):
     """Decide once on the private image, before obtaining any receiver write lock."""
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as c:
-        return _small_publication(c)
+        return _small_publication(c, compact_prepare=compact_prepare)
 
 
 def _copy_immutable(c, table):
