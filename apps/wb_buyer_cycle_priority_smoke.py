@@ -19,6 +19,22 @@ from packages.application.wb_fbs_orders import OBSERVATIONS_TABLE
 
 
 class PriorityTests(unittest.TestCase):
+    def test_warehouse_scope_and_intervals(self):
+        start = datetime.fromisoformat('2026-12-06T00:00:00+05:00')
+        cutoff = datetime.fromisoformat('2026-12-06T09:15:00+05:00')
+        rows = [{'observed_at': '2026-12-06T00:30:00+05:00', 'seller_warehouse_id': 11},
+                {'observed_at': '2026-12-06T03:30:00+05:00', 'seller_warehouse_id': 22}]
+        partial = buyer._stock_coverage(rows[:1], {11, 22}, start, cutoff)
+        self.assertEqual(partial['warehouse_state'], 'partial')
+        self.assertEqual(partial['missing_warehouse_ids'], [22])
+        all_seen = buyer._stock_coverage(rows, {11, 22}, start, cutoff)
+        self.assertEqual(all_seen['warehouse_state'], 'all_expected_observed')
+        self.assertEqual(all_seen['windows_without_readings'], ['2026-12-06T06:00:00+05:00'])
+        self.assertEqual(list(all_seen['missing_warehouses_by_closed_window'].values()), [[22], [11], [11, 22]])
+        unknown = buyer._stock_coverage(rows, None, start, cutoff)
+        self.assertEqual(unknown['warehouse_state'], 'expected_roster_unknown')
+        self.assertIsNone(unknown['missing_warehouses_by_closed_window'])
+
     def test_orders_before_funnel_and_dated_available_stock(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

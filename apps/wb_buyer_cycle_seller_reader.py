@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded official quote child; inherited capability verified before network."""
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -22,7 +23,8 @@ def main():
     from packages.contracts.prices_snapshot_block import PricesSnapshotRequest
     source = HttpBackedPricesSnapshotSource(timeout_seconds=float(value['timeout_seconds']))
     result = source.fetch(PricesSnapshotRequest(snapshot_type='current', snapshot_date=value['business_date'], nm_ids=value['nm_ids']))
-    print(json.dumps(result, separators=(',', ':')))
+    received_at = datetime.now(timezone.utc).isoformat()
+    print(json.dumps({'received_at': received_at, 'goods': result}, separators=(',', ':')))
 
 
 if __name__ == '__main__':

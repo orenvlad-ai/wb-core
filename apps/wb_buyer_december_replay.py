@@ -8,6 +8,8 @@ fabricated; a separately reconstructed disputed pair checks classification.
 from __future__ import annotations
 
 import argparse
+import csv
+from decimal import Decimal
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -36,13 +38,37 @@ from packages.application.web_vitrina_compact_table import CELL_FIELDS
 from packages.application.web_vitrina_window_read_context import window_read_context
 
 ARCHIVE_SHA = "423fb4f22c7a147f24ec48b1db5cd45df0183efe0f5af2afa657d8cb4c6bae86"
+CONTROL_SHA = "430769556b2a43b2b822e9985af4e2cc6cfabc6f48171f6367800da1fe4a62f2"
 KEYS = ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub", "effective_nonwallet_discount")
 
 
-def run(path: Path, baseline_ref: str):
+def verify_control(path, inputs):
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == CONTROL_SHA, "control TSV checksum mismatch"
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    ids = [row["Артикул WB"] for row in rows]
+    assert len(ids) == len(set(ids)) == 97 and set(ids) == set(inputs["sku_scope"])
+    columns = ("Цена с кошельком, ₽", "Цена без кошелька, ₽", "Скидка без кошелька в витрине, %")
+    for nm, row in zip(ids, rows):
+        for metric, column in zip(KEYS, columns):
+            raw = inputs["published_cells"][f"SKU:{nm}|{metric}"]
+            expected = Decimal(row[column]) if row[column] else None
+            actual = Decimal(str(raw)) if raw != "" else None
+            if metric == KEYS[2] and actual is not None:
+                actual *= 100
+            assert actual == expected, (nm, column, expected, actual)
+        scope = inputs["sku_scope"][nm]
+        assert (row["Заказы за день, шт."] != "") == scope["orders_row_present"]
+        if scope["orders_row_present"]:
+            assert int(row["Заказы за день, шт."]) == scope["orders"]
+
+
+def run(path: Path, baseline_ref: str, control_path: Path | None = None):
     data = path.read_bytes()
     assert hashlib.sha256(data).hexdigest() == ARCHIVE_SHA, "private fixture checksum mismatch"
     inputs = json.loads(gzip.decompress(data))
+    if control_path is not None:
+        verify_control(control_path, inputs)
     assert inputs["format"] == "wbc-spp-20261206-local-replay-v1"
     roster = sorted(int(nm) for nm in inputs["sku_scope"])
     active = sorted(int(nm) for nm, item in inputs["sku_scope"].items() if item["hypothetical_activity"]["state"] == "positive")
@@ -95,7 +121,7 @@ def run(path: Path, baseline_ref: str):
             "status": "observed", "session_status": "authenticated_surface", "authenticated_session_proof": True,
             "measured_at": boundary["measured_at"], "wallet_price": boundary["buyer_wallet_price_rub"],
             "normal_price": boundary["buyer_nonwallet_price_rub"], "profile_reference": context,
-            "auth_run_reference": context}, seller={"measured_at": boundary["seller_measured_at"],
+            "auth_run_reference": context}, seller={"currency": "RUB", "measured_at": boundary["seller_measured_at"],
             "sizes": [{"sizeID": 1, "price": boundary["seller_discounted_price_rub"],
                        "discountedPrice": boundary["seller_discounted_price_rub"]}]})
         assert disputed["effective_nonwallet_discount"] is None and disputed["effective_discount_reason"] == boundary["reason"]
@@ -130,16 +156,24 @@ def run(path: Path, baseline_ref: str):
             vector = {"coverage": "complete_frozen_native_v1", "epoch": "december-replay-v2", "dates": {day: digest(unit)}}
             published = store.update(vector=vector, catalog=compiler.catalog, compile_day=lambda _: unit, revalidate=lambda: vector)
             assert published["status"] == "published", published
-        probe = f"SKU:{boundary['nm_id']}|"
-        history = store.read(date_from=day, date_to=day, scope="sku", row_ids=[probe + key for key in KEYS], limit=3)
+        by_nm = {row["nm_id"]: row for row in new["items"]}
+        requested = [f"SKU:{nm}|{metric}" for nm in roster for metric in KEYS]
+        history = store.read(date_from=day, date_to=day, scope="sku", row_ids=requested, limit=len(requested))
+        assert {row["row_id"] for row in history["rows"]} == set(requested)
         for row in history["rows"]:
-            key = row["row_id"].split("|")[1]
+            scope, key = row["row_id"].split("|")
+            expected = by_nm.get(int(scope[4:]), {})
             facts = dict(zip(CELL_FIELDS, row["cells"][day]))
-            assert facts["value"] == item[key], (key, facts)
-            assert facts["quantity_source_observed_at"] == item["discount_measured_at" if key == KEYS[2] else "price_measured_at"]
+            value = None if facts["value"] == "" else facts["value"]
+            assert value == expected.get(key), (row["row_id"], facts["value"], expected.get(key))
+            if expected.get(key) is None:
+                continue
+            stamp = expected["discount_measured_at" if key == KEYS[2] else "price_measured_at"]
+            reference = expected["discount_observation_reference" if key == KEYS[2] else "price_observation_reference"]
+            assert facts["quantity_source_observed_at"] == stamp
             proof = row["source_provenance_by_date"][day]
             assert proof["source_key"] == "wb_buyer_authenticated"
-            assert proof["metric_observations"][0]["observation_reference"] == item["discount_observation_reference" if key == KEYS[2] else "price_observation_reference"]
+            assert proof["metric_observations"][0]["observation_reference"] == reference
             assert proof["frozen_input_digest"] == new["diagnostics"]["frozen_input_digest"]
         # Existing compact width and day digest remain unchanged without the
         # optional sidecar. No null field is appended to historical cells.
@@ -159,6 +193,9 @@ def run(path: Path, baseline_ref: str):
                   "disputed_sku": {"nm_id": item["nm_id"], **{key: item[key] for key in KEYS},
                       "price_measured_at": item["price_measured_at"], "discount_measured_at": item["discount_measured_at"]},
                   "baseline_published_cells_verified": len(inputs["published_cells"]),
+                  "tsv_sha256": CONTROL_SHA if control_path is not None else None,
+                  "tsv_published_cells_verified": len(requested) if control_path is not None else 0,
+                  "ready_cells_verified": len(requested), "history_cells_verified": len(history["rows"]),
                   "ready_and_history_cells_verified": True, "history_provenance_readback": True,
                   "frozen_input_digest": new["diagnostics"]["frozen_input_digest"], "history_day_digest": digest(unit)}
         return report
@@ -168,9 +205,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--baseline-ref", default="origin/main")
+    parser.add_argument("--control-tsv", type=Path, help="verified private 97-SKU control outside Git")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    result = run(args.fixture, args.baseline_ref)
+    result = run(args.fixture, args.baseline_ref, args.control_tsv)
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

@@ -520,6 +520,129 @@ def run_inherited_reader(runtime_dir: Path, command: list[str], *, budget_second
     return output, (75 if timed_out and child.returncode == 0 else child.returncode)
 
 
+def read_cycle_context(*, runtime_dir: Path, budget_seconds: float) -> dict[str, str]:
+    """Status may query systemd or wait on auth writes; bound it like Chrome."""
+    empty = {'auth_run_reference': '', 'profile_reference': ''}
+    if budget_seconds <= 0:
+        return empty
+    command = [sys.executable, str(Path(__file__).resolve()), 'cycle-context']
+    try:
+        output, code = run_inherited_reader(runtime_dir, command, budget_seconds=budget_seconds)
+        value = json.loads(output) if code == 0 else empty
+        return {key: str(value.get(key) or '')[:100] for key in empty}
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return empty
+
+
+def _managed_cycle_read(nm_ids: list[int], *, runtime_dir: Path, budget_seconds: float) -> list[dict[str, Any]]:
+    """The parent performs no browser/session/user/cleanup preflight at all."""
+    if require_heavy_owner(runtime_dir).operation != 'cycle':
+        raise RuntimeError('managed reader requires the actual cycle owner')
+    command = [sys.executable, str(Path(__file__).resolve()), 'cycle-read',
+               '--nm-ids', ','.join(map(str, nm_ids)), '--budget-seconds', str(max(.001, budget_seconds * .75))]
+    try:
+        output, code = run_inherited_reader(runtime_dir, command, budget_seconds=budget_seconds)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        output, code = '', None
+    rows = _parse_batch_lines(output, nm_ids)
+    invalid_context = None
+    final_context = None
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(event, dict) and event.get('event') == 'cycle_context_final':
+            final_context = event
+        if isinstance(event, dict) and event.get('event') == 'cycle_context_changed':
+            invalid_context = {key: str(event.get(key) or '')[:100] for key in ('auth_run_reference', 'profile_reference')}
+    if final_context is None and any(row.get('status') == 'observed' for row in rows.values()):
+        invalid_context = {'auth_run_reference': '', 'profile_reference': ''}
+    if invalid_context is not None:
+        # Buffered prices are not accepted before the whole child reports its
+        # generation unchanged. Never relabel an earlier successful A price B.
+        for row in rows.values():
+            row.update(status='price_unavailable', reason='buyer_profile_generation_changed',
+                       authenticated_session_proof=False, wallet_price=None, normal_price=None,
+                       card_attempted=False, **invalid_context)
+    lifecycle = 'clean' if code == 0 else 'interrupted' if code == 75 else 'cleanup_failed'
+    return [dict(rows.get(nm, dict(_unknown(nm, 'authenticated_price_batch_incomplete'),
+                                  auth_run_reference='', profile_reference='')),
+                 reader_lifecycle_status=lifecycle) for nm in nm_ids]
+
+
+def _generation_without_probe():
+    """Exact local generation only; never run systemd or modify auth state."""
+    status = auth._read()
+    value = runtime.PROFILE.stat()
+    return {'auth_run_reference': str(status.get('run_id') or '')[:100],
+            'profile_reference': hashlib.sha256(f'{value.st_dev}:{value.st_ino}'.encode()).hexdigest()[:24]}
+
+
+def _read_cycle_in_runner(nm_ids: list[int], *, budget_seconds: float) -> None:
+    """One bounded child owns preflight, profile lock, UID drop and cleanup.
+
+    Its native inherited heavy/procedure descriptions were authenticated by
+    main before entry. UID drops in this same process, so no second authority
+    or synthetic owner is required. Parent termination kills this entire group.
+    """
+    def emit_unavailable(reason):
+        refs = current_context_references()
+        for nm in nm_ids:
+            print(json.dumps({**_unknown(nm, reason), **refs}), flush=True)
+    if os.geteuid() != 0:
+        raise RuntimeError('cycle reader preflight requires privileged child')
+    started = time.monotonic()
+    with runtime.profile_operation_lock():
+        with auth._shared_start_lock():
+            current_auth = auth.raw_status()
+            if current_auth.get('status') == 'awaiting_human':
+                emit_unavailable('buyer_human_login_required')
+                return
+            if current_auth.get('running') or legacy.read_recovery_status(legacy.load_recovery_config_from_env(), with_probe=False).get('running'):
+                emit_unavailable('buyer_session_automation_busy')
+                return
+            runtime.ensure_runner_idle()
+        if runtime._available(Path('/')) < runtime._root_reserve():
+            emit_unavailable('buyer_chrome_storage_reserve')
+            return
+        marker = runtime.RUNTIME / '.package-sha256'
+        if (not runtime.CHROME.is_file() or not os.access(runtime.CHROME, os.X_OK)
+                or not marker.is_file() or marker.read_text() != runtime.PACKAGE_SHA256):
+            emit_unavailable('buyer_chrome_runtime_not_prepared')
+            return
+        refs = current_context_references()
+        user = pwd.getpwnam(runtime.USER)
+        left = budget_seconds - (time.monotonic() - started)
+        if left <= 0:
+            emit_unavailable('authenticated_price_batch_budget_exhausted')
+            return
+        os.setgroups([])
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+        def verify_generation(*, final=False):
+            try:
+                actual = _generation_without_probe()
+            except (OSError, RuntimeError, ValueError):
+                actual = {'auth_run_reference': '', 'profile_reference': ''}
+            if actual != refs:
+                print(json.dumps({'event': 'cycle_context_changed', **actual}), flush=True)
+            if final:
+                print(json.dumps({'event': 'cycle_context_final', **actual}), flush=True)
+            return actual
+        def emit(row):
+            actual = verify_generation()
+            if actual != refs:
+                row = dict(row, status='price_unavailable', reason='buyer_profile_generation_changed',
+                           authenticated_session_proof=False, wallet_price=None, normal_price=None,
+                           card_attempted=False)
+            print(json.dumps({**row, **(actual if actual != refs else refs)}, separators=(',', ':')), flush=True)
+        try:
+            _read_batch_in_runner(nm_ids, budget_seconds=left, on_result=emit)
+        finally:
+            verify_generation(final=True)
+
+
 def read_cycle_seller(nm_ids, *, business_date, runtime_dir, budget_seconds):
     command = [sys.executable, str(ROOT / 'apps/wb_buyer_cycle_seller_reader.py')]
     output, code = run_inherited_reader(runtime_dir, command, budget_seconds=budget_seconds,
@@ -580,6 +703,8 @@ def read_prices(nm_ids: list[int], *, runtime_dir: Path | None = None, budget_se
     """Admit every parent collection path, including direct application calls."""
     if not 1 <= len(nm_ids) <= 40 or len(set(nm_ids)) != len(nm_ids) or any(not 0 < item < 1_000_000_000_000 for item in nm_ids):
         raise ValueError("buyer price batch requires 1..40 distinct nm_ids")
+    if budget_seconds is not None:
+        return _managed_cycle_read(nm_ids, runtime_dir=_collection_runtime(runtime_dir), budget_seconds=budget_seconds)
     def unavailable(reason: str) -> list[dict[str, Any]]:
         references = current_context_references()
         return [{**_unknown(nm_id, reason), **references} for nm_id in nm_ids]
@@ -602,6 +727,8 @@ def _read_prices(nm_ids: list[int], *, runtime_dir: Path, budget_seconds: float 
     """Read a bounded batch while holding the durable profile lock throughout."""
     if not 1 <= len(nm_ids) <= 40 or len(set(nm_ids)) != len(nm_ids) or any(not 0 < item < 1_000_000_000_000 for item in nm_ids):
         raise ValueError("buyer price batch requires 1..40 distinct nm_ids")
+    if budget_seconds is not None:
+        return _managed_cycle_read(nm_ids, runtime_dir=runtime_dir, budget_seconds=budget_seconds)
     def unavailable(reason: str) -> list[dict[str, Any]]:
         references = current_context_references()
         return [{**_unknown(nm_id, reason), **references} for nm_id in nm_ids]
@@ -690,7 +817,7 @@ def current_context_references() -> dict[str, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("read", "read-batch"))
+    parser.add_argument("command", choices=("read", "read-batch", "cycle-read", "cycle-context"))
     parser.add_argument("--nm-id", type=int)
     parser.add_argument("--nm-ids", default="")
     parser.add_argument("--budget-seconds", type=float, default=300)
@@ -702,6 +829,9 @@ def main() -> None:
     # the root-owned locks itself. The exact inherited open descriptions must
     # prove its parent's EX heavy and SH maintenance locks; raw CLI is closed.
     _runner_lock_proof(arguments.heavy_fd, arguments.maintenance_fd, arguments.runtime_dir)
+    if arguments.command == 'cycle-context':
+        print(json.dumps(current_context_references()))
+        return
     if arguments.command == "read":
         if arguments.nm_id is None:
             parser.error("--nm-id is required for read")
@@ -718,7 +848,10 @@ def main() -> None:
             def interrupt_batch(_signum: int, _frame: Any) -> None:
                 raise BatchInterrupted()
             signal.signal(signal.SIGTERM, interrupt_batch)
-            _read_batch_in_runner(nm_ids, budget_seconds=arguments.budget_seconds, on_result=lambda row: print(json.dumps(row, separators=(",", ":")), flush=True))
+            if arguments.command == 'cycle-read':
+                _read_cycle_in_runner(nm_ids, budget_seconds=arguments.budget_seconds)
+            else:
+                _read_batch_in_runner(nm_ids, budget_seconds=arguments.budget_seconds, on_result=lambda row: print(json.dumps(row, separators=(",", ":")), flush=True))
         except BatchInterrupted:
             raise SystemExit(75)  # Gracefully unwound through staged cleanup.
         except Exception:

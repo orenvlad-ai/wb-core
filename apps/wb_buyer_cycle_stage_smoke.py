@@ -35,7 +35,7 @@ class Clock:
 
 class Seller:
     def fetch(self, request):
-        return {'data': {'listGoods': [{'nmID': nm, 'discount': 0, 'clubDiscount': 0,
+        return {'data': {'listGoods': [{'nmID': nm, 'currencyIsoCode4217': 'RUB', 'discount': 0, 'clubDiscount': 0,
             'sizes': [{'sizeID': 1, 'price': 500, 'discountedPrice': 500, 'clubDiscountedPrice': 500}]}
             for nm in request.nm_ids]}}
 
@@ -190,6 +190,84 @@ class StageSmoke(unittest.TestCase):
                     con.close()
                 return super().fetch(request)
         self.assertEqual(self.run_stage(seller_source=LockProbingSeller())['status'], 'complete')
+    def test_legacy_same_slot_progress_import_and_rollback(self):
+        from packages.application.wb_buyer_authenticated_observations import begin_run, append_observation, classify_observation, finish_run
+        begin_run(self.runtime, run_id='legacy-before-switch', requested_nm_ids=[1,2,3],
+                  started_at=self.clock.now().isoformat(), catalog_slot_id='legacy-slot')
+        buyer = dict(self.read([3])[0], auth_run_reference='auth', profile_reference='profile')
+        append_observation(self.runtime, run_id='legacy-before-switch', observation=classify_observation(nm_id=3, buyer=buyer, seller=None))
+        finish_run(self.runtime, run_id='legacy-before-switch', finished_at=self.clock.now().isoformat(), status='partial', remaining_nm_ids=[1,2])
+        self.calls.clear()
+        with heavy_admitted(self.root, operation='switch'):
+            stage.switch_owner(self.runtime, mode='cycle', budget_seconds=5, reserve_seconds=30, now=self.clock.now)
+        result = self.run_stage()
+        self.assertEqual(self.calls, [[1,2]])
+        imported = next(row for row in result['item_states'] if row['nm_id'] == 3)
+        self.assertEqual(imported['run_id'], 'legacy-before-switch')
+        self.assertEqual(imported['last_observation_at'], buyer['measured_at'])
+        self.assertEqual(self.run_stage(), result)
+        with heavy_admitted(self.root, operation='switch'):
+            stage.switch_owner(self.runtime, mode='legacy', now=self.clock.now)
+            stage.switch_owner(self.runtime, mode='cycle', now=self.clock.now)
+        self.assertEqual(self.run_stage(), result)
+        self.clock.advance(3 * 3600)
+        self.run_stage()
+        self.assertEqual(self.calls[-1], [3,1,2])
+    def test_crashed_generation_progress_is_not_credited_to_new_generation(self):
+        read_state = stage._state
+        count = 0
+        def crash(runtime, key):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise RuntimeError('after first batch')
+            return read_state(runtime, key)
+        with patch.object(stage, '_state', side_effect=crash):
+            with self.assertRaisesRegex(RuntimeError, 'after first'):
+                self.run_stage(requested_nm_ids=list(range(1,71)), priority_nm_ids=[])
+        result = self.run_stage(requested_nm_ids=list(range(1,71)), priority_nm_ids=[],
+                                auth_run_reference='auth-B', profile_reference='profile-B')
+        self.assertEqual(sum(len(batch) for batch in self.calls[1:]), 70)
+        self.assertEqual(len(result['observed_nm_ids']), 70)
+        with stage.connect(self.runtime) as con:
+            observations = [json.loads(r[0]) for r in con.execute('SELECT payload_json FROM wb_buyer_authenticated_observations')]
+        self.assertEqual(sum(o['auth_run_reference']=='auth' for o in observations), 40)
+        self.assertEqual(sum(o['auth_run_reference']=='auth-B' for o in observations), 70)
+    def test_mixed_batch_generation_remains_debt(self):
+        def mixed(ids, **kwargs):
+            return [dict(row, auth_run_reference='auth' if row['nm_id']==1 else 'auth-B', profile_reference='profile') for row in self.read(ids)]
+        result = self.run_stage(buyer_read=mixed)
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(set(result['pending_nm_ids']), {1,2,3})
+        self.assertEqual(result['observed_nm_ids'], [])
+        self.assertEqual(result['auth_run_reference'], '')
+    def test_new_human_incident_notifies_once_again(self):
+        def sms(ids, **kwargs):
+            return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat()) for nm in ids]
+        self.assertTrue(self.run_stage(buyer_read=sms)['notification_required'])
+        with heavy_admitted(self.root, operation='confirm'):
+            stage.confirm_session(self.runtime, auth_run_reference='auth', profile_reference='profile', now=self.clock.now)
+        self.clock.advance(3 * 3600)
+        self.assertEqual(self.run_stage()['status'], 'complete')
+        self.clock.advance(3 * 3600)
+        self.assertTrue(self.run_stage(buyer_read=sms)['notification_required'])
+        self.assertEqual(stage.queue_readback(self.runtime)['human_attention'][0]['notification_count'], 2)
+        self.clock.advance(3 * 3600)
+        self.assertFalse(self.run_stage()['notification_required'])
+    def test_readback_tail_has_no_borrowed_attempt_time_and_next_slot_is_canonical(self):
+        def first(ids, **kwargs):
+            rows = self.read(ids)
+            self.clock.advance(5)
+            return rows
+        result = self.run_stage(requested_nm_ids=list(range(1,71)), priority_nm_ids=[], buyer_read=first,
+                                publication_cutoff=self.clock.now()+timedelta(hours=2))
+        tail = [r for r in result['item_states'] if r['nm_id']>40]
+        self.assertTrue(all(r['attempted_at']==r['last_observation_at']=='' for r in tail))
+        self.assertEqual(result['next_retry_at'], '2026-12-07T04:00:00+00:00')
+        self.clock.value = datetime(2026,12,7,16,tzinfo=timezone.utc)
+        result = self.run_stage(buyer_read=lambda ids,**kwargs: [])
+        self.assertEqual(result['next_retry_at'], '2026-12-07T19:00:00+00:00')
+        self.assertTrue(result['historical_debt'])
     def test_missing_and_session_rows_are_queue_only(self):
         first = self.run_stage(buyer_read=lambda ids, **kwargs: [])
         self.assertEqual(set(first['pending_nm_ids']), {1, 2, 3})
@@ -237,6 +315,187 @@ class StageSmoke(unittest.TestCase):
         self.assertEqual(result['reason'], 'business_day_changed')
         with stage.connect(self.runtime) as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM wb_buyer_authenticated_observations WHERE business_date='2026-12-08'").fetchone()[0], 0)
+    def _production_child_fixture(self, mode):
+        fixture = self.root / ('production-' + mode + '.py')
+        profile = self.root / 'profile'
+        profile.mkdir(exist_ok=True)
+        state = self.root / 'browser-state'
+        state.mkdir(exist_ok=True)
+        legacy = self.root / 'legacy-state'
+        legacy.mkdir(exist_ok=True)
+        ram = self.root / 'ram'
+        ram.mkdir(exist_ok=True)
+        (ram / '.package-sha256').write_text(chrome.runtime.PACKAGE_SHA256)
+        self.root.chmod(0o755)
+        code = f"""import os,sys,pwd,time,subprocess,json
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, {str(ROOT)!r})
+from apps import wb_buyer_chrome_price as price
+base=Path({str(self.root)!r})
+price.runtime.STATE=base/'browser-state'
+price.runtime.PROFILE=base/'profile'
+price.runtime.RUNTIME=base/'ram'
+price.runtime.CHROME=Path(sys.executable)
+price.runtime._ensure_user=lambda:pwd.getpwuid(os.getuid())
+price.legacy.load_recovery_config_from_env=lambda:SimpleNamespace(session=SimpleNamespace(state_dir=base/'legacy-state'),start_lock_path=base/'legacy-state'/'start.lock')
+price.legacy.read_recovery_status=lambda *a,**k:{{'running':False}}
+price.runtime.ensure_runner_idle=lambda:None
+price.runtime._available=lambda path:10**15
+price.runtime._root_reserve=lambda:0
+mode={mode!r}
+if mode=='ensure-user-hang':
+ def hung():
+  child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])
+  (base/'hung.pid').write_text(str(child.pid))
+  child.wait()
+ price.runtime._ensure_user=hung
+if mode=='raw-status-hang':
+ def hung_status(*a,**k):
+  child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])
+  (base/'hung.pid').write_text(str(child.pid))
+  child.wait()
+ price.auth.raw_status=hung_status
+if mode=='generation-change':
+ generation={{'run_id':'auth-A','status':'completed','login_confirmed':True}}
+ price.auth._read=lambda:dict(generation)
+ user=pwd.getpwnam('nobody')
+ price.pwd.getpwnam=lambda name:user
+ def read_batch(ids,*,budget_seconds,on_result):
+  on_result({{'nm_id':ids[0],'status':'observed','wallet_price':390,'normal_price':400,'authenticated_session_proof':True,'session_status':'authenticated_surface','measured_at':'2026-12-07T01:00:00+00:00'}})
+  generation['run_id']='auth-B'
+ price._read_batch_in_runner=read_batch
+price.main()
+"""
+        fixture.write_text(code)
+        return fixture
+    def _through_public_production_reader(self, mode, seconds=1):
+        fixture = self._production_child_fixture(mode)
+        real_popen = chrome.subprocess.Popen
+        def fixture_process(argv, **kwargs):
+            if len(argv)>1 and argv[1] == str(Path(chrome.__file__).resolve()):
+                argv = [argv[0], str(fixture), *argv[2:]]
+            return real_popen(argv, **kwargs)
+        with patch.object(chrome.subprocess, 'Popen', side_effect=fixture_process):
+            with heavy_admitted(self.root, operation='cycle'):
+                started = time.monotonic()
+                result = chrome.read_prices([1], runtime_dir=self.root, budget_seconds=seconds)
+                self.assertLess(time.monotonic()-started, seconds+1)
+                with self.assertRaises(HeavyAdmissionBusy):
+                    HeavyAdmissionLease(self.root, operation='competitor', independent=True)
+        return result
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'actual seller child and inherited FD proof')
+    def test_default_seller_envelope_uses_quote_time_across_delivery_skew(self):
+        """Delay only delivery on controlled clocks; execute the real HTTP child.
+
+        Both 300 and 300.001 seconds would look simultaneous if the parent
+        retimestamped the quote. The persisted source time must remain the
+        child's receipt, and only the first comparison is admissible.
+        """
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from packages.business_time import business_date_from_timestamp
+        from packages.application.business_data_cycle_dispatch import latest_slot
+        initial = datetime.now(timezone.utc)
+        if business_date_from_timestamp(initial.isoformat()) != business_date_from_timestamp((initial+timedelta(seconds=305)).isoformat()):
+            self.skipTest('same-day timestamp boundary test requires 305 seconds before business midnight')
+        requests = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                requests.append((self.path, body))
+                goods = [{'nmID': nm, 'currencyIsoCode4217': 'RUB', 'discount': 0, 'clubDiscount': 0,
+                          'sizes': [{'sizeID': 1, 'price': 500, 'discountedPrice': 500, 'clubDiscountedPrice': 500}]}
+                         for nm in body['nmList']]
+                raw = json.dumps({'data': {'listGoods': goods}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        real_transport = chrome.run_inherited_reader
+        try:
+            with patch.dict(os.environ, {'WB_API_TOKEN': 'local-fixture-only',
+                    'WB_OFFICIAL_API_BASE_URL': f'http://127.0.0.1:{server.server_port}'}):
+                for delay in (300, 300.001):
+                    with self.subTest(delivery_delay=delay):
+                        root = self.root / f'quote-{delay}'
+                        root.mkdir()
+                        runtime = SimpleNamespace(runtime_dir=root, db_path=root/'op.sqlite3')
+                        sqlite3.connect(runtime.db_path).close()
+                        self.clock.value = datetime.now(timezone.utc)
+                        self.clock.ticks = 0
+                        day = business_date_from_timestamp(self.clock.now().isoformat())
+                        quoted = {}
+                        def delivered(runtime_dir, command, **kwargs):
+                            self.assertEqual(Path(command[1]).name, 'wb_buyer_cycle_seller_reader.py')
+                            output, code = real_transport(runtime_dir, command, **kwargs)
+                            self.assertEqual(code, 0)
+                            envelope = json.loads(output)
+                            self.assertEqual(set(envelope), {'received_at', 'goods'})
+                            self.assertEqual(envelope['goods']['data']['listGoods'][0]['nmID'], 1)
+                            quoted['at'] = envelope['received_at']
+                            # Exact virtual transport delay after real child completion.
+                            self.clock.value = stage.stamp(quoted['at']) + timedelta(seconds=delay)
+                            self.clock.ticks += delay
+                            return output, code
+                        with heavy_admitted(root, operation='switch'):
+                            stage.switch_owner(runtime, mode='cycle', budget_seconds=600, reserve_seconds=30, now=self.clock.now)
+                        with patch.object(chrome, 'run_inherited_reader', side_effect=delivered):
+                            with heavy_admitted(root, operation='cycle'):
+                                result = stage.collect_cycle_stage(runtime, cycle_id='seller-envelope',
+                                    slot_utc=latest_slot(self.clock.now()), business_date=day,
+                                    publication_cutoff=self.clock.now()+timedelta(hours=1),
+                                    requested_nm_ids=[1], priority_nm_ids=[1], profile_reference='profile', auth_run_reference='auth',
+                                    buyer_read=self.read, seller_source=None, now=self.clock.now, monotonic=self.clock.mono)
+                        self.assertEqual(result['status'], 'complete')
+                        with stage.connect(runtime) as con:
+                            observation = json.loads(con.execute('SELECT payload_json FROM wb_buyer_authenticated_observations').fetchone()[0])
+                        self.assertEqual(observation['seller_measured_at'], quoted['at'])
+                        self.assertEqual((stage.stamp(observation['measured_at'])-stage.stamp(quoted['at'])).total_seconds(), delay)
+                        self.assertEqual(observation['effective_nonwallet_discount'], .2 if delay == 300 else None)
+                        self.assertEqual(observation['effective_discount_reason'],
+                            'calculated_current_profile_nonwallet' if delay == 300 else 'seller_buyer_timestamp_skew')
+            self.assertEqual(len(requests), 2)
+            self.assertTrue(all(path == '/api/v2/list/goods/filter' and body == {'nmList':[1]} for path, body in requests))
+        finally:
+            server.shutdown()
+            server.server_close()
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'genuine Linux root-owned inherited FDs')
+    def test_public_reader_bounds_external_start_lock_holder(self):
+        self._production_child_fixture('start-lock')
+        lock_path = self.root/'legacy-state'/'start.lock'
+        holder = subprocess.Popen([sys.executable,'-c',
+            "import fcntl,sys,time; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); print('held',flush=True); time.sleep(60)",
+            str(lock_path)], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), 'held')
+            rows = self._through_public_production_reader('start-lock')
+            self.assertTrue((self.root/'browser-state'/'profile_operation.lock').exists())
+            self.assertNotEqual(rows[0]['status'], 'observed')
+        finally:
+            holder.kill()
+            holder.wait(timeout=2)
+            holder.stdout.close()
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'genuine Linux root-owned inherited FDs')
+    def test_public_reader_bounds_hung_preflight_and_kills_descendants(self):
+        for mode in ('ensure-user-hang', 'raw-status-hang'):
+            rows = self._through_public_production_reader(mode)
+            self.assertNotEqual(rows[0]['status'], 'observed')
+            pid = int((self.root/'hung.pid').read_text())
+            path = Path(f'/proc/{pid}/stat')
+            if path.exists():
+                self.assertEqual(path.read_text().split(') ',1)[1][0], 'Z')
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'genuine Linux root-owned inherited FDs')
+    def test_public_reader_discards_ambiguous_generation(self):
+        rows = self._through_public_production_reader('generation-change', seconds=3)
+        self.assertNotEqual(rows[0]['status'], 'observed')
+        self.assertIsNone(rows[0]['wallet_price'])
+        self.assertEqual(rows[0]['auth_run_reference'], 'auth-B')
     @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'genuine Linux root-owned inherited FDs')
     def test_real_seller_http_deadline(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

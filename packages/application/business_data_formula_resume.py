@@ -50,7 +50,7 @@ BUYER_GUARD_SOURCES = {
         '4e83abf431b9c975ecf44fa26fc16b7ec678710fcfb8f7c675c3ccdd10ca6505',
         '7afd557b44e0b9c7723efa15af472ecb0f2e74cf0b9965fdd3f9dc3246afba4d',
         # Cycle owner refuses standalone work after the same default admission.
-        'b5dcf93b81066107aba8c573bf2b9d8cce3415449fe32e99da954d4c9d95f9c1',
+        '27c48a9edfe35fcda3b0c7dd222c9aea14b1c381dd1764ac5cd4861fc7047eed',
     ),
     'packages/application/business_data_procedure_admission.py': '2ba3dd96c2879bbece12e3133edffb4758bcb305d24663fbe133255a91d02096',
     'packages/application/business_data_write_barrier.py': 'f39e27d2c9f54812a565bc670fd79ea5132552caf8c82d9bc4360d2d408bb116',

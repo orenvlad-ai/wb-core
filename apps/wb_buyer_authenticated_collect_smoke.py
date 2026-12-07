@@ -30,7 +30,7 @@ from packages.application.wb_buyer_authenticated_observations import (  # noqa: 
 
 class Seller:
     def fetch(self, request):
-        return {"data": {"listGoods": [{"nmID": request.nm_ids[0], "vendorCode": "SECRET",
+        return {"data": {"listGoods": [{"nmID": request.nm_ids[0], "currencyIsoCode4217": "RUB", "vendorCode": "SECRET",
                  "discount": 87, "clubDiscount": 0, "sizes": [{"sizeID": 691548293,
                  "price": 1500, "discountedPrice": 195, "clubDiscountedPrice": 195,
                  "techSizeName": "private"}]}]}}
@@ -69,7 +69,7 @@ def _check_catalog_sweep(root: Path) -> None:
         def fetch(self, request):
             quotes.append(list(request.nm_ids))
             return {"data": {"listGoods": [
-                {"nmID": nm, "sizes": [{"sizeID": nm, "price": 1000, "discountedPrice": 200}]}
+                {"nmID": nm, "currencyIsoCode4217": "RUB", "sizes": [{"sizeID": nm, "price": 1000, "discountedPrice": 200}]}
                 for nm in request.nm_ids
             ]}}
 

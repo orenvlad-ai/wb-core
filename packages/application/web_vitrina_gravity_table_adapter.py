@@ -239,6 +239,7 @@ def _build_rows(
                     for key, values_list in row["filter_tokens"].items()
                 },
                 values=values,
+                source_provenance_by_date=dict(row.get("source_provenance_by_date") or {}) or None,
             )
         )
     return rows

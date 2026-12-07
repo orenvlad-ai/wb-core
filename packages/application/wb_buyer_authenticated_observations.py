@@ -330,7 +330,14 @@ def classify_observation(
     nonwallet = _positive(buyer.get("normal_price"))
     authenticated = buyer.get("authenticated_session_proof") is True and str(buyer.get("session_status")) == "authenticated_surface"
     observed = str(buyer.get("status")) == "observed" and authenticated and wallet is not None and nonwallet is not None
-    seller_sizes = _seller_sizes((seller or {}).get("sizes"))
+    # The browser parser only accepts the ruble price label. External data with
+    # an explicit different currency cannot populate either RUB price.
+    buyer_currency_valid = buyer.get("currency", "RUB") == "RUB"
+    observed = observed and buyer_currency_valid
+    seller_currency = (seller or {}).get("currency")
+    if not isinstance(seller_currency, str) or len(seller_currency) != 3 or not seller_currency.isascii() or not seller_currency.isalpha():
+        seller_currency = None
+    seller_sizes = _seller_sizes((seller or {}).get("sizes")) if seller_currency == "RUB" else []
     session_checked_at = str(buyer.get("session_checked_at") or "")
     if session_checked_at:
         _timestamp(session_checked_at)
@@ -346,7 +353,8 @@ def classify_observation(
     result: dict[str, Any] = {
         "nm_id": nm_id, "measured_at": measured_at,
         "status": "observed" if observed else "unavailable",
-        "reason": "" if observed else str(buyer.get("reason") or "authenticated_price_unavailable")[:80],
+        "reason": ("" if observed else "buyer_currency_unconfirmed" if not buyer_currency_valid
+                   else str(buyer.get("reason") or "authenticated_price_unavailable")[:80]),
         "buyer_wallet_price_rub": wallet if observed else None,
         "buyer_nonwallet_price_rub": nonwallet if observed else None,
         "effective_nonwallet_discount": None,
@@ -357,6 +365,7 @@ def classify_observation(
         "destination_context": {"status": "identified", "dest_id": destination_id} if destination_id is not None else {"status": "unknown"},
         "variant_context": "unknown",
         "currency": "RUB",
+        "seller_currency": seller_currency,
         "session_checked_at": session_checked_at,
         "profile_reference": profile_reference,
         "auth_run_reference": auth_run_reference,
@@ -371,6 +380,9 @@ def classify_observation(
         "seller_size_ids": [row["size_id"] for row in seller_sizes],
     }
     if not observed or not seller:
+        return result
+    if seller_currency != "RUB":
+        result["effective_discount_reason"] = "seller_currency_unconfirmed"
         return result
     if not seller_sizes:
         return result
@@ -391,6 +403,9 @@ def classify_observation(
         skew = abs((_timestamp(str(seller.get("measured_at") or "")) - _timestamp(measured_at)).total_seconds())
     except ValueError:
         result["effective_discount_reason"] = "seller_timestamp_missing"
+        return result
+    if business_date_from_timestamp(seller["measured_at"]) != business_date_from_timestamp(measured_at):
+        result["effective_discount_reason"] = "seller_buyer_business_date_mismatch"
         return result
     if skew > MAX_SELLER_SKEW_SECONDS:
         result["effective_discount_reason"] = "seller_buyer_timestamp_skew"
@@ -433,6 +448,7 @@ def import_verified_prior_evidence(runtime: Any, evidence: Mapping[str, Any]) ->
     if isinstance(prior_destination, Mapping):
         buyer["destination_context"] = {"dest_id": prior_destination.get("dest_id")}
     seller = {
+        "currency": "RUB",  # Verified import fields explicitly use *_rub.
         "measured_at": str(seller_raw.get("measured_at") or ""),
         "discount": seller_raw.get("discount"), "clubDiscount": seller_raw.get("club_discount"),
         "sizes": [{"sizeID": size.get("size_id"), "price": size.get("price_rub"),
@@ -517,10 +533,15 @@ def _projection_context(payload: Mapping[str, Any]) -> tuple[str, str]:
 def _same_price_variant(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
     if str(left.get("currency") or "RUB") != str(right.get("currency") or "RUB"):
         return False
-    # Existing classifier proves a single size or uniform seller prices for a
-    # single nm_id. Explicit variant identities, when present, must also agree.
-    for key in ("variant_reference", "seller_size_ids"):
-        if (left.get(key) or right.get(key)) and left.get(key) != right.get(key):
+    if (left.get("variant_reference") or right.get("variant_reference")) and left.get("variant_reference") != right.get("variant_reference"):
+        return False
+    left_sizes, right_sizes = left.get("seller_size_ids"), right.get("seller_size_ids")
+    if left_sizes or right_sizes:
+        # Seller transport order is not variant identity. Missing proof on one
+        # side still fails closed; only the same set of IDs can carry a metric.
+        if not isinstance(left_sizes, list) or not isinstance(right_sizes, list):
+            return False
+        if set(left_sizes) != set(right_sizes):
             return False
     return True
 
@@ -624,6 +645,46 @@ def _read_daily_projection(runtime: Any, business_date: str, wanted: list[int], 
             "items": items, "diagnostics": diagnostics}
 
 
+def _apply_stage_projection(projection: dict[str, Any], stage: Mapping[str, Any], *,
+                            cutoff_at: str, slot_started_at: str) -> None:
+    """Add this slot's queue/attempt outcomes without restamping daily facts."""
+    diagnostics = projection["diagnostics"]
+    item_states = {}
+    cutoff = _timestamp(cutoff_at)
+    slot_start = _timestamp(slot_started_at) if slot_started_at else None
+    for raw in stage.get("item_states", []) or []:
+        if not isinstance(raw, Mapping) or type(raw.get("nm_id")) is not int:
+            raise ValueError("invalid buyer stage item state")
+        nm_id = raw["nm_id"]
+        attempted_at = str(raw.get("attempted_at") or "")
+        if attempted_at and _timestamp(attempted_at) > cutoff:
+            raise ValueError("buyer stage attempt after projection cutoff")
+        attempted_in_slot = bool(attempted_at and (slot_start is None or _timestamp(attempted_at) >= slot_start))
+        state = {key: str(raw.get(key) or "") for key in
+                 ("state", "reason", "attempted_at", "last_observation_at", "origin_slot", "run_id")}
+        state.update({"nm_id": nm_id, "attempted_in_slot": attempted_in_slot})
+        if nm_id in item_states:
+            raise ValueError("duplicate buyer stage item state")
+        item_states[nm_id] = state
+        if attempted_in_slot:
+            diagnostics["latest_attempt_reason_by_nm_id"][str(nm_id)] = state["reason"]
+            diagnostics["latest_attempt_measured_at_by_nm_id"][str(nm_id)] = attempted_at
+    diagnostics["current_slot_item_states_by_nm_id"] = {str(nm): state for nm, state in sorted(item_states.items())}
+    diagnostics["stage_status"] = str(stage.get("status") or "")
+    diagnostics["stage_reason"] = str(stage.get("reason") or "")
+    for item in projection["items"]:
+        state = item_states.get(item["nm_id"])
+        if state is not None:
+            item["current_slot_state"] = state
+            if state["attempted_in_slot"]:
+                item["last_attempt_at"] = state["attempted_at"]
+                item["last_attempt_reason"] = state["reason"]
+    interrupted = (bool(stage.get("status")) and stage["status"] not in {"complete", "completed", "success"}) or bool(stage.get("pending_nm_ids"))
+    interrupted = interrupted or any(state["state"] != "observed" for state in item_states.values())
+    if interrupted and projection["kind"] == "success":
+        projection["kind"] = "incomplete"
+
+
 def load_daily_projection(runtime: Any, business_date: str, requested_nm_ids: list[int], *,
                           cutoff_at: str = "", slot_started_at: str = "", preserve_historical: bool = False) -> dict[str, Any]:
     """Independent same-day metrics, actual times and separate slot freshness.
@@ -668,6 +729,7 @@ def freeze_daily_projection(runtime: Any, *, publication_key: str, business_date
                       if "auth_run_reference" in stage or "profile_reference" in stage else None)
     projection = _read_daily_projection(runtime, business_date, wanted, cutoff_at=cutoff_at,
                                         slot_started_at=slot_started_at, active_context=active_context)
+    _apply_stage_projection(projection, stage, cutoff_at=cutoff_at, slot_started_at=slot_started_at)
     projection["diagnostics"].update({"publication_key": publication_key, "stage_result": deepcopy(dict(stage_result or {}))})
     serialized = json.dumps(projection, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     digest = hashlib.sha256(serialized.encode()).hexdigest()

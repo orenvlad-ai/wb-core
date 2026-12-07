@@ -372,6 +372,9 @@ def _build_rows(
                 section_id=section_labels[section_label],
                 group_id=group_labels[group_label],
                 cells=cells,
+                source_provenance_by_date={day: dict(details["source_provenance"])
+                    for day, details in (presentation_row.get("presentation_by_date") or {}).items()
+                    if isinstance(details.get("source_provenance"), dict)} or None,
                 search_text=" ".join(term for term in search_terms if term),
                 filter_tokens=_build_filter_tokens(
                     presentation_row,

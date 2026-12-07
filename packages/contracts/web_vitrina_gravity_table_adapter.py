@@ -76,6 +76,7 @@ class WebVitrinaGravityTableRow:
     search_text: str
     filter_tokens: dict[str, list[str]]
     values: dict[str, WebVitrinaGravityTableCellValue]
+    source_provenance_by_date: dict[str, dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

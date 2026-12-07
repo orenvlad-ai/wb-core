@@ -86,7 +86,7 @@ def _record_run(
             },
             seller={
                 "measured_at": timestamp,
-                "sizes": [{"sizeID": 1, "price": baseline, "discountedPrice": baseline}],
+                "currency": "RUB", "sizes": [{"sizeID": 1, "price": baseline, "discountedPrice": baseline}],
             } if observed else None,
         )
         assert observation["authenticated_spp"] is None
@@ -148,7 +148,7 @@ def main() -> None:
                    "wallet_price": 139.0, "normal_price": 144.0,
                    "auth_run_reference": "fixture-import-auth", "profile_reference": "fixture-import-profile"},
             seller={"measured_at": "2026-05-07T08:00:30Z",
-                    "sizes": [{"sizeID": 1, "price": 180.0, "discountedPrice": 180.0}]},
+                    "currency": "RUB", "sizes": [{"sizeID": 1, "price": 180.0, "discountedPrice": 180.0}]},
         ))
         finish_run(runtime, run_id="buyer-auth-evidence-fixture",
                    finished_at="2026-05-07T08:00:30Z", status="completed")
@@ -252,7 +252,7 @@ def main() -> None:
                    "wallet_price": 139.0, "normal_price": 144.0,
                    "auth_run_reference": "fixture-import-auth", "profile_reference": "fixture-import-profile"},
             seller={"measured_at": "2026-05-07T08:00:30Z",
-                    "sizes": [{"sizeID": 1, "price": 180.0, "discountedPrice": 180.0}]},
+                    "currency": "RUB", "sizes": [{"sizeID": 1, "price": 180.0, "discountedPrice": 180.0}]},
         ))
         finish_run(late_runtime, run_id="buyer-auth-evidence-before-bundle",
                    finished_at="2026-05-07T08:00:30Z", status="completed")

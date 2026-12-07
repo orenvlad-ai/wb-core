@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
 import json
+import hashlib
 import sqlite3
 from typing import Any
 
@@ -14,16 +14,17 @@ def preserved_historical_projection(runtime: Any, business_date: str, requested_
     with sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True) as connection:
         connection.execute("PRAGMA query_only=ON")
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "wb_buyer_authenticated_projection_inputs" in tables:
-            rows = connection.execute("SELECT cutoff_at,payload_json FROM wb_buyer_authenticated_projection_inputs WHERE business_date=?", (business_date,)).fetchall()
-            if rows:
-                _, serialized = max(rows, key=lambda row: datetime.fromisoformat(row[0].replace("Z", "+00:00")))
-                projection = json.loads(serialized)
-                projection["diagnostics"]["historical_policy"] = "preserve_latest_frozen_day_input"
-                return projection
         if "sheet_vitrina_v1_ready_snapshots" not in tables:
             return None
-        snapshots = connection.execute("SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots ORDER BY refreshed_at DESC").fetchall()
+        # A prepared freeze is not a publication. Resolve exactly one owning
+        # Ready column first; never scan/materialize all historical plan blobs.
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(sheet_vitrina_v1_ready_snapshots)")}
+        order = ("activated_at DESC,refreshed_at DESC,as_of_date DESC,bundle_version DESC"
+                 if {"activated_at", "as_of_date", "bundle_version"} <= columns else "refreshed_at DESC,rowid DESC")
+        published = connection.execute("""SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots AS snapshot
+            WHERE EXISTS (SELECT 1 FROM json_each(snapshot.plan_json,'$.date_columns') AS day WHERE day.value=?)
+            ORDER BY """ + order + " LIMIT 1", (business_date,)).fetchone()
+        snapshots = [published] if published is not None else []
     for (serialized,) in snapshots:
         plan = json.loads(serialized)
         dates = plan.get("date_columns", [])
@@ -38,6 +39,35 @@ def preserved_historical_projection(runtime: Any, business_date: str, requested_
         if not any(row_id.endswith("|buyer_wallet_price_rub") for row_id in cells):
             continue
         presentations = plan.get("metadata", {}).get("server_cell_presentation", {})
+        bindings = {str(details.get("frozen_input_digest") or details.get("source_provenance", {}).get("frozen_input_digest") or "")
+                    for row_id, dated in presentations.items() if row_id.split("|", 1)[-1] in KEYS
+                    for day, details in dated.items() if day == business_date}
+        bindings.discard("")
+        if len(bindings) > 1:
+            raise ValueError("historical buyer publication has conflicting frozen inputs")
+        if bindings:
+            binding = next(iter(bindings))
+            if "wb_buyer_authenticated_projection_inputs" not in tables:
+                raise ValueError("historical buyer published frozen input missing")
+            with sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True) as connection:
+                connection.execute("PRAGMA query_only=ON")
+                frozen = connection.execute("SELECT payload_json FROM wb_buyer_authenticated_projection_inputs "
+                    "WHERE business_date=? AND payload_digest=? LIMIT 1", (business_date, binding)).fetchone()
+            if frozen is None:
+                raise ValueError("historical buyer published frozen input missing")
+            projection = json.loads(frozen[0])
+            unbound = deepcopy(projection)
+            unbound["diagnostics"].pop("frozen_input_digest", None)
+            actual = hashlib.sha256(json.dumps(unbound, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            if actual != binding or projection["diagnostics"].get("frozen_input_digest") != binding:
+                raise ValueError("historical buyer published frozen input corrupt")
+            for item in projection["items"]:
+                for key in KEYS:
+                    row_id = f"SKU:{item['nm_id']}|{key}"
+                    if row_id in cells and (None if cells[row_id] == "" else cells[row_id]) != item.get(key):
+                        raise ValueError("historical buyer publication/frozen value mismatch")
+            projection["diagnostics"]["historical_policy"] = "preserve_exact_published_frozen_input"
+            return projection
         items, attempts, times = [], {}, {}
         metric_coverage = {key: {"covered_count": 0, "fresh_count": 0, "requested_count": len(requested_nm_ids)} for key in KEYS}
         for nm_id in requested_nm_ids:

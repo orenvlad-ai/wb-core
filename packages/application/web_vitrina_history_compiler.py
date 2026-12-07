@@ -57,7 +57,7 @@ def unpack_table(table: dict) -> tuple[dict, dict[str, dict[str, list]]]:
     static_columns = [c for c in columns if not c["id"].startswith("date:")]
     rows, dated = {}, {}
     for row in table["rows"]:
-        structural = {k: v for k, v in row.items() if k not in {"values", "search_text"}}
+        structural = {k: v for k, v in row.items() if k not in {"values", "search_text", "source_provenance_by_date"}}
         structural["values"] = {}
         dated[row["row_id"]] = {}
         for packed in row["values"]:

@@ -5594,6 +5594,39 @@ def _is_valid_temporal_candidate(
 ) -> bool:
     if payload is None or not _is_exact_snapshot_payload(payload, column_date):
         return False
+    if source_key == AUTHENTICATED_BUYER_SOURCE_KEY:
+        # Buyer pairs and the qualified discount have separate coverage. A
+        # genuine partial dated projection is admissible as partial, never as
+        # a complete source or as zero-filled missing SKU values.
+        d = _payload_diagnostics(payload)
+        if status.kind not in {"success", "incomplete"} or d.get("projection_policy") not in {
+                "authenticated_daily_independent_v2", "legacy_published_cells_preserved_v1"}:
+            return False
+        items = getattr(payload, "items", None)
+        if not isinstance(items, list) or not items or status.covered_count != len(items):
+            return False
+        ids = [getattr(item, "nm_id", None) for item in items]
+        if any(type(nm) is not int or nm <= 0 for nm in ids) or len(ids) != len(set(ids)):
+            return False
+        missing = list(status.missing_nm_ids)
+        if len(missing) != len(set(missing)) or set(ids) & set(missing) or len(ids) + len(missing) != status.requested_count:
+            return False
+        legacy = d.get("projection_policy") == "legacy_published_cells_preserved_v1"
+        for item in items:
+            if any(_numeric_payload_value(getattr(item, key, None)) <= 0 for key in
+                   ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub")):
+                return False
+            if not legacy:
+                if (getattr(item, "auth_run_reference", ""), getattr(item, "profile_reference", "")) != (
+                        d.get("current_auth_run_reference"), d.get("current_profile_reference")) or not all((
+                        d.get("current_auth_run_reference"), d.get("current_profile_reference"))):
+                    return False
+                try:
+                    if business_date_from_timestamp(getattr(item, "measured_at", "")) != column_date:
+                        return False
+                except (TypeError, ValueError):
+                    return False
+        return True
     if source_key == "ads_compact" and status.kind == "incomplete":
         d = _payload_diagnostics(payload)
         return bool(column_date >= "2026-09-11" and status.covered_count > 0

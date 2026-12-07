@@ -71,7 +71,7 @@ def _sanitize_seller_goods(payload: Mapping[str, Any], wanted: list[int], measur
                 break
             safe_sizes.append({key: size.get(key) for key in ("sizeID", "price", "discountedPrice", "clubDiscountedPrice")})
         result[good["nmID"]] = {
-            "measured_at": measured_at, "discount": good.get("discount"),
+            "measured_at": measured_at, "currency": good.get("currencyIsoCode4217"), "discount": good.get("discount"),
             "clubDiscount": good.get("clubDiscount"), "sizes": safe_sizes,
         }
     return result

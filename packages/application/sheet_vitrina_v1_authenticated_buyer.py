@@ -97,6 +97,8 @@ def projection_payload(projection: Mapping[str, Any], *, business_date: str) -> 
             detail += f"; {label}={metric['covered_count']}/{metric['requested_count']}"
             if diagnostics.get("slot_started_at"):
                 detail += f"; slot_{label}={metric['fresh_count']}/{metric['requested_count']}"
+    if diagnostics.get("stage_status"):
+        detail += f"; stage_status={diagnostics['stage_status']}; stage_reason={diagnostics.get('stage_reason', '')}"
     detail += "; expected_account_match=unknown; spp_evidence=components_unknown; business_completeness=shadow"
     return SimpleNamespace(
         kind=kind,
@@ -106,6 +108,8 @@ def projection_payload(projection: Mapping[str, Any], *, business_date: str) -> 
         missing_nm_ids=[] if scope_unknown else list(projection.get("missing_nm_ids") or []),
         items=items,
         diagnostics=diagnostics,
+        temporal_snapshot_acceptable=(kind == "incomplete" and diagnostics.get("projection_policy") in {
+            "authenticated_daily_independent_v2", "legacy_published_cells_preserved_v1"}),
         detail=detail,
     )
 
@@ -176,11 +180,16 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
             if failed:
                 reason += "Последняя попытка: " + "; ".join(f"{a['measured_at']} — {a['reason']}" for a in failed[:3]) + ". "
             stage = dict(diagnostics.get("stage_result") or {})
+            states = diagnostics.get("current_slot_item_states_by_nm_id", {})
+            slot_states = [dict(states[str(nm_id)]) for nm_id in ids if str(nm_id) in states]
             pending = set(stage.get("pending_nm_ids") or [])
-            unvisited = [nm_id for nm_id in ids if nm_id in pending]
+            unvisited = [nm_id for nm_id in ids if (str(nm_id) in states and
+                not states[str(nm_id)].get("attempted_in_slot") and states[str(nm_id)].get("state") != "observed")
+                or (str(nm_id) not in states and nm_id in pending)]
             stage_reason = str(stage.get("reason") or stage.get("status") or "")
-            if unvisited and stage_reason:
-                reason += f"Не проверено в этом окне: {len(unvisited)}/{len(ids)} SKU; причина: {stage_reason}. "
+            queue_reasons = list(dict.fromkeys(state["reason"] for state in slot_states if state["nm_id"] in unvisited and state.get("reason")))
+            if unvisited:
+                reason += f"Не проверено в этом окне: {len(unvisited)}/{len(ids)} SKU; причина: {', '.join(queue_reasons) or stage_reason}. "
                 if stage.get("next_retry_at"):
                     reason += f"Следующий повтор: {stage['next_retry_at']}. "
                 elif stage.get("next_retry") == "next_calendar_slot":
@@ -199,6 +208,8 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 "frozen_input_digest": diagnostics.get("frozen_input_digest", ""),
                 "projection_policy": diagnostics.get("projection_policy", "legacy"),
                 "metric_observations": facts, "latest_attempts": attempts,
+                "current_slot_item_states": slot_states,
+                "slot_state": "partial" if unvisited or any(s["state"] != "observed" for s in slot_states) else "complete" if slot_states else "unknown",
             }
             cell["source_provenance"] = {
                 "source_key": SOURCE_KEY, "business_date": slot.column_date,
@@ -211,6 +222,7 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 "slot_started_at": diagnostics.get("slot_started_at", ""),
                 "publication_cutoff_at": diagnostics.get("cutoff_at", ""),
                 "frozen_input_digest": diagnostics.get("frozen_input_digest", ""),
+                "current_slot_item_states": slot_states,
                 "unvisited_nm_ids": unvisited,
                 "queue_reason": stage_reason if unvisited else "",
                 "next_retry_at": str(stage.get("next_retry_at") or "") if unvisited else "",

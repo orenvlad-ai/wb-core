@@ -16,9 +16,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from packages.application.sheet_vitrina_v1_authenticated_buyer import authenticated_buyer_presentation, projection_payload
+from packages.application.sheet_vitrina_v1_live_plan import _capture_live_source, _is_valid_temporal_candidate
 from packages.application.wb_buyer_authenticated_observations import (
     append_observation, begin_run, buyer_projection_scope, classify_observation,
-    current_buyer_projection_scope, finish_run, freeze_daily_projection, load_daily_projection,
+    current_buyer_projection_scope, finish_run, freeze_daily_projection, load_daily_projection, _same_price_variant,
 )
 
 DAY = "2026-12-06"
@@ -29,8 +30,9 @@ def record(runtime, run, at, *, nm=1, seller_at=None, auth="a", profile="p", sta
              "authenticated_session_proof": status == "observed", "wallet_price": 399,
              "normal_price": 412, "auth_run_reference": auth, "profile_reference": profile,
              "reason": "buyer_login_required" if status != "observed" else ""}
-    seller = {"measured_at": seller_at or at,
-              "sizes": [{"sizeID": size, "price": 509, "discountedPrice": 509}]}
+    seller = {"currency": "RUB", "measured_at": seller_at or at,
+              "sizes": [{"sizeID": item_size, "price": 509, "discountedPrice": 509}
+                        for item_size in (size if isinstance(size, list) else [size])]}
     observation = classify_observation(nm_id=nm, buyer=buyer, seller=seller)
     begin_run(runtime, run_id=run, started_at=at, requested_nm_ids=[1, 2])
     append_observation(runtime, run_id=run, observation=observation)
@@ -80,6 +82,14 @@ def main():
         assert "budget_exhausted" in waiting["reason"] and "следующем плановом" in waiting["reason"]
         assert waiting["source_provenance"]["unvisited_nm_ids"] == [2]
         assert "Не проверено в этом окне" not in presentations["SKU:1|buyer_wallet_price_rub"][DAY]["reason"]
+        partial_status, partial_payload = _capture_live_source(source_key="wb_buyer_authenticated", temporal_slot="yesterday_closed",
+            temporal_policy="dual_day", column_date=DAY, requested_nm_ids=[1, 2], loader=lambda: payload)
+        candidate = dict(source_key="wb_buyer_authenticated", status=partial_status, payload=partial_payload,
+                         column_date=DAY, temporal_slot="yesterday_closed")
+        assert _is_valid_temporal_candidate(**candidate)
+        partial_payload.items.append(partial_payload.items[0])
+        assert not _is_valid_temporal_candidate(**candidate)
+        partial_payload.items.pop()
         assert current_buyer_projection_scope() is None
         assert load_daily_projection(runtime, DAY, [1, 2], cutoff_at="2026-12-06T15:10:00Z")["covered_count"] == 2
         before = load_daily_projection(runtime, DAY, [1, 2], cutoff_at="2026-12-06T15:09:59.999999Z")
@@ -92,6 +102,34 @@ def main():
             assert "identity changed" in str(error)
         else:
             raise AssertionError("frozen denominator silently changed")
+        published_rows = [[key, f"SKU:{nm}|{key}", next((item.get(key) for item in frozen["items"] if item["nm_id"] == nm), "")]
+                          for nm in (1, 2) for key in ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub", "effective_nonwallet_discount")]
+        published_plan = {"date_columns": [DAY], "sheets": [{"sheet_name": "DATA_VITRINA", "rows": published_rows}],
+            "metadata": {"server_cell_presentation": {row[1]: {DAY: {"frozen_input_digest": frozen["diagnostics"]["frozen_input_digest"]}}
+                                                       for row in published_rows}}}
+        with sqlite3.connect(db) as connection:
+            connection.execute("CREATE TABLE sheet_vitrina_v1_ready_snapshots(plan_json TEXT,refreshed_at TEXT)")
+            connection.execute("INSERT INTO sheet_vitrina_v1_ready_snapshots VALUES(?,?)", (json.dumps(published_plan), "2026-12-06T15:11:00Z"))
+        sms = freeze_daily_projection(runtime, publication_key="sms-with-daily-values", business_date=DAY,
+                requested_nm_ids=[1, 2], cutoff_at="2026-12-06T15:20:00Z", slot_started_at="2026-12-06T15:15:00Z",
+                stage_result={"status": "partial", "reason": "two_factor_required", "pending_nm_ids": [1, 2], "item_states": [
+                    {"nm_id": 1, "state": "pending", "reason": "two_factor_required", "attempted_at": "2026-12-06T15:15:01Z",
+                     "last_observation_at": "2026-12-06T15:10:00Z", "origin_slot": "slot-sms", "run_id": "sms-reader"},
+                    {"nm_id": 2, "state": "pending", "reason": "session_pause_tail", "attempted_at": "",
+                     "last_observation_at": "2026-12-06T15:10:00.000001Z", "origin_slot": "slot-sms", "run_id": ""}]})
+        assert sms["covered_count"] == 2 and sms["kind"] == "incomplete"
+        assert sms["diagnostics"]["latest_attempt_reason_by_nm_id"]["1"] == "two_factor_required"
+        assert sms["diagnostics"]["latest_attempt_measured_at_by_nm_id"]["2"] != "2026-12-06T15:15:01Z"
+        assert sms["diagnostics"]["current_slot_item_states_by_nm_id"]["2"]["attempted_in_slot"] is False
+        assert "stage_reason=two_factor_required" in projection_payload(sms, business_date=DAY).detail
+        assert _same_price_variant({"currency": "RUB", "seller_size_ids": [2, 1]}, {"currency": "RUB", "seller_size_ids": [1, 2]})
+        assert not _same_price_variant({"currency": "RUB", "seller_size_ids": [2, 1]}, {"currency": "RUB"})
+        reorder_db = Path(directory) / "reordered.sqlite"
+        sqlite3.connect(reorder_db).close()
+        reorder_runtime = SimpleNamespace(db_path=reorder_db)
+        record(reorder_runtime, "sizes-first", "2026-12-06T13:00:00Z", size=[1, 2])
+        record(reorder_runtime, "sizes-reordered", "2026-12-06T13:10:00Z", seller_at="2026-12-06T13:00:00Z", size=[2, 1])
+        assert load_daily_projection(reorder_runtime, DAY, [1])["items"][0]["effective_nonwallet_discount"] == 0.19057
         record(runtime, "variant", "2026-12-06T15:30:00Z", seller_at="2026-12-06T15:00:00Z", size=2)
         assert next(i for i in load_daily_projection(runtime, DAY, [1, 2])["items"] if i["nm_id"] == 1)["effective_nonwallet_discount"] is None
         # An unsuccessful first observation of a new profile invalidates the
@@ -116,8 +154,8 @@ def main():
         with buyer_projection_scope(publication_key="next-day-current", business_date="2026-12-07",
                 cutoff_at="2026-12-06T19:10:00Z", slot_started_at="2026-12-06T19:00:00Z"):
             preserved = load_daily_projection(runtime, DAY, [1, 2])
-            assert preserved["items"] == zero_context_frozen["items"]
-            assert preserved["diagnostics"]["historical_policy"] == "preserve_latest_frozen_day_input"
+            assert preserved["items"] == frozen["items"]
+            assert preserved["diagnostics"]["historical_policy"] == "preserve_exact_published_frozen_input"
         next_day = load_daily_projection(runtime, "2026-12-07", [1, 2])
         assert next_day["covered_count"] == 1 and next_day["items"][0]["account_identity"] == "unverified"
         # A pre-cutover published blank must stay blank until an explicit
