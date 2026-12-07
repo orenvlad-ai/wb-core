@@ -30,6 +30,25 @@ def process_identity(pid=None):
         raise CleanerError('process_identity_unknown','Не удалось проверить старый процесс',409)
 
 
+def verify_dispatch_seals(state, conn):
+    """A restored file must contain every irrevocable send admission."""
+    seals = state.get('seals')
+    if not isinstance(seals, dict):
+        raise CleanerError('restore_journal_gap', 'Отсутствует журнал внешнего допуска', 409)
+    if not seals:
+        return
+    missing = conn.execute("""
+        SELECT 1 FROM json_each(?) AS seal
+        LEFT JOIN cleaner_write_operations AS op ON op.operation_id=seal.key
+        WHERE op.operation_id IS NULL OR op.dispatch_count IS NOT 1 OR op.account IS NOT ?
+           OR op.target IS NOT json_extract(seal.value,'$.target')
+           OR op.candidate_digest IS NOT json_extract(seal.value,'$.digest')
+        LIMIT 1
+    """, (json.dumps(seals, separators=(',', ':')), state['account'])).fetchone()
+    if missing:
+        raise CleanerError('restore_journal_gap', 'Восстановленная копия не содержит всех допусков; требуется сверка', 409)
+
+
 class AdmissionGuard:
     def __init__(self, directory: Path, store):
         self.directory=Path(directory).resolve();self.store=store
@@ -98,10 +117,7 @@ class AdmissionGuard:
             ).fetchone()
             if not receipt or receipt['state'] not in {'confirmed', 'rejected'}:
                 raise CleanerError('rollback_readback_required', 'Перед возвратом требуется сверка принятой операции', 409)
-        for operation,seal in state['seals'].items():
-            row=conn.execute('SELECT account,target,candidate_digest,dispatch_count FROM cleaner_write_operations WHERE operation_id=?',(operation,)).fetchone()
-            if not row or row['dispatch_count']!=1 or row['account']!=state['account'] or row['target']!=seal['target'] or row['candidate_digest']!=seal['digest']:
-                raise CleanerError('restore_journal_gap','Восстановленная копия не содержит всех допусков; требуется сверка',409)
+        verify_dispatch_seals(state, conn)
 
     def activate(self,*,account,generation,evidence):
         """Explicit server release/recovery entry; never called from web/env/tick.

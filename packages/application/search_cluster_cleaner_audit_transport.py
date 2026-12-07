@@ -360,15 +360,26 @@ def accept_event(c, *, stream_id, receiver_generation, event):
     return "accepted"
 
 
+@contextmanager
+def _audit_reader(store):
+    """Select by the external owner; never infer legacy from a missing local row."""
+    with store.audit_source() as local:
+        if local is not None:
+            yield local, local_authority(local)
+        elif store.separated:
+            with store.read() as transport:
+                yield transport, None
+        else:
+            yield None, None
+
+
 def audit_status(store):
-    if not store.separated:
-        return dict(mode="legacy", pending=0, acknowledged=0)
-    with store.read() as c:
+    with _audit_reader(store) as (c, authority):
+        if c is None:
+            return dict(mode="legacy", pending=0, acknowledged=0)
         meta = dict(c.execute("SELECT * FROM cleaner_audit_source").fetchone())
-        authority = local_authority(c)
         if authority:
             maximum = c.execute('SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox').fetchone()[0]
-            store._validate_audit_source(c, store._audit_manifest())
             return dict(mode='local', pending=maximum-authority['committed_sequence'],
                         acknowledged=authority['committed_sequence'], legacy_acknowledged=meta['acknowledged'],
                         generation=authority['generation'], stream_id=meta['stream_id'],
@@ -667,10 +678,10 @@ class CleanerRegistryRouter:
 
         def call(c, **kwargs):
             if self.store.separated:
-                authority = local_authority(c)
-                if authority:
-                    self.store._validate_audit_source(c, self.store._audit_manifest())
-                if name == "prepare_search_cluster_operation_in_transaction" and not authority:
+                manifest = self.store._audit_manifest()
+                if manifest:
+                    self.store._validate_audit_source(c, manifest)
+                if name == "prepare_search_cluster_operation_in_transaction" and not manifest:
                     expected = c.execute(
                         "SELECT receiver_generation FROM cleaner_audit_source"
                     ).fetchone()[0]
@@ -704,13 +715,10 @@ class CleanerRegistryRouter:
 
 def require_dispatch_capacity(store):
     """Early wait gate; final local transaction repeats exact capacity admission."""
-    if not store.separated:
-        return
-    with store.read() as c:
+    with _audit_reader(store) as (c, authority):
+        if c is None:
+            return
         meta = c.execute("SELECT * FROM cleaner_audit_source").fetchone()
-        authority = local_authority(c)
-        if authority:
-            store._validate_audit_source(c, store._audit_manifest())
         pending = c.execute(
             "SELECT count(*) FROM cleaner_audit_outbox WHERE sequence>?",
             (authority['committed_sequence'] if authority else meta["acknowledged"],),

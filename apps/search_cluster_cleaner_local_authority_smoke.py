@@ -203,20 +203,48 @@ class AuthorityChecks(unittest.TestCase):
             self.assertEqual(f.rows('change_registry_annotation_revisions')[0]['annotation_revision_id'], 'fixture-local-root')
             self.assertEqual(len(f.fake.writes), 1)
 
-    def test_old_local_backup_cannot_regain_dispatch_right(self):
-        with fixture() as f:
-            self.activate(f)
-            backup_path = f.root / 'old-local.sqlite3'
-            with f.store.read() as source, closing(sqlite3.connect(backup_path)) as backup:
-                source.backup(backup)
-            self.run_once(f)
-            # Simulate restore of local DB while server-owned dispatch seals survive.
-            with closing(sqlite3.connect(backup_path)) as source, closing(sqlite3.connect(f.store.path)) as target:
-                source.backup(target)
-            with self.assertRaises(CleanerError):
-                with f.worker():
-                    pass
-            self.assertEqual(len(f.fake.writes), 1)
+    def test_restored_file_cannot_authorize_work_or_show_stale_history(self):
+        from packages.application import operator_operations as journal
+        from packages.application.change_registry_observer import ChangeRegistryReadSurface
+
+        def copy_db(src, dest):
+            with closing(sqlite3.connect(src)) as original, closing(sqlite3.connect(dest)) as copy:
+                original.backup(copy)
+
+        for pre_local in (True, False):
+            with self.subTest(pre_local=pre_local), fixture() as f:
+                split(f)
+                old = f.root / 'old.sqlite3'
+                good = f.root / 'current.sqlite3'
+                if pre_local:
+                    copy_db(f.store.path, old)
+                localize(f.store, f.guard, evidence='restored file regression')
+                f.guard.activate(account=f.account, generation='g1', evidence='synthetic activate')
+                if not pre_local:
+                    copy_db(f.store.path, old)
+                    self.run_once(f)
+                sent = len(f.fake.writes)
+                self.assertEqual(sent, int(not pre_local))
+                copy_db(f.store.path, good)
+                copy_db(old, f.store.path)
+
+                for probe in (f.store.audit_source_descriptor, lambda: audit_status(f.store),
+                              lambda: require_dispatch_capacity(f.store), lambda: deliver_audit(f.store),
+                              f.store.initialize, f.start):
+                    with self.assertRaises(CleanerError):
+                        probe()
+                with self.assertRaises(CleanerError):
+                    with f.worker() as (worker, _, __):
+                        worker.tick()
+                scope = ChangeRegistryReadSurface(f.store.registry.runtime_dir, seller_id=f.account.seller_id)
+                page = journal.journal(f.store.registry.resolve('operational'), allowed_domains={'keyword_cleaner'},
+                                       external_scope=scope)
+                self.assertEqual((page['status'], page['unavailable_domains']), ('partial', ['keyword_cleaner']))
+                self.assertEqual(len(f.fake.writes), sent)
+                copy_db(good, f.store.path)
+                self.assertEqual(f.store.audit_source_descriptor()['mode'], 'local')
+                self.assertEqual(audit_status(f.store)['acknowledged'], 2 * sent)
+                self.assertEqual(len(f.fake.writes), sent)
 
     def test_default_cutover_resumes_published_legacy_owner_before_localization(self):
         class Crash(BaseException):

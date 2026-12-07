@@ -236,7 +236,7 @@ class CleanerStore:
         return self.path != self.registry.resolve('operational')
 
     @contextmanager
-    def _session(self, *, mode, operation, timeout_ms=1000, isolation_level=''):
+    def _session(self, *, mode, operation, timeout_ms=1000, isolation_level='', pin_audit_snapshot=False, validate_in_writer=False):
         self.registry.runtime_dir.mkdir(parents=True, exist_ok=True)
         pinned = _MIGRATION_PIN.get() == str(self.registry.runtime_dir)
         context = nullcontext(None) if pinned else (self.registry.runtime_dir / 'cleaner-storage.lock').open('a+b')
@@ -251,11 +251,12 @@ class CleanerStore:
                         except (OSError,ValueError,KeyError,TypeError): pending=True
                         if pending:
                             raise CleanerError('storage_transition_pending','Переключение чистки ожидает завершения; история доступна',423)
+                manifest = external = None
                 if not pinned:
                     # Validate every application read/write before choosing a
                     # DB: a restored runtime cannot regain the legacy owner or
                     # expose stale requests/history on ordinary cleaner pages.
-                    self._verified_owner_manifest()
+                    manifest, external = self._verified_owner()
                 path = self.path
                 if path == self.registry.resolve('operational'):
                     with self.registry.session('operational', mode=mode, operation=operation,
@@ -267,12 +268,26 @@ class CleanerStore:
                     conn.row_factory = sqlite3.Row
                     conn.execute('PRAGMA foreign_keys=ON')
                     if mode=='ro': conn.execute('PRAGMA query_only=ON')
-                    try: yield conn
-                    finally: conn.close()
+                    try:
+                        if manifest and manifest.get('audit_mode') == 'local' and not validate_in_writer:
+                            # The routing files and an old SQLite backup can
+                            # name the same path. Verify the actual opened file
+                            # before handing any reader or writer to its caller.
+                            conn.execute('BEGIN')
+                            self._check_open_file(conn, manifest, external)
+                            if not pin_audit_snapshot:
+                                conn.rollback()
+                        yield conn
+                    finally:
+                        conn.close()
             finally:
                 if lock: fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _verified_owner_manifest(self):
+        manifest, _ = self._verified_owner()
+        return manifest
+
+    def _verified_owner(self):
         """Resolve a readable owner against the external transition/seal.
 
         A runtime backup is not an ownership grant. During a frozen transition
@@ -298,11 +313,11 @@ class CleanerStore:
                 # A never-separated legacy runtime does not require a new
                 # external directory. Actual separated services have a journal
                 # here even when every runtime ownership file is restored away.
-                return None
+                return None, None
             external = json.loads(admission_path.read_text())
             journal = json.loads(journal_path.read_text()) if journal_path.exists() else None
             if not manifest and not marker and not journal and not external.get('storage_owner') and not external.get('storage_path'):
-                return None
+                return None, external
             seal = external.get('storage_owner')
             if seal is not None and seal != manifest:
                 raise ValueError('external owner seal differs')
@@ -316,7 +331,7 @@ class CleanerStore:
                         raise ValueError('previous transition not completed')
                     if not journal and manifest is not None:
                         raise ValueError('missing previous transition')
-                    return manifest
+                    return manifest, external
             if not journal:
                 raise ValueError('missing external transition')
             if journal['phase'] == 'done':
@@ -332,7 +347,7 @@ class CleanerStore:
                                        and (manifest or {}).get('transition_id') == journal['id'])
                 if not new_owner_published and manifest != previous:
                     raise ValueError('unfinished transition owner differs')
-            return manifest
+            return manifest, external
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CleanerError('storage_owner_unavailable', 'Источник журнала чистки требует сверки внешнего перехода', 409) from exc
 
@@ -344,6 +359,12 @@ class CleanerStore:
         if manifest.get('state') != 'cutover' or not self.separated:
             raise CleanerError('audit_generation_mismatch', 'Источник журнала чистки не подтверждён', 409)
         return manifest
+
+    def _check_open_file(self, conn, manifest, external):
+        if manifest and manifest.get('audit_mode') == 'local':
+            from packages.application.search_cluster_cleaner_admission import verify_dispatch_seals
+            self._validate_audit_source(conn, manifest)
+            verify_dispatch_seals(external, conn)
 
     def _validate_audit_source(self, conn, manifest):
         from packages.contracts.search_cluster_cleaner import CleanerError
@@ -378,7 +399,7 @@ class CleanerStore:
         if nested and nested[0] == str(self.registry.runtime_dir):
             yield nested[1]
             return
-        with self._session(mode='ro', operation='cleaner_audit_source') as conn:
+        with self._session(mode='ro', operation='cleaner_audit_source', pin_audit_snapshot=True) as conn:
             manifest = self._audit_manifest()
             if not manifest:
                 token = _AUDIT_READ_PIN.set((str(self.registry.runtime_dir), None))
@@ -387,8 +408,10 @@ class CleanerStore:
                 finally:
                     _AUDIT_READ_PIN.reset(token)
                 return
-            conn.execute('BEGIN')
-            self._validate_audit_source(conn, manifest)
+            if not conn.in_transaction:
+                # Administrative callers already own the migration lock.
+                conn.execute('BEGIN')
+                self._validate_audit_source(conn, manifest)
             token = _AUDIT_READ_PIN.set((str(self.registry.runtime_dir), conn))
             try:
                 yield conn
@@ -442,7 +465,8 @@ class CleanerStore:
     def transaction(self, *, timeout_ms: int = 8000) -> Iterator[sqlite3.Connection]:
         # A manifest pin prevents migration during a transaction. No network
         # occurs here, whether the current owner is legacy or separated.
-        with self._session(mode="rw", operation="cleaner_transaction", timeout_ms=timeout_ms, isolation_level=None) as conn:
+        with self._session(mode="rw", operation="cleaner_transaction", timeout_ms=timeout_ms,
+                           isolation_level=None, validate_in_writer=True) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
@@ -450,6 +474,8 @@ class CleanerStore:
                     raise CleanerTransactionRolledBack('begin_not_accepted') from exc
                 raise
             try:
+                if _MIGRATION_PIN.get() != str(self.registry.runtime_dir):
+                    self._check_open_file(conn, *self._verified_owner())
                 yield conn
                 if self.separated:
                     from packages.application.search_cluster_cleaner_audit_transport import local_authority
