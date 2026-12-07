@@ -8,6 +8,7 @@ no capability to publish an answer.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 import math
 from typing import Any, Mapping, Protocol
@@ -181,7 +182,7 @@ class HttpBackedWbAutoanswersReadAdapter:
                 body,
                 retry_after_seconds=_retry_after_seconds(exc.headers),
             ) from exc
-        except (error.URLError, TimeoutError) as exc:
+        except (error.URLError, TimeoutError, ConnectionError, HTTPException) as exc:
             raise WbAutoanswersTransportError("WB Feedbacks API transport failed") from exc
         except json.JSONDecodeError as exc:
             raise WbAutoanswersTransportError("WB Feedbacks API returned non-JSON response") from exc
@@ -231,7 +232,7 @@ class HttpBackedWbAnswerWriter(HttpBackedWbAutoanswersReadAdapter):
                 response_body,
                 retry_after_seconds=_retry_after_seconds(exc.headers),
             ) from exc
-        except (error.URLError, TimeoutError) as exc:
+        except (error.URLError, TimeoutError, ConnectionError, HTTPException) as exc:
             raise WbAutoanswersTransportError("WB answer transport result is ambiguous") from exc
 
 

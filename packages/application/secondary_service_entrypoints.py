@@ -50,13 +50,18 @@ def cleaner_service_entrypoint(runtime_dir):
     return app
 
 
-def complaints_service_entrypoint(runtime_dir):
+def complaints_service_entrypoint(runtime_dir, *, require_isolated=True):
+    """Build only complaint owners; the compatible due-timer also serves legacy.
+
+    Neither caller represents a restart of the HTTP process. Native recovery
+    is deliberately disabled here; the isolated worker resumes accepted IDs.
+    """
     from packages.application.feedback_complaints_dispatch import (
         isolated,
         bind_entrypoint,
     )
 
-    if not isolated(runtime_dir):
+    if require_isolated and not isolated(runtime_dir):
         return None
     from packages.application.sheet_vitrina_v1_feedbacks import (
         SheetVitrinaV1FeedbacksBlock,

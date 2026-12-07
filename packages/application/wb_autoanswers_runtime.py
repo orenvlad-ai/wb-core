@@ -9112,6 +9112,7 @@ class AutoanswersRepository:
             return {**dict(claimed), "action": action}
 
     def _actor_has_ai_review_permission(self, conn: sqlite3.Connection, actor_id: str) -> bool:
+        del conn  # The autoanswers transaction does not own the user directory.
         actor = _clean_text(actor_id)
         if not actor:
             return False
@@ -9122,20 +9123,24 @@ class AutoanswersRepository:
         auth_enabled = bool(_clean_text(source.get("WB_CORE_WEB_AUTH_SESSION_SECRET")))
         if actor == "local_operator" and not auth_enabled:
             return True
-        table_exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_vitrina_v1_users'"
-        ).fetchone()
-        if table_exists is None:
+        from packages.application.storage_registry import StoreRegistry
+        authority = StoreRegistry(self.runtime_dir)
+        try:
+            with authority.session(
+                "operational", mode="ro", operation="autoanswers_review_authority"
+            ) as users:
+                if not users.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_vitrina_v1_users'"
+                ).fetchone():
+                    return False
+                row = users.execute(
+                    "SELECT is_active, allowed_sections_json FROM sheet_vitrina_v1_users "
+                    "WHERE lower(username)=lower(?) LIMIT 1", (actor,)
+                ).fetchone()
+        except (OSError, ValueError, sqlite3.Error):
+            # A stale local copy cannot grant publication while its authority is
+            # unavailable, replaced or has a different generation identity.
             return False
-        row = conn.execute(
-            """
-            SELECT is_active, allowed_sections_json
-            FROM sheet_vitrina_v1_users
-            WHERE lower(username)=lower(?)
-            LIMIT 1
-            """,
-            (actor,),
-        ).fetchone()
         if row is None or not bool(row["is_active"]):
             return False
         try:
