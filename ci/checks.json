@@ -595,12 +595,24 @@
       ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
+    "feedbacks_complaints_isolation": {
+      "patterns": [
+        "packages/application/feedback_complaints_dispatch.py",
+        "packages/application/sheet_vitrina_v1_feedbacks*complaints.py",
+        "apps/seller_portal_automation_guard.py",
+        "apps/seller_portal_feedbacks_complaint*.py",
+        "apps/feedbacks_complaints*.py"
+      ],
+      "commands": [["python3", "apps/feedbacks_complaints_isolation_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
+    },
     "search_cluster_cleaner": {
       "patterns": [
         "packages/contracts/search_cluster_cleaner.py",
         "packages/domain/search_cluster_*.py",
         "packages/application/search_cluster_cleaner*.py",
         "apps/search_cluster_cleaner*.py",
+        "apps/cleaner_warehouse_cycle_acceptance.py",
         "apps/registry_upload_http_entrypoint_live.py",
         "apps/registry_upload_http_entrypoint_hosted_runtime.py",
         "artifacts/registry_upload_http_entrypoint/nginx/public_route_allowlist.json",
@@ -621,6 +633,9 @@
           "apps/search_cluster_cleaner_holdout_smoke.py"
         ],
         ["python3", "apps/search_cluster_cleaner_write_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_separation_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_service_smoke.py"],
+        ["python3", "apps/cleaner_warehouse_cycle_acceptance.py", "cleaner_tx", "--split"],
         ["python3", "apps/search_cluster_cleaner_unknown_minus_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_initial_empty_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_registry_smoke.py"],

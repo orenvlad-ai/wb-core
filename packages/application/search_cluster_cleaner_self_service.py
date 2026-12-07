@@ -194,6 +194,24 @@ class ManualCleanerCoordinator:
         scan=dict(mode='manual',run_id=job['scan_run_id'],targets=targets)
         scan_op=self.operation_id(job_id,'scan',int(job.get('scan_attempt') or 0))
         stage=job['stage']
+        if self.cleaner.store.separated and not stage.endswith('_apply_claimed'):
+            # Expired/revoked authority leaves the original job and its exact
+            # stage queued. Accepted effects always continue readback by ID.
+            from packages.application.search_cluster_cleaner_authority import CleanerAuthority,is_daily_job
+            from packages.application.search_cluster_cleaner_admission import AdmissionGuard
+            directory=self.adapter.admission_dir
+            guard=AdmissionGuard(directory,self.cleaner.store)
+            with self.cleaner.store.read() as conn:
+                actor=None if is_daily_job(conn,self.cleaner.key,job) else self.owner.username
+            try:
+                with CleanerAuthority(directory,self.cleaner.store).permit(guard._load(),f"{target['advert_id']}:{target['nm_id']}",actor=actor):
+                    pass
+            except CleanerError as exc:
+                if job.get('authority_wait_reason')!=exc.code:
+                    self._save(job_id,state='waiting',authority_wait_reason=exc.code,error_code=exc.code,error=str(exc))
+                return
+            if job.get('authority_wait_reason'):
+                self._save(job_id,state='running',authority_wait_reason=None,error_code=None,error=None)
         if stage=='fetching':
             if float(job.get('next_readback_at') or 0)>time.time():return
             preview=self._launch('preview',scan_op,scan)

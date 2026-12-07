@@ -116,6 +116,8 @@ CONTINUOUS_OBSERVER_SERVICE_UNITS = tuple(
 )
 CONTINUOUS_INFRASTRUCTURE_SERVICE_UNITS = (
     "wb-core-registry-http.service",
+    "wb-core-search-cluster-cleaner.service",
+    "wb-core-feedbacks-complaints-worker.service",
     "wb-core-data-mcp.service",
     "wb-core-supplier-view.service",
 )

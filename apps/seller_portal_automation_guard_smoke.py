@@ -49,11 +49,17 @@ def _assert_acquire_release_and_busy() -> None:
                 runtime_dir=runtime_dir,
                 owner="smoke-owner-2",
                 purpose="smoke-reentrant",
-                run_id="run-2",
+                run_id="run-1",
                 expected_max_seconds=60,
             )
             if not reentrant.reentrant:
-                raise AssertionError(f"same process must be reentrant: {reentrant}")
+                raise AssertionError(f"same operation must be reentrant: {reentrant}")
+            try:
+                acquire_seller_portal_automation_lock(runtime_dir=runtime_dir, owner="smoke-other", purpose="distinct", run_id="run-2")
+            except SellerPortalAutomationBusy:
+                pass
+            else:
+                raise AssertionError("different operations in same PID must not share ownership")
         finally:
             lock.release()
         lock_path = seller_portal_automation_lock_path(runtime_dir)

@@ -365,6 +365,7 @@ def collect_seller_portal_rows(config: TargetRowProbeConfig, api_rows: list[dict
         )
         validate_storage_state_path_for_runtime(storage_state_path, runtime_dir)
         lock = acquire_seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=runtime_dir,
             owner=CONTRACT_NAME,
             purpose="target_row_probe",

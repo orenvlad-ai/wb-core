@@ -44,6 +44,16 @@
       "restart": false
     },
     {
+      "name": "wb-core-search-cluster-cleaner.service",
+      "enable": false,
+      "restart": false
+    },
+    {
+      "name": "wb-core-feedbacks-complaints-worker.service",
+      "enable": false,
+      "restart": false
+    },
+    {
       "name": "wb-core-web-vitrina-finished-snapshot.service",
       "enable": false,
       "restart": false

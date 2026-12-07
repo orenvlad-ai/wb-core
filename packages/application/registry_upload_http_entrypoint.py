@@ -1228,6 +1228,8 @@ class RegistryUploadHttpEntrypoint:
             complaints_block=self.feedbacks_complaints_block,
             now_factory=self.now_factory,
         )
+        from packages.application.feedback_complaints_dispatch import bind_entrypoint as bind_complaints_dispatch
+        bind_complaints_dispatch(self)
         self.ads_block = ads_block or SheetVitrinaV1AdsBlock(
             runtime=self.runtime,
             runtime_dir=self.runtime.runtime_dir,

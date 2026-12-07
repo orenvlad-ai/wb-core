@@ -7,6 +7,7 @@ from packages.application.business_data_procedure_admission import admitted_thre
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
+from uuid import uuid4
 from pathlib import Path
 import threading
 from typing import Any, Callable, Mapping
@@ -23,6 +24,7 @@ from apps.seller_portal_automation_guard import (
 from packages.application.sheet_vitrina_v1_feedbacks import SheetVitrinaV1FeedbacksBlock
 from packages.application.sheet_vitrina_v1_feedbacks_ai import MAX_ROWS_PER_RUN, SheetVitrinaV1FeedbacksAiBlock
 from packages.application import operator_feedback_complaint_schedules as operator_schedules
+from packages.application import feedback_complaints_dispatch as dispatch
 from packages.application import operator_complaint_runs as operator_runs
 from packages.application.sheet_vitrina_v1_feedbacks_complaints import (
     SUBMIT_JOB_MAX_SELECTED_IDS,
@@ -250,6 +252,7 @@ class JsonFileFeedbacksAutoComplaintsStore:
         return ids
 
     def _mark_interrupted_runs(self) -> None:
+        if dispatch.execution_mode(self.runtime_dir) != 'legacy':return
         with self._lock:
             payload = self._read_unlocked()
             changed = False
@@ -345,6 +348,17 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         self.store = store or JsonFileFeedbacksAutoComplaintsStore(runtime_dir, now_factory=self.now_factory)
         self.sleep_fn = sleep_fn or (lambda seconds: None)
 
+    def recover_dispatch(self):
+        if not dispatch.isolated(self.runtime_dir):return
+        dispatch.register(self.runtime_dir, "automatic", self._run_and_persist)
+        for run in self.store.read().get("runs", []):
+            if run.get("status") in ACTIVE_RUN_STATUSES:
+                schedule = run.get("dispatch_schedule") or (run.get(operator_runs.META) or {}).get("schedule")
+                if not schedule:
+                    schedule = next((item for item in self.store.read()["schedules"] if item["id"] == run.get("schedule_id")), None)
+                if schedule:
+                    dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(run["run_id"], "automatic", dict(schedule))
+
     def build_schedules(self) -> dict[str, Any]:
         payload = self.store.read()
         now = self.now_factory()
@@ -388,6 +402,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         journal_by_id = self._journal_by_feedback_id()
         return {
             "contract_name": RUNS_CONTRACT_NAME,
+            "queue": dispatch.ComplaintDispatch(self.runtime_dir).status(),
             "contract_version": CONTRACT_VERSION,
             "runs": [
                 _public_run(_reconcile_run_with_journal(operator_runs.retained_terminal(run,self.runtime_dir) or run, journal_by_id))
@@ -451,7 +466,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         del payload
         now = self.now_factory()
         active = self.store.active_run()
-        if active is not None:
+        if active is not None and not dispatch.isolated(self.runtime_dir):
             return {
                 "contract_name": TICK_CONTRACT_NAME,
                 "contract_version": CONTRACT_VERSION,
@@ -492,22 +507,31 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         async_run: bool,
         operator_command=None,
     ) -> dict[str, Any]:
+        dispatch.require_send_owner(self.runtime_dir)
         with self.store._lock:
             source=self.store._read_unlocked()
+            if dispatch.isolated(self.runtime_dir) and trigger_source == "scheduled":
+                prior_due = next((item for item in source['runs'] if item.get('schedule_id')==schedule.get('id') and item.get('due_at')==_iso_datetime(due_at)), None)
+                if prior_due:return prior_due
             if operator_command:
                 prior=operator_runs.prior(source,operator_command)
-                if prior:return prior
+                if prior:
+                    if dispatch.isolated(self.runtime_dir) and prior.get('status') in ACTIVE_RUN_STATUSES:
+                        prior_schedule=(prior.get(operator_runs.META) or {}).get('schedule') or prior.get('dispatch_schedule')
+                        dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(prior['run_id'], "automatic", dict(prior_schedule))
+                    return prior
                 if operator_schedules.revision(source)!=operator_command['request']['expected_source_revision']:
                     raise operator_runs.NotSaved('complaint_run_source_revision_stale')
                 schedule=next((item for item in source['schedules'] if item['id']==operator_command['request']['schedule_id']),None)
                 if schedule is None:raise operator_runs.NotSaved('complaint_run_schedule_missing')
-            active=next((item for item in source['runs'] if item['status'] in ACTIVE_RUN_STATUSES),None)
-            if active is not None:
-                if operator_command:raise operator_runs.NotSaved('complaint_run_native_busy')
-                return active
+            if not dispatch.isolated(self.runtime_dir):
+                active=next((item for item in source['runs'] if item['status'] in ACTIVE_RUN_STATUSES),None)
+                if active is not None:
+                    if operator_command:raise operator_runs.NotSaved('complaint_run_native_busy')
+                    return active
             if operator_command:operator_runs.reserve(source)
             now = _iso_now(self.now_factory)
-            run_id = operator_runs.native_id(operator_command) if operator_command else _new_run_id(self.now_factory)
+            run_id = operator_runs.native_id(operator_command) if operator_command else _new_run_id(self.now_factory) + ("_" + uuid4().hex[:8] if dispatch.isolated(self.runtime_dir) else "")
             window = _compute_window(schedule, due_at)
             run = {
                 "run_id": run_id,
@@ -521,12 +545,16 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 "timezone": schedule.get("timezone") or DEFAULT_TIMEZONE,
                 **window,
                 "hard_cap_per_run": schedule.get("hard_cap_per_run") or DEFAULT_HARD_CAP_PER_RUN,
+                "dispatch_schedule": dict(schedule),
                 "reason_counts": {},
                 "attempts": [],
                 "events": [_event("run_queued", "Auto complaints run queued", status="queued", at=now)],
             }
             if operator_command:run=operator_runs.attach(_normalize_run(run),operator_command,dict(schedule))
-            try:run=self.store.add_run(run)
+            try:
+                if dispatch.isolated(self.runtime_dir):
+                    run = dispatch.ComplaintDispatch(self.runtime_dir).accept_native(run_id, "automatic", dict(schedule), lambda: self.store.add_run(run))
+                else:run=self.store.add_run(run)
             except Exception:
                 if not operator_command:raise
                 # A lost atomic-replace acknowledgment is not a second source
@@ -536,27 +564,24 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 if committed is None:raise
                 run=committed
         if not operator_command:self.store.update_schedule_after_run(str(schedule.get("id") or ""), run)
+        dispatch.register(self.runtime_dir, "automatic", self._run_and_persist)
+        if dispatch.isolated(self.runtime_dir):
+            return run
         if async_run:
-            try:
-                thread = admitted_thread(self.runtime_dir,
-                    target=self._run_and_persist,
-                    args=(run_id, schedule),
-                    daemon=True,
-                    name=f"feedbacks-auto-complaints-{run_id}",
-                )
-                thread.start()
-            except Exception as exc:
-                if not operator_command:raise
-                failed=self.store.update_run(run_id,{'status':'error','finished_at':_iso_now(self.now_factory),'blocker_reason':'native worker did not start: '+_safe_text(str(exc),160)})
-                self.store.finalize_operator_run(failed)
+            thread = admitted_thread(self.runtime_dir, target=dispatch.drain if dispatch.isolated(self.runtime_dir) else self._run_and_persist,
+                args=(self.runtime_dir,) if dispatch.isolated(self.runtime_dir) else (run_id, schedule), daemon=True, name=f"feedbacks-auto-complaints-{run_id}")
+            thread.start()
         else:
-            self._run_and_persist(run_id, schedule)
+            if dispatch.isolated(self.runtime_dir):dispatch.drain(self.runtime_dir)
+            else:self._run_and_persist(run_id, schedule)
         return run
 
     def _run_and_persist(self, run_id: str, schedule: Mapping[str, Any]) -> None:
         claimed=[]
         try:
             run = self._run(run_id, schedule, on_claim=lambda:claimed.append(True))
+        except dispatch.ComplaintDeferred:
+            raise
         except Exception as exc:  # pragma: no cover - bounded fallback
             run = self.store.update_run(
                 run_id,
@@ -575,9 +600,10 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         started_at = _iso_now(self.now_factory)
         with self.store._lock:
             current=self.store.get_run(run_id)
+            if current.get("status") not in ACTIVE_RUN_STATUSES:return current
             if current.get(operator_runs.META):
                 operator_runs.validate(current)
-                if current['status']!='queued':return current
+                if current['status'] not in ACTIVE_RUN_STATUSES:return current
                 schedule=current[operator_runs.META]['schedule']
             run = self.store.update_run(run_id, {"status": "running", "started_at": started_at, "events": [_event("run_started", "Auto complaints run started", status="running", at=started_at)]})
         if on_claim:on_claim()
@@ -586,15 +612,16 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         try:
             storage_state_path = seller_portal_storage_state_path()
             validate_storage_state_path_for_runtime(storage_state_path, self.runtime_dir)
-            with seller_portal_automation_lock(
-                runtime_dir=self.runtime_dir,
-                owner=CONTRACT_NAME,
-                purpose="auto_complaints",
-                run_id=run_id,
-                expected_max_seconds=max(600, hard_cap * 180 + 900),
-            ) as lock:
-                run = self.store.update_run(run_id, {"automation_lock": lock.public_payload()})
-                return self._run_locked(run_id, schedule, run, hard_cap=hard_cap, storage_state_path=str(storage_state_path))
+            if not dispatch.isolated(self.runtime_dir):
+                with seller_portal_automation_lock(runtime_dir=self.runtime_dir, owner=CONTRACT_NAME,
+                        purpose="auto_complaints", run_id=run_id,
+                        expected_max_seconds=max(600, hard_cap * 180 + 900)) as lock:
+                    run = self.store.update_run(run_id, {"automation_lock": lock.public_payload()})
+                    return self._run_locked(run_id, schedule, run, hard_cap=hard_cap, storage_state_path=str(storage_state_path))
+            return self._run_locked(run_id, schedule, run, hard_cap=hard_cap, storage_state_path=str(storage_state_path))
+        except dispatch.ComplaintDeferred:
+            self.store.update_run(run_id, {"status": "queued", "blocker_reason": "seller_portal_automation_busy", "finished_at": ""})
+            raise
         except SellerPortalAutomationBusy as exc:
             return self.store.update_run(
                 run_id,
@@ -630,6 +657,19 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         hard_cap: int,
         storage_state_path: str,
     ) -> dict[str, Any]:
+        queue = dispatch.ComplaintDispatch(self.runtime_dir)
+        with queue.connect() as db:
+            unresolved = [dict(row) for row in db.execute("SELECT * FROM effects WHERE state!='confirmed' AND operation_id=?", (run_id + "_submit",))]
+        if unresolved:
+            try:
+                self.complaints_block._run_status_sync({"run_id": run_id + "_reconcile", "record_statuses": "all", "max_complaint_rows": 500})
+            except Exception as exc:
+                raise dispatch.ComplaintDeferred('complaint_readback_unavailable') from exc
+            for effect in unresolved:
+                record = self.complaints_block.journal.find_by_feedback_id(effect['feedback_id'])
+                if not record or record.get('complaint_status') not in {'waiting_response', 'satisfied', 'rejected'}:
+                    raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + effect['feedback_id'])
+                queue.confirm_effect(effect['feedback_id'], record)
         window_fetch_from = _parse_iso_required(str(run.get("window_fetch_from") or ""))
         window_to = _parse_iso_required(str(run.get("window_to") or ""))
         date_from = window_fetch_from.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
@@ -978,6 +1018,7 @@ def _normalize_run(run: Mapping[str, Any]) -> dict[str, Any]:
     status = str(run.get("status") or "queued").strip() or "queued"
     normalized = {
         "run_id": _safe_text(run.get("run_id"), 160),
+        "dispatch_schedule": dict(run.get("dispatch_schedule") or {}),
         "schedule_id": _safe_text(run.get("schedule_id"), 100),
         "trigger_source": _safe_text(run.get("trigger_source") or "manual", 40),
         "status": _safe_text(status, 80),

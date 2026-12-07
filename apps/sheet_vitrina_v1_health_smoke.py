@@ -471,7 +471,8 @@ def main() -> None:
         (item["source_key"], item["date_role"]): item
         for item in evaluation["expectation_matrix"]
     }
-    assert len(evaluation["expectation_matrix"]) == 30
+    assert len(evaluation["expectation_matrix"]) == 32
+    assert {role for source, role in cells if source == "wb_buyer_authenticated"} == {"yesterday_closed", "today_current"}
     assert "cost_price" not in {item["source_key"] for item in evaluation["expectation_matrix"]}
     assert "onec_stocks" not in {item["source_key"] for item in evaluation["expectation_matrix"]}
     assert cells[("sku_action_events", "yesterday_closed")]["expectation_state"] == "no_events"
@@ -778,16 +779,17 @@ def main() -> None:
             else:
                 raise AssertionError("health observation update was not rejected")
 
-    shell = object.__new__(RegistryUploadHttpEntrypoint)
-    shell.start_sheet_refresh_job = lambda *, as_of_date, auto_load: {
-        "as_of_date": as_of_date,
-        "auto_load": auto_load,
-    }
-    candidate = RegistryUploadHttpEntrypoint.start_sheet_auto_refresh_job(
-        shell,
-        trigger_source=SHEET_VITRINA_HEALTH_CANDIDATE_TRIGGER,
-    )
-    assert candidate == {"as_of_date": None, "auto_load": True}
+        shell = object.__new__(RegistryUploadHttpEntrypoint)
+        shell.runtime = runtime
+        shell.start_sheet_refresh_job = lambda *, as_of_date, auto_load: {
+            "as_of_date": as_of_date,
+            "auto_load": auto_load,
+        }
+        candidate = RegistryUploadHttpEntrypoint.start_sheet_auto_refresh_job(
+            shell,
+            trigger_source=SHEET_VITRINA_HEALTH_CANDIDATE_TRIGGER,
+        )
+        assert candidate == {"as_of_date": None, "auto_load": True}
 
     systemd_dir = ROOT / "artifacts" / "registry_upload_http_entrypoint" / "systemd"
     candidate_timer = (systemd_dir / "wb-core-sheet-vitrina-health-candidate.timer").read_text()
@@ -898,6 +900,10 @@ def _assert_sku_no_event_status_is_covered() -> None:
         Path(temp_dir.name),
         operational_db_path=Path(temp_dir.name) / "operational.sqlite",
     )
+    with sqlite3.connect(runtime.db_path) as conn:
+        from packages.application.registry_upload_db_backed_runtime import _ensure_schema
+        conn.row_factory = sqlite3.Row
+        _ensure_schema(conn)
     block = object.__new__(SheetVitrinaV1LivePlanBlock)
     block.runtime = runtime
     block.now_factory = lambda: NOW

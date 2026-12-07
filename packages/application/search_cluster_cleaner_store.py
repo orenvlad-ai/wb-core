@@ -5,12 +5,19 @@ is explicit; reads never migrate, dispatch jobs, or contact Wildberries.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import sqlite3
+import fcntl
+import json
+from pathlib import Path
 from typing import Iterator
 
 from packages.application.sqlite_contention import is_sqlite_contention_error
 from packages.application.storage_registry import StoreRegistry
+
+
+_MIGRATION_PIN = ContextVar('cleaner_storage_migration_pin', default=None)
 
 
 class CleanerTransactionRolledBack(sqlite3.OperationalError):
@@ -200,20 +207,69 @@ class CleanerStore:
     def __init__(self, registry: StoreRegistry):
         self.registry = registry
 
+    @property
+    def manifest_path(self):
+        return self.registry.runtime_dir / 'cleaner_storage_owner.json'
+
+    @property
+    def path(self):
+        if not self.manifest_path.exists():
+            return self.registry.resolve('operational')
+        from packages.contracts.search_cluster_cleaner import CleanerError
+        try:
+            manifest = json.loads(self.manifest_path.read_text())
+            path = (self.registry.runtime_dir / manifest['path']).resolve()
+            if manifest['version'] != 1 or manifest['state'] not in {'cutover','rollback'} or not path.is_relative_to(self.registry.runtime_dir):
+                raise ValueError()
+            if manifest['state'] == 'rollback':
+                if path != self.registry.resolve('operational'): raise ValueError()
+            elif path == self.registry.resolve('operational'): raise ValueError()
+            return path
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise CleanerError('storage_owner_invalid', 'Владелец хранилища чистки не подтверждён', 409) from exc
+
+    @property
+    def separated(self):
+        return self.path != self.registry.resolve('operational')
+
+    @contextmanager
+    def _session(self, *, mode, operation, timeout_ms=1000, isolation_level=''):
+        self.registry.runtime_dir.mkdir(parents=True, exist_ok=True)
+        pinned = _MIGRATION_PIN.get() == str(self.registry.runtime_dir)
+        context = nullcontext(None) if pinned else (self.registry.runtime_dir / 'cleaner-storage.lock').open('a+b')
+        with context as lock:
+            if lock: fcntl.flock(lock, fcntl.LOCK_SH)
+            try:
+                path = self.path
+                if path == self.registry.resolve('operational'):
+                    with self.registry.session('operational', mode=mode, operation=operation,
+                                               timeout_ms=timeout_ms, isolation_level=isolation_level) as conn:
+                        yield conn
+                else:
+                    conn = sqlite3.connect(path.as_uri() + ('?mode=ro' if mode=='ro' else '?mode=rw'),
+                                           uri=True, timeout=timeout_ms/1000, isolation_level=isolation_level)
+                    conn.row_factory = sqlite3.Row
+                    conn.execute('PRAGMA foreign_keys=ON')
+                    if mode=='ro': conn.execute('PRAGMA query_only=ON')
+                    try: yield conn
+                    finally: conn.close()
+            finally:
+                if lock: fcntl.flock(lock, fcntl.LOCK_UN)
+
     def initialize(self) -> None:
-        with self.registry.session("operational", mode="rw", operation="cleaner_schema") as conn:
+        with self._session(mode='rw', operation='cleaner_schema') as conn:
             install_schema(conn)
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
-        with self.registry.session("operational", mode="ro", operation="cleaner_read", timeout_ms=1000) as conn:
+        with self._session(mode="ro", operation="cleaner_read", timeout_ms=1000) as conn:
             yield conn
 
     @contextmanager
     def transaction(self, *, timeout_ms: int = 8000) -> Iterator[sqlite3.Connection]:
-        # The shared operational store has an hourly warehouse writer. SQLite's
-        # statement retry is safe here; no network call occurs in this scope.
-        with self.registry.session("operational", mode="rw", operation="cleaner_transaction", timeout_ms=timeout_ms, isolation_level=None) as conn:
+        # A manifest pin prevents migration during a transaction. No network
+        # occurs here, whether the current owner is legacy or separated.
+        with self._session(mode="rw", operation="cleaner_transaction", timeout_ms=timeout_ms, isolation_level=None) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:

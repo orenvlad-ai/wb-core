@@ -201,6 +201,7 @@ def run_scout(config: ScoutConfig) -> dict[str, Any]:
         runtime_dir = _runtime_dir_from_output_root(config.output_root)
         validate_storage_state_path_for_runtime(config.storage_state_path, runtime_dir)
         with seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=runtime_dir,
             owner="seller_portal_feedbacks_complaints_scout",
             purpose=config.mode,

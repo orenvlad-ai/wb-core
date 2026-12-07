@@ -103,7 +103,7 @@ class SellerPortalTransitCostNetworkJsonSource:
                 purpose="transit_cost_enrichment",
                 run_id=run_id,
                 expected_max_seconds=max(180, int(len(normalized_candidates) * self.search_wait_ms / 1000) + 120),
-                wait_seconds=0,
+                wait_seconds=120,
             ) as lock:
                 results: list[dict[str, Any]] = []
                 captured_cost_payloads: list[Mapping[str, Any]] = []

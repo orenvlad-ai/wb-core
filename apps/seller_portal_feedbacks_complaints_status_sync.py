@@ -179,6 +179,7 @@ def run_status_sync_for_runtime(
         )
         validate_storage_state_path_for_runtime(storage_state_path, runtime_dir)
         lock = acquire_seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=runtime_dir,
             owner=SYNC_CONTRACT_NAME,
             purpose="status_sync",

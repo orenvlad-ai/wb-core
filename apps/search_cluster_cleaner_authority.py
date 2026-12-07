@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Local administrator contract for SKU publication and revocable cleaner grants.
+
+This changes local authorization only and never contacts WB or starts a job.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+from packages.application.search_cluster_cleaner_web import CleanerWeb
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--runtime-dir", type=Path, required=True)
+    p.add_argument("--admission-dir", type=Path, required=True)
+    sub = p.add_subparsers(dest="action", required=True)
+    sub.add_parser("publish-catalog")
+    q = sub.add_parser("quiesce-legacy")
+    q.add_argument("--evidence", required=True)
+    for name in ("replace", "revoke", "restore-actor"):
+        q = sub.add_parser(name)
+        q.add_argument("--actor", required=True)
+        q.add_argument("--expected-revision", type=int, required=True)
+        if name == "replace":
+            q.add_argument("--grants", type=Path, required=True)
+        elif name == "revoke":
+            q.add_argument("--target", required=True)
+        else:
+            q.add_argument("--subject", required=True)
+    args = p.parse_args()
+    if args.action == "quiesce-legacy":
+        from packages.application.search_cluster_cleaner_lifecycle import (
+            request_quiesce,
+        )
+
+        print(
+            json.dumps(
+                request_quiesce(args.runtime_dir, evidence=args.evidence),
+                ensure_ascii=False,
+            )
+        )
+        return
+    web = CleanerWeb.from_env(args.runtime_dir)
+    cleaner = web.require_service()
+    authority = CleanerAuthority(args.admission_dir, cleaner.store)
+    if args.action == "publish-catalog":
+        result = authority.publish_catalog(cleaner.account)
+    elif args.action == "replace":
+        result = authority.replace_permissions(
+            account=cleaner.account,
+            generation=web.generation,
+            grants=json.loads(args.grants.read_text()),
+            actor=args.actor,
+            expected_revision=args.expected_revision,
+        )
+    elif args.action == "revoke":
+        result = authority.revoke(
+            args.target, actor=args.actor, expected_revision=args.expected_revision
+        )
+    else:
+        result = authority.restore_actor(
+            args.subject, actor=args.actor, expected_revision=args.expected_revision
+        )
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

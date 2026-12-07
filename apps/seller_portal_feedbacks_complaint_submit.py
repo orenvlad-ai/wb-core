@@ -12,6 +12,8 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+from packages.application.business_data_procedure_admission import admitted_write
+from packages.application.feedback_complaints_dispatch import ComplaintDispatch, require_send_owner, require_authority
 import os
 from pathlib import Path
 import re
@@ -156,6 +158,7 @@ class SubmitConfig:
     write_artifacts: bool
     deny_feedback_ids: tuple[str, ...] = DEFAULT_DENY_FEEDBACK_IDS
     target_feedback_id: str = ""
+    operation_id: str = ""
 
 
 def main() -> None:
@@ -224,11 +227,14 @@ def main() -> None:
 
 
 def run_submit(config: SubmitConfig) -> dict[str, Any]:
+    if not config.dry_run:
+        require_send_owner(config.runtime_dir)
+        require_authority(config.runtime_dir)
     if not config.dry_run and not config.submit_confirmation:
         raise RuntimeError("real complaint submission requires --i-understand-this-submits-complaints")
     if config.max_submit > MAX_SUBMIT_HARD_CAP:
         raise RuntimeError(f"max_submit hard cap is {MAX_SUBMIT_HARD_CAP}")
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    run_id = config.operation_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     try:
         storage_state_path = (
             seller_portal_storage_state_path(DEFAULT_STORAGE_STATE_PATH)
@@ -237,14 +243,7 @@ def run_submit(config: SubmitConfig) -> dict[str, Any]:
         )
         validate_storage_state_path_for_runtime(storage_state_path, config.runtime_dir)
         locked_config = SubmitConfig(**{**config.__dict__, "storage_state_path": storage_state_path})
-        with seller_portal_automation_lock(
-            runtime_dir=locked_config.runtime_dir,
-            owner=CONTRACT_NAME,
-            purpose="complaint_submit" if not locked_config.dry_run else "complaint_submit_dry_run",
-            run_id=run_id,
-            expected_max_seconds=max(300, int(locked_config.timeout_ms / 1000) * max(1, locked_config.max_submit) + 240),
-        ) as lock:
-            return _run_submit_locked(locked_config, run_id=run_id, automation_lock=lock.public_payload())
+        return _run_submit_locked(locked_config, run_id=run_id)
     except SellerPortalAutomationBusy as exc:
         return _submit_preflight_error_report(config, run_id=run_id, stage="automation_lock", error=busy_response_payload(exc.lock_payload))
     except SellerPortalStorageStatePolicyError as exc:
@@ -377,28 +376,34 @@ def _run_submit_locked(
         if str(row.get("feedback_id") or "") in selected_ids
         and not _candidate_by_id(candidates, str(row.get("feedback_id") or "")).get("skip_reason")
     ]
-    if selected_api_rows:
-        matching_report = collect_matching_rows(dry_config, selected_api_rows)
-        report["session"] = matching_report.get("session") or {}
-        report["navigation"] = matching_report.get("navigation") or {}
-        report["ui"] = matching_report.get("ui") or {}
-        if matching_report.get("errors"):
-            report["errors"].extend(matching_report["errors"])
-        ui_rows = report["ui"].get("rows") if isinstance(report["ui"].get("rows"), list) else []
-        apply_exact_matches(candidates, selected_api_rows, ui_rows)
-        enforce_submit_guards(candidates)
-        submit_candidates = order_candidates_for_actionability(
-            candidates,
-            selected_ids=selected_ids,
-        )
-        if submit_candidates:
-            modal_report = submit_modals_for_candidates(config, submit_candidates, selected_api_rows, journal, run_id=run_id)
-            report["session"] = modal_report.get("session") or report["session"]
-            report["navigation"] = modal_report.get("navigation") or report["navigation"]
-            report["ui"]["submit_ui"] = modal_report.get("ui") or {}
-            if modal_report.get("errors"):
-                report["errors"].extend(modal_report["errors"])
-            apply_modal_submit_results(candidates, modal_report.get("candidate_results") or [])
+    for selected_row in selected_api_rows:
+        if not config.dry_run:require_send_owner(config.runtime_dir)
+        portion_candidates = [candidate for candidate in candidates if candidate.get("feedback_id") == selected_row.get("feedback_id")]
+        with admitted_write(config.runtime_dir), seller_portal_automation_lock(runtime_dir=config.runtime_dir, owner=CONTRACT_NAME, inherit_operation=True,
+                purpose="complaint_submit", run_id=run_id + ":" + str(selected_row["feedback_id"]),
+                expected_max_seconds=max(60, int(config.timeout_ms / 1000) + 30), wait_seconds=0) as lock:
+            report["automation_lock"] = lock.public_payload()
+            matching_report = collect_matching_rows(dry_config, [selected_row])
+            report["session"] = matching_report.get("session") or {}
+            report["navigation"] = matching_report.get("navigation") or {}
+            report["ui"] = matching_report.get("ui") or {}
+            if matching_report.get("errors"):
+                report["errors"].extend(matching_report["errors"])
+            ui_rows = report["ui"].get("rows") if isinstance(report["ui"].get("rows"), list) else []
+            apply_exact_matches(portion_candidates, [selected_row], ui_rows)
+            enforce_submit_guards(portion_candidates)
+            submit_candidates = order_candidates_for_actionability(
+                portion_candidates,
+                selected_ids=[selected_row["feedback_id"]],
+            )
+            if submit_candidates:
+                modal_report = submit_modals_for_candidates(config, submit_candidates, [selected_row], journal, run_id=run_id)
+                report["session"] = modal_report.get("session") or report["session"]
+                report["navigation"] = modal_report.get("navigation") or report["navigation"]
+                report["ui"]["submit_ui"] = modal_report.get("ui") or {}
+                if modal_report.get("errors"):
+                    report["errors"].extend(modal_report["errors"])
+                apply_modal_submit_results(portion_candidates, modal_report.get("candidate_results") or [])
     report["candidates"] = candidates
     report["aggregate"] = build_submit_aggregate(candidates)
     report["final_conclusion"] = determine_final_conclusion(candidates, report["errors"])
@@ -624,6 +629,8 @@ def submit_modals_for_candidates(
         report["ui"]["blocker"] = "Seller Portal session is not valid"
         report["errors"].append({"stage": "session", "code": str(session.get("status") or ""), "message": str(session.get("message") or "")})
         return report
+    if not config.dry_run:
+        require_authority(config.runtime_dir, session)
     api_by_id = {str(row.get("feedback_id") or ""): row for row in api_rows}
     try:
         with sync_playwright() as playwright:
@@ -881,6 +888,19 @@ def submit_one_candidate(
             target_feedback_id=feedback_id,
         ),
     )
+    require_authority(config.runtime_dir)
+    dispatch = ComplaintDispatch(config.runtime_dir)
+    intent_record = journal_record_for_submit(api_row, candidate, result, status="error", run_id=run_id)
+    intent_record["submit_result"] = "unconfirmed_before_click"
+    intent_record["last_error"] = "Accepted send intent; exact WB readback required before another send"
+    if not dispatch.prepare_effect(feedback_id, run_id, intent_record):
+        result["blocker"] = "complaint_send_intent_exists; exact readback required"
+        result["submit_result"] = "submit_unconfirmed"
+        result["close_method"] = close_modal_without_submit(page)
+        return result
+    # Journal preparation is durable before the external click too. A crash in
+    # either local acknowledgment leaves a read-only recoverable intent.
+    journal.create_or_update(intent_record, retry_errors=config.retry_errors)
     result["final_submit_click_started_at"] = iso_now()
     capture_state["stage"] = "after_final_submit_click"
     submit_click = click_final_complaint_submit(page, result["submit_button_label"])
@@ -919,7 +939,9 @@ def submit_one_candidate(
         status=status,
         run_id=run_id,
     )
-    create_result = journal.create_or_update(result["journal_record"], retry_errors=config.retry_errors)
+    create_result = journal.create_or_update(result["journal_record"], retry_errors=True)
+    if submitted_like:
+        dispatch.confirm_effect(feedback_id, result["journal_record"])
     result["journal_write"] = {"created": create_result.created, "duplicate": create_result.duplicate, "complaint_id": create_result.record.get("complaint_id")}
     if not submitted_like:
         result["blocker"] = blocker_for_submit_result(result)

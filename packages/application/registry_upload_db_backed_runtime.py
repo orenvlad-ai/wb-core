@@ -2692,6 +2692,9 @@ class RegistryUploadDbBackedRuntime:
         is_active = existing.get("is_active", True)
         if "is_active" in updates:
             is_active = bool(updates.get("is_active"))
+        if not is_active or role not in {"admin", "operator"} or "ads" not in allowed_sections:
+            from packages.application.search_cluster_cleaner_authority import revoke_actor_before_role_change
+            revoke_actor_before_role_change(self.runtime_dir, str(existing["username"]))
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)

@@ -106,6 +106,7 @@ def journal(db_path, *, page=1, limit=25, allowed_domains=None, allowed_sections
     selected = allowed if domain in ('', 'all') else allowed.intersection({domain})
     file_items = facilities.journal_entries(db_path, request_scope=request_scope) if request_scope and not supplier_safe and facilities.DOMAIN in selected else []
     file_items.extend(spp_jobs.items(selected=selected,scope=spp_scope,db_path=db_path))
+    file_items.extend(cleaner.separated_items(selected=selected,scope=cleaner_scope))
     with closing(overhead.readonly(db_path)) as conn:
         sources=supplier_journal.sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe, db_path=db_path, runtime_dir=runtime_dir)
         sources.extend(_trade_sources(conn, selected=selected, request_scope=request_scope, supplier_safe=supplier_safe))
@@ -214,6 +215,8 @@ def read_acceptance(db_path, identity, *, allowed_domains=None, allowed_sections
         allowed.intersection_update({domain})
     spp_receipt=spp_jobs.read(identity=identity,selected=allowed,scope=spp_scope,db_path=db_path)
     if spp_receipt:return _common(spp_receipt)
+    cleaner_receipts=cleaner.separated_items(selected=allowed,scope=cleaner_scope,identity=identity)
+    if cleaner_receipts:return _common(cleaner_receipts[0])
     if request_scope and not supplier_safe and facilities.DOMAIN in allowed:
         result = facilities.read(db_path, request_scope=request_scope, operation_id=identity)
         if result.get('status') == 'accepted' and result.get('acceptance'):

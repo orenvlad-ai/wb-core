@@ -343,6 +343,8 @@ class KeywordCleaner:
         return result["verdict"]
 
     def _new_run(self,c,kind,trigger,*,request_id=None,targets=(),review_id=None,override_revision=None,apply_group_id=None,continuation_number=0) -> str:
+        if c.execute("SELECT count(*) FROM cleaner_runs WHERE account=? AND state IN('queued','accepted','running')",(self.key,)).fetchone()[0]>=1000:
+            raise CleanerError('cleaner_queue_full','Очередь заполнена. Принятые задания сохранены',429)
         s=self._settings(c);rid=new_id();now=self.clock()
         c.execute("""INSERT INTO cleaner_runs(run_id,account,kind,trigger,state,phase,created_at,request_id,captured_versions,targets,review_id,override_revision,apply_group_id,continuation_number)
           VALUES(?,?,?,?,'queued','queued',?,?,?,?,?,?,?,?)""",(rid,self.key,kind,trigger,now,request_id,canonical(dict(settings=s["revision"],rules=s["rules_version"],rules_hash=self.rules_digest,classifier_source_sha256=self.rules_source_digest,generation=s["generation"])),canonical(list(targets)),review_id,override_revision,apply_group_id,continuation_number))
