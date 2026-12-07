@@ -8,7 +8,7 @@ legacy Prices/Ads/SKU audit evidence.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import base64
@@ -2028,32 +2028,63 @@ class ChangeRegistryRepository:
         return None
 
     @contextmanager
-    def _annotation_transaction(self, kind, identity):
+    def _subject_reader(self, kind, identity):
+        """Return the live owner and whether this immutable subject moves with cleaner history."""
         from packages.application.search_cluster_cleaner_store import CleanerStore
+        from packages.application.storage_registry import StorageRegistryError
 
-        keys = {"operation": (OPERATIONS_TABLE, "operation_id"),
-                "change_item": (ITEMS_TABLE, "change_item_id"), "fact": (FACTS_TABLE, "fact_id")}
-        if kind not in keys:
-            with self._transaction("append_annotation_revision") as conn:
-                yield conn
-            return
-        table, key = keys[kind]
-        store = CleanerStore(self.store_registry)
-        with store.audit_source() as local:
-            if local is None or not local.execute(
-                f"SELECT 1 FROM {table} WHERE {key}=?", (identity,),
-            ).fetchone():
-                with self._transaction("append_annotation_revision") as conn:
-                    yield conn
+        table, key, belongs_to_cleaner = {
+            "operation": (OPERATIONS_TABLE, "operation_id", "s.source_surface='search_cluster_cleaner'"),
+            "change_item": (ITEMS_TABLE, "change_item_id",
+                            f"EXISTS(SELECT 1 FROM {OPERATIONS_TABLE} o WHERE o.operation_id=s.operation_id "
+                            "AND o.source_surface='search_cluster_cleaner')"),
+            "fact": (FACTS_TABLE, "fact_id",
+                     f"EXISTS(SELECT 1 FROM {FACT_LINKS_TABLE} l JOIN {ITEMS_TABLE} i USING(change_item_id) "
+                     f"JOIN {OPERATIONS_TABLE} o USING(operation_id) WHERE l.fact_id=s.fact_id "
+                     "AND o.source_surface='search_cluster_cleaner')"),
+        }[kind]
+        # Prices, ads and other common subjects are independent of the
+        # cleaner file and its owner marker. Pin this proof through the read.
+        with ExitStack() as stack:
+            try:
+                common = stack.enter_context(self._read_session("subject_owner"))
+                common.execute("BEGIN")
+                fixed = common.execute(
+                    f"SELECT 1 FROM {table} s WHERE s.{key}=? AND NOT ({belongs_to_cleaner})", (identity,)
+                ).fetchone()
+            except (OSError, sqlite3.Error, StorageRegistryError, ChangeRegistryError):
+                fixed = None
+            if fixed:
+                yield common, False
                 return
-        # End the reader before taking the writer in DELETE mode. Pin the
-        # owner again; a completed rollback has copied this exact subject.
-        with store.audit_source_transaction() as local:
+        with CleanerStore(self.store_registry).audit_source() as local:
             if local is not None:
-                yield local
+                self._required_row(local, table, key, identity)
+                yield local, True
             else:
-                with self._transaction("append_annotation_revision") as conn:
-                    yield conn
+                with self._read_session("subject_owner") as common:
+                    common.execute("BEGIN")
+                    self._required_row(common, table, key, identity)
+                    yield common, True
+
+    @contextmanager
+    def _annotation_transaction(self, kind, identity):
+        if kind in {"operation", "change_item", "fact"}:
+            with self._subject_reader(kind, identity) as (_, movable):
+                pass
+            if movable:
+                # Close the DELETE-mode reader before opening a writer. Pin
+                # ownership again because rollback may have finished meanwhile.
+                from packages.application.search_cluster_cleaner_store import CleanerStore
+                with CleanerStore(self.store_registry).audit_source_transaction() as local:
+                    if local is not None:
+                        yield local
+                    else:
+                        with self._transaction("append_annotation_revision") as conn:
+                            yield conn
+                return
+        with self._transaction("append_annotation_revision") as conn:
+            yield conn
 
     def append_annotation_revision(
         self,
@@ -2935,18 +2966,8 @@ class ChangeRegistryRepository:
                 raise ChangeRegistryError("borrowed operation reader requires the pinned query-only operational store")
             _require_initialized_schema(connection)
             return self._read_operation_conn(connection, exact_id)
-        from packages.application.search_cluster_cleaner_store import CleanerStore
-        with CleanerStore(self.store_registry).audit_source() as local:
-            if local is not None and local.execute(
-                f"SELECT 1 FROM {OPERATIONS_TABLE} WHERE operation_id=? AND source_surface='search_cluster_cleaner'",
-                (exact_id,),
-            ).fetchone():
-                return self._read_operation_conn(local, exact_id)
-            with self._read_session("read_operation") as conn:
-                native = self._read_operation_conn(conn, exact_id)
-                if local is not None and native['operation']['source_surface'] == 'search_cluster_cleaner':
-                    raise ChangeRegistryError("cleaner operation missing from its authoritative history")
-                return native
+        with self._subject_reader("operation", exact_id) as (conn, _):
+            return self._read_operation_conn(conn, exact_id)
 
     def _read_operation_conn(self, conn: sqlite3.Connection, exact_id: str) -> dict[str, Any]:
         operation = self._required_row(

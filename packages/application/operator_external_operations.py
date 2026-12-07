@@ -118,7 +118,7 @@ def read_native(db_path, *, domain, native_id, allowed_domains, scope):
     from packages.application.operator_ff_overhead import readonly
     if domain not in SURFACES or not isinstance(native_id,str) or not native_id or len(native_id)>256:
         raise ValueError('operator_external_native_identity_invalid')
-    if domain not in set(allowed_domains):return None
+    if domain not in set(allowed_domains) or not isinstance(scope, ChangeRegistryReadSurface):return None
     from packages.application.operator_journal_sources import HistoryUnavailable
     with ExitStack() as stack:
         local = stack.enter_context(cleaner_history(db_path, scope)) if domain == 'keyword_cleaner' else None
@@ -138,7 +138,6 @@ def read_native(db_path, *, domain, native_id, allowed_domains, scope):
 
 def decorate(result, *, db_path, scope, domain):
     """Attach only a native existing receipt; source success survives read failure."""
-    from packages.application.operator_journal_sources import HistoryUnavailable
     result=dict(result)
     identity=str(result.get('registry_operation_id') or '')
     native_id=str(result.get('operation_id') or (result.get('event') or {}).get('correlation_id') or '')
@@ -146,7 +145,7 @@ def decorate(result, *, db_path, scope, domain):
         from packages.application.operator_operations import read_acceptance
         receipt=(read_acceptance(db_path,identity,allowed_domains={domain},external_scope=scope)
             if identity else read_native(db_path,domain=domain,native_id=native_id,allowed_domains={domain},scope=scope) if native_id else None)
-    except (ValueError,OSError,sqlite3.Error,HistoryUnavailable):receipt=None
+    except (ValueError,OSError,sqlite3.Error):receipt=None
     if receipt:result['acceptance']=receipt
     else:result['operator_projection']={'status':'not_tracked','reason_code':'native_receipt_unavailable',
         'reason_ru':'Результат проверяется в исходном задании. Подтверждение внешнего изменения ещё не получено.'}

@@ -30,16 +30,26 @@ class FeedbackSurface:
     actor: str = ''
     account_id: str = ''
 
+    unavailable: frozenset = frozenset()
+
     @classmethod
     def from_entrypoint(cls, entrypoint, *, actor):
-        runtime=Path(entrypoint.runtime.runtime_dir).resolve()
-        if not getattr(entrypoint,'autoanswers_repository',None) or not getattr(entrypoint,'buyer_support_pilot',None):return None
         from packages.application.wb_autoanswers_runtime import autoanswers_store_path
-        if Path(entrypoint.autoanswers_repository.db_path).resolve()!=autoanswers_store_path(runtime).resolve() or Path(entrypoint.buyer_support_pilot.store.path).resolve()!=runtime/'buyer-support'/'pilot.sqlite3':
-            raise ValueError('operator_feedback_owner_binding_invalid')
-        return cls(runtime, runtime/Path(entrypoint.autoanswers_repository.db_path).name,
-                   runtime/'buyer-support'/'pilot.sqlite3',str(entrypoint.buyer_support_pilot.config.cabinet),actor,
-                   str(getattr(getattr(entrypoint,'change_registry_read_surface',None),'seller_id','') or ''))
+        runtime = Path(entrypoint.runtime.runtime_dir).resolve()
+        auto = getattr(entrypoint, 'autoanswers_repository', None)
+        buyer = getattr(entrypoint, 'buyer_support_pilot', None)
+        seller = getattr(getattr(entrypoint, 'change_registry_read_surface', None), 'seller_id', '')
+        auto_path = autoanswers_store_path(runtime)
+        buyer_path = runtime / 'buyer-support' / 'pilot.sqlite3'
+        unavailable = set()
+        if auto is None or Path(auto.db_path).resolve() != auto_path.resolve():
+            unavailable.add('feedback_reply')
+        if buyer is None or Path(buyer.store.path).resolve() != buyer_path:
+            unavailable.add('buyer_support')
+        if not seller:
+            unavailable.add('feedback_complaint')
+        return cls(runtime, auto_path, buyer_path, buyer.config.cabinet if buyer else '',
+                   actor, str(seller or ''), frozenset(unavailable))
 
 
 @contextmanager
@@ -69,6 +79,9 @@ def _exists(conn, alias, table):
 
 def sources(conn, *, selected, scope):
     if not isinstance(scope, FeedbackSurface):return []
+    if scope.unavailable.intersection(selected):
+        from packages.application.operator_journal_sources import HistoryUnavailable
+        raise HistoryUnavailable(scope.unavailable.intersection(selected))
     from packages.application.wb_autoanswers_runtime import autoanswers_store_path
     runtime=scope.runtime_dir.resolve()
     if scope.autoanswers_db.resolve()!=autoanswers_store_path(runtime).resolve() or scope.buyer_db.resolve()!=runtime/'buyer-support'/'pilot.sqlite3':
@@ -159,15 +172,20 @@ def buyer_public(conn,row):
 
 
 def complaint_items(*, selected, scope):
-    if 'feedback_complaint' not in selected or not isinstance(scope,FeedbackSurface) or not scope.actor or not scope.account_id:return []
+    if 'feedback_complaint' not in selected or not isinstance(scope,FeedbackSurface) or not scope.actor:return []
+    if 'feedback_complaint' in scope.unavailable:
+        from packages.application.operator_journal_sources import HistoryUnavailable
+        raise HistoryUnavailable({'feedback_complaint'})
+    if not scope.account_id:return []
     # Read an existing owner's atomic JSON. Do not instantiate a job store: its
     # constructor can mark active jobs interrupted, which is not a projection.
     from packages.application.sheet_vitrina_v1_feedbacks_complaints import DEFAULT_SUBMIT_JOB_DIRNAME,_submit_request_digest
     path=scope.runtime_dir/DEFAULT_SUBMIT_JOB_DIRNAME/'jobs.json'
-    if not path.exists():return []
     if path.is_symlink() or any(p.is_symlink() for p in path.parents) or path.stat().st_size>8*1024*1024:
         raise ValueError('operator_complaint_source_unreadable')
     payload=json.loads(path.read_bytes())
+    if not isinstance(payload, dict):
+        raise ValueError('operator_complaint_source_inventory_invalid')
     jobs=payload.get('jobs')
     if not isinstance(jobs,list) or len(jobs)>5000 or any(not isinstance(job,dict) for job in jobs):
         raise ValueError('operator_complaint_source_inventory_invalid')
@@ -222,7 +240,7 @@ def read_native(db_path, *, domain, native_id, allowed_domains, scope):
     if domain=='feedback_complaint':
         try:
             found=[item for item in complaint_items(selected={domain},scope=scope) if item['source_ref']['request_key']==native_id]
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             raise HistoryUnavailable({domain}) from exc
         if len(found)>1:raise ValueError('operator_feedback_native_identity_ambiguous')
         return _common(found[0]) if found else None

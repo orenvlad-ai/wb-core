@@ -26,18 +26,21 @@ class SourceRejected(ValueError):
         super().__init__(code)
 
 
-def raw(path):
+def raw(path, *, missing_ok=True):
     safe_path(path)
     if path.name == FILENAME:
         from packages.application.operator_complaint_source_projection import read
         try:
-            return read(path, max_projection_bytes=MAX_READ_BYTES)
+            return read(path, max_projection_bytes=MAX_READ_BYTES, missing_ok=missing_ok)
         except ValueError as exc:
             if str(exc) == 'complaint_source_projection_projection_bound':
                 raise ValueError('complaint_schedules_source_size_exceeded') from exc
             raise
     try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
-    except FileNotFoundError:return {}
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        return {}
     with os.fdopen(fd,'rb') as stream:data=stream.read(MAX_READ_BYTES+1)
     if len(data)>MAX_READ_BYTES:raise ValueError('complaint_schedules_source_size_exceeded')
     result=json.loads(data)
@@ -178,7 +181,7 @@ class ScheduleScope:
 
 def items(*,selected,scope):
     if DOMAIN not in selected or not isinstance(scope,ScheduleScope) or not scope.actor or not scope.account:return []
-    value=raw(scope.runtime_dir.resolve()/FILENAME);rows=value.get(LEDGER,[])
+    value=raw(scope.runtime_dir.resolve()/FILENAME, missing_ok=False);rows=value.get(LEDGER,[])
     if not isinstance(rows,list):raise ValueError('complaint_schedules_retained_proof_invalid')
     own=[row for row in rows if isinstance(row,dict) and isinstance(row.get('command'),dict) and row['command'].get('actor')==scope.actor and row['command'].get('account')==scope.account and row['command'].get('account_scope')==scope.account_scope]
     return [public(row) for row in records({LEDGER:own})]

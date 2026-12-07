@@ -187,11 +187,13 @@ def _histories(db_path, selected, *, identity=None, search='', request_scope='',
                runtime_dir=None, actor='', external_scope=None, feedback_scope=None,
                settings_scope=None, ai_settings_scope=None, analysis_settings_scope=None,
                complaint_schedules_scope=None, complaint_runs_scope=None, cleaner_scope=None,
-               balance_scope=None, spp_scope=None):
+               balance_scope=None, spp_scope=None, unavailable_scopes=()):
     from packages.application.search_cluster_cleaner_store import CleanerStore
     from packages.application.storage_registry import StoreRegistry
 
     histories = JournalSources()
+    histories.unavailable.update(selected.intersection(unavailable_scopes))
+    selected = selected.difference(histories.unavailable)
     shared = set(selected)
     columns = _search_columns(supplier_safe)
 
@@ -245,7 +247,9 @@ def _histories(db_path, selected, *, identity=None, search='', request_scope='',
                 store = CleanerStore(StoreRegistry(cleaner_scope.runtime_dir))
                 if Path(db_path).resolve() != store.registry.resolve('operational').resolve():
                     raise ValueError('operator_cleaner_source_binding_invalid')
-                conn = stack.enter_context(store.read())
+                conn = stack.enter_context(store.audit_source())
+                if conn is None:
+                    conn = stack.enter_context(store.read())
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
                 add_sql(conn, {cleaner.DOMAIN}, cleaner.source(conn, selected=selected, scope=cleaner_scope, db_path=store.path))
@@ -295,16 +299,28 @@ def journal(db_path, *, page=1, limit=25, allowed_domains=None, allowed_sections
 def read_acceptance(db_path, identity, *, allowed_domains=None, allowed_sections=None, domain='',
                     request_scope='', supplier_safe=False, runtime_dir=None, **scopes):
     allowed = _allowed(allowed_domains, allowed_sections)
+    # Native namespaced identities carry their source on older, unqualified
+    # bookmarks. Unrelated missing files cannot turn a denied lookup into 503.
+    typed = {
+        'ai-settings:': ai_settings.DOMAIN, 'analysis-settings:': analysis_settings.DOMAIN,
+        'complaint-schedules:': complaint_schedules.DOMAIN, 'complaint-run:': complaint_runs.DOMAIN,
+        'feedback-reply:': 'feedback_reply', 'feedback-complaint:': 'feedback_complaint',
+        'buyer-support:': 'buyer_support', 'cleaner-request:': cleaner.DOMAIN,
+        'spp-start:': spp_jobs.DOMAIN, 'balance-apply:': balance_jobs.DOMAIN,
+    }
+    if not domain:
+        domain = next((owner for prefix, owner in typed.items() if identity.startswith(prefix)), '')
+        if not domain:
+            allowed.difference_update(typed.values())
     if domain:
         if domain not in DOMAIN_LABELS:
             raise ValueError('invalid_operation_domain')
         allowed.intersection_update({domain})
     with _histories(db_path, allowed, identity=identity, request_scope=request_scope, supplier_safe=supplier_safe,
                     runtime_dir=runtime_dir, **scopes) as (sources, common, shared):
+        alias = None
         if common is not None:
             with sources.opening(shared):
-                item = _shared_alias(common, identity, shared, db_path, request_scope, supplier_safe, runtime_dir)
-                if item is not None:
-                    return _common(item)
-        item = sources.lookup(identity)
+                alias = _shared_alias(common, identity, shared, db_path, request_scope, supplier_safe, runtime_dir)
+        item = sources.lookup(identity, alias)
         return _common(item) if item is not None else None

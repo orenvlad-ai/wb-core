@@ -184,7 +184,7 @@ def public(run, runtime_dir=None):
 
 def items(*,selected,scope):
     if DOMAIN not in selected or not isinstance(scope,RunScope):return []
-    value=schedules.raw(scope.runtime_dir.resolve()/schedules.FILENAME)
+    value=schedules.raw(scope.runtime_dir.resolve()/schedules.FILENAME, missing_ok=False)
     result=[]
     for run in value.get('runs',[]):
         cmd=(run.get(META) or {}).get('command',{})

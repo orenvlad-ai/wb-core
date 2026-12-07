@@ -1,5 +1,6 @@
 """Merge independently pinned, permission-filtered history sources at read time."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from heapq import merge
 from itertools import islice
 import sqlite3
@@ -8,21 +9,30 @@ import sqlite3
 class HistoryUnavailable(ValueError):
     """An authorized source could not establish a complete read."""
 
-    def __init__(self, domains):
+    def __init__(self, domains, cause=None):
         self.domains = frozenset(domains)
-        super().__init__("operation_history_unavailable")
+        super().__init__("operation_history_unavailable" + (f": {cause}" if cause else ""))
 
 
 # Invalid stored proof must never turn into a positive receipt. Binding and
 # account filters run before a source is registered or counted.
-READ_ERRORS = (OSError, sqlite3.Error, ValueError, HistoryUnavailable)
+READ_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError)
+
+
+def order_time(value):
+    # Sources use both Z and UTC offsets and different fractional precisions.
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 class SqlHistory:
     def __init__(self, conn, spec, *, date, search_column, search):
         self.conn = conn
         self.table, self.key, self.columns, self.where, self.params, self.project = spec
-        self.date = date
+        self.conn.create_function("journal_order_time", 1, order_time, deterministic=True)
+        self.date = f"journal_order_time({date})"
         if search:
             pattern = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             self.where = f"({self.where}) AND lower({search_column}) LIKE lower(?) ESCAPE '\\'"
@@ -49,7 +59,9 @@ class SqlHistory:
 class FileHistory:
     def __init__(self, items):
         self.items = {item['operation_id']: item for item in items}
-        self.ordered = sorted(((item['accepted_at'], key) for key, item in self.items.items()), reverse=True)
+        if len(self.items) != len(items):
+            raise ValueError("duplicate operation in native history")
+        self.ordered = sorted(((order_time(item['accepted_at']), key) for key, item in self.items.items()), reverse=True)
 
     def count(self):
         return len(self.ordered)
@@ -65,25 +77,35 @@ class JournalSources:
     def __init__(self):
         self.sources = []
         self.unavailable = set()
+        self.errors = {}
 
     @contextmanager
     def opening(self, domains):
         try:
             yield
-        except READ_ERRORS:
+        except READ_ERRORS as exc:
             self.unavailable.update(domains)
+            self.errors.update((domain, exc) for domain in domains)
 
     def add(self, domains, source):
         self.sources.append((frozenset(domains), source))
 
-    def lookup(self, identity):
+    def lookup(self, identity, alias=None):
+        matches = {}
+        if alias:
+            matches[(alias['domain'], alias['operation_id'])] = alias
         for domains, source in self.sources:
             with self.opening(domains):
                 item = source.get(identity)
                 if item is not None:
-                    return item
+                    matches[(item['domain'], item['operation_id'])] = item
+        if len(matches) > 1:
+            raise ValueError("operation_identity_requires_domain")
+        if matches:
+            return next(iter(matches.values()))
         if self.unavailable:
-            raise HistoryUnavailable(self.unavailable)
+            cause = next(iter(self.errors.values()), None)
+            raise HistoryUnavailable(self.unavailable, cause) from cause
         return None
 
     def page(self, offset, limit):

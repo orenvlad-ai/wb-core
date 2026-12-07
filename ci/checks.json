@@ -603,10 +603,13 @@
         "packages/application/sheet_vitrina_v1_feedbacks*complaints.py",
         "apps/seller_portal_automation_guard.py",
         "apps/seller_portal_feedbacks_complaint*.py",
-        "apps/feedbacks_complaints*.py"
+        "apps/feedbacks_complaints*.py",
+        "apps/feedbacks_operational_isolation_smoke.py",
+        "apps/sheet_vitrina_v1_feedbacks_auto_complaints_tick.py"
       ],
       "commands": [
         ["python3", "apps/feedbacks_complaints_isolation_smoke.py"],
+        ["python3", "apps/feedbacks_operational_isolation_smoke.py"],
         ["python3", "apps/feedbacks_complaints_maintenance_smoke.py"],
         ["python3", "apps/secondary_services_startup_smoke.py"],
         ["python3", "apps/feedbacks_complaints_recovery_identity_smoke.py"]
@@ -644,6 +647,7 @@
         ["python3", "apps/search_cluster_cleaner_rollback_concurrency_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_audit_resume_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_audit_small_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_local_authority_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_capacity_resume_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_service_smoke.py"],
         ["python3", "apps/cleaner_warehouse_cycle_acceptance.py", "cleaner_tx", "--split"],
@@ -2038,6 +2042,8 @@
     "operator_external_projections": {
       "patterns": [
         "packages/application/operator_external_operations.py",
+        "packages/application/operator_journal_sources.py",
+        "apps/operator_module_history_smoke.py",
         "packages/application/operator_operations.py",
         "packages/application/registry_upload_http_entrypoint.py",
         "packages/adapters/registry_upload_http_entrypoint.py",
@@ -2047,6 +2053,7 @@
         "apps/operator_external_forms_browser_smoke.py"
       ],
       "commands": [
+        ["python3", "apps/operator_module_history_smoke.py"],
         [
           "python3",
           "apps/operator_external_operations_smoke.py"

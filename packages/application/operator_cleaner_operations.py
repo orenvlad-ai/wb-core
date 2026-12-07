@@ -1,7 +1,7 @@
 """Query-only receipts from immutable native cleaner requests and results.
 
 No service construction, migration, worker launch, admission or WB access. The
-same operational read snapshot provides request, dated events and item proof.
+same pinned owner snapshot provides request, dated events and item proof.
 """
 from dataclasses import dataclass
 import json
