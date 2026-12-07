@@ -98,6 +98,29 @@ class Transfer(unittest.TestCase):
         self.assertEqual(ui.domain_record(self.runtime, "a", ui.METRICS)["revision"], 5)
         self.assertEqual(transfer.rollback(self.runtime)["status"], "rolled_back")
 
+    def test_recover_pointer_with_later_changes_and_refuse_retired_backup(self):
+        self.activate()
+        archive = self.root / "backup"
+        transfer.backup(self.runtime, archive)
+        self.save(4)
+        ui.save(self.runtime, "a", "sku_management", 1,
+                {"forecast": {"period": 7}, "table": {"new": 1}}, self.changed, 9, None)
+        pointer = self.root / ui.MARKER
+        for damaged in (None, "{", "{}", '{"format":-2}'):
+            if damaged is None:
+                pointer.unlink()
+            else:
+                pointer.write_text(damaged)
+            with self.assertRaises(Exception):
+                self.load()
+            self.assertEqual(transfer.restore(self.runtime, archive)["status"], "marker_restored")
+            self.assertEqual(self.load()["revision"], 5)
+            self.assertEqual(ui.load(self.runtime, "a", "sku_management")["revision"], 10)
+        transfer.rollback(self.runtime)
+        pointer.unlink()
+        with self.assertRaisesRegex(ui.StoreError, "witness"):
+            transfer.restore(self.runtime, archive)
+
     def test_reject_drift_and_alias(self):
         active = self.activate()
         with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:

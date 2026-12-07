@@ -93,18 +93,36 @@ def restore(runtime, directory):
         if _checksum(directory / filename) != checksum:
             raise ui.StoreError("backup checksum mismatch")
     with ui.lifecycle(runtime, True):
-        if ui.marker(runtime) != state or ui.generation(runtime) != saved["generation"]:
+        witness_path = runtime.runtime_dir / ui.WITNESS
+        ui.safe_file(witness_path)
+        if json.loads(witness_path.read_text()) != state:
+            raise ui.StoreError("active recovery witness differs from the backup")
+        pointer = runtime.runtime_dir / ui.MARKER
+        if os.path.lexists(pointer):
+            ui.safe_file(pointer)
+        try:
+            current_state = ui.marker(runtime)
+        except (KeyError, ValueError, TypeError, AttributeError, ui.StoreError):
+            # A corrupt pointer may be repaired only from a separately confirmed
+            # active witness, matching generation and verified SQLite readback.
+            current_state = None
+        repair_marker = current_state is None
+        if (not repair_marker and current_state != state) or ui.generation(runtime) != saved["generation"]:
             raise ui.StoreError("backup does not match this active generation")
         with ui.source_reader(runtime) as conn:
             rows = ui.records(conn)
-            if saved["source_digest"] != ui.digest(rows):
-                raise ui.StoreError("operational settings advanced since backup")
+        backup_rows = []
+        if "operational.sqlite3" in saved["files"]:
+            with closing(_ro(directory / "operational.sqlite3")) as old_source:
+                backup_rows = ui.records(old_source)
+        if ui.digest(backup_rows) != saved["source_digest"]:
+            raise ui.StoreError("backup operational settings mismatch")
         source_path = directory / "personal_ui.sqlite3"
         if "personal_ui.sqlite3" not in saved["files"]:
             raise ui.StoreError("missing module backup")
         with closing(_ro(source_path)) as src:
             if ([tuple(row) for row in src.execute("SELECT id,format FROM identity")] != [(state["id"], ui.FORMAT)]
-                    or ui.digest(ui.current_records(src, rows)) != saved["views_digest"]):
+                    or ui.digest(ui.current_records(src, backup_rows)) != saved["views_digest"]):
                 raise ui.StoreError("backup identity or content mismatch")
             target = ui.db_path(runtime, state)
             if os.path.lexists(target):
@@ -116,13 +134,19 @@ def restore(runtime, directory):
                     with ui.open_module(runtime, state) as live:
                         healthy = live.execute("PRAGMA quick_check").fetchone()[0] == "ok"
                         if healthy:
-                            if ui.digest(ui.current_records(live, rows)) != saved["views_digest"]:
+                            live_values = ui.current_records(live, rows)
+                            if repair_marker:
+                                ui.publish_state(runtime, state)
+                                return dict(status="marker_restored", digest=ui.digest(live_values))
+                            if ui.digest(live_values) != saved["views_digest"]:
                                 raise ui.StoreError("healthy personal UI contains different revisions")
                             return dict(status="already_restored")
                 except sqlite3.DatabaseError:
                     pass
             elif any(os.path.lexists(Path(str(target) + suffix)) for suffix in ("-wal", "-shm", "-journal")):
                 raise ui.StoreError("orphan module journals require offline recovery")
+            if ui.digest(rows) != saved["source_digest"]:
+                raise ui.StoreError("operational settings advanced since backup")
             with tempfile.TemporaryDirectory(dir=target.parent) as temp:
                 prepared = Path(temp) / "recovered.sqlite3"
                 _backup_db(src, prepared)
@@ -131,6 +155,8 @@ def restore(runtime, directory):
         with ui.open_module(runtime, state) as restored:
             if ui.digest(ui.current_records(restored, rows)) != saved["views_digest"]:
                 raise ui.StoreError("restored personal UI readback failed")
+        if repair_marker:
+            ui.publish_state(runtime, state)
         return dict(status="restored")
 
 
@@ -155,7 +181,7 @@ def rollback(runtime):
                         raise ui.StoreError("legacy source changed during interrupted rollback")
                 else:
                     state = dict(state, phase="rolling_back", before=source_digest, target=target_digest)
-                    ui.atomic_json(runtime.runtime_dir / ui.MARKER, state)
+                    ui.publish_state(runtime, state)
                 if before != target:
                     with closing(runtime.store_registry.connect("operational", mode="rw", operation="personal_ui_rollback")) as conn, conn:
                         conn.execute("BEGIN IMMEDIATE")
@@ -172,5 +198,5 @@ def rollback(runtime):
             with ui.source_reader(runtime) as conn:
                 if ui.digest(ui.records(conn)) != state["target"]:
                     raise ui.StoreError("legacy readback after rollback does not match")
-            ui.atomic_json(runtime.runtime_dir / ui.MARKER, dict(state, phase="rolled_back"))
+            ui.publish_state(runtime, dict(state, phase="rolled_back"))
             return dict(status="rolled_back", digest=state["target"])

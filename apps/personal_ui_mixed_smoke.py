@@ -245,6 +245,127 @@ class MixedTests(unittest.TestCase):
         self.assertEqual(self.runtime.db_path.read_bytes(), before)
         self.assertEqual(self.raw()[0]['revision'], 1)
 
+    def test_opaque_business_and_table_extensions_survive_current_forms(self):
+        for i, key in enumerate(business.FIELDS):
+            field = business.FIELDS[key]
+            extended = dict(mixed._default(key), future_rule={"nested": [1, 2]})
+            self.seed({field: extended, 'table': {'future_table': {'opaque': True},
+                       'visible_columns': ['product', 'price']}}, user=str(i), key=key)
+        self.activate()
+        for i, key in enumerate(business.FIELDS):
+            field = business.FIELDS[key]
+            body = self.payload(key, table={'visible_columns': [], 'filters': {}})
+            with patch.object(native, '_connect', side_effect=AssertionError('UI writer')):
+                first = self.save(body, base=1, user=str(i), key=key)
+            self.assertEqual(first['config'][field]['future_rule'], {'nested': [1, 2]})
+            self.assertEqual(first['config']['table']['future_table'], {'opaque': True})
+            self.assertEqual(first['config']['table']['visible_columns'], [])
+            body[field]['safety_stock_days'] = 40
+            second = self.save(body, base=2, user=str(i), key=key,
+                               identity='business-settings:opaque000'+str(i))
+            self.assertEqual(second['config'][field]['future_rule'], {'nested': [1, 2]})
+            self.assertEqual(second['config']['table']['future_table'], {'opaque': True})
+            self.assertEqual(self.raw()[i]['config'][field]['future_rule'], {'nested': [1, 2]})
+
+    def test_accepted_domain_rewind_to_still_present_old_view_fails_closed(self):
+        self.save(self.payload(), identity='business-settings:rewindbase01')
+        old = self.raw()[0]
+        self.save(self.payload(forecast=dict(mixed._default(KEY), safety_stock_days=30)),
+                  base=1, identity='business-settings:rewindnext01')
+        with closing(native._connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('UPDATE '+ui.TABLE+' SET payload_json=?,revision=?,updated_at=?',
+                         (json.dumps(old['config']), old['revision'], old['updated_at']))
+        with self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            self.load()
+        with self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            self.runtime.list_sheet_vitrina_user_configs(config_key=KEY)
+        with self.module() as db, self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            ui.current_records(db, self.raw())
+
+    def test_imported_domain_deletion_never_exports_missing(self):
+        self.seed(self.payload())
+        self.activate()
+        with closing(native._connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('DELETE FROM '+ui.TABLE)
+        with self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            self.load()
+        with self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            self.runtime.list_sheet_vitrina_user_configs(config_key=KEY)
+        with self.module() as db, self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            ui.current_records(db, [])
+
+    def test_interrupted_native_commit_read_confirms_head_but_compose_is_pure(self):
+        self.save(self.payload(), identity='business-settings:headbase0001')
+        actual_confirm = mixed._confirm_head
+        def confirm(db, domain):
+            if domain.get('revision') == 2:
+                raise RuntimeError('head-finalization-interrupted')
+            actual_confirm(db, domain)
+        with patch.object(mixed, '_confirm_head', side_effect=confirm):
+            with self.assertRaisesRegex(RuntimeError, 'head-finalization-interrupted'):
+                self.save(self.payload(forecast=dict(mixed._default(KEY), safety_stock_days=29)),
+                          base=1, identity='business-settings:headnext0001')
+        domain = self.raw()[0]
+        with self.module() as db:
+            before = db.total_changes
+            self.assertEqual(mixed.compose(db, domain)['revision'], 2)
+            self.assertEqual(db.total_changes, before)
+            self.assertEqual(db.execute('SELECT revision FROM domain_heads').fetchone()[0], 1)
+        self.assertEqual(self.load()['revision'], 2)
+        with self.module() as db:
+            self.assertEqual(db.execute('SELECT revision FROM domain_heads').fetchone()[0], 2)
+        with closing(native._connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('DELETE FROM '+ui.TABLE)
+        with self.assertRaisesRegex(ValueError, 'domain_rewound'):
+            self.load()
+
+    def test_real_calculation_consumers_ignore_unavailable_personal_store(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from packages.application.sku_management import SkuManagementBlock, PRICE_PARAMETER
+        from packages.application.sku_inventory_balance import SkuInventoryBalanceBlock
+        forecast = dict(mixed._default(KEY), factory_to_ff_lead_days=83)
+        calculation = dict(mixed._default('sku_inventory_balance'), safety_stock_days=32)
+        self.save(self.payload(forecast=forecast), identity='business-settings:domainfore001')
+        self.save(self.payload('sku_inventory_balance', calculation=calculation),
+                  key='sku_inventory_balance', identity='business-settings:domaincalc001')
+        management = SkuManagementBlock(runtime=self.runtime, runtime_dir=self.runtime.runtime_dir,
+            prices_block=SimpleNamespace(), ads_block=SimpleNamespace(),
+            now_factory=lambda: datetime(2026, 12, 7, tzinfo=timezone.utc))
+        management._active_skus = lambda: []
+        observed = []
+        def evidence(**kwargs):
+            observed.append(kwargs['settings'].factory_to_ff_lead_days)
+            return {}
+        management._collect_forecast_evidence = evidence
+        management._inventory_balance_supplier_inbounds = lambda **kwargs: {
+            'by_nm_id': {}, 'warnings': [], 'eta_evidence': {}}
+        balance = SkuInventoryBalanceBlock(runtime=self.runtime, sku_management_block=management)
+        balance._start_calculation_worker = lambda identity: True
+        with patch.object(ui, 'session', side_effect=RuntimeError('personal store unavailable')):
+            with self.assertRaisesRegex(RuntimeError, 'personal store unavailable'):
+                management.get_settings(user_key='alice')
+            with self.assertRaisesRegex(RuntimeError, 'personal store unavailable'):
+                balance.get_settings(user_key='alice')
+            self.assertEqual(management.get_domain_settings(user_key='alice')['forecast']['factory_to_ff_lead_days'], 83)
+            self.assertEqual(balance.get_domain_settings(user_key='alice')['calculation']['safety_stock_days'], 32)
+            management.build_inventory_balance_evidence(user_key='alice', sales_period_days=7)
+            self.assertEqual(observed, [83])
+            self.assertEqual(management._stabilization_warnings(nm_id=123, parameter=PRICE_PARAMETER, actor='alice'), [])
+            implicit = balance.calculate({}, user_key='alice', actor='actor')
+            explicit = balance.calculate({'calculation': {'safety_stock_days': 5}}, user_key='alice', actor='actor')
+            self.assertEqual(implicit['settings']['safety_stock_days'], 32)
+            self.assertEqual(explicit['settings']['safety_stock_days'], 5)
+            for i, params in enumerate(({}, {'calculation': {'safety_stock_days': 6}})):
+                operation = 'ibcalc_domain_%s' % i
+                result = balance._start_calculation_operation_admitted(
+                    dict(params, operation_id=operation, idempotency_key=operation), user_key='alice', actor='actor')
+                self.assertTrue(result['accepted'])
+                with balance._connect() as conn:
+                    saved = json.loads(conn.execute('SELECT request_json FROM sheet_vitrina_v1_inventory_balance_operations WHERE operation_id=?', (operation,)).fetchone()[0])
+                self.assertEqual(saved['calculation']['safety_stock_days'], 32 if i == 0 else 6)
+                balance._fail_calculation_operation(operation, error_code='fixture', error_message='fixture', release_slot=True)
+
     def test_source_drift_fails_closed_and_no_business_write_on_stale_CAS(self):
         self.save(self.payload(), identity='business-settings:driftbase001')
         with patch.object(native, '_connect', side_effect=AssertionError('stale writer')):

@@ -19,6 +19,7 @@ KEYS = (METRICS, *FIELDS)
 TABLE = "sheet_vitrina_v1_user_configs"
 COLUMNS = "user_key,config_key,schema_version,payload_json,updated_at,revision"
 MARKER = "personal_ui_state.json"
+WITNESS = "personal_ui_authority.json"
 FORMAT = 1
 DDL = """
 CREATE TABLE identity (id TEXT PRIMARY KEY, format INTEGER NOT NULL);
@@ -27,6 +28,10 @@ CREATE TABLE views (
     schema_version INTEGER NOT NULL, payload_json TEXT NOT NULL,
     updated_at TEXT NOT NULL, revision INTEGER NOT NULL, source_digest TEXT NOT NULL,
     PRIMARY KEY(user_key, config_key, anchor)
+);
+CREATE TABLE domain_heads (
+    user_key TEXT NOT NULL, config_key TEXT NOT NULL, revision INTEGER NOT NULL,
+    source_digest TEXT NOT NULL, PRIMARY KEY(user_key,config_key)
 );
 CREATE TABLE metric_origins (user_key TEXT PRIMARY KEY, digest TEXT NOT NULL);
 """
@@ -128,6 +133,8 @@ def view(db, user, key, anchor):
 def _metric(db, user):
     record = view(db, user, METRICS, 0)
     if record is None:
+        if db.execute("SELECT 1 FROM metric_origins WHERE user_key=?", (user,)).fetchone():
+            raise StoreError("missing migrated metric row")
         return missing(user, METRICS)
     record.pop("source_digest")
     return record
@@ -152,6 +159,13 @@ def atomic_json(path, data):
         fsync_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def publish_state(runtime, state):
+    # The recovery witness is published first. A stopped rollback cannot be
+    # mistaken for an active module by restoring an older pointer from backup.
+    atomic_json(runtime.runtime_dir / WITNESS, state)
+    atomic_json(runtime.runtime_dir / MARKER, state)
 
 
 def safe_file(path):
@@ -229,10 +243,9 @@ def _seed(runtime, state, initial):
                 anchor = 0
                 projection = config
                 if key in FIELDS:
-                    field = FIELDS[key]
-                    if set(config) - {field, "table"}:
-                        raise StoreError("unsupported mixed document fields; inspect before migration")
                     anchor = row["revision"]
+                    db.execute("INSERT INTO domain_heads VALUES(?,?,?,?)",
+                               (row["user_key"], key, anchor, domain_digest(row)))
                     projection = {"table": config["table"]} if "table" in config else {}
                 else:
                     db.execute("INSERT INTO metric_origins VALUES(?,?)", (row["user_key"], domain_digest(row)))
@@ -252,6 +265,7 @@ def current_records(db, domain):
 
     by_key = {(row["user_key"], row["config_key"]): row for row in domain}
     users = set(by_key)
+    users.update(tuple(row) for row in db.execute("SELECT user_key,config_key FROM domain_heads"))
     users.update(tuple(row) for row in db.execute("SELECT DISTINCT user_key,config_key FROM views"))
     origins = dict(db.execute("SELECT user_key,digest FROM metric_origins"))
     observed = {row["user_key"]: domain_digest(row) for row in domain if row["config_key"] == METRICS}
@@ -274,16 +288,23 @@ def activate(runtime, *, explicit):
     """Exclusive lifecycle lock held. Legacy writers must be quiesced for explicit migration."""
     state = marker(runtime)
     if state and state["phase"] == "active":
-        with open_module(runtime, state):
+        with open_module(runtime, state) as db:
+            if explicit:
+                with source_reader(runtime) as conn:
+                    current_records(db, records(conn))
             return state
     if state and state["phase"] not in {"initializing", "rolled_back"}:
         raise StoreError("personal UI transfer in progress; resume it offline")
     if state and state["phase"] == "rolled_back" and not explicit:
         raise StoreError("personal UI rolled back; explicit migration required")
-    if state is None and any(runtime.runtime_dir.glob("personal_ui.*.sqlite3")):
+    if state is None and (os.path.lexists(runtime.runtime_dir / WITNESS) or any(runtime.runtime_dir.glob("personal_ui.*.sqlite3"))):
         raise StoreError("missing personal UI marker; restore verified identity")
     with source_reader(runtime) as conn:
         initial = records(conn)
+    for row in initial:
+        key = row["config_key"]
+        if key in FIELDS and set(row["config"]) - {FIELDS[key], "table"}:
+            raise StoreError("unsupported mixed document fields; inspect before migration")
     initial_hash = digest(initial)
     if initial and not explicit:
         raise StoreError("legacy preferences require offline migration")
@@ -293,13 +314,13 @@ def activate(runtime, *, explicit):
     else:
         state = dict(phase="initializing", format=FORMAT, id=uuid.uuid4().hex,
                      generation=generation(runtime), source=initial_hash)
-        atomic_json(runtime.runtime_dir / MARKER, state)
+        publish_state(runtime, state)
     _seed(runtime, state, initial)
     with source_reader(runtime) as conn:
         if digest(records(conn)) != initial_hash:
             raise StoreError("legacy settings changed during migration")
     state = dict(state, phase="active")
-    atomic_json(runtime.runtime_dir / MARKER, state)
+    publish_state(runtime, state)
     return state
 
 

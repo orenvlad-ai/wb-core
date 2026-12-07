@@ -356,6 +356,8 @@
         "packages/application/personal_ui_*.py",
         "apps/personal_ui_*.py",
         "packages/application/operator_business_settings.py",
+        "packages/application/sku_inventory_balance.py",
+        "packages/application/sku_management.py",
         "packages/application/registry_upload_db_backed_runtime.py",
         "packages/adapters/registry_upload_http_entrypoint.py",
         "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"

@@ -24418,7 +24418,11 @@
       });
       return result;
     }
-    function historyBlockStorageKey(payload) { return buildMetricPresentationStorageKey(payload) + ":blocks:v1"; }
+    function historyBlockStorageKey(payload) {
+      // Block selection is browser-only and retains its existing namespace.
+      const namespace = String((payload && payload.meta && payload.meta.state_namespace) || "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1");
+      return namespace + ":metric-presentation:v1:blocks:v1";
+    }
     function historyBlockSelectionFromStorage(payload) {
       let saved = null;
       try { saved = JSON.parse(window.localStorage.getItem(historyBlockStorageKey(payload)) || "null"); } catch (_) {}

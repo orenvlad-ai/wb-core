@@ -198,6 +198,7 @@ def main() -> int:
                 "Остатки FBS Москва",
                 "Остатки FBS Оренбург",
             )
+            page.locator("[data-metric-list-filter]").select_option("all")
             config_labels = page.locator("[data-metric-config-row] .metrics-config-label").all_inner_texts()
             for label in expected_labels:
                 if config_labels.count(label) != 1:
@@ -210,7 +211,7 @@ def main() -> int:
             )
             display_select = fbs_config.locator("[data-metric-display-select]")
             display_select.select_option("shown")
-            page.locator("[data-metrics-settings-close]").last.click()
+            page.locator("[data-metrics-settings-save]").click()
             page.wait_for_selector(
                 f'td[data-metric-key="{moscow_key}"]',
                 timeout=5000,

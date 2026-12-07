@@ -62,12 +62,52 @@ def _personal(config):
     return {'table': config['table']} if 'table' in config else {}
 
 
+def _check_head(db, domain):
+    head = db.execute('SELECT revision,source_digest FROM domain_heads WHERE user_key=? AND config_key=?',
+                      (domain['user_key'], domain['config_key'])).fetchone()
+    observed = int(domain.get('revision') or 0)
+    if head is not None:
+        if observed < head['revision']:
+            raise ValueError('personal_ui_mixed_domain_rewound')
+        if observed == head['revision'] and ui.domain_digest(domain) != head['source_digest']:
+            raise ValueError('personal_ui_mixed_source_changed')
+    return head
+
+
+def _confirm_head(db, domain):
+    # Caller holds the exclusive pair lock. Only a matching reachable prepare
+    # may advance a confirmed domain head after an interrupted native commit.
+    compose(db, domain)
+    head = _check_head(db, domain)
+    revision = int(domain.get('revision') or 0)
+    if revision and (head is None or revision > head['revision']):
+        db.execute('INSERT INTO domain_heads(user_key,config_key,revision,source_digest) VALUES(?,?,?,?) '
+                   'ON CONFLICT(user_key,config_key) DO UPDATE SET revision=excluded.revision,'
+                   'source_digest=excluded.source_digest',
+                   (domain['user_key'], domain['config_key'], revision, ui.domain_digest(domain)))
+        db.commit()
+
+
+def _personal_for_save(payload, current, key):
+    personal = _personal(payload)
+    prior = (current.get('config') or {}).get('table')
+    supplied = personal.get('table')
+    if isinstance(prior, dict) and isinstance(supplied, dict):
+        known = {'visible_columns', 'column_order', 'column_widths', 'filters', 'sort'}
+        if key == 'sku_inventory_balance':
+            known.add('preset')
+        opaque = {name: value for name, value in prior.items() if name not in known}
+        personal['table'] = dict(opaque, **supplied)
+    return personal
+
+
 def compose(db, domain_record):
     """Pure read of the current reachable anchor, suitable for rollback export."""
     key = domain_record['config_key']
     if key not in FIELDS:
         raise ValueError('unsupported_personal_ui_mixed_key')
     user = domain_record['user_key']
+    _check_head(db, domain_record)
     anchor = int(domain_record.get('revision') or 0)
     view = ui.view(db, user, key, anchor)
     if view is None:
@@ -85,8 +125,11 @@ def compose(db, domain_record):
 
 
 def load(runtime, db, user, key):
-    with ui.key_lock(runtime, user, key, exclusive=False):
-        return compose(db, ui.domain_record(runtime, user, key))
+    with ui.key_lock(runtime, user, key, exclusive=True):
+        domain = ui.domain_record(runtime, user, key)
+        result = compose(db, domain)
+        _confirm_head(db, domain)
+        return result
 
 
 def list_records(runtime, db, key):
@@ -94,13 +137,12 @@ def list_records(runtime, db, key):
     domains = {item['user_key']: item for item in ui.domain_records(runtime, key)}
     users = set(domains)
     users.update(row[0] for row in db.execute('SELECT DISTINCT user_key FROM views WHERE config_key=?', (key,)))
+    users.update(row[0] for row in db.execute('SELECT user_key FROM domain_heads WHERE config_key=?', (key,)))
     result = []
     for user in sorted(users):
-        # Lock each pair independently; unreachable prepared anchors are not rows.
-        with ui.key_lock(runtime, user, key, exclusive=False):
-            record = compose(db, ui.domain_record(runtime, user, key))
-            if record['status'] == 'ok':
-                result.append(record)
+        record = load(runtime, db, user, key)
+        if record['status'] == 'ok':
+            result.append(record)
     return result
 
 
@@ -127,18 +169,26 @@ def save(runtime, db, user, key, schema_version, payload, updated_at,
     with ui.key_lock(runtime, user, key, exclusive=True):
         domain = ui.domain_record(runtime, user, key)
         current = compose(db, domain)
+        _confirm_head(db, domain)
         old_business = _business_config(domain, key)
         next_business = {name: value for name, value in payload.items() if name != 'table'}
         # Preserve unknown existing domain-owned fields rather than dropping them
         # through a current screen sanitizer that does not know those fields.
         merged_business = dict(old_business)
         merged_business.update(next_business)
+        # A current form knows only current scalar settings. Preserve opaque
+        # extensions already owned by the domain when it materializes defaults.
+        field = FIELDS[key]
+        prior_field, supplied_field = old_business.get(field), next_business.get(field)
+        if isinstance(prior_field, dict) and isinstance(supplied_field, dict):
+            opaque = {name: value for name, value in prior_field.items() if name not in _default(key)}
+            merged_business[field] = dict(opaque, **supplied_field)
         explicit = operator_command is not None
         if not explicit and _same_business(key, merged_business, old_business):
             if expected_revision is not None and int(current.get('revision') or 0) != int(expected_revision):
                 return _conflict(current, expected_revision)
             revision = int(current.get('revision') or 0) + 1
-            record = _record(user, key, schema_version, _personal(payload), updated_at, revision)
+            record = _record(user, key, schema_version, _personal_for_save(payload, current, key), updated_at, revision)
             ui.put_view(db, record, int(domain.get('revision') or 0), ui.domain_digest(domain))
             db.commit()
             return compose(db, domain)
@@ -161,7 +211,7 @@ def save(runtime, db, user, key, schema_version, payload, updated_at,
             return _conflict(current, expected_revision)
         revision = int(current.get('revision') or 0) + 1
         next_domain = _record(user, key, schema_version, merged_business, updated_at, revision)
-        prepared = _record(user, key, schema_version, _personal(payload), updated_at, revision)
+        prepared = _record(user, key, schema_version, _personal_for_save(payload, current, key), updated_at, revision)
         # Durable preparation precedes operational write admission and does not
         # hold up a warehouse writer while the module fsync completes.
         ui.put_view(db, prepared, revision, ui.domain_digest(next_domain))
@@ -195,6 +245,7 @@ def save(runtime, db, user, key, schema_version, payload, updated_at,
                     accepted_at=updated_at, schema_version=schema_version)
             conn.commit()
         result = compose(db, next_domain)
+        _confirm_head(db, next_domain)
         if acceptance is not None:
             result['acceptance'] = acceptance
         return result

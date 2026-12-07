@@ -4556,19 +4556,25 @@ def _build_handler(
                 if surface == DEFAULT_SHEET_WEB_VITRINA_PAGE_COMPOSITION_SURFACE:
                     build_started_perf = time.perf_counter()
                     try:
-                        payload = entrypoint.handle_sheet_web_vitrina_page_composition_request(
-                            page_route=DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
-                            read_route=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
-                            operator_route=sheet_operator_ui_path,
-                            job_path=sheet_job_path,
-                            as_of_date=as_of_date,
-                            date_from=date_from,
-                            date_to=date_to,
-                            include_source_status=include_source_status,
-                            include_table_data=include_table_data,
-                            table_format=table_format,
-                            shell_format=shell_format,
-                        )
+                        # This initial calendar/catalog read must not migrate the
+                        # cycle DB when an operator opens their personal view.
+                        context = (window_read_context(entrypoint.runtime.db_path)
+                                   if shell_format == "metadata_v2" and not include_source_status
+                                   else nullcontext())
+                        with context:
+                            payload = entrypoint.handle_sheet_web_vitrina_page_composition_request(
+                                page_route=DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
+                                read_route=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
+                                operator_route=sheet_operator_ui_path,
+                                job_path=sheet_job_path,
+                                as_of_date=as_of_date,
+                                date_from=date_from,
+                                date_to=date_to,
+                                include_source_status=include_source_status,
+                                include_table_data=include_table_data,
+                                table_format=table_format,
+                                shell_format=shell_format,
+                            )
                         if shell_format == "metadata_v2" and not include_table_data:
                             payload.setdefault("meta", {})["window_v3_available"] = bool(advertise_window_v3)
                     except Exception as exc:  # pragma: no cover - last-resort public JSON guard
