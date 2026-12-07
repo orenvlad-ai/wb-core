@@ -249,6 +249,181 @@ class AuthorityChecks(unittest.TestCase):
                 self.assertEqual(config[2], 'g1')
                 self.assertEqual(config[1], f.account)
 
+    def test_localize_rejects_changed_receiver_generation_and_received_prefix(self):
+        from apps.search_cluster_cleaner_separation_smoke import drain_audit
+        mutations = {
+            'generation': "UPDATE cleaner_audit_receiver SET generation='foreign'",
+            'fingerprint': "UPDATE cleaner_audit_inbox SET fingerprint='foreign' WHERE sequence=1",
+            'operation_id': "UPDATE cleaner_audit_inbox SET operation_id='foreign' WHERE sequence=1",
+            'item_ids': "UPDATE cleaner_audit_inbox SET item_ids='[]' WHERE sequence=1",
+            'gap': "DELETE FROM cleaner_audit_inbox WHERE sequence=1",
+            'cursor_ahead': "INSERT INTO cleaner_audit_inbox SELECT stream_id,3,operation_id,fingerprint,item_ids FROM cleaner_audit_inbox WHERE sequence=2",
+        }
+        for label, sql in mutations.items():
+            with self.subTest(label=label), fixture() as f:
+                split(f)
+                self.run_once(f)
+                drain_audit(f.store)
+                with f.store.registry.session('operational', mode='rw', operation='fixture_corrupt_received_prefix') as c:
+                    c.execute(sql)
+                    c.commit()
+                with self.assertRaises(CleanerError):
+                    localize(f.store, f.guard, evidence='reject conflicting receiver')
+                self.assertNotEqual(json.loads(f.store.manifest_path.read_text()).get('audit_mode'), 'local')
+                self.assertTrue(f.guard._load()['hold'])
+                self.assertEqual(len(f.fake.writes), 1)
+
+    def test_localize_accepts_partial_prefix_and_restored_receiver_cursor(self):
+        from apps.search_cluster_cleaner_separation_smoke import drain_audit
+        for restored in [False, True]:
+            with self.subTest(restored=restored), fixture() as f:
+                split(f)
+                backup_path = f.root / 'common-before.sqlite3'
+                with f.store.registry.session('operational', mode='ro', operation='fixture_backup') as source, closing(sqlite3.connect(backup_path)) as backup:
+                    source.backup(backup)
+                self.run_once(f)
+                if restored:
+                    drain_audit(f.store)
+                    with closing(sqlite3.connect(backup_path)) as source, closing(sqlite3.connect(f.store.registry.resolve('operational'))) as target:
+                        source.backup(target)
+                    expected, previous = 0, 2
+                else:
+                    deliver_audit(f.store, limit=1)
+                    expected = previous = 1
+                result = localize(f.store, f.guard, evidence='valid incomplete receiver')
+                self.assertEqual(result['previous_receiver'], dict(received_sequence=expected, previous_acknowledged=previous, retained_sequence=2))
+                self.assertEqual(audit_status(f.store)['pending'], 0)
+                self.assertEqual(audit_status(f.store)['legacy_acknowledged'], expected)
+                rollback(f.store, f.guard, evidence='verify preserved incomplete tail')
+                self.assertEqual(common_count(f, 'cleaner_audit_inbox'), 2)
+                self.assertEqual(common_count(f, 'change_registry_facts'), 2)
+                self.assertEqual(len(f.fake.writes), 1)
+
+    def test_stale_or_missing_runtime_owner_never_exposes_legacy_copy(self):
+        from apps.search_cluster_cleaner_separation_smoke import drain_audit
+        for mutation in ['old_manifest', 'missing_manifest', 'old_manifest_and_marker', 'missing_manifest_and_old_marker']:
+            with self.subTest(mutation=mutation), fixture() as f:
+                split(f)
+                self.run_once(f)
+                drain_audit(f.store)
+                old_manifest = f.store.manifest_path.read_text()
+                marker = f.store.registry.runtime_dir / 'cleaner_storage_transition.json'
+                old_marker = marker.read_text()
+                localize(f.store, f.guard, evidence='own all cleaner history')
+                if mutation.startswith('old_manifest'):
+                    f.store.manifest_path.write_text(old_manifest)
+                else:
+                    f.store.manifest_path.unlink()
+                if mutation.endswith('marker'):
+                    marker.write_text(old_marker)
+                attempts = []
+                original = f.store.registry.session
+                @contextmanager
+                def observe(store_name, **options):
+                    if store_name == 'operational' and options.get('mode') == 'rw':
+                        attempts.append(options.get('operation'))
+                    with original(store_name, **options) as c:
+                        yield c
+                with patch.object(f.store.registry, 'session', observe):
+                    with self.assertRaises(CleanerError):
+                        f.store.audit_source_descriptor()
+                    with self.assertRaises(CleanerError):
+                        with f.store.audit_source_transaction():
+                            self.fail('stale owner yielded an annotation destination')
+                    # Real startup schema path, next command and worker restart
+                    # must fail before operational BEGIN/DDL or any WB dispatch.
+                    with self.assertRaises(CleanerError):
+                        f.store.initialize()
+                    with self.assertRaises(CleanerError):
+                        f.start()
+                    with self.assertRaises(CleanerError):
+                        with f.worker():
+                            self.fail('stale owner regained a worker session')
+                self.assertEqual(attempts, [])
+                self.assertEqual(len(f.fake.writes), 1)
+
+    def test_owner_reads_follow_external_seal_through_localize_phases(self):
+        with fixture() as f:
+            split(f)
+            reads = {}
+            def inspect(stage, transition):
+                try:
+                    reads[stage] = f.store.audit_source_descriptor()['mode']
+                except CleanerError as exc:
+                    reads[stage] = exc.code
+            localize(f.store, f.guard, evidence='read owner boundaries', hook=inspect)
+            for stage in ['after_freeze', 'after_intent', 'after_local_copy']:
+                self.assertEqual(reads[stage], 'legacy')
+            self.assertEqual(reads['after_guard'], 'storage_owner_unavailable')
+            for stage in ['after_manifest', 'after_done', 'after_unfreeze']:
+                self.assertEqual(reads[stage], 'local')
+
+    def test_full_precutover_runtime_restore_uses_external_config_for_real_entries(self):
+        import shutil
+        from apps.search_cluster_cleaner_write_fixture import OWNER
+        from apps import search_cluster_cleaner_self_service_worker as worker_entry
+        from apps.search_cluster_cleaner_stage_e import _config
+        from packages.application.search_cluster_cleaner_web import CleanerWeb
+        from packages.application.storage_registry import StoreRegistry
+        class StopWorker(BaseException):
+            pass
+        with fixture() as f:
+            runtime = f.store.registry.runtime_dir
+            backup = f.root / 'runtime-before-first-cutover'
+            shutil.copytree(runtime, backup)
+            self.activate(f)
+            self.run_once(f)
+            config = f.guard.directory / 'stage-e-config.json'
+            package = f.guard.directory / 'synthetic-package.json'
+            package.write_text('{}')
+            config.write_text(json.dumps(dict(seller_id=f.account.seller_id, account_scope=f.account.account_scope,
+                generation='g1', owner_username='owner', approved_package_path=str(package))))
+            shutil.rmtree(runtime)
+            shutil.copytree(backup, runtime)
+            self.assertFalse(f.store.manifest_path.exists())
+            self.assertFalse((runtime / 'cleaner_storage_transition.json').exists())
+            envfile = f.root / 'empty.env'
+            envfile.write_text('')
+            (f.root / '.wb-core-runtime-sha').write_text('0' * 40)
+            attempts = []
+            original = StoreRegistry.session
+            @contextmanager
+            def observe(registry, store_name, **options):
+                if store_name == 'operational' and options.get('mode') == 'rw':
+                    attempts.append(options.get('operation'))
+                with original(registry, store_name, **options) as c:
+                    yield c
+            env = dict(CLEANER_STAGE_E_CONFIG_PATH=str(config),
+                       SELLER_PORTAL_CANONICAL_SUPPLIER_ID=f.account.seller_id,
+                       CLEANER_ACCOUNT_SCOPE=f.account.account_scope, CLEANER_OPERATIONAL_GENERATION='g1',
+                       CLEANER_OWNER_USERNAME='owner', CLEANER_APPROVED_PACKAGE_PATH=str(package))
+            with patch.dict(os.environ, env), patch.object(StoreRegistry, 'session', observe):
+                # Operations discovers the external binding even without either
+                # runtime ownership file. Direct stage/worker use explicit args.
+                with self.assertRaises(CleanerError):
+                    CleanerStore(StoreRegistry(runtime)).audit_source_descriptor()
+                with self.assertRaises(CleanerError):
+                    _config(runtime, bootstrap=False, admission_dir=f.guard.directory)
+                web = CleanerWeb.from_env(runtime)
+                for read in [lambda: web.summary(OWNER), lambda: web.history(OWNER),
+                             lambda: web.cleaner.run_detail('old-or-missing-request', OWNER)]:
+                    with self.assertRaises(CleanerError):
+                        read()
+                with self.assertRaises(CleanerError):
+                    web.cleaner.store.initialize()
+                with self.assertRaises(CleanerError):
+                    web.cleaner.start_run(dict(request_id='restored-runtime-new-request'), OWNER)
+                with patch.object(worker_entry.time, 'sleep', side_effect=StopWorker), \
+                     patch('apps.search_cluster_cleaner_stage_e.ROOT', f.root), \
+                     patch('packages.adapters.search_cluster_cleaner_wb.CleanerWbSource.from_env', side_effect=AssertionError('unexpected WB client')):
+                    with self.assertRaises(StopWorker):
+                        worker_entry.run(runtime_dir=runtime, env_file=envfile, admission_dir=f.guard.directory)
+                health = json.loads((f.guard.directory / 'self-service-worker-health.json').read_text())
+                self.assertEqual(health['state'], 'storage_wait')
+                self.assertEqual(health['reason'], 'CleanerError')
+            self.assertEqual(attempts, [])
+            self.assertEqual(len(f.fake.writes), 1)
+
     def test_default_cutover_is_authoritative(self):
         with fixture() as f:
             shadow = shadow_import(f.store, f.guard, evidence='synthetic')

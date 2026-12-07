@@ -75,7 +75,7 @@ class CleanerWeb:
             return dict(self._catalog_names),self._catalog_error,self._catalog_loading
 
     @classmethod
-    def from_env(cls, runtime_dir: Path) -> "CleanerWeb":
+    def from_env(cls, runtime_dir: Path, *, admission_dir: Path | None = None) -> "CleanerWeb":
         # No implicit identity, generation or admission from an old backup.
         values={key:os.environ.get(key,"").strip() for key in ('SELLER_PORTAL_CANONICAL_SUPPLIER_ID','CLEANER_ACCOUNT_SCOPE','CLEANER_OPERATIONAL_GENERATION','CLEANER_OWNER_USERNAME')}
         if not all(values.values()):
@@ -87,7 +87,10 @@ class CleanerWeb:
         seller,scope,generation=(values[k] for k in ('SELLER_PORTAL_CANONICAL_SUPPLIER_ID','CLEANER_ACCOUNT_SCOPE','CLEANER_OPERATIONAL_GENERATION'))
         if not all((seller, scope, generation)):
             return cls()
-        cleaner = KeywordCleaner(CleanerStore(StoreRegistry(runtime_dir)), Account(seller, scope),
+        locator = admission_dir
+        if locator is None and (os.environ.get('CLEANER_STAGE_E_CONFIG_PATH') or stage_e_config_path().is_file()):
+            locator = stage_e_config_path().parent
+        cleaner = KeywordCleaner(CleanerStore(StoreRegistry(runtime_dir), admission_dir=locator), Account(seller, scope),
                                  owner_username=values['CLEANER_OWNER_USERNAME'])
         # Schema and baseline are installed by the governed Stage E bootstrap.
         # A web process must never turn a GET or a restart into a migration.

@@ -10,6 +10,7 @@ from contextvars import ContextVar
 import sqlite3
 import fcntl
 import json
+import os
 from pathlib import Path
 from typing import Iterator
 
@@ -205,8 +206,9 @@ def install_schema(conn: sqlite3.Connection) -> None:
 
 
 class CleanerStore:
-    def __init__(self, registry: StoreRegistry):
+    def __init__(self, registry: StoreRegistry, *, admission_dir: Path | None = None):
         self.registry = registry
+        self.admission_dir = Path(admission_dir).expanduser().resolve() if admission_dir is not None else None
 
     @property
     def manifest_path(self):
@@ -249,6 +251,11 @@ class CleanerStore:
                         except (OSError,ValueError,KeyError,TypeError): pending=True
                         if pending:
                             raise CleanerError('storage_transition_pending','Переключение чистки ожидает завершения; история доступна',423)
+                if not pinned:
+                    # Validate every application read/write before choosing a
+                    # DB: a restored runtime cannot regain the legacy owner or
+                    # expose stale requests/history on ordinary cleaner pages.
+                    self._verified_owner_manifest()
                 path = self.path
                 if path == self.registry.resolve('operational'):
                     with self.registry.session('operational', mode=mode, operation=operation,
@@ -265,19 +272,78 @@ class CleanerStore:
             finally:
                 if lock: fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def _audit_manifest(self):
-        if not self.manifest_path.exists():
-            return None
+    def _verified_owner_manifest(self):
+        """Resolve a readable owner against the external transition/seal.
+
+        A runtime backup is not an ownership grant. During a frozen transition
+        the old owner can still be read until the external seal changes; the
+        brief guard/manifest mismatch is explicitly unavailable.
+        """
         from packages.contracts.search_cluster_cleaner import CleanerError
         try:
-            manifest = json.loads(self.manifest_path.read_text())
-            if manifest.get('audit_mode') != 'local':
+            manifest = json.loads(self.manifest_path.read_text()) if self.manifest_path.exists() else None
+            marker_path = self.registry.runtime_dir / 'cleaner_storage_transition.json'
+            marker = json.loads(marker_path.read_text()) if marker_path.exists() else None
+            runtime_reference = (manifest or {}).get('admission_dir') or (marker or {}).get('admission_dir')
+            config_path = os.environ.get('CLEANER_STAGE_E_CONFIG_PATH', '').strip()
+            configured = self.admission_dir or (Path(config_path).expanduser().resolve().parent if config_path else None)
+            if configured and runtime_reference and configured != Path(runtime_reference).resolve():
+                raise ValueError('runtime references a different configured admission')
+            directory = configured or (Path(runtime_reference) if runtime_reference else None)
+            if directory is None:
+                directory = Path('/var/lib/wb-core/search-cluster-cleaner-admission')
+            admission_path = directory / 'admission.json'
+            journal_path = directory / 'cleaner-storage-transition.json'
+            if not admission_path.exists() and not journal_path.exists() and not manifest and not marker:
+                # A never-separated legacy runtime does not require a new
+                # external directory. Actual separated services have a journal
+                # here even when every runtime ownership file is restored away.
                 return None
-            if manifest['state'] != 'cutover' or not self.separated:
-                raise ValueError('local source has no separate owner')
+            external = json.loads(admission_path.read_text())
+            journal = json.loads(journal_path.read_text()) if journal_path.exists() else None
+            if not manifest and not marker and not journal and not external.get('storage_owner') and not external.get('storage_path'):
+                return None
+            seal = external.get('storage_owner')
+            if seal is not None and seal != manifest:
+                raise ValueError('external owner seal differs')
+            if marker and marker.get('pending'):
+                # Before the new intent journal is saved, the old completed
+                # receipt plus the marker's exact previous owner remain valid.
+                if not journal or journal.get('id') != marker['transition_id']:
+                    if marker.get('previous_manifest') != manifest:
+                        raise ValueError('pending transition has another source')
+                    if journal and (journal.get('phase') != 'done' or journal.get('result') != manifest):
+                        raise ValueError('previous transition not completed')
+                    if not journal and manifest is not None:
+                        raise ValueError('missing previous transition')
+                    return manifest
+            if not journal:
+                raise ValueError('missing external transition')
+            if journal['phase'] == 'done':
+                if journal['result'] != manifest or journal['id'] != (manifest or {}).get('transition_id'):
+                    raise ValueError('completed external transition differs')
+                if marker and not marker.get('pending') and marker.get('transition_id') != journal['id']:
+                    raise ValueError('runtime transition marker differs')
+            else:
+                if not marker or not marker.get('pending') or marker['transition_id'] != journal['id']:
+                    raise ValueError('unfinished transition is not frozen')
+                previous = journal.get('previous_manifest')
+                new_owner_published = (seal is not None and seal == manifest
+                                       and (manifest or {}).get('transition_id') == journal['id'])
+                if not new_owner_published and manifest != previous:
+                    raise ValueError('unfinished transition owner differs')
             return manifest
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise CleanerError('audit_generation_mismatch', 'Источник журнала чистки не подтверждён', 409) from exc
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CleanerError('storage_owner_unavailable', 'Источник журнала чистки требует сверки внешнего перехода', 409) from exc
+
+    def _audit_manifest(self):
+        manifest = self._verified_owner_manifest()
+        if not manifest or manifest.get('audit_mode') != 'local':
+            return None
+        from packages.contracts.search_cluster_cleaner import CleanerError
+        if manifest.get('state') != 'cutover' or not self.separated:
+            raise CleanerError('audit_generation_mismatch', 'Источник журнала чистки не подтверждён', 409)
+        return manifest
 
     def _validate_audit_source(self, conn, manifest):
         from packages.contracts.search_cluster_cleaner import CleanerError

@@ -21,7 +21,7 @@ def run(*,runtime_dir:Path,config_path:Path,apply:bool=False) -> dict:
     if set(config)!={'seller_id','account_scope','generation','owner_username','approved_package_path'}:
         raise RuntimeError('stage E identity is incomplete')
     account=Account(config['seller_id'],config['account_scope'])
-    store=CleanerStore(StoreRegistry(runtime_dir))
+    store=CleanerStore(StoreRegistry(runtime_dir), admission_dir=config_path.resolve().parent)
     with store.read() as c:
         c.execute('PRAGMA query_only=ON')
         settings=c.execute('SELECT generation,enabled,baseline_ready FROM cleaner_settings WHERE account=?',(account.key,)).fetchone()

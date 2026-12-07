@@ -321,8 +321,10 @@ def _completed(store, guard, kind, expected=None):
     if previous["phase"] == "done" and store.manifest_path.exists():
         manifest = json.loads(store.manifest_path.read_text())
         if manifest.get("transition_id") == previous["id"]:
+            if manifest != previous['result']:
+                raise CleanerError('storage_owner_invalid', 'Манифест отличается от внешней квитанции перехода', 409)
             marker, _ = _transition_paths(store, guard)
-            _save(marker, dict(pending=False, transition_id=previous["id"]))
+            _save(marker, dict(pending=False, transition_id=previous["id"], admission_dir=str(guard.directory)))
             return previous["result"]
     return None
 
@@ -337,7 +339,9 @@ def _freeze(store, guard, value, hook):
                 "Незавершённое переключение имеет другой ID",
                 409,
             )
-    _save(marker, dict(pending=True, kind=value["kind"], transition_id=value["id"]))
+    value.setdefault('previous_manifest', json.loads(store.manifest_path.read_text()) if store.manifest_path.exists() else None)
+    _save(marker, dict(pending=True, kind=value["kind"], transition_id=value["id"],
+                       admission_dir=str(guard.directory), previous_manifest=value['previous_manifest']))
     hook("after_freeze", value)
     _save(journal, value)
     hook("after_intent", value)
@@ -345,6 +349,8 @@ def _freeze(store, guard, value, hook):
 
 def _finish(store, guard, state, value, manifest, hook):
     marker, journal = _transition_paths(store, guard)
+    # This external owner seal survives restoring the runtime manifest/DBs.
+    state['storage_owner'] = manifest
     guard._save(state)
     hook("after_guard", value)
     _save(store.manifest_path, manifest)
@@ -352,7 +358,7 @@ def _finish(store, guard, state, value, manifest, hook):
     value = dict(value, phase="done", result=manifest)
     _save(journal, value)
     hook("after_done", value)
-    _save(marker, dict(pending=False, transition_id=value["id"]))
+    _save(marker, dict(pending=False, transition_id=value["id"], admission_dir=str(guard.directory)))
     hook("after_unfreeze", value)
     return manifest
 
@@ -920,6 +926,43 @@ def cutover(store, guard, *, evidence, expected_shadow_digest, hook=None, audit_
     return localize(store, guard, evidence=evidence, hook=hook) if audit_mode == 'local' else result
 
 
+def _verify_localize_receiver(local, receiver):
+    """Validate received prefix; a cached sender cursor is never proof.
+
+    A restored receiver may have a shorter valid prefix. Preserve every source
+    event and rebase only the cached acknowledgement to that observed prefix.
+    A generation change, gap, foreign identity or changed receipt is a conflict.
+    """
+    from packages.application.search_cluster_cleaner_audit_transport import _ids
+    meta = local.execute('SELECT * FROM cleaner_audit_source WHERE singleton=1').fetchone()
+    generation = receiver.execute('SELECT generation FROM cleaner_audit_receiver WHERE singleton=1').fetchone()
+    if not meta or not generation or generation[0] != meta['receiver_generation']:
+        raise CleanerError('audit_generation_mismatch', 'Поколение прежнего получателя отличается', 409)
+    maximum = local.execute('SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox').fetchone()[0]
+    if not 0 <= meta['acknowledged'] <= maximum:
+        raise CleanerError('audit_generation_mismatch', 'Курсор исходного журнала вне сохранённой истории', 409)
+    cursor = 0
+    for receipt in receiver.execute('SELECT * FROM cleaner_audit_inbox WHERE stream_id=? ORDER BY sequence', (meta['stream_id'],)):
+        if receipt['sequence'] != cursor + 1:
+            raise CleanerError('audit_sequence_gap', 'Прежний получатель потерял непрерывность квитанций', 409)
+        event = local.execute('SELECT * FROM cleaner_audit_outbox WHERE sequence=?', (receipt['sequence'],)).fetchone()
+        if not event:
+            raise CleanerError('audit_generation_mismatch', 'Получатель содержит неизвестное исходной копии событие', 409)
+        try:
+            payload = json.loads(event['payload'])
+            expected_ids = payload['item_ids']
+            valid = (event['operation_id'] == receipt['operation_id'] == payload['arguments']['operation_id']
+                and digest(dict(kind=event['kind'], payload=payload)) == event['fingerprint'] == receipt['fingerprint']
+                and expected_ids == json.loads(receipt['item_ids']) == _ids(receiver, event['operation_id'])
+                and bool(expected_ids))
+        except (ValueError, KeyError, TypeError):
+            valid = False
+        if not valid:
+            raise CleanerError('audit_identity_conflict', 'Квитанция прежнего получателя не совпала с исходной операцией', 409)
+        cursor = receipt['sequence']
+    return dict(received_sequence=cursor, previous_acknowledged=meta['acknowledged'], retained_sequence=maximum)
+
+
 def localize(store, guard, *, evidence, hook=None):
     """Explicit held upgrade of an existing separated owner; never sends WB.
 
@@ -935,6 +978,7 @@ def localize(store, guard, *, evidence, hook=None):
     with guard._lock(), audit_delivery_lock(store), _exclusive(store):
         completed = _completed(store, guard, 'localize')
         if completed:
+            store._verified_owner_manifest()
             with store.read() as c:
                 store._validate_audit_source(c, completed)
             return completed
@@ -950,6 +994,7 @@ def localize(store, guard, *, evidence, hook=None):
                 raise CleanerError('transition_identity_conflict', 'Завершите принятое переключение', 409)
             value = previous
         else:
+            store._verified_owner_manifest()
             with store.read() as c:
                 inventory = _inventory(c)
             transition_id = digest(dict(kind='localize', source=str(store.path), inventory=inventory['digest'],
@@ -974,7 +1019,10 @@ def localize(store, guard, *, evidence, hook=None):
             _verify_seals(state, target)
             if _inventory(target)['digest'] != value['digest']:
                 raise CleanerError('transition_identity_conflict', 'Исходная копия изменилась', 409)
+            receiver_check = _verify_localize_receiver(target, source)
             counts = merge_cleaner_history(source, target)
+            target.execute('UPDATE cleaner_audit_source SET acknowledged=? WHERE singleton=1',
+                           (receiver_check['received_sequence'],))
             stream = target.execute('SELECT stream_id FROM cleaner_audit_source WHERE singleton=1').fetchone()[0]
             maximum = target.execute('SELECT coalesce(max(sequence),0) FROM cleaner_audit_outbox').fetchone()[0]
             # Every retained event must name the exact durable local item set.
@@ -1001,5 +1049,6 @@ def localize(store, guard, *, evidence, hook=None):
             target.close()
         hook('after_local_copy', value)
         manifest = dict(value['manifest'], audit_mode='local', audit_generation=value['generation'],
-                        audit_accounts=accounts, transition_id=value['id'], history_import=counts)
+                        audit_accounts=accounts, transition_id=value['id'], history_import=counts,
+                        previous_receiver=receiver_check)
         return _finish(store, guard, state, value, manifest, hook)

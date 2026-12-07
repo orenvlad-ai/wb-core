@@ -60,7 +60,7 @@ def _config(runtime_dir:Path, *, bootstrap:bool, admission_dir:Path) -> tuple[St
     # The approved business generation remains bound to the cleaner's own
     # settings and external guard after separation. An unrelated operational
     # restore must not substitute a generation for this authoritative source.
-    with CleanerStore(registry).audit_source() as local:
+    with CleanerStore(registry, admission_dir=admission_dir).audit_source() as local:
         if local is not None:
             settings=local.execute('SELECT generation FROM cleaner_settings WHERE account=?',
                                    (Account(seller,scope).key,)).fetchone() if seller and scope else None
@@ -458,7 +458,7 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
              'admit_profiles_recover':{'mode','extension_id','extension_sha256','original_operation_id'}}
     if mode not in allowed or set(request)!=allowed[mode]:_fail('request_invalid')
     registry,account,generation,owner,package_path=_config(runtime_dir,bootstrap=mode in {'bootstrap','bootstrap_recover'},admission_dir=admission_dir)
-    service=KeywordCleaner(CleanerStore(registry),account,owner_username=owner)
+    service=KeywordCleaner(CleanerStore(registry, admission_dir=admission_dir),account,owner_username=owner)
     if mode in {'reconcile_drift_hold','repair_daily_coverage'}:
         from packages.application.search_cluster_cleaner_receipt_repair import execute as repair
         return repair(service,generation,request,envelope,

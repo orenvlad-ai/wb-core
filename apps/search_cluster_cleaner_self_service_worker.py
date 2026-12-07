@@ -157,7 +157,7 @@ def run(*,runtime_dir:Path,env_file:Path,admission_dir:Path,poll_seconds:float=2
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return
         _load_env_file(env_file.resolve())
-        web=CleanerWeb.from_env(runtime_dir)
+        web=CleanerWeb.from_env(runtime_dir, admission_dir=admission_dir)
         cleaner=web.require_service()
         adapter=LocalStageEAdapter(runtime_dir=runtime_dir,env_file=env_file,admission_dir=admission_dir)
         bootstrap_owner_username=os.environ.get('WB_CORE_WEB_AUTH_USERNAME','')

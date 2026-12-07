@@ -28,7 +28,7 @@ def main():
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--expected-shadow-digest")
     args = parser.parse_args()
-    store = CleanerStore(StoreRegistry(args.runtime_dir))
+    store = CleanerStore(StoreRegistry(args.runtime_dir), admission_dir=args.admission_dir)
     guard = AdmissionGuard(args.admission_dir, store)
     if args.action == "shadow":
         result = shadow_import(store, guard, evidence=args.evidence)
