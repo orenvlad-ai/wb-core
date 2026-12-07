@@ -774,10 +774,14 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             try:
                 result = _deliver_audit(retained)
             except sqlite3.OperationalError as exc:
-                if not is_sqlite_contention_error(exc):
+                interrupted_write = (
+                    getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                    and hasattr(exc, "audit_write_hold_ms")
+                )
+                if not (interrupted_write or is_sqlite_contention_error(exc)):
                     raise
                 raise CleanerError(
-                    "audit_backlog", "Общий журнал занят; повторите тот же откат", 423,
+                    "audit_backlog", "Доставка общего журнала ожидает повтора того же отката", 423,
                 ) from exc
             if result["pending"] == 0:
                 break

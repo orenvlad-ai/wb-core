@@ -72,6 +72,25 @@ def local_stage(f, event):
 
 
 class SmallPublicationTests(unittest.TestCase):
+    def test_replay_removes_only_abandoned_images_of_its_stream(self):
+        with prepared("delete") as f:
+            with f.store.read() as c:
+                stream = c.execute("SELECT stream_id FROM cleaner_audit_source").fetchone()[0]
+            directory = f.store.registry.runtime_dir / "cleaner-audit-staging"
+            directory.mkdir(exist_ok=True)
+            suffix = ".9." + "a" * 64 + ".sqlite3"
+            image = directory / (stream + suffix)
+            incomplete = image.name + "." + "b" * 32 + ".tmp"
+            remove = [directory / (incomplete + end) for end in ("", "-journal", "-wal", "-shm")]
+            preserve = [image, directory / ("other" + suffix + "." + "b" * 32 + ".tmp"),
+                        directory / (image.name + ".operator.tmp")]
+            for file in remove + preserve:
+                file.write_bytes(b"fixture")
+            self.assertEqual(drain_audit(f.store)["pending"], 0)
+            self.assertFalse(any(file.exists() for file in remove))
+            self.assertTrue(all(file.read_bytes() == b"fixture" for file in preserve))
+            self.assertEqual((common_count(f, "cleaner_audit_inbox"), len(f.fake.writes)), (2, 1))
+
     def test_look_up_stage_keys_in_analyzed_receiver(self):
         table = domain.DOMAIN_TABLE
         with prepared("delete") as f, f.store.registry.session(

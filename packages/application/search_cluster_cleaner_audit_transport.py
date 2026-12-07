@@ -10,6 +10,7 @@ from dataclasses import asdict
 from contextlib import contextmanager
 import json
 import fcntl
+import re
 import sqlite3
 import time
 import uuid
@@ -398,6 +399,17 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
         ).fetchone()[0]
     delivered = 0
     try:
+        # Both entry points own audit_delivery_lock here. A crashed builder
+        # cannot still be writing one of this stream's unpublished images.
+        directory = store.registry.runtime_dir / "cleaner-audit-staging"
+        if directory.is_dir() and not directory.is_symlink():
+            incomplete = re.compile(
+                re.escape(meta["stream_id"])
+                + r"\.[0-9]+\.[0-9a-f]{64}\.sqlite3\.[0-9a-f]{32}\.tmp(?:-(?:journal|wal|shm))?"
+            )
+            for file in directory.iterdir():
+                if incomplete.fullmatch(file.name) and file.is_file() and not file.is_symlink():
+                    file.unlink(missing_ok=True)
         with store.registry.session(
             "operational", mode="ro", operation="cleaner_audit_cursor", timeout_ms=50
         ) as c:
@@ -563,7 +575,6 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
                 (cursor,),
             )
         # Canonical immutable events remain; disposable materializations can be rebuilt.
-        directory = store.registry.runtime_dir / "cleaner-audit-staging"
         for path in directory.glob(meta["stream_id"] + ".*.sqlite3"):
             if int(path.name.split(".")[1]) <= cursor:
                 path.unlink(missing_ok=True)

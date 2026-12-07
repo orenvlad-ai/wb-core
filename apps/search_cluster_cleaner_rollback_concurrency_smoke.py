@@ -69,6 +69,25 @@ class RollbackConcurrencyTests(unittest.TestCase):
         self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
         self.assertEqual(len(f.fake.writes), 1)
 
+    def test_sql_budget_interrupt_preserves_pending_rollback_receipt(self):
+        from packages.application import search_cluster_cleaner_audit_stage as stage
+        def interrupt(conn, **event):
+            conn.set_progress_handler(lambda: 1, 1)
+            conn.execute("SELECT 1")
+
+        with fixture() as f:
+            self.accepted_restored_receiver(f)
+            with patch.object(stage, "publish", interrupt), self.assertRaises(CleanerError) as waiting:
+                rollback(f.store, f.guard, evidence="interrupt receiver publication")
+            self.assertEqual(waiting.exception.code, "audit_backlog")
+            self.assertTrue(waiting.exception.transition_id)
+            self.assertTrue(waiting.exception.external_hold)
+            self.assertFalse(waiting.exception.owner_transferred)
+            self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
+            self.assert_recovered_rollback(f)
+            self.assertEqual(json.loads(f.store.manifest_path.read_text())["transition_id"],
+                             waiting.exception.transition_id)
+
     def test_busy_delete_commit_yields_writer_and_preserves_rollback(self):
         with fixture() as f:
             self.accepted_restored_receiver(f)
