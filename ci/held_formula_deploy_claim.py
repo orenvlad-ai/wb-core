@@ -166,6 +166,28 @@ def claim(runtime, operation, *, app_dir, systemd, activity_reader, readback_onl
         else:
             raise RuntimeError('premerge claim requires a completed or cancelled predecessor')
 
+        if old['window_id'] != state['window_id'] and singleton is not None:
+            # A new unchanged window needs no inherited proof. Preserve the old
+            # receipt before removing the singleton, or future native claims in
+            # this window could mistake the old operation for a live claimant.
+            schedule.signed(singleton, SCHEMA)
+            if singleton.get('operation_id') == old['operation_id']:
+                _bound_plan(runtime, old, singleton, app_dir, unit_directory)
+            else:
+                orphan = singleton['plan']
+                released = formula.load(runtime, orphan['operation_id'])
+                previous = old
+                if old['phase'] == 'cancelled' and prior is not None:
+                    previous = _bound_plan(runtime, old, prior, app_dir, unit_directory)['authority']['owner']
+                if (not released or released['phase'] != 'released' or released['plan'] != orphan
+                        or orphan['window_id'] != old['window_id']
+                        or orphan['baseline_fingerprint'] != old['baseline_fingerprint']
+                        or orphan['authority']['owner'] != previous):
+                    raise RuntimeError('unconsumed held formula claim proof exists')
+            _keep(_record_path(runtime, 'claim', singleton['operation_id']), singleton)
+            (runtime / FILENAME).unlink()
+            # The successful native owner save fsyncs the same directory.
+            singleton = None
         if plan is None and retained({'operation_id': operation}, singleton) is not None:
             raise RuntimeError('unconsumed operation proof does not match the unchanged baseline')
         if plan is not None:

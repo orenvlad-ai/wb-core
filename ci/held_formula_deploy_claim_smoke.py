@@ -67,6 +67,13 @@ class HeldClaimTests(unittest.TestCase):
             quiet_reader=lambda: pause.readback(self.runtime, **self.options),
             formula_context=dict(app_dir=self.app, unit_directory=self.units, **self.options))
 
+    def start_prepared(self, operation, sha):
+        from packages.application import business_data_held_formula as held
+        kwargs = {}
+        if hasattr(held, 'read_claim'):
+            kwargs['formula_context'] = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        return deploy.start(self.runtime, operation, sha, **kwargs)
+
     def test_lost_success_revalidates_same_prepared_without_writes(self):
         expected = self.native_claim('native-A-operation')
         with patch.object(deploy, '_save', side_effect=AssertionError('repeated save')), \
@@ -80,8 +87,7 @@ class HeldClaimTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.claim(readback_only=True)
         prepared = self.claim()
-        deploy.start(self.runtime, prepared['operation_id'], 'b' * 40,
-                     formula_context=dict(app_dir=self.app, unit_directory=self.units, **self.options))
+        self.start_prepared(prepared['operation_id'], 'b' * 40)
         for readback in (False, True):
             with self.assertRaises(RuntimeError):
                 self.claim(readback_only=readback)
@@ -179,6 +185,30 @@ class HeldClaimTests(unittest.TestCase):
         deploy.cancel_prepared(fixture.runtime, second['operation_id'], second['fingerprint'])
         with self.assertRaises(RuntimeError):
             claim.claim(fixture.runtime, first['operation_id'], **options)
+
+    def test_new_window_archives_completed_owner_singleton_before_replacing_owner(self):
+        from packages.application import business_data_formula_resume as formula
+        first = self.native_claim('completed-release-Q')
+        op, sha = first['operation_id'], 'b' * 40
+        self.start_prepared(op, sha)
+        (self.app / '.wb-core-runtime-sha').write_text(sha + '\n')
+        (self.app / '.wb-core-deploy.json').write_text(json.dumps(dict(
+            schema_version='wb_core_deploy_metadata_v2', commit=sha, deployment_complete=True)))
+        deploy.finish(self.runtime, op, sha, app_dir=self.app,
+                      registry_reader=lambda: dict(active_state='active', main_pid=42))
+        options = {**self.preview_options, 'operation_id': op, 'expected_sha': sha}
+        plan = formula.preview(self.runtime, **options)
+        formula.apply(self.runtime, reviewed_plan=plan, expected_fingerprint=plan['fingerprint'],
+                      actor='fixture', reason='test restore', **self.options)
+        self.assertEqual(pause.pause(self.runtime, **dict(self.pause_options, window_id='new-clean-window'))['status'], 'held')
+        path = self.runtime / claim.FILENAME
+        old_proof = path.read_bytes()
+        with patch.object(deploy, '_save', side_effect=InterruptedError('before new owner')):
+            with self.assertRaises(InterruptedError):
+                self.claim('new-window-release')
+        self.assertFalse(path.exists())
+        self.assertEqual(json.loads(claim._record_path(self.runtime, 'claim', op).read_text()), json.loads(old_proof))
+        self.assertEqual(self.claim('new-window-release')['phase'], 'prepared')
 
     def test_transport_is_one_quoted_read_proof_and_claim(self):
         command = claim.remote_shell(app_dir="/app 'quoted", runtime_dir='/state',
