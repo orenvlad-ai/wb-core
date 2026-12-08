@@ -119,7 +119,7 @@ def migrate_search_cluster_schema(conn, schema_sql, *, upgrade_bidirectional=Fal
           evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),evidence_digest TEXT NOT NULL,
           UNIQUE(change_item_id,observed_at,evidence_digest));
     """)
-    conn.executescript(f"""
+    payload_schema = f"""
         CREATE TABLE IF NOT EXISTS {PAYLOAD_TABLE}(
           evidence_digest TEXT PRIMARY KEY, byte_count INTEGER NOT NULL,
           chunk_count INTEGER NOT NULL, content_sha256 TEXT NOT NULL);
@@ -127,8 +127,17 @@ def migrate_search_cluster_schema(conn, schema_sql, *, upgrade_bidirectional=Fal
           evidence_digest TEXT NOT NULL, chunk_no INTEGER NOT NULL,
           payload BLOB NOT NULL, content_sha256 TEXT NOT NULL,
           PRIMARY KEY(evidence_digest,chunk_no));
-    """)
-    for table in (DOMAIN_TABLE,EVIDENCE_TABLE,PAYLOAD_TABLE,CHUNKS_TABLE):
+    """
+    from packages.application.dependency_proof import REVISIONS
+    immutable = (DOMAIN_TABLE, EVIDENCE_TABLE)
+    # A legacy tracked receiver keeps its inline proofs until the explicit
+    # cleaner transfer installs both payload tables and revision triggers in
+    # one commit. Ordinary HTTP schema setup must preserve complete coverage.
+    tracked = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (REVISIONS,)).fetchone()
+    if not tracked:
+        conn.executescript(payload_schema)
+        immutable += (PAYLOAD_TABLE, CHUNKS_TABLE)
+    for table in immutable:
         for op in ('UPDATE','DELETE'):
             conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT,'immutable cluster evidence'); END")
 

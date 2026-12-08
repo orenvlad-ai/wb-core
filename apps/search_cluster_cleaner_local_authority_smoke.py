@@ -33,6 +33,50 @@ class LocalRepository(ChangeRegistryRepository):
 
 
 class AuthorityChecks(unittest.TestCase):
+    def test_first_runtime_open_preserves_registered_legacy_schema_until_shadow(self):
+        from packages.application import change_registry_search_cluster as domain, dependency_proof as proof
+        from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+        with fixture() as f:
+            runtime = RegistryUploadDbBackedRuntime(f.store.registry.runtime_dir)
+            runtime.list_cost_price_dataset_versions()
+            optional = {domain.PAYLOAD_TABLE, domain.CHUNKS_TABLE}
+
+            def optional_rows(c):
+                return {r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' AND name IN (?,?)", tuple(optional))}
+
+            with closing(sqlite3.connect(f.store.path)) as c:
+                for table in optional:
+                    c.execute(f'DROP TABLE "{table}"')
+                proof.install_dependency_revisions(c)
+                c.commit()
+                proof.DependencyProof(c)
+            # Normal cold HTTP bootstrap, followed by a second supported public
+            # registry initializer, before the administrative transfer.
+            runtime.list_cost_price_dataset_versions()
+            ChangeRegistryRepository(f.store.registry.runtime_dir).initialize_schema()
+            with closing(sqlite3.connect(f.store.path)) as c:
+                proof.DependencyProof(c)
+                self.assertEqual(optional_rows(c), set())
+                c.execute('CREATE TABLE unrelated_uncovered_fixture(k INTEGER)')
+            with self.assertRaises(CleanerError) as rejected:
+                shadow_import(f.store, f.guard, evidence='0252 upgrade')
+            self.assertEqual(rejected.exception.code, 'migration_dependency_schema')
+            with closing(sqlite3.connect(f.store.path)) as c:
+                self.assertEqual(optional_rows(c), set())
+                self.assertIsNone(c.execute(f'SELECT 1 FROM "{proof.REVISIONS}" WHERE table_name=?',
+                                            ('unrelated_uncovered_fixture',)).fetchone())
+                c.execute('DROP TABLE unrelated_uncovered_fixture')
+            ready = shadow_import(f.store, f.guard, evidence='0252 upgrade')
+            with closing(sqlite3.connect(f.store.path)) as c:
+                self.assertEqual(optional_rows(c), optional)
+                proof.DependencyProof(c)
+            self.assertEqual(cutover(f.store, f.guard, evidence='0252 upgrade',
+                                     expected_shadow_digest=ready['digest'])['audit_mode'], 'local')
+            runtime.list_cost_price_dataset_versions()
+            with closing(sqlite3.connect(f.store.registry.resolve('operational'))) as c:
+                proof.DependencyProof(c)
+
     def test_offline_images_restore_two_points_without_replacing_operational_or_admission(self):
         from apps.search_cluster_cleaner_recovery_image import restore, snapshot
         from packages.application.storage_registry import generation_pin
