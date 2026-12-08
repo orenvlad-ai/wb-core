@@ -109,7 +109,15 @@ CLEANER_PROFILE = {
     "operation_id": "release-v3-25425fa6463f2f9f279c3b123cae971b",
 }
 
+PR1692_RUN = 48168828685
 CLEANER_PROFILES = {
+    PR1692_RUN: {
+        "pull_request": 1692, "gate_run_id": 48156686880,
+        "base_sha": "13c3436c951f3d9c2b59fc9ffad2c61b26e1195e",
+        "head_sha": "9db615a797110816ffaed7f118ee320b961a373d",
+        "merge_sha": "bc8e625010b9669863e0b0abe6d37b209f0673df",
+        "operation_id": "release-v3-b496fab98d7c5fee3f5fc7c6698d8794",
+    },
     CLEANER_RELEASE_RUN_ID: CLEANER_PROFILE,
     40563653934: {
         "pull_request": 1501, "gate_run_id": 40560748870,
@@ -513,6 +521,10 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
+            if pr == 1692 and (item.get('user', {}).get('id') != 41898282
+                    or item.get('user', {}).get('login') != 'github-actions[bot]'
+                    or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
+                raise RecoveryError('pr1692-untrusted-release-marker')
             found.append(parsed)
     return found
 
@@ -599,6 +611,9 @@ def _prove_failed_stage(
     release_run_id: int = EXPECTED_ACTIVATION_RELEASE_RUN_ID,
 ) -> dict[str, Any]:
     text = raw_log.decode("utf-8", errors="replace")
+    if release_run_id == PR1692_RUN:
+        from ci.pr1692_completion import prove_job
+        return prove_job(raw_log, gate_run_id, job_name)
     if nested := nested_cleaner_evidence(release_run_id):
         return nested.prove_job(raw_log, gate_run_id, job_name)
     if release_run_id in {45470334066, 45514713724, 45797154129, 46407514675, 46611740739, 46873618315, 47056466695, 47289240476}:
@@ -814,6 +829,8 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
     if len(deployed_jobs) != 1:
         raise RecoveryError("release-deployed-job-count-invalid")
     deployed_job = deployed_jobs[0]
+    if release_run_id == PR1692_RUN and deployed_job.get('id') != 147841081138:
+        raise RecoveryError('pr1692-original-job-id')
     failed_steps = [
         step
         for step in (deployed_job.get("steps") or [])
@@ -1811,6 +1828,8 @@ def preview_fingerprint(payload: Mapping[str, Any]) -> str:
     }
     if payload.get('pr1483_preparation_continuation') is not None:
         stable['pr1483_preparation_continuation'] = payload['pr1483_preparation_continuation']
+    if payload['release_run_id'] == PR1692_RUN:
+        stable['worker_readbacks'] = payload['worker_readbacks']
     if "activation_completion_proof" in payload:
         stable["activation_completion_proof"] = payload["activation_completion_proof"]
     return digest(canonical_bytes(stable))
@@ -2205,7 +2224,8 @@ def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> d
         commands = build_stage_commands(target, original["merge_sha"], prestate["metadata_sha256"],
                                         int(prestate["main_pid"]), case=case, release_run_id=release_run_id)
         result["activation_completion_proof"] = collect_completed_activation(commands["activation_readback"])
-        _must_succeed("cleaner-before-complete-preview", commands["cleaner_precomplete_probe"])
+        if release_run_id != PR1692_RUN:  # PR1692 probes the exact pair under its original guard.
+            _must_succeed("cleaner-before-complete-preview", commands["cleaner_precomplete_probe"])
         i = result["stages"].index("change-registry-activation-exact-target")
         result["stages"][i:i + 1] = ["existing-activation-readback", "cleaner-before-complete-probe"]
         result["forbidden_stages"].append("change-registry-activation")
@@ -2217,6 +2237,9 @@ def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> d
         result['stages'].insert(result['stages'].index('deployment-metadata-cas-complete'), 'cleaner-before-complete-probe')
     if storage_tail_precomplete_case(case, release_run_id):
         result['stages'].insert(result['stages'].index('deployment-metadata-cas-complete'), 'cleaner-before-complete-probe')
+    if release_run_id == PR1692_RUN:
+        from ci.pr1692_completion import extend_preview
+        extend_preview(target, result)
     result["preview_fingerprint"] = preview_fingerprint(result)
     return result
 
@@ -2292,6 +2315,9 @@ def existing_recovery_readback(
 ) -> dict[str, Any] | None:
     """Resolve a prior claim without constructing a new incomplete preview."""
 
+    if release_run_id == PR1692_RUN:
+        from ci.pr1692_completion import existing_readback
+        return existing_readback(client, target, expected_fingerprint)
     evidence = collect_evidence(client, release_run_id)
     original = evidence["original_receipt"]
     case = RecoveryCase(str(evidence["recovery_case"]))
@@ -2382,6 +2408,9 @@ def apply_recovery(
     expected_fingerprint: str,
     target: Any,
 ) -> dict[str, Any]:
+    if preview.get("release_run_id") == PR1692_RUN:
+        from ci.pr1692_completion import apply
+        return apply(client, target, preview, expected_fingerprint)
     if preview.get("preview_fingerprint") != expected_fingerprint:
         raise RecoveryError("preview-fingerprint-mismatch")
     operation = str(preview["operation_id"])

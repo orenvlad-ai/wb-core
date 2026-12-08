@@ -2398,7 +2398,11 @@ def legacy_tail_regressions() -> None:
     test_backup_capacity_tail_rechecks(fail_at=2)
     test_backup_capacity_tail_rechecks(fail_at=3)
     for run_id in recovery.CLEANER_PROFILES:
-        test_cleaner_completion_exact_evidence_and_no_replay(run_id)
+        if run_id == recovery.PR1692_RUN:
+            from ci.pr1692_completion_smoke import run_tests
+            run_tests()
+        else:
+            test_cleaner_completion_exact_evidence_and_no_replay(run_id)
     test_manual_release_full_evidence_chain()
     test_predependency_exact_source_and_dependency_proofs()
     test_pr1512_predependency_profile_and_unit_transition()
