@@ -322,12 +322,18 @@ print(json.dumps(d.launch(r)))
         self.assertEqual(fake.events.count('warehouse'), 2)
 
     def test_lost_readback_protects_original_tick_until_next_free_start(self):
+        self.assert_unknown_end_skips_tick(lose_first_reply=True)
+
+    def test_worker_dies_during_first_readback_of_tick(self):
+        self.assert_unknown_end_skips_tick(lose_first_reply=False)
+
+    def assert_unknown_end_skips_tick(self, *, lose_first_reply):
         from packages.application import wb_buyer_cycle_stage as buyer
         start = datetime(2026, 9, 29, 4, tzinfo=timezone.utc)
         first = d.prepare(self.root, start)['dispatch_id']
         d._write_record(self.root, dict(schema=1, dispatch_id=first, phase='accepted', last_status='running'))
         clock = [start + timedelta(hours=3)]
-        lose_reply = [True]
+        lose_reply = [lose_first_reply]
         posts = []
         def request(method, identity=None):
             if identity == first:
@@ -341,9 +347,10 @@ print(json.dumps(d.launch(r)))
             return dict(status='complete', accepted=True, dispatch_id=identity)
         with patch.object(d, '_request', side_effect=request), patch.object(buyer, 'load_policy', return_value={'mode':'cycle'}), \
              patch.object(d, '_launcher_calendar_tick', side_effect=lambda: d.latest_slot(clock[0])):
-            self.assertEqual(d.launch(self.root)['status'], 'unknown')
-            lose_reply[0] = False
-            clock[0] += timedelta(seconds=30)
+            if lose_first_reply:
+                self.assertEqual(d.launch(self.root)['status'], 'unknown')
+                lose_reply[0] = False
+                clock[0] += timedelta(seconds=30)
             retry = d.launch(self.root)
             self.assertEqual((retry['status'], retry['reason']), ('wait_next_slot','previous_cycle_end_unknown_at_tick'))
             self.assertFalse(posts)

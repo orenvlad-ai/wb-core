@@ -534,20 +534,30 @@ def _read_previous(runtime, identity, *, scheduled):
     path = runtime / READBACK_TICK
     previous = profile.read_private(path, optional=True) or {}
     unresolved = previous.get('slot_utc') if previous.get('cycle_id') == value['cycle_id'] else None
+    at_risk_tick = unresolved
     if scheduled:
         # Persist the co-located launcher's tick before GET. It survives a lost
         # reply or process death until the same operation has a known outcome.
         probe = {'cycle_id': value['cycle_id'], 'slot_utc': _launcher_calendar_tick()}
         if probe != previous:
             _atomic_write_private_json(path, probe)
+        if not unresolved or unresolved == probe['slot_utc']:
+            at_risk_tick = probe['slot_utc']
+        else:
+            # A prior lost reply may concern an older tick. Check the same
+            # host's canonical worker before GET can lose its liveness proof.
+            from packages.application.sheet_vitrina_v1_cycle import CycleReceiptStore
+            store = CycleReceiptStore(runtime, lambda: '')
+            if store.scheduled_cycle_at_boundary(probe['slot_utc']) == value['cycle_id']:
+                at_risk_tick = probe['slot_utc']
     result = _request('GET', identity)
     if result.get('dispatch_id') != identity or result.get('accepted') is None:
         return result
     if (scheduled or unresolved) and result.get('occupied_slot_utc'):
         _remember_occupied_tick(runtime, result['occupied_slot_utc'], value['cycle_id'])
-    elif unresolved and result.get('unknown_finish_observed_slot'):
+    elif at_risk_tick and result.get('unknown_finish_observed_slot'):
         # The server bounds the probe if the host clock moved backwards.
-        tick = min(unresolved, result['unknown_finish_observed_slot'])
+        tick = min(at_risk_tick, result['unknown_finish_observed_slot'])
         if tick > value['slot']:
             _remember_occupied_tick(runtime, tick, value['cycle_id'], 'previous_cycle_end_unknown_at_tick')
     if scheduled or unresolved:
