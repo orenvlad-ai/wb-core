@@ -79,6 +79,40 @@ def backup(runtime, directory):
         return dict(backup=str(directory), files=list(manifest["files"]), scope="local_backup")
 
 
+def verify_cutover(runtime, directory):
+    """Compare the pre-cutover backup, current legacy rows and active views while writes are held."""
+    directory = Path(directory)
+    manifest_path = directory / "backup.json"
+    ui.safe_file(manifest_path)
+    saved = json.loads(manifest_path.read_text())
+    if saved["format"] != ui.FORMAT or (saved["state"] and saved["state"]["phase"] != "rolled_back"):
+        raise ui.StoreError("cutover verification requires a backup from before migration")
+    if set(saved["files"]) == {"operational.sqlite3"}:
+        with closing(_ro(directory / "operational.sqlite3")) as archived:
+            expected = ui.records(archived)
+    elif not saved["files"]:
+        expected = []
+    else:
+        raise ui.StoreError("unexpected files in pre-cutover backup")
+    expected_digest = ui.digest(expected)
+    if saved["source_digest"] != expected_digest:
+        raise ui.StoreError("archived settings differ from their backup manifest")
+
+    with ui.lifecycle(runtime, True):
+        state = ui.marker(runtime)
+        if not state or state["phase"] != "active" or ui.marker(runtime, ui.WITNESS) != state:
+            raise ui.StoreError("active personal UI cutover is unconfirmed")
+        if state["generation"] != saved["generation"] or state["source"] != expected_digest:
+            raise ui.StoreError("migration source differs from the pre-cutover backup")
+        with ui.source_reader(runtime) as source, ui.open_module(runtime, state) as module:
+            module.execute("PRAGMA query_only=ON")
+            live = ui.records(source)
+            if live != expected or ui.current_records(module, live) != expected:
+                raise ui.StoreError("settings changed since the pre-cutover backup")
+    return dict(status="verified", generation=state["generation"], module_id=state["id"],
+                records=len(expected), source_digest=expected_digest)
+
+
 def restore(runtime, directory):
     """Recover only preferences; never replace live business data or a newer healthy view."""
     directory = Path(directory)

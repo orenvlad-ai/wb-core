@@ -74,6 +74,29 @@ class Transfer(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT * FROM stand_pending").fetchone(), ("in-flight", "sent"))
             self.assertEqual(conn.execute(f"SELECT revision FROM {ui.TABLE} WHERE config_key='wb_warehouse_exclusions'").fetchone(), (3,))
 
+    def test_cutover_verification_requires_the_original_settings(self):
+        archive = self.root / "before"
+        transfer.backup(self.runtime, archive)
+        with self.assertRaisesRegex(ui.StoreError, "unconfirmed"):
+            transfer.verify_cutover(self.runtime, archive)
+        active = self.activate()
+        result = transfer.verify_cutover(self.runtime, archive)
+        self.assertEqual(result["module_id"], active["id"])
+        self.assertEqual(result["records"], 4)
+        self.assertEqual(transfer.verify_cutover(self.runtime, archive), result)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f"UPDATE {ui.TABLE} SET revision=10 WHERE config_key='sku_management'")
+        with self.assertRaisesRegex(ui.StoreError, "settings changed"):
+            transfer.verify_cutover(self.runtime, archive)
+
+    def test_cutover_verification_rejects_new_module_writes(self):
+        archive = self.root / "before"
+        transfer.backup(self.runtime, archive)
+        self.activate()
+        self.save(4)
+        with self.assertRaisesRegex(ui.StoreError, "settings changed"):
+            transfer.verify_cutover(self.runtime, archive)
+
     def test_future_mixed_format_refused_before_pointer(self):
         with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
             conn.execute(f"UPDATE {ui.TABLE} SET schema_version=9 WHERE config_key='sku_management'")

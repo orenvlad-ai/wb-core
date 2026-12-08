@@ -12,16 +12,19 @@ from packages.application.registry_upload_db_backed_runtime import RegistryUploa
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", required=True, type=Path)
-    parser.add_argument("action", choices=("migrate", "backup", "restore", "rollback"))
+    parser.add_argument("action", choices=("migrate", "backup", "verify-cutover", "restore", "rollback"))
     parser.add_argument("--backup-dir", type=Path)
     args = parser.parse_args()
     if not args.runtime_dir.is_dir():
         parser.error("runtime directory must exist")
     runtime = RegistryUploadDbBackedRuntime(args.runtime_dir.resolve())
-    if args.action in {"backup", "restore"}:
+    if args.action in {"backup", "verify-cutover", "restore"}:
         if args.backup_dir is None:
             parser.error("--backup-dir is required for backup and restore")
-        result = getattr(transfer, args.action)(runtime, args.backup_dir)
+        if args.action == "verify-cutover":
+            result = transfer.verify_cutover(runtime, args.backup_dir)
+        else:
+            result = getattr(transfer, args.action)(runtime, args.backup_dir)
     elif args.action == "migrate":
         with store.lifecycle(runtime, True):
             result = store.activate(runtime, explicit=True)
