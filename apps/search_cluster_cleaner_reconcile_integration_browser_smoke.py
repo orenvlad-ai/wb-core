@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+from threading import Event
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 from playwright.sync_api import expect,sync_playwright
@@ -13,10 +14,20 @@ from apps.search_cluster_cleaner_browser_smoke import dismiss_acceptance
 
 
 def main():
-    with running_integration_fixture() as (fixture,fake,errors),sync_playwright() as playwright:
+    child_queued, release_child = Event(), Event()
+    def allow_child_tick():
+        child_queued.set()
+        return release_child.is_set()
+
+    with running_integration_fixture(allow_child_tick=allow_child_tick) as (fixture,fake,errors),sync_playwright() as playwright:
         browser=playwright.chromium.launch()
         page=browser.new_page(viewport={'width':1440,'height':1050},accept_downloads=True)
         page_errors=[]
+        commands = []
+        def record_command(request):
+            if request.method == 'POST' and '/keyword-cleaner/' in request.url:
+                commands.append(request)
+        page.on('request', record_command)
         page.on('pageerror',lambda error:page_errors.append(str(error)))
         response=page.request.post(fixture.base_url+'/login',form=dict(username='owner',password=PASSWORD,next=fixture.url.split(fixture.base_url)[1]))
         assert response.status==200
@@ -34,7 +45,25 @@ def main():
         expect(page.locator('[data-kc-batch-start]')).to_be_enabled()
         page.locator('[data-kc-batch-start]').click()
         expect(page.locator('[data-kc-batch-stage]')).to_be_visible()
+        popup = page.get_by_role('dialog', name='Принято', exact=True)
+        expect(popup).to_be_visible()
+        assert len(commands) == 1 and commands[0].url.endswith('/keyword-cleaner/manual-batches')
+        batch_request_id = commands[0].post_data_json['request_id']
+        expect(popup.locator('[data-ff-operation-receipt]')).to_have_attribute(
+            'data-ff-operation-receipt', 'cleaner-request:' + batch_request_id)
         dismiss_acceptance(page)
+        # Read a real queued child while the batch is still running. The
+        # background poll must not interrupt the operator with another receipt.
+        assert child_queued.wait(10), 'The batch worker did not create its child'
+        child = fixture.request('/summary')[1]['last_manual_job']
+        assert child['batch_id'] == batch_request_id and child['job_id'] != child['batch_id']
+        with page.expect_response(lambda response: response.request.method == 'GET'
+                and response.url.endswith('/keyword-cleaner/manual-clean/' + child['job_id'])) as lookup:
+            page.locator('[data-kc-refresh]').click()
+        assert lookup.value.status == 200
+        observed = lookup.value.json()
+        assert observed['acceptance']['operation_id'] == 'cleaner-request:' + child['job_id']
+        release_child.set()
         card=page.locator('[data-kc-batch-result]')
         try:expect(card).to_contain_text('Массовая чистка · Выполнено',timeout=15000)
         except AssertionError:
@@ -52,6 +81,8 @@ def main():
         expect(page.locator('[data-kc-reviews]')).not_to_contain_text(LEGACY_QUERY,timeout=10000)
         expect(page.locator('[data-kc-alerts]')).to_contain_text('WB подтвердил возврат ключей из исключений: 1')
         first_batch=fixture.request('/summary')[1]['last_manual_batch']['batch_id']
+        assert len(commands) == 1 and first_batch == batch_request_id
+        expect(popup).to_be_hidden()
         first_item=fixture.request('/manual-batches/'+first_batch)[1]['items'][0]
         assert first_item['confirmed_excluded']>=1 and first_item['returned']>=1 and first_item['controversial']>=1,first_item
         assert first_item['pending_count']==0 and first_item['deferred_count']==0,first_item
@@ -124,6 +155,8 @@ def main():
         assert len(fake.writes)==1
         assert not errors,errors
         assert not page_errors,page_errors
+        assert all(request.url.endswith('/keyword-cleaner/manual-batches') for request in commands)
+        assert [request.post_data_json['request_id'] for request in commands] == [first_batch, second_batch]
         browser.close()
     print('search_cluster_cleaner_reconcile_integration_browser_smoke: PASS')
 
