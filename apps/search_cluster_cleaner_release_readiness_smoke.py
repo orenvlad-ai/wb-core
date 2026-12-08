@@ -83,11 +83,12 @@ class ReadinessTests(unittest.TestCase):
                 (root/'.wb-core-runtime-sha').write_text('changed')
                 return self.expected(url,timeout)
             with patch.object(probe.urllib.request,'urlopen',side_effect=response), \
-                    patch.object(probe,'StoreRegistry') as registry:
+                    patch.object(probe,'CleanerStore') as store:
+                store.return_value.separated = False
                 with self.assertRaisesRegex(RuntimeError,'SHA or deployment phase mismatch'):
                     probe.check(phase='before_complete',expected_sha='expected',runtime_dir=root,
                         admission_dir=root,app_dir=root,sleep=self.sleep)
-                registry.assert_not_called()
+                store.return_value.read.assert_not_called()
 
     def test_worker_does_not_receive_a_new_budget_after_listener_wait(self):
         with TemporaryDirectory() as directory:
@@ -96,10 +97,8 @@ class ReadinessTests(unittest.TestCase):
             (root/'.wb-core-deploy.json').write_text(json.dumps(dict(commit='expected',deployment_complete=False)))
             (root/'stage-e-config.json').write_text(json.dumps(dict(seller_id='fixture',account_scope='fixture')))
             with patch.object(probe,'_listener_ready',side_effect=lambda **_:self.sleep(25)), \
-                    patch.object(probe,'StoreRegistry') as registry:
-                conn=registry.return_value.session.return_value.__enter__.return_value
-                conn.execute.return_value.fetchone.side_effect=[
-                    dict(enabled=0,baseline_ready=1,restore_hold=1,transport_enabled=0),None]
+                    patch.object(probe,'CleanerStore') as store:
+                store.return_value.separated = False
                 with self.assertRaisesRegex(RuntimeError,'worker not ready'):
                     probe.check(phase='before_complete',expected_sha='expected',runtime_dir=root,
                         admission_dir=root,app_dir=root,sleep=self.sleep)

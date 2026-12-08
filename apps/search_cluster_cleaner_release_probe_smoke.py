@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from apps import search_cluster_cleaner_release_probe as probe
@@ -66,6 +67,36 @@ def main():
             except RuntimeError as exc:assert 'setting mismatch' in str(exc)
             else:raise AssertionError('enabled schedule was admitted')
             assert json.loads((box.app/'.wb-core-deploy.json').read_text())==completed
+            with box.service().store.transaction() as c:
+                c.execute('UPDATE cleaner_settings SET enabled=0')
+            with patch.object(probe, 'barrier_status', return_value=dict(active=True, phase='held', hold_confirmed=True)):
+                write_health('maintenance')
+                assert probe.check(phase='after_complete',expected_sha=RUNTIME_SHA,runtime_dir=box.runtime,
+                                   admission_dir=box.admission,app_dir=box.app,timeout_seconds=1)['worker']=='maintenance'
+
+            # After a real authority migration, poison the retained common copy.
+            # Only the owner's settings may admit or reject a release.
+            from packages.application.search_cluster_cleaner_admission import AdmissionGuard
+            from packages.application.search_cluster_cleaner_migration import shadow_import, cutover
+            store = box.service().store
+            health.unlink()  # End the synthetic legacy worker.
+            store.initialize()
+            guard = AdmissionGuard(box.admission, store)
+            shadow = shadow_import(store, guard, evidence='offline release')
+            cutover(store, guard, evidence='offline release', expected_shadow_digest=shadow['digest'])
+            with store.registry.session('operational', mode='rw', operation='fixture_stale_settings') as c:
+                c.execute('UPDATE cleaner_settings SET enabled=1')
+                c.commit()
+            disabled = dict(ActiveState='inactive')
+            with patch('apps.secondary_worker_deploy.unit_state', return_value=disabled):
+                options = dict(phase='after_complete', expected_sha=RUNTIME_SHA, runtime_dir=box.runtime,
+                               admission_dir=box.admission, app_dir=box.app)
+                assert probe.check(**options)['worker'] == 'inactive'
+                with store.transaction() as c:
+                    c.execute('UPDATE cleaner_settings SET enabled=1')
+                try: probe.check(**options)
+                except RuntimeError as exc: assert 'setting mismatch' in str(exc)
+                else: raise AssertionError('dedicated owner settings were ignored')
         finally:
             probe.LISTENER_BASE=original
             server.shutdown();server.server_close();thread.join(2)

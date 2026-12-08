@@ -19,6 +19,7 @@ from packages.adapters.registry_upload_http_entrypoint import (
     build_registry_upload_http_server,
     load_registry_upload_http_entrypoint_config,
 )
+from packages.application.secondary_worker_release import CLEANER, startup_identity, publish_startup, release_complete
 from packages.application.secondary_service_entrypoints import cleaner_service_entrypoint
 from packages.application.business_data_procedure_admission import (
     initialize_admission,
@@ -28,7 +29,7 @@ from packages.application.business_data_procedure_admission import (
 from packages.application.search_cluster_cleaner_web import STAGE_E_CONFIG_PATH
 
 
-def maintain_inputs(cleaner, stop, admission_dir=None):
+def maintain_inputs(cleaner, stop, admission_dir=None, identity=None):
     """Refresh the read-only common SKU snapshot; audit is already local."""
     from packages.application.search_cluster_cleaner_authority import (
         CleanerAuthority,
@@ -40,7 +41,7 @@ def maintain_inputs(cleaner, stop, admission_dir=None):
     )
     next_catalog = 0
     while not stop.is_set():
-        if not business_write_is_blocked(cleaner.store.registry.runtime_dir):
+        if release_complete(identity) and not business_write_is_blocked(cleaner.store.registry.runtime_dir):
             if time.monotonic() >= next_catalog:
                 try:
                     with admitted_write(cleaner.store.registry.runtime_dir):
@@ -55,6 +56,7 @@ def maintain_inputs(cleaner, stop, admission_dir=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--systemd-service", action="store_true")
     parser.add_argument("--runtime-dir", type=Path)
     parser.add_argument(
         "--admission-dir", type=Path, default=STAGE_E_CONFIG_PATH.parent
@@ -64,6 +66,7 @@ def main():
     args = parser.parse_args()
     from apps.wb_fbs_warehouse_registry import _load_env_file
 
+    identity = startup_identity() if args.systemd_service else None
     _load_env_file(args.env_file.resolve())
     os.environ["CLEANER_STAGE_E_CONFIG_PATH"] = str(
         args.admission_dir.resolve() / "stage-e-config.json"
@@ -100,10 +103,11 @@ def main():
             raise RuntimeError("cleaner configuration not ready")
         maintenance = threading.Thread(
             target=maintain_inputs,
-            args=(cleaner, stop, args.admission_dir),
+            args=(cleaner, stop, args.admission_dir, identity),
             daemon=True,
         )
         maintenance.start()
+        publish_startup(config.runtime_dir, CLEANER, identity)
         print(
             "cleaner service listening on 127.0.0.1:" + str(server.server_port),
             flush=True,
