@@ -33,6 +33,41 @@ class LocalRepository(ChangeRegistryRepository):
 
 
 class AuthorityChecks(unittest.TestCase):
+    def test_offline_images_restore_two_points_without_replacing_operational_or_admission(self):
+        from apps.search_cluster_cleaner_recovery_image import restore, snapshot
+        with fixture() as f:
+            runtime = f.store.registry.runtime_dir
+            archives = f.root / "retained"
+            self.run_once(f)
+            f.guard.hold(reason="fixture offline")
+            shadow = shadow_import(f.store, f.guard, evidence="first image")
+            before = snapshot(runtime, f.guard.directory, "before", shadow["digest"], archives)
+            self.assertEqual(before, snapshot(runtime, f.guard.directory, "before", shadow["digest"], archives))
+            switched = cutover(f.store, f.guard, evidence="switch", expected_shadow_digest=shadow["digest"])
+            with f.store.transaction() as c:
+                c.execute("UPDATE cleaner_settings SET cursor=cursor+1")
+            after = snapshot(runtime, f.guard.directory, "after", switched["transition_id"], archives)
+            self.assertEqual(before["external_seals_digest"], after["external_seals_digest"])
+            self.assertNotEqual(before["domain_digest"], after["domain_digest"])
+            admission_before = f.guard.path.read_bytes()
+            common = f.store.registry.resolve("operational")
+            for saved in (before, after):
+                archive = archives / (saved["phase"] + "-" + saved["transition"])
+                candidate = f.root / (saved["phase"] + ".sqlite3")
+                self.assertEqual(restore(archive, candidate), saved)
+                with self.assertRaisesRegex(ValueError, "unused destination"):
+                    restore(archive, common)
+                with self.assertRaisesRegex(ValueError, "unused destination"):
+                    restore(archive, candidate)
+            self.assertEqual(f.guard.path.read_bytes(), admission_before)
+            corrupted = archives / ("after-" + after["transition"]) / "cleaner.sqlite3.gz"
+            with corrupted.open("ab") as block:
+                block.write(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "fingerprint differs"):
+                restore(corrupted.parent, f.root / "invalid.sqlite3")
+            self.assertFalse((f.root / "invalid.sqlite3").exists())
+            self.assertEqual(len(f.fake.writes), 1)
+
     def setUp(self):
         self.env = patch.dict(os.environ, {'CLEANER_SERVICE_PROCESS': '1'})
         self.env.start()

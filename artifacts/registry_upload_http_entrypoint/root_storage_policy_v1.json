@@ -148,6 +148,7 @@
       {"owner":"finance_legacy_helper","current":false,"data_class":"full_copy","destination_role":"backup","relative_roots":["wb_finance_stale_cost"],"lifecycle_policy":"retained_legacy_no_writer","capacity_mode":"disabled","max_single_write_bytes":0},
       {"owner":"canonical_cost_diagnostic_candidate","current":true,"data_class":"ephemeral_candidate","destination_role":"ephemeral","relative_roots":[],"lifecycle_policy":"temporary_candidate","capacity_mode":"ephemeral","max_single_write_bytes":34359738368},
       {"owner":"canonical_cost_preflight_candidate","current":true,"data_class":"ephemeral_candidate","destination_role":"ephemeral","relative_roots":[],"lifecycle_policy":"temporary_candidate","capacity_mode":"ephemeral","max_single_write_bytes":34359738368},
+      {"owner":"cleaner_storage_recovery","current":true,"data_class":"target_before_image","destination_role":"backup","relative_roots":["cleaner-storage-recovery"],"lifecycle_policy":"verified_reconciliation_evidence","capacity_mode":"shared_backup_floor","max_single_write_bytes":34359738368},
       {"owner":"production_apply_evidence","current":true,"data_class":"private_evidence","destination_role":"backup","relative_roots":["private-evidence"],"lifecycle_policy":"verified_reconciliation_evidence","capacity_mode":"shared_backup_floor","max_single_write_bytes":34359738368},
       {"owner":"ff_stage_7a_production","current":true,"data_class":"checkpoint_and_evidence","destination_role":"backup","relative_roots":["ff-stage-7a-production"],"lifecycle_policy":"verified_reconciliation_evidence","capacity_mode":"shared_backup_floor","max_single_write_bytes":34359738368},
       {"owner":"ff_pool_zero_physical_production","current":true,"data_class":"private_evidence","destination_role":"backup","relative_roots":["ff-pool-zero-physical-production"],"lifecycle_policy":"verified_reconciliation_evidence","capacity_mode":"shared_backup_floor","max_single_write_bytes":34359738368},
@@ -482,6 +483,11 @@
     },
     {
       "owner": "warehouse_fbs_historical_recovery_plan",
+      "classification": "discretionary_root_writer",
+      "path_patterns": []
+    },
+    {
+      "owner": "cleaner_storage_recovery",
       "classification": "discretionary_root_writer",
       "path_patterns": []
     },
