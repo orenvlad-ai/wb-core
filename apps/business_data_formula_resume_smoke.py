@@ -1504,6 +1504,10 @@ class ComplaintsResumeTests(unittest.TestCase):
         self.assertEqual(cancelled, deploy.load(self.runtime))
         self.assertEqual(cancelled['phase'], 'cancelled')
         self.assertEqual(preview(), original)
+        registry = self.systemd.states['wb-core-registry-http.service']['properties']
+        with patch.dict(registry, MainPID='43'), self.assertRaisesRegex(RuntimeError, 'predecessor live proof differs'):
+            claim('foreign-registry-restart')
+        self.assertEqual(deploy.load(self.runtime), cancelled)
         with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
             claim(op)
         fresh = claim('replacement-release')
