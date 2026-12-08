@@ -5,9 +5,12 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ci import post_merge_release_recovery as r
 from ci import pr1692_completion as p
