@@ -109,6 +109,39 @@ def instruction(card, request_id, amounts, *, action="confirm"):
     }
 
 
+def check_ordinary_expense_rebind(rt):
+    """A separate logistics invoice can move in full between recipients of a shared bank payment."""
+    stamp = DAY + "T12:00:00Z"
+    doc = dict(document_id="standalone-logistics", supplier_order_id="INV-1",
+               document_type="logistics_invoice", document_date=DAY, parse_status="confirmed",
+               total_amount_rub=15, uploaded_at=stamp, updated_at=stamp)
+    expense = dict(line_id="standalone-freight", amount=15, amount_rub=15,
+                   currency="RUB", category="logistics", status="confirmed")
+    rt.save_supplier_financial_document(document=doc, expense_lines=[expense])
+    assert drain_supplier_preparation_intents(rt, shipment_ids=["INV-1"])["status"] == "queued"
+    prefix = "cost_payment:financial_expense:standalone-logistics:"
+    def read_events():
+        with closing(readonly(rt.db_path)) as conn:
+            freight = [tuple(row) for row in conn.execute(
+                "SELECT shipment_id,nm_id,capital_rub FROM sheet_vitrina_v1_own_capital_events "
+                "WHERE substr(event_id,1,?)=?", (len(prefix), prefix),
+            )]
+            bank = [tuple(row) for row in conn.execute(
+                "SELECT event_id,shipment_id,capital_rub FROM sheet_vitrina_v1_own_capital_events "
+                "WHERE event_type='cost_payment' AND substr(event_id,1,?)<>? ORDER BY event_id",
+                (len(prefix), prefix),
+            )]
+            return freight, bank
+
+    original, bank_before = read_events()
+    assert original == [("INV-1", 1001, "15")] and bank_before
+    rt.save_supplier_financial_document(document={**doc, "supplier_order_id": "INV-2"}, expense_lines=[expense])
+    for sid in ("INV-2", "INV-1"):
+        assert drain_supplier_preparation_intents(rt, shipment_ids=[sid])["status"] == "queued"
+    moved, bank_after = read_events()
+    assert moved == [("INV-2", 1002, "15")] and bank_after == bank_before
+
+
 def main():
     with TemporaryDirectory(prefix="split-payment-") as directory:
         rt, entry = seed(directory)
@@ -276,6 +309,7 @@ def main():
         )
         with TestCase().assertRaisesRegex(ValueError, "2026-05-14.+ПП № 2"):
             service.save(did, instruction(older, "exceeds-future", [("INV-2", "100.00")]), ACTOR)
+        check_ordinary_expense_rebind(rt)
     assert parts.portions("0.02", [{"shipment_id": s, "amount_cny": "1.00"} for s in "CAB"]) == {
         "A": "0.01",
         "B": "0.01",

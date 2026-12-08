@@ -244,7 +244,7 @@ def capital_operations(capital, documents, operations):
     return projected
 
 
-def invoice_sources(sources, sid):
+def invoice_sources(sources, sid, *, shared_statement_ids=None):
     """Project a single order, preserving bank identities and that order's source evidence."""
     docs = sources.get("cny_documents", [])
     index = anchors(docs)
@@ -309,6 +309,9 @@ def invoice_sources(sources, sid):
             raw = obj(item, "raw")
             parent = index.get(raw.get("matched_anchor_document_id"))
             if parent:
+                if shared_statement_ids is not None and item.get("financial_document_id"):
+                    # Former recipients still need to retire their own share on revision.
+                    shared_statement_ids.add(item["financial_document_id"])
                 if parent.get("status") == "excluded" or sid not in owners(parent):
                     continue
                 rows = lines(parent)
@@ -392,7 +395,7 @@ def related_owners(conn, sid):
     return owner_groups(conn).get(sid, set())
 
 
-def scoped_sources(conn, sid, *, related=None):
+def scoped_sources(conn, sid, *, related=None, shared_statement_ids=None):
     """Use the caller's snapshot. Old databases and unaffected orders retain native reads."""
     if related is None:
         related = related_owners(conn, sid)
@@ -408,7 +411,7 @@ def scoped_sources(conn, sid, *, related=None):
                 f"SELECT * FROM {PREFIX}{table} WHERE {owner} IN ({placeholders}) ORDER BY rowid", args
             )
         ]
-    return invoice_sources(facts, sid)
+    return invoice_sources(facts, sid, shared_statement_ids=shared_statement_ids)
 
 
 def dto_sources(sources):
@@ -426,7 +429,7 @@ def dto_sources(sources):
     }
 
 
-def runtime_sources(runtime, sid):
+def runtime_sources(runtime, sid, *, shared_statement_ids=None):
     from contextlib import closing
     from packages.application.web_vitrina_window_read_context import borrowed_operational_connection
     from packages.application.operator_supplier_shipments import readonly
@@ -435,8 +438,8 @@ def runtime_sources(runtime, sid):
         return None
     borrowed = borrowed_operational_connection(runtime.db_path)
     if borrowed is not None:
-        return scoped_sources(borrowed, sid)
+        return scoped_sources(borrowed, sid, shared_statement_ids=shared_statement_ids)
     with closing(readonly(runtime.db_path)) as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN")
-        return scoped_sources(conn, sid)
+        return scoped_sources(conn, sid, shared_statement_ids=shared_statement_ids)

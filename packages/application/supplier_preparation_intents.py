@@ -306,19 +306,23 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
     archived_cny: list[str] = []
     changed_cny: list[str] = []
     from packages.application import supplier_payment_parts as invoice_parts
-    shared = invoice_parts.runtime_sources(runtime, shipment_id)
+    shared_statement_ids = set()
+    shared = invoice_parts.runtime_sources(runtime, shipment_id, shared_statement_ids=shared_statement_ids)
     shared = invoice_parts.dto_sources(shared) if shared is not None else None
     for document_id in json.loads(request["document_ids_json"]):
+        # Ordinary documents move their entire expense history when rebound.
+        # Each recipient of a shared bank statement owns only its share.
+        expense_shipment = shipment_id if document_id in shared_statement_ids else ""
         document = runtime.load_supplier_financial_document(supplier_order_id=shipment_id, document_id=document_id)
         if document is None:
             with _connect(runtime.db_path) as conn:
                 new_owner = conn.execute(f"SELECT supplier_order_id FROM {PREFIX}supplier_financial_documents WHERE document_id=?", (document_id,)).fetchone()
-            if shared is None and new_owner is not None and new_owner[0] != shipment_id:
+            if not expense_shipment and new_owner is not None and new_owner[0] != shipment_id:
                 # The new owner's intent replaces this document's allocation.
                 # An old-owner retry must not delete the new owner's result.
                 continue
         bank_document = document
-        if shared is not None:
+        if expense_shipment:
             document = next((d for d in shared["financial_documents"] if d["document_id"] == document_id), None)
             if document:
                 document = {**document, "expense_lines": [r for r in shared["financial_expense_lines"] if r["financial_document_id"] == document_id]}
@@ -330,14 +334,17 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
             expected_prefixes = tuple("cost_payment:" + str(plan["event_document_id"]) + ":" for plan in plans)
             source_prefix = "cost_payment:financial_expense:" + document_id + ":"
             with _connect(runtime.db_path) as conn:
-                saved_event_ids = [str(row[0]) for row in conn.execute(f"SELECT event_id FROM {PREFIX}own_capital_events WHERE shipment_id=? AND substr(event_id,1,?)=?", (shipment_id,len(source_prefix), source_prefix))]
+                saved_event_ids = [str(row[0]) for row in conn.execute(
+                    f"SELECT event_id FROM {PREFIX}own_capital_events WHERE substr(event_id,1,?)=? AND (?='' OR shipment_id=?)",
+                    (len(source_prefix), source_prefix, expense_shipment, expense_shipment),
+                )]
             # A revision may remove an expense group/date completely. Such an
             # old event will never collide with a surviving plan's event key.
             remove_expenses = any(not event_id.startswith(expected_prefixes) for event_id in saved_event_ids)
         if remove_expenses:
-            removed = capital.remove_financial_document_expenses(document_id, recalculate=False, shipment_id=shipment_id)
+            removed = capital.remove_financial_document_expenses(document_id, recalculate=False, shipment_id=expense_shipment)
             recalculate = recalculate or bool(removed["removed_event_count"])
-        if shared is not None and bank_document is None:
+        if expense_shipment and bank_document is None:
             continue
         document = bank_document
         if document is not None and document.get("document_type") == "bank_fee_statement" and document.get("parse_status") == "confirmed":
@@ -394,7 +401,9 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("expense event conflict outside saved supplier scope")
         # Expense events are derived, keyed by their source document. A revised
         # source must replace its old allocation, including removed SKU/date.
-        capital.remove_financial_document_expenses(document_id, recalculate=False, shipment_id=shipment_id)
+        capital.remove_financial_document_expenses(
+            document_id, recalculate=False, shipment_id=shipment_id if document_id in shared_statement_ids else "",
+        )
         recalculate = True
     if conflicts:
         events = capital.materialize_persisted_expense_events(shipment_id=shipment_id, recalculate=False)
