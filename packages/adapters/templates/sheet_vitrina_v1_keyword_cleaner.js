@@ -304,7 +304,7 @@
     function kcRenderReviews(){const list=kcNode('reviews');list.replaceChildren();if(!kc.summary||!kc.summary.configuration.configured){list.append(kcMake('p','kc-note kc-empty','Список вопросов станет доступен после настройки.'));return;}if(!kc.reviews.length){const box=kcMake('div','kc-empty');box.append(kcMake('h3','',kc.summary.pending_count===0?'Все вопросы разобраны':'Не удалось загрузить вопросы'),kcMake('p','kc-note',kc.summary.pending_count===0?'Новые спорные запросы появятся здесь.':'Обновите данные, чтобы продолжить разбор.'));list.append(box);}
       kc.reviews.forEach(item=>{const row=kcMake('article','kc-row');row.dataset.kcReview=item.review_id;const content=kcMake('div','');content.append(kcMake('p','kc-query',item.query),kcMake('p','kc-note kc-product',item.product_title));const details=kcMake('details','kc-note');details.append(kcMake('summary','','Кампаний: '+item.campaign_count));(item.targets||[]).forEach(target=>details.append(kcMake('p','','Кампания '+target.advert_id+(target.observed_state==='excluded'?' · уже в исключениях':''))));content.append(details,kcMake('p','kc-note kc-reason',kcReason(item.reason)));const actions=kcMake('div','kc-actions');if(!item.profile_ready){actions.append(kcButton('Настроить товар',()=>{kcPage('profiles');kcOpenProfile(item.nm_id);}));}else{actions.append(kcButton('Оставить',()=>kcDecide(item,'allow'),!kcEdit()||kcBatchBusy()));const exclude=kcButton('Исключить',()=>kcDecide(item,'exclude'),!kcEdit()||kcBatchBusy()||!kc.summary.settings.baseline_ready);exclude.classList.add('kc-exclude');actions.append(exclude);}row.append(content,actions);list.append(row);});kcNode('reviews-more').hidden=!kc.reviewCursor;kcNode('reviews-more').disabled=kc.loading;}
     let kcSummaryRead, kcProfileCanEdit=false;
-    function kcProfileEditable(){return kcProfileCanEdit&&kcEdit();}
+    function kcProfileEditable(){return kcProfileCanEdit&&!kc.profile?.revisionConflict&&kcEdit();}
     function kcRenderProfileAccess(){
       const disabled=!kcProfileEditable();
       kcNode('profile-save').disabled=disabled;
@@ -341,11 +341,11 @@
     function kcClearPending(){if(kc.storageKey)sessionStorage.removeItem(kc.storageKey);kc.pending=null;}
     function kcShowReceipt(result){if(!result||!OperatorAcceptance.acceptedOperation(result.acceptance))return;let box=kcRoot.querySelector('[data-kc-operation-receipt]');if(!box){box=kcMake('div','');box.dataset.kcOperationReceipt='';kcRoot.append(box);}OperatorAcceptance.renderReceipt(box,result.acceptance,{onClose:()=>box.replaceChildren()});}
     function kcOutcome(result){if(!kc.pending||!OperatorAcceptance.acceptedOperation(result.acceptance)||result.acceptance.operation_id!=='cleaner-request:'+kc.pending.request_id)throw new Error('Квитанция пока не подтверждена. Проверяем тот же запрос без новой отправки.');kcShowReceipt(result);let text='Изменения сохранены.';if(kc.pending&&kc.pending.path==='/manual-batches'){kcBatchAdopt(result);text='';}else if(kc.pending&&kc.pending.path==='/manual-clean'){kcManualAdopt(result);text='';}else if(kc.pending&&kc.pending.path.endsWith('/recheck')){if(kc.batch.job&&kc.batch.job.state==='attention_required'){kcBatchPoll();}else{kc.manual.run=null;kcManualAdopt({...kc.manual.job,...result,can_recheck:false});}text='Уточняем ту же операцию и продолжаем пару только после проверки отправки.';}else if(kc.pending&&kc.pending.path==='/runs')text=result.reused?'Проверка уже ожидает обработки.':'Проверка принята. Она появится в истории.';else if(kc.pending&&kc.pending.path.includes('/decision'))text=result.run_id?'Решение сохранено. Исключение ожидает обработки; результат WB ещё не подтверждён.':'Решение сохранено.';if(result.execution_blocked&&result.execution_blocked.length)text+=' Не выполнено: ключ пока не подтверждён свежей статистикой WB.';if(result.already_excluded&&result.already_excluded.length)text+=' Ключ уже в исключениях. Возврат не выполнялся.';if(result.admitted_operations)text+=' Проверка ранее отправленных изменений продолжится.';kcMessage(text);kc.pending.onAccepted?.();}
-    async function kcCommand(path,body,onAccepted){if(!kcEdit())return null;kc.busy=true;kc.pending={path,request_id:crypto.randomUUID()};kcRender();try{if(!kc.storageKey)throw new Error('Данные ещё не загружены.');sessionStorage.setItem(kc.storageKey,JSON.stringify(kc.pending));}catch(_){kc.pending=null;kc.busy=false;kcRender();kcMessage('Браузер не может сохранить команду для восстановления. Освободите доступ к хранилищу и повторите действие.');return null;}
+    async function kcCommand(path,body,onAccepted,onRevisionConflict){if(!kcEdit())return null;kc.busy=true;kc.pending={path,request_id:crypto.randomUUID()};kcRender();try{if(!kc.storageKey)throw new Error('Данные ещё не загружены.');sessionStorage.setItem(kc.storageKey,JSON.stringify(kc.pending));}catch(_){kc.pending=null;kc.busy=false;kcRender();kcMessage('Браузер не может сохранить команду для восстановления. Освободите доступ к хранилищу и повторите действие.');return null;}
       // This view callback belongs to the current page. Only the command ID and path survive a reload.
       kc.pending.onAccepted=onAccepted;
       if(path==='/manual-clean'){if(kc.batch.rejectionKey)try{sessionStorage.removeItem(kc.batch.rejectionKey);}catch(_){}kc.batch.submitState=null;kc.batch.submitError=null;}
-      let result=null;try{const {response,body:payload}=await kcFetch(kcBase+path,{method:'POST',credentials:'same-origin',headers:{Accept:'application/json','Content-Type':'application/json','X-WB-Keyword-Cleaner-CSRF':'1'},body:JSON.stringify({...body,request_id:kc.pending.request_id})});if(!response.ok){if(response.status>=500){if(path==='/manual-clean'&&response.status===503&&payload.definitively_not_accepted===true&&payload.request_id===kc.pending.request_id&&['manual_worker_unavailable','registry_upgrade_required','storage_rolled_back'].includes(payload.code)){kcClearPending();kcMessage('Запуск не принят: '+(payload.error||'Исполнитель временно недоступен.')+' Попробуйте снова.');}else throw new Error('Неопределённый ответ');}else{kcClearPending();kcMessage(response.status===409?(payload.code==='manual_batch_active'?'Сначала завершите текущую массовую чистку или уточните результат WB.':'Данные уже изменились или действие сейчас недоступно. Список обновлён; проверьте его перед новым решением.'):payload.error||'Команда не принята.');}}else{kcOutcome(payload);result=payload;kcClearPending();}}
+      let result=null;try{const {response,body:payload}=await kcFetch(kcBase+path,{method:'POST',credentials:'same-origin',headers:{Accept:'application/json','Content-Type':'application/json','X-WB-Keyword-Cleaner-CSRF':'1'},body:JSON.stringify({...body,request_id:kc.pending.request_id})});if(!response.ok){if(response.status>=500){if(path==='/manual-clean'&&response.status===503&&payload.definitively_not_accepted===true&&payload.request_id===kc.pending.request_id&&['manual_worker_unavailable','registry_upgrade_required','storage_rolled_back'].includes(payload.code)){kcClearPending();kcMessage('Запуск не принят: '+(payload.error||'Исполнитель временно недоступен.')+' Попробуйте снова.');}else throw new Error('Неопределённый ответ');}else{kcClearPending();if(response.status===409&&payload.code==='revision_conflict'&&onRevisionConflict)onRevisionConflict();else kcMessage(response.status===409?(payload.code==='manual_batch_active'?'Сначала завершите текущую массовую чистку или уточните результат WB.':'Данные уже изменились или действие сейчас недоступно. Список обновлён; проверьте его перед новым решением.'):payload.error||'Команда не принята.');}}else{kcOutcome(payload);result=payload;kcClearPending();}}
       catch(_){kcMessage('Ответ не получен. Проверяем сохранение команды; повторная отправка не выполняется.');}
       finally{kc.busy=false;kc.delay=1500;await kcLoad();kcRender();}return result;}
     async function kcRecover(manual=false){if(!kc.pending||kc.busy)return;if(kc.pending.path==='/manual-batches'){if(!manual&&(kc.pending.checks>=6||kc.batch.submitState==='waiting'))return;await kcBatchDrive('get',manual);return;}kc.busy=true;kcRender();try{const result=await kcGet('/requests/'+encodeURIComponent(kc.pending.request_id));kcOutcome(result);kcClearPending();kc.busy=false;await kcLoad();if(kc.page==='history')await kcLoadHistory();}catch(error){kcMessage(error.status===404?'Сохранение команды пока не найдено. Проверьте результат ещё раз; новая команда заблокирована до выяснения.':'Не удалось проверить сохранение. Используйте «Проверить сохранение».');}finally{kc.busy=false;kcRender();}}
@@ -357,10 +357,18 @@
     function kcRenderProfiles(){const list=kcNode('profiles');list.replaceChildren();const profiles=kc.summary&&kc.summary.profiles||[];if(!profiles.length)list.append(kcMake('p','kc-note kc-empty','Профилей пока нет. Укажите артикул WB для настройки.'));profiles.forEach(profile=>{const row=kcMake('div','kc-row');const text=kcMake('div','');text.append(kcMake('p','kc-query',profile.title),kcMake('p','kc-note',profile.ready?'Подтверждено · '+kcDate(profile.verified_at)+' · '+profile.source:'Нужна настройка товара'));row.append(text,kcButton('Открыть',()=>kcOpenProfile(profile.nm_id)));list.append(row);});}
     let kcProfileRead=0;
     function kcProfileCommand(profile,action,body){
-      if(!kcProfileEditable())return;
+      const form=kcNode('profile-form');
+      if(!kcProfileEditable()||kc.profile!==profile||form.hidden||form.getAttribute('aria-busy')==='true')return;
       const read=kcProfileRead;
+      const stillSelected=()=>read===kcProfileRead&&kc.profile===profile;
       return kcCommand('/profiles/'+profile.nm_id+'/'+action,{...body,expected_revision:profile.revision},()=>{
-        if(read===kcProfileRead&&kc.profile?.nm_id===profile.nm_id)kcOpenProfile(profile.nm_id);
+        if(stillSelected())kcOpenProfile(profile.nm_id);
+      },()=>{
+        kcMessage('Профиль товара '+profile.nm_id+' изменился. Команда отклонена.');
+        if(!stillSelected())return;
+        profile.revisionConflict=action==='activate'?'Проверьте выбранную версию '+body.version+' перед активацией.':'Сверьте введённые данные перед сохранением новой версии.';
+        kcRenderProfileAccess();
+        kcOpenProfile(profile.nm_id);
       });
     }
     async function kcOpenProfile(nm){
@@ -374,36 +382,50 @@
           kc.summary&&!kc.stale?kc.summary:kcReadSummary()
         ]);
         if(read!==kcProfileRead)return;
+        if(String(profile.nm_id)!==String(nm))throw new Error('wrong profile');
         if(!Array.isArray(summary.models)||!summary.models.length)throw new Error('missing model catalog');
         if(kcNode('message').textContent===errorMessage)kcMessage('');
-        if(kc.profile?.nm_id===profile.nm_id&&kc.profile.revision===profile.revision){
+        const sameProduct=kc.profile?.nm_id===profile.nm_id;
+        const conflict=sameProduct&&kc.profile.revisionConflict;
+        if(conflict&&!(Number.isSafeInteger(profile.revision)&&profile.revision>kc.profile.revision))throw new Error('profile revision not current');
+        if(sameProduct&&kc.profile.revision===profile.revision){
           form.hidden=false;
           return;
         }
-        const current=profile.versions.find(v=>v.version===profile.active_version)||profile.versions[0]||{};
-        const models=kcNode('profile-models');
-        models.replaceChildren(...summary.models.map(model=>{
-          const option=kcMake('option','',model.replace('promax','Pro Max').replace('pro','Pro'));
-          option.value=model;option.selected=(current.models||[]).includes(model);
-          return option;
-        }));
-        kcText('profile-title','Товар WB '+profile.nm_id);
-        kcNode('profile-kind').value=current.kind||'clean';
-        kcNode('profile-frame').value=current.frame||'black';
-        kcNode('profile-source').value=current.source||'';
-        kcNode('profile-date').value=current.verified_at?current.verified_at.slice(0,10):new Date().toISOString().slice(0,10);
+        if(!conflict){
+          const current=profile.versions.find(v=>v.version===profile.active_version)||profile.versions[0]||{};
+          const models=kcNode('profile-models');
+          models.replaceChildren(...summary.models.map(model=>{
+            const option=kcMake('option','',model.replace('promax','Pro Max').replace('pro','Pro'));
+            option.value=model;option.selected=(current.models||[]).includes(model);
+            return option;
+          }));
+          kcText('profile-title','Товар WB '+profile.nm_id);
+          kcNode('profile-kind').value=current.kind||'clean';
+          kcNode('profile-frame').value=current.frame||'black';
+          kcNode('profile-source').value=current.source||'';
+          kcNode('profile-date').value=current.verified_at?current.verified_at.slice(0,10):new Date().toISOString().slice(0,10);
+        }
         const versions=kcNode('profile-versions');
         versions.replaceChildren();
         profile.versions.forEach(version=>{
           const entry=kcMake('div','kc-version');
           entry.append(kcMake('strong','','Версия '+version.version+(version.version===profile.active_version?' · действует':' · не активна')),kcMake('p','kc-note',version.source+' · '+kcDate(version.verified_at)));
+          if(conflict){
+            const kind=Array.from(kcNode('profile-kind').options).find(option=>option.value===version.kind)?.textContent;
+            entry.append(kcMake('p','kc-note',[version.models.join(', '),kind,version.frame==='black'?'С чёрной рамкой':'Без чёрной рамки'].join(' · ')));
+          }
           if(version.version!==profile.active_version)entry.append(kcButton('Активировать версию',()=>kcProfileCommand(profile,'activate',{version:version.version}),!kcProfileEditable()));
           versions.append(entry);
         });
         kc.profile=profile;
         kcRenderProfileAccess();
         form.hidden=false;
-      }catch(_){if(read===kcProfileRead)kcMessage(errorMessage);}
+        if(conflict)kcMessage('Команда отклонена. Список версий товара '+profile.nm_id+' обновлён. '+conflict);
+      }catch(_){
+        if(read===kcProfileRead)kcMessage(String(kc.profile?.nm_id)===String(nm)&&kc.profile.revisionConflict
+          ?'Команда отклонена. Не удалось обновить версии товара '+nm+'. Ввод сохранён. Нажмите «Открыть профиль».':errorMessage);
+      }
       finally{if(read===kcProfileRead)form.setAttribute('aria-busy','false');}
     }
     kcNode('profile-form').addEventListener('submit',async event=>{event.preventDefault();if(!kc.profile)return;const profile={category:'phone_screen_glass',models:Array.from(kcNode('profile-models').selectedOptions).map(o=>o.value),kind:kcNode('profile-kind').value,frame:kcNode('profile-frame').value,source:kcNode('profile-source').value.trim(),verified_at:kcNode('profile-date').value+'T00:00:00Z'};await kcProfileCommand(kc.profile,'versions',{profile});});
