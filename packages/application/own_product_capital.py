@@ -214,6 +214,7 @@ class OwnProductCapitalBlock:
         financial_document_id: str,
         *,
         recalculate: bool = True,
+        shipment_id: str = "",
     ) -> dict[str, Any]:
         """Compensate derived capital events for an archived financial source."""
 
@@ -229,12 +230,14 @@ class OwnProductCapitalBlock:
                 DELETE FROM sheet_vitrina_v1_own_capital_events
                 WHERE event_type = ?
                   AND event_id LIKE ? ESCAPE '\\'
+                  AND (?='' OR shipment_id=?)
                 """,
                 (
                     EVENT_COST_PAYMENT,
                     _literal_like_prefix(
                         f"cost_payment:financial_expense:{financial_document_id}:"
                     ),
+                    shipment_id, shipment_id,
                 ),
             )
             removed_events = max(int(cursor.rowcount or 0), 0)
@@ -396,6 +399,9 @@ class OwnProductCapitalBlock:
                     payload={
                         "payment_id": payment_id,
                         "supplier_line_id": line["line_id"],
+                        **({"bank_payment_id": provenance["payment_document_id"],
+                            "allocation_revision": provenance["allocation_revision"]}
+                           if provenance and provenance.get("payment_document_id") else {}),
                         "incremental_paid_share": _text_decimal(incremental_share),
                         "cumulative_paid_share": _text_decimal(cumulative_share),
                         "expenses_complete": bool(expenses_complete),
@@ -798,6 +804,17 @@ class OwnProductCapitalBlock:
             if not requested_shipment
             or str(item.get("supplier_order_id") or "") == requested_shipment
         ]
+        from packages.application import supplier_payment_parts as invoice_parts
+        target_orders = {requested_shipment} if requested_shipment else {
+            sid for doc in self.runtime.list_cny_documents() for sid in invoice_parts.distribution(doc).get("source_owners", [])}
+        shared = {}
+        for sid in sorted(target_orders):
+            parts = invoice_parts.runtime_sources(self.runtime, sid)
+            if parts is not None:
+                shared[sid] = invoice_parts.dto_sources(parts)
+        if shared:
+            documents = [d for d in documents if d["supplier_order_id"] not in shared]
+            documents.extend(d for facts in shared.values() for d in facts["financial_documents"])
         created = 0
         idempotent = 0
         skipped_cny_ledger_only = 0
@@ -867,9 +884,8 @@ class OwnProductCapitalBlock:
             ]
             expense_lines = [
                 dict(item)
-                for item in self.runtime.list_supplier_financial_expense_lines(
-                    current_shipment_id
-                )
+                for item in (shared[current_shipment_id]["financial_expense_lines"] if current_shipment_id in shared
+                             else self.runtime.list_supplier_financial_expense_lines(current_shipment_id))
                 if str(item.get("financial_document_id") or "")
                 == str(document.get("document_id") or "")
             ]
@@ -3125,7 +3141,7 @@ def _expense_event_plans(
                 {
                     "event_document_id": (
                         f"financial_expense:{document_id}:"
-                        f"{str(line.get('line_id') or '')}"
+                        f"{str(line.get('line_id') or '')}" + (":invoice:" + str(line["supplier_order_id"]) if raw.get("payment_line_id") else "")
                     ),
                     "effective_date": _iso_date(
                         effective_date, "bank_fee_effective_date"

@@ -77,6 +77,11 @@ def capture_source(conn: sqlite3.Connection, shipment_id: str) -> dict[str, Any]
     lines = conn.execute(f"SELECT * FROM {PREFIX}supplier_shipment_lines WHERE shipment_id=? ORDER BY line_id", (shipment_id,)).fetchall()
     documents = conn.execute(f"SELECT * FROM {PREFIX}supplier_financial_documents WHERE supplier_order_id=? ORDER BY document_id", (shipment_id,)).fetchall()
     expenses = conn.execute(f"SELECT * FROM {PREFIX}supplier_financial_expense_lines WHERE supplier_order_id=? ORDER BY line_id", (shipment_id,)).fetchall()
+    from packages.application.supplier_payment_parts import scoped_sources
+    attributed = scoped_sources(conn, shipment_id)
+    if attributed is not None:
+        documents = attributed["financial_documents"]
+        expenses = attributed["financial_expense_lines"]
     captured = {
         "header": _selected(header, HEADER_FIELDS) if header is not None else {},
         "lines": [_selected(row, LINE_FIELDS) for row in lines],
@@ -85,6 +90,8 @@ def capture_source(conn: sqlite3.Connection, shipment_id: str) -> dict[str, Any]
     }
 
     fees = [dict(row) for row in conn.execute(f"SELECT * FROM {PREFIX}supplier_payment_fee_confirmations WHERE supplier_order_id=? ORDER BY confirmation_id", (shipment_id,))] if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(PREFIX+'supplier_payment_fee_confirmations',)).fetchone() else []
+    if attributed is not None:
+        fees = attributed["payment_fee_confirmations"]
     if fees:
         captured['payment_fee_confirmations'] = fees
     versions = PREFIX + "supplier_invoice_correction_versions"
@@ -100,6 +107,32 @@ def begin_source_change(conn: sqlite3.Connection, shipment_ids: Iterable[str]) -
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     return {key: capture_source(conn, key) for key in sorted(set(shipment_ids)) if key}
+
+
+def _shared_fee_change_dates(previous, current):
+    """Bound a pure per-invoice fee change by its actual bank debit dates."""
+    for field in ("header", "lines", "invoice_correction_version"):
+        if previous.get(field) != current.get(field):
+            return []
+    before_docs, after_docs = ({d["document_id"]: d for d in state["documents"]} for state in (previous, current))
+    before_lines, after_lines = ({r["line_id"]: r for r in state["expenses"]} for state in (previous, current))
+    days, proven_docs = [], set()
+    for key in before_lines.keys() | after_lines.keys():
+        if before_lines.get(key) == after_lines.get(key):
+            continue
+        for line in (before_lines.get(key), after_lines.get(key)):
+            if not line:
+                continue
+            raw = line.get("raw_json") or {}
+            day = (raw.get("row") or raw).get("operation_date")
+            if not raw.get("payment_line_id") or not day:
+                return []
+            days.append(day[:10])
+            proven_docs.add(line["financial_document_id"])
+    for key in before_docs.keys() | after_docs.keys():
+        if before_docs.get(key) != after_docs.get(key) and key not in proven_docs:
+            return []
+    return days
 
 
 def finish_source_change(conn: sqlite3.Connection, before: dict[str, Any], *, reset_expenses: bool = False, post_actions: dict[str, Any] | None = None) -> None:
@@ -136,6 +169,9 @@ def finish_source_change(conn: sqlite3.Connection, before: dict[str, Any], *, re
         # Payment dates can precede an invoice correction. Capture only this
         # shipment's source boundary; never use all shipments as empty fallback.
         dates.extend(str(row[0] or "")[:10] for row in conn.execute(f"SELECT operation_date FROM {PREFIX}cny_documents WHERE source_order_id=?", (shipment_id,)))
+        bank_days = _shared_fee_change_dates(previous, current) if not post_actions else []
+        if bank_days:
+            dates = [pending.get("effective_date", ""), *bank_days]
         now = _now()
         conn.execute(f"""INSERT INTO {TABLE}(shipment_id,revision,source_fingerprint,affected_nm_ids_json,effective_date,document_ids_json,status,requested_at,updated_at,prepared_at,queue_id,error,post_actions_json,costs_required,document_coverage_json)
             VALUES(?,?,?,?,?,?,'pending',?,?,NULL,NULL,NULL,?,?,?)
@@ -269,15 +305,27 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
     replay: dict[str, Any] = {}
     archived_cny: list[str] = []
     changed_cny: list[str] = []
+    from packages.application import supplier_payment_parts as invoice_parts
+    shared_statement_ids = set()
+    shared = invoice_parts.runtime_sources(runtime, shipment_id, shared_statement_ids=shared_statement_ids)
+    shared = invoice_parts.dto_sources(shared) if shared is not None else None
     for document_id in json.loads(request["document_ids_json"]):
+        # Ordinary documents move their entire expense history when rebound.
+        # Each recipient of a shared bank statement owns only its share.
+        expense_shipment = shipment_id if document_id in shared_statement_ids else ""
         document = runtime.load_supplier_financial_document(supplier_order_id=shipment_id, document_id=document_id)
         if document is None:
             with _connect(runtime.db_path) as conn:
                 new_owner = conn.execute(f"SELECT supplier_order_id FROM {PREFIX}supplier_financial_documents WHERE document_id=?", (document_id,)).fetchone()
-            if new_owner is not None and new_owner[0] != shipment_id:
+            if not expense_shipment and new_owner is not None and new_owner[0] != shipment_id:
                 # The new owner's intent replaces this document's allocation.
                 # An old-owner retry must not delete the new owner's result.
                 continue
+        bank_document = document
+        if expense_shipment:
+            document = next((d for d in shared["financial_documents"] if d["document_id"] == document_id), None)
+            if document:
+                document = {**document, "expense_lines": [r for r in shared["financial_expense_lines"] if r["financial_document_id"] == document_id]}
         remove_expenses = document is None or document.get("parse_status") in {"excluded", "parse_error", "needs_review"}
         if document is not None and not remove_expenses:
             from packages.application.own_product_capital import _expense_event_plans
@@ -286,13 +334,19 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
             expected_prefixes = tuple("cost_payment:" + str(plan["event_document_id"]) + ":" for plan in plans)
             source_prefix = "cost_payment:financial_expense:" + document_id + ":"
             with _connect(runtime.db_path) as conn:
-                saved_event_ids = [str(row[0]) for row in conn.execute(f"SELECT event_id FROM {PREFIX}own_capital_events WHERE substr(event_id,1,?)=?", (len(source_prefix), source_prefix))]
+                saved_event_ids = [str(row[0]) for row in conn.execute(
+                    f"SELECT event_id FROM {PREFIX}own_capital_events WHERE substr(event_id,1,?)=? AND (?='' OR shipment_id=?)",
+                    (len(source_prefix), source_prefix, expense_shipment, expense_shipment),
+                )]
             # A revision may remove an expense group/date completely. Such an
             # old event will never collide with a surviving plan's event key.
             remove_expenses = any(not event_id.startswith(expected_prefixes) for event_id in saved_event_ids)
         if remove_expenses:
-            removed = capital.remove_financial_document_expenses(document_id, recalculate=False)
+            removed = capital.remove_financial_document_expenses(document_id, recalculate=False, shipment_id=expense_shipment)
             recalculate = recalculate or bool(removed["removed_event_count"])
+        if expense_shipment and bank_document is None:
+            continue
+        document = bank_document
         if document is not None and document.get("document_type") == "bank_fee_statement" and document.get("parse_status") == "confirmed":
             from packages.application.cny_ledger import CnyLedgerBlock
             from packages.application.supplier_financial_documents import _confirmed_cny_fee_rows
@@ -347,7 +401,9 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("expense event conflict outside saved supplier scope")
         # Expense events are derived, keyed by their source document. A revised
         # source must replace its old allocation, including removed SKU/date.
-        capital.remove_financial_document_expenses(document_id, recalculate=False)
+        capital.remove_financial_document_expenses(
+            document_id, recalculate=False, shipment_id=shipment_id if document_id in shared_statement_ids else "",
+        )
         recalculate = True
     if conflicts:
         events = capital.materialize_persisted_expense_events(shipment_id=shipment_id, recalculate=False)

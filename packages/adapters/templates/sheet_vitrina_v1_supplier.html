@@ -797,6 +797,7 @@
           <div id="operatorDocumentsArea">
           <div class="finance-toolbar">
             <button id="addFinancialDocumentButton" class="primary compact" type="button">Добавить документ</button>
+            <button id="paymentDistributionButton" class="compact" type="button">Распределить ПП по инвойсам</button>
             <a id="allDocumentsPackageLink" class="button-link compact" href="#" hidden>Скачать все документы</a>
             <a id="logisticsDocumentsPackageLink" class="button-link compact" href="#" hidden>Скачать пакет для логистов</a>
             <a id="accountingDocumentsPackageLink" class="button-link compact" href="#" hidden>Скачать пакет для бухгалтерии</a>
@@ -1156,7 +1157,8 @@
           selectedResultIdsByToken[token].push(String(input.value || ""));
         });
         const payload = {
-          confirmed: Boolean(result),
+          confirmed: result === true,
+          distribute: result === "distribute",
           reason: reasonInput ? String(reasonInput.value || "").trim() : "",
           selectedResultIdsByToken
         };
@@ -1175,6 +1177,8 @@
         systemModalPreviousFocus = document.activeElement;
         systemModalTitle.textContent = options.title || "Подтверждение";
         systemModalBody.innerHTML = options.bodyHtml || "";
+        const distribute = systemModalBody.querySelector("[data-distribute-pp]");
+        if (distribute) distribute.onclick = () => closeSystemModal("distribute");
         systemModalConfirm.textContent = options.confirmLabel || "Подтвердить";
         systemModalConfirm.classList.toggle("danger", Boolean(options.danger));
         systemModalConfirm.disabled = false;
@@ -2931,7 +2935,8 @@
             '<td>' + escapeHtml(document.document_number || "-") + '</td>',
             '<td>' + escapeHtml(document.document_date || "-") + '</td>',
             '<td><span class="cell-clip" title="' + escapeHtml(document.counterparty || "-") + '">' + escapeHtml(document.counterparty || "-") + '</span></td>',
-            '<td>' + escapeHtml(amount) + '</td>',
+            '<td>' + escapeHtml(amount) + (document.allocation_comment ? '<details class="payment-allocation-note"><summary>Распределение</summary><small>' + escapeHtml(document.allocation_comment) +
+              '</small></details><button type="button" class="compact" data-payment-distribution="' + escapeHtml(document.payment_document_id || document.document_id) + '">Всё распределение</button>' : '') + '</td>',
             '<td>' + file + '</td>',
             '<td>' + renderParserWarning(warning) + '</td>',
             '<td>' + actionButton + '</td>',
@@ -2940,7 +2945,7 @@
         }).join("");
         Array.from(financialDocumentsRows.querySelectorAll("[data-financial-document-row]")).forEach((row) => {
           row.addEventListener("click", (event) => {
-            if (event.target && event.target.closest("[data-download], [data-delete-financial-document], [data-confirm-zero-fee], button[disabled]")) {
+            if (event.target && event.target.closest("[data-download], [data-delete-financial-document], [data-confirm-zero-fee], .payment-allocation-note, button[disabled]")) {
               event.stopPropagation();
               return;
             }
@@ -2951,6 +2956,13 @@
             dismissedBankFeePreviewDocumentId = "";
             storedBankFeePreviewOpen = true;
             renderFinancialDocuments();
+          });
+        });
+        financialDocumentsRows.querySelectorAll("[data-payment-distribution]").forEach(button => {
+          button.addEventListener("click", event => {
+            event.stopPropagation();
+            window.openPaymentDistributions({paymentId:button.dataset.paymentDistribution,
+              onChange:() => openShipment(currentShipment.shipment_id,{tab:"financial"})});
           });
         });
         Array.from(financialDocumentsRows.querySelectorAll("[data-delete-financial-document]")).forEach((button) => {
@@ -3516,6 +3528,7 @@
               bodyHtml: '<p>Поставка <strong>' + escapeHtml((previews[0].shipment || {}).invoice_no || currentShipment.invoice_no || "")
                 + '</strong> · ' + escapeHtml(currentShipment.shipment_id) + '</p>'
                 + '<p>Файлов: <strong>' + String(previews.length) + '</strong></p><ul>' + rows + '</ul>'
+                + (previews.length === 1 && files.length === 1 && previews[0].document.document_type === "supplier_cny_payment" ? '<button type="button" class="compact" data-distribute-pp>Распределить по инвойсам</button>' : '')
                 + (requiresRelink
                   ? '<p class="message warning">Перенос сохранит новую связь и обновит финансовые строки. Расчёт обеих поставок продолжится отдельно. Двойная сумма не создаётся.</p>'
                   : "")
@@ -3523,6 +3536,12 @@
                   ? '<label>Причина сохранения вероятного дубликата<textarea data-confirmation-reason required></textarea></label>'
                   : "")
             });
+            if (decision.distribute) {
+              const initial = await window.stageInvoicePayment(files[0], currentShipment.shipment_id);
+              await window.openPaymentDistributions({initial, shipmentId:currentShipment.shipment_id,
+                onChange:() => openShipment(currentShipment.shipment_id,{tab:"financial"})});
+              return;
+            }
             if (!decision.confirmed) {
               setMessage(financialDocumentsMessage, "Добавление отменено; активные документы и расходы не изменены.", "");
               return;
@@ -4761,6 +4780,8 @@
       uploadContractButton.addEventListener("click", () => contractFileInput.click());
       contractFileInput.addEventListener("change", () => uploadContractFile(contractFileInput.files && contractFileInput.files[0]));
       addFinancialDocumentButton.addEventListener("click", () => financialDocumentFileInput.click());
+      document.getElementById("paymentDistributionButton").addEventListener("click", () =>
+        window.openPaymentDistributions({shipmentId:currentShipment.shipment_id, onChange: () => openShipment(currentShipment.shipment_id,{tab:"financial"})}));
       logisticsDocumentsPackageLink.addEventListener("click", (event) => {
         event.preventDefault();
         downloadDocumentPackage("logistics");

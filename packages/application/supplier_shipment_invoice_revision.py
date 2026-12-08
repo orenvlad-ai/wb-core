@@ -101,6 +101,11 @@ def snapshot(conn, shipment_id, *, historical=False):
             where += " OR context_order_id=?"
             values += (shipment_id,)
         protected[table] = rows(conn, PREFIX + table, where, values)
+    from packages.application.supplier_payment_parts import scoped_sources
+    shared = scoped_sources(conn, shipment_id)
+    if shared is not None:
+        protected.update(cny_documents=shared["cny_documents"], cny_ledger_operations=shared["cny_operations"],
+                         supplier_financial_documents=shared["financial_documents"], supplier_financial_expense_lines=shared["financial_expense_lines"])
     protected["contract_links"] = rows(conn, PREFIX + "invoice_contract_links", "invoice_document_id=?", (document_id,))
     for link in protected["contract_links"]:
         protected["contract:" + link["contract_document_id"]] = rows(conn, PREFIX + "trade_documents", "document_id=?", (link["contract_document_id"],))

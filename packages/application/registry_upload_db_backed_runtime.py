@@ -6709,9 +6709,13 @@ class RegistryUploadDbBackedRuntime:
             from packages.application.supplier_preparation_intents import begin_source_change, finish_source_change
             previous_order = conn.execute("SELECT supplier_order_id FROM sheet_vitrina_v1_supplier_financial_documents WHERE document_id=?", (document_id,)).fetchone()
             from packages.application import operator_supplier_financial as operator_financial
+            from packages.application.supplier_payment_parts import related_owners
+            related = related_owners(conn, supplier_order_id) | {supplier_order_id}
+            if previous_order:
+                related.add(str(previous_order[0]))
             operator_guard = operator_financial.before_write(conn, kind='financial', subject_id=document_id,
-                owners=[supplier_order_id] + ([str(previous_order[0])] if previous_order else []))
-            supplier_before = begin_source_change(conn, [supplier_order_id] + ([str(previous_order[0])] if previous_order else []))
+                owners=sorted(related))
+            supplier_before = begin_source_change(conn, related)
             assignments = [
                 dict(item) for item in (bank_operation_assignments or [])
             ]
@@ -6725,12 +6729,14 @@ class RegistryUploadDbBackedRuntime:
                     )
                 existing_assignment = conn.execute(
                     """
-                    SELECT supplier_order_id,financial_document_id
+                    SELECT supplier_order_id,financial_document_id,raw_json
                     FROM sheet_vitrina_v1_supplier_bank_operation_assignments
                     WHERE semantic_operation_id = ?
                     """,
                     (operation_id,),
                 ).fetchone()
+                if existing_assignment and _loads_json_object(existing_assignment["raw_json"]).get("matched_anchor_document_id") != (assignment.get("raw") or assignment).get("matched_anchor_document_id"):
+                    raise ValueError("У этой банковской комиссии уже другое платёжное поручение.")
                 if (
                     existing_assignment is not None
                     and (
@@ -6967,6 +6973,12 @@ class RegistryUploadDbBackedRuntime:
                     for item in assignments
                 ],
             )
+            for assignment in assignments:
+                anchor = (assignment.get("raw") or assignment).get("matched_anchor_document_id")
+                if anchor:
+                    conn.execute("""UPDATE sheet_vitrina_v1_supplier_payment_fee_confirmations SET status='revoked',updated_at=?
+                        WHERE status='active' AND (payment_document_id=? OR payment_document_id IN
+                        (SELECT document_id FROM sheet_vitrina_v1_cny_documents WHERE linked_financial_document_id=?))""", (updated_at,anchor,anchor))
             if operator_financial.active() is not None and str(document.get('document_type') or '') == 'bank_transfer_application' and str((document.get('normalized_parse') or {}).get('currency') or document.get('currency') or '').upper() == 'CNY':
                 from packages.application.cny_ledger import supplier_payment_document_from_financial_document
                 native_companion=supplier_payment_document_from_financial_document(document,now=updated_at)
@@ -7090,8 +7102,16 @@ class RegistryUploadDbBackedRuntime:
             payment_row = conn.execute('SELECT * FROM sheet_vitrina_v1_cny_documents WHERE document_id=?', (values['payment_document_id'],)).fetchone()
             if not payment_row or str(payment_row['source_order_id']) != values['supplier_order_id'] or supplier_payment_fee_fingerprint(_cny_document_to_dict(payment_row)) != values['payment_fingerprint']:
                 raise ValueError('zero-fee payment source revision changed before save')
-            operator_guard = operator_financial.before_write(conn, kind='zero_fee', subject_id=values['confirmation_id'], owners=[values['supplier_order_id']])
-            supplier_before = begin_source_change(conn, [values['supplier_order_id']])
+            from packages.application.supplier_payment_parts import owners
+            related = owners(_cny_document_to_dict(payment_row)) | {values["supplier_order_id"]}
+            paid_fee = conn.execute("""SELECT 1 FROM sheet_vitrina_v1_supplier_bank_operation_assignments a
+                JOIN sheet_vitrina_v1_supplier_financial_documents d ON d.document_id=a.financial_document_id
+                WHERE d.parse_status='confirmed' AND json_extract(a.raw_json,'$.matched_anchor_document_id') IN (?,?) LIMIT 1""",
+                (values["payment_document_id"], payment_row["linked_financial_document_id"] or None)).fetchone()
+            if paid_fee:
+                raise ValueError("В выписке уже подтверждена комиссия этого ПП.")
+            operator_guard = operator_financial.before_write(conn, kind='zero_fee', subject_id=values['confirmation_id'], owners=sorted(related))
+            supplier_before = begin_source_change(conn, related)
             conn.execute(
                 """
                 INSERT INTO sheet_vitrina_v1_supplier_payment_fee_confirmations(
@@ -7618,8 +7638,10 @@ class RegistryUploadDbBackedRuntime:
             if not conn.in_transaction:
                 conn.execute('BEGIN IMMEDIATE')
             from packages.application import operator_supplier_financial as operator_financial
-            operator_guard = operator_financial.before_write(conn, kind='financial', subject_id=document_id, owners=[supplier_order_id])
-            supplier_before = begin_source_change(conn, [supplier_order_id])
+            from packages.application.supplier_payment_parts import related_owners
+            related = sorted(related_owners(conn, supplier_order_id) | {supplier_order_id})
+            operator_guard = operator_financial.before_write(conn, kind='financial', subject_id=document_id, owners=related)
+            supplier_before = begin_source_change(conn, related)
             cursor = conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_supplier_financial_documents
@@ -7675,9 +7697,19 @@ class RegistryUploadDbBackedRuntime:
             conn.execute('BEGIN IMMEDIATE')
             from packages.application import operator_supplier_financial as operator_financial
             subject_id = str(document.get('document_id') or '')
-            old = conn.execute('SELECT source_order_id FROM sheet_vitrina_v1_cny_documents WHERE document_id=?', (subject_id,)).fetchone()
-            operator_guard = operator_financial.before_write(conn, kind='cny', subject_id=subject_id, owners=[str(document.get('source_order_id') or '')] + ([str(old[0])] if old else []))
+            old = conn.execute('SELECT * FROM sheet_vitrina_v1_cny_documents WHERE document_id=?', (subject_id,)).fetchone()
+            from packages.application import supplier_payment_parts as parts, supplier_preparation_intents as prep
+            previous = _cny_document_to_dict(old) if old else {}
+            recipients = parts.owners(document) | parts.owners(previous)
+            owners = recipients | {str(doc.get("source_order_id") or "") for doc in (document, previous)}
+            operator_guard = operator_financial.before_write(conn, kind='cny', subject_id=subject_id, owners=owners)
+            before = prep.begin_source_change(conn, owners) if recipients else None
+            if recipients and previous.get("status") == "excluded" and document.get("status") == "posted":
+                from packages.application.supplier_payment_distribution import validate_restoration
+                validate_restoration(conn, document)
             document_id = _save_cny_document_in_connection(conn, document)
+            if before is not None:
+                prep.finish_source_change(conn, before, reset_expenses=True)
             loaded = _cny_document_to_dict(conn.execute("SELECT * FROM sheet_vitrina_v1_cny_documents WHERE document_id=?", (document_id,)).fetchone())
             operator_financial.record_saved(conn, kind='cny', subject_id=document_id, guard=operator_guard)
             conn.commit()
@@ -7820,9 +7852,9 @@ class RegistryUploadDbBackedRuntime:
                     status,
                     error_reason,
                     created_at,
-                    updated_at
+                    updated_at, allocation_revision
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -7851,6 +7883,7 @@ class RegistryUploadDbBackedRuntime:
                         str(item.get("error_reason") or ""),
                         str(item.get("created_at") or ""),
                         str(item.get("updated_at") or ""),
+                        item.get("allocation_revision"),
                     )
                     for item in operations
                 ],
@@ -10741,6 +10774,25 @@ def _save_cny_document_in_connection(
         _validate_iso_date(operation_date, field_name="operation_date")
     from packages.application.cny_preparation_intents import begin_source_change, finish_source_change
     before = begin_source_change(conn)
+    if document_type == "supplier_cny_payment" and document.get("file_sha256"):
+        from packages.application.supplier_payment_parts import other_bank_payment, owners
+        other = conn.execute("SELECT * FROM sheet_vitrina_v1_cny_documents WHERE document_type=? AND file_sha256=? AND document_id<>?", (document_type, document["file_sha256"], document_id)).fetchone()
+        if other:
+            source = _cny_document_to_dict(other)
+            target = document.get("source_order_id")
+            if target and target != source["source_order_id"] and target not in owners(source):
+                raise ValueError("Этот ПП уже сохранён. Откройте его распределение по инвойсам.")
+            financial = document.get("linked_financial_document_id")
+            if financial and not source["linked_financial_document_id"]:
+                conn.execute("UPDATE sheet_vitrina_v1_cny_documents SET linked_financial_document_id=? WHERE document_id=?", (financial,source["document_id"]))
+                finish_source_change(conn, before)
+            return source["document_id"]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='sheet_vitrina_v1_supplier_payment_distribution_drafts'").fetchone():
+            draft = conn.execute("SELECT document_id FROM sheet_vitrina_v1_supplier_payment_distribution_drafts WHERE sha=?", (document["file_sha256"],)).fetchone()
+            if draft and draft[0] != document_id:
+                raise ValueError("Этот ПП уже загружен. Откройте его в списке распределений счёта CNY.")
+        if other_bank_payment(conn, document, distributed_only=True):
+            raise ValueError("Другой PDF с теми же банковскими реквизитами уже загружен. Откройте его распределение.")
     conn.execute(
         """
         INSERT INTO sheet_vitrina_v1_cny_documents(
@@ -10860,6 +10912,7 @@ def _cny_document_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 def _cny_ledger_operation_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return {
+        **({"allocation_revision": row["allocation_revision"]} if "allocation_revision" in row.keys() and row["allocation_revision"] else {}),
         "operation_id": row["operation_id"],
         "id": row["operation_id"],
         "operation_type": row["operation_type"] or "",
@@ -14145,6 +14198,8 @@ def _ensure_schema_uncached(
             column_name=column_name,
             column_sql=column_sql,
         )
+    _ensure_column(conn, table_name="sheet_vitrina_v1_cny_ledger_operations", column_name="allocation_revision", column_sql="INTEGER")
+    conn.execute("""CREATE INDEX IF NOT EXISTS sheet_vitrina_v1_cny_invoice_distributions ON sheet_vitrina_v1_cny_documents(source_order_id) WHERE json_type(parsed_payload_json,\'$.invoice_distribution\')=\'object\'""")
     _ensure_column(
         conn,
         table_name="sheet_vitrina_v1_supplier_shipment_lines",
