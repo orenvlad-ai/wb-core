@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import fcntl
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import socket
@@ -25,6 +27,8 @@ DEFAULT_LOCK_FILENAME = "seller_portal_automation.lock.json"
 DEFAULT_STORAGE_STATE_PATH = Path("/opt/wb-web-bot/storage_state.json")
 LOCK_CONTRACT_NAME = "seller_portal_automation_lock"
 LOCK_CONTRACT_VERSION = "v1"
+_OPERATION = ContextVar("seller_portal_operation", default=None)
+
 BUSY_CODE = "seller_portal_automation_busy"
 LOCAL_FALLBACK_DISABLED_CODE = "local_storage_state_fallback_disabled"
 
@@ -98,6 +102,7 @@ def seller_portal_automation_lock(
     run_id: str,
     expected_max_seconds: int = 1800,
     wait_seconds: int = 0,
+    inherit_operation: bool = False,
 ) -> Iterator[SellerPortalAutomationLock]:
     lock = acquire_seller_portal_automation_lock(
         runtime_dir=runtime_dir,
@@ -106,11 +111,30 @@ def seller_portal_automation_lock(
         run_id=run_id,
         expected_max_seconds=expected_max_seconds,
         wait_seconds=wait_seconds,
+        inherit_operation=inherit_operation,
     )
+    token = _OPERATION.set((os.getpid(), str(lock.path), lock.run_id))
     try:
         yield lock
     finally:
+        _OPERATION.reset(token)
         lock.release()
+
+
+def _reserved_cycle_slot(runtime_dir, now, action_seconds):
+    """Give a selected cycle time to register its actual browser request."""
+    from packages.application.business_data_cycle_dispatch import latest_slot, selected
+
+    instant = datetime.fromtimestamp(now, timezone.utc)
+    last_slot = datetime.fromisoformat(latest_slot(instant))
+    next_slot = last_slot + timedelta(hours=3)
+    if (instant - last_slot).total_seconds() < 30:
+        slot = last_slot
+    elif (next_slot - instant).total_seconds() <= min(120, max(1, action_seconds)):
+        slot = next_slot
+    else:
+        return None
+    return slot.isoformat() if selected(runtime_dir) else None
 
 
 def acquire_seller_portal_automation_lock(
@@ -121,24 +145,63 @@ def acquire_seller_portal_automation_lock(
     run_id: str,
     expected_max_seconds: int = 1800,
     wait_seconds: int = 0,
+    inherit_operation: bool = False,
 ) -> SellerPortalAutomationLock:
     lock_path = seller_portal_automation_lock_path(runtime_dir)
-    deadline = time.monotonic() + max(0, int(wait_seconds))
-    stale_payload: dict[str, Any] | None = None
+    if not str(run_id).strip():
+        raise ValueError("seller_portal_operation_id_required")
+    # Reentrancy is inherited only by a nested call in this operation context.
+    inherited = _OPERATION.get()
+    if inherit_operation and inherited and inherited[:2] == (os.getpid(), str(lock_path)):
+        run_id = inherited[2]
+    deadline = time.monotonic() + max(0, float(wait_seconds))
+    complaint = "complaint" in (owner + " " + purpose).lower()
+    ticket_path = lock_path.with_suffix(".waiters.json")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    ticket_id = f"{os.getpid()}:{run_id}"
     while True:
-        try:
-            return _try_acquire_lock(
-                lock_path,
-                owner=owner,
-                purpose=purpose,
-                run_id=run_id,
-                expected_max_seconds=max(1, int(expected_max_seconds)),
-                stale_payload=stale_payload,
-            )
-        except SellerPortalAutomationBusy:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(1)
+        with _metadata_mutex(lock_path):
+            now = time.time()
+            tickets = _read_lock_payload(ticket_path)
+            tickets = {key: value for key, value in tickets.items() if value.get("expires", 0) > now and _pid_is_running(value.get("pid", 0))}
+            tickets.setdefault(ticket_id, {"pid": os.getpid(), "run_id": run_id, "owner": owner,
+                "priority": 1 if complaint else 0, "created": now, "expires": now + max(30, float(wait_seconds) + 1)})
+            ordered = sorted(tickets, key=lambda key: (tickets[key]["priority"], tickets[key]["created"], key))
+            existing = _read_lock_payload(lock_path)
+            reentrant = _is_reentrant_lock(existing, run_id)
+            try:
+                if complaint and not reentrant:
+                    slot = _reserved_cycle_slot(lock_path.parent, now, expected_max_seconds)
+                    if slot:
+                        raise SellerPortalAutomationBusy({"owner": "business_data_cycle", "run_id": slot, "purpose": "scheduled_source_priority"})
+                if not reentrant and ordered[0] != ticket_id:
+                    raise SellerPortalAutomationBusy({"owner": tickets[ordered[0]]["owner"], "run_id": tickets[ordered[0]]["run_id"], "purpose": "queued_source_priority"})
+                lock = _try_acquire_lock(lock_path, owner=owner, purpose=purpose, run_id=run_id,
+                    expected_max_seconds=max(1, int(expected_max_seconds)))
+            except SellerPortalAutomationBusy as exc:
+                _write_lock_payload(ticket_path, tickets)
+                if time.monotonic() >= deadline:
+                    # Keep a short source reservation: existing zero-wait cycle
+                    # readers get priority over the next complaint portion.
+                    if complaint:
+                        tickets.pop(ticket_id, None)
+                        _write_lock_payload(ticket_path, tickets)
+                    raise exc
+            else:
+                tickets.pop(ticket_id, None)
+                _write_lock_payload(ticket_path, tickets)
+                return lock
+        time.sleep(min(0.05, max(0.001, deadline - time.monotonic())))
+
+
+@contextmanager
+def _metadata_mutex(path):
+    fd = os.open(str(path) + ".mutex", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def seller_portal_automation_lock_path(runtime_dir: Path | str | None = None) -> Path:
@@ -231,7 +294,7 @@ def _try_acquire_lock(
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = _read_lock_payload(path)
     if existing:
-        if _is_reentrant_lock(existing):
+        if _is_reentrant_lock(existing, run_id):
             return SellerPortalAutomationLock(
                 path=path,
                 lock_id=str(existing.get("lock_id") or ""),
@@ -293,8 +356,8 @@ def _lock_is_active(payload: Mapping[str, Any]) -> bool:
     return (datetime.now(timezone.utc) - heartbeat).total_seconds() <= expected + 120
 
 
-def _is_reentrant_lock(payload: Mapping[str, Any]) -> bool:
-    return str(payload.get("host") or "") == socket.gethostname() and _safe_int(payload.get("pid")) == os.getpid()
+def _is_reentrant_lock(payload: Mapping[str, Any], run_id: str) -> bool:
+    return bool(run_id) and str(payload.get("run_id") or "") == run_id and str(payload.get("host") or "") == socket.gethostname() and _safe_int(payload.get("pid")) == os.getpid()
 
 
 def _archive_stale_lock(path: Path, payload: Mapping[str, Any]) -> None:

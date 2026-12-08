@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import http.client
 from http import HTTPStatus
 import json
 import re
@@ -21,6 +22,8 @@ def handles(path: str) -> bool:
 
 def dispatch(handler, parsed, web, *, auth_config, authenticated_user, has_ads, write_json):
     """Auth functions are supplied by the established web-session boundary."""
+    if getattr(web, 'service_address', None):
+        return proxy(handler, web.service_address, write_json)
     def respond(status, payload):
         write_json(handler, HTTPStatus(status), payload, extra_headers={"Cache-Control": "private, no-store"})
 
@@ -157,3 +160,35 @@ def dispatch(handler, parsed, web, *, auth_config, authenticated_user, has_ads, 
         respond(400, {"code": "invalid_request", "error": "Не удалось прочитать команду"})
     except (sqlite3.Error, OSError):
         respond(503, {"code": "storage_unavailable", "error": "Сохранённые данные временно недоступны"})
+
+
+def proxy(handler, address, write_json):
+    """Forward one unchanged command, never retry an uncertain POST."""
+    connection=None
+    try:
+        length=int(handler.headers.get('Content-Length','0'))
+        if length<0 or length>MAX_BATCH_BODY or handler.headers.get('Transfer-Encoding'):
+            write_json(handler,HTTPStatus.BAD_REQUEST,dict(code='invalid_body'))
+            return
+        body=handler.rfile.read(length) if length else None
+        headers={key:value for key,value in handler.headers.items()
+                 if key.lower() not in {'connection','proxy-connection','transfer-encoding','upgrade'}}
+        connection=http.client.HTTPConnection(address[0],address[1],timeout=3)
+        connection.request(handler.command,handler.path,body=body,headers=headers)
+        response=connection.getresponse()
+        data=response.read(MAX_BATCH_BODY*16+1)
+        if len(data)>MAX_BATCH_BODY*16: raise ValueError('cleaner response too large')
+        handler.send_response(response.status)
+        for key,value in response.getheaders():
+            if key.lower() not in {'connection','transfer-encoding','content-length','server','date'}:
+                handler.send_header(key,value)
+        handler.send_header('Content-Length',str(len(data)));handler.end_headers()
+        handler.wfile.write(data)
+    except (OSError,http.client.HTTPException,ValueError):
+        # No accepted:false marker: a command may already be durable. The UI
+        # reads its original request ID after the service becomes available.
+        write_json(handler,HTTPStatus.SERVICE_UNAVAILABLE,
+                   dict(code='cleaner_service_unavailable',error='Служба чистки недоступна. Проверяем ту же команду.'),
+                   extra_headers={'Cache-Control':'private, no-store'})
+    finally:
+        if connection: connection.close()

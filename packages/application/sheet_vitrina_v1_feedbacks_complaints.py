@@ -19,6 +19,8 @@ from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from apps.seller_portal_automation_guard import current_lock_status, busy_response_payload
+from packages.application import feedback_complaints_dispatch as dispatch
+from packages.application.feedback_complaints_readback import browser_wait_reason
 
 
 CONTRACT_NAME = "sheet_vitrina_v1_feedbacks_complaints"
@@ -103,7 +105,7 @@ class JsonFileFeedbacksComplaintJournal:
 
     def __init__(self, runtime_dir: Path, *, filename: str = DEFAULT_JOURNAL_FILENAME) -> None:
         self.path = runtime_dir / filename
-        self._lock = threading.Lock()
+        self._lock = dispatch.NativeFileLock(self.path)
 
     def list_records(self) -> list[dict[str, Any]]:
         return self._read_payload().get("records", [])
@@ -236,9 +238,7 @@ class JsonFileFeedbacksComplaintJournal:
             "updated_at": _iso_now(),
             "records": [dict(item) for item in payload.get("records", []) if isinstance(item, Mapping)],
         }
-        temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temp_path.replace(self.path)
+        dispatch.atomic_write_text(self.path, json.dumps(normalized, ensure_ascii=False, indent=2) + "\n")
 
 
 class JsonFileFeedbacksComplaintsStatusSyncJobStore:
@@ -251,13 +251,15 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
         journal: JsonFileFeedbacksComplaintJournal,
         dirname: str = DEFAULT_SYNC_JOB_DIRNAME,
         now_factory: Any | None = None,
+        recover_interrupted: bool = True,
     ) -> None:
         self.runtime_dir = runtime_dir
         self.path = runtime_dir / dirname / "jobs.json"
         self.journal = journal
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
-        self._lock = threading.RLock()
-        self._mark_interrupted_active_jobs()
+        self._lock = dispatch.NativeFileLock(self.path)
+        if recover_interrupted:
+            self._mark_interrupted_active_jobs()
 
     def start(
         self,
@@ -266,6 +268,7 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
         runner: Callable[[Mapping[str, Any]], Mapping[str, Any]],
         requested_by: str = "public_route",
     ) -> dict[str, Any]:
+        dispatch.require_send_owner(self.runtime_dir)
         request_payload = dict(payload or {})
         normalized_requested_by = str(requested_by or "public_route").strip() or "public_route"
         with self._lock:
@@ -280,6 +283,7 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
                 {
                     "run_id": run_id,
                     "kind": SYNC_JOB_KIND,
+                    "dispatch_payload": request_payload,
                     "status": "queued",
                     "created_at": now,
                     "started_at": "",
@@ -300,9 +304,14 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
                 }
             )
             store_payload.setdefault("jobs", []).append(job)
-            self._write_payload_unlocked(store_payload)
+            if dispatch.isolated(self.runtime_dir):
+                dispatch.ComplaintDispatch(self.runtime_dir).accept_native(run_id, "status", request_payload,
+                    lambda: self._write_payload_unlocked(store_payload))
+            else:self._write_payload_unlocked(store_payload)
             started_snapshot = _public_sync_job(job, already_running=False)
 
+        dispatch.register(self.runtime_dir, "status", lambda identity, data:self._run(identity,data,runner))
+        if dispatch.isolated(self.runtime_dir):return started_snapshot
         thread = admitted_thread(self.runtime_dir,
             target=self._run,
             args=(run_id, request_payload, runner),
@@ -343,12 +352,17 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
                 current_job = self._find_job_unlocked(run_id) or {}
                 journal_record_count_before = _safe_int(current_job.get("journal_record_count_before"))
             report = dict(runner({**dict(payload), "run_id": run_id}))
+            if dispatch.isolated(self.runtime_dir) and report.get('errors'):
+                raise dispatch.ComplaintDeferred('complaint_status_readback_unavailable')
             after_count = len(self.journal.list_records())
             patch = _sync_job_patch_from_report(
                 report,
                 journal_record_count_before=journal_record_count_before,
                 journal_record_count_after=after_count,
             )
+        except dispatch.ComplaintDeferred as exc:
+            self._update_job(run_id, {"status": "queued", "error": str(exc), "finished_at": ""})
+            raise
         except Exception as exc:  # pragma: no cover - live fallback
             patch = _sync_job_error_patch(
                 str(exc),
@@ -396,6 +410,7 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
         return None
 
     def _mark_interrupted_active_jobs(self) -> None:
+        if dispatch.execution_mode(self.runtime_dir) != "legacy":return
         with self._lock:
             payload = self._read_payload_unlocked()
             changed = False
@@ -448,9 +463,7 @@ class JsonFileFeedbacksComplaintsStatusSyncJobStore:
             "updated_at": _iso_now(self.now_factory),
             "jobs": jobs[-100:],
         }
-        temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temp_path.replace(self.path)
+        dispatch.atomic_write_text(self.path, json.dumps(normalized, ensure_ascii=False, indent=2) + "\n")
 
 
 class JsonFileFeedbacksComplaintsSubmitJobStore:
@@ -463,13 +476,15 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         journal: JsonFileFeedbacksComplaintJournal,
         dirname: str = DEFAULT_SUBMIT_JOB_DIRNAME,
         now_factory: Any | None = None,
+        recover_interrupted: bool = True,
     ) -> None:
         self.runtime_dir = runtime_dir
         self.path = runtime_dir / dirname / "jobs.json"
         self.journal = journal
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
-        self._lock = threading.RLock()
-        self._mark_interrupted_active_jobs()
+        self._lock = dispatch.NativeFileLock(self.path)
+        if recover_interrupted:
+            self._mark_interrupted_active_jobs()
 
     def start(
         self,
@@ -478,6 +493,7 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         runner: Callable[[Mapping[str, Any]], Mapping[str, Any]],
         requested_by: str = "operator_ui",
     ) -> dict[str, Any]:
+        dispatch.require_send_owner(self.runtime_dir)
         request_payload = _validate_submit_selected_payload(payload or {})
         normalized_requested_by = str(requested_by or "operator_ui").strip() or "operator_ui"
         if len(normalized_requested_by) > 80:
@@ -485,13 +501,16 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         with self._lock:
             store_payload = self._read_payload_unlocked()
             existing=self._request(store_payload,request_payload,normalized_requested_by)
-            if existing is not None:return _public_submit_job(existing,already_running=False)
-            active = self._active_job(store_payload)
-            if active is not None:
-                if request_payload.get('account_id'):
-                    return _scoped_submit_busy(normalized_requested_by,self.now_factory)
-                return _public_submit_job(active, already_running=True)
-
+            if existing is not None:
+                if dispatch.isolated(self.runtime_dir) and existing.get('status') in JOB_ACTIVE_STATUSES:
+                    dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(existing['run_id'], "manual", {**existing['request_payload'], "requested_by": existing['requested_by']}, created_at=existing.get("created_at"))
+                return _public_submit_job(existing,already_running=False)
+            if not dispatch.isolated(self.runtime_dir):
+                active = self._active_job(store_payload)
+                if active is not None:
+                    if request_payload.get('account_id'):
+                        return _scoped_submit_busy(normalized_requested_by,self.now_factory)
+                    return _public_submit_job(active, already_running=True)
             run_id = _new_submit_run_id(self.now_factory)
             now = _iso_now(self.now_factory)
             selected_ids = list(request_payload.get("feedback_ids") or [])
@@ -531,13 +550,20 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
                 }
             )
             store_payload.setdefault("jobs", []).append(job)
-            self._write_payload_unlocked(store_payload)
+            if dispatch.isolated(self.runtime_dir):
+                dispatch.ComplaintDispatch(self.runtime_dir).accept_native(run_id, "manual",
+                    {**job["request_payload"], "requested_by": normalized_requested_by},
+                    lambda: self._write_payload_unlocked(store_payload))
+            else:
+                self._write_payload_unlocked(store_payload)
             started_snapshot = _public_submit_job(job, already_running=False)
 
+        dispatch.register(self.runtime_dir, "manual", lambda identity, data: self._run(identity, data, runner))
+        if dispatch.isolated(self.runtime_dir):
+            return started_snapshot
         thread = admitted_thread(self.runtime_dir,
-            target=self._run,
-            args=(run_id, request_payload, runner),
-            daemon=True,
+            target=dispatch.drain if dispatch.isolated(self.runtime_dir) else self._run,
+            args=(self.runtime_dir,) if dispatch.isolated(self.runtime_dir) else (run_id, request_payload, runner), daemon=True,
             name=f"feedbacks-complaints-submit-{run_id}",
         )
         thread.start()
@@ -604,7 +630,12 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         )
         try:
             report = dict(runner({**dict(payload), "run_id": run_id}))
+            if dispatch.isolated(self.runtime_dir) and browser_wait_reason(report):
+                raise dispatch.ComplaintDeferred(browser_wait_reason(report))
             patch = _submit_job_patch_from_report(report)
+        except dispatch.ComplaintDeferred as exc:
+            self._update_job(run_id, {"status": "queued", "error": str(exc), "finished_at": ""})
+            raise
         except Exception as exc:  # pragma: no cover - live fallback
             patch = _submit_job_error_patch(
                 str(exc),
@@ -668,6 +699,7 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         return None
 
     def _mark_interrupted_active_jobs(self) -> None:
+        if dispatch.execution_mode(self.runtime_dir) != 'legacy':return
         with self._lock:
             payload = self._read_payload_unlocked()
             changed = False
@@ -717,7 +749,8 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         jobs = [_normalize_submit_job(item) for item in payload.get("jobs", []) if isinstance(item, Mapping)]
         retained=[job for job in jobs if job.get('request_key')]
-        legacy=[job for job in jobs if not job.get('request_key')][-100:]
+        legacy_active=[job for job in jobs if not job.get('request_key') and job.get('status') in JOB_ACTIVE_STATUSES]
+        legacy=legacy_active+[job for job in jobs if not job.get('request_key') and job.get('status') not in JOB_ACTIVE_STATUSES][-100:]
         if len(retained)+len(legacy)>5000:raise ValueError('complaint_native_receipt_capacity_exceeded')
         normalized = {
             "contract_name": SUBMIT_JOB_STORE_CONTRACT_NAME,
@@ -741,9 +774,7 @@ class JsonFileFeedbacksComplaintsSubmitJobStore:
                 unused_capacity += capacity - record_bytes
         if actual_bytes + unused_capacity > SUBMIT_JOB_STORE_MAX_BYTES:
             raise ValueError('complaint_native_receipt_capacity_exceeded')
-        temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp_path.write_text(encoded, encoding="utf-8")
-        temp_path.replace(self.path)
+        dispatch.atomic_write_text(self.path, encoded)
 
 
 class SheetVitrinaV1FeedbacksComplaintsBlock:
@@ -774,6 +805,17 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
             now_factory=self.now_factory,
         )
 
+    def recover_dispatch(self):
+        if not dispatch.isolated(self.runtime_dir):return
+        dispatch.register(self.runtime_dir, "manual", lambda identity, data: self.submit_jobs._run(identity, data, self._run_submit_selected))
+        dispatch.register(self.runtime_dir, "status", lambda identity, data: self.status_sync_jobs._run(identity,data,self._run_status_sync))
+        for job in self.status_sync_jobs._read_payload_unlocked().get("jobs", []):
+            if job.get("status") in JOB_ACTIVE_STATUSES:
+                dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(job["run_id"], "status", job.get("dispatch_payload") or {}, created_at=job.get("created_at"))
+        for job in self.submit_jobs._read_payload_unlocked().get("jobs", []):
+            if job.get("status") in JOB_ACTIVE_STATUSES and job.get("request_payload"):
+                dispatch.ComplaintDispatch(self.runtime_dir).import_accepted(job["run_id"], "manual", {**job["request_payload"], "requested_by": job["requested_by"]}, created_at=job.get("created_at"))
+
     def build_table(self) -> dict[str, Any]:
         rows = sorted(
             [_public_record(row) for row in self.journal.list_records()],
@@ -800,9 +842,10 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
     def sync_status(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
         requested_by = str(payload.get("requested_by") or "public_route").strip() or "public_route"
-        busy = current_lock_status(self.runtime_dir)
-        if busy.get("busy"):
-            return _public_sync_busy_job(busy, requested_by=requested_by, now_factory=self.now_factory)
+        if not dispatch.isolated(self.runtime_dir):
+            busy = current_lock_status(self.runtime_dir)
+            if busy.get("busy"):
+                return _public_sync_busy_job(busy, requested_by=requested_by, now_factory=self.now_factory)
         return self.status_sync_jobs.start(payload, runner=self._run_status_sync, requested_by=requested_by)
 
     def get_sync_status_job(self, run_id: str) -> dict[str, Any]:
@@ -813,11 +856,14 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
         requested_by = str(payload.get("requested_by") or "operator_ui").strip() or "operator_ui"
         if payload.get('request_key'):
             existing=self.submit_jobs.get_request(payload,requested_by)
-            if existing:return existing
-        busy = current_lock_status(self.runtime_dir)
-        if busy.get("busy"):
-            if payload.get('account_id'):return _scoped_submit_busy(requested_by,self.now_factory)
-            return _public_submit_busy_job(busy, requested_by=requested_by, now_factory=self.now_factory)
+            if existing:
+                if dispatch.isolated(self.runtime_dir):self.recover_dispatch()
+                return existing
+        if not dispatch.isolated(self.runtime_dir):
+            busy = current_lock_status(self.runtime_dir)
+            if busy.get("busy"):
+                if payload.get('account_id'):return _scoped_submit_busy(requested_by,self.now_factory)
+                return _public_submit_busy_job(busy, requested_by=requested_by, now_factory=self.now_factory)
         return self.submit_jobs.start(payload, runner=self._run_submit_selected, requested_by=requested_by)
 
     def run_submit_selected_inline(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -828,6 +874,19 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
         return self.submit_jobs.get(run_id,actor=actor,account_id=account_id)
 
     def _run_status_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            result = self._run_status_sync_transport(payload)
+        except dispatch.ComplaintDeferred:
+            raise
+        except Exception as exc:
+            if dispatch.isolated(self.runtime_dir):
+                raise dispatch.ComplaintDeferred('complaint_status_readback_unavailable') from exc
+            raise
+        if dispatch.isolated(self.runtime_dir) and (result.get('errors') or browser_wait_reason(result)):
+            raise dispatch.ComplaintDeferred(browser_wait_reason(result) or 'complaint_status_readback_unavailable')
+        return result
+
+    def _run_status_sync_transport(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.status_sync_runner is not None:
             result = dict(self.status_sync_runner(payload))
             return result
@@ -835,7 +894,7 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
             from apps.seller_portal_feedbacks_complaints_status_sync import run_status_sync_for_runtime
         except Exception as exc:  # pragma: no cover - import fallback
             raise SheetVitrinaV1FeedbacksComplaintsError(f"status sync runner unavailable: {exc}") from exc
-        return dict(
+        result = dict(
             run_status_sync_for_runtime(
                 runtime_dir=self.runtime_dir,
                 max_complaint_rows=int(payload.get("max_complaint_rows") or 500),
@@ -844,8 +903,11 @@ class SheetVitrinaV1FeedbacksComplaintsBlock:
                 timeout_ms=max(5000, int(payload.get("timeout_ms") or 20000)),
                 output_dir=self.runtime_dir / DEFAULT_SYNC_REPORT_DIRNAME,
                 run_id=str(payload.get("run_id") or "").strip() or None,
+                exact_feedback_id=str(payload.get("exact_feedback_id") or ""),
+                expected_seller_id=str(payload.get("expected_seller_id") or ""),
             )
         )
+        return result
 
     def _run_submit_selected(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.submit_runner is not None:
@@ -866,6 +928,7 @@ def _normalize_sync_job(job: Mapping[str, Any]) -> dict[str, Any]:
         status = "error"
     summary = job.get("summary") if isinstance(job.get("summary"), Mapping) else {}
     return {
+        "dispatch_payload": dict(job.get("dispatch_payload") or {}),
         "run_id": _safe_text(job.get("run_id"), 160),
         "kind": _safe_text(job.get("kind") or SYNC_JOB_KIND, 120),
         "status": status,
@@ -1268,12 +1331,46 @@ def _run_guarded_submit_selected_for_runtime(
             },
         )
 
+    queue = dispatch.ComplaintDispatch(runtime_dir)
+    with queue.connect() as db:
+        own_effects = [dict(row) for row in db.execute('SELECT feedback_id FROM effects WHERE operation_id=?', (run_id,))]
+    reserved_ids = {row['feedback_id'] for row in own_effects}
+    if not reserved_ids.issubset(set(selected_ids)) or len(reserved_ids) > max_submit:
+        raise dispatch.ComplaintDeferred('complaint_accepted_send_budget_conflict')
     for feedback_id in selected_ids:
         if report["aggregate"]["submitted_count"] >= max_submit:
             break
         report["aggregate"]["tested_count"] += 1
         report["events"].append(_submit_event("row_selected", feedback_id=feedback_id, message="Row selected for guarded submit", status="running"))
+        queue = dispatch.ComplaintDispatch(runtime_dir)
+        effect = queue.effect(feedback_id)
         existing = journal.find_by_feedback_id(feedback_id)
+        if effect and effect['state'] != 'confirmed':
+            # Recovery observes this feedback; neither a missing row nor a lost
+            # readback authorizes a second external click.
+            request_id = run_id + "_reconcile_" + uuid4().hex
+            intent = json.loads(effect['evidence'])
+            seller_id = str(intent.get('seller_id') or '')
+            try:
+                fresh_report = dict(status_sync_runner({"run_id": request_id,
+                    "record_statuses": "all", "max_complaint_rows": 500,
+                    "exact_feedback_id": feedback_id, "expected_seller_id": seller_id}))
+            except Exception as exc:
+                raise dispatch.ComplaintDeferred('complaint_readback_unavailable:' + feedback_id) from exc
+            from packages.application.feedback_complaints_readback import exact_fresh_confirmation
+            proof = exact_fresh_confirmation(fresh_report, feedback_id=feedback_id,
+                seller_id=seller_id, request_id=request_id)
+            queue.confirm_effect(feedback_id, proof)
+            journal.update_status(feedback_id, status=proof['status'], status_sync_run_id=request_id,
+                last_error='', checked_at=proof['observed_at'])
+            existing = journal.find_by_feedback_id(feedback_id)
+            effect = queue.effect(feedback_id)
+        if effect and effect['state'] == 'confirmed' and effect['operation_id'] == run_id:
+            submitted_ids.append(feedback_id)
+            report['rows'].append({'feedback_id': feedback_id, 'submitted': True, 'recovered': True})
+            report['aggregate']['submitted_count'] += 1
+            publish()
+            continue
         if existing is not None:
             existing_status = str(existing.get("complaint_status") or "")
             if existing_status == "error" and retry_errors:
@@ -1303,6 +1400,10 @@ def _run_guarded_submit_selected_for_runtime(
                 report["aggregate"]["skipped_count"] += 1
                 publish()
                 continue
+        if feedback_id not in reserved_ids and len(reserved_ids) >= max_submit:
+            report['rows'].append({'feedback_id': feedback_id, 'status': 'skipped', 'skip_reason': 'original_operation_send_budget_consumed'})
+            report['aggregate']['skipped_count'] += 1
+            continue
         config = SubmitConfig(
             date_from=str(request_payload.get("date_from") or ""),
             date_to=str(request_payload.get("date_to") or ""),
@@ -1325,12 +1426,27 @@ def _run_guarded_submit_selected_for_runtime(
             write_artifacts=False,
             deny_feedback_ids=deny_ids,
             target_feedback_id=feedback_id,
+            operation_id=run_id,
         )
         try:
             submit_report = dict(run_submit(config))
+            wait_reason = browser_wait_reason(submit_report)
+            if wait_reason and (dispatch.isolated(runtime_dir) or wait_reason == 'seller_portal_automation_busy'):
+                raise dispatch.ComplaintDeferred(wait_reason)
+            effect_after = queue.effect(feedback_id)
+            if effect_after and effect_after['operation_id'] == run_id:reserved_ids.add(feedback_id)
+            if effect_after and effect_after['state'] != 'confirmed':
+                raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + feedback_id)
             artifact_paths = write_report_artifacts(submit_report, output_root)
             submit_report["artifact_paths"] = {key: str(path) for key, path in artifact_paths.items()}
+        except dispatch.ComplaintDeferred:
+            raise
         except Exception as exc:  # pragma: no cover - live fallback
+            effect_after = queue.effect(feedback_id)
+            if effect_after and effect_after['state'] != 'confirmed':
+                raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + feedback_id) from exc
+            if dispatch.isolated(runtime_dir):
+                raise dispatch.ComplaintDeferred('complaint_submit_transport_unavailable:' + feedback_id) from exc
             error = _safe_text(str(exc), 1000)
             row_result = {"feedback_id": feedback_id, "status": "error", "error": error}
             report["rows"].append(row_result)
@@ -1392,6 +1508,8 @@ def _run_guarded_submit_selected_for_runtime(
                     status="success",
                 )
             )
+        except dispatch.ComplaintDeferred:
+            raise
         except Exception as exc:  # pragma: no cover - live fallback
             report["status_sync"] = {"error": _safe_text(str(exc), 1000)}
             report["events"].append(

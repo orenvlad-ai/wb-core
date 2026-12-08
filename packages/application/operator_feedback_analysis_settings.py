@@ -41,12 +41,14 @@ def safe_path(path):
         raise ValueError('analysis_settings_source_path_unsafe')
 
 
-def raw(path):
+def raw(path, *, missing_ok=True):
     """Atomic native-file snapshot. No mkdir, lock creation, provider or owner init."""
     safe_path(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {}
     with os.fdopen(fd, 'rb') as stream:
         data = stream.read(MAX_FILE_BYTES + 1)
@@ -241,7 +243,7 @@ def items(*, selected, scope):
     # Domain/native grants are resolved BEFORE even reading the owner file.
     if DOMAIN not in selected or not isinstance(scope, PromptScope) or not scope.actor or not scope.account:
         return []
-    value = raw(scope.runtime_dir.resolve() / FILENAME)
+    value = raw(scope.runtime_dir.resolve() / FILENAME, missing_ok=False)
     rows = value.get(LEDGER, [])
     if not isinstance(rows, list):
         raise ValueError('analysis_settings_retained_proof_invalid')

@@ -201,6 +201,7 @@ def run_confirmation(config: ConfirmationConfig) -> dict[str, Any]:
         )
         validate_storage_state_path_for_runtime(storage_state_path, config.runtime_dir)
         lock = acquire_seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=config.runtime_dir,
             owner=CONTRACT_NAME,
             purpose="complaint_confirmation",

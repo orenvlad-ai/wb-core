@@ -2570,33 +2570,33 @@ class RegistryUploadDbBackedRuntime:
 
     def load_sheet_vitrina_user(self, user_id: str) -> dict[str, Any] | None:
         normalized_user_id = _normalize_required_storage_key(user_id, field_name="user_id")
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        with _connect(self.db_path) as conn:
-            _ensure_schema(conn)
-            row = conn.execute(
-                """
-                SELECT *
-                FROM sheet_vitrina_v1_users
-                WHERE user_id = ?
-                """,
-                (normalized_user_id,),
-            ).fetchone()
-            return _sheet_vitrina_user_row_to_dict(row, include_password_hash=True) if row is not None else None
+        return self._read_sheet_vitrina_user("user_id", normalized_user_id)
 
     def load_sheet_vitrina_user_by_username(self, username: str) -> dict[str, Any] | None:
         normalized_username = _normalize_username_storage_value(username)
         if not normalized_username:
             return None
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        with _connect(self.db_path) as conn:
-            _ensure_schema(conn)
+        return self._read_sheet_vitrina_user("username", normalized_username)
+
+    def _read_sheet_vitrina_user(self, key: str, value: str) -> dict[str, Any] | None:
+        # Authentication reads the live authority, including after a storage
+        # generation switch. A normal request cannot bootstrap/migrate that
+        # authority or wait for a warehouse writer merely to check a grant.
+        if key not in {"user_id", "username"}:
+            raise ValueError("unsupported user authority key")
+        manifest = self.store_registry.load()
+        if not self.store_registry.resolve("operational", manifest=manifest).is_file():
+            return None
+        with self.store_registry.session(
+            "operational", mode="ro", operation="http_user_authority", manifest=manifest
+        ) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_vitrina_v1_users'"
+            ).fetchone():
+                return None
             row = conn.execute(
-                """
-                SELECT *
-                FROM sheet_vitrina_v1_users
-                WHERE username = ?
-                """,
-                (normalized_username,),
+                "SELECT * FROM sheet_vitrina_v1_users WHERE " + key + " = ?",
+                (value,),
             ).fetchone()
             return _sheet_vitrina_user_row_to_dict(row, include_password_hash=True) if row is not None else None
 
@@ -2692,6 +2692,9 @@ class RegistryUploadDbBackedRuntime:
         is_active = existing.get("is_active", True)
         if "is_active" in updates:
             is_active = bool(updates.get("is_active"))
+        if not is_active or role not in {"admin", "operator"} or "ads" not in allowed_sections:
+            from packages.application.search_cluster_cleaner_authority import revoke_actor_before_role_change
+            revoke_actor_before_role_change(self.runtime_dir, str(existing["username"]))
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
             _ensure_schema(conn)

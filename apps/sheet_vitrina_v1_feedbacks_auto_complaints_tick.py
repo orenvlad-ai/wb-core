@@ -16,14 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint  # noqa: E402
+from packages.application.secondary_service_entrypoints import complaints_service_entrypoint  # noqa: E402
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", default="/opt/wb-core-runtime/state")
     args = parser.parse_args()
-    entrypoint = RegistryUploadHttpEntrypoint(runtime_dir=Path(args.runtime_dir).expanduser())
+    # A due-check must never bootstrap unrelated HTTP/finance storage. The
+    # narrow runtime retains the native legacy/isolated send-owner checks;
+    # only the dedicated queue worker requires isolated ownership at startup.
+    entrypoint = complaints_service_entrypoint(
+        Path(args.runtime_dir).expanduser(), require_isolated=False
+    )
     result = entrypoint.feedbacks_auto_complaints_block.run_due_schedules_sync()
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

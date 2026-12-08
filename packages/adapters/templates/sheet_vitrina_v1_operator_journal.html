@@ -27,6 +27,7 @@
   <header><h1>Журнал операций</h1><a href="/sheet-vitrina-v1/vitrina">К сервису</a></header>
   <div class="journal-tools">
     <label>Операции <select id="journal-domain"><option value="all">Все доступные</option></select></label>
+    <label>Поиск <input id="journal-search" type="search" maxlength="200"></label>
     <button id="journal-refresh" type="button">Обновить</button>
   </div>
   <p id="journal-message" role="status" aria-live="polite"></p>
@@ -42,24 +43,26 @@
 (function () {
   "use strict";
   const api = "/v1/sheet-vitrina-v1/operations";
-  const nodes = Object.fromEntries(["domain","refresh","message","detail","list","prev","page","next"].map(key => [key,document.getElementById("journal-"+key)]));
+  const nodes = Object.fromEntries(["domain","search","refresh","message","detail","list","prev","page","next"].map(key => [key,document.getElementById("journal-"+key)]));
   let page = 1, listGeneration = 0, detailGeneration = 0;
   let selected = new URLSearchParams(location.search).get("operation_id") || "";
+  let selectedOwner = new URLSearchParams(location.search).get("domain") || "";
   function element(tag, text, cls) { const node=document.createElement(tag); node.textContent=String(text || ""); if(cls)node.className=cls; return node; }
   function message(text, error) { nodes.message.textContent=text; nodes.message.className=error?"journal-error":""; }
   function time(value) { const date=new Date(value); return Number.isNaN(date.getTime())?String(value || ""):date.toLocaleString("ru-RU"); }
-  async function get(path) { const response=await fetch(path,{headers:{Accept:"application/json"},cache:"no-store"}); if(!response.ok)throw new Error(response.status===404?"Операция не найдена или недоступна.":"Не удалось получить журнал. Обновите страницу позже."); return response.json(); }
+  async function get(path) { const response=await fetch(path,{headers:{Accept:"application/json"},cache:"no-store"}); if(!response.ok)throw new Error(response.status===404?"Операция не найдена или недоступна.":response.status===503?"История источника временно недоступна. Обновите страницу позже.":"Не удалось получить журнал. Обновите страницу позже."); return response.json(); }
   function closeDetail() { ++detailGeneration; selected=""; nodes.detail.hidden=true; nodes.detail.replaceChildren(); history.replaceState(null,"",location.pathname); }
-  async function detail(identity) {
-    const generation=++detailGeneration; selected=identity; nodes.detail.hidden=false;
+  async function detail(identity, domain = "") {
+    const generation=++detailGeneration; selected=identity; selectedOwner=domain; nodes.detail.hidden=false;
     nodes.detail.replaceChildren(element("p","Проверяем сохранённую операцию…"));
     try {
-      const payload=await get(api+"/"+encodeURIComponent(identity));
+      const owner=domain?"?domain="+encodeURIComponent(domain):"";
+      const payload=await get(api+"/"+encodeURIComponent(identity)+owner);
       if(generation!==detailGeneration)return;
       const receipt=payload.operation;
-      if(!receipt || receipt.operation_id!==identity || (!window.OperatorAcceptance.acceptedOperation(receipt) && receipt.source_confirmation_missing!==true))throw new Error("Подтверждение операции пока не получено.");
+      if(!receipt || receipt.operation_id!==identity || (domain && receipt.domain!==domain) || (!window.OperatorAcceptance.acceptedOperation(receipt) && receipt.source_confirmation_missing!==true))throw new Error("Подтверждение операции пока не получено.");
       window.OperatorAcceptance.renderReceipt(nodes.detail,receipt,{mode:"inline",onClose:closeDetail});
-      history.replaceState(null,"",location.pathname+"?operation_id="+encodeURIComponent(identity));
+      history.replaceState(null,"",location.pathname+"?operation_id="+encodeURIComponent(identity)+(domain?"&domain="+encodeURIComponent(domain):""));
     } catch(error) { if(generation===detailGeneration)nodes.detail.replaceChildren(element("p",error.message,"journal-error")); }
   }
   async function load() {
@@ -67,7 +70,7 @@
     nodes.refresh.disabled=true; nodes.prev.disabled=true; nodes.next.disabled=true;
     message("Загружаем операции…");
     try {
-      const payload=await get(api+"?page="+page+"&limit=25&domain="+encodeURIComponent(nodes.domain.value));
+      const payload=await get(api+"?page="+page+"&limit=25&domain="+encodeURIComponent(nodes.domain.value)+"&search="+encodeURIComponent(nodes.search.value));
       if(generation!==listGeneration)return;
       if(!payload || payload.contract_name!=="operator_operations_v1" || !Array.isArray(payload.items))throw new Error("Журнал пока недоступен.");
       const selectedDomain=nodes.domain.value;
@@ -81,18 +84,22 @@
         copy.append(element("strong",receipt.title_ru || receipt.title || "Операция"),element("p",time(receipt.accepted_at),"journal-meta"));
         copy.append(window.OperatorAcceptance.stateNode(receipt));
         const button=element("button","Подробнее"); button.type="button";
-        button.addEventListener("click",()=>detail(receipt.operation_id)); row.append(copy,button); nodes.list.append(row);
+        button.addEventListener("click",()=>detail(receipt.operation_id,receipt.domain)); row.append(copy,button); nodes.list.append(row);
       });
-      message(payload.total?"Всего операций: "+payload.total:"Пока нет операций.");
+      const unavailable=new Set(payload.unavailable_domains || []);
+      const missing=(payload.available_domains || []).filter(item=>unavailable.has(item.domain)).map(item=>item.label_ru);
+      if(missing.length)message("Доступно операций: "+payload.total+". Временно недоступна история: "+missing.join(", ")+".",true);
+      else message(payload.total?"Всего операций: "+payload.total:"Пока нет операций.");
       nodes.page.textContent="Страница "+page; nodes.prev.disabled=page<=1; nodes.next.disabled=!payload.has_more;
     } catch(error) { if(generation===listGeneration)message(error.message,true); }
     finally { if(generation===listGeneration)nodes.refresh.disabled=false; }
   }
+  nodes.search.addEventListener("change",()=>{page=1;load();});
   nodes.domain.addEventListener("change",()=>{page=1;load();});
-  nodes.refresh.addEventListener("click",()=>{load();if(selected)detail(selected);});
+  nodes.refresh.addEventListener("click",()=>{load();if(selected)detail(selected,selectedOwner);});
   nodes.prev.addEventListener("click",()=>{if(page>1){--page;load();}});
   nodes.next.addEventListener("click",()=>{++page;load();});
-  load(); if(selected)detail(selected);
+  load(); if(selected)detail(selected,selectedOwner);
 })();
 </script>
 </body>

@@ -195,6 +195,7 @@ def run_dry_run(config: DryRunConfig) -> dict[str, Any]:
         validate_storage_state_path_for_runtime(storage_state_path, config.runtime_dir)
         locked_config = DryRunConfig(**{**config.__dict__, "storage_state_path": storage_state_path})
         with seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=locked_config.runtime_dir,
             owner=CONTRACT_NAME,
             purpose="complaint_dry_run_plan",

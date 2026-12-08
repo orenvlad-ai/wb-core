@@ -40,7 +40,9 @@ def deployment_ready() -> bool:
 def report_health(admission_dir:Path,state:str,reason:str='') -> None:
     path=admission_dir/'self-service-worker-health.json'
     temporary=admission_dir/'.self-service-worker-health.tmp'
-    value=dict(pid=os.getpid(),state=state,reason=reason,updated_at=time.time())
+    from packages.application.search_cluster_cleaner_admission import process_identity
+    value=dict(pid=os.getpid(),identity=process_identity(),supervisor_identity=process_identity(os.getppid()),state=state,reason=reason,updated_at=time.time(),
+               service_owner=os.environ.get('CLEANER_SERVICE_PROCESS')=='1')
     temporary.write_text(json.dumps(value,sort_keys=True,separators=(',',':')),encoding='utf-8')
     temporary.chmod(0o600)
     os.replace(temporary,path)
@@ -155,7 +157,7 @@ def run(*,runtime_dir:Path,env_file:Path,admission_dir:Path,poll_seconds:float=2
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return
         _load_env_file(env_file.resolve())
-        web=CleanerWeb.from_env(runtime_dir)
+        web=CleanerWeb.from_env(runtime_dir, admission_dir=admission_dir)
         cleaner=web.require_service()
         adapter=LocalStageEAdapter(runtime_dir=runtime_dir,env_file=env_file,admission_dir=admission_dir)
         bootstrap_owner_username=os.environ.get('WB_CORE_WEB_AUTH_USERNAME','')

@@ -5421,43 +5421,62 @@ def _build_handler(
                 return
 
             if parsed.path == "/v1/sheet-vitrina-v1/operations" or parsed.path.startswith("/v1/sheet-vitrina-v1/operations/"):
+                import sqlite3
+                from packages.application.operator_journal_sources import HistoryUnavailable
                 try:
                     from packages.application.operator_operations import journal, read_acceptance
                     from packages.application.operator_feedback_operations import FeedbackSurface
-                    feedback_scope=FeedbackSurface.from_entrypoint(entrypoint,actor=_current_web_user_actor(self))
                     auth_config = _web_auth_config()
                     if auth_config["enabled"]:
                         allowed_domains = _operator_domains_for_user(_authenticated_web_user(self, auth_config) or {})
                     else:
                         from packages.application.operator_operations import DOMAIN_LABELS
                         allowed_domains = frozenset(DOMAIN_LABELS) - {'keyword_cleaner','buyer_support','cleaner_operations'}
+                    actor = _current_web_user_actor(self)
+                    user_key = _current_web_user_config_key(self)
+                    unavailable_scopes = set()
+
+                    def scope_for(domains, factory, **options):
+                        domains = allowed_domains.intersection(domains)
+                        if not domains:
+                            return None
+                        try:
+                            return factory(entrypoint, actor=actor, **options)
+                        except (ValueError, OSError, sqlite3.Error, AttributeError):
+                            # Each authorized source validates its own binding.
+                            # Preserve the other receipts when a module is offline.
+                            unavailable_scopes.update(domains)
+                            return None
+
+                    feedback_scope = scope_for({'feedback_reply','buyer_support','feedback_complaint'}, FeedbackSurface.from_entrypoint)
                     from packages.application.operator_cleaner_operations import CleanerScope
-                    cleaner_scope=CleanerScope.from_entrypoint(entrypoint,actor=_current_web_user_actor(self)) if auth_config['enabled'] and 'cleaner_operations' in allowed_domains else None
+                    cleaner_scope = scope_for({'cleaner_operations'}, CleanerScope.from_entrypoint)
                     from packages.application.operator_business_settings import SettingsScope,NATIVE_PATHS
                     from packages.application.wb_incident_policy import canonical_seller_id
                     settings_user=_authenticated_web_user(self,auth_config) or {}
                     settings_configs=frozenset(key for key,path in NATIVE_PATHS.items()
                         if not auth_config['enabled'] or _user_can_access_path(settings_user,path))
-                    settings_scope=SettingsScope(_current_web_user_actor(self),_current_web_user_config_key(self),
-                        canonical_seller_id(),settings_configs)
+                    settings_scope=SettingsScope(actor, user_key, canonical_seller_id(), settings_configs)
                     from packages.application.operator_autoanswers_settings import SettingsSurface
-                    ai_settings_scope=SettingsSurface.from_entrypoint(entrypoint,actor=_current_web_user_actor(self)) if "autoanswers_settings" in allowed_domains else None
                     from packages.application.operator_feedback_analysis_settings import PromptScope
-                    analysis_settings_scope=PromptScope.from_entrypoint(entrypoint,actor=_current_web_user_actor(self)) if "feedback_analysis_settings" in allowed_domains and entrypoint.change_registry_read_surface is not None else None
                     from packages.application.operator_feedback_complaint_schedules import ScheduleScope
-                    complaint_schedules_scope=ScheduleScope.from_entrypoint(entrypoint,actor=_current_web_user_actor(self)) if "feedback_complaint_schedules" in allowed_domains and entrypoint.change_registry_read_surface is not None else None
                     from packages.application.operator_complaint_runs import RunScope
-                    complaint_runs_scope=RunScope.from_entrypoint(entrypoint,actor=_current_web_user_actor(self)) if "feedback_complaint_run" in allowed_domains and entrypoint.change_registry_read_surface is not None else None
                     from packages.application.operator_balance_jobs import BalanceScope
-                    balance_scope=BalanceScope.from_entrypoint(entrypoint,native_actor=_current_web_user_config_key(self),actor=_current_web_user_actor(self)) if "inventory_balance_jobs" in allowed_domains else None
                     from packages.application.operator_spp_jobs import SppScope
-                    spp_scope=SppScope.from_entrypoint(entrypoint,native_actor=_current_web_user_config_key(self),actor=_current_web_user_actor(self)) if "spp_test_jobs" in allowed_domains else None
+                    ai_settings_scope = scope_for({'autoanswers_settings'}, SettingsSurface.from_entrypoint)
+                    analysis_settings_scope = scope_for({'feedback_analysis_settings'}, PromptScope.from_entrypoint)
+                    complaint_schedules_scope = scope_for({'feedback_complaint_schedules'}, ScheduleScope.from_entrypoint)
+                    complaint_runs_scope = scope_for({'feedback_complaint_run'}, RunScope.from_entrypoint)
+                    balance_scope = scope_for({'inventory_balance_jobs'}, BalanceScope.from_entrypoint, native_actor=user_key)
+                    spp_scope = scope_for({'spp_test_jobs'}, SppScope.from_entrypoint, native_actor=user_key)
                     prefix = "/v1/sheet-vitrina-v1/operations"
                     if parsed.path == prefix+'/feedback':
                         from packages.application.operator_feedback_operations import read_native
                         raw=urllib_parse.parse_qs(parsed.query,keep_blank_values=True)
                         if set(raw)!={'domain','native_id'} or any(len(values)!=1 for values in raw.values()):raise ValueError('one_exact_feedback_identity_required')
                         params={key:values[0] for key,values in raw.items()}
+                        if params['domain'] in unavailable_scopes:
+                            raise HistoryUnavailable({params['domain']})
                         acceptance=read_native(entrypoint.runtime.db_path,domain=params['domain'],native_id=params['native_id'],
                             allowed_domains=allowed_domains,scope=feedback_scope)
                         if acceptance is None:
@@ -5479,15 +5498,19 @@ def _build_handler(
                         params = {key: values[-1] for key, values in urllib_parse.parse_qs(parsed.query).items()}
                         payload = journal(entrypoint.runtime.db_path, page=int(params.get("page") or 1), limit=int(params.get("limit") or 25),
                             allowed_domains=allowed_domains, domain=params.get('domain') or 'all', search=params.get('search') or '',
-                            request_scope=_current_web_user_config_key(self), supplier_safe=_current_web_user_is_supplier(self), runtime_dir=entrypoint.runtime.runtime_dir, actor=_current_web_user_actor(self), external_scope=entrypoint.change_registry_read_surface, feedback_scope=feedback_scope, settings_scope=settings_scope, ai_settings_scope=ai_settings_scope, analysis_settings_scope=analysis_settings_scope, complaint_schedules_scope=complaint_schedules_scope, complaint_runs_scope=complaint_runs_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope, spp_scope=spp_scope)
+                            unavailable_scopes=unavailable_scopes, request_scope=user_key, supplier_safe=_current_web_user_is_supplier(self), runtime_dir=entrypoint.runtime.runtime_dir, actor=actor, external_scope=entrypoint.change_registry_read_surface, feedback_scope=feedback_scope, settings_scope=settings_scope, ai_settings_scope=ai_settings_scope, analysis_settings_scope=analysis_settings_scope, complaint_schedules_scope=complaint_schedules_scope, complaint_runs_scope=complaint_runs_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope, spp_scope=spp_scope)
                     else:
                         identity = urllib_parse.unquote(parsed.path[len(prefix) + 1:])
                         acceptance = read_acceptance(entrypoint.runtime.db_path, identity, allowed_domains=allowed_domains,
-                            request_scope=_current_web_user_config_key(self), supplier_safe=_current_web_user_is_supplier(self), runtime_dir=entrypoint.runtime.runtime_dir, actor=_current_web_user_actor(self), external_scope=entrypoint.change_registry_read_surface, feedback_scope=feedback_scope, settings_scope=settings_scope, ai_settings_scope=ai_settings_scope, analysis_settings_scope=analysis_settings_scope, complaint_schedules_scope=complaint_schedules_scope, complaint_runs_scope=complaint_runs_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope, spp_scope=spp_scope)
+                            domain=urllib_parse.parse_qs(parsed.query).get('domain', [''])[0],
+                            unavailable_scopes=unavailable_scopes, request_scope=user_key, supplier_safe=_current_web_user_is_supplier(self), runtime_dir=entrypoint.runtime.runtime_dir, actor=actor, external_scope=entrypoint.change_registry_read_surface, feedback_scope=feedback_scope, settings_scope=settings_scope, ai_settings_scope=ai_settings_scope, analysis_settings_scope=analysis_settings_scope, complaint_schedules_scope=complaint_schedules_scope, complaint_runs_scope=complaint_runs_scope, cleaner_scope=cleaner_scope, balance_scope=balance_scope, spp_scope=spp_scope)
                         if acceptance is None:
                             _write_json_response(self, HTTPStatus.NOT_FOUND, {"code": "operation_not_found"})
                             return
                         payload = {"contract_name": "operator_operations_v1", "status": "ready", "operation": acceptance}
+                except (HistoryUnavailable, sqlite3.Error, OSError):
+                    _write_json_response(self, HTTPStatus.SERVICE_UNAVAILABLE, {"code": "operation_history_unavailable"})
+                    return
                 except (ValueError, TypeError) as exc:
                     _write_json_response(self, HTTPStatus.UNPROCESSABLE_ENTITY, {"code": "operation_journal_invalid", "error": str(exc)})
                     return
@@ -10846,7 +10869,8 @@ def _load_login_payload(handler: BaseHTTPRequestHandler) -> dict[str, str]:
 
 def _handler_runtime_entrypoint(handler: BaseHTTPRequestHandler) -> RegistryUploadHttpEntrypoint | None:
     candidate = getattr(handler, "runtime_entrypoint", None)
-    return candidate if isinstance(candidate, RegistryUploadHttpEntrypoint) else None
+    from packages.application.secondary_service_entrypoints import RuntimeUserReadEntrypoint
+    return candidate if isinstance(candidate, (RegistryUploadHttpEntrypoint, RuntimeUserReadEntrypoint)) else None
 
 
 def _match_web_auth_principal(

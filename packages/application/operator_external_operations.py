@@ -3,6 +3,7 @@
 The Change Registry owns submission/readback. This adapter never submits,
 reconciles, initializes storage or infers external success from a prepared job.
 """
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import sqlite3
 from packages.application.change_registry import ChangeRegistryRepository, OPERATIONS_TABLE
@@ -24,7 +25,25 @@ TABLE = OPERATIONS_TABLE
 SEARCH_COLUMNS = "operation_id || ' ' || source_surface || ' ' || actor_principal || ' ' || native_idempotency_key || ' ' || correlation_id"
 
 
-def source(conn, *, selected, scope, db_path):
+@contextmanager
+def cleaner_history(db_path, scope):
+    from packages.application.operator_journal_sources import HistoryUnavailable, READ_ERRORS
+    from packages.application.search_cluster_cleaner_store import CleanerStore
+
+    if not isinstance(scope, ChangeRegistryReadSurface):
+        yield None
+        return
+    if Path(scope.store_registry.resolve('operational')).resolve() != Path(db_path).resolve():
+        raise ValueError('operator_external_store_binding_mismatch')
+    with ExitStack() as stack:
+        try:
+            conn = stack.enter_context(CleanerStore(scope.store_registry).audit_source())
+        except READ_ERRORS as exc:
+            raise HistoryUnavailable({'keyword_cleaner'}) from exc
+        yield conn
+
+
+def source(conn, *, selected, scope, db_path, local_cleaner=False):
     """Exact account and allowed source surfaces precede all common reads/counts."""
     surfaces=tuple(sorted(SURFACES[d][0] for d in set(selected).intersection(SURFACES)))
     if not surfaces or not isinstance(scope, ChangeRegistryReadSurface):
@@ -33,13 +52,25 @@ def source(conn, *, selected, scope, db_path):
         raise ValueError('operator_external_store_binding_mismatch')
     if not scope.seller_id or scope.account_scope != 'seller-portal-primary':
         raise ValueError('operator_external_account_binding_invalid')
+    if local_cleaner:
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+        main = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == 'main'), '')
+        if (set(surfaces) != {'search_cluster_cleaner'} or not conn.in_transaction
+                or conn.execute("PRAGMA query_only").fetchone()[0] != 1
+                or not main or Path(main).resolve() != CleanerStore(scope.store_registry).path.resolve()
+                or Path(main).resolve() == Path(db_path).resolve()):
+            raise ValueError('operator_external_source_binding_invalid')
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
-        return None
+        from packages.application.operator_journal_sources import HistoryUnavailable
+        raise HistoryUnavailable(set(selected).intersection(SURFACES))
     where='seller_id=? AND account_scope=? AND source_surface IN ('+','.join('?' for _ in surfaces)+')'
     values=(scope.seller_id,scope.account_scope,*surfaces)
     repository=ChangeRegistryRepository(scope.runtime_dir)
     return (TABLE,'operation_id','*',where,values,
-        lambda connection,row: public(repository.read_operation(row['operation_id'],connection=connection),scope=scope,surfaces=surfaces))
+        lambda connection,row: public(
+            repository._read_operation_conn(connection,row['operation_id']) if local_cleaner else
+            repository.read_operation(row['operation_id'],connection=connection),
+            scope=scope,surfaces=surfaces))
 
 
 def public(native, *, scope, surfaces):
@@ -82,13 +113,18 @@ def public(native, *, scope, surfaces):
 
 def read_native(db_path, *, domain, native_id, allowed_domains, scope):
     """Lost command response: read the exact native idempotency identity only."""
-    from contextlib import closing
     from packages.application.operator_ff_overhead import readonly
     if domain not in SURFACES or not isinstance(native_id,str) or not native_id or len(native_id)>256:
         raise ValueError('operator_external_native_identity_invalid')
-    if domain not in set(allowed_domains):return None
-    with closing(readonly(db_path)) as conn:
-        spec=source(conn,selected={domain},scope=scope,db_path=db_path)
+    if domain not in set(allowed_domains) or not isinstance(scope, ChangeRegistryReadSurface):return None
+    from packages.application.operator_journal_sources import HistoryUnavailable
+    with ExitStack() as stack:
+        local = stack.enter_context(cleaner_history(db_path, scope)) if domain == 'keyword_cleaner' else None
+        try:
+            conn = local if local is not None else stack.enter_context(closing(readonly(db_path)))
+        except (OSError, sqlite3.Error) as exc:
+            raise HistoryUnavailable({domain}) from exc
+        spec=source(conn,selected={domain},scope=scope,db_path=db_path,local_cleaner=local is not None)
         if not spec:return None
         table,key,columns,where,values,reader=spec
         rows=conn.execute(f'SELECT {columns} FROM {table} WHERE native_idempotency_key=? AND ({where})',(native_id,*values)).fetchall()

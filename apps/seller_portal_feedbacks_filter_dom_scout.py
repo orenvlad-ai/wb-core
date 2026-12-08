@@ -134,6 +134,7 @@ def run_filter_dom_scout(config: FilterDomScoutConfig) -> dict[str, Any]:
         )
         validate_storage_state_path_for_runtime(storage_state_path, runtime_dir)
         lock = acquire_seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=runtime_dir,
             owner=CONTRACT_NAME,
             purpose="filter_dom_scout",

@@ -1,12 +1,13 @@
 """Query-only receipts from immutable native cleaner requests and results.
 
 No service construction, migration, worker launch, admission or WB access. The
-same operational read snapshot provides request, dated events and item proof.
+same pinned owner snapshot provides request, dated events and item proof.
 """
 from dataclasses import dataclass
 import json
 from pathlib import Path
 from urllib.parse import quote
+from packages.application.operator_journal_sources import HistoryUnavailable
 
 DOMAIN='cleaner_operations'
 LABEL='Чистка ключей: настройки и задания'
@@ -36,15 +37,29 @@ class CleanerScope:
 
 
 def source(conn,*,selected,scope,db_path):
-    if DOMAIN not in selected or not isinstance(scope,CleanerScope) or not scope.actor or not scope.generation:return None
+    if DOMAIN not in selected or not isinstance(scope,CleanerScope) or not scope.actor:return None
+    if not scope.generation:
+        raise HistoryUnavailable({DOMAIN})
     from packages.application.storage_registry import StoreRegistry
+    from packages.application.search_cluster_cleaner_store import CleanerStore
     from packages.contracts.search_cluster_cleaner import Account
-    if Path(db_path).resolve()!=StoreRegistry(scope.runtime_dir).resolve('operational').resolve() or scope.account!=Account(scope.seller_id,scope.account_scope).key:
+    registry=StoreRegistry(scope.runtime_dir)
+    store = CleanerStore(registry)
+    store._verified_owner_manifest()
+    expected = store.path.resolve()
+    main = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == 'main'), '')
+    if not main or Path(main).resolve() != Path(db_path).resolve():
         raise ValueError('operator_cleaner_source_binding_invalid')
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleaner_requests'").fetchone():return None
+    if Path(db_path).resolve()==registry.resolve('operational').resolve() and expected!=Path(db_path).resolve():
+        return None  # The old copy is frozen migration evidence, never a live receipt.
+    if Path(db_path).resolve()!=expected or scope.account!=Account(scope.seller_id,scope.account_scope).key:
+        raise ValueError('operator_cleaner_source_binding_invalid')
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleaner_requests'").fetchone():
+        raise HistoryUnavailable({DOMAIN})
     # Check the native runtime/account binding before counts, search or details.
     if not conn.execute('SELECT 1 FROM cleaner_settings WHERE account=? AND seller_id=? AND account_scope=? AND generation=?',
-            (scope.account,scope.seller_id,scope.account_scope,scope.generation)).fetchone():return None
+            (scope.account,scope.seller_id,scope.account_scope,scope.generation)).fetchone():
+        raise HistoryUnavailable({DOMAIN})
     return (TABLE,'operation_id','*','account=? AND actor=?',(scope.account,scope.actor),public)
 
 
@@ -165,8 +180,23 @@ def receipt(web,principal,request_id):
     with cleaner.store.read() as conn:
         scope=CleanerScope(cleaner.store.registry.runtime_dir,cleaner.key,cleaner.account.seller_id,
             cleaner.account.account_scope,web.generation,principal.username.strip().casefold())
-        spec=source(conn,selected={DOMAIN},scope=scope,db_path=cleaner.store.registry.resolve('operational'))
+        spec=source(conn,selected={DOMAIN},scope=scope,db_path=cleaner.store.path)
         if not spec:return None
         table,key,columns,where,values,reader=spec
         row=conn.execute(f'SELECT {columns} FROM {table} WHERE request_id=? AND ({where})',(request_id,*values)).fetchone()
         return reader(conn,row) if row else None
+
+
+def separated_items(*,selected,scope,identity=None):
+    """Own read-only connection; never ATTACH the queue to a warehouse transaction."""
+    if DOMAIN not in selected or not isinstance(scope,CleanerScope):return []
+    from packages.application.storage_registry import StoreRegistry
+    from packages.application.search_cluster_cleaner_store import CleanerStore
+    store=CleanerStore(StoreRegistry(scope.runtime_dir))
+    with store.read() as conn:
+        if not store.separated:return []
+        spec=source(conn,selected=selected,scope=scope,db_path=store.path)
+        if not spec:return []
+        table,key,columns,where,values,reader=spec
+        if identity is not None:where+=' AND operation_id=?';values=(*values,identity)
+        return [reader(conn,row) for row in conn.execute(f'SELECT {columns} FROM {table} WHERE {where}',values)]

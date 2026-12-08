@@ -1,0 +1,27 @@
+[Unit]
+Description=WB Core independent keyword cleaner
+After=network.target
+Wants=network.target
+RequiresMountsFor=/opt/wb-core-runtime/state/generations
+ConditionPathIsMountPoint=/opt/wb-core-runtime/state/generations
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wb-core-runtime/app
+EnvironmentFile=/opt/wb-ai/.env
+Environment=REGISTRY_UPLOAD_RUNTIME_DIR=/opt/wb-core-runtime/state
+ExecStart=/usr/bin/python3 /opt/wb-core-runtime/app/apps/search_cluster_cleaner_service.py
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=45s
+CPUQuota=25%
+CPUQuotaPeriodSec=1s
+MemoryMax=512M
+TasksMax=32
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -116,6 +116,8 @@ CONTINUOUS_OBSERVER_SERVICE_UNITS = tuple(
 )
 CONTINUOUS_INFRASTRUCTURE_SERVICE_UNITS = (
     "wb-core-registry-http.service",
+    "wb-core-search-cluster-cleaner.service",
+    "wb-core-feedbacks-complaints-worker.service",
     "wb-core-data-mcp.service",
     "wb-core-supplier-view.service",
 )
@@ -624,6 +626,7 @@ def _lock_summary(runtime_dir: Path) -> dict[str, Any]:
         "web_schedule": _flock_snapshot(runtime_dir / "sheet_vitrina_v1_auto_refresh_schedules.json.lock"),
         "spp_execution": _flock_snapshot(runtime_dir / "sheet_vitrina_v1_prices" / "spp_tests" / "execution.lock"),
         "seller_portal": current_lock_status(runtime_dir),
+        "feedback_complaints_worker": _flock_snapshot(runtime_dir / ".feedbacks-complaints-worker.lock"),
         "finance_backup": _flock_snapshot(
             runtime_dir / ".finance-storage-snapshot-retention.lock"
         ),
@@ -1959,6 +1962,17 @@ def maintenance_status(
         if runtime_schedule_readback is not None
         else _runtime_summary(schedules.read_all())
     )
+    if runtime["feedback_complaints"].get("active_runs"):
+        from packages.application.feedback_complaints_dispatch import ComplaintDispatch
+        # The worker flock and admission lease account for live execution.
+        # Retained durable work is allowed to survive the maintenance window.
+        active = runtime["feedback_complaints"]["active_runs"]
+        reserved = ComplaintDispatch(runtime_dir).retained_job_ids(row["run_id"] for row in active)
+        runtime["feedback_complaints"] = {
+            **runtime["feedback_complaints"],
+            "active_runs": [row for row in active if row["run_id"] not in reserved],
+            "retained_run_ids": sorted(reserved),
+        }
     processes = _writer_processes(proc_root)
     locks = _lock_summary(runtime_dir)
     cron = _cron_entries()

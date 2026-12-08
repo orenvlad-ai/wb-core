@@ -39,7 +39,8 @@ class CleanerWriter:
     def __init__(self,cleaner,source,session,*,generation,preflight_max_age=30,hook=None,registry=None,manual_only=False):
         self.app,self.source,self.session,self.generation=cleaner,source,session,generation
         if source.account!=cleaner.account:raise CleanerError('account_mismatch','Источник другого аккаунта')
-        self.registry=registry or ChangeRegistryRepository(cleaner.store.registry.runtime_dir)
+        from packages.application.search_cluster_cleaner_audit_transport import CleanerRegistryRouter
+        self.registry=registry or CleanerRegistryRouter(cleaner.store)
         self.preflight_max_age=preflight_max_age;self.hook=hook or (lambda stage,op:None);self.manual_only=manual_only
 
     def _guard(self,c,run_id,token):
@@ -326,7 +327,8 @@ class CleanerReadback:
     def __init__(self,cleaner,source,*,generation,registry=None,hook=None):
         self.app,self.source,self.generation=cleaner,source,generation
         if source.account!=cleaner.account:raise CleanerError('account_mismatch','Источник другого аккаунта')
-        self.registry=registry or ChangeRegistryRepository(cleaner.store.registry.runtime_dir)
+        from packages.application.search_cluster_cleaner_audit_transport import CleanerRegistryRouter
+        self.registry=registry or CleanerRegistryRouter(cleaner.store)
         self.hook=hook or (lambda stage,op:None)
 
     def tick(self, *, operation_id=None):
