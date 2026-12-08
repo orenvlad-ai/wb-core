@@ -45,21 +45,49 @@ def _ro(path):
     return conn
 
 
-def backup(runtime, directory):
-    """Full operational snapshot plus the active module (if enabled), manifest last."""
+def _backup_settings_rows(source, path):
+    # Copy the original six column values, including the unmodified JSON text.
+    with closing(sqlite3.connect(":memory:")) as projection:
+        with projection:
+            projection.execute(LEGACY_DDL)
+            projection.executemany(f"INSERT INTO {ui.TABLE}({ui.COLUMNS}) VALUES(?,?,?,?,?,?)",
+                                   ui.record_rows(source))
+        _backup_db(projection, path)
+
+
+def _source_filename(manifest):
+    scope = manifest.get("source_scope", "full_operational")
+    if scope == "full_operational":
+        return "operational.sqlite3"
+    if scope == "personal_settings":
+        return "legacy_settings.sqlite3"
+    raise ui.StoreError("unknown personal UI backup scope")
+
+
+def backup(runtime, directory, *, settings_only=False):
+    """Snapshot the original source and the active module, publishing the manifest last."""
     with ui.lifecycle(runtime, True):
         state = ui.marker(runtime)
+        if state != ui.marker(runtime, ui.WITNESS) or (
+            state is None and any(runtime.runtime_dir.glob("personal_ui.*.sqlite3"))
+        ):
+            raise ui.StoreError("personal UI backup authority is unconfirmed")
         if state and state["phase"] not in {"active", "rolled_back"}:
             raise ui.StoreError("complete the pending transfer before taking a backup")
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         manifest = dict(format=ui.FORMAT, generation=ui.generation(runtime), state=state, files={})
+        if settings_only:
+            manifest["source_scope"] = "personal_settings"
         with ui.source_reader(runtime) as source:
             rows = ui.records(source)
             manifest["source_digest"] = ui.digest(rows)
-            if source is not None:
-                path = directory / "operational.sqlite3"
-                _backup_db(source, path)
+            if settings_only or source is not None:
+                path = directory / _source_filename(manifest)
+                if settings_only:
+                    _backup_settings_rows(source, path)
+                else:
+                    _backup_db(source, path)
                 with closing(_ro(path)) as copy:
                     if ui.records(copy) != rows:
                         raise ui.StoreError("operational backup source mismatch")
@@ -76,7 +104,8 @@ def backup(runtime, directory):
                     manifest["views_digest"] = ui.digest(values)
         ui.atomic_json(directory / "backup.json", manifest)
         ui.fsync_directory(directory.parent)
-        return dict(backup=str(directory), files=list(manifest["files"]), scope="local_backup")
+        return dict(backup=str(directory), files=list(manifest["files"]),
+                    scope="personal_settings" if settings_only else "local_backup")
 
 
 def verify_cutover(runtime, directory):
@@ -87,10 +116,18 @@ def verify_cutover(runtime, directory):
     saved = json.loads(manifest_path.read_text())
     if saved["format"] != ui.FORMAT or (saved["state"] and saved["state"]["phase"] != "rolled_back"):
         raise ui.StoreError("cutover verification requires a backup from before migration")
-    if set(saved["files"]) == {"operational.sqlite3"}:
-        with closing(_ro(directory / "operational.sqlite3")) as archived:
+    source_name = _source_filename(saved)
+    exact_rows = None
+    if set(saved["files"]) == {source_name}:
+        path = directory / source_name
+        scoped = saved.get("source_scope") == "personal_settings"
+        if scoped and _checksum(path) != saved["files"][source_name]:
+            raise ui.StoreError("backup checksum mismatch")
+        with closing(_ro(path)) as archived:
             expected = ui.records(archived)
-    elif not saved["files"]:
+            if scoped:
+                exact_rows = [tuple(row) for row in ui.record_rows(archived)]
+    elif not saved["files"] and source_name == "operational.sqlite3":
         expected = []
     else:
         raise ui.StoreError("unexpected files in pre-cutover backup")
@@ -107,6 +144,8 @@ def verify_cutover(runtime, directory):
         with ui.source_reader(runtime) as source, ui.open_module(runtime, state) as module:
             module.execute("PRAGMA query_only=ON")
             live = ui.records(source)
+            if exact_rows is not None and [tuple(row) for row in ui.record_rows(source)] != exact_rows:
+                raise ui.StoreError("legacy settings changed since the pre-cutover backup")
             if live != expected or ui.current_records(module, live) != expected:
                 raise ui.StoreError("settings changed since the pre-cutover backup")
     return dict(status="verified", generation=state["generation"], module_id=state["id"],
@@ -121,8 +160,11 @@ def restore(runtime, directory):
     state = saved["state"]
     if not state or state["phase"] != "active" or saved["format"] != ui.FORMAT:
         raise ui.StoreError("restore requires a verified post-cutover backup")
-    if set(saved["files"]) - {"personal_ui.sqlite3", "operational.sqlite3"}:
+    source_name = _source_filename(saved)
+    if set(saved["files"]) - {"personal_ui.sqlite3", source_name}:
         raise ui.StoreError("unexpected backup file")
+    if saved.get("source_scope") == "personal_settings" and source_name not in saved["files"]:
+        raise ui.StoreError("missing archived personal settings")
     for filename, checksum in saved["files"].items():
         if _checksum(directory / filename) != checksum:
             raise ui.StoreError("backup checksum mismatch")
@@ -146,8 +188,8 @@ def restore(runtime, directory):
         with ui.source_reader(runtime) as conn:
             rows = ui.records(conn)
         backup_rows = []
-        if "operational.sqlite3" in saved["files"]:
-            with closing(_ro(directory / "operational.sqlite3")) as old_source:
+        if source_name in saved["files"]:
+            with closing(_ro(directory / source_name)) as old_source:
                 backup_rows = ui.records(old_source)
         if ui.digest(backup_rows) != saved["source_digest"]:
             raise ui.StoreError("backup operational settings mismatch")

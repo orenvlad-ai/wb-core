@@ -91,7 +91,7 @@ def source_reader(runtime):
         raise StoreError("operational generation changed during read")
 
 
-def records(conn, key=None, user=None):
+def record_rows(conn, key=None, user=None):
     if conn is None or not conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)
     ).fetchone():
@@ -102,7 +102,11 @@ def records(conn, key=None, user=None):
     if user is not None:
         sql += " AND user_key=?"
         args = (*args, user)
-    return [_record(row) for row in conn.execute(sql + " ORDER BY user_key,config_key", args)]
+    return conn.execute(sql + " ORDER BY user_key,config_key", args)
+
+
+def records(conn, key=None, user=None):
+    return [_record(row) for row in record_rows(conn, key, user)]
 
 
 def domain_record(runtime, user, key):

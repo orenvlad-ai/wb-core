@@ -1,5 +1,6 @@
 """Transfer, fault boundaries and latest-value rollback on independent local files."""
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -96,6 +97,81 @@ class Transfer(unittest.TestCase):
         self.save(4)
         with self.assertRaisesRegex(ui.StoreError, "settings changed"):
             transfer.verify_cutover(self.runtime, archive)
+
+    def test_settings_only_copies_exact_rows_and_recovers_latest_module(self):
+        raw = '{ "forecast" : {"period":3}, "table":{"filter":"z","extension":[1,2]} }'
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f"UPDATE {ui.TABLE} SET payload_json=? WHERE config_key='sku_management'", (raw,))
+            conn.execute("CREATE TABLE unrelated_business_data(payload BLOB)")
+            conn.execute("INSERT INTO unrelated_business_data VALUES(zeroblob(2097152))")
+        before = self.root / "before"
+        transfer.backup(self.runtime, before, settings_only=True)
+        legacy = before / "legacy_settings.sqlite3"
+        self.assertLess(legacy.stat().st_size, self.runtime.db_path.stat().st_size // 10)
+        self.assertFalse((before / "operational.sqlite3").exists())
+        with closing(sqlite3.connect(legacy)) as conn:
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall(), [(ui.TABLE,)])
+            self.assertEqual(conn.execute(f"SELECT count(*) FROM {ui.TABLE}").fetchone(), (4,))
+            self.assertEqual(conn.execute(f"SELECT payload_json FROM {ui.TABLE} WHERE config_key='sku_management'").fetchone(), (raw,))
+        active = self.activate()
+        self.assertEqual(transfer.verify_cutover(self.runtime, before)["records"], 4)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f"UPDATE {ui.TABLE} SET payload_json=? WHERE config_key='sku_management'", (raw + " ",))
+        with self.assertRaisesRegex(ui.StoreError, "legacy settings changed"):
+            transfer.verify_cutover(self.runtime, before)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f"UPDATE {ui.TABLE} SET payload_json=? WHERE config_key='sku_management'", (raw,))
+        self.save(4)
+        after = self.root / "after"
+        transfer.backup(self.runtime, after, settings_only=True)
+        paths = {p.name for p in after.iterdir()}
+        self.assertEqual(paths, {"legacy_settings.sqlite3", "personal_ui.sqlite3", "backup.json"})
+        ui.db_path(self.runtime, active).rename(self.root / "quarantined")
+        self.assertEqual(transfer.restore(self.runtime, after)["status"], "restored")
+        self.assertEqual(self.load()["revision"], 5)
+        self.assertEqual(transfer.rollback(self.runtime)["status"], "rolled_back")
+        self.assertEqual(ui.domain_record(self.runtime, "a", ui.METRICS)["revision"], 5)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT length(payload) FROM unrelated_business_data").fetchone(), (2097152,))
+
+    def test_settings_only_empty_archive_and_damaged_manifest(self):
+        runtime = RegistryUploadDbBackedRuntime(self.root / "empty")
+        runtime.runtime_dir.mkdir()
+        archive = self.root / "empty-backup"
+        transfer.backup(runtime, archive, settings_only=True)
+        with ui.lifecycle(runtime, True):
+            ui.activate(runtime, explicit=True)
+        self.assertEqual(transfer.verify_cutover(runtime, archive)["records"], 0)
+        manifest = archive / "backup.json"
+        saved = json.loads(manifest.read_text())
+        saved["files"]["legacy_settings.sqlite3"] = "0" * 64
+        manifest.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ui.StoreError, "checksum"):
+            transfer.verify_cutover(runtime, archive)
+        saved["files"] = {}
+        manifest.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ui.StoreError, "unexpected files"):
+            transfer.verify_cutover(runtime, archive)
+
+    def test_backup_requires_consistent_authority_before_creating_archive(self):
+        active = self.activate()
+        self.assertEqual(self.save(4)["revision"], 5)
+        pointer = self.root / ui.MARKER
+        witness = self.root / ui.WITNESS
+        pointer.unlink()
+        target = self.root / "ambiguous-backup"
+        def check():
+            for scoped in (True, False):
+                with self.assertRaisesRegex(ui.StoreError, "authority is unconfirmed"):
+                    transfer.backup(self.runtime, target, settings_only=scoped)
+                self.assertFalse(target.exists())
+        check()
+        ui.atomic_json(pointer, active)
+        ui.atomic_json(witness, dict(active, phase="rolling_back"))
+        check()
+        pointer.unlink()
+        witness.unlink()
+        check()
 
     def test_future_mixed_format_refused_before_pointer(self):
         with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
