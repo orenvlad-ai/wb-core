@@ -301,6 +301,59 @@ class AuthorityChecks(unittest.TestCase):
                 result = rollback(f.store, f.guard, evidence='resume rollback')
                 self.assertEqual(result['transition_id'], pending['transition_id'])
 
+    def test_cutover_rejects_stale_frozen_shadow_and_recovers_queued_run(self):
+        from apps.search_cluster_cleaner_rollback_source_smoke import copy_db
+        for kind, boundary, expected_error in (
+            ('cutover', 'after_done', 'shadow_stale'),
+            ('localize', 'after_freeze', 'transition_identity_conflict'),
+        ):
+            with self.subTest(kind=kind), fixture() as f:
+                self.run_once(f)
+                old = shadow_import(f.store, f.guard, evidence='before queued request')
+                pending_run = f.start()
+                runs = f.rows('cleaner_runs')
+                operations = f.rows('cleaner_write_operations')
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(len(operations), 1)
+                self.assertIn(pending_run, [run['run_id'] for run in runs])
+                current = shadow_import(f.store, f.guard, evidence='including queued request')
+                self.assertNotEqual(old['digest'], current['digest'])
+
+                def crash(stage, transition):
+                    if stage == boundary and transition['kind'] == kind:
+                        raise Crash()
+
+                with self.assertRaises(Crash):
+                    cutover(f.store, f.guard, evidence='switch', expected_shadow_digest=current['digest'], hook=crash)
+                marker = f.store.registry.runtime_dir / 'cleaner_storage_transition.json'
+                journal = f.guard.directory / 'cleaner-storage-transition.json'
+                before = marker.read_bytes(), journal.read_bytes(), f.guard._load()
+                good = f.root / 'accepted.sqlite3'
+                copy_db(f.store.path, good)
+                copy_db(f.store.registry.runtime_dir / old['path'], f.store.path)
+                with self.assertRaises(CleanerError) as rejected:
+                    cutover(f.store, f.guard, evidence='retry', expected_shadow_digest=current['digest'])
+                self.assertEqual(rejected.exception.code, expected_error)
+                self.assertEqual((marker.read_bytes(), journal.read_bytes(), f.guard._load()), before)
+                self.assertEqual(len(f.fake.writes), 1)
+                copy_db(good, f.store.path)
+                result = cutover(f.store, f.guard, evidence='resume', expected_shadow_digest=current['digest'])
+                self.assertEqual(result['audit_mode'], 'local')
+                self.assertCountEqual(f.rows('cleaner_runs'), runs)
+                self.assertEqual(f.rows('cleaner_write_operations'), operations)
+                self.assertEqual(len(f.fake.writes), 1)
+
+    def test_localize_keeps_runs_accepted_by_unfrozen_transport(self):
+        with fixture() as f:
+            receipt = shadow_import(f.store, f.guard, evidence='synthetic')
+            cutover(f.store, f.guard, evidence='transport', expected_shadow_digest=receipt['digest'],
+                    audit_mode='legacy_transport')
+            f.guard.activate(account=f.account, generation='g1', evidence='synthetic activation')
+            run_id = f.start()
+            result = cutover(f.store, f.guard, evidence='upgrade', expected_shadow_digest=receipt['digest'])
+            self.assertEqual(result['audit_mode'], 'local')
+            self.assertEqual([row['run_id'] for row in f.rows('cleaner_runs')], [run_id])
+
     def test_manual_stage_entry_uses_local_business_generation(self):
         from apps.search_cluster_cleaner_stage_e import _config
         with fixture() as f:

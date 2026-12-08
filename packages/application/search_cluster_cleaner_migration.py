@@ -342,12 +342,18 @@ def _freeze(store, guard, value, hook, *, completed_cutover=None):
     marker, journal = _transition_paths(store, guard)
     if marker.exists():
         old = json.loads(marker.read_text())
-        if old.get("pending") and not (_marker_matches(old, value) or _marker_matches(old, completed_cutover)):
-            raise CleanerError(
-                "transition_identity_conflict",
-                "Незавершённое переключение имеет другой ID",
-                409,
-            )
+        if old.get("pending") and not _marker_matches(old, value):
+            if not _marker_matches(old, completed_cutover):
+                raise CleanerError(
+                    "transition_identity_conflict",
+                    "Незавершённое переключение имеет другой ID",
+                    409,
+                )
+            # No business write was permitted after this receipt. A restored
+            # copy at the same path may still have every dispatch seal but
+            # lack a queued run that had not yet reached dispatch.
+            if value["digest"] != completed_cutover["result"]["digest"]:
+                raise CleanerError("shadow_stale", "Состав замороженной копии изменился", 409)
     value.setdefault('previous_manifest', json.loads(store.manifest_path.read_text()) if store.manifest_path.exists() else None)
     _save(marker, dict(pending=True, kind=value["kind"], transition_id=value["id"],
                        admission_dir=str(guard.directory), previous_manifest=value['previous_manifest']))
