@@ -867,6 +867,8 @@ def preview(runtime_dir, *, operation_id, window_id, expected_sha, app_dir, targ
         plan['target_kind'] = target_kind
     _observe(runtime, plan, systemd, activity_reader, proc_root)
     plan['fingerprint'] = pause.fingerprint(plan)
+    from packages.application import business_data_held_formula as held_formula
+    held_formula.verify_cancelled_preview(runtime, plan, app, directory)
     return plan
 
 

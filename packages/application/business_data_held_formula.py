@@ -88,13 +88,20 @@ def completed_owner(runtime, owner, app_dir, unit_directory):
     return owner
 
 
+def verify_cancelled_preview(runtime, plan, app_dir, unit_directory):
+    owner = deploy.load(runtime)
+    if owner and owner['phase'] == 'cancelled':
+        if _bound_plan(runtime, owner, app_dir, unit_directory) != plan:
+            raise RuntimeError('formula resume cancelled predecessor live proof differs')
+
+
 def unchanged(runtime, state, current, *, app_dir, systemd, activity_reader,
               unit_directory=Path('/etc/systemd/system'), proc_root=Path('/proc'), deploy_claim=False):
     """Return an exact plan only for canonical formula drift; never resume."""
     runtime = Path(runtime).resolve()
     owner = deploy.load(runtime) if deploy_claim else None
     retained = (read_claim(runtime, owner['operation_id'])
-                if deploy_claim and owner and owner['phase'] == 'prepared' else None)
+                if deploy_claim and owner and owner['phase'] in {'prepared', 'cancelled'} else None)
     if not retained or retained.get('operation_id') != owner['operation_id']:
         try:
             pause._unchanged(state, current)
