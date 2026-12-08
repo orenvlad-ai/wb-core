@@ -28,6 +28,7 @@ APP = Path('/opt/wb-core-runtime/app')
 RUNTIME = Path('/opt/wb-core-runtime/state')
 HISTORY_CONTRACT = Path('artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json')
 RECORD = '.business-data-cycle-dispatch.json'
+OCCUPIED_TICK = '.business-data-cycle-occupied-tick.json'
 LOCK = '.business-data-cycle-dispatch.lock'
 MAXIMUM = 16384
 TERMINAL = {'complete', 'degraded', 'failed', 'interrupted'}
@@ -238,7 +239,9 @@ def _prepare(runtime, now):
     if prior is None:
         from packages.application.wb_buyer_cycle_stage import load_policy
         if load_policy(runtime)['mode'] == 'cycle':
-            previous = store.scheduled_cycle_at_boundary(slot)
+            observed = profile.read_private(Path(runtime) / OCCUPIED_TICK, optional=True) or {}
+            previous = (observed['cycle_id'] if observed.get('slot_utc') == slot
+                        else store.scheduled_cycle_at_boundary(slot))
             if previous:
                 return {'status': 'wait_next_slot', 'accepted': False, 'source_effects_started': False,
                         'reason': 'previous_cycle_occupied_tick', 'slot_utc': slot, 'blocking_cycle_id': previous}
@@ -293,6 +296,18 @@ def readback_fenced(entrypoint, dispatch_id):
     runtime = Path(entrypoint.runtime.runtime_dir).resolve()
     value = _decode(dispatch_id)
     from packages.application.business_data_heavy_admission import LOCK_FILENAME, _private_descriptor
+    def observe():
+        # Take the server clock before reading liveness. The receipt then proves
+        # that the earlier worker occupied this tick even if it dies immediately.
+        tick = latest_slot(entrypoint.now_factory())
+        result = readback(runtime, dispatch_id)
+        receipt = result.get('receipt') or {}
+        if (result['accepted'] is True and result['status'] in {'accepted', 'running'}
+                and receipt.get('trigger_kind') == 'scheduled' and receipt['slot_utc'] < tick
+                and datetime.fromisoformat(receipt['started_at']) <= datetime.fromisoformat(tick)):
+            result['occupied_slot_utc'] = tick
+        return result
+
     with entrypoint.operator_jobs._lock:
         fd = None
         try:
@@ -301,13 +316,13 @@ def readback_fenced(entrypoint, dispatch_id):
             except (OSError, RuntimeError):
                 # Missing is not never-created: a locked inode may have been
                 # removed/replaced. Read exact ACK if present; absence is unknown.
-                return readback(runtime, dispatch_id)
+                return observe()
             if fd is not None:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return readback(runtime, dispatch_id)  # absent remains unknown
-            result = readback(runtime, dispatch_id)
+                    return observe()  # absent remains unknown
+            result = observe()
             if result['accepted'] is None and not _still_current(entrypoint, value):
                 # Recheck after all bounded metadata reads, while EX still held.
                 # A replacement pathname must never inherit old-inode authority.
@@ -484,6 +499,14 @@ def manual_status(runtime, request_id):
     return _request('GET', manual_request_id=request_id)
 
 
+def _remember_occupied_tick(runtime, slot_utc, cycle_id):
+    from packages.application.business_data_write_barrier import _atomic_write_private_json
+    proof = {'slot_utc': slot_utc, 'cycle_id': cycle_id}
+    path = runtime / OCCUPIED_TICK
+    if profile.read_private(path, optional=True) != proof:
+        _atomic_write_private_json(path, proof)
+
+
 def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_of_date=None):
     """Fixed launcher; a maintenance wakeup may bind its one exact debt slot."""
     runtime = Path(runtime).resolve()
@@ -521,6 +544,10 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
                 terminal = (result.get('accepted') is True and result.get('status') in TERMINAL) or (
                     result.get('accepted') is False and result.get('status') == 'expired_not_accepted')
                 phase = 'terminal' if terminal else ('accepted' if result.get('accepted') is True else 'uncertain')
+                if manual_request_id is None and result.get('occupied_slot_utc'):
+                    from packages.application.wb_buyer_cycle_stage import load_policy
+                    if load_policy(runtime)['mode'] == 'cycle':
+                        _remember_occupied_tick(runtime, result['occupied_slot_utc'], result['receipt']['cycle_id'])
                 record = dict(record, phase=phase, last_status=result.get('status', 'unknown'))
                 _write_record(runtime, record)
                 if not terminal:
@@ -541,6 +568,8 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
                         or value.get('recovery_as_of_date') != recovery_as_of_date):
                     raise RuntimeError('manual preparation differs from requested operation')
             if prepared.get('status') != 'prepared':
+                if manual_request_id is None and prepared.get('reason') == 'previous_cycle_occupied_tick':
+                    _remember_occupied_tick(runtime, prepared['slot_utc'], prepared['blocking_cycle_id'])
                 return prepared
             identity = prepared['dispatch_id']
             value = _decode(identity)

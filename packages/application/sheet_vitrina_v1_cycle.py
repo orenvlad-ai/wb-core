@@ -690,14 +690,15 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         if buyer is None:
             return proof
         warnings = proof.warnings
+        pending_count = (len(buyer['pending_nm_ids']) if 'pending_nm_ids' in buyer
+                         and buyer.get('eligible_roster_known', True) else None)
         if buyer['status'] in {'partial', 'unavailable'}:
             warnings += ({'source_key': 'wb_buyer_authenticated', 'policy': buyer['reason'],
-                          'date': receipt['business_date'], 'pending_count': (len(buyer['pending_nm_ids'])
-                          if 'pending_nm_ids' in buyer else None)},)
+                          'date': receipt['business_date'], 'pending_count': pending_count},)
         # Detailed debt is in the source-owned queue. Keep the cycle receipt bounded.
         return StageProof({**proof.versions, 'buyer_slot_status': buyer['status'],
             'buyer_slot_result_digest': digest(canonical(buyer)),
-            'buyer_slot_pending_count': str(len(buyer['pending_nm_ids'])) if 'pending_nm_ids' in buyer else 'unknown'}, warnings)
+            'buyer_slot_pending_count': str(pending_count) if pending_count is not None else 'unknown'}, warnings)
     def finance_sources():
         nonlocal finance
         proof = entrypoint._cycle_finance_sources()

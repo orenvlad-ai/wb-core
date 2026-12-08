@@ -132,12 +132,37 @@ class StageSmoke(unittest.TestCase):
         with patch.object(chrome, 'read_cycle_context', side_effect=SystemExit('interrupted during setup')), \
              self.assertRaises(SystemExit):
             self.run_stage(slot_utc=slot, publication_cutoff=None, profile_reference=None)
+        interrupted = stage.queue_readback(self.runtime, now=self.clock.now)['slots'][0]
+        self.assertTrue(interrupted['eligible_roster_known'])
+        self.assertEqual(set(interrupted['pending_nm_ids']), {1, 2, 3})
+        self.assertEqual(stage.stamp(interrupted['expires_at']), stage.stamp(slot)+timedelta(seconds=2400))
         self.clock.advance(2399)
-        resumed = self.run_stage(slot_utc=slot, publication_cutoff=None)
+        resumed = self.run_stage(slot_utc=slot, publication_cutoff=None, requested_nm_ids=[1, 99])
         self.assertEqual(resumed['status'], 'complete')
+        self.assertEqual(set(resumed['expected_nm_ids']), {1, 2, 3})
         self.assertEqual(resumed['budget_seconds'], 1)
         self.assertEqual(resumed['started_at'], slot)
         self.assertEqual(stage.stamp(resumed['measurement_deadline']), stage.stamp(slot)+timedelta(seconds=2400))
+
+    def test_expiry_during_seller_closes_batch_without_buyer_attempt(self):
+        for at, reason in ((self.clock.now(), 'budget_exhausted'),
+                           (self.clock.now().replace(hour=18, minute=59, second=59), 'business_day_changed')):
+            with self.subTest(at=at):
+                self.clock.value = at
+                with patch.object(chrome, 'read_cycle_seller') as seller:
+                    def delayed_seller(ids, *, budget_seconds, **kwargs):
+                        self.assertEqual(budget_seconds, 5 if reason == 'budget_exhausted' else 1)
+                        self.clock.advance(budget_seconds)
+                        return {'goods': {}, 'received_at': self.clock.now().isoformat()}
+                    seller.side_effect = delayed_seller
+                    result = self.run_stage(publication_cutoff=None, seller_source=None)
+                self.assertEqual(result['reason'], reason)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(set(result['pending_nm_ids']), {1, 2, 3})
+                self.assertTrue(all(not item['attempted_at'] for item in result['item_states']))
+                self.assertEqual(result['closed_unfinished_run_ids'], result['run_ids'])
+                with stage.connect(self.runtime) as con:
+                    self.assertFalse(con.execute("SELECT 1 FROM wb_buyer_authenticated_runs WHERE status='running'").fetchone())
     def test_partial_next_slot_prioritizes_tail(self):
         def one_batch(ids, **kwargs):
             rows = self.read(ids)
@@ -401,7 +426,7 @@ class StageSmoke(unittest.TestCase):
         foreign = ('legacy-still-running', f"buyer-cycle-{old['slot_key']}-999")
         for name in foreign:
             begin_run(self.runtime,run_id=name,requested_nm_ids=[1,2,3],started_at=self.clock.now().isoformat())
-        self.clock.advance(3*3600-.001)
+        self.clock.advance(5-.001)
         just_before = stage.queue_readback(self.runtime,now=self.clock.now)['slots'][0]
         self.assertEqual(just_before['status'], 'collecting')
         self.clock.advance(.001)
@@ -411,6 +436,7 @@ class StageSmoke(unittest.TestCase):
         self.assertTrue(on_boundary['administrative_closure_pending'])
         with stage.connect(self.runtime) as con:
             self.assertEqual(con.execute('SELECT status FROM wb_buyer_cycle_slots WHERE slot_key=?',(old['slot_key'],)).fetchone()[0], 'collecting')
+        self.clock.advance(3*3600-5)
         detected = self.clock.now().isoformat()
         result = self.run_stage()
         self.assertEqual(result['status'], 'complete')

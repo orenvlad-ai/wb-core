@@ -23,7 +23,7 @@ from packages.application import business_data_schedule_profile as schedule
 from packages.application.wb_buyer_authenticated_observations import (
     ensure_schema, classify_observation, load_active_requested_nm_ids,
 )
-from packages.business_time import business_date_from_timestamp
+from packages.business_time import business_date_from_timestamp, to_business_datetime
 
 POLICY = '.wb-buyer-cycle-policy.json'
 DEFAULT_BUDGET_SECONDS = 2400.0
@@ -250,8 +250,31 @@ def _slot_expiry(slot):
     from packages.application.business_data_cycle_dispatch import latest_slot
     boundary = stamp(latest_slot(stamp(slot['slot_utc']))) + timedelta(hours=3)
     if slot['measurement_deadline']:
-        boundary = max(boundary, stamp(slot['measurement_deadline']))
+        return stamp(slot['measurement_deadline'])
     return min(stamp(slot['cutoff']), boundary)
+
+
+def _close_accepted_batches(con, slot, instant, reason):
+    """Close unfinished runs proven to belong to this slot's accepted batches."""
+    batches = con.execute("""SELECT b.*,r.business_date AS run_date,r.started_at AS run_started,
+        r.requested_nm_ids_json AS run_roster,r.status AS run_status
+        FROM wb_buyer_cycle_batches b JOIN wb_buyer_authenticated_runs r USING(run_id)
+        WHERE b.slot_key=?""", (slot['slot_key'],)).fetchall()
+    closed = []
+    for batch in batches:
+        expected_id = f"buyer-cycle-{slot['slot_key']}-{batch['batch_number']}"
+        roster = json.loads(batch['requested_nm_ids_json'])
+        proven = (batch['run_id'] == expected_id and batch['business_date'] == batch['run_date'] == slot['business_date']
+                  and batch['started_at'] == batch['run_started']
+                  and batch['requested_nm_ids_json'] == batch['run_roster']
+                  and set(json.loads(batch['batch_nm_ids_json'])) <= set(roster))
+        if batch['run_status'] == 'running' and proven:
+            con.execute("UPDATE wb_buyer_authenticated_runs SET status='partial',finished_at=? WHERE run_id=? AND status='running'",
+                        (instant.isoformat(), batch['run_id']))
+            con.execute("UPDATE wb_buyer_cycle_batches SET reconciled_at=?,reason=? WHERE run_id=?",
+                        (instant.isoformat(), reason, batch['run_id']))
+            closed.append(batch['run_id'])
+    return batches, closed
 
 
 def _reconcile_expired_slots(runtime, *, active_slot_utc, detected_at):
@@ -269,24 +292,7 @@ def _reconcile_expired_slots(runtime, *, active_slot_utc, detected_at):
         for slot in slots:
             if stamp(slot['slot_utc']) >= active or _slot_expiry(slot) > instant:
                 continue
-            batches = con.execute("""SELECT b.*,r.business_date AS run_date,r.started_at AS run_started,
-                r.requested_nm_ids_json AS run_roster,r.status AS run_status
-                FROM wb_buyer_cycle_batches b JOIN wb_buyer_authenticated_runs r USING(run_id)
-                WHERE b.slot_key=?""", (slot['slot_key'],)).fetchall()
-            closed = []
-            for batch in batches:
-                expected_id = f"buyer-cycle-{slot['slot_key']}-{batch['batch_number']}"
-                roster = json.loads(batch['requested_nm_ids_json'])
-                proven = (batch['run_id'] == expected_id and batch['business_date'] == batch['run_date'] == slot['business_date']
-                          and batch['started_at'] == batch['run_started']
-                          and batch['requested_nm_ids_json'] == batch['run_roster']
-                          and set(json.loads(batch['batch_nm_ids_json'])) <= set(roster))
-                if batch['run_status'] == 'running' and proven:
-                    con.execute("UPDATE wb_buyer_authenticated_runs SET status='partial',finished_at=? WHERE run_id=? AND status='running'",
-                                (instant.isoformat(), batch['run_id']))
-                    con.execute("UPDATE wb_buyer_cycle_batches SET reconciled_at=?,reason='cycle_slot_expired' WHERE run_id=?",
-                                (instant.isoformat(), batch['run_id']))
-                    closed.append(batch['run_id'])
+            batches, closed = _close_accepted_batches(con, slot, instant, 'cycle_slot_expired')
             jobs = [dict(r) for r in con.execute('SELECT * FROM wb_buyer_cycle_queue WHERE slot_key=? ORDER BY priority DESC,position,nm_id', (slot['slot_key'],))]
             pending = [r['nm_id'] for r in jobs if r['state'] == 'pending']
             from packages.application.business_data_cycle_dispatch import latest_slot
@@ -295,7 +301,7 @@ def _reconcile_expired_slots(runtime, *, active_slot_utc, detected_at):
                 interruption_detected_at=instant.isoformat(),actual_finished_at_unknown=True,
                 reconciled_by_cycle_slot=active_slot_utc,closed_unfinished_run_ids=closed,
                 slot_key=slot['slot_key'],cycle_id=slot['cycle_id'],slot_utc=slot['slot_utc'],business_date=slot['business_date'],
-                expected_nm_ids=[r['nm_id'] for r in jobs],pending_nm_ids=pending,
+                eligible_roster_known=bool(jobs),expected_nm_ids=[r['nm_id'] for r in jobs],pending_nm_ids=pending,
                 observed_nm_ids=[r['nm_id'] for r in jobs if r['state']=='observed'],
                 unavailable_nm_ids=[r['nm_id'] for r in jobs if r['state']=='unavailable'],
                 run_ids=sorted({r['run_id'] for r in jobs if r['run_id']}|{r['run_id'] for r in batches}),
@@ -304,7 +310,7 @@ def _reconcile_expired_slots(runtime, *, active_slot_utc, detected_at):
                 original_next_retry_at=retry_at.isoformat() if pending else '',next_retry_at='',
                 next_retry=('historical_diagnostic_only' if business_date_from_timestamp(instant.isoformat()) != slot['business_date']
                             else 'carried_to_accepted_cycle') if pending else '',
-                historical_debt=bool(pending and business_date_from_timestamp(instant.isoformat()) != slot['business_date']),
+                historical_debt=bool(pending and business_date_from_timestamp(instant.isoformat()) != slot['business_date']) if jobs else None,
                 item_states=[dict(nm_id=r['nm_id'],state=r['state'],reason=r['reason'],discount_reason=r['discount_reason'],
                                   attempted_at=r['actual_attempt_at'],last_observation_at=r['last_observation_at'],
                                   origin_slot=r['origin_slot'],run_id=r['run_id']) for r in jobs])
@@ -333,13 +339,14 @@ def queue_readback(runtime, *, now=utc_now):
                     if name in result:
                         slot[name] = result[name]
             slot['pending_nm_ids'] = [row[0] for row in con.execute("SELECT nm_id FROM wb_buyer_cycle_queue WHERE slot_key=? AND state='pending' ORDER BY priority DESC,position", (slot['slot_key'],))]
+            slot['eligible_roster_known'] = bool(con.execute('SELECT 1 FROM wb_buyer_cycle_queue WHERE slot_key=? LIMIT 1', (slot['slot_key'],)).fetchone())
             slot['stored_status'] = slot['status']
             slot['expires_at'] = _slot_expiry(slot).isoformat()
             if slot['status'] == 'collecting' and _slot_expiry(slot) <= observed_at:
                 slot.update(status='partial',reason='cycle_slot_expired',interrupted=True,
                             readback_observed_at=observed_at.isoformat(),administrative_closure_pending=True,
                             actual_finished_at_unknown=True,interruption_detected_at='',
-                            historical_debt=bool(slot['pending_nm_ids'] and business_date_from_timestamp(observed_at.isoformat()) != slot['business_date']))
+                            historical_debt=bool(slot['pending_nm_ids'] and business_date_from_timestamp(observed_at.isoformat()) != slot['business_date']) if slot['eligible_roster_known'] else None)
         notices = [dict(row) for row in con.execute('SELECT context_key,reason,notification_count,confirmed_at FROM wb_buyer_cycle_sessions WHERE paused=1')]
         return {'slots': slots, 'human_attention': notices}
 
@@ -419,6 +426,11 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
         prior = con.execute('SELECT * FROM wb_buyer_cycle_slots WHERE slot_key=?', (slot_key,)).fetchone()
         if prior is not None and prior['status'] != 'collecting':
             return json.loads(prior['result_json'])
+        if prior is not None:
+            saved = con.execute('SELECT nm_id,priority FROM wb_buyer_cycle_queue WHERE slot_key=?', (slot_key,)).fetchall()
+            if saved:
+                requested_nm_ids = [row['nm_id'] for row in saved]
+                priority_nm_ids = [row['nm_id'] for row in saved if row['priority']]
     original_started = stamp(prior['started_at']) if prior else started
     reserve = timedelta(seconds=policy['reserve_seconds'])
     requested_deadline = original_started + timedelta(seconds=policy['budget_seconds'])
@@ -429,8 +441,18 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
         cutoff = stamp(publication_cutoff)
     measurement_deadline = (stamp(prior['measurement_deadline']) if prior and prior['measurement_deadline']
                             else min(requested_deadline, cutoff - reserve))
-    # EX serializes the slot. Commit its window before even the browser context
-    # probe so a crash there cannot buy a new measurement window on restart.
+    next_day = to_business_datetime(original_started).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    measurement_deadline = min(measurement_deadline, stamp(next_day))
+    roster = sorted(set(requested_nm_ids if requested_nm_ids is not None else load_active_requested_nm_ids(runtime)))
+    if len(roster) > 1000 or any(type(nm) is not int or not 0 < nm < 10**12 for nm in roster):
+        raise ValueError('invalid buyer stage roster')
+    if priority_nm_ids is None:
+        from packages.application.wb_buyer_cycle_priority import load_priority
+        priorities = load_priority(runtime, business_date, started, roster)
+    else:
+        priorities = {'priority_nm_ids': priority_nm_ids, 'by_nm_id': {}, 'mode': 'shadow'}
+    priority = set(priorities['priority_nm_ids']) & set(roster)
+    # Commit the window and expected queue together before any external probe.
     with connect(runtime, True) as con:
         if prior is None:
             con.execute("""INSERT INTO wb_buyer_cycle_slots(slot_key,cycle_id,slot_utc,business_date,
@@ -442,44 +464,6 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
         elif not prior['measurement_deadline']:
             con.execute('UPDATE wb_buyer_cycle_slots SET measurement_deadline=? WHERE slot_key=?',
                         (measurement_deadline.isoformat(), slot_key))
-    budget = max(0.0, (measurement_deadline - max(started, original_started)).total_seconds())
-    deadline = entered_monotonic + budget
-
-    def remaining():
-        return max(0.0, min(deadline - monotonic(), (measurement_deadline - stamp(now())).total_seconds()))
-
-    from apps import wb_buyer_chrome_price as chrome
-    from apps.wb_buyer_authenticated_collect import _sanitize_seller_goods
-    if profile_reference is None or auth_run_reference is None:
-        context_budget = min(5.0, remaining())
-        if prior and context_budget == 0:
-            context = {'profile_reference': prior['profile_reference'], 'auth_run_reference': prior['auth_reference']}
-        else:
-            context = chrome.read_cycle_context(runtime_dir=root, budget_seconds=context_budget)
-        profile_reference = context['profile_reference'] if profile_reference is None else profile_reference
-        auth_run_reference = context['auth_run_reference'] if auth_run_reference is None else auth_run_reference
-    context_key = json.dumps([auth_run_reference, profile_reference])
-    roster = sorted(set(requested_nm_ids if requested_nm_ids is not None else load_active_requested_nm_ids(runtime)))
-    if len(roster) > 1000 or any(type(nm) is not int or not 0 < nm < 10**12 for nm in roster):
-        raise ValueError('invalid buyer stage roster')
-    if priority_nm_ids is None:
-        from packages.application.wb_buyer_cycle_priority import load_priority
-        priorities = load_priority(runtime, business_date, started, roster)
-    else:
-        priorities = {'priority_nm_ids': priority_nm_ids, 'by_nm_id': {}, 'mode': 'shadow'}
-    priority = set(priorities['priority_nm_ids']) & set(roster)
-    with connect(runtime, True) as con:
-        if prior is None:
-            con.execute('UPDATE wb_buyer_cycle_slots SET auth_reference=?,profile_reference=? WHERE slot_key=?',
-                        (auth_run_reference, profile_reference, slot_key))
-        elif (prior['auth_reference'], prior['profile_reference']) != (auth_run_reference, profile_reference):
-            # Old observations remain immutable. Only outstanding progress for
-            # this still-open slot is invalidated; elapsed budget is retained.
-            con.execute("""UPDATE wb_buyer_cycle_queue SET state='pending',reason='context_changed',
-                attempts=0,run_id='',last_attempt_at='',actual_attempt_at='',last_observation_at='',discount_reason=''
-                WHERE slot_key=?""", (slot_key,))
-            con.execute('UPDATE wb_buyer_cycle_slots SET auth_reference=?,profile_reference=?,next_batch=next_batch+1 WHERE slot_key=?',
-                        (auth_run_reference, profile_reference, slot_key))
         # Observation age, not retries, rotates the tail of active SKUs.
         seen = dict(con.execute("SELECT nm_id,MAX(measured_at) FROM wb_buyer_authenticated_observations WHERE business_date=? AND (status='observed' OR json_extract(payload_json,'$.reason') IN ('authenticated_price_unavailable','authenticated_price_probe_failed')) GROUP BY nm_id", (business_date,)))
         attempted = dict(con.execute("SELECT q.nm_id,MAX(q.last_attempt_at) FROM wb_buyer_cycle_queue q JOIN wb_buyer_cycle_slots s USING(slot_key) WHERE s.business_date=? AND s.slot_key<>? GROUP BY q.nm_id", (business_date, slot_key)))
@@ -498,6 +482,40 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
         for pos, nm in enumerate(ordered):
             con.execute('INSERT OR IGNORE INTO wb_buyer_cycle_queue(slot_key,nm_id,priority,position,origin_slot) VALUES(?,?,?,?,?)',
                         (slot_key, nm, int(nm in priority), pos, origins.get(nm, slot_utc)))
+    budget = max(0.0, (measurement_deadline - max(started, original_started)).total_seconds())
+    deadline = entered_monotonic + budget
+
+    def remaining():
+        return max(0.0, min(deadline - monotonic(), (measurement_deadline - stamp(now())).total_seconds()))
+
+    def window_stop():
+        if business_date_from_timestamp(stamp(now()).isoformat()) != business_date:
+            return 'business_day_changed'
+        return 'budget_exhausted' if remaining() <= 0 else ''
+
+    from apps import wb_buyer_chrome_price as chrome
+    from apps.wb_buyer_authenticated_collect import _sanitize_seller_goods
+    if profile_reference is None or auth_run_reference is None:
+        context_budget = min(5.0, remaining())
+        if prior and context_budget == 0:
+            context = {'profile_reference': prior['profile_reference'], 'auth_run_reference': prior['auth_reference']}
+        else:
+            context = chrome.read_cycle_context(runtime_dir=root, budget_seconds=context_budget)
+        profile_reference = context['profile_reference'] if profile_reference is None else profile_reference
+        auth_run_reference = context['auth_run_reference'] if auth_run_reference is None else auth_run_reference
+    context_key = json.dumps([auth_run_reference, profile_reference])
+    with connect(runtime, True) as con:
+        if prior is None:
+            con.execute('UPDATE wb_buyer_cycle_slots SET auth_reference=?,profile_reference=? WHERE slot_key=?',
+                        (auth_run_reference, profile_reference, slot_key))
+        elif (prior['auth_reference'], prior['profile_reference']) != (auth_run_reference, profile_reference):
+            # Old observations remain immutable. Only outstanding progress for
+            # this still-open slot is invalidated; elapsed budget is retained.
+            con.execute("""UPDATE wb_buyer_cycle_queue SET state='pending',reason='context_changed',
+                attempts=0,run_id='',last_attempt_at='',actual_attempt_at='',last_observation_at='',discount_reason=''
+                WHERE slot_key=?""", (slot_key,))
+            con.execute('UPDATE wb_buyer_cycle_slots SET auth_reference=?,profile_reference=?,next_batch=next_batch+1 WHERE slot_key=?',
+                        (auth_run_reference, profile_reference, slot_key))
         _credit_legacy_progress(con, slot_key, slot_utc, business_date, auth_run_reference, profile_reference)
         con.execute('INSERT OR IGNORE INTO wb_buyer_cycle_sessions(context_key) VALUES(?)', (context_key,))
         paused = bool(con.execute('SELECT paused FROM wb_buyer_cycle_sessions WHERE context_key=?', (context_key,)).fetchone()[0])
@@ -506,11 +524,8 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
     session_retries = 0
     notifications = 0
     while not reason:
-        if remaining() <= 0:
-            reason = 'budget_exhausted'
-            break
-        if business_date_from_timestamp(stamp(now()).isoformat()) != business_date:
-            reason = 'business_day_changed'
+        reason = window_stop()
+        if reason:
             break
         slot, jobs = _state(runtime, slot_key)
         pending = sorted((r for r in jobs if r['state'] == 'pending' and r['attempts'] < 2),
@@ -538,6 +553,9 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                 con.execute('UPDATE wb_buyer_cycle_slots SET next_batch=next_batch+1 WHERE slot_key=?', (slot_key,))
             continue
         seller = {}
+        reason = window_stop()
+        if reason:
+            break
         try:
             if seller_source is not None:
                 from packages.contracts.prices_snapshot_block import PricesSnapshotRequest
@@ -549,8 +567,8 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             seller = _sanitize_seller_goods(raw, ids, received_at)
         except Exception:
             pass
-        if remaining() <= 0:
-            reason = 'budget_exhausted'
+        reason = window_stop()
+        if reason:
             break
         try:
             if buyer_command is not None:
@@ -659,7 +677,8 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                     'attempted_at': r['actual_attempt_at'], 'last_observation_at': r['last_observation_at'],
                     'origin_slot': r['origin_slot'], 'run_id': r['run_id']} for r in jobs]
     result = {'status': status, 'reason': reason, 'slot_key': slot_key, 'cycle_id': slot['cycle_id'],
-              'slot_utc': slot_utc, 'business_date': business_date, 'expected_nm_ids': [r['nm_id'] for r in jobs],
+              'slot_utc': slot_utc, 'business_date': business_date, 'eligible_roster_known': bool(jobs),
+              'expected_nm_ids': [r['nm_id'] for r in jobs],
               'priority_nm_ids': sorted(priority), 'pending_nm_ids': pending, 'run_ids': run_ids,
               'unavailable_nm_ids': [r['nm_id'] for r in jobs if r['state'] == 'unavailable'],
               'observed_nm_ids': [r['nm_id'] for r in jobs if r['state'] == 'observed'],
@@ -673,8 +692,11 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                                      'context_key': context_key},
               'next_retry': 'next_calendar_slot' if pending else '',
               'next_retry_at': next_slot.isoformat() if pending else '',
-              'historical_debt': bool(pending and business_date_from_timestamp(next_slot.isoformat()) != business_date), 'finished_at': finished.isoformat()}
+              'historical_debt': bool(pending and business_date_from_timestamp(next_slot.isoformat()) != business_date) if jobs else None,
+              'finished_at': finished.isoformat()}
     with connect(runtime, True) as con:
+        _, closed = _close_accepted_batches(con, slot, finished, reason)
+        result['closed_unfinished_run_ids'] = closed
         con.execute('UPDATE wb_buyer_cycle_slots SET status=?,reason=?,finished_at=?,result_json=? WHERE slot_key=?',
                     (status, reason, result['finished_at'], json.dumps(result, sort_keys=True), slot_key))
     return result

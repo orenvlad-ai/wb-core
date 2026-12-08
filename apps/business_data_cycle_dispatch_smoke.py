@@ -311,6 +311,10 @@ print(json.dumps(d.launch(r)))
             self.assertEqual(fake.events.count('rolling14'), 1)
             self.assertEqual(d.launch(self.root)['reason'], 'previous_cycle_occupied_tick')
             self.assertEqual(d.launch(self.root)['status'], 'wait_next_slot')
+            # Worker-loss projections have no known finish time. The observed
+            # tick must also survive a restart that loses this terminal proof.
+            with patch('packages.application.sheet_vitrina_v1_cycle.CycleReceiptStore.scheduled_cycle_at_boundary', return_value=None):
+                self.assertEqual(d.launch(self.root)['reason'], 'previous_cycle_occupied_tick')
             clock[0] = start + timedelta(hours=6)
             self.assertTrue(d.launch(self.root)['accepted'])
             finish()
