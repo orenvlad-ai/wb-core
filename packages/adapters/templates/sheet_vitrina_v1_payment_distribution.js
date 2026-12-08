@@ -91,7 +91,7 @@
       for (const item of payments) {
         const row = element("p");
         row.append(button("ПП № " + item.number + " от " + item.date + " · " + format(item.amount_cny) +
-          " CNY · " + (item.status === "draft" ? "К распределению" : "Распределено"),
+          " CNY · " + ({draft:"К распределению", correction_draft:"Черновик исправления", confirmed:"Распределено"}[item.status] || item.status),
           async () => render(await api(base + "/" + item.document_id))));
         main.append(row);
       }
@@ -101,6 +101,7 @@
       const path = base + "/" + encodeURIComponent(data.document_id);
       title.textContent = "ПП № " + data.number + " · " + format(data.bank_amount_cny) + " CNY";
       main.append(link("Открыть оригинал ПП", data.file_path));
+      if (data.document_date) main.append(element("p", "Дата платёжного поручения " + data.document_date));
       if (data.archived) { main.append(element("p", "Платёж в архиве")); return; }
       const date = element("input"); date.type = "date"; date.value = data.execution_date || "";
       date.readOnly = data.execution_source === "bank";
@@ -116,7 +117,8 @@
           const invoice = data.candidates.find(item => item.shipment_id === row.invoice.value);
           cents -= Math.round(sum * 100);
           row.balance.textContent = invoice ? invoice.blocked || ("Остаток после оплаты " + format(Number(invoice.remaining_cny) - sum) +
-            " CNY · доля платежа " + (sum * 100 / Number(data.bank_amount_cny)).toLocaleString("ru-RU", {maximumFractionDigits:4}) + "%") : "";
+            " CNY · доля платежа " + (sum * 100 / Number(data.bank_amount_cny)).toLocaleString("ru-RU", {maximumFractionDigits:4}) + "%" +
+            (invoice.dated_limit ? " · " + invoice.dated_limit : "")) : "";
         }
         difference.textContent = "Осталось распределить " + format(cents / 100) + " CNY";
       }
@@ -142,7 +144,9 @@
       main.append(list);
       (data.lines.length ? data.lines : [{}]).forEach(add);
       main.append(button("Добавить инвойс", () => add()), difference);
-      const note = element("textarea"); note.value = data.comment || "";
+      if (data.status === "draft" && confirmed.revision) main.append(element("p", "Открыт черновик исправления. В учёте действуют ранее подтверждённые суммы."));
+      if (confirmed.comment) main.append(element("p", "Комментарий к проведённому распределению · " + confirmed.comment));
+      const note = element("textarea"); note.value = data.status === "draft" ? data.comment || "" : "";
       main.append(field(confirmed.revision || !date.readOnly ? "Основание или комментарий" : "Комментарий", note));
       const controls = element("p");
       const config = document.querySelector("#sheet-vitrina-v1-supplier-config, #sheet-vitrina-v1-operator-config");
@@ -163,7 +167,11 @@
           render(await api(path));
           return;
         }
-        if (receipt.status === "rejected") localStorage.removeItem(storageKey);
+        if (receipt.status === "rejected" && receipt.settled) {
+          localStorage.removeItem(storageKey);
+          render(await api(path));
+          throw new Error(receipt.results?.[0]?.error || "Сохранение отклонено. Проверьте данные в карточке.");
+        }
         throw new Error("Подтверждение ожидает проверки. Откройте состояние операции ещё раз.");
       }
       async function submit(url, owner, body) {

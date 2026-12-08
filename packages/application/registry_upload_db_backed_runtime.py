@@ -10775,7 +10775,7 @@ def _save_cny_document_in_connection(
     from packages.application.cny_preparation_intents import begin_source_change, finish_source_change
     before = begin_source_change(conn)
     if document_type == "supplier_cny_payment" and document.get("file_sha256"):
-        from packages.application.supplier_payment_parts import owners
+        from packages.application.supplier_payment_parts import other_bank_payment, owners
         other = conn.execute("SELECT * FROM sheet_vitrina_v1_cny_documents WHERE document_type=? AND file_sha256=? AND document_id<>?", (document_type, document["file_sha256"], document_id)).fetchone()
         if other:
             source = _cny_document_to_dict(other)
@@ -10791,6 +10791,8 @@ def _save_cny_document_in_connection(
             draft = conn.execute("SELECT document_id FROM sheet_vitrina_v1_supplier_payment_distribution_drafts WHERE sha=?", (document["file_sha256"],)).fetchone()
             if draft and draft[0] != document_id:
                 raise ValueError("Этот ПП уже загружен. Откройте его в списке распределений счёта CNY.")
+        if other_bank_payment(conn, document, distributed_only=True):
+            raise ValueError("Другой PDF с теми же банковскими реквизитами уже загружен. Откройте его распределение.")
     conn.execute(
         """
         INSERT INTO sheet_vitrina_v1_cny_documents(

@@ -64,6 +64,8 @@ def _candidate(conn, doc, current_id, header, operations, by_id, day):
     supplier = _party_key(header.get("supplier_name"))
     if (
         header.get("archived_at")
+        or not header.get("invoice_date")
+        or header["invoice_date"] > day
         or header.get("currency", "").upper() not in ("CNY", "RMB")
         or not contract
         or contract != _party_key(header.get("contract_no"))
@@ -86,6 +88,9 @@ def _candidate(conn, doc, current_id, header, operations, by_id, day):
                 or previous["status"] != "posted"
                 or not previous_op
                 or previous_op["status"] != "posted"
+                or not previous_op.get("operation_date")
+                or previous_op["operation_date"] > day
+                or parts.minor(previous_op.get("cny_delta") or 0) >= 0
                 or parts.minor(previous_op.get("rub_value_delta") or 0) >= 0
             ):
                 continue
@@ -140,7 +145,7 @@ def _candidate(conn, doc, current_id, header, operations, by_id, day):
                 and item["status"] == "posted"
                 and op["status"] in ("posted", "needs_review")
                 and (op["status"] == "posted" or op["error_reason"] == "date_only_deterministic_sequence")
-                and parts.minor(op["cny_delta"] or 0) == -parts.minor(amount)
+                and parts.minor(op["cny_delta"] or 0) == -parts.minor(item["cny_amount"])
                 and parts.minor(op["rub_value_delta"] or 0) < 0
             )
         )
@@ -150,8 +155,10 @@ def _candidate(conn, doc, current_id, header, operations, by_id, day):
                 "invoice_no": header["invoice_no"],
                 "blocked": "Предыдущий платёж ожидает расчёта.",
             }
-        history.append((op["operation_date"], parts.minor(amount)))
-    days = {day, *(d for d, _ in history if d >= day)}
+        history.append(
+            (op["operation_date"], parts.minor(amount), item["document_number"] or item["document_id"])
+        )
+    days = {day, *(d for d, _, _ in history if d >= day)}
     if exists(conn, VERSIONS):
         days.update(
             r[0]
@@ -160,6 +167,7 @@ def _candidate(conn, doc, current_id, header, operations, by_id, day):
             )
         )
     remaining = {}
+    revisions = {}
     for target in days:
         version = effective_version(conn, sid, target) or {}
         net = (version.get("settlement") or {}).get(
@@ -168,13 +176,26 @@ def _candidate(conn, doc, current_id, header, operations, by_id, day):
         )
         if net is None:
             return {"shipment_id": sid, "invoice_no": header["invoice_no"], "blocked": "Нет суммы инвойса."}
-        remaining[target] = parts.minor(net) - sum(value for d, value in history if d <= target)
+        remaining[target] = parts.minor(net) - sum(value for d, value, _ in history if d <= target)
+        if version.get("id") and version.get("date") == target:
+            revisions[target] = version["id"]
+    limiting_day = min(remaining, key=lambda d: (remaining[d], d))
+    limit = ""
+    if limiting_day > day:
+        documents = sorted({"ПП № " + number for d, _, number in history if d == limiting_day})
+        if limiting_day in revisions:
+            documents.append("редакция инвойса " + revisions[limiting_day])
+        limit = (
+            f"На {limiting_day} доступно {parts.money(max(0, remaining[limiting_day]))} CNY. "
+            + ", ".join(documents)
+        )
     return {
         "shipment_id": sid,
         "invoice_no": header["invoice_no"],
         "invoice_sha": header.get("source_file_sha256"),
         "supplier": header["supplier_name"],
         "remaining_cny": parts.money(remaining[day]),
+        "dated_limit": limit,
         "available_cny": parts.money(max(0, min(remaining.values()))),
     }
 
@@ -299,7 +320,7 @@ def card(conn, draft):
         "file_sha256": draft["sha"],
         "number": doc["document_number"],
         "bank_amount_cny": doc["cny_amount"],
-        "document_date": doc.get("operation_date"),
+        "document_date": parts.obj(doc, "parsed_payload").get("document_date") or doc.get("operation_date"),
         "execution_date": draft["execution_date"],
         "execution_source": dist.get("execution_source") or ("bank" if executed_date(doc) else ""),
         "filename": doc["original_filename"],
@@ -361,17 +382,15 @@ class PaymentDistributions:
             schema(conn)
             existing = conn.execute(f"SELECT * FROM {DRAFTS} WHERE sha=?", (sha,)).fetchone()
             if existing:
-                return card(conn, existing)
+                conn.commit()
+                return self.read(existing["document_id"])
             doc = same_file(conn, sha)
             if doc and (doc["status"] == "excluded" or supplier_payment_allocation(doc)):
                 raise ValueError("Сначала проверьте архив или ранее проведённый свободный аванс по этому ПП.")
             if not doc:
                 number = parsed.get("document_number") or ""
                 stamp, day = _operation_time_fields(parsed)
-                if conn.execute(
-                    f"SELECT 1 FROM {DOCS} WHERE document_type=? AND document_number=? AND operation_date=? AND currency='CNY' AND CAST(cny_amount AS NUMERIC)=CAST(? AS NUMERIC)",
-                    (parts.PAYMENT, number, day, parsed["cny_amount"]),
-                ).fetchone():
+                if parts.other_bank_payment(conn, {**parsed, "operation_date": day}):
                     raise ValueError(
                         "Уже есть другой PDF с теми же реквизитами платежа. Откройте сохранённый оригинал."
                     )
@@ -428,7 +447,8 @@ class PaymentDistributions:
                     now,
                 ),
             )
-            return card(conn, conn.execute(f"SELECT * FROM {DRAFTS} WHERE sha=?", (sha,)).fetchone())
+            conn.commit()
+            return self.read(doc["document_id"])
 
     def read(self, doc_id="", file=False):
         with closing(readonly(self.runtime.db_path)) as conn:
@@ -445,10 +465,17 @@ class PaymentDistributions:
                             "document_id": r["document_id"],
                             "number": d["document_number"],
                             "amount_cny": d["cny_amount"],
-                            "date": d["operation_date"],
-                            "status": r["status"],
+                            "date": parts.obj(d, "parsed_payload").get("document_date")
+                            or d["operation_date"],
+                            "status": "correction_draft"
+                            if r["status"] == "draft" and r["applied"]
+                            else r["status"],
                         }
-                        for r in conn.execute(f"SELECT * FROM {DRAFTS} ORDER BY updated_at DESC,document_id")
+                        for r in conn.execute(
+                            f"""SELECT q.*,json_type(d.parsed_payload_json,'$.invoice_distribution')='object' AS applied
+                            FROM {DRAFTS} q LEFT JOIN {DOCS} d ON d.document_id=q.document_id
+                            ORDER BY q.updated_at DESC,q.document_id"""
+                        )
                         for d in (json.loads(r["source_json"]),)
                     ]
                 }
@@ -471,11 +498,17 @@ class PaymentDistributions:
             if not re.fullmatch("[a-f0-9]{64}", sha):
                 raise ValueError("Выберите сохранённую выписку.")
             path, _ = block._bank_fee_source_paths(sha)
+            if not path.is_file():
+                source = self.runtime.load_supplier_financial_source(sha) or {}
+                if not source.get("stored_file_path"):
+                    raise ValueError("Оригинал сохранённой выписки не найден. Загрузите банковский PDF.")
+                path = block._resolve_runtime_file(source["stored_file_path"])
             body = path.read_bytes()
             if hashlib.sha256(body).hexdigest() != sha:
                 raise ValueError("Изменился оригинал выписки.")
             filename = next((s["name"] for s in payment["statements"] if s["sha"] == sha), "statement.pdf")
-        owner = payment["bank_order_id"]
+        recipients = [r["shipment_id"] for r in payment["confirmed_distribution"]["lines"]]
+        owner = payment["bank_order_id"] if payment["bank_order_id"] in recipients else recipients[0]
         preview = block.upload_bank_fee_statement_preview(
             owner, file_bytes=body, uploaded_filename=filename, refresh=True, anchor_choices=choices
         )
@@ -572,18 +605,7 @@ class PaymentDistributions:
                     raise ValueError("Этот PDF уже сохранён из другого экрана. Откройте исходный платёж.")
                 rows = payload.get("lines")
                 if mode == "confirm" and not existing:
-                    collision = conn.execute(
-                        f"""SELECT 1 FROM {DOCS} WHERE document_type=? AND document_number=?
-                        AND operation_date=? AND currency=? AND CAST(cny_amount AS NUMERIC)=CAST(? AS NUMERIC)""",
-                        (
-                            parts.PAYMENT,
-                            doc["document_number"],
-                            doc.get("operation_date"),
-                            doc["currency"],
-                            doc["cny_amount"],
-                        ),
-                    ).fetchone()
-                    if collision:
+                    if parts.other_bank_payment(conn, doc):
                         raise ValueError(
                             "Другой оригинал с такими банковскими реквизитами уже учтён. Сверьте платёж."
                         )
@@ -614,7 +636,8 @@ class PaymentDistributions:
                         )
                     ):
                         raise ValueError(
-                            "Сумма по инвойсу должна быть положительной и помещаться в подтверждённый остаток."
+                            "Сумма по инвойсу должна быть положительной и помещаться в подтверждённый остаток. "
+                            + (selected[sid].get("dated_limit") or "")
                         )
                     lines.append(
                         {

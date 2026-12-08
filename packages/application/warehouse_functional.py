@@ -1946,7 +1946,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     }
                 )
         for fee in fee_rows:
-            if abs(_decimal(fee.get("rub_value_delta"))) > ZERO:
+            if abs(_decimal(fee.get("rub_value_delta"))) > ZERO or fee.get("invoice_zero_fee_rub"):
                 continue
             blockers.append(
                 {
@@ -2054,7 +2054,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
             source_amount_cny: Decimal | None = None,
             effective_rate: Decimal | None = None,
         ) -> None:
-            if amount_rub <= ZERO or not rows:
+            if not rows or amount_rub <= ZERO and not (amount_rub == ZERO and document.get("invoice_zero_fee_rub")):
                 return
             if source_component_id in seen_source_components:
                 raise WarehouseFunctionalError(
@@ -2160,7 +2160,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                         "reason_ru": "Операция CNY ledger не имеет допустимого canonical status.",
                     }
                 )
-            if amount_rub is None or amount_rub <= ZERO:
+            if amount_rub is None or amount_rub <= ZERO and not operation.get("invoice_zero_fee_rub"):
                 candidate_reasons.append(
                     {
                         "code": "cny_operation_rub_value_unavailable",
@@ -2189,7 +2189,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 document_type == "bank_fee_statement"
                 and category in BANK_FEE_CATEGORIES
                 and str(expense.get("currency") or "").upper() == "RUB"
-                and (_optional_decimal(expense.get("amount_rub")) or ZERO) > ZERO
+                and ((_optional_decimal(expense.get("amount_rub")) or ZERO) > ZERO or expense.get("invoice_zero_fee_rub"))
             )
             is_cost_candidate = bool(
                 (
@@ -2224,7 +2224,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     }
                 )
             amount_rub = _optional_decimal(expense.get("amount_rub"))
-            if amount_rub is None or amount_rub <= ZERO:
+            if amount_rub is None or amount_rub <= ZERO and not expense.get("invoice_zero_fee_rub"):
                 candidate_reasons.append(
                     {
                         "code": "financial_component_amount_not_positive",
@@ -2294,7 +2294,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 elif category in CUSTOMS_BY_VALUE:
                     component_key = category
                     label_ru = "Пошлина 2010" if category == "import_duty_2010" else "Импортный НДС 5010"
-            if not component_key or amount <= ZERO:
+            if not component_key or amount <= ZERO and not expense.get("invoice_zero_fee_rub"):
                 continue
             add_component(
                 source_component_id="expense_line:" + str(expense.get("line_id") or ""),
@@ -2302,7 +2302,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 label_ru=label_ru,
                 amount_rub=amount,
                 method=method,
-                document=document,
+                document={**document, "invoice_zero_fee_rub": expense.get("invoice_zero_fee_rub")},
             )
 
         allocated_by_source_component = {

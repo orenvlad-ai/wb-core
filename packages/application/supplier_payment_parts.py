@@ -33,6 +33,37 @@ def obj(row, field):
     return value or {}
 
 
+def other_bank_payment(conn, doc, *, distributed_only=False):
+    """Find another source with the same bank coordinates, including an unposted original."""
+    number, day, currency, amount = (
+        doc.get(key) for key in ("document_number", "operation_date", "currency", "cny_amount")
+    )
+    if not all((number, day, currency, amount)):
+        return False
+    identity = (str(doc.get("document_id") or ""), number, day, currency, str(amount))
+    clause = (
+        " AND json_type(parsed_payload_json,'$.invoice_distribution')='object'" if distributed_only else ""
+    )
+    if conn.execute(
+        f"""SELECT 1 FROM {PREFIX}cny_documents WHERE document_type='supplier_cny_payment'
+        AND document_id<>? AND document_number=? AND operation_date=? AND currency=?
+        AND CAST(cny_amount AS NUMERIC)=CAST(? AS NUMERIC) {clause} LIMIT 1""",
+        identity,
+    ).fetchone():
+        return True
+    drafts = PREFIX + "supplier_payment_distribution_drafts"
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (drafts,)).fetchone():
+        return False
+    return bool(
+        conn.execute(
+            f"""SELECT 1 FROM {drafts} WHERE document_id<>? AND json_extract(source_json,'$.document_number')=?
+        AND json_extract(source_json,'$.operation_date')=? AND json_extract(source_json,'$.currency')=?
+        AND CAST(json_extract(source_json,'$.cny_amount') AS NUMERIC)=CAST(? AS NUMERIC) LIMIT 1""",
+            identity,
+        ).fetchone()
+    )
+
+
 def distribution(doc):
     return obj(doc, "parsed_payload").get(KEY) or {}
 
@@ -101,7 +132,7 @@ def comment(doc, row):
     ]
     return (
         f"Часть платежа · распределено в WebCore. ПП № {doc.get('document_number', '')} "
-        f"от {doc['operation_date']} на {money(minor(doc['cny_amount']))} CNY. "
+        f"от {obj(doc, 'parsed_payload').get('document_date') or doc['operation_date']} на {money(minor(doc['cny_amount']))} CNY. "
         f"По инвойсу {row['invoice_no']} — {row['amount_cny']} CNY "
         f"({'аванс' if row['purpose'] == 'advance' else 'расчёт'})."
         + (" По остальным инвойсам: " + ", ".join(other) + "." if other else "")
@@ -109,6 +140,8 @@ def comment(doc, row):
 
 
 def operation_parts(op, doc, index):
+    from packages.application.warehouse_functional import _counted_cny_operation
+
     parent = parent_for(doc, index)
     if not parent:
         return [op]
@@ -122,6 +155,12 @@ def operation_parts(op, doc, index):
             **{k: v[row["shipment_id"]] for k, v in amounts.items()},
             "source_order_id": row["shipment_id"],
             "bank_payment_id": parent["document_id"],
+            "invoice_zero_fee_rub": bool(
+                op.get("operation_type") == "transfer_fee"
+                and _counted_cny_operation(op, document=doc)
+                and minor(op.get("rub_value_delta") or 0) < 0
+                and amounts["rub_value_delta"][row["shipment_id"]] == "0.00"
+            ),
             "allocation_revision": distribution(parent)["revision"],
         }
         for row in rows
@@ -298,6 +337,11 @@ def invoice_sources(sources, sid):
                     "supplier_order_id": sid,
                     "amount": share,
                     "bank_order_id": item.get("supplier_order_id"),
+                    "invoice_zero_fee_rub": bool(
+                        item.get("currency") == "RUB"
+                        and minor(item.get("amount_rub") or 0) > 0
+                        and rubric.get("amount_rub") == "0.00"
+                    ),
                     "raw": new_raw,
                     "raw_json": json.dumps(new_raw, ensure_ascii=False),
                 }
