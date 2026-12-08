@@ -80,10 +80,15 @@ def finish_source_change(conn: sqlite3.Connection, before: dict[str, Any], *, fo
     first_date = min(valid_dates) if valid_dates else ''
     shipment_ids: set[str] = set()
     missing: set[str] = set()
+    from packages.application import supplier_payment_parts as invoice_parts
     for source in (before, after):
+        shared_payments = invoice_parts.anchors(source.values())
         for key, doc in source.items():
             if key not in changed and (doc['status'] == 'excluded' or (first_date and str(doc['operation_date'])[:10] < first_date)):
                 continue
+            parent = invoice_parts.parent_for(doc, shared_payments)
+            if parent:
+                shipment_ids.update(invoice_parts.owners(parent))
             shipment_id = str(doc['source_order_id'] or '').strip()
             if shipment_id:
                 shipment_ids.add(shipment_id)

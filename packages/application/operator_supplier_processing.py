@@ -38,7 +38,18 @@ def operation(conn, operation_id):
         child=conn.execute(f"SELECT * FROM {financial.CHILDREN} WHERE operation_id=?",(row["parent_operation_id"],)).fetchone()
         if not child or source.digest(json.loads(child["source_json"]))!=child["source_digest"]:
             raise ValueError("supplier_financial_source_receipt_changed")
-        return {"operation_id":operation_id,"shipment_id":row["shipment_id"],"domain":financial.DOMAIN,
+        proof = {}
+        if child["kind"] == "cny":
+            from packages.application import supplier_payment_parts as parts
+            document = json.loads(child["source_json"])["document"]
+            line = next((item for item in parts.lines(document) if item["shipment_id"] == row["shipment_id"]), None)
+            if line and document["status"] == "posted" and document["document_type"] == parts.PAYMENT:
+                request = conn.execute(f"SELECT action FROM {financial.REQUESTS} WHERE request_scope=? AND request_id=?",
+                                       (child["request_scope"], child["request_id"])).fetchone()
+                if request and request[0] == "distribute_payment":
+                    proof["invoice_payment"] = {"document_id": document["document_id"], "date": document["operation_date"],
+                                                "amount": line["amount_cny"], "revision": parts.distribution(document)["revision"]}
+        return {**proof, "operation_id":operation_id,"shipment_id":row["shipment_id"],"domain":financial.DOMAIN,
                 "action":"financial","revision":child["revision"],"source_digest":child["source_digest"],
                 "saved_source":json.loads(row["source_json"]),"intent":json.loads(row["intent_json"]),"intent_kind":row["intent_kind"]}
     row = conn.execute(f"SELECT * FROM {source.TABLE} WHERE operation_id=?", (operation_id,)).fetchone() if source._exists(conn, source.TABLE) else None

@@ -708,7 +708,8 @@ def ensure_warehouse_projection_source_outbox(
               ) VALUES(
                 CASE WHEN (NEW.event_type='supplier_payment' AND EXISTS(
                     SELECT 1 FROM sheet_vitrina_v1_cny_documents
-                    WHERE document_id=json_extract(NEW.payload_json,'$.payment_id')))
+                    WHERE document_id=COALESCE(json_extract(NEW.payload_json,'$.bank_payment_id'),
+                                               json_extract(NEW.payload_json,'$.payment_id'))))
                   OR (instr(NEW.event_id,'cost_payment:')=1 AND instr(NEW.event_id,':transfer_fee:')>0)
                   THEN 'whbpo_event_' || NEW.event_id || '_' || NEW.evidence_hash
                   ELSE CASE WHEN instr(NEW.event_id,'cost_payment:financial_expense:')=1

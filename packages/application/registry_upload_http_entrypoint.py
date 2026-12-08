@@ -5414,16 +5414,20 @@ class RegistryUploadHttpEntrypoint:
                 **apply_supplier_order_document_match(dict(item), shipment),
                 "document_origin": "operator",
                 "document_action": {
-                    "enabled": True,
+                    "enabled": item.get("bank_order_id", shipment_id) == shipment_id,
                     "kind": "audited_exclusion",
                     "label": "Исключить документ",
-                    "reason": "",
+                    "reason": "" if item.get("bank_order_id", shipment_id) == shipment_id else "Оригинал привязан к другой поставке.",
                 },
             }
             for item in financial_payload.get("documents") or []
         ]
         financial_document_ids = {str(item.get("document_id") or "") for item in financial_documents if str(item.get("document_id") or "")}
-        cny_status = self.cny_ledger_block.get_status()
+        from packages.application import supplier_payment_parts as invoice_parts
+        facts = invoice_parts.runtime_sources(self.runtime, shipment_id)
+        facts = invoice_parts.dto_sources(facts) if facts is not None else None
+        cny_status = ({"documents": [CnyLedgerBlock._with_download_path(self.cny_ledger_block, item) for item in facts["cny_documents"]]}
+                      if facts is not None else self.cny_ledger_block.get_status())
         shipment_cny_documents = [
             item
             for item in cny_status.get("documents") or []
@@ -5435,7 +5439,7 @@ class RegistryUploadHttpEntrypoint:
                 **self._supplier_order_cny_document_row(item),
                 "document_origin": "operator",
                 "document_action": {
-                    "enabled": not bool(
+                    "enabled": not item.get("invoice_payment_line") and not bool(
                         str(item.get("linked_financial_document_id") or "").strip()
                     ),
                     "kind": "audited_exclusion",
@@ -5471,12 +5475,10 @@ class RegistryUploadHttpEntrypoint:
             expense_lines=financial_payload.get("expense_lines") or [],
             bank_operation_assignments=[
                 item
-                for item in self.runtime.list_supplier_bank_operation_assignments()
+                for item in (facts["bank_operation_assignments"] if facts is not None else self.runtime.list_supplier_bank_operation_assignments())
                 if str(item.get("supplier_order_id") or "") == str(shipment_id or "")
             ],
-            zero_fee_confirmations=self.runtime.list_supplier_payment_fee_confirmations(
-                shipment_id
-            ),
+            zero_fee_confirmations=facts["payment_fee_confirmations"] if facts is not None else self.runtime.list_supplier_payment_fee_confirmations(shipment_id),
         )
         checklist = _build_supplier_order_documents_checklist(
             shipment=shipment,
@@ -5502,7 +5504,7 @@ class RegistryUploadHttpEntrypoint:
             *{
                 str(item.get("document_id") or "")
                 for item in shipment_cny_documents
-                if str(item.get("document_id") or "")
+                if str(item.get("document_id") or "") and not item.get("invoice_payment_line")
                 and not str(item.get("linked_financial_document_id") or "").strip()
             },
         }
@@ -5744,7 +5746,7 @@ class RegistryUploadHttpEntrypoint:
         if str(item.get("source") or "") == "cny_document" and document_id:
             return self.cny_ledger_block.download_document_file(document_id)
         if document_id:
-            return self.supplier_financial_documents_block.download_document_file(shipment_id, document_id)
+            return self.supplier_financial_documents_block.download_document_file(str(item.get("bank_order_id") or shipment_id), document_id)
         raise ValueError(f"document file is missing: {document_type}")
 
     def handle_supplier_financial_documents_upload_request(
@@ -5849,6 +5851,8 @@ class RegistryUploadHttpEntrypoint:
             if not child.get('saved') and not (result.get('preview_required') and result.get('active_saved') is False):
                 subject=str(result.get('document_id') or document_id)
                 if subject:
+                    if action == 'confirm_import' and result.get('idempotent'):
+                        child['subject_id'] = subject
                     receipts.adopt_existing(self.runtime,kind=child['kind'],subject_id=subject,owners=child['expected_owners'])
             return result
         def after(child,result):
@@ -5861,6 +5865,10 @@ class RegistryUploadHttpEntrypoint:
         return read_request(self.runtime.runtime_dir,self.runtime.db_path,request_id,request_scope=request_scope,shipment_id=shipment_id)
 
     def handle_supplier_payment_zero_fee_confirmation_request(self, shipment_id, payment_document_id, payload, *, actor, request_scope='local_operator'):
+        from packages.application.supplier_payment_parts import owners
+        payment = self.runtime.load_cny_document(payment_document_id) or {}
+        if shipment_id in owners(payment):
+            shipment_id = payment["source_order_id"]
         if payload.get('request_id'):
             return self._execute_supplier_financial('zero_fee',shipment_id,payload,document_id=payment_document_id,actor=actor,request_scope=request_scope)
         return self._native_handle_supplier_payment_zero_fee_confirmation_request(shipment_id,payment_document_id,payload,actor=actor)
@@ -6108,6 +6116,7 @@ class RegistryUploadHttpEntrypoint:
             for item in all_documents
             if str(item.get("file_sha256") or "") == source_sha256
         ]
+        from packages.application import supplier_payment_parts as invoice_parts
         exact_duplicate = exact_duplicates[0] if exact_duplicates else None
         duplicate_action = "create"
         if exact_duplicate is not None:
@@ -6124,7 +6133,7 @@ class RegistryUploadHttpEntrypoint:
                     if duplicate_shipment_id == shipment_id
                     else "restore_relink"
                 )
-            elif duplicate_shipment_id == shipment_id:
+            elif duplicate_shipment_id == shipment_id or shipment_id in invoice_parts.owners(exact_duplicate):
                 duplicate_action = "already_present"
             else:
                 duplicate_action = "conflict_other_shipment"
@@ -6295,6 +6304,15 @@ class RegistryUploadHttpEntrypoint:
             lines = [dict(row) for row in conn.execute("SELECT line_id,barcode,qty,unit_price,amount FROM sheet_vitrina_v1_supplier_shipment_lines WHERE shipment_id=? ORDER BY line_id", (shipment_id,))]
             documents = [dict(row) for row in conn.execute("SELECT * FROM sheet_vitrina_v1_cny_documents WHERE source_order_id=? AND document_type=? AND status<>? ORDER BY document_id", (shipment_id, CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT, CNY_DOCUMENT_STATUS_EXCLUDED))]
             operations = [dict(row) for row in conn.execute("SELECT * FROM sheet_vitrina_v1_cny_ledger_operations WHERE source_order_id=? AND operation_type='supplier_payment_out' ORDER BY sequence_key,operation_id", (shipment_id,))]
+            from packages.application.supplier_invoice_versions import effective_version
+            from packages.application.supplier_payment_parts import scoped_sources
+            version = effective_version(conn, shipment_id) or {}
+            if version.get("settlement"):
+                header["invoice_amount_total"] = version["settlement"]["net_before_payments_cny"]
+            shared = scoped_sources(conn, shipment_id)
+            if shared is not None:
+                documents = [d for d in shared["cny_documents"] if d["document_type"] == CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT and d["status"] != "excluded"]
+                operations = [op for op in shared["cny_operations"] if op["operation_type"] == "supplier_payment_out"]
         by_document: dict[str, list[Mapping[str, Any]]] = {}
         for operation in operations:
             by_document.setdefault(str(operation.get("source_document_id") or ""), []).append(operation)
@@ -6441,7 +6459,8 @@ class RegistryUploadHttpEntrypoint:
                 str(existing.get("status") or "")
                 == CNY_DOCUMENT_STATUS_EXCLUDED
             )
-            if existing_shipment_id == shipment_id and not is_excluded:
+            from packages.application import supplier_payment_parts as invoice_parts
+            if (existing_shipment_id == shipment_id or shipment_id in invoice_parts.owners(existing)) and not is_excluded:
                 result = self.cny_ledger_block.reconcile_document(
                     existing_id,
                     reason="idempotent_supplier_document_upload"
@@ -6549,11 +6568,12 @@ class RegistryUploadHttpEntrypoint:
                 "supplier_order_id": shipment_id,
                 "duplicate_reason": str(duplicate_reason or "").strip(),
             }
+        from packages.application import supplier_payment_parts as invoice_parts
         result_document_id = str(result.get("document_id") or "")
         readback = self.runtime.load_cny_document(result_document_id)
         if (
             readback is None
-            or str(readback.get("source_order_id") or "") != shipment_id
+            or (str(readback.get("source_order_id") or "") != shipment_id and shipment_id not in invoice_parts.owners(readback))
             or str(readback.get("status") or "") == CNY_DOCUMENT_STATUS_EXCLUDED
         ):
             raise ValueError(
@@ -6635,6 +6655,9 @@ class RegistryUploadHttpEntrypoint:
         )
         payload.pop("cny_fee_rows_for_ledger", None)
         payload.pop("cny_ledger_replay_required", None)
+        if payload.get("idempotent"):
+            document_id = payload["document_id"]
+            shipment_id = payload["supplier_order_id"]
         from packages.application.operator_supplier_financial import active
         if active() is not None:
             return payload
@@ -6774,6 +6797,10 @@ class RegistryUploadHttpEntrypoint:
                 parse_status=str(document.get("parse_status") or document.get("status") or ""),
             ),
             "source": "cny_document",
+            "allocation_comment": document.get("allocation_comment", ""),
+            "payment_counted": document.get("payment_counted"),
+            "bank_amount_cny": document.get("bank_amount_cny"),
+            "invoice_payment_line": document.get("invoice_payment_line"),
             "document_id": str(document.get("document_id") or ""),
             "document_number": str(document.get("document_number") or parsed.get("document_number") or ""),
             "document_date": str(document.get("operation_date") or parsed.get("document_date") or ""),
@@ -12502,6 +12529,8 @@ def _build_supplier_payment_checklist(
             FINANCIAL_DOCUMENT_PARSE_STATUS_PARSED,
             FINANCIAL_DOCUMENT_PARSE_STATUS_CONFIRMED,
         }
+        if row.get("invoice_payment_line"):
+            confirmed = bool(row.get("payment_counted"))
         document_id = str(row.get("document_id") or "")
         identity = document_id or str(row.get("file_sha256") or "")
         if identity and identity in seen:
@@ -12626,6 +12655,7 @@ def _supplier_payment_fee_checklist_row(
         ),
         "document_name": name,
         "source": "canonical_payment_fee_block",
+        "allocation_comment": block.get("allocation_comment", ""),
         "payment_document_id": str(block.get("payment_document_id") or ""),
         "document_number": payment_number,
         "document_date": payment_date,

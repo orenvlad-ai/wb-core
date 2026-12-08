@@ -81,9 +81,12 @@ def _component_manifest(conn, *, shipment_id, allocation):
         f"SELECT * FROM {P}own_capital_events WHERE shipment_id=? "
         "AND event_type IN ('supplier_payment','cost_payment') "
         "ORDER BY effective_date,event_type,event_id", (shipment_id,))]
-    operations = [dict(r) for r in conn.execute(
-        f"SELECT * FROM {P}cny_ledger_operations WHERE source_order_id=? "
-        "ORDER BY sequence_key,operation_id", (shipment_id,))]
+    from packages.application.supplier_payment_parts import scoped_sources
+    shared = scoped_sources(conn, shipment_id)
+    operations = (shared["cny_operations"] if shared is not None else
+                  [dict(r) for r in conn.execute(
+                      f"SELECT * FROM {P}cny_ledger_operations WHERE source_order_id=? "
+                      "ORDER BY sequence_key,operation_id", (shipment_id,))])
     dates = {"cny_operation:" + r["operation_id"]: r["operation_date"][:10]
              for r in operations if r.get("operation_date")}
     for event in events:
@@ -160,7 +163,18 @@ def _initial_supplier_rows(saved_balances, *, shipment, day, destination, expect
     from packages.application.fbs_snapshot_cost import fingerprint
     op=native_context['operation'];functional=native_context['functional'];dependency=native_context['receipt_dependency']
     ref=processing.ref(op);sid=shipment['shipment_id']
-    require(op['action']=='create' and ref==functional['source_ref'] and ref['shipment_id']==sid,
+    payment = op.get("invoice_payment")
+    allocated = False
+    if payment and op["domain"] == "supplier_financial_document" and op["action"] == "financial":
+        from packages.application.warehouse_functional import _counted_cny_operation
+        allocated = payment["date"] == shipment["first_payment_date"] and any(
+            r.get("bank_payment_id") == r.get("source_document_id") == payment["document_id"]
+            and r["operation_type"] == "supplier_payment_out" and r["source_order_id"] == sid
+            and r["operation_date"] == payment["date"] and r.get("allocation_revision") == payment["revision"]
+            and _counted_cny_operation(r, document={"status": "posted"})
+            and Decimal(str(r["cny_delta"])) == -Decimal(payment["amount"]) and Decimal(str(r["rub_value_delta"])) < 0
+            for r in shipment["cny_operations"])
+    require((op['action']=='create' or allocated) and ref==functional['source_ref'] and ref['shipment_id']==sid,
             'initial_supplier_admission_source_unproved')
     require(dependency.get('kind')=='unaccepted' and all(dependency.get(k)==[] for k in ('operations','lines','documents'))
             and shipment.get('actual_ff_acceptance_date')=='','initial_supplier_admission_receipt_unproved')
@@ -169,7 +183,8 @@ def _initial_supplier_rows(saved_balances, *, shipment, day, destination, expect
     admitted={r['line_id']:(int(r['internal_nm_id']),Decimal(str(r['qty']))) for r in op['saved_source']['lines'] if r.get('line_type')=='product'}
     current={r['line_id']:(int(r['nm_id']),Decimal(str(r['quantity']))) for r in shipment['lines']}
     require(len(current)==len(shipment['lines']) and admitted==current and all(q>0 for _,q in current.values())
-            and set(expected)==set(functional['queue_ref']['affected_nm_ids']),
+            and (set(expected) <= set(functional['queue_ref']['affected_nm_ids']) if allocated
+                 else set(expected)==set(functional['queue_ref']['affected_nm_ids'])),
             'initial_supplier_admission_invoice_changed')
     def owned(rows):
         return [(row,record) for row in rows for record in (row['provenance'] if 'provenance' in row else json.loads(row['provenance_json'])).get('source_records',[])
@@ -308,8 +323,21 @@ def source_queries(op, conn=None):
     from packages.application.supplier_invoice_versions import VERSIONS, exists
     if conn is not None and exists(conn, VERSIONS):
         fields += (("supplier_invoice_correction_versions", "shipment_id", "effective_date,rowid"),)
-    return [(f"SELECT * FROM {P}{table} WHERE {field}=? ORDER BY {order}", (sid,))
-            for table, field, order in fields]
+    from packages.application.supplier_payment_parts import related_owners
+    queries = []
+    owners = tuple(sorted(related_owners(conn, sid) | {sid})) if conn is not None else (sid,)
+    for table, field, order in fields:
+        keys = (sid,) if field == "shipment_id" else owners
+        placeholders = ",".join("?" for _ in keys)
+        queries.append((f"SELECT * FROM {P}{table} WHERE {field} IN ({placeholders}) ORDER BY {order}", keys))
+    if conn is not None:
+        # Re-evaluate membership during the final CAS, even for a first split
+        # whose bank row was originally saved under a different shipment.
+        queries.append((f"""SELECT document_id,parsed_payload_json FROM {P}cny_documents
+            WHERE json_type(parsed_payload_json,'$.invoice_distribution')='object' AND
+              (source_order_id=? OR EXISTS(SELECT 1 FROM json_each(parsed_payload_json,'$.invoice_distribution.source_owners')
+                                           WHERE value=?)) ORDER BY document_id""", (sid, sid)))
+    return queries
 
 
 def _dated_discrepancy(row, *, outbound, day):
