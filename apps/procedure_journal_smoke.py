@@ -1,11 +1,13 @@
-"""Check wire format, redaction, CLI coverage, and diagnostic-only handoffs."""
+"""Check journal behavior and History code hashes for release.
+
+Run ci/audit_procedure_journal_cli.py separately to inspect CLI coverage.
+"""
 import contextvars
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-import re
 import socket
 import threading
 import unittest
@@ -156,24 +158,12 @@ class ProcedureJournalTests(unittest.TestCase):
                 self.assertEqual(listener.recv(4096),
                     b'SYSLOG_IDENTIFIER=wbc-procedure\nPRIORITY=6\nMESSAGE={"v":1}\n')
 
-    def test_product_commands_and_pinned_exceptions(self):
+    def test_history_code_hashes(self):
         contract = json.loads((ROOT / "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
         import hashlib
         for key in ("formula_code_hashes", "repair_code_hashes"):
             for relative, sha in contract[key].items():
                 self.assertEqual(hashlib.sha256((ROOT / relative).read_bytes()).hexdigest(), sha, relative)
-        for path in (ROOT / "apps").glob("*.py"):
-            if re.search(r"smoke|_test\.py$|^test_|fixture|bench", path.name):
-                continue
-            text = path.read_text()
-            if not re.search(r"if __name__\s*==\s*['\"]__main__['\"]", text):
-                continue
-            marker = {"web_vitrina_history_group_repair": "with history_procedure_admission(args)",
-                      "web_vitrina_owned_history_worker": "with child_scope("}.get(path.stem, "with cli_scope(")
-            if marker == "with cli_scope(" and "main = guard_cli(" in text:
-                self.assertIn("from packages.application.business_data_procedure_admission import guard_cli", text)
-            else:
-                self.assertIn(marker, text, path.name)
 
 
 if __name__ == "__main__":
