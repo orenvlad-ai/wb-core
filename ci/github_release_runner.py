@@ -15,10 +15,18 @@ def prepare_deploy_ownership(operation):
     with tempfile.TemporaryDirectory(prefix='wb-core-premerge-') as directory:
         runner.configure_ssh(Path(directory))
         target = hosted.load_hosted_runtime_target(hosted.resolve_target_file())
-        command = remote_shell(app_dir=target.target_dir,
-            runtime_dir=target.runtime_env['REGISTRY_UPLOAD_RUNTIME_DIR'],
-            env_file=target.environment_file, operation=operation)
-        subprocess.run(hosted._remote_shell_command(target, command), timeout=120, check=True)
+        def request(*, readback_only):
+            command = remote_shell(app_dir=target.target_dir,
+                runtime_dir=target.runtime_env['REGISTRY_UPLOAD_RUNTIME_DIR'],
+                env_file=target.environment_file, operation=operation, readback_only=readback_only)
+            subprocess.run(hosted._remote_shell_command(target, command), timeout=120, check=True)
+
+        try:
+            request(readback_only=False)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode != 255:
+                raise
+            request(readback_only=True)
 
 
 def main():
