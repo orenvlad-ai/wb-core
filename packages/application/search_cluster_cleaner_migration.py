@@ -308,6 +308,11 @@ def _transition(store, guard):
     return json.loads(journal.read_text()) if journal.exists() else None
 
 
+def _marker_matches(marker, transition):
+    return (transition is not None and marker.get("kind") == transition["kind"]
+            and marker.get("transition_id") == transition["id"])
+
+
 def _completed(store, guard, kind, expected=None):
     previous = _transition(store, guard)
     if not previous or previous["kind"] != kind:
@@ -324,16 +329,20 @@ def _completed(store, guard, kind, expected=None):
             if manifest != previous['result']:
                 raise CleanerError('storage_owner_invalid', 'Манифест отличается от внешней квитанции перехода', 409)
             marker, _ = _transition_paths(store, guard)
+            frozen = json.loads(marker.read_text()) if marker.exists() else {}
+            if frozen.get("pending") and not _marker_matches(frozen, previous):
+                raise CleanerError("transition_identity_conflict", "Уже принято другое переключение", 409)
+            store._verified_owner_manifest()
             _save(marker, dict(pending=False, transition_id=previous["id"], admission_dir=str(guard.directory)))
             return previous["result"]
     return None
 
 
-def _freeze(store, guard, value, hook):
+def _freeze(store, guard, value, hook, *, completed_cutover=None):
     marker, journal = _transition_paths(store, guard)
     if marker.exists():
         old = json.loads(marker.read_text())
-        if old.get("pending") and old.get("transition_id") != value["id"]:
+        if old.get("pending") and not (_marker_matches(old, value) or _marker_matches(old, completed_cutover)):
             raise CleanerError(
                 "transition_identity_conflict",
                 "Незавершённое переключение имеет другой ID",
@@ -1035,12 +1044,20 @@ def localize(store, guard, *, evidence, hook=None):
         _stopped_legacy(store, guard)
         old_manifest = json.loads(store.manifest_path.read_text())
         previous = _transition(store, guard)
+        completed_cutover = None
         if previous and previous['phase'] != 'done':
             if previous['kind'] != 'localize':
                 raise CleanerError('transition_identity_conflict', 'Завершите принятое переключение', 409)
             value = previous
         else:
             store._verified_owner_manifest()
+            # The cutover receipt may be durable while its last unfreeze is
+            # still pending. Hand that exact marker to localize without ever
+            # opening the store for writes between the two stages.
+            if (previous and previous['kind'] == 'cutover'
+                    and previous['id'] == old_manifest['transition_id']
+                    and previous['result'] == old_manifest == state.get('storage_owner')):
+                completed_cutover = previous
             with store.read() as c:
                 inventory = _inventory(c)
             transition_id = digest(dict(kind='localize', source=str(store.path), inventory=inventory['digest'],
@@ -1052,7 +1069,7 @@ def localize(store, guard, *, evidence, hook=None):
         if state.get('storage_path') != str(store.path):
             raise CleanerError('external_hold', 'Внешний допуск принадлежит другому пути', 409)
         value['storage_budget'] = require_headroom(store, migration=True)
-        _freeze(store, guard, value, hook)
+        _freeze(store, guard, value, hook, completed_cutover=completed_cutover)
         state.update(hold=True, owner=None, reason='cleaner_local_authority', evidence=evidence)
         state.pop('manual_capability', None)
         guard._save(state)

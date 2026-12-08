@@ -361,6 +361,8 @@ class AuditResumeTests(unittest.TestCase):
                 with f.worker() as (w, _, __):
                     w.tick()
                 seals = f.guard._load()["seals"]
+                accepted = f.rows("cleaner_write_operations")
+                self.assertEqual(len(accepted), 1)
                 receipt = shadow_import(f.store, f.guard, evidence="interruption")
 
                 def crash(stage, transition):
@@ -375,13 +377,13 @@ class AuditResumeTests(unittest.TestCase):
                         expected_shadow_digest=receipt["digest"],
                         hook=crash,
                     )
-                with f.store.read() as c:
-                    self.assertEqual(
-                        c.execute(
-                            "SELECT count(*) FROM cleaner_write_operations"
-                        ).fetchone()[0],
-                        1,
-                    )
+                if boundary == "after_guard":
+                    # The external owner changed before the runtime manifest.
+                    with self.assertRaises(CleanerError) as unavailable:
+                        f.rows("cleaner_write_operations")
+                    self.assertEqual(unavailable.exception.code, "storage_owner_unavailable")
+                else:
+                    self.assertEqual(f.rows("cleaner_write_operations"), accepted)
                 with self.assertRaises(CleanerError):
                     with f.store.transaction():
                         pass
@@ -403,6 +405,8 @@ class AuditResumeTests(unittest.TestCase):
                 self.assertEqual(f.guard._load()["seals"], seals)
                 self.assertTrue(f.guard._load()["hold"])
                 self.assertTrue(f.store.separated)
+                self.assertEqual(f.rows("cleaner_write_operations"), accepted)
+                self.assertEqual(len(f.fake.writes), 1)
                 self.assertEqual(drain_audit(f.store)["pending"], 0)
 
     def test_rollback_same_id_recovers_every_durable_boundary(self):

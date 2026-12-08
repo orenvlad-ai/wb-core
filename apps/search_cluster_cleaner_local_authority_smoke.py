@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.search_cluster_cleaner_write_fixture import fixture
-from apps.search_cluster_cleaner_separation_smoke import split, common_count
+from apps.search_cluster_cleaner_separation_smoke import split, common_count, Crash
 from packages.application.search_cluster_cleaner_migration import localize, rollback, shadow_import, cutover
 from packages.application.search_cluster_cleaner_audit_transport import audit_status, deliver_audit, require_dispatch_capacity
 from packages.application.search_cluster_cleaner_store import CleanerStore
@@ -247,17 +247,59 @@ class AuthorityChecks(unittest.TestCase):
                 self.assertEqual(len(f.fake.writes), sent)
 
     def test_default_cutover_resumes_published_legacy_owner_before_localization(self):
-        class Crash(BaseException):
-            pass
-        with fixture() as f:
-            shadow = shadow_import(f.store, f.guard, evidence='synthetic')
-            def hook(stage, transition):
-                if stage == 'after_manifest' and transition['kind'] == 'cutover':
-                    raise Crash()
-            with self.assertRaises(Crash):
-                cutover(f.store, f.guard, evidence='synthetic', expected_shadow_digest=shadow['digest'], hook=hook)
-            result = cutover(f.store, f.guard, evidence='resume', expected_shadow_digest=shadow['digest'])
-            self.assertEqual(result['audit_mode'], 'local')
+        for boundary in ('after_manifest', 'after_done', 'after_unfreeze'):
+            with self.subTest(boundary=boundary), fixture() as f:
+                self.run_once(f)
+                operations = f.rows('cleaner_write_operations')
+                runs = f.rows('cleaner_runs')
+                seals = f.guard._load()['seals']
+                self.assertEqual(len(operations), 1)
+                self.assertEqual(operations[0]['dispatch_count'], 1)
+                self.assertEqual(len(f.fake.writes), 1)
+                shadow = shadow_import(f.store, f.guard, evidence='synthetic')
+
+                def hook(stage, transition):
+                    if stage == boundary and transition['kind'] == 'cutover':
+                        raise Crash()
+
+                with self.assertRaises(Crash):
+                    cutover(f.store, f.guard, evidence='synthetic', expected_shadow_digest=shadow['digest'], hook=hook)
+                predecessor = f.store._verified_owner_manifest()
+                result = cutover(f.store, f.guard, evidence='resume', expected_shadow_digest=shadow['digest'])
+                journal = json.loads((f.guard.directory / 'cleaner-storage-transition.json').read_text())
+                self.assertEqual(journal['manifest'], predecessor)
+                self.assertEqual((journal['kind'], journal['phase'], journal['result']), ('localize', 'done', result))
+                self.assertEqual(result['audit_mode'], 'local')
+                self.assertEqual(cutover(f.store, f.guard, evidence='retry', expected_shadow_digest=shadow['digest']), result)
+                self.assertEqual(f.rows('cleaner_runs'), runs)
+                self.assertEqual(f.rows('cleaner_write_operations'), operations)
+                self.assertEqual(f.guard._load()['seals'], seals)
+                self.assertTrue(f.guard._load()['hold'])
+                self.assertEqual(len(f.fake.writes), 1)
+
+    def test_cutover_retry_preserves_pending_rollback_before_its_intent(self):
+        for audit_mode in ('legacy_transport', 'local'):
+            with self.subTest(audit_mode=audit_mode), fixture() as f:
+                shadow = shadow_import(f.store, f.guard, evidence='synthetic')
+                options = dict(expected_shadow_digest=shadow['digest'], audit_mode=audit_mode)
+                cutover(f.store, f.guard, evidence='synthetic', **options)
+
+                def hook(stage, transition):
+                    if stage == 'after_freeze':
+                        raise Crash()
+
+                with self.assertRaises(Crash):
+                    rollback(f.store, f.guard, evidence='synthetic rollback', hook=hook)
+                marker = f.store.registry.runtime_dir / 'cleaner_storage_transition.json'
+                pending = json.loads(marker.read_text())
+                self.assertTrue(pending['pending'])
+                self.assertEqual(pending['kind'], 'rollback')
+                with self.assertRaises(CleanerError) as rejected:
+                    cutover(f.store, f.guard, evidence='retry cutover', **options)
+                self.assertEqual(rejected.exception.code, 'transition_identity_conflict')
+                self.assertEqual(json.loads(marker.read_text()), pending)
+                result = rollback(f.store, f.guard, evidence='resume rollback')
+                self.assertEqual(result['transition_id'], pending['transition_id'])
 
     def test_manual_stage_entry_uses_local_business_generation(self):
         from apps.search_cluster_cleaner_stage_e import _config
