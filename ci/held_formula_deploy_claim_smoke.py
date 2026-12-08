@@ -5,6 +5,8 @@ import json
 import shlex
 import sys
 import unittest
+import subprocess
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.business_data_formula_resume_smoke import FormulaResumeTests, OP
@@ -17,9 +19,9 @@ from ci import held_formula_deploy_claim as claim
 class HeldClaimTests(unittest.TestCase):
     setUp = FormulaResumeTests.setUp
 
-    def claim(self, operation='next-deploy'):
+    def claim(self, operation='next-deploy', **kwargs):
         return claim.claim(self.runtime, operation, app_dir=self.app,
-            unit_directory=self.units, **self.options)
+            unit_directory=self.units, **self.options, **kwargs)
 
     def test_claim_retains_exact_proof_without_resume(self):
         before = {name: (self.runtime / name).read_bytes()
@@ -59,6 +61,123 @@ class HeldClaimTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'unconsumed'): self.claim()
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(deploy.load(self.runtime)['phase'], 'complete')
+
+    def native_claim(self, operation):
+        return deploy.claim(self.runtime, operation,
+            quiet_reader=lambda: pause.readback(self.runtime, **self.options),
+            formula_context=dict(app_dir=self.app, unit_directory=self.units, **self.options))
+
+    def test_lost_success_revalidates_same_prepared_without_writes(self):
+        expected = self.native_claim('native-A-operation')
+        with patch.object(deploy, '_save', side_effect=AssertionError('repeated save')), \
+                patch.object(barrier, '_atomic_write_private_json', side_effect=AssertionError('repeated write')):
+            self.assertEqual(self.claim(expected['operation_id'], readback_only=True), expected)
+            with self.assertRaises(RuntimeError):
+                self.claim('foreign-operation', readback_only=True)
+        self.assertEqual(deploy.load(self.runtime), expected)
+
+    def test_unsubmitted_or_already_started_claim_is_not_a_lost_success(self):
+        with self.assertRaises(RuntimeError):
+            self.claim(readback_only=True)
+        prepared = self.claim()
+        deploy.start(self.runtime, prepared['operation_id'], 'b' * 40)
+        for readback in (False, True):
+            with self.assertRaises(RuntimeError):
+                self.claim(readback_only=readback)
+
+    def test_legacy_cancellation_proof_must_be_fresh(self):
+        first = self.native_claim('native-A-operation')
+        cancelled = deploy.cancel_prepared(self.runtime, first['operation_id'], first['fingerprint'])
+        original = (self.runtime / claim.FILENAME).read_bytes()
+        path = self.app / 'packages/application/fbs_snapshot_cost.py'
+        path.write_bytes(path.read_bytes() + b'\n# drift after cancel\n')
+        with self.assertRaises(RuntimeError):
+            self.claim('native-B-operation')
+        self.assertEqual(deploy.load(self.runtime), cancelled)
+        self.assertEqual((self.runtime / claim.FILENAME).read_bytes(), original)
+
+    def test_cancelled_receipt_survives_interrupted_successor_and_later_cancel(self):
+        first = self.native_claim('native-A-operation')
+        native_cancel = deploy.cancel_prepared(self.runtime, first['operation_id'], first['fingerprint'])
+        original = (self.runtime / claim.FILENAME).read_bytes()
+        # On old runtime the only copy is the singleton. A controller can die
+        # around any durable write: tombstone A, archive A/B, singleton or owner.
+        a, b = first['operation_id'], 'native-B-operation'
+        paths = [claim._record_path(self.runtime, 'cancel', a), claim._record_path(self.runtime, 'claim', a),
+                 claim._record_path(self.runtime, 'claim', b), self.runtime / claim.FILENAME,
+                 self.runtime / deploy.FILENAME]
+        initial = {p: p.read_bytes() if p.exists() else None for p in paths}
+        atomic = barrier._atomic_write_private_json
+        from packages.application import business_data_held_formula as held
+        if hasattr(held, 'read_claim'):
+            # Updated native has its own immutable writer ordering and crash matrix.
+            saved = self.claim(b)
+            deploy.cancel_prepared(self.runtime, b, saved['fingerprint'])
+            with self.assertRaises(RuntimeError):
+                self.claim(a)
+            return
+        for path in paths:
+            for after in (False, True):
+                with self.subTest(write=path.name, after=after):
+                    for file, data in initial.items():
+                        if data is None:
+                            file.unlink(missing_ok=True)
+                        else:
+                            file.write_bytes(data)
+                    claim._record_path(self.runtime, 'cancel', b).unlink(missing_ok=True)
+                    def crash(file, value):
+                        if file == path and not after:
+                            raise InterruptedError('before write')
+                        atomic(file, value)
+                        if file == path and after:
+                            raise InterruptedError('after write')
+                    with patch.object(barrier, '_atomic_write_private_json', side_effect=crash):
+                        with self.assertRaises(InterruptedError):
+                            self.claim(b)
+                    prepared = self.claim(b)
+                    self.assertEqual(prepared['operation_id'], b)
+                    self.assertEqual(json.loads(claim._record_path(self.runtime, 'claim', a).read_text()), json.loads(original))
+                    self.assertEqual(json.loads(claim._record_path(self.runtime, 'cancel', a).read_text())['owner'], native_cancel)
+                    self.assertEqual(self.claim(b, readback_only=True), prepared)
+                    cancelled_b = deploy.cancel_prepared(self.runtime, b, prepared['fingerprint'])
+                    for obsolete in (a, b):
+                        with self.assertRaises(RuntimeError):
+                            self.claim(obsolete)
+                    self.assertEqual(deploy.load(self.runtime), cancelled_b)
+
+    def test_ssh_lost_response_requests_one_readback_with_original_identity(self):
+        from ci import github_release_runner as runner
+        for err in (subprocess.TimeoutExpired('ssh', 120), subprocess.CalledProcessError(255, 'ssh'),
+                    subprocess.CalledProcessError(1, 'ssh')):
+            with patch.object(runner.runner, 'configure_ssh'), \
+                    patch.object(runner, 'remote_shell', side_effect=lambda **kw: str(kw['readback_only'])) as shell, \
+                    patch.object(runner.subprocess, 'run', side_effect=[err, None]):
+                if isinstance(err, subprocess.CalledProcessError) and err.returncode == 1:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        runner.prepare_deploy_ownership('same-operation')
+                    self.assertEqual(shell.call_count, 1)
+                else:
+                    runner.prepare_deploy_ownership('same-operation')
+                    self.assertEqual([c.kwargs['readback_only'] for c in shell.call_args_list], [False, True])
+                    self.assertEqual({c.kwargs['operation'] for c in shell.call_args_list}, {'same-operation'})
+
+    def test_cancelled_owner_from_a_closed_window_allows_new_unchanged_pause(self):
+        from apps.hosted_runtime_deploy_barrier_protection_smoke import ProtectionTests
+        fixture = ProtectionTests('test_prepared_cancel_wins_and_then_sync_start_is_refused')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.held()
+        options = dict(systemd=fixture.systemd, activity_reader=fixture.activity,
+                       proc_root=fixture.proc, app_dir=fixture.runtime)
+        first = claim.claim(fixture.runtime, 'abandoned-release-A', **options)
+        deploy.cancel_prepared(fixture.runtime, first['operation_id'], first['fingerprint'])
+        self.assertEqual(pause.resume(fixture.runtime, **fixture.options)['status'], 'restored')
+        self.assertEqual(pause.pause(fixture.runtime, **dict(fixture.options, window_id='new-independent-window'))['status'], 'held')
+        second = claim.claim(fixture.runtime, 'release-new-window', **options)
+        self.assertEqual((second['phase'], second['window_id']), ('prepared', 'new-independent-window'))
+        deploy.cancel_prepared(fixture.runtime, second['operation_id'], second['fingerprint'])
+        with self.assertRaises(RuntimeError):
+            claim.claim(fixture.runtime, first['operation_id'], **options)
 
     def test_transport_is_one_quoted_read_proof_and_claim(self):
         command = claim.remote_shell(app_dir="/app 'quoted", runtime_dir='/state',
