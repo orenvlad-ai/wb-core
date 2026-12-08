@@ -29,6 +29,7 @@ RUNTIME = Path('/opt/wb-core-runtime/state')
 HISTORY_CONTRACT = Path('artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json')
 RECORD = '.business-data-cycle-dispatch.json'
 OCCUPIED_TICK = '.business-data-cycle-occupied-tick.json'
+READBACK_TICK = '.business-data-cycle-readback-tick.json'
 LOCK = '.business-data-cycle-dispatch.lock'
 MAXIMUM = 16384
 TERMINAL = {'complete', 'degraded', 'failed', 'interrupted'}
@@ -240,11 +241,22 @@ def _prepare(runtime, now):
         from packages.application.wb_buyer_cycle_stage import load_policy
         if load_policy(runtime)['mode'] == 'cycle':
             observed = profile.read_private(Path(runtime) / OCCUPIED_TICK, optional=True) or {}
-            previous = (observed['cycle_id'] if observed.get('slot_utc') == slot
-                        else store.scheduled_cycle_at_boundary(slot))
+            previous = store.scheduled_cycle_at_boundary(slot)
+            reason = 'previous_cycle_occupied_tick'
+            if not previous and observed.get('slot_utc') == slot:
+                previous = observed['cycle_id']
+                reason = observed.get('reason', reason)
+            if not previous:
+                probe = profile.read_private(Path(runtime) / READBACK_TICK, optional=True) or {}
+                if probe.get('slot_utc') == slot:
+                    worker = store.read(probe['cycle_id'])
+                    if (worker and worker['slot_utc'] < slot and worker['status'] == 'interrupted'
+                            and not worker.get('finished_at')):
+                        previous = probe['cycle_id']
+                        reason = 'previous_cycle_end_unknown_at_tick'
             if previous:
                 return {'status': 'wait_next_slot', 'accepted': False, 'source_effects_started': False,
-                        'reason': 'previous_cycle_occupied_tick', 'slot_utc': slot, 'blocking_cycle_id': previous}
+                        'reason': reason, 'slot_utc': slot, 'blocking_cycle_id': previous}
     _, request_fp, cycle_id, _ = store._request_identity(request_key=key, slot_utc=slot, config=config)
     scope.update(request_key=key, request_fingerprint=request_fp, cycle_id=cycle_id)
     body = _encode(_canonical(scope).encode())
@@ -306,6 +318,8 @@ def readback_fenced(entrypoint, dispatch_id):
                 and receipt.get('trigger_kind') == 'scheduled' and receipt['slot_utc'] < tick
                 and datetime.fromisoformat(receipt['started_at']) <= datetime.fromisoformat(tick)):
             result['occupied_slot_utc'] = tick
+        elif result['status'] == 'interrupted' and receipt.get('trigger_kind') == 'scheduled' and not receipt.get('finished_at'):
+            result['unknown_finish_observed_slot'] = tick
         return result
 
     with entrypoint.operator_jobs._lock:
@@ -499,12 +513,46 @@ def manual_status(runtime, request_id):
     return _request('GET', manual_request_id=request_id)
 
 
-def _remember_occupied_tick(runtime, slot_utc, cycle_id):
+def _remember_occupied_tick(runtime, slot_utc, cycle_id, reason='previous_cycle_occupied_tick'):
     from packages.application.business_data_write_barrier import _atomic_write_private_json
-    proof = {'slot_utc': slot_utc, 'cycle_id': cycle_id}
+    proof = {'slot_utc': slot_utc, 'cycle_id': cycle_id, 'reason': reason}
     path = runtime / OCCUPIED_TICK
     if profile.read_private(path, optional=True) != proof:
         _atomic_write_private_json(path, proof)
+
+
+def _launcher_calendar_tick():
+    return latest_slot(datetime.now(timezone.utc))
+
+
+def _read_previous(runtime, identity, *, scheduled):
+    from packages.application.wb_buyer_cycle_stage import load_policy
+    from packages.application.business_data_write_barrier import _atomic_write_private_json
+    value = _decode(identity)
+    if value['schema'] != 1 or load_policy(runtime)['mode'] != 'cycle':
+        return _request('GET', identity)
+    path = runtime / READBACK_TICK
+    previous = profile.read_private(path, optional=True) or {}
+    unresolved = previous.get('slot_utc') if previous.get('cycle_id') == value['cycle_id'] else None
+    if scheduled:
+        # Persist the co-located launcher's tick before GET. It survives a lost
+        # reply or process death until the same operation has a known outcome.
+        probe = {'cycle_id': value['cycle_id'], 'slot_utc': _launcher_calendar_tick()}
+        if probe != previous:
+            _atomic_write_private_json(path, probe)
+    result = _request('GET', identity)
+    if result.get('dispatch_id') != identity or result.get('accepted') is None:
+        return result
+    if (scheduled or unresolved) and result.get('occupied_slot_utc'):
+        _remember_occupied_tick(runtime, result['occupied_slot_utc'], value['cycle_id'])
+    elif unresolved and result.get('unknown_finish_observed_slot'):
+        # The server bounds the probe if the host clock moved backwards.
+        tick = min(unresolved, result['unknown_finish_observed_slot'])
+        if tick > value['slot']:
+            _remember_occupied_tick(runtime, tick, value['cycle_id'], 'previous_cycle_end_unknown_at_tick')
+    if scheduled or unresolved:
+        _atomic_write_private_json(path, {})
+    return result
 
 
 def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_of_date=None):
@@ -536,7 +584,7 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
                 # Resolve this same operation first. Unknown/active never
                 # authorizes another slot or resend of the old POST.
                 try:
-                    result = _request('GET', record['dispatch_id'])
+                    result = _read_previous(runtime, record['dispatch_id'], scheduled=manual_request_id is None)
                 except Exception:
                     return {'status': 'unknown', 'accepted': None, 'dispatch_id': record['dispatch_id']}
                 if result.get('dispatch_id') != record['dispatch_id']:
@@ -544,10 +592,6 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
                 terminal = (result.get('accepted') is True and result.get('status') in TERMINAL) or (
                     result.get('accepted') is False and result.get('status') == 'expired_not_accepted')
                 phase = 'terminal' if terminal else ('accepted' if result.get('accepted') is True else 'uncertain')
-                if manual_request_id is None and result.get('occupied_slot_utc'):
-                    from packages.application.wb_buyer_cycle_stage import load_policy
-                    if load_policy(runtime)['mode'] == 'cycle':
-                        _remember_occupied_tick(runtime, result['occupied_slot_utc'], result['receipt']['cycle_id'])
                 record = dict(record, phase=phase, last_status=result.get('status', 'unknown'))
                 _write_record(runtime, record)
                 if not terminal:
