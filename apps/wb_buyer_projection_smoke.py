@@ -76,12 +76,20 @@ def main():
             record(runtime, "after-cutoff", "2026-12-06T15:10:00.000001Z", nm=2)
             assert load_daily_projection(runtime, DAY, [1, 2]) == frozen
             assert load_daily_projection(runtime, "2026-12-05", [1, 2])["diagnostics"]["slot_started_at"] == ""
+        def source_for(payload):
+            source = SimpleNamespace(authenticated_buyer_lookup={item.nm_id: item for item in payload.items})
+            return SimpleNamespace(statuses=[SimpleNamespace(source_key="wb_buyer_authenticated", temporal_slot="today_current", diagnostics=payload.diagnostics)],
+                slot_lookups={"today_current": source})
         payload = projection_payload(frozen, business_date=DAY)
-        source = SimpleNamespace(authenticated_buyer_lookup={item.nm_id: item for item in payload.items})
-        live_sources = SimpleNamespace(statuses=[SimpleNamespace(source_key="wb_buyer_authenticated", temporal_slot="today_current", diagnostics=payload.diagnostics)],
-            slot_lookups={"today_current": source})
+        live_sources = source_for(payload)
+        source = live_sources.slot_lookups["today_current"]
         slots = [SimpleNamespace(slot_key="today_current", column_date=DAY)]
         evaluator = SimpleNamespace(config_for_metric=lambda *_: [SimpleNamespace(nm_id=1), SimpleNamespace(nm_id=2)])
+        late_key = "SKU:1|buyer_wallet_price_rub"
+        late_cell = authenticated_buyer_presentation(rows=[["wallet", late_key, 399]], slots=slots,
+            live_sources=source_for(projection_payload(late, business_date=DAY)), evaluator=evaluator)[late_key][DAY]
+        assert "Для 1 из 1 SKU в дневное значение вошёл замер вне исходного трёхчасового окна" in late_cell["reason"]
+        assert late_cell["source_observed_at"] == "2026-12-06T15:10:00Z"
         presentations = authenticated_buyer_presentation(rows=[["visited", "SKU:1|buyer_wallet_price_rub", 399],
             ["waiting", "SKU:2|buyer_wallet_price_rub", ""]], slots=slots, live_sources=live_sources, evaluator=evaluator)
         waiting = presentations["SKU:2|buyer_wallet_price_rub"][DAY]

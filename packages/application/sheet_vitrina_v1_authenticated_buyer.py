@@ -188,7 +188,7 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                        (f"Новое измерение окна: {fresh}/{len(ids)} SKU. " if slot_known else "") +
                        (f"Фактическое время метрики: {measured}. " if measured else "Подходящего измерения за день нет. "))
             if covered and slot_known and fresh < covered:
-                reason += "Сохранено более раннее дневное измерение с его исходным временем. "
+                reason += f"Для {covered - fresh} из {len(ids)} SKU в дневное значение вошёл замер вне исходного трёхчасового окна. "
             if failed:
                 reason += "Последняя попытка: " + "; ".join(f"{a['measured_at']} — {a['reason']}" for a in failed[:3]) + ". "
             stage = dict(diagnostics.get("stage_result") or {})
