@@ -4,7 +4,7 @@ These immutable acknowledgements are not cost authority or a second queue.
 The native source, preparation intent, WarehouseFunctional, dated accounting
 and Finance publishers remain the owners of every business fact.
 """
-from contextlib import closing, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -343,13 +343,82 @@ def _check_independent_handoff(runtime, handoff):
         if owner is not None and hasattr(owner, 'check_independent'):
             owner.check_independent()
             continue
-        paths = {str(row[1]): Path(row[2]).resolve() for row in live.execute('PRAGMA database_list') if row[1]!='temp'}
+        paths = {str(row[1]): Path(row[2]).resolve() for row in sqlite3.Connection.execute(live, 'PRAGMA database_list') if row[1]!='temp'}
         if isinstance(expected, dict):
             for schema, path in paths.items():
-                if path != operational and live.execute('PRAGMA '+schema+'.data_version').fetchone()[0] != expected[schema]:
+                if path != operational and sqlite3.Connection.execute(live, 'PRAGMA '+schema+'.data_version').fetchone()[0] != expected[schema]:
                     raise ValueError('supplier_completion_handoff_changed')
         elif paths.get('main') != operational and observe(live) != expected:
             raise ValueError('supplier_completion_handoff_changed')
+
+
+@contextmanager
+def _reserve_completion_sources(runtime, paths):
+    """Exclude concurrent source commits only for one operational COMMIT attempt."""
+    from packages.application import fbs_accounting_runtime as accounting
+    from packages.application.storage_registry import generation_pin
+    book = accounting.path(runtime.runtime_dir).resolve()
+    with ExitStack() as leases:
+        try:
+            leases.enter_context(generation_pin(runtime.runtime_dir))
+            if book in paths:
+                leases.enter_context(accounting.writer_lock(runtime.runtime_dir))
+        except BlockingIOError as exc:
+            raise sqlite3.OperationalError("database is locked") from exc
+        for path in sorted(paths):
+            reader = leases.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)))
+            reader.execute("PRAGMA query_only=ON")
+            reader.execute("BEGIN")
+            reader.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchone()
+            if reader.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                # The established rollback-journal read lock prevents even an
+                # already-started writer from committing during this attempt.
+                continue
+            # A WAL snapshot alone cannot exclude another commit. Reserve the
+            # native writer as Finance does. SQLite can silently fall back to
+            # readonly even for mode=rw; opening a writable handle to a known
+            # identity cell tests the actual capability without writing a byte.
+            try:
+                writer = leases.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)))
+                writer.execute("BEGIN IMMEDIATE")
+                table, column = (
+                    ("accounting_current", "version") if path == book
+                    else ("finance_raw_schema_meta", "generation_id")
+                )
+                writer.blobopen(table, column, 1, readonly=False).close()
+                writer.execute("PRAGMA query_only=ON")
+            except sqlite3.OperationalError as exc:
+                code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 255
+                if code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM):
+                    raise ValueError("supplier_completion_source_reservation_pending") from exc
+                raise
+        yield
+
+
+def _commit_completions(conn, runtime, handoffs):
+    if not handoffs:
+        conn.commit()
+        return
+    observers = {live for handoff in handoffs for live, _, _ in handoff}
+    paths = {
+        Path(row[2]).resolve()
+        for live in observers for row in sqlite3.Connection.execute(live, "PRAGMA database_list")
+        if row[1] != "temp" and row[2]
+    } - {Path(runtime.db_path).resolve()}
+
+    def validate():
+        for handoff in handoffs:
+            _check_independent_handoff(runtime, handoff)
+
+    # A DELETE-mode writer may already be waiting for our new shared lease.
+    # A separate proof observer must then fail immediately, release that lease
+    # and let the writer finish before the next attempt.
+    with ExitStack() as settings:
+        for observer in observers:
+            timeout = int(observer.execute("PRAGMA busy_timeout").fetchone()[0])
+            observer.execute("PRAGMA busy_timeout=0")
+            settings.callback(observer.execute, f"PRAGMA busy_timeout={timeout}")
+        conn.commit_with_guard(validate, reserve=lambda: _reserve_completion_sources(runtime, paths))
 
 
 def _insert_completion(conn, operation_id, proof):
@@ -361,13 +430,16 @@ def record_completion(runtime, operation_id, *, seller_id="canonical", now=None)
     from packages.application.warehouse_functional_lock import require_warehouse_job_owner, warehouse_functional_write_lock
     require_heavy_owner(runtime.runtime_dir);require_warehouse_job_owner(runtime.runtime_dir)
     with ExitStack() as stack:
-        prepared = _prepare_completion(runtime, operation_id, seller_id=seller_id, now=now, stack=stack)
+        from packages.application.operator_supplier_cost_proof import FinanceProofCohort
+        finance = FinanceProofCohort(runtime, seller_id=seller_id, stack=stack)
+        prepared = _prepare_completion(runtime, operation_id, seller_id=seller_id, now=now, stack=stack, finance_cohort=finance)
         if 'saved' in prepared:return prepared['saved']
+        finance.seal(changed_reason="supplier_completion_handoff_changed")
         with warehouse_functional_write_lock(runtime.runtime_dir, timeout_seconds=5), closing(connect_sqlite(runtime.db_path)) as conn:
             conn.row_factory = sqlite3.Row;conn.execute('BEGIN IMMEDIATE')
             _validate_completion(conn, operation_id, prepared['proof'], prepared['handoff'])
             _insert_completion(conn, operation_id, prepared['proof'])
-            conn.commit_with_guard(lambda: _check_independent_handoff(runtime, prepared['handoff']))
+            _commit_completions(conn, runtime, [prepared['handoff']])
     return {'state': 'completed', 'complete': True}
 
 
@@ -445,12 +517,9 @@ def reconcile(runtime, *, seller_id="canonical", now=None):
                                 _check_independent_handoff(runtime, item['handoff'])
                                 _insert_completion(conn, identity, item['proof'])
                                 values[identity] = {'state':'completed', 'complete':True}
-                        def check_commit_handoffs():
-                            for identity in order:
-                                item = prepared.get(identity)
-                                if item and 'saved' not in item and identity not in failures:
-                                    _check_independent_handoff(runtime, item['handoff'])
-                        conn.commit_with_guard(check_commit_handoffs)
+                        handoffs = [prepared[identity]['handoff'] for identity in order
+                                    if identity in prepared and 'saved' not in prepared[identity] and identity not in failures]
+                        _commit_completions(conn, runtime, handoffs)
                 except (ValueError, sqlite3.OperationalError) as exc:
                     # Independent raw/book drift invalidates this uncommitted
                     # cohort; persist retry outcomes after its rollback. No

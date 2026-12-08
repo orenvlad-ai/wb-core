@@ -345,10 +345,12 @@ class FinanceProofCohort:
         operational = Path(self.runtime.db_path).resolve()
         if self._authority() != self.expected[1]:
             raise ValueError('supplier_finance_cohort_authority_changed')
-        for row in self.conn.execute('PRAGMA database_list'):
+        # The receipt's outer COMMIT loop owns retries. The registry's wrapped
+        # execute would otherwise keep our read lease while retrying a pending writer.
+        for row in sqlite3.Connection.execute(self.conn, 'PRAGMA database_list'):
             schema = str(row[1])
             if schema != 'temp' and Path(row[2]).resolve() != operational:
-                if self.conn.execute('PRAGMA '+schema+'.data_version').fetchone()[0] != self.expected[0][schema]:
+                if sqlite3.Connection.execute(self.conn, 'PRAGMA '+schema+'.data_version').fetchone()[0] != self.expected[0][schema]:
                     raise ValueError('supplier_completion_handoff_changed')
 
     def _check_open_error(self):
@@ -356,12 +358,12 @@ class FinanceProofCohort:
             error_type, args = self.open_error
             raise error_type(*args)
 
-    def seal(self):
+    def seal(self, *, changed_reason='supplier_finance_read_snapshot_changed'):
         self._check_open_error()
         if self.conn is not None:
             self.conn.commit()
             if self._observe(self.conn) != self.expected:
-                raise ValueError('supplier_finance_read_snapshot_changed')
+                raise ValueError(changed_reason)
         self.sealed = True
 
 
@@ -468,7 +470,29 @@ def read_native_proof(runtime, operation_id, *, seller_id="canonical", now=None,
                                   version_id=version["version_id"], connection=conn)
         if not wb["complete"] or not wb["authority_complete"]:
             raise ValueError("supplier_exact_wb_authority_incomplete:" + wb["reason"])
-        book, book_version = accounting.load(runtime.runtime_dir)
+        book_conn = None
+        if handoff is not None:
+            # Observe the file we actually read, including edits to an existing revision.
+            book_path = accounting.path(runtime.runtime_dir)
+            def book_state(live):
+                try:
+                    stat = book_path.stat()
+                except OSError as exc:
+                    raise ValueError("supplier_completion_handoff_changed") from exc
+                return (stat.st_dev, stat.st_ino, token(live))
+            try:
+                original = book_path.stat()
+            except FileNotFoundError as exc:
+                raise ValueError("supplier_accounting_not_active") from exc
+            book_conn = stack.enter_context(accounting.readonly_book_connection(runtime.runtime_dir))
+            book_before = book_state(book_conn)
+            if (original.st_dev, original.st_ino) != book_before[:2]:
+                raise ValueError("supplier_completion_handoff_changed")
+            book, book_version = accounting.load_detached(runtime.runtime_dir, book_conn)
+            if book_state(book_conn) != book_before:
+                raise ValueError("supplier_completion_handoff_changed")
+        else:
+            book, book_version = accounting.load(runtime.runtime_dir)
         if not book or not book["active"]:
             raise ValueError("supplier_accounting_not_active")
         bound = book["wb_days"].get(day)
@@ -549,11 +573,8 @@ def read_native_proof(runtime, operation_id, *, seller_id="canonical", now=None,
             raise ValueError("supplier_read_snapshot_changed")
         if handoff is not None:
             handoff.append((conn, token, before))
-            book_conn = stack.enter_context(closing(source.readonly(accounting.path(runtime.runtime_dir))))
-            book_before = token(book_conn)
             pointer = book_conn.execute("SELECT version FROM accounting_current WHERE singleton=1").fetchone()[0]
-            book_conn.commit()
-            if pointer != book_version or token(book_conn) != book_before:
+            if pointer != book_version or book_state(book_conn) != book_before:
                 raise ValueError("supplier_accounting_readback_changed")
-            handoff.append((book_conn, token, book_before))
+            handoff.append((book_conn, book_state, book_before))
         return proof
