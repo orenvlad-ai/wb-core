@@ -15,6 +15,11 @@ ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 
 from packages.application.storage_registry import StoreRegistry
+from packages.application.search_cluster_cleaner_store import CleanerStore
+from packages.application.business_data_write_barrier import barrier_status
+from packages.application.search_cluster_cleaner_admission import process_identity
+from packages.application.secondary_worker_release import CLEANER
+from ci.loopback_listener_proof import owned_loopback_listener
 from packages.contracts.search_cluster_cleaner import Account
 
 ADMISSION=Path('/var/lib/wb-core/search-cluster-cleaner-admission')
@@ -56,28 +61,66 @@ def check(*,phase:str,expected_sha:str,runtime_dir:Path,admission_dir:Path=ADMIS
     check_deployment()
     # The narrow listener must exist, preserve the same auth boundary, and
     # reject an unrelated path. No session cookie or WB token is used.
-    _listener_ready(phase=phase,deadline=deadline,sleep=sleep)
+    store = CleanerStore(StoreRegistry(runtime_dir), admission_dir=admission_dir)
+    separated = store.separated
+    systemd = None
+    if separated:
+        from apps.secondary_worker_deploy import unit_state
+        systemd = unit_state(CLEANER)
+    inactive = systemd is not None and systemd['ActiveState'] == 'inactive'
+    if not inactive:
+        _listener_ready(phase=phase,deadline=deadline,sleep=sleep)
     check_deployment()  # Startup waiting cannot retain an earlier SHA/phase proof.
     config=json.loads((admission_dir/'stage-e-config.json').read_text(encoding='utf-8'))
     account=Account(config['seller_id'],config['account_scope']).key
-    with StoreRegistry(runtime_dir).session('operational',mode='ro',operation='cleaner_release_probe') as conn:
+    if time.monotonic() >= deadline:
+        raise RuntimeError('cleaner worker not ready for ' + phase)
+    with store.read() as conn:
+        if store.separated != separated:
+            raise RuntimeError('cleaner owner changed during probe')
         conn.execute('PRAGMA query_only=ON')
-        row=conn.execute('SELECT enabled,baseline_ready,restore_hold,transport_enabled FROM cleaner_settings WHERE account=?',(account,)).fetchone()
+        if not conn.in_transaction:
+            conn.execute('BEGIN')
+        row=conn.execute('SELECT generation,enabled,baseline_ready,restore_hold,transport_enabled FROM cleaner_settings WHERE account=?',(account,)).fetchone()
         schedule_table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleaner_daily_schedules'").fetchone()
         scheduled=conn.execute('SELECT count(*) FROM cleaner_daily_schedules WHERE account=? AND enabled=1',(account,)).fetchone()[0] if schedule_table else 0
-    if not row or row['enabled']!=0 or row['baseline_ready']!=1 or row['restore_hold']!=1 or row['transport_enabled']!=0:
+    if not row or row['generation'] != config['generation'] or row['enabled']!=0 or row['baseline_ready']!=1 or row['restore_hold']!=1 or row['transport_enabled']!=0:
         raise RuntimeError('manual-only cleaner setting mismatch')
+    settings = dict(settings_source='dedicated' if separated else 'operational', generation=row['generation'],
+                    daily_enabled_count=scheduled, schedule='configured' if scheduled else 'off')
+    if inactive:
+        check_deployment()
+        if unit_state(CLEANER) != systemd:
+            raise RuntimeError('inactive cleaner changed during probe')
+        return dict(ok=True, phase=phase, sha=expected_sha, worker='inactive', **settings)
     accepted={'ready','busy','waiting_wb'} if phase=='after_complete' else {'armed'}
+    if phase == 'after_complete':
+        held = barrier_status(runtime_dir)
+        if held['active']:
+            if held['phase'] != 'held' or held['hold_confirmed'] is not True:
+                raise RuntimeError('cleaner maintenance barrier unconfirmed')
+            accepted = {'maintenance'}
+
     while True:
         if time.monotonic()>=deadline:raise RuntimeError('cleaner worker not ready for '+phase)
         try:
             health=json.loads((admission_dir/'self-service-worker-health.json').read_text(encoding='utf-8'))
             pid=health.get('pid')
-            if isinstance(pid,int) and pid>0:os.kill(pid,0)
+            if type(pid) is int and pid>0:os.kill(pid,0)
             else:raise ValueError('worker PID unavailable')
-            if health.get('state') in accepted and time.time()-float(health.get('updated_at') or 0)<10:
+            owner_matches = health.get('service_owner', False) is separated
+            if separated:
+                parent = int(systemd['MainPID'])
+                startup = json.loads((runtime_dir / ('.startup-' + CLEANER + '.json')).read_text())
+                owner_matches = (owner_matches
+                                 and startup == dict(pid=parent, sha=expected_sha, invocation=systemd['InvocationID'])
+                                 and health.get('identity') == process_identity(pid)
+                                 and health.get('supervisor_identity') == process_identity(parent)
+                                 and owned_loopback_listener(parent, 8776) and unit_state(CLEANER) == systemd)
+            if owner_matches and health.get('state') in accepted and 0 <= time.time()-float(health.get('updated_at') or 0)<10:
+                check_deployment()
                 return dict(ok=True,phase=phase,sha=expected_sha,listener='auth_protected',worker=health['state'],
-                            daily_enabled_count=scheduled,schedule='configured' if scheduled else 'off')
+                            **settings)
         except (OSError,ValueError,TypeError):pass
         if time.monotonic()>=deadline:raise RuntimeError('cleaner worker not ready for '+phase)
         sleep(min(0.5,max(0,deadline-time.monotonic())))

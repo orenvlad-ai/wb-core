@@ -10,7 +10,7 @@ Type=simple
 WorkingDirectory=/opt/wb-core-runtime/app
 EnvironmentFile=/opt/wb-ai/.env
 Environment=REGISTRY_UPLOAD_RUNTIME_DIR=/opt/wb-core-runtime/state
-ExecStart=/usr/bin/python3 /opt/wb-core-runtime/app/apps/search_cluster_cleaner_service.py
+ExecStart=/usr/bin/python3 /opt/wb-core-runtime/app/apps/search_cluster_cleaner_service.py --systemd-service
 Restart=on-failure
 RestartSec=5s
 KillMode=control-group
