@@ -1508,7 +1508,7 @@ class ComplaintsResumeTests(unittest.TestCase):
         with patch.dict(registry, MainPID='43'), self.assertRaisesRegex(RuntimeError, 'predecessor live proof differs'):
             claim('foreign-registry-restart')
         self.assertEqual(deploy.load(self.runtime), cancelled)
-        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+        with self.assertRaisesRegex(RuntimeError, 'cancelled deploy operation cannot be restarted'):
             claim(op)
         fresh = claim('replacement-release')
         with self.assertRaisesRegex(RuntimeError, 'proof changed'):
@@ -1545,7 +1545,7 @@ class ComplaintsResumeTests(unittest.TestCase):
         replacement = premerge.claim(self.runtime, 'new-release', **ctx)
         self.assertEqual(replacement['phase'], 'prepared')
         deploy.cancel_prepared(self.runtime, 'new-release', replacement['fingerprint'])
-        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+        with self.assertRaisesRegex(RuntimeError, 'cancelled deploy operation cannot be restarted'):
             premerge.claim(self.runtime, 'cancelled-before-upgrade', **ctx)
         self.assertEqual(formula.preview(self.runtime, **self.preview_options), original)
         self.assertTrue(barrier.barrier_status(self.runtime)['active'])
@@ -1570,7 +1570,7 @@ class ComplaintsResumeTests(unittest.TestCase):
         baseline = pause.load_state(self.runtime)['baseline_fingerprint']
         singleton = self.runtime / held.FILENAME
         original = singleton.read_bytes()
-        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+        with self.assertRaisesRegex(RuntimeError, 'cancelled deploy operation cannot be restarted'):
             premerge.claim(self.runtime, 'old-cancelled', **ctx)
         with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
             premerge.claim(self.runtime, restored['operation_id'], **ctx)
