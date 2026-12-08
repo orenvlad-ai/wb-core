@@ -3155,7 +3155,16 @@ class RegistryUploadHttpEntrypoint:
             priority = cycle_backup_priority(self.runtime.runtime_dir, now=self.now_factory())
             if priority['priority']:
                 return handoff_cycle_backup(self.runtime.runtime_dir)
-            heavy = HeavyAdmissionLease(self.runtime.runtime_dir, operation='cycle', independent=True)
+            try:
+                heavy = HeavyAdmissionLease(self.runtime.runtime_dir, operation='cycle', independent=True)
+            except HeavyAdmissionBusy:
+                from packages.application.wb_buyer_cycle_stage import load_policy
+                if (_dispatch_id is None or not request_key.startswith('selected-cycle:')
+                        or load_policy(self.runtime.runtime_dir)['mode'] != 'cycle'):
+                    raise
+                # Only acquisition is known to precede receipt creation. A later
+                # exception, including uncertain worker start, must reach readback.
+                return {'status': 'heavy_busy', 'accepted': False, 'source_effects_started': False}
             try:
                 # EX is already acquired, but not entered/bound to the parent:
                 # the actual job worker must remain its sole eventual owner.
@@ -13901,6 +13910,7 @@ def _merge_source_group_ready_snapshot(
         row_id for row_id in merged_row_ids
         if row_id == WEIGHTED_PRICE_ROW_ID
         or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating"}
+        or _metric_key_from_row_id(row_id) in AUTHENTICATED_BUYER_METRIC_KEYS
     }
     if presentation_row_ids:
         presentation = deepcopy(previous_metadata.get("server_cell_presentation", {}))

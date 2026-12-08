@@ -1595,6 +1595,9 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/wb_buyer_authenticated_observations.py",
+        "packages/application/sheet_vitrina_v1_authenticated_buyer.py",
+        "packages/application/wb_buyer_projection_history.py",
         "packages/application/sku_catalog.py",
         "packages/application/cycle_catalog_scopes.py",
         "packages/application/stock_catalog_scope.py",
@@ -1803,6 +1806,16 @@
         "apps/wb_buyer_authenticated_collect.py",
         "apps/wb_buyer_authenticated_admission_smoke.py",
         "apps/wb_buyer_authenticated_collect_smoke.py",
+        "apps/wb_buyer_cycle_control.py",
+        "apps/wb_buyer_cycle_seller_reader.py",
+        "apps/wb_buyer_cycle_stage_smoke.py",
+        "apps/wb_buyer_cycle_priority_smoke.py",
+        "apps/wb_buyer_projection_smoke.py",
+        "apps/wb_buyer_group_projection_smoke.py",
+        "apps/wb_buyer_metric_attempt_smoke.py",
+        "packages/application/wb_buyer_cycle_stage.py",
+        "packages/application/wb_buyer_cycle_priority.py",
+        "packages/application/wb_buyer_projection_history.py",
         "apps/wb_buyer_authenticated_observations_smoke.py",
         "apps/sheet_vitrina_v1_authenticated_buyer_integration_smoke.py",
         "apps/sheet_vitrina_v1_authenticated_buyer_ready_smoke.py",
@@ -1822,6 +1835,11 @@
         "artifacts/registry_upload_http_entrypoint/input/hosted_runtime_target__europe_api.json"
       ],
       "commands": [
+        ["python3", "apps/wb_buyer_cycle_priority_smoke.py"],
+        ["python3", "apps/wb_buyer_cycle_stage_smoke.py"],
+        ["python3", "apps/wb_buyer_projection_smoke.py"],
+        ["python3", "apps/wb_buyer_group_projection_smoke.py"],
+        ["python3", "apps/wb_buyer_metric_attempt_smoke.py"],
         ["python3", "apps/wb_buyer_authenticated_observations_smoke.py"],
         ["python3", "apps/wb_buyer_authenticated_collect_smoke.py"],
         ["python3", "apps/wb_buyer_authenticated_admission_smoke.py"],

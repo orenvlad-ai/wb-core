@@ -360,3 +360,44 @@ ID for the full-cycle pilot; unknown POST means same-ID GET, never old POST rese
 Prove terminal ready/CURRENT/native acknowledgement and measure production phases.
 The target receipt proves scheduling configuration, not successful data update;
 code readiness and restore RTO do not provide a backup or cycle duration SLA.
+
+### Buyer prices in the selected cycle
+
+The buyer collector has an additional, opt-in owner setting. An absent private
+`.wb-buyer-cycle-policy.json` selects the existing standalone collector. In
+cycle mode the accepted scheduled worker measures before it collects the inputs
+for Ready. The cycle keeps its existing heavy and procedure leases through
+History. The legacy timer and manual collector read the same owner setting.
+Historical recovery and manual full-cycle requests use saved observations.
+
+For a disposable stand with the three-hour profile already selected, use
+`python3 apps/wb_buyer_cycle_control.py --runtime-dir "$STAND" switch cycle`.
+The switch acquires exclusive admission, reconciles outstanding batches and
+records the transition. A busy result leaves the current owner in place. The
+reverse switch is `switch legacy`. The control command changes the local owner
+setting. The systemd calendar stays under its existing operator controls.
+
+The trial gives the buyer up to 2,400 seconds from entry to its stage. Session
+checks and retries use the same deadline. Early completion immediately returns
+control to the cycle. At expiry the queue records the missing SKUs and the cycle
+publishes the available measurements. Allow 9,600 seconds for the remaining
+sources, warehouse, Ready and History when planning capacity. The resulting
+200-minute estimate can extend past a scheduled start. An occupied calendar tick
+is skipped; the next free three-hour tick can start a new cycle. Measurements
+after the skipped tick retain their daily value and actual timestamp. Slot
+freshness uses the original three-hour interval.
+
+Deployment preserves the stored owner. Enabling the trial is a separate operation
+using `switch cycle --budget-seconds 2400 --reserve-seconds 9600`.
+
+`status` reads recent slots, outstanding SKU IDs and pending login requests.
+When login is required, the operator completes the existing buyer login, then
+uses `confirm-session` for the verified current generation. The next scheduled
+slot picks up eligible work and retains the measurement's actual date and time.
+The status of a previously finished slot remains evidence of that slot.
+
+Positive dated orders or physical WB / available FBS stock raise the SKU's
+measurement priority. Missing rows, observed zeroes and confirmed activity have
+separate states. Assortment and business-completeness results are diagnostic.
+Daily buyer prices and the calculated non-wallet discount each keep their own
+observation reference. Slot freshness is computed from the measurement clock.

@@ -27,6 +27,7 @@ from apps import wb_buyer_chrome_price, wb_buyer_chrome_runtime  # noqa: E402
 from apps.sheet_vitrina_v1_auto_refresh_tick import (  # noqa: E402
     _build_web_auth_cookie, _poll_job, _post_json, _read_env_file,
 )
+from packages.application.wb_buyer_cycle_stage import legacy_refusal as buyer_legacy_refusal
 from packages.application.business_data_cycle_dispatch import selected  # noqa: E402
 from packages.application.business_data_heavy_admission import HeavyAdmissionBusy, heavy_admitted  # noqa: E402
 from packages.adapters.prices_snapshot_block import HttpBackedPricesSnapshotSource  # noqa: E402
@@ -70,7 +71,7 @@ def _sanitize_seller_goods(payload: Mapping[str, Any], wanted: list[int], measur
                 break
             safe_sizes.append({key: size.get(key) for key in ("sizeID", "price", "discountedPrice", "clubDiscountedPrice")})
         result[good["nmID"]] = {
-            "measured_at": measured_at, "discount": good.get("discount"),
+            "measured_at": measured_at, "currency": good.get("currencyIsoCode4217"), "discount": good.get("discount"),
             "clubDiscount": good.get("clubDiscount"), "sizes": safe_sizes,
         }
     return result
@@ -132,6 +133,9 @@ def collect_once(
     runtime_dir = Path(getattr(runtime, "runtime_dir", Path(runtime.db_path).parent))
     try:
         with heavy_admitted(runtime_dir, operation="buyer-authenticated-collect"):
+            refusal = buyer_legacy_refusal(runtime_dir)
+            if refusal:
+                return refusal
             return _collect_once(runtime, run_id=run_id, requested_nm_ids=requested_nm_ids,
                                  seller_source=seller_source, buyer_read=buyer_read, now=now)
     except HeavyAdmissionBusy:
@@ -143,6 +147,12 @@ def _collect_once(
     seller_source: Any = None, buyer_read: Any = None, now: Any = _utc_now,
 ) -> dict[str, Any]:
     """Record this batch and save its unvisited tail for the next timer tick."""
+    refusal = buyer_legacy_refusal(Path(getattr(runtime, "runtime_dir", Path(runtime.db_path).parent)))
+    if refusal:
+        return refusal
+    from packages.application.wb_buyer_cycle_stage import managed_slot_already_accepted
+    if managed_slot_already_accepted(runtime, now()):
+        return {'status': 'managed_slot_already_accepted'}
     if not requested_nm_ids:
         return {"status": "no_active_skus", "requested_count": 0}
     if getattr(runtime, "runtime_dir", None) == HOSTED_RUNTIME:
@@ -276,6 +286,10 @@ def main() -> int:
         parser.error("choose exactly one of --tick and --run-now")
     os.environ.update({key: value for key, value in _read_env_file(Path("/opt/wb-ai/.env")).items() if key not in os.environ})
     runtime_dir = Path(args.runtime_dir)
+    refusal = buyer_legacy_refusal(runtime_dir)
+    if refusal:
+        print(json.dumps(refusal))
+        return 0
     due = None
     if args.tick:
         due = _recent_configured_slot(runtime_dir, datetime.now(timezone.utc))
@@ -290,6 +304,10 @@ def main() -> int:
         # lease as Chrome and all observation writes. Never hold this lease
         # while launching or polling the independent legacy publication job.
         with heavy_admitted(runtime_dir, operation="buyer-authenticated-collect"):
+            refusal = buyer_legacy_refusal(runtime_dir)
+            if refusal:
+                print(json.dumps(refusal))
+                return 0
             runtime = RegistryUploadDbBackedRuntime(runtime_dir)
             roster = _requested_ids(runtime)
             if due is not None and _recent_configured_slot(runtime_dir, datetime.now(timezone.utc)) != due:

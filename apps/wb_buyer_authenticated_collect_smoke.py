@@ -30,7 +30,7 @@ from packages.application.wb_buyer_authenticated_observations import (  # noqa: 
 
 class Seller:
     def fetch(self, request):
-        return {"data": {"listGoods": [{"nmID": request.nm_ids[0], "vendorCode": "SECRET",
+        return {"data": {"listGoods": [{"nmID": request.nm_ids[0], "currencyIsoCode4217": "RUB", "vendorCode": "SECRET",
                  "discount": 87, "clubDiscount": 0, "sizes": [{"sizeID": 691548293,
                  "price": 1500, "discountedPrice": 195, "clubDiscountedPrice": 195,
                  "techSizeName": "private"}]}]}}
@@ -69,7 +69,7 @@ def _check_catalog_sweep(root: Path) -> None:
         def fetch(self, request):
             quotes.append(list(request.nm_ids))
             return {"data": {"listGoods": [
-                {"nmID": nm, "sizes": [{"sizeID": nm, "price": 1000, "discountedPrice": 200}]}
+                {"nmID": nm, "currencyIsoCode4217": "RUB", "sizes": [{"sizeID": nm, "price": 1000, "discountedPrice": 200}]}
                 for nm in request.nm_ids
             ]}}
 
@@ -78,7 +78,7 @@ def _check_catalog_sweep(root: Path) -> None:
         return [{"nm_id": nm, "measured_at": now.isoformat(), "session_checked_at": now.isoformat(),
                  "status": "observed", "session_status": "authenticated_surface",
                  "authenticated_session_proof": True, "wallet_price": 140, "normal_price": 150,
-                 "auth_run_reference": "fixture"} for nm in ids]
+                 "auth_run_reference": "fixture", "profile_reference": "fixture-profile"} for nm in ids]
 
     def tick(ids=roster, reader=read, slot="slot-one"):
         return collect_once(runtime, run_id=slot, requested_nm_ids=ids, buyer_read=reader,
@@ -145,7 +145,7 @@ def _check_catalog_sweep(root: Path) -> None:
     now = start + timedelta(hours=6)
     def login_required(ids):
         return [{"nm_id": nm, "measured_at": now.isoformat(), "reason": "buyer_login_required",
-                 "auth_run_reference": "new-login"} for nm in ids]
+                 "auth_run_reference": "new-login", "profile_reference": "fixture-profile"} for nm in ids]
     assert tick(next_roster, login_required, "slot-three")["buyer_covered_count"] == 0
     now += timedelta(minutes=10)
     assert tick(next_roster, slot="slot-three")["status"] == "already_collected"

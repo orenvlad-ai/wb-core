@@ -330,6 +330,40 @@ def published_group_membership(*, catalog_scopes, groups, config, dates):
     return ordered, by_date
 
 
+def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
+    """Fold the exact dated SKU proofs using the published group denominator."""
+    by_nm = {row.nm_id: row for row in operands if row.nm_id in selected_ids}
+    proofs = {nm: row.presentation_by_date.get(day, {}).get("source_provenance", {}) for nm, row in by_nm.items()}
+    bindings = sorted({str(proof.get("frozen_input_digest")) for proof in proofs.values() if proof.get("frozen_input_digest")})
+    bound = bool(selected_ids) and len(bindings) == 1 and all(proofs.get(nm, {}).get("frozen_input_digest") == bindings[0] for nm in selected_ids)
+    covered = {nm for nm, row in by_nm.items() if accepted_number(row, day) is not None}
+    slot_starts = {str(proof.get("slot_started_at")) for proof in proofs.values() if proof.get("slot_started_at")}
+    fresh_known = bound and len(slot_starts) == 1
+    facts, attempts, states, metric_states = [], [], [], []
+    fresh = 0
+    for nm in sorted(selected_ids):
+        proof = proofs.get(nm, {})
+        nm_facts = proof.get("metric_observations", []) if nm in covered else []
+        facts.extend({**fact, "nm_id": nm} for fact in nm_facts)
+        fresh += int(nm in covered and any(fact.get("fresh_in_slot") is True for fact in nm_facts))
+        attempts.extend(proof.get("latest_attempts", []))
+        states.extend(proof.get("current_slot_item_states", []))
+        metric_states.extend(proof.get("current_slot_metric_states", []))
+    unvisited = sorted({nm for proof in proofs.values() for nm in proof.get("unvisited_nm_ids", []) if nm in selected_ids})
+    return {"source_key": "wb_buyer_authenticated", "business_date": day,
+        "metric_key": EFFECTIVE_DISCOUNT_METRIC_KEY, "scope_kind": "GROUP", "group_key": group_key,
+        "account_identity": "unverified", "business_completeness_mode": "shadow",
+        "requested_count": len(selected_ids), "daily_covered_count": len(covered),
+        "fresh_in_slot_count": fresh if fresh_known else None,
+        "slot_started_at": next(iter(slot_starts)) if fresh_known else "",
+        "slot_state": "partial" if unvisited or any(state.get("state") != "observed" for state in (metric_states or states))
+            or (fresh_known and fresh < len(selected_ids)) else "complete" if fresh_known or metric_states or states else "unknown",
+        "frozen_input_digest": bindings[0] if bound else "", "frozen_input_digests": bindings,
+        "source_binding_state": "exact" if bound else "unknown",
+        "metric_observations": facts, "latest_attempts": attempts,
+        "current_slot_item_states": states, "current_slot_metric_states": metric_states, "unvisited_nm_ids": unvisited}
+
+
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                        runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None,
                        rating_results=None, catalog_scopes=None):
@@ -483,6 +517,16 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     'missing_sku_count': None if unknown_scope else len(missing_members),
                     'reason': reason, 'quality_reason': reason,
                     'group_key': key, 'aggregation_evidence': aggregation, 'calculation_scope': [f'SKU:{x.nm_id}' for x in evaluator.enabled_config]}
+                if metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and any(
+                        row.presentation_by_date.get(day, {}).get("source_provenance") for row in operands):
+                    proof = _buyer_group_provenance(operands, selected_ids=selected_ids, day=day, group_key=key)
+                    freshness = (f" Новое измерение окна: {proof['fresh_in_slot_count']}/{proof['requested_count']} SKU."
+                                 if proof['fresh_in_slot_count'] is not None else " Свежесть окна по сохранённым входам не подтверждена.")
+                    presentation[day].update({"source_provenance": proof,
+                        "daily_covered_count": proof["daily_covered_count"], "requested_count": proof["requested_count"],
+                        "fresh_in_slot_count": proof["fresh_in_slot_count"], "slot_state": proof["slot_state"],
+                        "frozen_input_digest": proof["frozen_input_digest"],
+                        "reason": reason + freshness, "quality_reason": reason + freshness})
             result.append(replace(total, row_id=f'GROUP:{key}|{metric}', scope_kind='GROUP',
                 scope_key=f'GROUP:{key}', scope_label=group['label'], group=key, nm_id=None,
                 row_order=len(result)+1, metric_label=CTR_LABEL if metric == 'ctr' else total.metric_label,

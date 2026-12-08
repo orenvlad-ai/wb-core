@@ -34,7 +34,7 @@ def main() -> None:
         }
         seller = {
             "measured_at": "2026-09-28T18:28:39+00:00", "discount": 87,
-            "clubDiscount": 0, "sizes": [{"sizeID": 691548293, "price": 1500,
+            "currency": "RUB", "clubDiscount": 0, "sizes": [{"sizeID": 691548293, "price": 1500,
                                       "discountedPrice": 195, "clubDiscountedPrice": 195}],
         }
         observed = classify_observation(nm_id=497416931, buyer=buyer, seller=seller)
@@ -81,6 +81,17 @@ def main() -> None:
                                                auth_run_reference="auth-third", reason="buyer_price_unavailable"), seller=None))
         finish_run(runtime, run_id="run-four", finished_at="2026-09-28T18:41:00+00:00", status="error")
         assert load_daily_projection(runtime, date, [497416931, 497416932])["covered_count"] == 0
+        for currency in ("KZT", None):
+            unmatched = classify_observation(nm_id=497416931, buyer=buyer, seller=dict(seller, currency=currency))
+            assert unmatched["buyer_nonwallet_price_rub"] == 144
+            assert unmatched["effective_nonwallet_discount"] is None
+            assert unmatched["seller_discounted_price_rub"] is None
+            assert unmatched["effective_discount_reason"] == "seller_currency_unconfirmed"
+        midnight = classify_observation(nm_id=497416931,
+            buyer=dict(buyer, measured_at="2026-12-06T19:00:01Z"),
+            seller=dict(seller, measured_at="2026-12-06T18:59:59Z"))
+        assert midnight["effective_discount_reason"] == "seller_buyer_business_date_mismatch"
+        assert midnight["effective_nonwallet_discount"] is None
         different_sizes = dict(seller, sizes=[seller["sizes"][0], {"sizeID": 2, "price": 1000,
                                                                     "discountedPrice": 180, "clubDiscountedPrice": 180}])
         unknown = classify_observation(nm_id=497416931, buyer=buyer, seller=different_sizes)
@@ -109,9 +120,9 @@ def main() -> None:
         receipt = import_verified_prior_evidence(prior_runtime, prior)
         assert receipt["business_date"] == date
         imported = load_daily_projection(prior_runtime, date, [497416931, 497416932])
-        assert imported["kind"] == "incomplete" and imported["covered_count"] == 1
-        assert imported["items"][0]["buyer_source"] == "verified_prior_live_diagnostic_evidence"
-        assert imported["items"][0]["destination_context"]["dest_id"] == 123589313
+        assert imported["kind"] == "empty" and imported["covered_count"] == 0
+        with sqlite3.connect(prior_db) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM wb_buyer_authenticated_observations").fetchone()[0] == 1
         assert "not persisted" not in str(imported)
     print("wb_buyer_authenticated_observations_smoke: OK")
 

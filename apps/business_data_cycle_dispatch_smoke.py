@@ -153,6 +153,32 @@ class DispatchSmoke(unittest.TestCase):
         with heavy_admitted(self.root,operation='finance'):
             self.assertEqual(current_heavy_owner(self.root).operation,'finance')
 
+    def test_busy_managed_slot_retries_once_without_holding_worker_admission(self):
+        from packages.application import wb_buyer_cycle_stage as buyer
+        from packages.application.business_data_heavy_admission import HeavyAdmissionLease
+        fake = CycleFake(self.root, fail='closed_sources')
+        fake.now_factory = lambda: NOW
+        identity = d.prepare(self.root, NOW)['dispatch_id']
+        policy_path = self.root / buyer.POLICY
+        policy_path.write_text(json.dumps({'schema': 1, 'mode': 'cycle', 'profile': p.fingerprint(p.PROFILE),
+            'budget_seconds': 1, 'reserve_seconds': 30}))
+        policy_path.chmod(0o600)
+        old = HeavyAdmissionLease(self.root, operation='legacy-buyer', independent=True)
+        self.addCleanup(old.close)
+        pauses = []
+        def release(seconds):
+            self.assertIsNone(current_heavy_owner(self.root))
+            pauses.append(seconds)
+            old.close()
+        with patch.object(d, 'time', SimpleNamespace(sleep=release)):
+            accepted = d.dispatch(fake, {'dispatch_id': identity})
+            self.assertTrue(accepted['accepted'])
+            fake.operator_jobs._threads[accepted['receipt']['job_id']].join(10)
+            repeated = d.dispatch(fake, {'dispatch_id': identity})
+        self.assertEqual(pauses, [1])
+        self.assertEqual(repeated['receipt']['cycle_id'], accepted['receipt']['cycle_id'])
+        self.assertEqual(fake.events, ['closed_sources'])
+
     def test_unknown_post_restart_and_rollover_read_same_identity_without_resend(self):
         identity=d.prepare(self.root,NOW)['dispatch_id'];calls=[]
         def request(method, dispatch_id=None):
@@ -248,6 +274,89 @@ print(json.dumps(d.launch(r)))
             self.assertEqual([(m,k) for m,k in calls if m=='POST'],
                 [('POST',first_id),('POST',second['dispatch_id'])])
         self.assertEqual(fake.events.count('warehouse'),2)
+
+    def test_occupied_calendar_tick_is_skipped_after_both_publications(self):
+        from packages.application import wb_buyer_cycle_stage as buyer
+        entered, release = threading.Event(), threading.Event()
+        fake = CycleFake(self.root, blocking=(entered, release))
+        # UTC 04/07/10 are the 08/11/14 ticks in Tbilisi.
+        start = datetime(2026, 9, 29, 4, tzinfo=timezone.utc)
+        clock = [start]
+        fake.now_factory = lambda: clock[0]
+        fake.activated_at_factory = lambda: clock[0].isoformat()
+        posts = []
+        def request(method, identity=None):
+            if method == 'POST':
+                posts.append(d._decode(identity)['slot'])
+                return d.dispatch(fake, {'dispatch_id': identity})
+            return d.readback_fenced(fake, identity) if identity else d.prepare(self.root, clock[0])
+        def finish():
+            for worker in list(fake.operator_jobs._threads.values()):
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+        with patch.object(d, '_request', side_effect=request), patch.object(buyer, 'load_policy', return_value={'mode':'cycle'}), \
+             patch.object(buyer, 'collect_cycle_stage', return_value={'status':'complete','pending_nm_ids':[]}):
+            first = d.launch(self.root)
+            try:
+                self.assertTrue(entered.wait(3))
+                clock[0] = start + timedelta(hours=3)
+                self.assertEqual(d.launch(self.root)['dispatch_id'], first['dispatch_id'])
+            finally:
+                clock[0] = start + timedelta(hours=3, minutes=20)
+                release.set()
+                finish()
+            prior = d.readback(self.root, first['dispatch_id'])['receipt']
+            self.assertIn(prior['status'], ('complete', 'degraded'))
+            self.assertEqual(fake.events.count('final_ready'), 1)
+            self.assertEqual(fake.events.count('rolling14'), 1)
+            self.assertEqual(d.launch(self.root)['reason'], 'previous_cycle_occupied_tick')
+            self.assertEqual(d.launch(self.root)['status'], 'wait_next_slot')
+            # Worker-loss projections have no known finish time. The observed
+            # tick must also survive a restart that loses this terminal proof.
+            with patch('packages.application.sheet_vitrina_v1_cycle.CycleReceiptStore.scheduled_cycle_at_boundary', return_value=None):
+                self.assertEqual(d.launch(self.root)['reason'], 'previous_cycle_occupied_tick')
+            clock[0] = start + timedelta(hours=6)
+            self.assertTrue(d.launch(self.root)['accepted'])
+            finish()
+        self.assertEqual(posts, [start.isoformat(), clock[0].isoformat()])
+        self.assertEqual(fake.events.count('warehouse'), 2)
+
+    def test_lost_readback_protects_original_tick_until_next_free_start(self):
+        self.assert_unknown_end_skips_tick(lose_first_reply=True)
+
+    def test_worker_dies_during_first_readback_of_tick(self):
+        self.assert_unknown_end_skips_tick(lose_first_reply=False)
+
+    def assert_unknown_end_skips_tick(self, *, lose_first_reply):
+        from packages.application import wb_buyer_cycle_stage as buyer
+        start = datetime(2026, 9, 29, 4, tzinfo=timezone.utc)
+        first = d.prepare(self.root, start)['dispatch_id']
+        d._write_record(self.root, dict(schema=1, dispatch_id=first, phase='accepted', last_status='running'))
+        clock = [start + timedelta(hours=3)]
+        lose_reply = [lose_first_reply]
+        posts = []
+        def request(method, identity=None):
+            if identity == first:
+                if lose_reply[0]:
+                    raise ConnectionResetError('old worker was active, reply lost')
+                return dict(accepted=True, status='interrupted', dispatch_id=first,
+                            unknown_finish_observed_slot=d.latest_slot(clock[0]))
+            if method == 'GET':
+                return d.prepare(self.root, clock[0])
+            posts.append(d._decode(identity)['slot'])
+            return dict(status='complete', accepted=True, dispatch_id=identity)
+        with patch.object(d, '_request', side_effect=request), patch.object(buyer, 'load_policy', return_value={'mode':'cycle'}), \
+             patch.object(d, '_launcher_calendar_tick', side_effect=lambda: d.latest_slot(clock[0])):
+            if lose_first_reply:
+                self.assertEqual(d.launch(self.root)['status'], 'unknown')
+                lose_reply[0] = False
+                clock[0] += timedelta(seconds=30)
+            retry = d.launch(self.root)
+            self.assertEqual((retry['status'], retry['reason']), ('wait_next_slot','previous_cycle_end_unknown_at_tick'))
+            self.assertFalse(posts)
+            clock[0] = start + timedelta(hours=6)
+            self.assertTrue(d.launch(self.root)['accepted'])
+            self.assertEqual(posts, [clock[0].isoformat()])
 
     def test_three_hour_old_terminal_readback_and_new_accept_in_same_invocation(self):
         first=d.prepare(self.root,NOW)['dispatch_id'];second=d.prepare(self.root,NOW+timedelta(hours=3))['dispatch_id']

@@ -2083,6 +2083,7 @@ def _include_authenticated_discount_total_row(
         nm_id=None,
         format=metric.format,
         values_by_date=values_by_date,
+        presentation_by_date=dict(existing.presentation_by_date) if existing is not None else {},
     )
     if existing is not None:
         result[result.index(existing)] = total

@@ -81,6 +81,7 @@ class WebVitrinaViewModelRow:
     cells: list[WebVitrinaViewModelCell]
     search_text: str
     filter_tokens: dict[str, list[str]]
+    source_provenance_by_date: dict[str, dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
