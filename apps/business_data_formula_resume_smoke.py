@@ -1466,6 +1466,7 @@ class ComplaintsResumeTests(unittest.TestCase):
         ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
         self.deploy_complaints()
         owner = premerge.claim(self.runtime, 'next-deploy', **ctx)
+        self.assertEqual(premerge.claim(self.runtime, 'next-deploy', **ctx), owner)
         self.assertEqual(deploy.claim(self.runtime, 'next-deploy',
             quiet_reader=lambda: pause.readback(self.runtime, **self.options), formula_context=ctx), owner)
         self.props['NeedDaemonReload'] = 'yes'
