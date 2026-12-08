@@ -419,6 +419,36 @@ def _reset_shadow(destination, intent):
         os.fsync(out.fileno())
 
 
+def _retained_file(path):
+    status = path.lstat()
+    if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+        raise CleanerError('shadow_stale', 'Не подтверждён обычный файл теневой копии', 409)
+    return dict(device=status.st_dev, inode=status.st_ino, size=status.st_size, mtime_ns=status.st_mtime_ns)
+
+
+def _returned_from_shadow(store, guard, state, old_path, source, identity, generation):
+    # Only a completed transfer can attest the replacement inode previously
+    # verified as the authoritative rollback source. Never open this old image
+    # for a new build; the current operational owner supplies every input.
+    transfer = _transition(store, guard) if guard else None
+    if not transfer or transfer.get('kind') != 'rollback' or transfer.get('phase') != 'done':
+        return False
+    owner = transfer.get('result')
+    matches = (transfer.get('source') == str(old_path) and transfer.get('destination') == str(source)
+            and transfer.get('retained_source_file') == identity and owner is not None
+            and state.get('storage_owner') == owner and owner.get('transition_id') == transfer.get('id')
+            and owner.get('state') == 'rollback' and transfer.get('previous_manifest', {}).get('path') == old_path.name
+            and transfer.get('receiver_binding') == _receiver_binding(store.registry, source, generation))
+    if not matches:
+        return False
+    with closing(_connect(source, ro=True)) as current:
+        return _receiver_generation(current) == generation
+
+
+def _retired_shadow_path(directory, evidence):
+    return directory / ('cleaner-shadow-retired-' + hashlib.sha256(evidence.encode()).hexdigest() + '.json')
+
+
 def shadow_import(store, guard=None, *, evidence):
     if not evidence.strip():
         raise ValueError('evidence required')
@@ -443,6 +473,8 @@ def shadow_import(store, guard=None, *, evidence):
         intent_path = (guard.directory if guard else runtime) / 'cleaner-shadow-build.json'
         receipt_path = runtime / 'cleaner_shadow_receipt.json'
         intent = json.loads(intent_path.read_bytes()) if intent_path.exists() else None
+        retired = _retired_shadow_path(intent_path.parent, evidence).exists()
+        superseded = None
         if intent:
             token = uuid.UUID(hex=intent['id']).hex
             destination = runtime / ('cleaner-shadow-' + token + '.sqlite3')
@@ -450,12 +482,16 @@ def shadow_import(store, guard=None, *, evidence):
             ready = intent.get('ready_receipt')
             published = receipt.get('path') == destination.name
             if published or ready:
-                identity = destination.lstat()
-                if (not ready or ready['path'] != destination.name
-                        or [identity.st_dev, identity.st_ino] != intent['stage_inode']
-                        or (published and ready != receipt)):
-                    raise CleanerError('shadow_stale', 'Не подтверждена готовая теневая копия', 409)
+                if not ready or ready['path'] != destination.name or (published and ready != receipt):
+                    raise CleanerError('shadow_stale', 'Не подтверждена квитанция готовой теневой копии', 409)
                 same_request = ready['evidence'] == evidence
+                if not published and (not same_request or retired):
+                    raise CleanerError('shadow_stale', 'Сначала требуется исходный запрос незавершённой публикации', 409)
+                identity = _retained_file(destination)
+                if [identity['device'], identity['inode']] != intent['stage_inode']:
+                    if (same_request or not published or not _returned_from_shadow(
+                            store, guard, state, destination, source, identity, ready['receiver_generation'])):
+                        raise CleanerError('shadow_stale', 'Не подтверждён файл готовой теневой копии', 409)
                 if not published or same_request:
                     if intent['binding'] != binding or (not published and _file_digest(receipt_path) != intent['previous_receipt']):
                         raise CleanerError('shadow_stale', 'Изменился исходный владелец готовой копии', 409)
@@ -466,7 +502,10 @@ def shadow_import(store, guard=None, *, evidence):
                         return ready
                 # Keep the current confirmed file and receipt when a new request
                 # starts. Only replace the external intent after its preflight.
+                superseded = dict(evidence=ready['evidence'], id=token, receipt_digest=digest(ready))
                 intent = None
+        if retired:
+            raise CleanerError('shadow_stale', 'Этот запрос уже завершён и заменён новым переносом', 409)
         if intent:
             if intent['binding'] != binding or intent.get('evidence') != evidence:
                 raise CleanerError('shadow_stale', 'Изменился запрос или владелец незавершённой теневой копии', 409)
@@ -486,6 +525,13 @@ def shadow_import(store, guard=None, *, evidence):
                 _verify_seals(state, reader)
         budget = require_headroom(store, migration=True, phase='shadow')
         if not intent:
+            if superseded:
+                fence = _retired_shadow_path(intent_path.parent, superseded['evidence'])
+                if fence.exists():
+                    if json.loads(fence.read_bytes()) != superseded:
+                        raise CleanerError('shadow_stale', 'Не совпала прежняя квитанция запроса', 409)
+                else:
+                    _save(fence, superseded)
             token = uuid.uuid4().hex
             destination = runtime / ('cleaner-shadow-' + token + '.sqlite3')
             fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -1182,6 +1228,7 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
         else:
             raise CleanerError("audit_backlog", "Доставка исчерпала бюджет перехода; повторите ту же команду", 423)
         hook("after_drain", value)
+        retained_file = _retained_file(source_path)
         source = _connect(source_path, ro=True)
         target = None
         try:
@@ -1221,6 +1268,9 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             source.close()
             if target is not None:
                 target.close()
+        if _retained_file(source_path) != retained_file:
+            raise CleanerError('shadow_stale', 'Изменился файл проверенного источника отката', 409)
+        value['retained_source_file'] = retained_file
         hook("after_copy", value)
         from packages.application.search_cluster_cleaner_storage_budget import require_headroom
         require_headroom(retained, phase='handoff')

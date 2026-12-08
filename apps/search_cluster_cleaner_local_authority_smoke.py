@@ -78,6 +78,91 @@ class AuthorityChecks(unittest.TestCase):
             self.assertFalse((f.root / "invalid.sqlite3").exists())
             self.assertEqual(len(f.fake.writes), 1)
 
+    def test_restored_rollback_accepts_next_shadow_and_fences_retired_request(self):
+        from apps.search_cluster_cleaner_recovery_image import restore, snapshot
+        with fixture() as f:
+            runtime = f.store.registry.runtime_dir
+            records = f.root / 'archives'
+            self.run_once(f)
+            f.guard.hold(reason='offline')
+            def shadow(evidence):
+                return shadow_import(f.store, f.guard, evidence=evidence)
+            first = shadow('request A')
+            self.assertEqual(shadow('request A'), first)
+            snapshot(runtime, f.guard.directory, 'before', first['digest'], records)
+            switch = cutover(f.store, f.guard, evidence='switch A', expected_shadow_digest=first['digest'])
+            with f.store.transaction() as c:
+                c.execute('UPDATE cleaner_settings SET cursor=cursor+1')
+            after = snapshot(runtime, f.guard.directory, 'after', switch['transition_id'], records)
+            old_path = f.store.path
+            original = old_path.stat().st_ino
+            candidate = f.root / 'restored.sqlite3'
+            restore(records / ('after-' + after['transition']), candidate)
+            for suffix in ('', '-wal', '-shm', '-journal'):
+                part = Path(str(old_path) + suffix)
+                if part.exists():
+                    part.rename(f.root / ('old-owner.sqlite3' + suffix))
+            candidate.rename(old_path)
+            self.assertNotEqual(old_path.stat().st_ino, original)
+            rollback(f.store, f.guard, evidence='verified return')
+            receipt_path = runtime / 'cleaner_shadow_receipt.json'
+            old_receipt = receipt_path.read_bytes()
+            with self.assertRaises(CleanerError):
+                shadow('request A')
+            # Only the inode actually accepted as the return source qualifies.
+            parked = f.root / 'verified-return.sqlite3'
+            old_path.rename(parked)
+            old_path.write_bytes(b'unrelated')
+            with self.assertRaises(CleanerError):
+                shadow('request B')
+            self.assertEqual(old_path.read_bytes(), b'unrelated')
+            self.assertEqual(receipt_path.read_bytes(), old_receipt)
+            self.assertEqual(list(runtime.glob('cleaner-shadow-*.sqlite3')), [old_path])
+            old_path.unlink()
+            parked.rename(old_path)
+            second = shadow('request B')
+            self.assertNotEqual(first['path'], second['path'])
+            self.assertNotEqual(first['digest'], second['digest'])
+            self.assertEqual(shadow('request B'), second)
+            current_receipt = receipt_path.read_bytes()
+            current_images = set(runtime.glob('cleaner-shadow-*.sqlite3'))
+            with self.assertRaises(CleanerError):
+                shadow('request A')
+            self.assertEqual(receipt_path.read_bytes(), current_receipt)
+            self.assertEqual(set(runtime.glob('cleaner-shadow-*.sqlite3')), current_images)
+            cutover(f.store, f.guard, evidence='switch B', expected_shadow_digest=second['digest'])
+            self.assertTrue(f.guard._load()['hold'])
+            self.assertEqual(len(f.fake.writes), 1)
+
+    def test_unpublished_ready_shadow_requires_its_own_request_and_inode(self):
+        from packages.application import search_cluster_cleaner_migration as migration
+        with fixture() as f:
+            runtime = f.store.registry.runtime_dir
+            receipt = runtime / 'cleaner_shadow_receipt.json'
+            intent = f.guard.directory / 'cleaner-shadow-build.json'
+            save = migration._save
+            def lose_publication(path, value):
+                if path == receipt:
+                    raise RuntimeError('before receipt')
+                save(path, value)
+            with patch.object(migration, '_save', lose_publication), self.assertRaisesRegex(RuntimeError, 'before receipt'):
+                shadow_import(f.store, f.guard, evidence='in progress')
+            previous = intent.read_bytes()
+            stage = runtime / json.loads(previous)['ready_receipt']['path']
+            with self.assertRaises(CleanerError):
+                shadow_import(f.store, f.guard, evidence='another request')
+            saved = f.root / 'unfinished.sqlite3'
+            stage.rename(saved)
+            stage.write_bytes(b'unrelated')
+            with self.assertRaises(CleanerError):
+                shadow_import(f.store, f.guard, evidence='in progress')
+            self.assertFalse(receipt.exists())
+            self.assertEqual(intent.read_bytes(), previous)
+            self.assertEqual(stage.read_bytes(), b'unrelated')
+            stage.unlink()
+            saved.rename(stage)
+            self.assertEqual(shadow_import(f.store, f.guard, evidence='in progress')['path'], stage.name)
+
     def setUp(self):
         self.env = patch.dict(os.environ, {'CLEANER_SERVICE_PROCESS': '1'})
         self.env.start()
