@@ -481,6 +481,7 @@ class Isolation(unittest.TestCase):
     def test_real_review_sync_HTTP_manual_reply_worker_lost_response(self):
         from apps.registry_upload_http_entrypoint_auth_smoke import _password_hash
         from apps.wb_autoanswers_runtime_test import successful_result
+        from packages.business_time import business_date_iso
         from packages.application.registry_upload_db_backed_runtime import _SCHEMA_READY_KEYS
         from packages.application.wb_autoanswers_runtime import AutoanswersRepository
         auth=dict(WB_CORE_WEB_AUTH_REQUIRED='1',WB_CORE_WEB_AUTH_USERNAME='bootstrap',
@@ -505,9 +506,9 @@ class Isolation(unittest.TestCase):
                         http_call(denied,base,'/v1/sheet-vitrina-v1/feedbacks/local',expected=403)
                         http_call(denied,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/manual/generate',
                             dict(feedback_id=row['id'],content_version=1),expected=403)
-                        today=datetime.now(timezone.utc).date().isoformat()
-                        listing=http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks?date_from='+today+'&date_to='+today+'&is_answered=all')
-                        self.assertEqual(listing['rows'][0]['feedback_id'],row['id'])
+                        review_date = business_date_iso(datetime.fromisoformat(row['createdDate']))
+                        listing = http_call(actor, base, f'/v1/sheet-vitrina-v1/feedbacks?date_from={review_date}&date_to={review_date}&is_answered=all')
+                        self.assertEqual([item['feedback_id'] for item in listing['rows']], [row['id']])
                         http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/local')
                         generated=http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/manual/generate',dict(feedback_id=row['id'],content_version=1),expected=202)
                         job=generated['job'];key=job['processing_key']
