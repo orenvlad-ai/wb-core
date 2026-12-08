@@ -1,14 +1,14 @@
-"""Regression coverage for the one release that requires both worker readbacks."""
+"""Read-only completion of a terminal release, including its sole receipt write."""
 from contextlib import ExitStack
 from copy import deepcopy
+import io
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
-import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,178 +19,176 @@ from ci import pr1692_completion as p
 class Completion(unittest.TestCase):
     def setUp(self):
         self.stack = self.enterContext(ExitStack())
-        self.client = object()
         self.target = SimpleNamespace(target_id='wb_core_eu_hosted_runtime_active', target_dir='/fixture/app',
-            ssh_destination='fixture', environment_file='/fixture/env', runtime_env={'REGISTRY_UPLOAD_RUNTIME_DIR': '/fixture/state'})
-        self.complete = False
-        self.owner = 'mutation_started'
-        self.cas_effect = self.finish_effect = True
-        self.lose_cas = self.lose_finish = False
-        self.worker_failure = ''
-        self.events = []
-        self.comments = {}
-        self.before = dict(runtime_sha=p.MERGE, metadata=dict(commit=p.MERGE, deployment_complete=False),
-                           metadata_sha256='a'*64, main_pid=28, finance_pilot={'write_mode': 'fixture'})
-        self.source = {**p.PROFILE, 'original_receipt_sha256':p.ORIGINAL_RECEIPT, 'gate_plan_sha256':p.GATE_PLAN}
-        self.evidence = dict(original_receipt=p.PROFILE, original_receipt_sha256=p.ORIGINAL_RECEIPT,
-                             gate_plan={'plan_sha256':p.GATE_PLAN}, failure={'job_log_sha256':p.JOB_LOG})
-        self.op = r.recovery_operation_id(p.RUN, p.PROFILE)
-        self.preview = dict(schema=r.RECOVERY_SCHEMA, release_run_id=p.RUN, operation_id=self.op,
-            source=self.source, runner=dict(trusted_main_sha='trusted'), target={key:getattr(self.target,key)
-            for key in ('target_id','target_dir','ssh_destination')}, prestate=self.before,
-            failure=self.evidence['failure'], stages=['original-tail'], forbidden_stages=['restart'], worker_readbacks=[])
-        self.fp=self.preview['preview_fingerprint']=r.preview_fingerprint(self.preview)
-        self.replace(r, 'collect_evidence', return_value=self.evidence)
-        self.replace(r, 'prove_repo_only_descendant', return_value=self.preview['runner'])
-        self.replace(r, '_matching_comments', side_effect=lambda client,pr,key: deepcopy(self.comments.get(key,[])))
-        self.replace(r, '_publish_once', side_effect=lambda client,pr,key,payload: self.comments.setdefault(key,[]).append(deepcopy(payload)))
-        self.replace(r, 'build_preview', side_effect=self.build_preview)
-        self.replace(r, 'build_stage_commands', return_value={key:key for key in
-            ('root_storage_readback','status','auth','completion','completion_input')})
-        self.replace(r, '_must_succeed', side_effect=lambda name, cmd:self.events.append(name))
-        self.replace(r, '_protect_deploy_command', side_effect=lambda target, source, command: command)
-        self.replace(r, '_run_stage', side_effect=self.stage)
-        self.replace(r, '_finish_deploy_protection', side_effect=self.finish)
-        self.replace(r, 'collect_prestate', side_effect=self.state)
-        self.replace(p, 'check_owner', side_effect=self.check_owner)
-        self.replace(r.release, 'runtime_readback', side_effect=lambda target,merge:self.events.append('runtime-readback'))
+            ssh_destination='fixture', environment_file='/fixture/env', systemd_unit_directory='/fixture/units',
+            runtime_env={'REGISTRY_UPLOAD_RUNTIME_DIR':'/fixture/state'})
+        self.operation = r.recovery_operation_id(p.RUN,p.PROFILE)
+        self.before = dict(metadata=dict(commit=p.MERGE,deployment_complete=False),metadata_sha256='old',
+                           main_pid=42,finance_pilot=dict(write_mode='write_enabled'))
+        after = dict(self.before['metadata'],deployment_complete=True)
+        self.final = dict(self.before,metadata=after,metadata_sha256=r.digest((json.dumps(
+            after,sort_keys=True,separators=(',',':'))+'\n').encode()))
+        self.prior = dict(trusted_main_sha=p.PRIOR_RUNNER, target_merge_sha=p.MERGE, intervening_release_kind='repo_only',
+            intervening_commits=[dict(commit=p.PRIOR_RUNNER,parent=p.MERGE)])
+        self.current=dict(self.prior,trusted_main_sha='new-main',intervening_commits=[*self.prior['intervening_commits'],dict(commit='new-main')])
+        source=dict(original_receipt_sha256=p.ORIGINAL_RECEIPT,gate_plan_sha256=p.GATE_PLAN)
+        self.preview = dict(schema=r.RECOVERY_SCHEMA,mode='preview',state='reviewable',release_run_id=p.RUN,
+            operation_id=self.operation,source=source,prestate=self.before,failure=dict(job_log_sha256=p.JOB_LOG),
+            runner=self.prior,stages=['original-tail'],forbidden_stages=['restart'],worker_readbacks=[],
+            target={key:getattr(self.target,key) for key in ('target_id','target_dir','ssh_destination')})
+        fp=r.preview_fingerprint(self.preview)
+        self.preview['preview_fingerprint']=fp
+        self.replace(p,'FINGERPRINT',new=fp)
+        self.failed=dict(schema=r.RECOVERY_SCHEMA,state='ambiguous',operation_id=self.operation,source=source,
+                         preview_fingerprint=fp,reason='remote-readback-failed-1')
+        self.replace(r,'collect_evidence',return_value=dict(original_receipt=p.PROFILE, original_receipt_sha256=p.ORIGINAL_RECEIPT,
+            gate_plan=dict(plan_sha256=p.GATE_PLAN),failure=self.preview['failure']))
+        self.replace(p,'artifact',side_effect=lambda client,profile:self.preview if profile==p.PREVIEW_RUN else self.failed)
+        self.replace(r,'prove_repo_only_descendant',side_effect=lambda *args:self.current)
+        self.replace(r,'_git',return_value=SimpleNamespace(returncode=0))
+        self.replace(r,'collect_prestate',side_effect=lambda *a,**kw:self.final)
+        self.held=self.replace(p,'terminal_owner',return_value=dict(fingerprint=p.HELD_PLAN))
+        self.workers=self.replace(p,'post_workers',return_value=[{'stage':'two-workers'}])
+        self.login=self.replace(r.release,'runtime_readback',return_value=None)
+        self.comments=[]
+        self.posts=[]
+        self.add_comment(7532317942,f'<!-- {r.release.RECEIPT_MARKER} operation={p.OWNER} -->',p.PROFILE)
+        self.add_comment(7532797249,r._claim_marker(self.operation),p.claim_record(self.preview))
+        self.add_comment(7532811649,r._phase_marker(self.operation,'original-owner-finish'),
+            dict(state='before',operation_id=self.operation,preview_fingerprint=fp,owner=p.OWNER,metadata_sha256=self.final['metadata_sha256']))
+        self.client=SimpleNamespace(get=self.get,post=self.post)
+        self.lose_post=False
 
-    def replace(self, obj, name, **kwargs):
+    def replace(self,obj,name,**kwargs):
         return self.stack.enter_context(patch.object(obj,name,**kwargs))
 
-    def build_preview(self,*args):
-        if self.complete: raise AssertionError('incomplete preview constructed after CAS')
-        self.check_owner(self.target,['mutation_started'])
-        p.probes(self.target,'before_complete',guard=True)
-        return self.preview
+    def add_comment(self,ident,marker,value):
+        self.comments.append(dict(id=ident,body=marker+'\n```json\n'+json.dumps(value)+'\n```',
+            user=dict(id=41898282,login='github-actions[bot]'),performed_via_github_app=dict(slug='github-actions'),
+            issue_url=f'https://api.github.com/repos/{r.REPOSITORY}/issues/{p.PR}'))
 
-    def check_owner(self,target,phases):
-        self.assertIn(self.owner,phases)
-        return self.owner
+    def get(self,path):
+        if path.startswith('/issues/comments/'):
+            return next((x for x in self.comments if x['id']==int(path.split('/')[-1])),{})
+        self.assertEqual(path,f'/issues/{p.PR}/comments?per_page=100&page=1')
+        return deepcopy(self.comments)
 
-    def stage(self,command,**kwargs):
-        if command == 'completion':
-            self.events.append('CAS')
-            self.assertIn('execution_mode(runtime)',kwargs['input_text'])
-            self.assertEqual(self.comments[r._claim_marker(self.op)],[p.claim_record(self.preview)])
-            self.complete = self.cas_effect
-            if self.lose_cas: raise subprocess.TimeoutExpired('fixture',3)
-            return SimpleNamespace(returncode=0)
-        shell=command[-1]
-        phase='after_complete' if 'after_complete' in shell else 'before_complete'
-        self.assertEqual(self.complete,phase=='after_complete')
-        self.assertIn(p.MERGE,shell)
-        if 'apps/secondary_worker_deploy.py' in shell:
-            self.assertIn(p.OWNER,shell)
-            self.events.append('secondary-'+phase)
-            value=dict.fromkeys(('wb-core-feedbacks-complaints-worker.service','wb-core-search-cluster-cleaner.service'),'inactive')
-        else:
-            self.events.append('cleaner-'+phase)
-            value=dict(ok=True,sha=p.MERGE,phase=phase,listener='auth_protected',settings_source='operational',
-                       worker='maintenance' if self.complete else 'armed')
-        if self.events[-1]==self.worker_failure:value={}
-        return SimpleNamespace(returncode=0,stdout=json.dumps(value))
-
-    def finish(self,target,profile):
-        self.events.append('finish')
-        self.assertTrue(self.complete)
-        self.assertIn('runtime-readback',self.events)
-        self.assertIn(r._phase_marker(self.op,'original-owner-finish'),self.comments)
-        if self.finish_effect:self.owner='complete'
-        if self.lose_finish:raise r.RecoveryError('fixture-response-lost')
-
-    def state(self,target,merge,require_incomplete):
-        self.assertFalse(require_incomplete)
-        if not self.complete:raise r.RecoveryError('target-marker-not-complete')
-        meta=dict(self.before['metadata'], deployment_complete=True)
-        sha=r.digest((json.dumps(meta,sort_keys=True,separators=(',',':'))+'\n').encode())
-        return dict(self.before,metadata=meta,metadata_sha256=sha)
+    def post(self,path,value):
+        self.assertEqual(path,f'/issues/{p.PR}/comments')
+        marker=r._receipt_marker(self.operation)
+        self.assertTrue(value['body'].startswith(marker+'\n'))
+        self.posts.append(path)
+        self.add_comment(1001,marker,r._comment_payload(value['body'],marker))
+        if self.lose_post:raise OSError('simulated lost publication response')
 
     def apply(self):
-        return r.apply_recovery(self.client,self.preview,self.fp,self.target)
+        return r.existing_recovery_readback(self.client,p.RUN,p.FINGERPRINT,self.target)
 
-    def reread(self):
-        return r.existing_recovery_readback(self.client,p.RUN,self.fp,self.target)
+    def test_public_preview_apply_and_lost_post_publish_once(self):
+        self.assertEqual(r.build_preview(self.client,p.RUN,self.target)['state'],'reviewable')
+        self.assertFalse(self.posts)
+        self.lose_post=True
+        result=self.apply()
+        self.assertEqual(result['state'],'complete')
+        self.assertEqual(self.apply(),result)
+        self.assertEqual(len(self.posts),1)
+        self.assertEqual(self.login.call_count,3)
+        self.assertEqual(self.held.call_count,6)
+        self.assertEqual(self.workers.call_count,3)
 
-    def test_ambiguous_writes_confirmed_once_and_terminal_readback_checks_both_workers(self):
-        self.lose_cas=self.lose_finish=True
-        self.assertEqual(self.apply()['state'],'complete')
-        order=['cleaner-before_complete','secondary-before_complete','CAS','cleaner-after_complete',
-               'secondary-after_complete','runtime-readback','finish']
-        self.assertEqual(self.events[-7:],order)
-        self.assertEqual(self.reread()['state'],'complete')
-        self.assertEqual(self.events[-3:],order[3:6])
-        self.worker_failure='secondary-after_complete'
-        self.assertEqual(self.reread()['state'],'ambiguous')
-        self.assertEqual((self.events.count('CAS'),self.events.count('finish')),(1,1))
-
-    def test_claim_with_incomplete_marker_never_resends(self):
-        self.lose_cas=True
-        self.cas_effect=False
-        self.assertEqual(self.apply()['state'],'ambiguous')
-        self.assertEqual(self.reread()['state'],'ambiguous')
-        self.assertEqual((self.events.count('CAS'),self.events.count('finish')),(1,0))
-
-    def test_finish_intent_never_resends(self):
-        self.lose_finish=True
-        self.finish_effect=False
-        self.assertEqual(self.apply()['state'],'ambiguous')
-        self.assertEqual(self.reread()['state'],'ambiguous')
-        self.assertEqual((self.events.count('CAS'),self.events.count('finish')),(1,1))
-
-    def test_bad_postcomplete_proof_blocks_finish_then_fresh_read_can_finish(self):
-        self.worker_failure='cleaner-after_complete'
-        self.assertEqual(self.apply()['state'],'ambiguous')
-        self.assertNotIn('finish',self.events)
-        self.worker_failure=''
-        self.assertEqual(self.reread()['state'],'complete')
-        self.assertEqual((self.events.count('CAS'),self.events.count('finish')),(1,1))
-
-    def test_secondary_before_complete_refuses_without_claim_or_cas(self):
-        self.worker_failure='secondary-before_complete'
+    def test_missing_or_duplicate_or_foreign_claim_fails_before_any_publication(self):
+        for ordinal in (0,1,2):
+            with self.subTest(ordinal=ordinal),patch.object(self,'comments',[x for i,x in enumerate(self.comments) if i!=ordinal]):
+                with self.assertRaises(r.RecoveryError):self.apply()
+        with patch.object(self,'comments',self.comments+[self.comments[1]]):
+            with self.assertRaises(r.RecoveryError):self.apply()
+        self.comments[1]['user']['id']=1
         with self.assertRaises(r.RecoveryError):self.apply()
-        self.assertFalse(self.comments)
-        self.assertNotIn('CAS',self.events)
+        self.assertFalse(self.posts)
 
-    def test_real_legacy_owner_registry_refuses_a_partial_complaints_or_cleaner_switch(self):
-        from apps.search_cluster_cleaner_write_fixture import fixture
-        from packages.application.feedback_complaints_dispatch import MODE_FILENAME
-        from packages.application.search_cluster_cleaner_store import CleanerStore
-        with fixture() as f, TemporaryDirectory() as directory:
-            runtime = f.store.registry.runtime_dir
-            target = SimpleNamespace(target_dir=str(r.ROOT),runtime_env={'REGISTRY_UPLOAD_RUNTIME_DIR':str(runtime)})
-            original = p.legacy_owners_source(target)
-            with patch('packages.application.search_cluster_cleaner_web.stage_e_config_path',
-                       return_value=Path(directory)/'stage-e-config.json'):
-                exec(original,{})
-                complaints = runtime/MODE_FILENAME
-                for mode in ('shadow','paused','draining','isolated'):
-                    complaints.write_text(json.dumps(dict(mode=mode)))
-                    with self.assertRaises(SystemExit):exec(original,{})
-                complaints.write_text(json.dumps(dict(mode='legacy')))
-                manifest=CleanerStore(f.store.registry).manifest_path
-                manifest.write_text(json.dumps(dict(version=1,state='cutover',path='dedicated.sqlite3')))
-                with self.assertRaises(SystemExit):exec(original,{})
+    def test_unproven_terminal_preconditions_and_wrong_fingerprint_do_not_publish(self):
+        with self.assertRaises(r.RecoveryError):r.apply_recovery(self.client,self.preview,'wrong',self.target)
+        with patch.dict(self.final,main_pid=999):
+            with self.assertRaises(r.RecoveryError):self.apply()
+        with patch.dict(self.final,metadata=self.before['metadata']):
+            with self.assertRaises(r.RecoveryError):self.apply()
+        for target,name in ((p,'terminal_owner'),(p,'post_workers'),(r.release,'runtime_readback')):
+            with patch.object(target,name,side_effect=r.RecoveryError('failed')):
+                with self.assertRaises(r.RecoveryError):self.apply()
+        with patch.dict(self.current,intervening_commits=[]):
+            with self.assertRaises(r.RecoveryError):self.apply()
+        with patch.dict(self.failed,reason='some-other-failure'):
+            with self.assertRaises(r.RecoveryError):self.apply()
+        self.assertFalse(self.posts)
 
-    def test_complete_metadata_and_process_are_bound_to_reviewed_prestate(self):
-        self.assertEqual(self.apply()['state'],'complete')
-        current=self.state(self.target,p.MERGE,False)
-        for change in [dict(metadata_sha256='different'),dict(main_pid=99),
-                       dict(metadata=dict(current['metadata'],deployed_at='different'))]:
-            with patch.object(r,'collect_prestate',return_value=dict(current,**change)):
-                self.assertEqual(self.reread()['state'],'ambiguous')
-        self.assertEqual((self.events.count('CAS'),self.events.count('finish')),(1,1))
 
-    def test_claim_fingerprint_and_job_drift_fail_closed(self):
-        with self.assertRaises(r.RecoveryError):r.apply_recovery(self.client,self.preview,'different',self.target)
-        with self.assertRaises(r.RecoveryError):p.prove_job(b'different-job',p.PROFILE['gate_run_id'],'One-shot deployed release')
-        self.assertFalse(self.comments)
-        self.assertFalse(self.events)
+class NativeProof(unittest.TestCase):
+    def test_complaints_only_preview_is_read_only_and_refuses_foreign_delta(self):
+        from apps.business_data_formula_resume_smoke import ComplaintsResumeTests
+        from packages.application import business_data_deploy_protection as deploy
+        from packages.application import business_data_formula_resume as formula
+        from packages.application import business_data_maintenance_pause as pause
+        fixture=ComplaintsResumeTests('test_new_window_restore_and_retry')
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.install_complaints()
+        plan=fixture.prepare()
+        reader=lambda:pause.readback(fixture.runtime,**fixture.options)
+        units={unit:dict(configuration=pause._unit_fingerprint(value),enabled=value['is_enabled'],active=value['is_active'])
+               for unit,value in reader()['units'].items()}
+        real=formula.preview
+        before=pause.load_state(fixture.runtime)
+        calls=list(fixture.systemd.calls)
+        with patch.multiple(p,MERGE=plan['expected_sha'],OWNER=plan['operation_id'],BASELINE=plan['baseline_fingerprint'],
+                            HELD_PLAN=plan['fingerprint'],WINDOW=plan['window_id']), \
+                patch.object(deploy,'_clients',return_value=(fixture.systemd,reader,fixture.options['activity_reader'])), \
+                patch.object(formula,'preview',wraps=lambda *a,**kw:real(*a,**kw,proc_root=fixture.options['proc_root'])):
+            proof=p.read_held_plan(fixture.runtime,fixture.app,Path('/fixture/env'),fixture.units,pause.fingerprint(units))
+            self.assertEqual(proof['delta']['formula_delta'],None)
+            self.assertEqual(proof['fingerprint'],plan['fingerprint'])
+            with self.assertRaises(RuntimeError):
+                p.read_held_plan(fixture.runtime,fixture.app,Path('/fixture/env'),fixture.units,'wrong-units')
+            with patch.object(deploy,'load',return_value=dict(plan['authority']['owner'],phase='mutation_started')):
+                with self.assertRaises(RuntimeError):
+                    p.read_held_plan(fixture.runtime,fixture.app,Path('/fixture/env'),fixture.units,pause.fingerprint(units))
+        self.assertEqual(pause.load_state(fixture.runtime),before)
+        self.assertEqual(fixture.systemd.calls,calls)
+
+    def test_worker_contract_rejects_other_owner_and_active_unit(self):
+        target=SimpleNamespace(target_dir='/test/app',ssh_destination='fixture',runtime_env={'REGISTRY_UPLOAD_RUNTIME_DIR':'/test/state'})
+        cleaner=dict(ok=True,sha=p.MERGE,phase='after_complete',listener='auth_protected',settings_source='operational',worker='maintenance')
+        units=dict.fromkeys(('wb-core-feedbacks-complaints-worker.service','wb-core-search-cluster-cleaner.service'),'inactive')
+        for rows,valid in (([cleaner,units],True),([dict(cleaner,worker='ready'),units],False),
+                           ([dict(cleaner,settings_source='dedicated'),units],False),([cleaner,{}],False)):
+            with patch.object(r,'_run_stage',side_effect=[SimpleNamespace(returncode=0,stdout=json.dumps(v)) for v in rows]) as run:
+                if valid:
+                    self.assertEqual(len(p.post_workers(target)),2)
+                    self.assertIn('--operation '+p.OWNER,run.call_args_list[1].args[0][-1])
+                else:
+                    with self.assertRaises(r.RecoveryError):p.post_workers(target)
+
+    def test_archive_exact_run_zip_and_content(self):
+        run,conclusion,ident,_=p.PREVIEW_RUN
+        buffer=io.BytesIO()
+        with zipfile.ZipFile(buffer,'w') as z:z.writestr('recovery-receipt.json','{"state":"reviewable"}')
+        blob=buffer.getvalue(); sha=r.digest(blob)
+        values={f'/actions/runs/{run}':dict(id=run,head_sha=p.PRIOR_RUNNER,head_branch='main',event='workflow_dispatch',
+            run_attempt=1,path='.github/workflows/release-recovery.yml',status='completed',conclusion=conclusion,
+            repository=dict(full_name=r.REPOSITORY),head_repository=dict(full_name=r.REPOSITORY)),
+            f'/actions/runs/{run}/artifacts?per_page=100':dict(artifacts=[dict(id=ident,
+            name=f'release-recovery-{p.RUN}-{run}',workflow_run=dict(id=run),expired=False,digest='sha256:'+sha)])}
+        client=SimpleNamespace(get=values.__getitem__,request=lambda *a,**kw:blob)
+        profile=(run,conclusion,ident,sha)
+        self.assertEqual(p.artifact(client,profile),{'state':'reviewable'})
+        with patch.object(client,'request',return_value=b'different'):
+            with self.assertRaises(r.RecoveryError):p.artifact(client,profile)
+        values[f'/actions/runs/{run}']['run_attempt']=2
+        with self.assertRaises(r.RecoveryError):p.artifact(client,profile)
 
 
 def run_tests():
-    result=unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Completion))
-    if not result.wasSuccessful():raise AssertionError('PR1692 completion regressions failed')
+    suite=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in (Completion,NativeProof))
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():raise AssertionError('PR1692 terminal receipt regressions failed')
 
 
 if __name__=='__main__':
