@@ -16,8 +16,45 @@ FILENAME = '.business-data-held-formula-deploy-claim.json'
 SCHEMA = 'business_data_held_formula_deploy_claim_v1'
 
 
+def operation_file(runtime, operation, *, cancellation=False):
+    barrier._validate_identifier(operation, label='held deploy operation')
+    record = 'cancel' if cancellation else 'claim'
+    return Path(runtime) / ('.business-data-held-' + record + '-' + operation + '.json')
+
+
+def read_claim(runtime, operation):
+    # The singleton is the transport format of the installed 0249/0252 runner.
+    # New readers resolve the immutable operation record even if a following
+    # premerge claim has already advanced the singleton.
+    archived = schedule.read_private(operation_file(runtime, operation), optional=True)
+    current = schedule.read_private(Path(runtime) / FILENAME, optional=True)
+    if current and current.get('operation_id') == operation:
+        if archived is not None and current != archived:
+            raise RuntimeError('held deploy claim copies differ')
+        return current
+    return archived
+
+
+def _retain_exact(path, record):
+    existing = schedule.read_private(path, optional=True)
+    if existing is None:
+        barrier._atomic_write_private_json(path, record)
+    elif existing != record:
+        raise RuntimeError('held deploy immutable operation proof differs')
+
+
+def retain_legacy_cancellation(runtime, owner):
+    # Older runners stored only the terminal owner and no prepared fingerprint.
+    # Before it is superseded, preserve its exact terminal identity as a fence.
+    path = operation_file(runtime, owner['operation_id'], cancellation=True)
+    if schedule.read_private(path, optional=True) is None:
+        record = dict(schema_version='held_deploy_legacy_cancellation_v1', owner=owner)
+        record['fingerprint'] = pause.fingerprint(record)
+        barrier._atomic_write_private_json(path, record)
+
+
 def _bound_plan(runtime, owner, app_dir, unit_directory):
-    raw = schedule.read_private(runtime / FILENAME, optional=True)
+    raw = read_claim(runtime, owner['operation_id'])
     if raw is None:
         raise RuntimeError('formula resume preceding deploy claim is absent')
     proof = schedule.signed(raw, SCHEMA)
@@ -41,12 +78,22 @@ def _bound_plan(runtime, owner, app_dir, unit_directory):
     return plan
 
 
+def completed_owner(runtime, owner, app_dir, unit_directory):
+    # A cancelled PREPARED release never owned a runtime mutation. Its bound
+    # pre-sync proof names the installed owner. Later preview independently
+    # revalidates that owner's deployment markers, files, systemd and barrier.
+    if owner and owner['phase'] == 'cancelled' and not owner['expected_sha']:
+        if read_claim(runtime, owner['operation_id']) is not None:
+            return _bound_plan(runtime, owner, app_dir, unit_directory)['authority']['owner']
+    return owner
+
+
 def unchanged(runtime, state, current, *, app_dir, systemd, activity_reader,
               unit_directory=Path('/etc/systemd/system'), proc_root=Path('/proc'), deploy_claim=False):
     """Return an exact plan only for canonical formula drift; never resume."""
     runtime = Path(runtime).resolve()
     owner = deploy.load(runtime) if deploy_claim else None
-    retained = (schedule.read_private(runtime / FILENAME, optional=True)
+    retained = (read_claim(runtime, owner['operation_id'])
                 if deploy_claim and owner and owner['phase'] == 'prepared' else None)
     if not retained or retained.get('operation_id') != owner['operation_id']:
         try:
@@ -62,6 +109,7 @@ def unchanged(runtime, state, current, *, app_dir, systemd, activity_reader,
         raise RuntimeError('held formula pause binding changed')
     schedule.assert_no_partial_transition(runtime)
     formula.assert_no_partial_transition(runtime)
+    owner = completed_owner(runtime, owner, app_dir, unit_directory)
     if owner['phase'] == 'complete':
         target = formula.FORMULA_TARGET
         if deploy_claim and complaints_changed(state, current):
@@ -109,12 +157,18 @@ def complaints_changed(state, current):
 
 def retain_claim(runtime, operation, owner, plan):
     """Inside native owner locks, before PREPARED replaces a completed owner."""
-    if owner['phase'] != 'complete':
-        return
+    if owner['phase'] not in {'complete', 'cancelled'}:
+        raise RuntimeError('held deploy requires a completed or cancelled predecessor')
     proof = dict(schema_version=SCHEMA, operation_id=operation, plan=plan)
     proof['fingerprint'] = pause.fingerprint(proof)
     path = Path(runtime) / FILENAME
     previous = schedule.read_private(path, optional=True)
     if previous and previous != proof and previous.get('operation_id') != owner['operation_id']:
         raise RuntimeError('unconsumed held formula claim proof exists')
-    barrier._atomic_write_private_json(path, proof)
+    if previous and previous != proof:
+        # Preserve the only legacy copy before the singleton changes.
+        schedule.signed(previous, SCHEMA)
+        _retain_exact(operation_file(runtime, previous['operation_id']), previous)
+    if previous != proof:
+        barrier._atomic_write_private_json(path, proof)
+    _retain_exact(operation_file(runtime, operation), proof)

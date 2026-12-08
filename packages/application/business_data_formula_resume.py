@@ -367,7 +367,9 @@ def _save(runtime, state, event):
 
 def _authority(runtime, operation_id, window_id, expected_sha, app, unit_directory, systemd, *, _completed_owner=None):
     deploy._sha(expected_sha)
-    owner = deploy.load(runtime) if _completed_owner is None else _completed_owner
+    from packages.application import business_data_held_formula as held_formula
+    owner = (held_formula.completed_owner(runtime, deploy.load(runtime), app, unit_directory)
+             if _completed_owner is None else _completed_owner)
     if (not owner or owner['phase'] != 'complete' or owner['operation_id'] != operation_id
             or owner['window_id'] != window_id or owner['expected_sha'] != expected_sha):
         raise RuntimeError('formula resume requires same completed canonical deploy owner')

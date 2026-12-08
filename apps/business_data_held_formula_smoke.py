@@ -64,7 +64,7 @@ class HeldFormulaTests(unittest.TestCase):
     def test_different_prepared_owner_cannot_reuse_receipt(self):
         self.first_claim()
         deploy._save(self.runtime, dict(deploy.load(self.runtime), operation_id='foreign-deploy'))
-        with self.assertRaisesRegex(RuntimeError, 'binding differs'): self.check()
+        with self.assertRaisesRegex(RuntimeError, 'preceding deploy claim is absent'): self.check()
 
     def test_mutation_started_cannot_reuse_premerge_receipt(self):
         self.first_claim()

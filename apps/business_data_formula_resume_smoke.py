@@ -1419,12 +1419,12 @@ class ComplaintsResumeTests(unittest.TestCase):
         self.deploy_complaints()
         plan = self.prepare()
         self.assertEqual(plan['delta']['preceding_formula_claim']['operation_id'], OP)
-        path = self.runtime / held.FILENAME
+        path = held.operation_file(self.runtime, plan['operation_id'])
         proof = json.loads(path.read_bytes())
         proof['operation_id'] = 'other-deploy'
         proof['fingerprint'] = pause.fingerprint({k: v for k, v in proof.items() if k != 'fingerprint'})
         barrier._atomic_write_private_json(path, proof)
-        with self.assertRaisesRegex(RuntimeError, 'claim binding differs'):
+        with self.assertRaisesRegex(RuntimeError, 'claim copies differ'):
             self.apply(plan)
         self.assertTrue(barrier.barrier_status(self.runtime)['active'])
 
@@ -1460,6 +1460,91 @@ class ComplaintsResumeTests(unittest.TestCase):
             self.assertEqual(run('apply', *base, *review)[0], 1)
             self.assertEqual(run('apply', *base, *target, *review)[0], 0)
             self.assertEqual(run('apply', *base, *target, *review)[1]['delta'], plan['delta'])
+
+    def _check_claim_boundaries(self, target):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        def preview():
+            return formula.preview(self.runtime, target_kind=target, **self.preview_options)
+        def claim(op):
+            return premerge.claim(self.runtime, op, **ctx)
+        installed = deploy.load(self.runtime)
+        original = preview()
+        calls = list(self.systemd.calls)
+        op = 'next-premerge-release'
+        # Predecessor may have been installed by a v1 runner with only the
+        # singleton. Prove archiving that predecessor before it is replaced.
+        legacy = self.runtime / held.FILENAME
+        if legacy.exists():
+            archived = held.operation_file(self.runtime, installed['operation_id'])
+            archived.unlink()
+        with patch.object(deploy, '_save', side_effect=OSError('owner write failed')), self.assertRaises(OSError):
+            claim(op)
+        self.assertEqual(deploy.load(self.runtime), installed)
+        self.assertEqual(preview(), original)
+        with self.assertRaisesRegex(RuntimeError, 'unconsumed'):
+            claim('other-incomplete-claim')
+        # The owner marker can commit even if its audit/response is lost.
+        with patch.object(barrier, '_append_private_audit', side_effect=OSError('lost ack')), self.assertRaises(OSError):
+            claim(op)
+        prepared = deploy.load(self.runtime)
+        self.assertEqual(claim(op), prepared)
+        fingerprint = prepared['fingerprint']
+        with self.assertRaisesRegex(RuntimeError, 'proof changed'):
+            deploy.cancel_prepared(self.runtime, op, 'sha256:' + '0' * 64)
+        # Cancellation intent blocks start if its owner write failed.
+        with patch.object(deploy, '_save', side_effect=OSError('owner write failed')), self.assertRaises(OSError):
+            deploy.cancel_prepared(self.runtime, op, fingerprint)
+        with self.assertRaisesRegex(RuntimeError, 'cancellation must finish'):
+            deploy.start(self.runtime, op, 'e' * 40, formula_context=ctx)
+        with patch.object(barrier, '_append_private_audit', side_effect=OSError('lost ack')), self.assertRaises(OSError):
+            deploy.cancel_prepared(self.runtime, op, fingerprint)
+        cancelled = deploy.cancel_prepared(self.runtime, op, fingerprint)
+        self.assertEqual(cancelled, deploy.load(self.runtime))
+        self.assertEqual(cancelled['phase'], 'cancelled')
+        self.assertEqual(preview(), original)
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            claim(op)
+        fresh = claim('replacement-release')
+        with self.assertRaisesRegex(RuntimeError, 'proof changed'):
+            deploy.cancel_prepared(self.runtime, op, fingerprint)
+        self.assertEqual(deploy.load(self.runtime), fresh)
+        self.assertEqual(claim('replacement-release'), fresh)
+        with patch.object(barrier, '_append_private_audit', side_effect=OSError('lost ack')), self.assertRaises(OSError):
+            deploy.start(self.runtime, 'replacement-release', 'e' * 40, formula_context=ctx)
+        started = deploy.load(self.runtime)
+        self.assertEqual(started['phase'], 'mutation_started')
+        with self.assertRaisesRegex(RuntimeError, 'already started'):
+            deploy.start(self.runtime, 'replacement-release', 'e' * 40, formula_context=ctx)
+        self.assertEqual(deploy.load(self.runtime), started)
+        self.assertEqual(self.systemd.calls, calls)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_claim_faults_and_cancel_after_formula_release(self):
+        self._check_claim_boundaries(formula.FORMULA_TARGET)
+
+    def test_claim_faults_and_cancel_after_combined_release(self):
+        self.deploy_complaints()
+        self._check_claim_boundaries(formula.COMPLAINTS_TARGET)
+
+    def test_legacy_singleton_cancelled_before_upgrade(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        original = formula.preview(self.runtime, **self.preview_options)
+        # Layout written by the old premerge claim and installed v1 cancel.
+        prepared = premerge.claim(self.runtime, 'cancelled-before-upgrade', **ctx)
+        held.operation_file(self.runtime, prepared['operation_id']).unlink()
+        deploy._save(self.runtime, dict(prepared, phase='cancelled'))
+        self.assertEqual(formula.preview(self.runtime, **self.preview_options), original)
+        replacement = premerge.claim(self.runtime, 'new-release', **ctx)
+        self.assertEqual(replacement['phase'], 'prepared')
+        deploy.cancel_prepared(self.runtime, 'new-release', replacement['fingerprint'])
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            premerge.claim(self.runtime, 'cancelled-before-upgrade', **ctx)
+        self.assertEqual(formula.preview(self.runtime, **self.preview_options), original)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
 
     def test_future_premerge_and_presync_claim_keep_both_deltas_held(self):
         from ci import held_formula_deploy_claim as premerge
