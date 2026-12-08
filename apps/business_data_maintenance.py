@@ -342,11 +342,14 @@ class SystemdClient:
         )
 
     def unit_state(self, unit: str) -> dict[str, Any]:
+        dependency_properties = (
+            ",After,Wants,NeedDaemonReload" if unit == "wb-core-feedbacks-auto-complaints-tick.service" else ""
+        )
         result = self._run(
             [
                 "show",
                 unit,
-                "--property=LoadState,UnitFileState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,ExecMainStartTimestamp,LastTriggerUSec,NextElapseUSecRealtime,FragmentPath,DropInPaths,ExecStart,Triggers,Persistent,TimersCalendar,TimersMonotonic,AccuracyUSec,RandomizedDelayUSec,RemainAfterElapse",
+                "--property=LoadState,UnitFileState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,ExecMainStartTimestamp,LastTriggerUSec,NextElapseUSecRealtime,FragmentPath,DropInPaths,ExecStart,Triggers,Persistent,TimersCalendar,TimersMonotonic,AccuracyUSec,RandomizedDelayUSec,RemainAfterElapse" + dependency_properties,
                 "--no-pager",
             ]
         )
@@ -359,7 +362,9 @@ class SystemdClient:
         for line in result.stdout.splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
-                properties[key] = value
+                # systemctl emits dependency sets in arbitrary order, including
+                # across two reads of the same invocation during restore.
+                properties[key] = " ".join(sorted(value.split())) if key in {"After", "Wants"} else value
         fragments = [properties.get("FragmentPath", "")] + shlex.split(properties.get("DropInPaths", ""))
         content = []
         for fragment in fragments:
