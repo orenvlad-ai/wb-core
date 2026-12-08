@@ -24,7 +24,7 @@ from packages.application.search_cluster_cleaner_migration import (
 )
 from packages.application.search_cluster_cleaner_migration_size import ObjectSizes
 from packages.application.search_cluster_cleaner_store import CleanerStore
-from packages.application.storage_registry import StoreRegistry
+from packages.application.storage_registry import StoreRegistry, generation_pin
 from packages.contracts.search_cluster_cleaner import digest
 
 
@@ -126,6 +126,14 @@ def room(directory, needed, *, floor):
         raise ValueError("insufficient space for cleaner recovery image")
 
 
+def verify_all_seals(state, db):
+    verify_dispatch_seals(state, db)
+    count = db.execute("SELECT count(*) FROM cleaner_write_operations WHERE account=? AND dispatch_count=1",
+                       (state["account"],)).fetchone()[0]
+    if count != len(state["seals"]):
+        raise ValueError("the external cleaner fence is missing dispatched operations")
+
+
 def history_digest(db):
     """Hash public history by row identity, independent of the physical evidence encoding."""
     checks = {}
@@ -169,7 +177,7 @@ def snapshot(runtime, admission, phase, expected_id, root=None):
     root, hosted = destination(runtime, root)
     store = CleanerStore(StoreRegistry(runtime), admission_dir=admission)
     guard = AdmissionGuard(admission, store)
-    with guard._lock(), _exclusive(store):
+    with guard._lock(), _exclusive(store), generation_pin(runtime):
         status = guard._load()
         if status["hold"] is not True or status.get("owner") is not None or status.get("manual_capability"):
             raise ValueError("external cleaner hold required")
@@ -192,7 +200,7 @@ def snapshot(runtime, admission, phase, expected_id, root=None):
         legacy = store.registry.resolve("operational")
         with closing(_connect(source, ro=True)) as current:
             current.execute("BEGIN")
-            verify_dispatch_seals(status, current)
+            verify_all_seals(status, current)
             inventory = _inventory(current)
             size = current.execute("PRAGMA page_count").fetchone()[0] * current.execute("PRAGMA page_size").fetchone()[0]
             with closing(_connect(legacy, ro=True)) as common:
@@ -240,7 +248,7 @@ def snapshot(runtime, admission, phase, expected_id, root=None):
                             raise ValueError("SQLite integrity check failed")
                         if _inventory(stage) != inventory or history_digest(stage) != identity["history_digest"]:
                             raise ValueError("snapshot differs from the cleaner inventory")
-                        verify_dispatch_seals(status, stage)
+                        verify_all_seals(status, stage)
                     with raw.open("rb") as data:
                         image = dict(bytes=raw.stat().st_size, sha256=hashlib.file_digest(data,"sha256").hexdigest())
                     estimate = StreamDigest()

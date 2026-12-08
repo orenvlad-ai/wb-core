@@ -35,12 +35,22 @@ class LocalRepository(ChangeRegistryRepository):
 class AuthorityChecks(unittest.TestCase):
     def test_offline_images_restore_two_points_without_replacing_operational_or_admission(self):
         from apps.search_cluster_cleaner_recovery_image import restore, snapshot
+        from packages.application.storage_registry import generation_pin
         with fixture() as f:
             runtime = f.store.registry.runtime_dir
             archives = f.root / "retained"
             self.run_once(f)
             f.guard.hold(reason="fixture offline")
             shadow = shadow_import(f.store, f.guard, evidence="first image")
+            with generation_pin(runtime, exclusive=True), self.assertRaises(BlockingIOError):
+                snapshot(runtime, f.guard.directory, "before", shadow["digest"], archives)
+            intact = f.guard._load()
+            self.assertEqual(len(intact["seals"]), 1)
+            f.guard._save({**intact, "seals": {}})
+            with self.assertRaisesRegex(ValueError, "fence is missing"):
+                snapshot(runtime, f.guard.directory, "before", shadow["digest"], archives)
+            self.assertFalse(archives.exists())
+            f.guard._save(intact)
             before = snapshot(runtime, f.guard.directory, "before", shadow["digest"], archives)
             self.assertEqual(before, snapshot(runtime, f.guard.directory, "before", shadow["digest"], archives))
             switched = cutover(f.store, f.guard, evidence="switch", expected_shadow_digest=shadow["digest"])
