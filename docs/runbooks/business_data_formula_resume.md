@@ -52,6 +52,16 @@ without restoring timers. At the next mutation boundary it rechecks the same
 prepared claim against the installed revision. Preview and deployment keep the
 business write barrier held.
 
+The runtime retains each claim in a private operation-specific file. The
+legacy singleton remains readable by older release runners. If the owner write
+or acknowledgement is interrupted, read the owner and retry only the same
+operation. A prepared cancellation records its reviewed fingerprint before
+setting the terminal marker. Retry an interrupted cancellation with the same
+fingerprint. A cancelled prepared operation cannot start. Its predecessor is
+the installed owner only when the retained claim and a new read of the installed
+SHA, artifacts, baseline and barrier prove it. An already-started deployment
+continues to require its own recovery procedure.
+
 ## Required proof
 
 - Existing canonical deploy owner is `complete`, with the exact operation,

@@ -23,6 +23,19 @@ def claim(runtime, operation, *, app_dir, systemd, activity_reader,
     barrier._validate_identifier(operation, label='deploy operation')
     quiet = lambda: pause.readback(runtime, systemd=systemd,
         activity_reader=activity_reader, proc_root=proc_root)
+    from importlib import import_module
+    try:
+        held = import_module('packages.application.business_data_held_formula')
+    except ModuleNotFoundError as exc:
+        if exc.name != 'packages.application.business_data_held_formula':
+            raise
+        held = None
+    if hasattr(held, 'read_claim'):
+        # The installed native implementation understands operation-scoped
+        # evidence, cancelled predecessors and same-operation recovery.
+        return deploy.claim(runtime, operation, quiet_reader=quiet, formula_context=dict(
+            app_dir=app_dir, unit_directory=unit_directory, systemd=systemd,
+            activity_reader=activity_reader, proc_root=proc_root))
     old = deploy.load(runtime)
     if old and old['phase'] == 'prepared' and old['operation_id'] == operation:
         # A coordinator may have lost the successful first claim response.

@@ -125,6 +125,10 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
     if not _selected(runtime) and load(runtime) is None:
         return {'status': 'legacy_profile'}
     with _locked(runtime):
+        from packages.application import business_data_held_formula as held_formula
+        from packages.application.business_data_schedule_profile import read_private
+        if read_private(held_formula.operation_file(runtime, operation, cancellation=True), optional=True) is not None:
+            raise RuntimeError('terminal deploy cancellation cannot be restarted')
         old = load(runtime)
         state = _binding(runtime, old if old and old['phase'] in ACTIVE else None)
         result = quiet_reader()
@@ -134,7 +138,6 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
         if formula_context is None:
             pause._unchanged(state, result)
         else:
-            from packages.application import business_data_held_formula as held_formula
             formula_plan = held_formula.unchanged(runtime, state, result, deploy_claim=True, **formula_context)
         if old and old['phase'] in ACTIVE:
             if old['operation_id'] != operation:
@@ -142,6 +145,8 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
             return old
         if old and old['operation_id'] == operation:
             raise RuntimeError('terminal deploy operation cannot be restarted')
+        if old and old['phase'] == 'cancelled':
+            held_formula.retain_legacy_cancellation(runtime, old)
         if formula_plan is not None:
             held_formula.retain_claim(runtime, operation, old, formula_plan)
         return _save(runtime, dict(schema=SCHEMA, phase='prepared', operation_id=operation,
@@ -168,7 +173,9 @@ def start(runtime, operation, expected_sha, *, recovery=False, formula_context=N
             raise RuntimeError('deploy mutation already started; same-operation readback/recovery required')
         from packages.application import business_data_held_formula as held_formula
         from packages.application.business_data_schedule_profile import read_private
-        retained = read_private(runtime / held_formula.FILENAME, optional=True)
+        if read_private(held_formula.operation_file(runtime, operation, cancellation=True), optional=True) is not None:
+            raise RuntimeError('prepared deploy cancellation must finish before mutation')
+        retained = held_formula.read_claim(runtime, operation)
         if formula_context is not None:
             context = formula_context() if callable(formula_context) else formula_context
             current = pause.readback(runtime, **{k: v for k, v in context.items()
@@ -197,12 +204,28 @@ def require_owner(runtime, operation=None, expected_sha=None):
 
 def cancel_prepared(runtime, operation, fingerprint):
     """Exact preview-bound cancellation releases ownership, never the pause."""
-    with _locked(Path(runtime)):
+    from packages.application import business_data_held_formula as held_formula
+    from packages.application import business_data_schedule_profile as schedule
+    runtime = Path(runtime).resolve()
+    marker = held_formula.operation_file(runtime, operation, cancellation=True)
+    with _locked(runtime):
         value = load(runtime)
+        prior = schedule.read_private(marker, optional=True)
+        if prior is not None:
+            schedule.signed(prior, 'held_deploy_cancellation_v1')
+            if prior['operation_id'] != operation or prior['prepared_fingerprint'] != fingerprint:
+                raise RuntimeError('prepared deploy cancellation proof changed')
+            if value and value['phase'] == 'cancelled' and value['operation_id'] == operation:
+                return value
         if (not value or value['operation_id'] != operation or value['phase'] != 'prepared'
                 or value['fingerprint'] != fingerprint):
             raise RuntimeError('prepared deploy cancellation proof changed')
         _binding(runtime, value)
+        if held_formula.read_claim(runtime, operation) is not None and prior is None:
+            record = dict(schema_version='held_deploy_cancellation_v1', operation_id=operation,
+                          prepared_fingerprint=fingerprint)
+            record['fingerprint'] = pause.fingerprint(record)
+            barrier._atomic_write_private_json(marker, record)
         return _save(runtime, dict(value, phase='cancelled'))
 
 
