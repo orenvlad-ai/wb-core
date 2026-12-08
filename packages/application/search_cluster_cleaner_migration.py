@@ -6,16 +6,17 @@ ends held; explicit recovery activation is a separate, reviewed step.
 """
 
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
+import stat
 import uuid
 
+from packages.application.storage_registry import generation_pin
 from packages.application.change_registry import ensure_change_registry_schema
 from packages.application.sqlite_contention import is_sqlite_contention_error
 from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
@@ -74,29 +75,81 @@ def _inventory(c):
     )
 
 
-def _copy_cleaner(source, target, *, replace=False):
+def _cleaner_schema(conn, tables):
+    """Separate business DDL from the native revision contract of this physical DB."""
+    from packages.application import dependency_proof as proof
+    wanted = set(tables)
+    schema = {table: [] for table in tables}
+    revision_triggers = {table: {} for table in tables}
+    for typ, name, table, sql in conn.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+    ):
+        if table not in wanted:
+            continue
+        if typ == 'trigger' and name.startswith(proof.PREFIX):
+            revision_triggers[table][name] = sql
+        elif typ in ('table', 'index', 'trigger'):
+            schema[table].append((typ, name, sql))
+    registered = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (proof.REVISIONS,)).fetchone():
+        registered = {row[0] for row in conn.execute(f'SELECT table_name FROM "{proof.REVISIONS}"')}
+    for table in tables:
+        expected = dict(proof._trigger(table, event) for event in ('INSERT', 'UPDATE', 'DELETE'))
+        if revision_triggers[table] != (expected if table in registered else {}):
+            raise CleanerError('migration_dependency_schema', 'Не подтверждены триггеры ревизий ' + table, 409)
+    return schema, revision_triggers
+
+
+def _bump_revision(conn, table):
+    from packages.application.dependency_proof import REVISIONS
+    row = conn.execute(f'UPDATE "{REVISIONS}" SET revision=revision+1 WHERE table_name=?', (table,))
+    if row.rowcount != 1:
+        raise CleanerError('migration_dependency_schema', 'Потеряна ревизия ' + table, 409)
+
+
+def _changed_tables(source, target, *, source_inventory=None):
     tables = _tables(source)
-    objects = list(
-        source.execute(
-            "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN('trigger','index')"
-        )
-    )
+    source_schema, _ = _cleaner_schema(source, tables)
+    target_schema, _ = _cleaner_schema(target, tables)
+    source_rows = (source_inventory or _inventory(source))['tables']
+    target_rows = _inventory(target)['tables']
+    return [t for t in tables if target_rows.get(t) != source_rows[t] or target_schema[t] != source_schema[t]]
+
+
+def _copy_cleaner(source, target, *, replace=False, inventory=None, changed=None):
+    tables = _tables(source)
+    schema, _ = _cleaner_schema(source, tables)
+    target_revisions = {}
+    if replace:
+        # The final budget and copy run under the same receiver BEGIN IMMEDIATE.
+        _, target_revisions = _cleaner_schema(target, tables)
+        tables = changed if changed is not None else _changed_tables(source, target, source_inventory=inventory)
     for table in tables:
         if replace:
-            for row in target.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
-                (table,),
-            ).fetchall():
-                target.execute(f'DROP TRIGGER "{row[0]}"')
             target.execute(f'DROP TABLE IF EXISTS "{table}"')
-        ddl = source.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()[0]
-        target.execute(ddl)
+        target.execute(next(sql for typ, _, sql in schema[table] if typ == 'table'))
+        # Build empty indexes first. Inserting rows maintains their B-trees
+        # incrementally instead of sorting a second table-sized copy in /tmp.
+        for typ, _, sql in schema[table]:
+            if typ == 'index' and sql:
+                target.execute(sql)
         _transfer_rows(source.execute(f'SELECT * FROM "{table}"'), target, table)
-    for row in objects:
-        if row["tbl_name"] in tables:
-            target.execute(row["sql"])
+    for table in tables:
+        for typ, _, sql in schema[table]:
+            if typ == 'trigger':
+                target.execute(sql)
+        if target_revisions.get(table):
+            for sql in target_revisions[table].values():
+                target.execute(sql)
+            _bump_revision(target, table)
+    # Compile all three operations, including UPDATE OF column triggers. Nothing
+    # is executed; missing external tables referenced by any copied trigger fail.
+    for table in tables:
+        names = [row[1].replace('"','""') for row in target.execute(f'PRAGMA table_info("{table}")')]
+        updates = ','.join(f'"{col}"="{col}"' for col in names)
+        for sql in (f'INSERT INTO "{table}" DEFAULT VALUES', f'UPDATE "{table}" SET {updates} WHERE 0',
+                    f'DELETE FROM "{table}" WHERE 0'):
+            target.execute('EXPLAIN ' + sql).close()
 
 
 def _transfer_rows(cursor, target, table):
@@ -140,12 +193,12 @@ def _copy_registry(source, target):
         _transfer_rows(source.execute(query), target, table)
 
 
-def _seed_history(c):
+def _seed_history(c, *, append=None):
     """Retain replayable preparation/proofs for all pre-cutover admitted IDs."""
-    outbox = CleanerAuditOutbox()
+    append = append or CleanerAuditOutbox()._append
     for op in c.execute(
         "SELECT * FROM cleaner_write_operations WHERE dispatch_count=1 ORDER BY created_at,operation_id"
-    ).fetchall():
+    ):
         versions = json.loads(op["versions"])
         registry = c.execute(
             "SELECT * FROM change_registry_operations WHERE operation_id=?",
@@ -177,7 +230,7 @@ def _seed_history(c):
             actor=registry["actor_principal"],
             source=versions["source"],
         )
-        outbox._append(c, "prepare", args)
+        append(c, "prepare", args)
         rows = c.execute(
             """SELECT DISTINCT r.observed_at,r.evidence_json,r.evidence_digest FROM change_registry_search_cluster_readbacks r
             JOIN change_registry_items i USING(change_item_id) WHERE i.operation_id=? ORDER BY r.observed_at""",
@@ -190,7 +243,7 @@ def _seed_history(c):
 
             evidence = resolve_evidence(c, row["evidence_json"], row["evidence_digest"])
             if op["state"] == "rejected":
-                outbox._append(
+                append(
                     c,
                     "reject",
                     dict(
@@ -200,7 +253,7 @@ def _seed_history(c):
                     ),
                 )
             else:
-                outbox._append(
+                append(
                     c,
                     "confirm",
                     dict(
@@ -221,11 +274,20 @@ def _save(path, value):
         out.flush()
         os.fsync(out.fileno())
     os.replace(temporary, path)
-    fd = os.open(path.parent, os.O_RDONLY)
+    _sync_directory(path.parent)
+
+
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _retire_shadow_intent(path):
+    path.unlink()
+    _sync_directory(path.parent)
 
 
 @contextmanager
@@ -242,43 +304,215 @@ def _exclusive(store):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def shadow_import(store, guard=None, *, evidence):
-    marker = store.registry.runtime_dir / "cleaner_storage_transition.json"
-    if marker.exists() and json.loads(marker.read_text()).get("pending"):
-        raise CleanerError(
-            "storage_transition_pending", "Сначала завершите исходное переключение", 423
-        )
-    if store.separated:
-        raise CleanerError("already_separated", "Чистка уже отделена", 409)
-    if not evidence.strip():
-        raise ValueError("evidence required")
-    receiver = initialize_audit_receiver(store.registry)
-    source_path = store.path
-    destination = store.registry.runtime_dir / (
-        "cleaner-shadow-" + uuid.uuid4().hex + ".sqlite3"
-    )
-    from packages.application.search_cluster_cleaner_storage_budget import (
-        require_headroom,
-    )
+def _journal_identity(path):
+    journal = Path(str(path) + '-journal')
+    fd = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        status = os.fstat(fd)
+        header = os.read(fd, 28)
+        if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1 or len(header) != 28:
+            raise CleanerError('migration_journal_identity', 'Журнал SQLite не опознан', 409)
+        # SQLite writes a random checksum nonce at byte 12 when the transaction
+        # starts. Magic and record count change when the dirty pages spill.
+        return dict(device=status.st_dev, inode=status.st_ino, header=header[12:28].hex())
+    finally:
+        os.close(fd)
 
-    budget = require_headroom(store, migration=True)
+
+def _record_journal(c, path, intent, intent_path):
+    if c.execute('PRAGMA journal_mode').fetchone()[0].lower() not in {'delete', 'persist', 'truncate'}:
+        return
+    # Dirty only the header, with the existing value, before any DDL/data can
+    # spill. Persist this particular transaction's journal identity first.
+    version = c.execute('PRAGMA user_version').fetchone()[0]
+    c.execute(f'PRAGMA user_version={version}')
+    intent['sqlite_journal'] = _journal_identity(path)
+    _save(intent_path, intent)
+
+
+def _hot_journal(path):
+    if not Path(str(path) + '-journal').exists():
+        return False
+    try:
+        with closing(_connect(path, ro=True)) as c:
+            c.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+        return False
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if (code is not None and code & 255 == 8) or (code is None and str(exc) == 'attempt to write a readonly database'):
+            return True
+        raise
+
+
+def _native_recovery(path, intent):
+    if intent.get('sqlite_journal') != _journal_identity(path):
+        raise CleanerError('migration_journal_identity', 'Горячий журнал не принадлежит принятой транзакции', 409)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0.05)) as c:
+        c.execute('PRAGMA query_only=ON')
+        c.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+
+
+def _receiver_generation(c):
+    if c.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cleaner_audit_receiver'").fetchone():
+        row = c.execute('SELECT generation FROM cleaner_audit_receiver WHERE singleton=1').fetchone()
+        if row:
+            return row[0]
+    return None
+
+
+def _file_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def _reset_shadow(destination, intent):
+    # All callers hold the cleaner owner lock. No published receipt has named
+    # this UUID since creation, and its original inode is still at the path.
+    identity = destination.lstat()
+    if (not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1
+            or [identity.st_dev, identity.st_ino] != intent['stage_inode']):
+        raise CleanerError('shadow_stale', 'Изменился файл незавершённой теневой копии', 409)
+    for suffix in ('-journal', '-wal', '-shm'):
+        sibling = Path(str(destination) + suffix)
+        if sibling.is_symlink() or (sibling.exists() and (not sibling.is_file() or sibling.stat().st_nlink != 1)):
+            raise CleanerError('shadow_stale', 'Изменился журнал частной теневой копии', 409)
+    for suffix in ('-journal', '-wal', '-shm'):
+        Path(str(destination) + suffix).unlink(missing_ok=True)
+    with destination.open('r+b') as out:
+        out.truncate(0)
+        os.fsync(out.fileno())
+
+
+def shadow_import(store, guard=None, *, evidence):
+    if not evidence.strip():
+        raise ValueError('evidence required')
+    runtime = store.registry.runtime_dir
+    from packages.application.search_cluster_cleaner_storage_budget import require_headroom
+    with (guard._lock() if guard else nullcontext()), _exclusive(store), generation_pin(runtime):
+        marker = runtime / 'cleaner_storage_transition.json'
+        if marker.exists() and json.loads(marker.read_bytes()).get('pending'):
+            raise CleanerError('storage_transition_pending', 'Сначала завершите исходное переключение', 423)
+        if store.separated:
+            raise CleanerError('already_separated', 'Чистка уже отделена', 409)
+        source = store.path
+        state = guard._load() if guard else {}
+        if guard:
+            guard._previous_stopped(state)
+            guard._verify_storage_transition()
+            if state.get('storage_path', str(source)) != str(source):
+                raise CleanerError('external_hold', 'Иной владелец внешнего допуска', 409)
+        binding = dict(receiver=_receiver_binding(store.registry, source, None),
+                       admission=str(guard.directory) if guard else None, guard=digest(state),
+                       manifest=_file_digest(store.manifest_path))
+        intent_path = (guard.directory if guard else runtime) / 'cleaner-shadow-build.json'
+        receipt_path = runtime / 'cleaner_shadow_receipt.json'
+        intent = json.loads(intent_path.read_bytes()) if intent_path.exists() else None
+        if intent:
+            token = uuid.UUID(hex=intent['id']).hex
+            destination = runtime / ('cleaner-shadow-' + token + '.sqlite3')
+            receipt = json.loads(receipt_path.read_bytes()) if receipt_path.exists() else {}
+            ready = intent.get('ready_receipt')
+            published = receipt.get('path') == destination.name
+            if published or ready:
+                identity = destination.lstat()
+                if (not ready or ready['path'] != destination.name
+                        or [identity.st_dev, identity.st_ino] != intent['stage_inode']
+                        or (published and ready != receipt)):
+                    raise CleanerError('shadow_stale', 'Не подтверждена готовая теневая копия', 409)
+                if not published:
+                    if intent['binding'] != binding or _file_digest(receipt_path) != intent['previous_receipt']:
+                        raise CleanerError('shadow_stale', 'Изменился исходный владелец готовой копии', 409)
+                    _save(receipt_path, ready)
+                _retire_shadow_intent(intent_path)
+                if intent['binding'] == binding:
+                    return ready
+                # The published receipt survived an entire later owner change.
+                # Keep its file and start a new build from the current owner.
+                intent = None
+        if intent:
+            if intent['binding'] != binding:
+                raise CleanerError('shadow_stale', 'Изменился владелец незавершённой теневой копии', 409)
+            if _file_digest(receipt_path) != intent['previous_receipt']:
+                raise CleanerError('shadow_stale', 'Изменилась прежняя квитанция теневой копии', 409)
+            if _hot_journal(source):
+                if not guard or not state['hold'] or state.get('manual_capability'):
+                    raise CleanerError('external_hold', 'Для восстановления требуется исходный закрытый допуск', 409)
+                _stopped_legacy(store, guard)
+                _native_recovery(source, intent)
+                with closing(_connect(source, ro=True)) as reader:
+                    if _receiver_generation(reader) != intent['receiver_before']:
+                        raise CleanerError('audit_generation_mismatch', 'Изменился получатель теневой копии', 409)
+            _reset_shadow(destination, intent)
+        if guard:
+            with closing(_connect(source, ro=True)) as reader:
+                _verify_seals(state, reader)
+        budget = require_headroom(store, migration=True, phase='shadow')
+        if not intent:
+            token = uuid.uuid4().hex
+            destination = runtime / ('cleaner-shadow-' + token + '.sqlite3')
+            fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                identity = os.fstat(fd)
+                os.fsync(fd)
+                _sync_directory(runtime)
+                intent = dict(id=token, binding=binding, previous_receipt=_file_digest(receipt_path),
+                              stage_inode=[identity.st_dev, identity.st_ino])
+                _save(intent_path, intent)
+            finally:
+                os.close(fd)
+        def journal_observer(c):
+            intent['receiver_before'] = _receiver_generation(c)
+            _record_journal(c, source, intent, intent_path)
+        receiver = initialize_audit_receiver(store.registry, journal_observer=journal_observer)
+        try:
+            receipt = _build_shadow(store, source, destination, receiver, budget, evidence)
+        except BaseException:
+            _reset_shadow(destination, intent)
+            _retire_shadow_intent(intent_path)
+            destination.unlink()
+            _sync_directory(runtime)
+            raise
+        # The SQLite commit and close precede the cross-volume ready witness.
+        # A lost publication reply can always replay just the exact receipt.
+        _sync_directory(runtime)
+        intent['ready_receipt'] = receipt
+        _save(intent_path, intent)
+        _save(receipt_path, receipt)
+        _retire_shadow_intent(intent_path)
+        return receipt
+
+
+def _build_shadow(store, source_path, destination, receiver, budget, evidence):
+    from packages.application.search_cluster_cleaner_storage_budget import require_headroom
     source = _connect(source_path, ro=True)
     target = _connect(destination)
     try:
         source.execute("BEGIN")
         inventory = _inventory(source)
+        # This private database is new. Bound its maximum file size even if row
+        # order or index occupancy differ from the source footprint. Each extra
+        # image byte needs two additional recovery-image bytes in the same FS.
+        volume = next(v for v in budget['filesystems'] if v['device'] == destination.parent.stat().st_dev)
+        limit = budget['journal_bytes'] + (volume['free_bytes'] - volume['required_bytes']) // 3
+        page_size = source.execute('PRAGMA page_size').fetchone()[0]
+        target.execute(f'PRAGMA page_size={page_size}')
+        target.execute(f'PRAGMA max_page_count={max(1, limit // page_size)}')
         ensure_change_registry_schema(target)
         initialize_outbox(target, receiver)
         target.execute("BEGIN IMMEDIATE")
         _copy_cleaner(source, target)
         _copy_registry(source, target)
         _seed_history(target)
-        if _inventory(target) != inventory:
+        tables = _tables(source)
+        if (_inventory(target) != inventory
+                or _cleaner_schema(source, tables)[0] != _cleaner_schema(target, tables)[0]):
             raise RuntimeError("shadow inventory mismatch")
         target.commit()
         target.execute("PRAGMA journal_mode=WAL")
-    except BaseException:
-        target.rollback()
+        require_headroom(store, migration=True, phase="cutover", shadow_path=destination,
+                         receiver=source, changed=[])
+    except BaseException as exc:
+        if isinstance(exc, sqlite3.Error) and getattr(exc, 'sqlite_errorcode', None) == getattr(sqlite3, 'SQLITE_FULL', 13):
+            raise CleanerError('audit_storage_budget', 'Теневая копия исчерпала подтверждённое место', 423) from exc
         raise
     finally:
         source.close()
@@ -292,7 +526,6 @@ def shadow_import(store, guard=None, *, evidence):
         evidence=evidence,
         **inventory,
     )
-    _save(store.registry.runtime_dir / "cleaner_shadow_receipt.json", receipt)
     return receipt
 
 
@@ -379,20 +612,12 @@ def _finish(store, guard, state, value, manifest, hook):
 
 
 def _verify_seals(state, connection):
-    for operation, seal in state["seals"].items():
-        row = connection.execute(
-            "SELECT account,target,candidate_digest,dispatch_count FROM cleaner_write_operations WHERE operation_id=?",
-            (operation,),
-        ).fetchone()
-        if not row or tuple(row) != (
-            state["account"],
-            seal["target"],
-            seal["digest"],
-            1,
-        ):
-            raise CleanerError(
-                "restore_journal_gap", "Копия потеряла исходный принятый допуск", 409
-            )
+    from packages.application.search_cluster_cleaner_admission import verify_dispatch_seals
+    verify_dispatch_seals(state, connection)
+    dispatched = {row[0] for row in connection.execute(
+        'SELECT operation_id FROM cleaner_write_operations WHERE account=? AND dispatch_count=1', (state['account'],))}
+    if dispatched != set(state['seals']):
+        raise CleanerError('restore_journal_gap', 'Отправленные операции не совпали с внешними допусками', 409)
 
 
 def _stopped_legacy(store, guard):
@@ -426,7 +651,7 @@ def _cutover_transport(store, guard, *, evidence, expected_shadow_digest, hook=N
     if not evidence.strip():
         raise ValueError("evidence required")
     hook = hook or (lambda stage, transition: None)
-    with guard._lock(), _exclusive(store):
+    with guard._lock(), _exclusive(store), generation_pin(store.registry.runtime_dir):
         completed = _completed(store, guard, "cutover", expected_shadow_digest)
         if completed:
             return completed
@@ -506,7 +731,7 @@ def _cutover_transport(store, guard, *, evidence, expected_shadow_digest, hook=N
             require_headroom,
         )
 
-        value["storage_budget"] = require_headroom(store, migration=True)
+        value["storage_budget"] = require_headroom(store, migration=True, phase="cutover", shadow_path=destination)
         _freeze(store, guard, value, hook)
         state.update(
             storage_path=str(destination),
@@ -525,30 +750,45 @@ def _cutover_transport(store, guard, *, evidence, expected_shadow_digest, hook=N
             admission_dir=str(guard.directory),
             transition_id=value["id"],
         )
+        value["storage_budget"] = require_headroom(store, migration=True, phase="cutover", shadow_path=destination)
         return _finish(store, guard, state, value, manifest, hook)
 
 
+def _owned_readback(alias):
+    return (f"EXISTS (SELECT 1 FROM change_registry_items i JOIN change_registry_operations o USING(operation_id) "
+            f"WHERE i.change_item_id={alias}.change_item_id AND o.source_surface='search_cluster_cleaner')")
+
+
+def _legacy_restore_measure(connection):
+    from packages.application.change_registry_search_cluster import EVIDENCE_TABLE, PAYLOAD_TABLE
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (EVIDENCE_TABLE,)).fetchone():
+        return 0, 0
+    refs = (f"SELECT evidence_digest,evidence_json FROM {EVIDENCE_TABLE} r WHERE {_owned_readback('r')} "
+            "AND json_extract(evidence_json,'$.cleaner_evidence_ref') IS NOT NULL")
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (PAYLOAD_TABLE,)).fetchone():
+        if connection.execute(refs + ' LIMIT 1').fetchone():
+            raise CleanerError("migration_audit_gap", "Нет данных для восстановления доказательства", 409)
+        return 0, 0
+    size, missing, refs = connection.execute(
+        f"SELECT coalesce(sum(max(0,p.byte_count-length(CAST(r.evidence_json AS BLOB)))),0),"
+        f"count(*)-count(p.byte_count),count(*) FROM ({refs}) r LEFT JOIN {PAYLOAD_TABLE} p USING(evidence_digest)"
+    ).fetchone()
+    if missing:
+        raise CleanerError("migration_audit_gap", "Нет данных для восстановления доказательства", 409)
+    return size, refs
+
+
 def _inline_restore_bytes(connection):
-    from packages.application.change_registry_search_cluster import (
-        EVIDENCE_TABLE,
-        PAYLOAD_TABLE,
-    )
-
-    return connection.execute(f"""SELECT coalesce(sum(max(0,p.byte_count-length(CAST(r.evidence_json AS BLOB)))),0)
-        FROM {EVIDENCE_TABLE} r JOIN {PAYLOAD_TABLE} p USING(evidence_digest)
-        WHERE json_extract(r.evidence_json,'$.cleaner_evidence_ref') IS NOT NULL""").fetchone()[
-        0
-    ]
+    return _legacy_restore_measure(connection)[0]
 
 
-def _check_rollback_budget(store, receiver, transition):
+def _check_rollback_budget(store, receiver, transition, *, changed=None):
     from packages.application.search_cluster_cleaner_storage_budget import require_headroom
 
-    expansion = _inline_restore_bytes(receiver)
     transition["storage_budget"] = require_headroom(
-        store, migration=True, incoming_bytes=expansion
+        store, migration=True, phase="rollback", receiver=receiver, restore_inline=True, changed=changed
     )
-    transition["inline_evidence_growth_bytes"] = expansion
+    transition["inline_evidence_growth_bytes"] = transition["storage_budget"]["common_legacy_expansion_bytes"]
 
 
 def _restore_legacy_evidence(connection):
@@ -564,9 +804,11 @@ def _restore_legacy_evidence(connection):
     )
 
     if not connection.execute(
-        f"SELECT 1 FROM {EVIDENCE_TABLE} WHERE json_extract(evidence_json,'$.cleaner_evidence_ref') IS NOT NULL LIMIT 1"
+        f"SELECT 1 FROM {EVIDENCE_TABLE} r WHERE {_owned_readback('r')} "
+        "AND json_extract(evidence_json,'$.cleaner_evidence_ref') IS NOT NULL LIMIT 1"
     ).fetchone():
         return
+    _, revisions = _cleaner_schema(connection, [EVIDENCE_TABLE])
     objects = list(
         connection.execute(
             "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN('trigger','index') AND sql IS NOT NULL",
@@ -580,11 +822,12 @@ def _restore_legacy_evidence(connection):
     connection.execute(ddl.replace(EVIDENCE_TABLE, temporary, 1))
     cache = OrderedDict()
     for row in connection.execute(
-        f"SELECT * FROM {EVIDENCE_TABLE} ORDER BY evidence_digest,evidence_id"
+        f"SELECT r.*,({_owned_readback('r')} AND json_extract(r.evidence_json,'$.cleaner_evidence_ref') IS NOT NULL) "
+        f"AS needs_restore FROM {EVIDENCE_TABLE} r"
     ):
         record = dict(row)
         encoded = record["evidence_json"]
-        if "cleaner_evidence_ref" in encoded:
+        if record.pop("needs_restore"):
             key = (record["evidence_digest"], encoded)
             if key not in cache:
                 cache[key] = canonical(
@@ -602,6 +845,8 @@ def _restore_legacy_evidence(connection):
     connection.execute(f"ALTER TABLE {temporary} RENAME TO {EVIDENCE_TABLE}")
     for row in objects:
         connection.execute(row[0])
+    if revisions[EVIDENCE_TABLE]:
+        _bump_revision(connection, EVIDENCE_TABLE)
 
 
 class RollbackWait(CleanerError):
@@ -748,9 +993,43 @@ def _verify_rollback_source(store, state, transition, connection):
     _verify_seals(state, connection)
 
 
+def _receiver_binding(registry, path, generation):
+    manifest = registry.load()
+    path = path.resolve(strict=True)
+    if registry.resolve('operational', manifest=manifest) != path:
+        raise CleanerError('audit_generation_mismatch', 'Путь получателя изменился', 409)
+    stat = path.stat()
+    return dict(path=str(path), device=stat.st_dev, inode=stat.st_ino,
+                manifest=manifest.manifest_sha256, generation_id=manifest.operational.generation_id,
+                receiver_generation=generation)
+
+
+def _recover_rollback_journal(store, guard, value, state, generation):
+    """Only SQLite may recover a hot journal, on the receiver pinned before intent."""
+    path = Path(value['destination'])
+    if not _hot_journal(path):
+        return
+    marker_path, _ = _transition_paths(store, guard)
+    marker = json.loads(marker_path.read_bytes())
+    binding = _receiver_binding(store.registry, path, generation)
+    if (value.get('receiver_binding') != binding or value['phase'] != 'intent' or value['kind'] != 'rollback'
+            or value['id'] != digest({k: value[k] for k in ('kind', 'source', 'destination', 'digest')})
+            or not marker.get('pending') or not _marker_matches(marker, value)
+            or marker.get('admission_dir') != str(guard.directory)
+            or state.get('hold') is not True or state.get('manual_capability')
+            or state.get('storage_path') != value['source'] or state.get('storage_owner') != value['previous_manifest']
+            or json.loads(store.manifest_path.read_bytes()) != value['previous_manifest']):
+        raise CleanerError('audit_generation_mismatch', 'Не подтверждён получатель восстановления SQLite', 409)
+    _native_recovery(path, value)
+    with closing(_connect(path, ro=True)) as receiver:
+        row = receiver.execute('SELECT generation FROM cleaner_audit_receiver WHERE singleton=1').fetchone()
+        if row is None or tuple(row) != (generation,) or _receiver_binding(store.registry, path, generation) != binding:
+            raise CleanerError('audit_generation_mismatch', 'SQLite восстановил другое поколение получателя', 409)
+
+
 def _rollback_owned(store, guard, *, evidence, hook=None):
     hook = hook or (lambda stage, transition: None)
-    with _exclusive(store):
+    with _exclusive(store), generation_pin(store.registry.runtime_dir):
         completed = _completed(store, guard, "rollback")
         if completed:
             return completed
@@ -799,6 +1078,11 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
                     "transition_identity_conflict", "Исходная копия изменилась", 409
                 )
             _verify_rollback_source(store, state, value, source)
+            generation = source.execute('SELECT receiver_generation FROM cleaner_audit_source WHERE singleton=1').fetchone()[0]
+            if previous and previous['phase'] != 'done':
+                _recover_rollback_journal(store, guard, value, state, generation)
+            else:
+                value['receiver_binding'] = _receiver_binding(store.registry, destination, generation)
         finally:
             source.close()
         # A retry can already route to legacy. The immutable transition identifies
@@ -863,13 +1147,15 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("BEGIN IMMEDIATE")
             _verify_rollback_receiver(source, target)
+            _record_journal(target, destination, value, _transition_paths(store, guard)[1])
             # Offline owner transfer also preserves annotations and legacy-only
             # history, neither of which is represented in the WB outbox.
             merge_cleaner_history(source, target)
             # Replay into a restored receiver can reintroduce large proofs.
             # Measure their legacy expansion on the snapshot about to be copied.
-            _check_rollback_budget(retained, target, value)
-            _copy_cleaner(source, target, replace=True)
+            changed = _changed_tables(source, target, source_inventory=inventory)
+            _check_rollback_budget(retained, target, value, changed=changed)
+            _copy_cleaner(source, target, replace=True, inventory=inventory, changed=changed)
             _restore_legacy_evidence(target)
             if _inventory(target) != inventory:
                 raise RuntimeError("rollback inventory mismatch")
@@ -890,6 +1176,8 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             if target is not None:
                 target.close()
         hook("after_copy", value)
+        from packages.application.search_cluster_cleaner_storage_budget import require_headroom
+        require_headroom(retained, phase='handoff')
         state.update(
             rollback_reconcile_ids=pending_ids,
             storage_path=str(destination),
@@ -1036,7 +1324,7 @@ def localize(store, guard, *, evidence, hook=None):
     hook = hook or (lambda stage, transition: None)
     if not evidence.strip():
         raise ValueError('evidence required')
-    with guard._lock(), audit_delivery_lock(store), _exclusive(store):
+    with guard._lock(), audit_delivery_lock(store), _exclusive(store), generation_pin(store.registry.runtime_dir):
         completed = _completed(store, guard, 'localize')
         if completed:
             store._verified_owner_manifest()
@@ -1074,7 +1362,7 @@ def localize(store, guard, *, evidence, hook=None):
                          evidence=evidence, manifest=old_manifest)
         if state.get('storage_path') != str(store.path):
             raise CleanerError('external_hold', 'Внешний допуск принадлежит другому пути', 409)
-        value['storage_budget'] = require_headroom(store, migration=True)
+        value['storage_budget'] = require_headroom(store, migration=True, phase='localize')
         _freeze(store, guard, value, hook, completed_cutover=completed_cutover)
         state.update(hold=True, owner=None, reason='cleaner_local_authority', evidence=evidence)
         state.pop('manual_capability', None)
@@ -1120,4 +1408,5 @@ def localize(store, guard, *, evidence, hook=None):
         manifest = dict(value['manifest'], audit_mode='local', audit_generation=value['generation'],
                         audit_accounts=accounts, transition_id=value['id'], history_import=counts,
                         previous_receiver=receiver_check)
+        require_headroom(store, phase='handoff')
         return _finish(store, guard, state, value, manifest, hook)

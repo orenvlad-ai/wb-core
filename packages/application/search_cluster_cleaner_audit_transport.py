@@ -7,7 +7,7 @@ commit with the complete item set; sender acknowledgements are only a UI cache.
 
 from __future__ import annotations
 from dataclasses import asdict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import fcntl
 import re
@@ -66,22 +66,62 @@ def local_authority(c):
     return dict(row) if row else None
 
 
-INBOX_SCHEMA = """
-CREATE TABLE IF NOT EXISTS cleaner_audit_receiver(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL);
+INBOX_SCHEMA = ("""
+CREATE TABLE IF NOT EXISTS cleaner_audit_receiver(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL)""", """
 CREATE TABLE IF NOT EXISTS cleaner_audit_inbox(
  stream_id TEXT NOT NULL, sequence INTEGER NOT NULL, operation_id TEXT NOT NULL,
- fingerprint TEXT NOT NULL, item_ids TEXT NOT NULL, PRIMARY KEY(stream_id,sequence));
-"""
+ fingerprint TEXT NOT NULL, item_ids TEXT NOT NULL, PRIMARY KEY(stream_id,sequence))
+""")
 
 
-def initialize_audit_receiver(registry):
+def _install_receiver_payload_schema(c):
+    # Read the canonical domain DDL from a fresh private schema. Its normal
+    # installer uses executescript and would implicitly commit a live migration.
+    from packages.application.change_registry import ensure_change_registry_schema
+    with closing(sqlite3.connect(':memory:')) as template:
+        ensure_change_registry_schema(template)
+        for typ, name, ddl in template.execute(
+            "SELECT type,name,sql FROM sqlite_master WHERE tbl_name IN (?,?) AND sql IS NOT NULL "
+            "ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END,name",
+            (domain.PAYLOAD_TABLE, domain.CHUNKS_TABLE),
+        ):
+            existing = c.execute('SELECT type,sql FROM sqlite_master WHERE name=?', (name,)).fetchone()
+            if existing is None:
+                c.execute(ddl)
+            elif tuple(existing) != (typ, ddl):
+                raise CleanerError('migration_dependency_schema', 'Изменена схема доказательств чистки', 409)
+
+
+def initialize_audit_receiver(registry, *, journal_observer=None):
     from packages.application.change_registry import ensure_change_registry_schema
 
     with registry.session(
         "operational", mode="rw", operation="cleaner_audit_install"
     ) as c:
-        ensure_change_registry_schema(c)
-        c.executescript(INBOX_SCHEMA)
+        from packages.application import dependency_proof as proof
+        tracked = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (proof.REVISIONS,)).fetchone()
+        # The administrative migration has already inventoried an installed
+        # registry. Use its scoped delta even on older untracked generations.
+        scoped = bool(tracked or journal_observer)
+        if not scoped:
+            ensure_change_registry_schema(c)
+        c.execute('BEGIN IMMEDIATE')
+        if journal_observer:
+            journal_observer(c)
+        if scoped:
+            # The complete revision contract must remain usable in every committed
+            # schema. Never independently migrate the Finance registry while adding
+            # cleaner receipts; existing business tables must already be installed.
+            from packages.application.search_cluster_cleaner_migration import _history_queries
+            existing = {row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
+            registered = {row[0] for row in c.execute(f'SELECT table_name FROM "{proof.REVISIONS}"')} if tracked else existing
+            required = set(_history_queries()) - {domain.PAYLOAD_TABLE, domain.CHUNKS_TABLE}
+            if not required <= existing or existing - registered - {proof.REVISIONS}:
+                raise CleanerError('migration_dependency_schema', 'Требуется проверенная исходная схема реестра', 409)
+            _install_receiver_payload_schema(c)
+        for ddl in INBOX_SCHEMA:
+            c.execute(ddl)
         c.execute(
             "CREATE INDEX IF NOT EXISTS cleaner_audit_fact_link_item ON change_registry_fact_links(change_item_id,fact_id)"
         )
@@ -89,6 +129,8 @@ def initialize_audit_receiver(registry):
             "INSERT OR IGNORE INTO cleaner_audit_receiver VALUES(1,?)",
             (uuid.uuid4().hex,),
         )
+        if tracked:
+            proof.install_dependency_revisions(c)
         c.commit()
         return c.execute("SELECT generation FROM cleaner_audit_receiver").fetchone()[0]
 

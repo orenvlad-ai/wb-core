@@ -22,15 +22,33 @@ from packages.application.search_cluster_cleaner_migration import (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["shadow", "cutover", "localize", "rollback"])
+    parser.add_argument("action", choices=["budget", "shadow", "cutover", "localize", "rollback"])
     parser.add_argument("--runtime-dir", type=Path, required=True)
     parser.add_argument("--admission-dir", type=Path, required=True)
-    parser.add_argument("--evidence", required=True)
+    parser.add_argument("--evidence")
     parser.add_argument("--expected-shadow-digest")
+    parser.add_argument("--phase", choices=["shadow", "cutover", "localize", "rollback"], help="read-only budget phase")
     args = parser.parse_args()
     store = CleanerStore(StoreRegistry(args.runtime_dir), admission_dir=args.admission_dir)
     guard = AdmissionGuard(args.admission_dir, store)
-    if args.action == "shadow":
+    if args.phase and args.action != "budget":
+        parser.error("--phase applies only to budget")
+    if args.action != "budget" and not args.evidence:
+        parser.error("storage transition requires --evidence")
+    if args.action == "budget":
+        from packages.application.search_cluster_cleaner_storage_budget import storage_budget
+        phase = args.phase or ("rollback" if store.separated else "shadow")
+        if (phase in {"localize", "rollback"}) != store.separated:
+            parser.error("selected budget phase does not match the current storage owner")
+        shadow = None
+        if phase == "cutover":
+            receipt = json.loads((store.registry.runtime_dir / "cleaner_shadow_receipt.json").read_text())
+            shadow = (store.registry.runtime_dir / receipt["path"]).resolve(strict=True)
+            if not shadow.is_relative_to(store.registry.runtime_dir):
+                parser.error("shadow path is outside the runtime")
+        result = storage_budget(store, migration=True, phase=phase, shadow_path=shadow,
+                                restore_inline=phase == "rollback")
+    elif args.action == "shadow":
         result = shadow_import(store, guard, evidence=args.evidence)
     elif args.action == "cutover":
         if not args.expected_shadow_digest:
