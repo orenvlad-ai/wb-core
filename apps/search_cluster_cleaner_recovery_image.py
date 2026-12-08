@@ -22,7 +22,7 @@ from packages.application.search_cluster_cleaner_admission import AdmissionGuard
 from packages.application.search_cluster_cleaner_migration import (
     _connect, _exclusive, _history_queries, _inventory, merge_cleaner_history,
 )
-from packages.application.search_cluster_cleaner_migration_size import ObjectSizes
+from packages.application.search_cluster_cleaner_migration_size import source_footprint
 from packages.application.search_cluster_cleaner_store import CleanerStore
 from packages.application.storage_registry import StoreRegistry, generation_pin
 from packages.contracts.search_cluster_cleaner import digest
@@ -210,8 +210,7 @@ def snapshot(runtime, admission, phase, expected_id, root=None):
                     if (_inventory(common) != inventory or inventory["digest"] != expected_id or
                             current.execute("SELECT receiver_generation FROM cleaner_audit_source").fetchone()[0] != receipt["receiver_generation"]):
                         raise ValueError("shadow differs from current cleaner data")
-                    sizes = ObjectSizes(common)
-                    history_allowance = sum(sizes.tree_bytes(t) for t in _history_queries() if t in sizes.objects)
+                    history_allowance = source_footprint(common, seed=False, history_only=True)["history_bytes"]
                 else:
                     store._validate_audit_source(current,owner)
                 generation = store.registry.generation("operational")
