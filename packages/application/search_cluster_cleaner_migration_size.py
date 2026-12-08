@@ -91,7 +91,8 @@ def source_footprint(db, *, seed, history_only=False):
     # Governed legacy restore can rebuild this whole table and its indexes.
     evidence = 'change_registry_search_cluster_readbacks'
     rebuild = sizes.tree_bytes(evidence) if evidence in sizes.objects else 0
+    empty_schema = _empty_schema_bytes(sizes.page)
     return dict(cleaner_table_bytes=owned, history_bytes=history, seed_outbox_bytes=seed_bytes,
                 fact_link_index_bytes=index_bytes, readback_rebuild_bytes=rebuild,
-                empty_schema_bytes=_empty_schema_bytes(sizes.page),
+                empty_schema_bytes=empty_schema, receiver_schema_bytes=empty_schema if links not in sizes.objects else 0,
                 sizing='dbstat' if sizes.dbstat else 'conservative_rows')

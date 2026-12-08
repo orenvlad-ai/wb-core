@@ -5,6 +5,8 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler,HTTPServer
 import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import sys
 import threading
@@ -82,7 +84,29 @@ def main():
             health.unlink()  # End the synthetic legacy worker.
             store.initialize()
             guard = AdmissionGuard(box.admission, store)
+            from packages.application.change_registry import ensure_change_registry_schema
+            from packages.application.search_cluster_cleaner_audit_transport import initialize_audit_receiver
+            from packages.contracts.search_cluster_cleaner import CleanerError
+            schema = "SELECT type,name,sql FROM sqlite_schema WHERE name GLOB 'change_registry_*' ORDER BY name"
+            with store.transaction() as c:
+                assert not list(c.execute(schema))
+                # One surviving registry object rules out the lazy empty-monolith bootstrap.
+                c.execute('CREATE TABLE change_registry_incomplete_fixture(k INTEGER)')
+            try:
+                initialize_audit_receiver(store.registry, journal_observer=lambda c: None)
+            except CleanerError as exc:
+                assert exc.code == 'migration_dependency_schema'
+            else:
+                raise AssertionError('partially installed registry admitted as new')
+            with store.transaction() as c:
+                assert [r[1] for r in c.execute(schema)] == ['change_registry_incomplete_fixture']
+                assert not c.execute("SELECT 1 FROM sqlite_schema WHERE name='cleaner_audit_receiver'").fetchone()
+                c.execute('DROP TABLE change_registry_incomplete_fixture')
             shadow = shadow_import(store, guard, evidence='offline release')
+            assert shadow['storage_budget']['scoped_source']['receiver_schema_bytes'] > 0
+            with closing(sqlite3.connect(':memory:')) as template, store.read() as c:
+                ensure_change_registry_schema(template)
+                assert [tuple(r) for r in c.execute(schema)] == list(template.execute(schema))
             cutover(store, guard, evidence='offline release', expected_shadow_digest=shadow['digest'])
             with store.registry.session('operational', mode='rw', operation='fixture_stale_settings') as c:
                 c.execute('UPDATE cleaner_settings SET enabled=1')

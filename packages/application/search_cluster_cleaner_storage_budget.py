@@ -159,7 +159,8 @@ def storage_budget(store, *, incoming_bytes=0, item_count=0, migration=False,
         # Rebuilding a changed table can log its old pages and allocate/log
         # the entire new tree. Unchanged cleaner tables receive no DDL or inserts.
         receiver_work = footprint['replaced_old_bytes'] + 2 * footprint['replaced_new_bytes']
-        receiver_work += 2 * (history + footprint['local_history_bytes'] + index + admin_outbox_bytes)
+        receiver_work += 2 * (history + footprint['local_history_bytes'] + index + admin_outbox_bytes
+                              + footprint['receiver_schema_bytes'])
         # Expansion is made durable on the receiving generation. Preserve the
         # native six-copy recovery allowance there, never on the runtime volume.
         if restore_inline:

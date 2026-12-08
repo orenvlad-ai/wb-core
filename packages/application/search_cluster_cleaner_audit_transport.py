@@ -74,17 +74,20 @@ CREATE TABLE IF NOT EXISTS cleaner_audit_inbox(
 """)
 
 
-def _install_receiver_payload_schema(c):
+def _install_receiver_registry_schema(c, *, empty):
     # Read the canonical domain DDL from a fresh private schema. Its normal
     # installer uses executescript and would implicitly commit a live migration.
     from packages.application.change_registry import ensure_change_registry_schema
     with closing(sqlite3.connect(':memory:')) as template:
         ensure_change_registry_schema(template)
         for typ, name, ddl in template.execute(
-            "SELECT type,name,sql FROM sqlite_master WHERE tbl_name IN (?,?) AND sql IS NOT NULL "
+            "SELECT type,name,sql FROM sqlite_master WHERE name GLOB 'change_registry_*' "
+            "AND (? OR tbl_name IN (?,?)) AND sql IS NOT NULL "
             "ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END,name",
-            (domain.PAYLOAD_TABLE, domain.CHUNKS_TABLE),
+            (empty, domain.PAYLOAD_TABLE, domain.CHUNKS_TABLE),
         ):
+            if empty and typ == 'table' and template.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone():
+                raise CleanerError('migration_dependency_schema', 'Пустой шаблон реестра содержит исходные строки', 409)
             existing = c.execute('SELECT type,sql FROM sqlite_master WHERE name=?', (name,)).fetchone()
             if existing is None:
                 c.execute(ddl)
@@ -99,16 +102,14 @@ def initialize_audit_receiver(registry, *, journal_observer=None):
         "operational", mode="rw", operation="cleaner_audit_install"
     ) as c:
         from packages.application import dependency_proof as proof
-        tracked = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (proof.REVISIONS,)).fetchone()
-        # The administrative migration has already inventoried an installed
-        # registry. Use its scoped delta even on older untracked generations.
-        scoped = bool(tracked or journal_observer)
-        if not scoped:
+        tracking = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
+        if not journal_observer and not c.execute(tracking, (proof.REVISIONS,)).fetchone():
             ensure_change_registry_schema(c)
         c.execute('BEGIN IMMEDIATE')
+        tracked = c.execute(tracking, (proof.REVISIONS,)).fetchone()
         if journal_observer:
             journal_observer(c)
-        if scoped:
+        if tracked or journal_observer:
             # The complete revision contract must remain usable in every committed
             # schema. Never independently migrate the Finance registry while adding
             # cleaner receipts; existing business tables must already be installed.
@@ -117,9 +118,16 @@ def initialize_audit_receiver(registry, *, journal_observer=None):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
             registered = {row[0] for row in c.execute(f'SELECT table_name FROM "{proof.REVISIONS}"')} if tracked else existing
             required = set(_history_queries()) - {domain.PAYLOAD_TABLE, domain.CHUNKS_TABLE}
-            if not required <= existing or existing - registered - {proof.REVISIONS}:
+            # Legacy monolith startup installs the change registry lazily. Only
+            # a pristine, untracked store without dispatched operations may use
+            # the full empty schema. A surviving object is evidence of installation.
+            empty = (not tracked and registry.load().state == 'monolith' and
+                     not c.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'change_registry_*' "
+                                   "OR name GLOB 'cleaner_audit_*' OR name GLOB 'wbc_dependency_*' LIMIT 1").fetchone() and
+                     not c.execute('SELECT 1 FROM cleaner_write_operations WHERE dispatch_count>0 LIMIT 1').fetchone())
+            if not empty and (not required <= existing or existing - registered - {proof.REVISIONS}):
                 raise CleanerError('migration_dependency_schema', 'Требуется проверенная исходная схема реестра', 409)
-            _install_receiver_payload_schema(c)
+            _install_receiver_registry_schema(c, empty=empty)
         for ddl in INBOX_SCHEMA:
             c.execute(ddl)
         c.execute(
