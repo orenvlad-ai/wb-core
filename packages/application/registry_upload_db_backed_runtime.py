@@ -12418,6 +12418,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         # an unknown alarm body, even on an already upgraded database.
         from packages.application.ready_publication import _sku_groups_revision_trigger_upgrade
         _sku_groups_revision_trigger_upgrade(conn)
+        from packages.application.change_registry_search_cluster import verify_tracked_payload_pair
+        verify_tracked_payload_pair(conn)
         # The cleaner extension rebuilds populated legacy registry tables and
         # therefore owns its migration transaction.  Run that one explicit
         # setup before this broad runtime bootstrap starts its own DML.  An

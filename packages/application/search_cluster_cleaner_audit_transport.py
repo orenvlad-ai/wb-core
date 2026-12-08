@@ -107,6 +107,7 @@ def initialize_audit_receiver(registry, *, journal_observer=None):
             ensure_change_registry_schema(c)
         c.execute('BEGIN IMMEDIATE')
         tracked = c.execute(tracking, (proof.REVISIONS,)).fetchone()
+        domain.verify_tracked_payload_pair(c)
         if journal_observer:
             journal_observer(c)
         if tracked or journal_observer:

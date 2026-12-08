@@ -393,6 +393,7 @@ def _read_ready_shadow(source, destination, ready):
         shadow.execute('BEGIN')
         generation = shadow.execute('SELECT receiver_generation FROM cleaner_audit_source WHERE singleton=1').fetchone()
         for db, local in ((current, False), (shadow, True)):
+            _verify_linked_payloads(db)
             if (_inventory(db)['digest'] != ready['digest']
                     or digest(_cleaner_schema(db, _tables(db))[0]) != ready['schema_digest']
                     or _shadow_history_digest(db, local=local) != ready['local_history' if local else 'source_history']):
@@ -520,8 +521,10 @@ def shadow_import(store, guard=None, *, evidence):
                     if _receiver_generation(reader) != intent['receiver_before']:
                         raise CleanerError('audit_generation_mismatch', 'Изменился получатель теневой копии', 409)
             _reset_shadow(destination, intent)
-        if guard:
-            with closing(_connect(source, ro=True)) as reader:
+        with closing(_connect(source, ro=True)) as reader:
+            reader.execute('BEGIN')
+            _verify_linked_payloads(reader)
+            if guard:
                 _verify_seals(state, reader)
         budget = require_headroom(store, migration=True, phase='shadow')
         if not intent:
@@ -565,6 +568,22 @@ def shadow_import(store, guard=None, *, evidence):
         return receipt
 
 
+def _verify_linked_payloads(conn):
+    from packages.application import change_registry_search_cluster as domain
+    domain.verify_tracked_payload_pair(conn)
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (domain.PAYLOAD_TABLE,)).fetchone():
+        return
+    # Administrative transfer can carry a payload even while its historical
+    # readback is still inline. Check each selected payload just once, using
+    # the same decoding, chunk checksums and digest as a real reference read.
+    for metadata in conn.execute(_history_queries()[domain.PAYLOAD_TABLE]):
+        key = metadata['evidence_digest']
+        try:
+            domain.resolve_evidence(conn, canonical(dict(cleaner_evidence_ref=key, version=1)), key)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise CleanerError('migration_audit_gap', 'Не подтверждено связанное доказательство чистки', 409) from exc
+
+
 def _build_shadow(store, source_path, destination, receiver, budget, evidence):
     from packages.application.search_cluster_cleaner_storage_budget import require_headroom
     source = _connect(source_path, ro=True)
@@ -585,6 +604,7 @@ def _build_shadow(store, source_path, destination, receiver, budget, evidence):
         target.execute("BEGIN IMMEDIATE")
         _copy_cleaner(source, target)
         _copy_registry(source, target)
+        _verify_linked_payloads(target)
         _seed_history(target)
         tables = _tables(source)
         schema = _cleaner_schema(source, tables)[0]
@@ -783,6 +803,9 @@ def _cutover_transport(store, guard, *, evidence, expected_shadow_digest, hook=N
         source = _connect(source_path, ro=True)
         target = _connect(destination, ro=True)
         try:
+            for connection in (source, target):
+                connection.execute('BEGIN')
+                _verify_linked_payloads(connection)
             current = _inventory(source)
             if (
                 current["digest"] != expected_shadow_digest
@@ -1474,6 +1497,7 @@ def localize(store, guard, *, evidence, hook=None):
                 raise CleanerError('transition_identity_conflict', 'Исходная копия изменилась', 409)
             receiver_check = _verify_localize_receiver(target, source)
             counts = merge_cleaner_history(source, target)
+            _verify_linked_payloads(target)
             target.execute('UPDATE cleaner_audit_source SET acknowledged=? WHERE singleton=1',
                            (receiver_check['received_sequence'],))
             stream = target.execute('SELECT stream_id FROM cleaner_audit_source WHERE singleton=1').fetchone()[0]

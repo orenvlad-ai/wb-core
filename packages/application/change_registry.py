@@ -235,6 +235,8 @@ def ensure_change_registry_schema(conn: sqlite3.Connection, *, upgrade_bidirecti
                                   reviewed_bidirectional_plan: dict | None = None) -> None:
     """Install the empty additive foundation in the selected operational DB."""
 
+    from packages.application.change_registry_search_cluster import verify_tracked_payload_pair
+    verify_tracked_payload_pair(conn)
     value_check_before = _value_storage_check("before_value")
     value_check_requested = _value_storage_check("requested_value")
     value_check_after = _value_storage_check("after_value")

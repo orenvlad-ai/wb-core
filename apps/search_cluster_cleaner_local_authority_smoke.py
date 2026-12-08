@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback WB, disposable DBs: authoritative history and zero operational writers."""
 from contextlib import contextmanager, closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -76,6 +77,70 @@ class AuthorityChecks(unittest.TestCase):
             runtime.list_cost_price_dataset_versions()
             with closing(sqlite3.connect(f.store.registry.resolve('operational'))) as c:
                 proof.DependencyProof(c)
+
+    def test_partial_payload_pair_and_linked_incomplete_metadata_preserve_owner(self):
+        from packages.application import change_registry_search_cluster as domain, dependency_proof as proof
+        from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+        for shape in ('metadata only', 'chunks only', 'missing chunk', 'complete'):
+            with self.subTest(shape=shape), fixture() as f:
+                self.run_once(f)
+                f.guard.hold(reason='offline')
+                runtime = f.store.registry.runtime_dir
+                shadow = shadow_import(f.store, f.guard, evidence='previous verified copy')
+                with f.store.transaction() as c:
+                    inline, key = c.execute(f'SELECT evidence_json,evidence_digest FROM {domain.EVIDENCE_TABLE} LIMIT 1').fetchone()
+                    data = inline.encode()
+                    checksum = hashlib.sha256(data).hexdigest()
+                    if shape != 'chunks only':
+                        c.execute(f'INSERT INTO {domain.PAYLOAD_TABLE} VALUES(?,?,1,?)', (key, len(data), checksum))
+                    if shape in ('chunks only', 'complete'):
+                        c.execute(f'INSERT INTO {domain.CHUNKS_TABLE} VALUES(?,0,?,?)', (key, data, checksum))
+                    if shape in ('metadata only', 'chunks only'):
+                        missing = domain.CHUNKS_TABLE if shape == 'metadata only' else domain.PAYLOAD_TABLE
+                        c.execute(f'DROP TABLE {missing}')
+                    if shape == 'complete':
+                        # Unlinked receiver metadata is outside the cleaner transfer.
+                        c.execute(f'INSERT INTO {domain.PAYLOAD_TABLE} VALUES(?,?,1,?)', ('unrelated', len(data), checksum))
+                    proof.install_dependency_revisions(c)
+                receipt = runtime / 'cleaner_shadow_receipt.json'
+                saved = (receipt.read_bytes(), f.guard.path.read_bytes())
+                public = ChangeRegistryRepository(runtime).initialize_schema
+                if shape in ('metadata only', 'chunks only'):
+                    for call in (public, RegistryUploadDbBackedRuntime(runtime).list_cost_price_dataset_versions):
+                        with self.assertRaises(CleanerError) as failure:
+                            call()
+                        self.assertEqual(failure.exception.code, 'migration_dependency_schema')
+                    with f.store.read() as c:
+                        self.assertIsNone(c.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (missing,)).fetchone())
+                else:
+                    public()
+                if shape == 'complete':
+                    ready = shadow_import(f.store, f.guard, evidence='new verified copy')
+                    cutover(f.store, f.guard, evidence='next', expected_shadow_digest=ready['digest'])
+                    with f.store.transaction() as c:
+                        token = domain.evidence_reference(c, json.loads(inline), key)
+                        self.assertEqual(domain.resolve_evidence(c, token, key), json.loads(inline))
+                        self.assertIsNone(c.execute(f'SELECT 1 FROM {domain.PAYLOAD_TABLE} WHERE evidence_digest=?',
+                                                    ('unrelated',)).fetchone())
+                    continue
+                for call in (lambda: shadow_import(f.store, f.guard, evidence='next shadow'),
+                             lambda: cutover(f.store, f.guard, evidence='next', expected_shadow_digest=shadow['digest'])):
+                    with self.assertRaises(CleanerError) as failure:
+                        call()
+                    self.assertEqual(failure.exception.code, 'migration_audit_gap' if shape == 'missing chunk' else 'migration_dependency_schema')
+                self.assertFalse(f.store.separated)
+                self.assertEqual((receipt.read_bytes(), f.guard.path.read_bytes()), saved)
+                with f.store.read() as c:
+                    self.assertEqual(domain.resolve_evidence(c, inline, key), json.loads(inline))
+                    if shape in ('metadata only', 'chunks only'):
+                        self.assertIsNone(c.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (missing,)).fetchone())
+                    if shape == 'chunks only':
+                        self.assertEqual(tuple(c.execute(f'SELECT * FROM {domain.CHUNKS_TABLE} WHERE evidence_digest=?',
+                                                        (key,)).fetchone()), (key, 0, data, checksum))
+                    else:
+                        self.assertEqual(tuple(c.execute(f'SELECT * FROM {domain.PAYLOAD_TABLE} WHERE evidence_digest=?',
+                                                        (key,)).fetchone()), (key, len(data), 1, checksum))
+                self.assertEqual(len(f.fake.writes), 1)
 
     def test_offline_images_restore_two_points_without_replacing_operational_or_admission(self):
         from apps.search_cluster_cleaner_recovery_image import restore, snapshot

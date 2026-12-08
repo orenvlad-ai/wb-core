@@ -8,13 +8,43 @@ import hashlib
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+from functools import lru_cache
 
 DOMAIN_TABLE = 'change_registry_search_cluster_queries'
 EVIDENCE_TABLE = 'change_registry_search_cluster_readbacks'
 PAYLOAD_TABLE = 'change_registry_search_cluster_payloads'
 CHUNKS_TABLE = 'change_registry_search_cluster_payload_chunks'
 EVIDENCE_CHUNK_BYTES = 32768
+
+
+@lru_cache(maxsize=1)
+def _canonical_tracked_payload_objects():
+    from packages.application.change_registry import ensure_change_registry_schema
+    from packages.application import dependency_proof as proof
+    with closing(sqlite3.connect(':memory:')) as template:
+        ensure_change_registry_schema(template)
+        rows = set(template.execute(
+            "SELECT type,name,sql FROM sqlite_schema WHERE tbl_name IN (?,?) AND sql IS NOT NULL",
+            (PAYLOAD_TABLE, CHUNKS_TABLE)))
+    for table in (PAYLOAD_TABLE, CHUNKS_TABLE):
+        rows.add(('revision', table, ''))
+        rows.update(('trigger', *proof._trigger(table, event)) for event in ('INSERT', 'UPDATE', 'DELETE'))
+    return frozenset(rows)
+
+
+def verify_tracked_payload_pair(conn):
+    from packages.application.dependency_proof import REVISIONS
+    from packages.contracts.search_cluster_cleaner import CleanerError
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (REVISIONS,)).fetchone():
+        return
+    rows = {tuple(row) for row in conn.execute(
+        f'SELECT type,name,sql FROM sqlite_schema WHERE tbl_name IN (?1,?2) AND sql IS NOT NULL '
+        f"UNION ALL SELECT 'revision',table_name,'' FROM {REVISIONS} WHERE table_name IN (?1,?2)",
+        (PAYLOAD_TABLE, CHUNKS_TABLE))}
+    if rows and rows != _canonical_tracked_payload_objects():
+        raise CleanerError('migration_dependency_schema', 'Не подтверждены обе таблицы доказательств и их ревизии', 409)
 
 
 def needs_schema_migration(conn) -> bool:
