@@ -235,6 +235,13 @@ def _prepare(runtime, now):
         # A deploy in an already owned slot must not journal a fresh uncertain
         # identity. Wait for a future slot; never attach the old request's ACK.
         return {'status': 'blocked', 'accepted': False, 'blockers': ['slot_owned_by_another_deployed_request']}
+    if prior is None:
+        from packages.application.wb_buyer_cycle_stage import load_policy
+        if load_policy(runtime)['mode'] == 'cycle':
+            previous = store.scheduled_cycle_at_boundary(slot)
+            if previous:
+                return {'status': 'wait_next_slot', 'accepted': False, 'source_effects_started': False,
+                        'reason': 'previous_cycle_occupied_tick', 'slot_utc': slot, 'blocking_cycle_id': previous}
     _, request_fp, cycle_id, _ = store._request_identity(request_key=key, slot_utc=slot, config=config)
     scope.update(request_key=key, request_fingerprint=request_fp, cycle_id=cycle_id)
     body = _encode(_canonical(scope).encode())

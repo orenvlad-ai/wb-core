@@ -400,6 +400,24 @@ class CycleReceiptStore:
             raise CycleConflict('cycle_request_conflict')
         return prior
 
+    def scheduled_cycle_at_boundary(self, slot_utc):
+        """Find the earlier scheduled worker that occupied this calendar tick."""
+        index = self.root / 'latest-scheduled.json'
+        if not index.exists():
+            index = self.root / 'latest.json'  # Receipts created before the scheduled index.
+        if not index.exists():
+            return None
+        prior = self.read(json.loads(index.read_text())['cycle_id'])
+        if not prior or prior.get('trigger_kind') != 'scheduled' or prior['slot_utc'] >= slot_utc:
+            return None
+        boundary = datetime.fromisoformat(slot_utc)
+        if datetime.fromisoformat(prior['started_at']) > boundary:
+            return None
+        finished = prior.get('finished_at')
+        if prior['status'] in ACTIVE or (finished and datetime.fromisoformat(finished) > boundary):
+            return prior['cycle_id']
+        return None
+
     def accept(self, *, request_key, slot_utc, config, now, dispatch_id=None, recovery_as_of_date=None):
         slot_utc, fingerprint, cycle_id, slot_path = self._request_identity(
             request_key=request_key, slot_utc=slot_utc, config=config, recovery_as_of_date=recovery_as_of_date)
@@ -459,6 +477,8 @@ class CycleReceiptStore:
             receipt['trigger_kind'] = 'manual' if request_key.startswith('manual-cycle:') else 'scheduled'
             self.write(receipt)
             _atomic(slot_path, {'cycle_id': cycle_id})
+            if receipt['trigger_kind'] == 'scheduled':
+                _atomic(self.root / 'latest-scheduled.json', {'cycle_id': cycle_id})
             _atomic(latest, {'cycle_id': cycle_id})
             self.write(receipt)  # fsync directory after all fixed index renames.
             return receipt, stream
@@ -595,17 +615,20 @@ def _buyer_source_input(entrypoint, receipt):
         raise CycleStageFailure('buyer_requires_cycle_owner')
     slot = receipt['slot_utc']
     date = receipt['business_date']
-    in_slot = latest_slot(entrypoint.now_factory()) == slot
+    entered = entrypoint.now_factory()
+    slot_start = datetime.fromisoformat(slot)
+    in_slot = latest_slot(entered) == slot
+    scheduled_day = (receipt.get('trigger_kind') == 'scheduled' and not receipt.get('recovery_as_of_date')
+                     and slot_start <= entered and current_business_date_iso(slot_start) == date
+                     and current_business_date_iso(entered) == date)
     try:
         if buyer.load_policy(runtime.runtime_dir)['mode'] != 'cycle':
             return nullcontext(), None
-        if receipt.get('recovery_as_of_date') or receipt.get('trigger_kind') != 'scheduled' or not in_slot:
+        if not scheduled_day:
             result = {'status': 'saved_input_only', 'source_effects_started': False}
         else:
-            # The calendar boundary is absolute even when closed-source work took time.
-            deadline = datetime.fromisoformat(slot) + timedelta(hours=3)
             result = buyer.collect_cycle_stage(runtime, cycle_id=receipt['cycle_id'], slot_utc=slot,
-                business_date=date, publication_cutoff=deadline, now=entrypoint.now_factory)
+                business_date=date, now=entrypoint.now_factory)
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         # The durable queue owns any already committed work; do not retry an
         # unknown batch here. Verify our capability before continuing the cycle.
@@ -616,7 +639,7 @@ def _buyer_source_input(entrypoint, receipt):
     cutoff = entrypoint.now_factory()
     require_cycle_business_date(date, cutoff)
     scope = buyer_projection_scope(publication_key=receipt['cycle_id'], business_date=date,
-        cutoff_at=cutoff.isoformat(), slot_started_at=slot if in_slot else '', stage_result=result)
+        cutoff_at=cutoff.isoformat(), slot_started_at=slot if scheduled_day or in_slot else '', stage_result=result)
     return scope, result
 
 

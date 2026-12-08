@@ -617,7 +617,8 @@ def _read_daily_projection(runtime: Any, business_date: str, wanted: list[int], 
             is_discount = key == "effective_nonwallet_discount"
             measured = item["discount_measured_at" if is_discount else "price_measured_at"]
             present = item.get(key) is not None
-            fresh = bool(present and slot_start is not None and _timestamp(measured) >= slot_start)
+            fresh = bool(present and slot_start is not None
+                         and slot_start <= _timestamp(measured) < slot_start + timedelta(hours=3))
             metric_coverage[key]["covered_count"] += int(present)
             metric_coverage[key]["fresh_count"] += int(fresh)
             item["metric_observations"][key] = {
@@ -664,7 +665,8 @@ def _apply_stage_projection(projection: dict[str, Any], stage: Mapping[str, Any]
         attempted_at = str(raw.get("attempted_at") or "")
         if attempted_at and _timestamp(attempted_at) > cutoff:
             raise ValueError("buyer stage attempt after projection cutoff")
-        attempted_in_slot = bool(attempted_at and (slot_start is None or _timestamp(attempted_at) >= slot_start))
+        attempted_in_slot = bool(attempted_at and (slot_start is None
+                                 or slot_start <= _timestamp(attempted_at) < slot_start + timedelta(hours=3)))
         state = {key: str(raw.get(key) or "") for key in
                  ("state", "reason", "discount_reason", "attempted_at", "last_observation_at", "origin_slot", "run_id")}
         state.update({"nm_id": nm_id, "attempted_in_slot": attempted_in_slot})

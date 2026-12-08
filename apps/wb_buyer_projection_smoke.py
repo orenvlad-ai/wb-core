@@ -59,6 +59,12 @@ def main():
         assert item["metric_observations"]["effective_nonwallet_discount"]["fresh_in_slot"] is False
         assert item["metric_observations"]["effective_nonwallet_discount"]["age_seconds"] == 600
         assert projection["diagnostics"]["metric_coverage"]["effective_nonwallet_discount"] == {"covered_count": 1, "fresh_count": 0, "requested_count": 2}
+        # A late worker publishes its new daily price, but its original calendar
+        # slot ends at 15:10 even if the worker is still running.
+        late = load_daily_projection(runtime, DAY, [1], cutoff_at="2026-12-06T15:11:00Z", slot_started_at="2026-12-06T12:10:00Z")
+        metrics = late["items"][0]["metric_observations"]
+        assert metrics["buyer_wallet_price_rub"]["state"] == "daily_preserved"
+        assert metrics["effective_nonwallet_discount"]["fresh_in_slot"] is True
         with buyer_projection_scope(publication_key="slot-15", business_date=DAY,
                                     cutoff_at="2026-12-06T15:10:00Z", slot_started_at="2026-12-06T15:05:00Z",
                                     stage_result={"reason": "budget_exhausted", "pending_nm_ids": [2], "next_retry": "next_calendar_slot"}):

@@ -75,6 +75,69 @@ class StageSmoke(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         with stage.connect(self.runtime) as con:
             self.assertEqual(con.execute('SELECT COUNT(*) FROM wb_buyer_authenticated_observations').fetchone()[0], 3)
+
+    def test_scheduled_stage_window_starts_on_entry_and_returns_early(self):
+        from packages.application.sheet_vitrina_v1_cycle import _buyer_source_input
+        with heavy_admitted(self.root, operation='switch'):
+            stage.switch_owner(self.runtime, mode='cycle', now=self.clock.now)
+        entry = SimpleNamespace(runtime=self.runtime, now_factory=self.clock.now)
+        collect = stage.collect_cycle_stage
+        def fixture(runtime, **kwargs):
+            return collect(runtime, requested_nm_ids=[1, 2], priority_nm_ids=[], profile_reference='p',
+                auth_run_reference='a', buyer_read=self.read, seller_source=Seller(), monotonic=self.clock.mono, **kwargs)
+        for hour, delay in ((1, 0), (4, 2 * 3600 + 59 * 60), (7, 3 * 3600 + 60)):
+            with self.subTest(hour=hour):
+                slot = datetime(2026, 12, 7, hour, tzinfo=timezone.utc)
+                entered = self.clock.value = slot + timedelta(seconds=delay)
+                receipt = dict(trigger_kind='scheduled', business_date='2026-12-07',
+                               cycle_id=str(hour), slot_utc=slot.isoformat())
+                with heavy_admitted(self.root, operation='cycle'), patch.object(stage, 'collect_cycle_stage', fixture):
+                    _, result = _buyer_source_input(entry, receipt)
+                self.assertEqual(result['status'], 'complete')
+                self.assertEqual(result['budget_seconds'], 2400)
+                self.assertEqual(result['reserve_seconds'], 9600)
+                self.assertEqual(result['started_at'], entered.isoformat())
+                self.assertEqual(result['finished_at'], entered.isoformat())
+                self.assertEqual(stage.stamp(result['measurement_deadline']), entered + timedelta(seconds=2400))
+
+    def test_exhausted_late_stage_saves_only_predeadline_rows_and_skips_used_tick_on_rollback(self):
+        with heavy_admitted(self.root, operation='switch'):
+            stage.switch_owner(self.runtime, mode='cycle', now=self.clock.now)
+        slot = self.clock.now()
+        self.clock.advance(2 * 3600 + 59 * 60)
+        def crossing(ids, *, budget_seconds):
+            self.assertEqual(budget_seconds, 2400)
+            self.clock.advance(2399)
+            self.assertEqual(stage.queue_readback(self.runtime, now=self.clock.now)['slots'][0]['status'], 'collecting')
+            first = self.read(ids[:1])
+            self.clock.advance(1)
+            return first + self.read(ids[1:2])
+        result = self.run_stage(slot_utc=slot.isoformat(), publication_cutoff=None,
+            requested_nm_ids=list(range(1, 45)), priority_nm_ids=[], buyer_read=crossing)
+        self.assertEqual(result['reason'], 'budget_exhausted')
+        self.assertEqual(result['observed_nm_ids'], [1])
+        self.assertEqual(set(result['pending_nm_ids']), set(range(2, 45)))
+        self.assertEqual(result['next_retry_at'], (slot+timedelta(hours=6)).isoformat())
+        with stage.connect(self.runtime) as con:
+            self.assertEqual([r[0] for r in con.execute('SELECT nm_id FROM wb_buyer_authenticated_observations')], [1])
+        with heavy_admitted(self.root, operation='switch'):
+            stage.switch_owner(self.runtime, mode='legacy', now=self.clock.now)
+        self.assertTrue(stage.managed_slot_already_accepted(self.runtime, self.clock.now()))
+        self.assertFalse(stage.managed_slot_already_accepted(self.runtime, slot+timedelta(hours=6)))
+
+    def test_resume_uses_original_measurement_deadline(self):
+        with heavy_admitted(self.root, operation='switch'):
+            stage.switch_owner(self.runtime, mode='cycle', now=self.clock.now)
+        slot = self.clock.now().isoformat()
+        with patch.object(chrome, 'read_cycle_context', side_effect=SystemExit('interrupted during setup')), \
+             self.assertRaises(SystemExit):
+            self.run_stage(slot_utc=slot, publication_cutoff=None, profile_reference=None)
+        self.clock.advance(2399)
+        resumed = self.run_stage(slot_utc=slot, publication_cutoff=None)
+        self.assertEqual(resumed['status'], 'complete')
+        self.assertEqual(resumed['budget_seconds'], 1)
+        self.assertEqual(resumed['started_at'], slot)
+        self.assertEqual(stage.stamp(resumed['measurement_deadline']), stage.stamp(slot)+timedelta(seconds=2400))
     def test_partial_next_slot_prioritizes_tail(self):
         def one_batch(ids, **kwargs):
             rows = self.read(ids)

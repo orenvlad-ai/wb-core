@@ -377,12 +377,18 @@ records the transition. A busy result leaves the current owner in place. The
 reverse switch is `switch legacy`. The control command changes the local owner
 setting. The systemd calendar stays under its existing operator controls.
 
-The stand defaults give the buyer up to 600 seconds, with 9,060 seconds
-reserved before the next calendar boundary for other sources, warehouse, Ready
-and History. In the reference sample, 34 buyer batches took 25–307 seconds and
-27 terminal scheduled cycles took 4,731–9,001 seconds. These stand values can
-be overridden with `--budget-seconds` and `--reserve-seconds` on the switch.
-Production values require separate acceptance.
+The trial gives the buyer up to 2,400 seconds from entry to its stage. Session
+checks and retries use the same deadline. Early completion immediately returns
+control to the cycle. At expiry the queue records the missing SKUs and the cycle
+publishes the available measurements. Allow 9,600 seconds for the remaining
+sources, warehouse, Ready and History when planning capacity. The resulting
+200-minute estimate can extend past a scheduled start. An occupied calendar tick
+is skipped; the next free three-hour tick can start a new cycle. Measurements
+after the skipped tick retain their daily value and actual timestamp. Slot
+freshness uses the original three-hour interval.
+
+Deployment preserves the stored owner. Enabling the trial is a separate operation
+using `switch cycle --budget-seconds 2400 --reserve-seconds 9600`.
 
 `status` reads recent slots, outstanding SKU IDs and pending login requests.
 When login is required, the operator completes the existing buyer login, then
