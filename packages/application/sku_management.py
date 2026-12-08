@@ -586,6 +586,14 @@ class SkuManagementBlock:
             "operator_scope": user_key,
         }
 
+    def get_domain_settings(self, *, user_key: str) -> dict[str, Any]:
+        """Forecast inputs belong to the operational domain, independently of UI state."""
+        from packages.application.personal_ui_store import domain_record
+        record = domain_record(self.runtime, user_key, SKU_MANAGEMENT_CONFIG_KEY)
+        config = dict(record.get("config") or {}) if record.get("status") == "ok" else {}
+        return {"forecast": asdict(validate_forecast_settings(
+            config.get("forecast") if isinstance(config.get("forecast"), Mapping) else {}))}
+
     def save_settings(self, *, user_key: str, payload: Mapping[str, Any], actor: str = '') -> dict[str, Any]:
         forecast = validate_forecast_settings(payload.get("forecast") if isinstance(payload.get("forecast"), Mapping) else {})
         table = _sanitize_table_preferences(payload.get("table") if isinstance(payload.get("table"), Mapping) else {})
@@ -1140,7 +1148,7 @@ class SkuManagementBlock:
 
         # Balance reads only its own sources: never build the general forecast,
         # FF lifecycle/ledger, regional supplies, price or commercial projections.
-        settings_payload = self.get_settings(user_key=user_key)
+        settings_payload = self.get_domain_settings(user_key=user_key)
         active = self._active_skus()
         evidence = self._collect_forecast_evidence(
             active=active, settings=validate_forecast_settings(settings_payload["forecast"]),
@@ -3021,7 +3029,7 @@ class SkuManagementBlock:
         return result
 
     def _stabilization_warnings(self, *, nm_id: int, parameter: str, actor: str) -> list[dict[str, Any]]:
-        settings = validate_forecast_settings(self.get_settings(user_key=actor)["forecast"])
+        settings = validate_forecast_settings(self.get_domain_settings(user_key=actor)["forecast"])
         latest = self.runtime.latest_sku_action_events_by_nm([nm_id]).get(nm_id, {})
         now = self.now_factory()
         warnings: list[dict[str, Any]] = []

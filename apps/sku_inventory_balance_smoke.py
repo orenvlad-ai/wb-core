@@ -53,9 +53,13 @@ from packages.contracts.registry_upload_http_entrypoint import (  # noqa: E402
 
 class FakeRuntime:
     def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self.runtime_dir = db_path.parent
-        sqlite3.connect(db_path).close()
+        from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+        native = RegistryUploadDbBackedRuntime(db_path.parent)
+        self.db_path = native.db_path
+        self.runtime_dir = native.runtime_dir
+        self.store_registry = native.store_registry
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("CREATE TABLE sheet_vitrina_v1_user_configs (user_key TEXT,config_key TEXT,schema_version INTEGER,payload_json TEXT,updated_at TEXT,revision INTEGER,PRIMARY KEY(user_key,config_key))")
         self.configs: dict[tuple[str, str], dict] = {}
 
     def load_sheet_vitrina_user_config(self, *, user_key: str, config_key: str) -> dict:
@@ -81,6 +85,11 @@ class FakeRuntime:
             "config": dict(payload),
             "updated_at": updated_at,
         }
+        # Calculation consumers read the domain through its real RO API, while
+        # this bounded screen fixture keeps its existing in-memory UI contract.
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT OR REPLACE INTO sheet_vitrina_v1_user_configs VALUES(?,?,?,?,?,?)",
+                (user_key,config_key,schema_version,json.dumps(payload),updated_at,row["revision"]))
         self.configs[(user_key, config_key)] = row
         return row
 
@@ -613,7 +622,7 @@ def main() -> None:
     evidence_block.runtime = FakeBalanceEvidenceRuntime()
     evidence_block.now_factory = lambda: datetime(2026, 8, 26, 8, tzinfo=timezone.utc)
     evidence_block.timestamp_factory = lambda: "2026-08-26T08:00:00+00:00"
-    evidence_block.get_settings = lambda user_key: {"forecast": {"factory_to_ff_lead_days": 99}}
+    evidence_block.get_domain_settings = lambda user_key: {"forecast": {"factory_to_ff_lead_days": 99}}
     evidence_block._active_skus = lambda: [{"nm_id": 101}]
     evidence_block._collect_forecast_evidence = lambda **kw: {101: {
         "stock_wb": 50, "stock_ff": 20, "warnings": []}}

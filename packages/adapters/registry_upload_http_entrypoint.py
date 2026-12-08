@@ -711,6 +711,8 @@ def _build_handler(
         _window_v3_service = None
 
         def handle_one_request(self) -> None:
+            self._web_auth_request_active = False
+            self.__dict__.pop("_web_request_user", None)
             try:
                 super().handle_one_request()
             except Exception as exc:
@@ -4554,19 +4556,25 @@ def _build_handler(
                 if surface == DEFAULT_SHEET_WEB_VITRINA_PAGE_COMPOSITION_SURFACE:
                     build_started_perf = time.perf_counter()
                     try:
-                        payload = entrypoint.handle_sheet_web_vitrina_page_composition_request(
-                            page_route=DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
-                            read_route=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
-                            operator_route=sheet_operator_ui_path,
-                            job_path=sheet_job_path,
-                            as_of_date=as_of_date,
-                            date_from=date_from,
-                            date_to=date_to,
-                            include_source_status=include_source_status,
-                            include_table_data=include_table_data,
-                            table_format=table_format,
-                            shell_format=shell_format,
-                        )
+                        # This initial calendar/catalog read must not migrate the
+                        # cycle DB when an operator opens their personal view.
+                        context = (window_read_context(entrypoint.runtime.db_path, store_registry=entrypoint.runtime.store_registry)
+                                   if shell_format == "metadata_v2" and not include_source_status
+                                   else nullcontext())
+                        with context:
+                            payload = entrypoint.handle_sheet_web_vitrina_page_composition_request(
+                                page_route=DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
+                                read_route=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
+                                operator_route=sheet_operator_ui_path,
+                                job_path=sheet_job_path,
+                                as_of_date=as_of_date,
+                                date_from=date_from,
+                                date_to=date_to,
+                                include_source_status=include_source_status,
+                                include_table_data=include_table_data,
+                                table_format=table_format,
+                                shell_format=shell_format,
+                            )
                         if shell_format == "metadata_v2" and not include_table_data:
                             payload.setdefault("meta", {})["window_v3_available"] = bool(advertise_window_v3)
                     except Exception as exc:  # pragma: no cover - last-resort public JSON guard
@@ -4776,10 +4784,9 @@ def _build_handler(
 
             if parsed.path == DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH:
                 try:
-                    with _sheet_vitrina_control_read_context(entrypoint):
-                        payload = entrypoint.handle_sheet_web_vitrina_user_config_request(
-                            user_key=_current_web_user_config_key(self),
-                        )
+                    payload = entrypoint.handle_sheet_web_vitrina_user_config_request(
+                        user_key=_current_web_user_config_key(self),
+                    )
                 except ValueError as exc:
                     _write_json_response(self, HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -9561,16 +9568,20 @@ def _configured_bootstrap_operator_sections(username: str) -> list[str]:
 
 
 def _ensure_web_auth(handler: BaseHTTPRequestHandler, parsed: urllib_parse.ParseResult) -> bool:
+    # BaseHTTPRequestHandler can serve multiple keep-alive requests. Only the
+    # verified identity of this request may be reused for grants and storage keys.
+    handler._web_auth_request_active = _is_personal_config_identity_request(handler, parsed)
+    handler.__dict__.pop("_web_request_user", None)
     config = _web_auth_config()
     if not config["configured"]:
         _write_auth_setup_error(handler, parsed.path)
         return False
     if not config["enabled"]:
-        return True
+        return _ensure_personal_config_principal(handler, parsed)
     user = _authenticated_web_user(handler, config)
     if user:
         if _user_can_access_path(user, parsed.path, query=parsed.query):
-            return True
+            return _ensure_personal_config_principal(handler, parsed)
         _write_auth_forbidden(handler, parsed.path)
         return False
     if _is_json_route(parsed.path, handler):
@@ -9588,6 +9599,29 @@ def _ensure_web_auth(handler: BaseHTTPRequestHandler, parsed: urllib_parse.Parse
     if next_path and next_path != DEFAULT_WEB_AUTH_LOGIN_PATH:
         location += "?" + urllib_parse.urlencode({"next": next_path})
     _write_redirect_response(handler, HTTPStatus.SEE_OTHER, location)
+    return False
+
+
+def _is_personal_config_identity_request(handler: BaseHTTPRequestHandler, parsed: urllib_parse.ParseResult) -> bool:
+    return parsed.path in {
+        DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
+        DEFAULT_SKU_MANAGEMENT_PATH, DEFAULT_SKU_MANAGEMENT_SETTINGS_PATH,
+        DEFAULT_SKU_INVENTORY_BALANCE_PATH, DEFAULT_SKU_INVENTORY_BALANCE_SETTINGS_PATH,
+    } and getattr(handler, "command", "") in {"GET", "POST"}
+
+
+def _ensure_personal_config_principal(handler: BaseHTTPRequestHandler, parsed: urllib_parse.ParseResult) -> bool:
+    # Optional browser precondition; old HTTP clients retain their contract.
+    # The caller-supplied value never selects a user or grants access.
+    if not _is_personal_config_identity_request(handler, parsed):
+        return True
+    expected = handler.headers.get("X-WebCore-User-Config-Key")
+    if expected is None or hmac.compare_digest(str(expected).encode("utf-8"), _current_web_user_config_key(handler).encode("utf-8")):
+        return True
+    _write_json_response(handler, HTTPStatus.PRECONDITION_FAILED, {
+        "error": "user_config_principal_changed",
+        "message": "Учётная запись изменилась. Обновите страницу перед работой с настройками.",
+    })
     return False
 
 
@@ -10928,6 +10962,15 @@ def _match_web_auth_principal(
 
 
 def _authenticated_web_user(handler: BaseHTTPRequestHandler, config: Mapping[str, Any]) -> dict[str, str] | None:
+    if hasattr(handler, "_web_request_user"):
+        return handler._web_request_user
+    user = _resolve_authenticated_web_user(handler, config)
+    if getattr(handler, "_web_auth_request_active", False):
+        handler._web_request_user = user
+    return user
+
+
+def _resolve_authenticated_web_user(handler: BaseHTTPRequestHandler, config: Mapping[str, Any]) -> dict[str, str] | None:
     cookie_value = _request_cookie(handler, WEB_AUTH_COOKIE_NAME)
     if not cookie_value or "." not in cookie_value:
         return None

@@ -31,8 +31,9 @@ def check_sanitizer():
 
 def composition_with_groups(directory):
     composition = _build_composition(directory)
-    composition["shell_format"] = "metadata_v2"
-    composition["response_schema_version"] = 2
+    # Keep the full table's real dictionary-cells schema. FixtureServer builds
+    # metadata_v2 separately for the shell; the deferred table is then decoded
+    # by the same frontend path as an ordinary response.
     table = composition["table_surface"]
     group_rows = []
     for source in table["rows"]:

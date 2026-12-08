@@ -72,10 +72,12 @@ from packages.application.sheet_vitrina_v1_weighted_seller_price import (  # noq
 )
 from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock  # noqa: E402
 from packages.application.web_vitrina_gravity_table_adapter import build_web_vitrina_gravity_table_adapter  # noqa: E402
-from packages.application.web_vitrina_page_composition import build_web_vitrina_page_composition  # noqa: E402
+from packages.application.web_vitrina_page_composition import (  # noqa: E402
+    build_web_vitrina_page_composition, build_web_vitrina_page_shell_composition,
+)
 from packages.application.web_vitrina_view_model import build_web_vitrina_view_model  # noqa: E402
 
-STORAGE_KEY = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1"
+STORAGE_KEY = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1:user:local_operator"
 BUYOUT_LOGICAL_METRIC_ID = (
     f"pair::{BUYOUT_PERCENT_METRIC_KEY}::{BUYOUT_PERCENT_METRIC_KEY}"
 )
@@ -125,6 +127,8 @@ def main() -> None:
                     _run_checks(browser, server)
                     server.reset_user_config()
                     _run_authenticated_discount_pair_checks(browser, server)
+                    server.reset_user_config()
+                    _run_profile_isolation_checks(browser, server)
                 finally:
                     browser.close()
     print(
@@ -149,6 +153,7 @@ def main() -> None:
                 "local_migration_related_preferences_preserved",
                 "local_migration_idempotent",
                 "server_priority",
+                "same_profile_A_B_cache_isolation_and_old_tab_precondition",
                 "retired_metric_sanitation",
                 "reload",
                 "preset_crud",
@@ -650,6 +655,7 @@ def _run_buyout_pair_checks(browser, server: "FixtureServer") -> None:
     display_select = pair_row.locator("[data-metric-display-select]")
     save_before = server.save_count
     display_select.select_option("hidden")
+    _save_metrics(page)
     _wait_for_server_save_count(server, save_before + 1)
     page.wait_for_function(
         """({totalSelector, skuSelector}) => (
@@ -671,6 +677,7 @@ def _run_buyout_pair_checks(browser, server: "FixtureServer") -> None:
 
     save_before = server.save_count
     display_select.select_option("shown")
+    _save_metrics(page)
     _wait_for_server_save_count(server, save_before + 1)
     page.wait_for_function(
         """({totalSelector, skuSelector}) => (
@@ -731,6 +738,8 @@ def _dispatch_metric_drag_after(page, logical_metric_id: str, target_logical_met
 
 
 def _reread_page_composition(page) -> None:
+    if page.locator("[data-metrics-presentation]").get_attribute("hidden") is None:
+        page.locator("[data-metrics-settings-close]").first.click()
     page.evaluate("() => loadPageComposition()")
     page.wait_for_selector("[data-table-shell]:not(.is-hidden)", timeout=10000)
 
@@ -775,6 +784,7 @@ def _run_ctr_persistence_checks(browser, server: "FixtureServer") -> None:
     desired_order = _metric_modal_order(page)
     if desired_order == before_order or desired_order.index(CTR_LOGICAL_METRIC_ID) != desired_order.index(target) + 1:
         raise AssertionError(f"CTR drag did not create the desired order: {desired_order}")
+    _save_metrics(page)
 
     _wait_for_server_request_count(server, 1)
     page.wait_for_function(
@@ -850,6 +860,7 @@ def _run_ctr_persistence_checks(browser, server: "FixtureServer") -> None:
         item for item in reversed(conflict_base_order) if item != CTR_LOGICAL_METRIC_ID
     )
     _dispatch_metric_drag_after(reload_page, CTR_LOGICAL_METRIC_ID, conflict_target)
+    _save_metrics(reload_page)
     _wait_for_server_request_count(server, request_before + 2)
     _wait_for_server_save_count(server, save_before + 1)
     conflict_saved = server.user_config["config"]
@@ -919,6 +930,7 @@ def _run_ctr_persistence_checks(browser, server: "FixtureServer") -> None:
     final_page.locator(
         f'[data-metric-config-row="{CTR_LOGICAL_METRIC_ID}"] [data-metric-display-select]'
     ).select_option("collapsed")
+    _save_metrics(final_page)
     _wait_for_server_request_count(server, bounded_request_before + 3)
     final_page.wait_for_function(
         "() => (document.querySelector('[data-metrics-presentation-summary]') || {}).textContent.includes('изменение осталось ожидающим')",
@@ -1085,6 +1097,7 @@ def _run_checks(browser, server: "FixtureServer") -> None:
     _assert_retired_metrics_absent(stale_page, server.user_config["config"])
 
     stale_page.select_option(TOTAL_ORDER_SUM_SELECTOR, "hidden")
+    _save_metrics(stale_page)
     _wait_for_server_save_count(server, 2)
     if server.user_config["revision"] != 6:
         raise AssertionError(f"user change must persist to next server revision, got {server.user_config}")
@@ -1100,6 +1113,11 @@ def _run_checks(browser, server: "FixtureServer") -> None:
         raise AssertionError("cleared localStorage/new browser context must restore server-side metric config")
     _assert_retired_metrics_absent(clear_page, server.user_config["config"])
     _check_sku_metric_presets(clear_page, server)
+    presets_before_reset = deepcopy(server.user_config["config"].get("sku_presets", []))
+    saves_before_reset = server.save_count
+    clear_page.locator("[data-reset-filters]").evaluate("button => button.click()")
+    _wait_for_server_save_count(server, saves_before_reset + 1)
+    assert server.user_config["config"].get("sku_presets", []) == presets_before_reset
     clear_context.close()
 
 
@@ -1120,10 +1138,19 @@ def _assert_retired_metrics_absent(page, config: object | None = None) -> None:
 
 
 def _open_metrics(page) -> None:
+    filters = page.locator("[data-filters-rail]")
+    if filters.count() and filters.is_visible():
+        page.locator("[data-filters-close]").click()
     modal = page.locator("[data-metrics-presentation]")
     if modal.get_attribute("hidden") is not None:
         page.locator("[data-metrics-settings-open]").click()
     page.wait_for_selector("[data-metrics-presentation]:not([hidden])", timeout=5000)
+    page.locator("[data-metric-list-filter]").select_option("all")
+
+
+def _save_metrics(page) -> None:
+    page.locator("[data-metrics-settings-save]").click()
+    _open_metrics(page)
 
 
 def _wait_for_server_save_count(server: "FixtureServer", expected: int) -> None:
@@ -1318,6 +1345,7 @@ def _check_sku_metric_presets(page, server: "FixtureServer") -> None:
     )
     save_before = server.save_count
     page.select_option(sku_display_selector, "hidden")
+    _save_metrics(page)
     _wait_for_server_save_count(server, save_before + 1)
     if focus_metric_key in server.user_config["config"].get("sku_highlight_metric_keys", []):
         raise AssertionError("hiding a metric must immediately remove its active invisible highlight")
@@ -1474,6 +1502,82 @@ def _assert_sku_metric_highlight_render(page, metric_keys: list[str]) -> None:
         raise AssertionError(f"first two rendered palette colors must be blue/yellow, got {result}")
     if any(metric["foreground"] != "rgb(244, 244, 245)" for metric in result["metrics"]):
         raise AssertionError(f"highlighted values must remain readable in the dark table, got {result}")
+
+
+def _run_profile_isolation_checks(browser, server: "FixtureServer") -> None:
+    context = browser.new_context()
+    current = {"principal": "profile-A", "unavailable": False}
+    saved = {}
+    rejected = []
+    namespace = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1"
+
+    def html_route(route):
+        route.fulfill(content_type="text/html", body=_render_sheet_vitrina_web_vitrina_ui(
+            read_path=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
+            operator_path="/sheet-vitrina-v1/operator", refresh_path=DEFAULT_SHEET_REFRESH_PATH,
+            job_path=DEFAULT_SHEET_JOB_PATH, user_config_key=current["principal"]))
+
+    def config_route(route):
+        principal = current["principal"]
+        if route.request.headers.get("x-webcore-user-config-key") != principal:
+            rejected.append(route.request.method)
+            route.fulfill(status=412, json={"error": "user_config_principal_changed"})
+        elif current["unavailable"]:
+            route.fulfill(status=503, json={"error": "module_unavailable"})
+        elif route.request.method == "POST":
+            saved[principal] = route.request.post_data_json["config"]
+            route.fulfill(json={"status": "ok", "revision": 2, "config": saved[principal]})
+        else:
+            route.fulfill(json={"status": "ok" if principal in saved else "missing", "revision": 1,
+                                "config": saved.get(principal)})
+
+    context.route("**/sheet-vitrina-v1/vitrina", html_route)
+    context.route("**/web-vitrina/user-config", config_route)
+    try:
+        page_a = context.new_page()
+        page_a.goto(server.base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH)
+        _open_metrics(page_a)
+        page_a.select_option(TOTAL_ORDER_SUM_SELECTOR, "hidden")
+        _save_metrics(page_a)
+        page_a.wait_for_timeout(700)
+        logical_id = page_a.locator('[data-metric-config-row][data-total-metric-key="total_orderSum"]').get_attribute("data-logical-metric-id")
+        assert saved["profile-A"]["presentation"]["display"][logical_id] == "hidden"
+        a_cache = page_a.evaluate("key => localStorage.getItem(key)", namespace + ":user:profile-A")
+        # An unowned pre-change cache is deliberately left in the same profile.
+        page_a.evaluate("([key,value]) => localStorage.setItem(key,value)", [namespace, a_cache])
+        current["principal"] = "profile-B"
+        page_b = context.new_page()
+        page_b.goto(server.base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH)
+        _open_metrics(page_b)
+        assert page_b.locator(TOTAL_ORDER_SUM_SELECTOR).input_value() == "shown"
+        page_b.select_option(TOTAL_ORDER_SUM_SELECTOR, "collapsed")
+        _save_metrics(page_b)
+        page_b.wait_for_timeout(700)
+        before_b = deepcopy(saved.get("profile-B"))
+        page_b.reload()
+        _open_metrics(page_b)
+        assert page_b.locator(TOTAL_ORDER_SUM_SELECTOR).input_value() == "collapsed"
+        # A stale live tab must send its original principal on both methods.
+        status = page_a.evaluate("""async path => (await fetch(path, {
+            headers:{'Accept':'application/json','X-WebCore-User-Config-Key':'profile-A'}
+        })).status""", DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH)
+        assert status == 412
+        page_a.select_option(TOTAL_ORDER_SUM_SELECTOR, "shown")
+        _save_metrics(page_a)
+        page_a.wait_for_timeout(700)
+        assert "POST" in rejected and saved.get("profile-B") == before_b
+        current["unavailable"] = True
+        page_b.reload()
+        _open_metrics(page_b)
+        assert page_b.locator(TOTAL_ORDER_SUM_SELECTOR).input_value() == "collapsed"
+        page_b.evaluate("key => localStorage.removeItem(key)", namespace + ":user:profile-B")
+        page_b.reload()
+        _open_metrics(page_b)
+        assert page_b.locator(TOTAL_ORDER_SUM_SELECTOR).input_value() == "shown"
+        assert page_b.evaluate("key => localStorage.getItem(key)", namespace) == a_cache
+        assert page_b.evaluate("key => localStorage.getItem(key)", namespace + ":user:profile-A") is not None
+    finally:
+        context.close()
 
 
 def _build_composition(runtime_dir: Path) -> dict[str, object]:
@@ -1703,7 +1807,23 @@ class FixtureServer:
                     _write(self, HTTPStatus.OK, "text/html; charset=utf-8", html)
                     return
                 if parsed.path == DEFAULT_SHEET_WEB_VITRINA_READ_PATH:
-                    _write(self, HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(server.composition, ensure_ascii=False))
+                    query = urllib_parse.parse_qs(parsed.query)
+                    payload = server.composition
+                    if query.get("shell_format") == ["metadata_v2"]:
+                        dates = server.composition["historical_access"]["options"]
+                        available_dates = [item["value"] for item in dates]
+                        payload = build_web_vitrina_page_shell_composition(
+                            page_route=DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
+                            read_route=DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
+                            operator_route="/sheet-vitrina-v1/operator",
+                            available_snapshot_dates=available_dates,
+                            default_as_of_date=max(available_dates),
+                            selected_as_of_date=None, selected_date_from=None, selected_date_to=None,
+                            default_date_from=min(available_dates), default_date_to=max(available_dates),
+                            source_status_snapshot_as_of_date=max(available_dates),
+                            metric_catalog=_active_incident_metric_catalog(),
+                        )
+                    _write(self, HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False))
                     return
                 if parsed.path == DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH:
                     payload = {

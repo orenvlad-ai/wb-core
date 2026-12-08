@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 import sys
@@ -40,7 +41,8 @@ from packages.application.sheet_vitrina_v1_incident_stocks import (  # noqa: E40
 )
 
 
-STORAGE_KEY = "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1"
+STORAGE_KEY = ("wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1:metric-presentation:v1:user:webcore_user_"
+               + hashlib.sha256(b"admin:local_operator").hexdigest()[:32])
 
 
 def main() -> int:
@@ -196,6 +198,7 @@ def main() -> int:
                 "Остатки FBS Москва",
                 "Остатки FBS Оренбург",
             )
+            page.locator("[data-metric-list-filter]").select_option("all")
             config_labels = page.locator("[data-metric-config-row] .metrics-config-label").all_inner_texts()
             for label in expected_labels:
                 if config_labels.count(label) != 1:
@@ -208,7 +211,7 @@ def main() -> int:
             )
             display_select = fbs_config.locator("[data-metric-display-select]")
             display_select.select_option("shown")
-            page.locator("[data-metrics-settings-close]").last.click()
+            page.locator("[data-metrics-settings-save]").click()
             page.wait_for_selector(
                 f'td[data-metric-key="{moscow_key}"]',
                 timeout=5000,

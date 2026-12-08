@@ -182,8 +182,15 @@ def main():
             common = [r for r in records if r["total"] and r["sku"]]
             assert len(common) >= 3, records
             anchor, collapsed, hidden = common[-3:]
-            config = page.evaluate("key => JSON.parse(localStorage.getItem(key))",
-                WEB_VITRINA_PAGE_STATE_NAMESPACE + ":metric-presentation:v1")
+            # Settle the first profile's bounded initial migration before
+            # intercepting saves made by the following document.
+            page.clock.run_for(1000)
+            page.wait_for_timeout(100)
+            config = page.evaluate("""() => {
+                const key = Object.keys(localStorage).find(key => key.includes(':metric-presentation:v1:user:'));
+                if (!key) throw new Error('Current user presentation cache missing');
+                return JSON.parse(localStorage.getItem(key));
+            }""")
             config["presentation"]["order"] = [anchor["id"], collapsed["id"], hidden["id"]] + [
                 r["id"] for r in records if r not in (anchor, collapsed, hidden)]
             config["presentation"]["display"].update({anchor["id"]: "shown", collapsed["id"]: "collapsed",
@@ -294,6 +301,16 @@ def main():
             assert_preferences()
             assert parse_qs(urlsplit(requests[-1]).query)["edition_id"] == [edition]
             assert not config_writes, config_writes
+            # History block selection keeps its old browser-only key, including
+            # records created before per-user server-presentation caches.
+            old_block_key = WEB_VITRINA_PAGE_STATE_NAMESPACE + ":metric-presentation:v1:blocks:v1"
+            persisted_blocks = page.evaluate("key => JSON.parse(localStorage.getItem(key))", old_block_key)
+            assert persisted_blocks["skus"], persisted_blocks
+            page.reload()
+            page.wait_for_selector('[data-table-body] tr[data-row-kind="sku"]')
+            page.locator("[data-filters-toggle]").click()
+            assert page.locator('[data-block-kind="skus"]').first.is_checked()
+            page.locator("[data-filters-close]").click()
             # Optional private compatibility evidence; account data stays outside Git.
             baseline_path = os.environ.get("WBC_HISTORY_DISPLAY_CONFIG_BASELINE")
             if baseline_path:

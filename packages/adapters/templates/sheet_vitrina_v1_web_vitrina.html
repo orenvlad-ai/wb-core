@@ -9441,7 +9441,9 @@
 
     resetFiltersButton.addEventListener("click", function() {
       resetFilterState(state.composition);
-      resetMetricPresentationToDefault(state.composition);
+      const preservedSkuPresets = (state.metricPresentation.skuPresets || []).slice();
+      initializeMetricPresentation(state.composition, {forceDefault: true, preservedSkuPresets: preservedSkuPresets});
+      persistMetricPresentation();
       resetMetricSelectionToAll(state.composition);
       syncControlValues();
       renderMetricPresentationPanel(state.composition);
@@ -12283,10 +12285,11 @@
 
     function buildMetricSelectionStorageKey(payload) {
       const namespace = String((payload && payload.meta && payload.meta.state_namespace) || "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1");
-      return namespace + ":selected-metrics:v1";
+      return personalConfigStorageKey(namespace + ":selected-metrics:v1");
     }
 
     function legacyMetricSelectionStorageKeys(payload) {
+      if (WEB_VITRINA_CONFIG.user_config_key) { return []; }
       const namespace = String((payload && payload.meta && payload.meta.state_namespace) || "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1");
       return [
         namespace + ":selected-metric:v1",
@@ -12681,7 +12684,20 @@
 
     function buildMetricPresentationStorageKey(payload) {
       const namespace = String((payload && payload.meta && payload.meta.state_namespace) || "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1");
-      return namespace + ":metric-presentation:v1";
+      return personalConfigStorageKey(namespace + ":metric-presentation:v1");
+    }
+
+    function personalConfigStorageKey(key) {
+      const principal = String(WEB_VITRINA_CONFIG.user_config_key || "");
+      return principal ? key + ":user:" + encodeURIComponent(principal) : key;
+    }
+
+    function personalConfigRequestHeaders(jsonBody) {
+      const headers = {"Accept": "application/json"};
+      if (jsonBody) { headers["Content-Type"] = "application/json"; }
+      const principal = String(WEB_VITRINA_CONFIG.user_config_key || "");
+      if (principal) { headers["X-WebCore-User-Config-Key"] = principal; }
+      return headers;
     }
 
     function metricPresentationScopeIdFromRowKind(rowKind) {
@@ -13683,7 +13699,7 @@
       try {
         const response = await fetch(path, {
           method: "GET",
-          headers: {"Accept": "application/json"}
+          headers: personalConfigRequestHeaders()
         });
         const payload = await readJsonResponse(response, "non-json response from user config route");
         if (!response.ok) {
@@ -14434,10 +14450,7 @@
       try {
         const response = await fetch(metricPresentationUserConfigPath(), {
           method: "POST",
-          headers: {
-            "Accept": "application/json",
-            "Content-Type": "application/json"
-          },
+          headers: personalConfigRequestHeaders(true),
           body: JSON.stringify({
             config_key: "metric_presentation",
             base_revision: baseRevision,
@@ -24405,7 +24418,11 @@
       });
       return result;
     }
-    function historyBlockStorageKey(payload) { return buildMetricPresentationStorageKey(payload) + ":blocks:v1"; }
+    function historyBlockStorageKey(payload) {
+      // Block selection is browser-only and retains its existing namespace.
+      const namespace = String((payload && payload.meta && payload.meta.state_namespace) || "wb-core:sheet-vitrina-v1:web-vitrina:page-state:v1");
+      return namespace + ":metric-presentation:v1:blocks:v1";
+    }
     function historyBlockSelectionFromStorage(payload) {
       let saved = null;
       try { saved = JSON.parse(window.localStorage.getItem(historyBlockStorageKey(payload)) || "null"); } catch (_) {}
@@ -28051,7 +28068,7 @@
       const requestToken=++state.inventoryBalance.loadRequestToken;state.inventoryBalance.loading=true;state.inventoryBalance.error="";renderInventoryBalance();
       let operationToWatch="";
       try{
-        const response=await fetch(WEB_VITRINA_CONFIG.sku_inventory_balance_path,{headers:{"Accept":"application/json"}});
+        const response=await fetch(WEB_VITRINA_CONFIG.sku_inventory_balance_path,{headers:personalConfigRequestHeaders()});
         const payload=await readJsonResponse(response,"non-json inventory balance response");
         if(!response.ok)throw new Error((payload&&payload.error)||("inventory balance route returned "+response.status));
         if(requestToken!==state.inventoryBalance.loadRequestToken)return;
@@ -28101,7 +28118,7 @@
       let result=null;
       if(send){
         try{
-          const response=await fetch(path,{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify(Object.assign({},record.body,{operation_id:record.identity}))});
+          const response=await fetch(path,{method:"POST",headers:personalConfigRequestHeaders(true),body:JSON.stringify(Object.assign({},record.body,{operation_id:record.identity}))});
           const payload=await readJsonResponse(response,"non-json business settings response");
           if(!response.ok){if(response.status>=400&&response.status<500&&payload.source_not_saved===true&&payload.operation_id===record.identity){clearOwnFence();throw Object.assign(new Error(payload.error||"Настройки не сохранились."),{definite:true,payload:payload});}}
           else if(businessSettingsReceiptMatches(payload.acceptance,record,configKey))result=payload;
@@ -28550,7 +28567,7 @@
       state.skuManagement.error = "";
       renderSkuManagement();
       try {
-        const response = await fetch(WEB_VITRINA_CONFIG.sku_management_path, {headers:{"Accept":"application/json"}});
+        const response = await fetch(WEB_VITRINA_CONFIG.sku_management_path, {headers:personalConfigRequestHeaders()});
         const payload = await readJsonResponse(response, "non-json response from SKU management route");
         if (!response.ok) throw new Error((payload && payload.error) || ("SKU management route returned " + response.status));
         state.skuManagement.rows = Array.isArray(payload.rows) ? payload.rows : [];
@@ -28610,7 +28627,7 @@
         let payload;
         if(options && options.noReload){
           if(localStorage.getItem(businessSettingsFenceKey("sku_management",state.skuManagement.operatorScope)))return;
-          const response=await fetch(WEB_VITRINA_CONFIG.sku_management_settings_path,{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify({base_revision:state.skuManagement.revision,forecast:state.skuManagement.settings,table:state.skuManagement.table})});
+          const response=await fetch(WEB_VITRINA_CONFIG.sku_management_settings_path,{method:"POST",headers:personalConfigRequestHeaders(true),body:JSON.stringify({base_revision:state.skuManagement.revision,forecast:state.skuManagement.settings,table:state.skuManagement.table})});
           payload=await readJsonResponse(response,"non-json preferences response");
           if(!response.ok)throw new Error(payload.error||"Личные настройки не сохранились.");
         }else{
