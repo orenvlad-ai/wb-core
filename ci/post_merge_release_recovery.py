@@ -2166,6 +2166,9 @@ def recheck_backup_capacity_proof(target: Any, preview: Mapping[str, Any]) -> di
 
 
 def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> dict[str, Any]:
+    if release_run_id == PR1692_RUN:
+        from ci.pr1692_completion import terminal_readback
+        return terminal_readback(client, target, publish=False)
     evidence = collect_evidence(client, release_run_id)
     original = evidence["original_receipt"]
     case = RecoveryCase(str(evidence["recovery_case"]))
@@ -2224,8 +2227,7 @@ def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> d
         commands = build_stage_commands(target, original["merge_sha"], prestate["metadata_sha256"],
                                         int(prestate["main_pid"]), case=case, release_run_id=release_run_id)
         result["activation_completion_proof"] = collect_completed_activation(commands["activation_readback"])
-        if release_run_id != PR1692_RUN:  # PR1692 probes the exact pair under its original guard.
-            _must_succeed("cleaner-before-complete-preview", commands["cleaner_precomplete_probe"])
+        _must_succeed("cleaner-before-complete-preview", commands["cleaner_precomplete_probe"])
         i = result["stages"].index("change-registry-activation-exact-target")
         result["stages"][i:i + 1] = ["existing-activation-readback", "cleaner-before-complete-probe"]
         result["forbidden_stages"].append("change-registry-activation")
@@ -2237,9 +2239,6 @@ def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> d
         result['stages'].insert(result['stages'].index('deployment-metadata-cas-complete'), 'cleaner-before-complete-probe')
     if storage_tail_precomplete_case(case, release_run_id):
         result['stages'].insert(result['stages'].index('deployment-metadata-cas-complete'), 'cleaner-before-complete-probe')
-    if release_run_id == PR1692_RUN:
-        from ci.pr1692_completion import extend_preview
-        extend_preview(target, result)
     result["preview_fingerprint"] = preview_fingerprint(result)
     return result
 
@@ -2316,8 +2315,8 @@ def existing_recovery_readback(
     """Resolve a prior claim without constructing a new incomplete preview."""
 
     if release_run_id == PR1692_RUN:
-        from ci.pr1692_completion import existing_readback
-        return existing_readback(client, target, expected_fingerprint)
+        from ci.pr1692_completion import terminal_readback
+        return terminal_readback(client, target, publish=True, fingerprint=expected_fingerprint)
     evidence = collect_evidence(client, release_run_id)
     original = evidence["original_receipt"]
     case = RecoveryCase(str(evidence["recovery_case"]))
@@ -2409,8 +2408,8 @@ def apply_recovery(
     target: Any,
 ) -> dict[str, Any]:
     if preview.get("release_run_id") == PR1692_RUN:
-        from ci.pr1692_completion import apply
-        return apply(client, target, preview, expected_fingerprint)
+        from ci.pr1692_completion import terminal_readback
+        return terminal_readback(client, target, publish=True, fingerprint=expected_fingerprint)
     if preview.get("preview_fingerprint") != expected_fingerprint:
         raise RecoveryError("preview-fingerprint-mismatch")
     operation = str(preview["operation_id"])
