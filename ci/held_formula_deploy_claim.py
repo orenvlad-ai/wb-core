@@ -24,7 +24,15 @@ def claim(runtime, operation, *, app_dir, systemd, activity_reader,
     quiet = lambda: pause.readback(runtime, systemd=systemd,
         activity_reader=activity_reader, proc_root=proc_root)
     old = deploy.load(runtime)
-    # Legacy, ordinary unchanged and same-operation paths retain native behavior.
+    if old and old['phase'] == 'prepared' and old['operation_id'] == operation:
+        # A coordinator may have lost the successful first claim response.
+        # Reuse the installed native proof for this same retained plan.
+        retained = schedule.read_private(runtime / FILENAME, optional=True)
+        if retained and retained.get('operation_id') == operation:
+            context = dict(app_dir=app_dir, unit_directory=unit_directory, systemd=systemd,
+                           activity_reader=activity_reader, proc_root=proc_root)
+            return deploy.claim(runtime, operation, quiet_reader=quiet, formula_context=context)
+    # Legacy and ordinary unchanged claims retain native behavior.
     if not old or old['phase'] != 'complete':
         return deploy.claim(runtime, operation, quiet_reader=quiet)
     with deploy._locked(runtime):
