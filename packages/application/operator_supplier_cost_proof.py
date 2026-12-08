@@ -345,10 +345,12 @@ class FinanceProofCohort:
         operational = Path(self.runtime.db_path).resolve()
         if self._authority() != self.expected[1]:
             raise ValueError('supplier_finance_cohort_authority_changed')
-        for row in self.conn.execute('PRAGMA database_list'):
+        # The receipt's outer COMMIT loop owns retries. The registry's wrapped
+        # execute would otherwise keep our read lease while retrying a pending writer.
+        for row in sqlite3.Connection.execute(self.conn, 'PRAGMA database_list'):
             schema = str(row[1])
             if schema != 'temp' and Path(row[2]).resolve() != operational:
-                if self.conn.execute('PRAGMA '+schema+'.data_version').fetchone()[0] != self.expected[0][schema]:
+                if sqlite3.Connection.execute(self.conn, 'PRAGMA '+schema+'.data_version').fetchone()[0] != self.expected[0][schema]:
                     raise ValueError('supplier_completion_handoff_changed')
 
     def _check_open_error(self):

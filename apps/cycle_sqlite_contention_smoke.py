@@ -390,29 +390,31 @@ def readonly_source_reservations():
             print("read-only source capability and fresh retries:", mode)
 
 
-def waiting_book_writer():
+def waiting_source_writer(store):
     """A pending source writer must get its lock before the next operational attempt."""
     from packages.application import fbs_accounting_runtime as accounting
     with TemporaryDirectory(prefix="supplier-pending-book-writer-") as directory:
-        rt, ids, _, _ = finance_fixture(directory, split=True)
-        book = accounting.path(rt.runtime_dir)
-        with closing(sqlite3.connect(book)) as db:
+        rt, ids, _, raw_path = finance_fixture(directory, split=True)
+        path = raw_path if store == "raw" else accounting.path(rt.runtime_dir)
+        update = ("UPDATE finance_raw_current_rows SET raw_json=json_set(raw_json,'$.retailPriceWithDisc','333')"
+                  if store == "raw" else "UPDATE accounting_revisions SET payload=payload || ' '")
+        with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA journal_mode=delete").fetchone()[0] == "delete"
         committing, finished = threading.Event(), threading.Event()
         errors = []
 
-        def change_book():
+        def change_source():
             try:
-                with closing(sqlite3.connect(book, timeout=3)) as db, db:
+                with closing(sqlite3.connect(path, timeout=3)) as db, db:
                     db.set_trace_callback(lambda sql: committing.set() if sql == "COMMIT" else None)
-                    db.execute("UPDATE accounting_revisions SET payload=payload || ' '")
+                    db.execute(update)
             except BaseException as exc:
                 errors.append(exc)
             finally:
                 finished.set()
 
         native_reserve = processing._reserve_completion_sources
-        peer = threading.Thread(target=change_book)
+        peer = threading.Thread(target=change_source)
         @contextmanager
         def reserve(runtime, paths):
             with native_reserve(runtime, paths):
@@ -422,7 +424,7 @@ def waiting_book_writer():
                     until = time.monotonic() + 2
                     while True:
                         try:
-                            with closing(sqlite3.connect(book.as_uri()+"?mode=ro", uri=True, timeout=0)) as probe:
+                            with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=0)) as probe:
                                 probe.execute("SELECT count(*) FROM sqlite_schema").fetchone()
                         except sqlite3.OperationalError as exc:
                             assert (exc.sqlite_errorcode & 255) == sqlite3.SQLITE_BUSY, exc
@@ -439,7 +441,7 @@ def waiting_book_writer():
         with closing(source.readonly(rt.db_path)) as db:
             assert not db.execute("SELECT 1 FROM "+processing.COMPLETIONS).fetchone()
             assert {r[0] for r in db.execute("SELECT operation_id FROM "+processing.ATTEMPTS)} == set(ids)
-        print("pending source writer commits between retries; previous receipts remain unconfirmed")
+        print("pending source writer commits between retries; previous receipts remain unconfirmed:", store)
 
 
 if __name__ == '__main__':
@@ -450,4 +452,5 @@ if __name__ == '__main__':
     commit_drift_cases()
     commit_boundary_reservations()
     readonly_source_reservations()
-    waiting_book_writer()
+    for store in ("raw", "book"):
+        waiting_source_writer(store)

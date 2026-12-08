@@ -343,10 +343,10 @@ def _check_independent_handoff(runtime, handoff):
         if owner is not None and hasattr(owner, 'check_independent'):
             owner.check_independent()
             continue
-        paths = {str(row[1]): Path(row[2]).resolve() for row in live.execute('PRAGMA database_list') if row[1]!='temp'}
+        paths = {str(row[1]): Path(row[2]).resolve() for row in sqlite3.Connection.execute(live, 'PRAGMA database_list') if row[1]!='temp'}
         if isinstance(expected, dict):
             for schema, path in paths.items():
-                if path != operational and live.execute('PRAGMA '+schema+'.data_version').fetchone()[0] != expected[schema]:
+                if path != operational and sqlite3.Connection.execute(live, 'PRAGMA '+schema+'.data_version').fetchone()[0] != expected[schema]:
                     raise ValueError('supplier_completion_handoff_changed')
         elif paths.get('main') != operational and observe(live) != expected:
             raise ValueError('supplier_completion_handoff_changed')
@@ -402,7 +402,7 @@ def _commit_completions(conn, runtime, handoffs):
     observers = {live for handoff in handoffs for live, _, _ in handoff}
     paths = {
         Path(row[2]).resolve()
-        for live in observers for row in live.execute("PRAGMA database_list")
+        for live in observers for row in sqlite3.Connection.execute(live, "PRAGMA database_list")
         if row[1] != "temp" and row[2]
     } - {Path(runtime.db_path).resolve()}
 
