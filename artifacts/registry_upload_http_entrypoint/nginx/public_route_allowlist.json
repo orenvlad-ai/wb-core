@@ -810,6 +810,18 @@
       "methods": ["GET"]
     },
     {
+      "name": "sheet_vitrina_supply_payment_distributions",
+      "match": "exact",
+      "path": "/v1/sheet-vitrina-v1/supply/cny-account/distributions",
+      "methods": ["GET", "POST"]
+    },
+    {
+      "name": "sheet_vitrina_supply_payment_distribution_detail",
+      "match": "prefix",
+      "path": "/v1/sheet-vitrina-v1/supply/cny-account/distributions/",
+      "methods": ["GET", "POST"]
+    },
+    {
       "name": "sheet_vitrina_supply_cny_account_documents",
       "match": "exact",
       "path": "/v1/sheet-vitrina-v1/supply/cny-account/documents",

@@ -1032,6 +1032,11 @@ def load_supplier_line_cost_breakdown(
         }
         from packages.application.supplier_invoice_versions import select_sources
         select_sources(conn, sources)
+        from packages.application.supplier_payment_parts import scoped_sources
+        shared = scoped_sources(conn, selected_id)
+        if shared is not None:
+            sources.update(shared)
+            sources["invoice_parts_projected"] = True
         if actual_shipment_date_override is not None and sources["shipments"]:
             # Targeted factual-date preview must remain query-only.  Apply the
             # proposed business date to the in-memory target row only; no
@@ -1198,6 +1203,11 @@ def load_supplier_cost_summary_fields(
         }
         from packages.application.supplier_invoice_versions import select_sources
         select_sources(conn, sources)
+        from packages.application.supplier_payment_parts import invoice_sources, owner_groups, scoped_sources
+        shared_orders = {
+            sid: (invoice_sources(sources, sid) if group <= selected else scoped_sources(conn, sid, related=group))
+            for sid, group in owner_groups(conn).items() if sid in selected
+        }
         active = conn.execute(
             "SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active WHERE slot=1"
         ).fetchone()
@@ -1234,7 +1244,11 @@ def load_supplier_cost_summary_fields(
                     and shipment_id not in cost_replay_by_shipment
                 ):
                     cost_replay_by_shipment[shipment_id] = dict(row)
-    allocations = _supplier_cost_allocations(sources)
+    ordinary = [h for h in sources["shipments"] if h["shipment_id"] not in shared_orders]
+    allocations = _supplier_cost_allocations({**sources, "shipments": ordinary, "invoice_parts_projected": True})
+    for sid, facts in shared_orders.items():
+        subset = {**sources, **facts, "invoice_parts_projected": True, "shipments": [h for h in sources["shipments"] if h["shipment_id"] == sid]}
+        allocations.update(_supplier_cost_allocations(subset))
     shipments_by_id = {
         str(item.get("shipment_id") or ""): item for item in sources["shipments"]
     }
@@ -1248,6 +1262,9 @@ def load_supplier_cost_summary_fields(
     for item in sources["financial_expense_lines"]:
         expense_lines_by_id[str(item.get("supplier_order_id") or "")].append(item)
 
+    for sid, facts in shared_orders.items():
+        documents_by_id[sid] = facts["financial_documents"]
+        expense_lines_by_id[sid] = facts["financial_expense_lines"]
     # Keep legacy approximate columns available without returning to per-row
     # runtime queries.  Exact fields below always come from the canonical proof
     # and deliberately overwrite any legacy exact-looking values.
@@ -1742,6 +1759,20 @@ def _dedupe_supplier_control_reasons(
 def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Build the canonical per-line supplier cost proof used by warehouse replay and UI."""
 
+    from packages.application import supplier_payment_parts as invoice_parts
+    shared = invoice_parts.anchors(sources.get("cny_documents", [])) if not sources.get("invoice_parts_projected") else {}
+    if shared:
+        affected = {sid for doc in shared.values() for sid in (invoice_parts.owners(doc) | {doc["source_order_id"]})}
+        headers = sources.get("shipments", [])
+        result = _supplier_cost_allocations({**sources, "invoice_parts_projected": True,
+                    "shipments": [header for header in headers if header["shipment_id"] not in affected]})
+        for header in headers:
+            sid = header["shipment_id"]
+            if sid in affected:
+                local = {**sources, **invoice_parts.invoice_sources(sources, sid), "invoice_parts_projected": True,
+                         "shipments": [header], "shipment_lines": [r for r in sources["shipment_lines"] if r["shipment_id"] == sid]}
+                result.update(_supplier_cost_allocations(local))
+        return result
     shipments = {str(row["shipment_id"]): dict(row) for row in sources.get("shipments") or []}
     product_lines: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
     invalid_product_lines: defaultdict[str, list[dict[str, str]]] = defaultdict(list)
@@ -1915,7 +1946,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     }
                 )
         for fee in fee_rows:
-            if abs(_decimal(fee.get("rub_value_delta"))) > ZERO:
+            if abs(_decimal(fee.get("rub_value_delta"))) > ZERO or fee.get("invoice_zero_fee_rub"):
                 continue
             blockers.append(
                 {
@@ -2023,7 +2054,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
             source_amount_cny: Decimal | None = None,
             effective_rate: Decimal | None = None,
         ) -> None:
-            if amount_rub <= ZERO or not rows:
+            if not rows or amount_rub <= ZERO and not (amount_rub == ZERO and document.get("invoice_zero_fee_rub")):
                 return
             if source_component_id in seen_source_components:
                 raise WarehouseFunctionalError(
@@ -2129,7 +2160,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                         "reason_ru": "Операция CNY ledger не имеет допустимого canonical status.",
                     }
                 )
-            if amount_rub is None or amount_rub <= ZERO:
+            if amount_rub is None or amount_rub <= ZERO and not operation.get("invoice_zero_fee_rub"):
                 candidate_reasons.append(
                     {
                         "code": "cny_operation_rub_value_unavailable",
@@ -2158,7 +2189,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 document_type == "bank_fee_statement"
                 and category in BANK_FEE_CATEGORIES
                 and str(expense.get("currency") or "").upper() == "RUB"
-                and (_optional_decimal(expense.get("amount_rub")) or ZERO) > ZERO
+                and ((_optional_decimal(expense.get("amount_rub")) or ZERO) > ZERO or expense.get("invoice_zero_fee_rub"))
             )
             is_cost_candidate = bool(
                 (
@@ -2193,7 +2224,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                     }
                 )
             amount_rub = _optional_decimal(expense.get("amount_rub"))
-            if amount_rub is None or amount_rub <= ZERO:
+            if amount_rub is None or amount_rub <= ZERO and not expense.get("invoice_zero_fee_rub"):
                 candidate_reasons.append(
                     {
                         "code": "financial_component_amount_not_positive",
@@ -2263,7 +2294,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 elif category in CUSTOMS_BY_VALUE:
                     component_key = category
                     label_ru = "Пошлина 2010" if category == "import_duty_2010" else "Импортный НДС 5010"
-            if not component_key or amount <= ZERO:
+            if not component_key or amount <= ZERO and not expense.get("invoice_zero_fee_rub"):
                 continue
             add_component(
                 source_component_id="expense_line:" + str(expense.get("line_id") or ""),
@@ -2271,7 +2302,7 @@ def _supplier_cost_allocations(sources: Mapping[str, Any]) -> dict[str, dict[str
                 label_ru=label_ru,
                 amount_rub=amount,
                 method=method,
-                document=document,
+                document={**document, "invoice_zero_fee_rub": expense.get("invoice_zero_fee_rub")},
             )
 
         allocated_by_source_component = {

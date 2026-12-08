@@ -5216,6 +5216,7 @@
               </div>
               <div class="cny-account-actions">
                 <button id="cnyAccountUploadButton" class="action-button primary-button" type="button">Загрузить PDF</button>
+                <button id="cnyDistributionsButton" class="action-button secondary-button" type="button">Платежи по инвойсам</button>
                 <input id="cnyAccountFileInput" type="file" accept="application/pdf,.pdf" hidden>
                 <button id="cnyAccountReplayButton" class="action-button secondary-button" type="button">Пересчитать ledger</button>
               </div>
@@ -11858,6 +11859,12 @@
         if (!file || cnyAccountUploading || cnySourceLocked) return;
         cnyAccountUploading = true; updateCnyAccountBusyState();
         try {
+          const preview = await window.stageInvoicePayment(file, "", true);
+          if (preview.document_id) {
+            await window.openPaymentDistributions({initial:preview, onChange:() => loadCnyAccount()});
+            cnyAccountFileInput.value = "";
+            return;
+          }
           const operands = {filename: file.name, file_sha256: await cnyFileSha256(file), payment_date: ""};
           const result = await cnySourceAcceptance.mutate(config.cny_account_documents_path, "cny_upload", operands, "POST", file);
           if (result.preview_required && result.manual_field === "payment_date" && !result.acceptance) {
@@ -16469,6 +16476,7 @@
       }
       updateCnyAccountBusyState();
       if (cnyAccountUploadButton && cnyAccountFileInput) {
+        document.getElementById("cnyDistributionsButton").addEventListener("click", () => window.openPaymentDistributions({onChange:() => loadCnyAccount()}));
         cnyAccountUploadButton.addEventListener("click", () => cnyAccountFileInput.click());
         cnyAccountFileInput.addEventListener("change", uploadCnyAccountDocument);
       }

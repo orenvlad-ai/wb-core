@@ -83,6 +83,9 @@ DATE_ONLY_OPERATION_START_OF_DAY_TYPES = {
 TextExtractor = Callable[[bytes, str], tuple[str, dict[str, Any], list[str]]]
 
 
+from packages.application import supplier_payment_parts as invoice_parts
+
+
 class CnyLedgerBlock:
     def __init__(
         self,
@@ -208,6 +211,8 @@ class CnyLedgerBlock:
                 **{key: str(value or "").strip() for key, value in evidence.items()},
             }
             parsed = dict(document.get("parsed_payload") or {})
+            if invoice_parts.lines(document):
+                raise ValueError("Для этого платежа уже подтверждены суммы по инвойсам.")
             previous = parsed.get("supplier_payment_allocation")
             if previous is not None:
                 comparable = {key: value for key, value in previous.items() if key != "confirmed_at"}
@@ -660,7 +665,7 @@ class CnyLedgerBlock:
                     "readback_confirmed": False, "error": str(exc).replace("\n", " ")[:500]}
 
     @staticmethod
-    def calculate_operations(documents, existing_operations, *, now):
+    def calculate_operations(documents, existing_operations, *, now, allocation_sources=None):
         """Value an ordered account journal without publishing or changing a document."""
         planned_operations = _build_planned_operations(documents, created_at=now)
         planned_operations.sort(key=_operation_sort_key)
@@ -672,6 +677,23 @@ class CnyLedgerBlock:
         diagnostics: list[dict[str, Any]] = []
         order_accumulator: dict[str, dict[str, Decimal | str | list[str]]] = {}
         previous_positive_operation_seen = False
+        invoice_anchors = invoice_parts.anchors(allocation_sources if allocation_sources is not None else documents)
+
+        def accumulate(operation, doc):
+            for part in invoice_parts.operation_parts(operation, doc, invoice_anchors):
+                owner = part.get("source_order_id")
+                if not owner:
+                    continue
+                bucket = order_accumulator.setdefault(owner, {"paid_cny": Decimal(0), "payment_currency_rub_cost": Decimal(0),
+                    "bank_fee_rub": Decimal(0), "status": CNY_CALC_STATUS_OK, "errors": []})
+                if part["status"] == CNY_LEDGER_OPERATION_STATUS_BLOCKED:
+                    bucket["status"] = part["error_reason"]
+                    bucket["errors"].append(part["error_reason"])
+                elif part["operation_type"] == CNY_LEDGER_OPERATION_SUPPLIER_PAYMENT_OUT:
+                    bucket["paid_cny"] += abs(_as_decimal(part.get("cny_delta")))
+                    bucket["payment_currency_rub_cost"] += abs(_as_decimal(part.get("rub_value_delta")))
+                elif part["operation_type"] == CNY_LEDGER_OPERATION_TRANSFER_FEE:
+                    bucket["bank_fee_rub"] += abs(_as_decimal(part.get("rub_value_delta")))
 
         for index, operation in enumerate(planned_operations, start=1):
             op = dict(operation)
@@ -755,18 +777,7 @@ class CnyLedgerBlock:
                     balance_rub -= payment_cost
                     op["rub_value_delta"] = _decimal_to_storage(-payment_cost)
                     op["effective_rate_before"] = _decimal_to_storage(rate_before)
-                    bucket = order_accumulator.setdefault(
-                        order_id,
-                        {
-                            "paid_cny": Decimal("0"),
-                            "payment_currency_rub_cost": Decimal("0"),
-                            "bank_fee_rub": Decimal("0"),
-                            "status": CNY_CALC_STATUS_OK,
-                            "errors": [],
-                        },
-                    )
-                    bucket["paid_cny"] = _as_decimal(bucket["paid_cny"]) + paid_cny
-                    bucket["payment_currency_rub_cost"] = _as_decimal(bucket["payment_currency_rub_cost"]) + payment_cost
+
             elif op["operation_type"] == CNY_LEDGER_OPERATION_TRANSFER_FEE:
                 order_id = str(op.get("source_order_id") or "").strip()
                 fee_rub = abs(_parse_decimal(op.get("rub_value_delta")) or Decimal("0"))
@@ -780,18 +791,7 @@ class CnyLedgerBlock:
                     op["rub_value_delta"] = _decimal_to_storage(-fee_rub)
                 elif fee_cny > 0:
                     _block_operation(op, CNY_CALC_STATUS_INSUFFICIENT_BALANCE)
-                if order_id and fee_rub > 0 and op.get("status") != CNY_LEDGER_OPERATION_STATUS_BLOCKED:
-                    bucket = order_accumulator.setdefault(
-                        order_id,
-                        {
-                            "paid_cny": Decimal("0"),
-                            "payment_currency_rub_cost": Decimal("0"),
-                            "bank_fee_rub": Decimal("0"),
-                            "status": CNY_CALC_STATUS_OK,
-                            "errors": [],
-                        },
-                    )
-                    bucket["bank_fee_rub"] = _as_decimal(bucket["bank_fee_rub"]) + fee_rub
+
             elif op["operation_type"] == CNY_LEDGER_OPERATION_ADJUSTMENT:
                 balance_cny += _parse_decimal(op.get("cny_delta")) or Decimal("0")
                 balance_rub += _parse_decimal(op.get("rub_value_delta")) or Decimal("0")
@@ -810,22 +810,15 @@ class CnyLedgerBlock:
                         "source_order_id": op.get("source_order_id") or "",
                     }
                 )
-                order_id = str(op.get("source_order_id") or "").strip()
-                if order_id:
-                    bucket = order_accumulator.setdefault(
-                        order_id,
-                        {
-                            "paid_cny": Decimal("0"),
-                            "payment_currency_rub_cost": Decimal("0"),
-                            "bank_fee_rub": Decimal("0"),
-                            "status": str(op.get("error_reason") or CNY_CALC_STATUS_PARSE_ERROR),
-                            "errors": [],
-                        },
-                    )
-                    bucket["status"] = str(op.get("error_reason") or CNY_CALC_STATUS_PARSE_ERROR)
-                    errors = bucket.setdefault("errors", [])
-                    if isinstance(errors, list):
-                        errors.append(str(op.get("error_reason") or "blocked"))
+            doc = documents_by_id[str(op["source_document_id"])]
+            parent = invoice_parts.parent_for(doc, invoice_anchors)
+            if parent:
+                op["allocation_revision"] = invoice_parts.distribution(parent)["revision"]
+            if (not parent or parent["status"] != CNY_DOCUMENT_STATUS_EXCLUDED) and (
+                op["operation_type"] in (CNY_LEDGER_OPERATION_SUPPLIER_PAYMENT_OUT, CNY_LEDGER_OPERATION_TRANSFER_FEE)
+                or op["status"] == CNY_LEDGER_OPERATION_STATUS_BLOCKED
+            ):
+                accumulate(op, doc)
             existing = existing_operations.get(str(op.get("operation_id") or ""))
             if existing is not None and _cny_operation_revision_payload(
                 existing
@@ -864,7 +857,8 @@ class CnyLedgerBlock:
             runtime=self.runtime,
             timestamp_factory=self.timestamp_factory,
         )
-        for item in self.runtime.list_cny_documents():
+        all_documents = self.runtime.list_cny_documents()
+        for item in all_documents:
             if (
                 not core_only and str(item.get("document_type") or "") == CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT
                 and str(item.get("status") or "") == CNY_DOCUMENT_STATUS_EXCLUDED
@@ -879,11 +873,11 @@ class CnyLedgerBlock:
         }
         documents = [
             dict(item)
-            for item in self.runtime.list_cny_documents()
+            for item in all_documents
             if str(item.get("status") or "") != "excluded"
         ]
         posted_operations, order_accumulator, diagnostics, balance_cny, balance_rub = self.calculate_operations(
-            documents, existing_operations, now=now
+            documents, existing_operations, now=now, allocation_sources=all_documents
         )
         if not core_only:
             self._reconcile_changed_capital_operations(existing_operations, posted_operations)
@@ -1222,10 +1216,13 @@ class CnyLedgerBlock:
             str(item.get("document_id") or ""): dict(item)
             for item in self.runtime.list_cny_documents()
         }
+        physical = list(operations)
+        projected = invoice_parts.capital_operations(capital, documents, physical)
         diagnostics: list[dict[str, Any]] = []
-        for operation in operations:
+        for operation in projected:
             operation_type = str(operation.get("operation_type") or "")
-            if str(operation.get("status") or "") != CNY_LEDGER_OPERATION_STATUS_POSTED:
+            dated_distribution = operation.get("bank_payment_id") and operation.get("status") == "needs_review" and operation.get("error_reason") == "date_only_deterministic_sequence"
+            if str(operation.get("status") or "") != CNY_LEDGER_OPERATION_STATUS_POSTED and not dated_distribution:
                 continue
             if operation_type not in {
                 CNY_LEDGER_OPERATION_SUPPLIER_PAYMENT_OUT,
@@ -1270,10 +1267,13 @@ class CnyLedgerBlock:
                         else {}
                     ),
                 }
+                if operation.get("bank_payment_id"):
+                    provenance.update(payment_document_id=operation["bank_payment_id"], invoice_shipment_id=shipment_id,
+                                      allocation_revision=operation["allocation_revision"])
                 if operation_type == CNY_LEDGER_OPERATION_SUPPLIER_PAYMENT_OUT:
                     self._record_supplier_payment_revision(
                         capital,
-                        payment_id=document_id,
+                        payment_id=(f"{document_id}:invoice:{shipment_id}" if operation.get("bank_payment_id") else document_id),
                         shipment_id=shipment_id,
                         effective_date=str(operation.get("operation_date") or ""),
                         invoice_total_cny=header.get("invoice_amount_total"),
@@ -1296,7 +1296,7 @@ class CnyLedgerBlock:
                 else:
                     self._record_transfer_fee_revision(
                         capital,
-                        document_id=f"{document_id}:transfer_fee:{operation.get('operation_id') or ''}",
+                        document_id=invoice_parts.fee_layer_id(operation),
                         shipment_id=shipment_id,
                         effective_date=str(operation.get("operation_date") or ""),
                         capital_rub=abs(_parse_decimal(operation.get("rub_value_delta")) or Decimal("0")),
@@ -1411,6 +1411,8 @@ class CnyLedgerBlock:
             raise ValueError(f"CNY document not found: {document_id}")
         if str(document.get("status") or "") != CNY_DOCUMENT_STATUS_EXCLUDED:
             raise ValueError("CNY document is not archived")
+        if invoice_parts.lines(document) and target_shipment_id != document.get("source_order_id"):
+            raise ValueError("Измените получателей в карточке распределения ПП.")
         allocation = supplier_payment_allocation(document)
         if allocation is not None and str(target_shipment_id or "").strip() != allocation["source_order_id"]:
             raise ValueError("allocated supplier payment cannot be moved to another order")
@@ -1465,6 +1467,8 @@ class CnyLedgerBlock:
         document = self.runtime.load_cny_document(str(document_id or "").strip())
         if document is None:
             raise ValueError(f"CNY document not found: {document_id}")
+        if invoice_parts.lines(document) and target_shipment_id != document.get("source_order_id"):
+            raise ValueError("Измените получателей в карточке распределения ПП.")
         allocation = supplier_payment_allocation(document)
         if allocation is not None and str(target_shipment_id or "").strip() != allocation["source_order_id"]:
             raise ValueError("allocated supplier payment cannot be moved to another order")
@@ -1534,6 +1538,7 @@ class CnyLedgerBlock:
     def _sync_supplier_payment_documents_from_financial_documents(self, *, now: str) -> None:
         if not hasattr(self.runtime, "list_supplier_financial_documents_all"):
             return
+        linked = {row.get("linked_financial_document_id") for row in self.runtime.list_cny_documents()}
         for financial_document in self.runtime.list_supplier_financial_documents_all():
             if str(financial_document.get("document_type") or "") != FINANCIAL_DOCUMENT_TYPE_BANK_TRANSFER_APPLICATION:
                 continue
@@ -1544,6 +1549,8 @@ class CnyLedgerBlock:
             document_id = str(financial_document.get("document_id") or "").strip()
             natural_key = f"{CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT}:financial:{document_id}"
             if self.runtime.load_cny_document_by_natural_key(natural_key) is not None:
+                continue
+            if document_id in linked:
                 continue
             document = supplier_payment_document_from_financial_document(financial_document, now=now)
             self.runtime.save_cny_document(document)
@@ -1904,6 +1911,7 @@ def _cny_operation_revision_payload(operation: Mapping[str, Any]) -> dict[str, s
             "average_rate_after",
             "status",
             "error_reason",
+            *(("allocation_revision",) if operation.get("allocation_revision") else ()),
         )
     }
 

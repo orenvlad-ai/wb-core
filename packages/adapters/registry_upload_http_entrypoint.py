@@ -487,6 +487,7 @@ DEFAULT_SUPPLIER_ORDER_DOCUMENTS_SEGMENT = "documents"
 DEFAULT_SUPPLIER_FINANCIAL_DOCUMENTS_SEGMENT = "financial-documents"
 DEFAULT_CNY_ACCOUNT_PATH = "/v1/sheet-vitrina-v1/supply/cny-account"
 DEFAULT_CNY_ACCOUNT_DOCUMENTS_PATH = f"{DEFAULT_CNY_ACCOUNT_PATH}/documents"
+DEFAULT_CNY_DISTRIBUTIONS_PATH = f"{DEFAULT_CNY_ACCOUNT_PATH}/distributions"
 DEFAULT_CNY_ACCOUNT_CONVERSIONS_PATH = f"{DEFAULT_CNY_ACCOUNT_PATH}/conversions"
 DEFAULT_CNY_ACCOUNT_LEDGER_PATH = f"{DEFAULT_CNY_ACCOUNT_PATH}/ledger"
 DEFAULT_CNY_ACCOUNT_OPENING_BALANCE_PATH = f"{DEFAULT_CNY_ACCOUNT_PATH}/opening-balance"
@@ -2563,6 +2564,36 @@ def _build_handler(
                     )
                     return
                 _write_json_response(self, HTTPStatus.OK, payload)
+                return
+
+            if parsed.path == DEFAULT_CNY_DISTRIBUTIONS_PATH or parsed.path.startswith(DEFAULT_CNY_DISTRIBUTIONS_PATH + "/"):
+                if not _ensure_supply_operator_role(self, parsed.path):
+                    return
+                try:
+                    from packages.application.supplier_payment_distribution import PaymentDistributions
+                    distributions = PaymentDistributions(entrypoint.cny_ledger_block)
+                    actor = _current_web_user_actor(self)
+                    if parsed.path == DEFAULT_CNY_DISTRIBUTIONS_PATH:
+                        uploaded = _load_uploaded_file_payload(self)
+                        fields = uploaded.get("fields") or {}
+                        result = distributions.stage(uploaded["workbook_bytes"], uploaded["filename"], actor, str(fields.get("shipment_id") or ""), only_if_payment=fields.get("only_if_payment") == "1")
+                    else:
+                        doc_id = parsed.path[len(DEFAULT_CNY_DISTRIBUTIONS_PATH) + 1:]
+                        if doc_id.endswith("/statement"):
+                            doc_id = doc_id[:-10]
+                            bank = entrypoint.supplier_financial_documents_block
+                            if self.headers.get("Content-Type", "").startswith("multipart/"):
+                                uploaded = _load_uploaded_file_payload(self)
+                                result = distributions.statement(doc_id, bank, body=uploaded["workbook_bytes"], filename=uploaded["filename"])
+                            else:
+                                body = _load_request_payload(self)
+                                result = distributions.statement(doc_id, bank, sha=str(body.get("source_sha256") or ""), choices=body.get("anchor_choices"))
+                        else:
+                            result = distributions.save(doc_id, _load_request_payload(self), actor, request_scope=_current_web_user_config_key(self))
+                except (ValueError, OSError) as exc:
+                    _write_json_response(self, HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                _write_json_response(self, HTTPStatus.OK, result)
                 return
 
             if parsed.path == DEFAULT_CNY_ACCOUNT_DOCUMENTS_PATH:
@@ -5104,6 +5135,22 @@ def _build_handler(
                     )
                     return
                 _write_json_response(self, HTTPStatus.OK, payload)
+                return
+
+            if parsed.path == DEFAULT_CNY_DISTRIBUTIONS_PATH or parsed.path.startswith(DEFAULT_CNY_DISTRIBUTIONS_PATH + "/"):
+                if not _ensure_supply_operator_role(self, parsed.path):
+                    return
+                try:
+                    from packages.application.supplier_payment_distribution import PaymentDistributions
+                    distributions = PaymentDistributions(entrypoint.cny_ledger_block)
+                    suffix = parsed.path[len(DEFAULT_CNY_DISTRIBUTIONS_PATH):].strip("/")
+                    if suffix.endswith("/file"):
+                        data, name, mime = distributions.read(suffix[:-5], file=True)
+                        _write_binary_response(self, HTTPStatus.OK, data, content_type=mime, filename=name)
+                    else:
+                        _write_json_response(self, HTTPStatus.OK, distributions.read(suffix))
+                except (ValueError, OSError) as exc:
+                    _write_json_response(self, HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 return
 
             if parsed.path == DEFAULT_CNY_ACCOUNT_PATH:
@@ -11855,6 +11902,7 @@ def _render_sheet_vitrina_operator_ui(
         OPERATOR_UI_TEMPLATE_PATH.with_name("sheet_vitrina_v1_fbo_notification_target.js").read_text(encoding="utf-8"),
     )
     cny_acceptance = UI_SYSTEM_CSS_PATH.with_name('sheet_vitrina_v1_cny_acceptance.js').read_text(encoding='utf-8')
+    cny_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_payment_distribution.js").read_text(encoding="utf-8")
     template = template.replace('</head>', '<script>\n' + cny_acceptance + '\n</script>\n</head>', 1)
     return (
         template.replace("__SHEET_VITRINA_V1_OPERATOR_PAGE_TITLE__", config_payload["page_title"])
@@ -11919,6 +11967,7 @@ def _render_sheet_vitrina_supplier_ui(
     source_acceptance = UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_supplier_acceptance.js").read_text(encoding="utf-8")
     source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_invoice_correction.js").read_text(encoding="utf-8")
     source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_contract_acceptance.js").read_text(encoding="utf-8")
+    source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_payment_distribution.js").read_text(encoding="utf-8")
     template = template.replace("</head>", "<script>\n"+source_acceptance+"\n</script>\n</head>", 1)
     return (
         template.replace(
