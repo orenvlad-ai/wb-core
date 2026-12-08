@@ -620,6 +620,10 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administ
                     "ATTACH DATABASE ? AS cleaner_stage",
                     (stage_path.as_uri() + "?mode=ro",),
                 )
+                # The 2,000-item publication revisits the fact and attempt indexes
+                # through integrity triggers. Allow up to 16 MiB of main pager
+                # cache on this connection only, allocated as pages are used.
+                c.execute("PRAGMA main.cache_size=-16384")
                 lock_started = time.monotonic()
                 transaction_started = None
                 committed = False
