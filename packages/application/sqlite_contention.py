@@ -7,7 +7,7 @@ remain responsible for transaction boundaries and idempotency.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
@@ -18,7 +18,7 @@ import re
 import sqlite3
 import sys
 import time
-from typing import Any, Callable, Iterator, Mapping, TypeVar
+from typing import Any, Callable, ContextManager, Iterator, Mapping, TypeVar
 
 
 DEFAULT_INTERACTIVE_TIMEOUT_MS = 30_000
@@ -283,13 +283,19 @@ class ObservedSQLiteConnection(sqlite3.Connection):
         finally:
             self._finish_transaction_observation(started_at, outcome="commit")
 
-    def commit_with_guard(self, before_attempt: Callable[[], None]) -> None:
+    def commit_with_guard(
+        self,
+        before_attempt: Callable[[], None],
+        *,
+        reserve: Callable[[], ContextManager] = nullcontext,
+    ) -> None:
         """Recheck independent read-only fences before each COMMIT attempt.
 
         Do not wait inside SQLite after checking the fence: a separate source
         could advance during that wait. Only this guarded COMMIT loop uses a
-        zero native timeout; the existing bounded backoff remains responsible
-        for contention. Neither the guard nor this method may replay DML.
+        zero native timeout. Hold the optional source reservations across the
+        check and native COMMIT, releasing them before each backoff. No DML
+        is replayed.
         """
         previous_timeout = int(
             sqlite3.Connection.execute(self, "PRAGMA busy_timeout").fetchone()[0]
@@ -298,8 +304,9 @@ class ObservedSQLiteConnection(sqlite3.Connection):
         sqlite3.Connection.execute(self, "PRAGMA busy_timeout = 0")
         try:
             def commit_once() -> None:
-                before_attempt()
-                sqlite3.Connection.commit(self)
+                with reserve():
+                    before_attempt()
+                    sqlite3.Connection.commit(self)
 
             self._retry(phase="commit", action=commit_once)
         finally:

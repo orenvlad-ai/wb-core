@@ -298,9 +298,156 @@ def commit_drift_cases():
                 print('guarded COMMIT rejects '+store+' drift after 2.2s blocked COMMIT; '+('single' if single else 'batch')+' path; all completions rolled back: OK')
 
 
+def commit_boundary_reservations():
+    """Competing writers run after the final Python guard, inside SQLite's COMMIT trace."""
+    from packages.application import fbs_accounting_runtime as accounting
+    from packages.application.storage_registry import generation_pin
+
+    for raw_mode, book_mode in (("delete", "wal"), ("wal", "delete")):
+        for single in (False, True):
+            with TemporaryDirectory(prefix="supplier-atomic-receipt-") as directory:
+                rt, ids, _, raw_path = finance_fixture(directory, split=True)
+                book_path = accounting.path(rt.runtime_dir)
+                targets = ids[:1] if single else ids
+                raw_sql = "UPDATE finance_raw_current_rows SET raw_json=json_set(raw_json,'$.retailPriceWithDisc','333')"
+                book_sql = "UPDATE accounting_revisions SET payload=payload || ' '"
+                sources = ((raw_path, raw_mode, raw_sql), (book_path, book_mode, book_sql))
+                for path, mode, _ in sources:
+                    with closing(sqlite3.connect(path)) as db:
+                        assert db.execute("PRAGMA journal_mode=" + mode).fetchone()[0] == mode
+                seen, blocked = [], []
+                native_connect = processing.connect_sqlite
+
+                def connected(*args, **kwargs):
+                    writer = native_connect(*args, **kwargs)
+                    def after_guard(sql):
+                        if sql != "COMMIT" or seen:
+                            return
+                        seen.append(sql)
+                        for path, _, update in sources:
+                            try:
+                                with closing(sqlite3.connect(path, timeout=0)) as peer, peer:
+                                    peer.execute(update)
+                            except sqlite3.OperationalError as exc:
+                                if (exc.sqlite_errorcode & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                                    blocked.append(path)
+                        try:
+                            with generation_pin(rt.runtime_dir, exclusive=True):
+                                pass
+                        except BlockingIOError:
+                            blocked.append("manifest")
+                    writer.set_trace_callback(after_guard)
+                    return writer
+
+                with patch.object(processing, "captured_cohort", return_value=targets), \
+                     patch.object(processing, "COMPLETION_COHORT_MAX_BYTES", 1 if single else 8*1024**2), \
+                     patch.object(processing, "connect_sqlite", connected):
+                    outcome = _reconcile(rt)
+                assert seen and set(blocked) == {raw_path, book_path, "manifest"}, (seen, blocked)
+                assert outcome["status"] == "ok" and all(r["complete"] for r in outcome["operations"]), outcome
+                with closing(source.readonly(rt.db_path)) as db:
+                    assert {r[0] for r in db.execute("SELECT operation_id FROM "+processing.COMPLETIONS)} == set(targets)
+                # The receipt has linearized. The same independent writers must now succeed.
+                with generation_pin(rt.runtime_dir, exclusive=True):
+                    for path, _, update in sources:
+                        with closing(sqlite3.connect(path, timeout=0)) as peer, peer:
+                            assert peer.execute(update).rowcount > 0
+                print("source commits and generation replacement excluded until receipt commit:", raw_mode, book_mode, "single" if single else "batch")
+
+
+def readonly_source_reservations():
+    """Read-only rollback sources are sufficient. An unreservable WAL waits for a retry."""
+    import os
+    from packages.application import fbs_accounting_runtime as accounting
+    for mode in ("delete", "wal"):
+        with TemporaryDirectory(prefix="supplier-readonly-lease-") as directory:
+            rt, targets, _, raw_path = finance_fixture(directory, split=True)
+            book_path = accounting.path(rt.runtime_dir)
+            for path in (book_path, raw_path):
+                with closing(sqlite3.connect(path)) as db:
+                    assert db.execute("PRAGMA journal_mode=" + mode).fetchone()[0] == mode
+                path.chmod(0o444)
+            try:
+                if os.access(raw_path, os.W_OK):
+                    continue  # Root can reserve a mode-0444 SQLite file.
+                result = _reconcile(rt)
+                with closing(source.readonly(rt.db_path)) as db:
+                    completed = {r[0] for r in db.execute("SELECT operation_id FROM " + processing.COMPLETIONS)}
+                    if mode == "delete":
+                        assert completed == set(targets) and result["status"] == "ok", result
+                    else:
+                        assert not completed and result["status"] == "pending", result
+                        assert all(r["state"] == "processing" and r["reason_code"] == "supplier_completion_source_reservation_pending" for r in result["operations"]), result
+            finally:
+                for path in (book_path, raw_path):
+                    # SQLite may have created WAL sidecars with the same original readonly mode.
+                    for file in (path, Path(str(path)+"-wal"), Path(str(path)+"-shm")):
+                        if file.exists():
+                            file.chmod(0o644)
+            if mode == "wal":
+                recovery = _reconcile(rt)
+                assert recovery["status"] == "ok", recovery
+            print("read-only source capability and fresh retries:", mode)
+
+
+def waiting_book_writer():
+    """A pending source writer must get its lock before the next operational attempt."""
+    from packages.application import fbs_accounting_runtime as accounting
+    with TemporaryDirectory(prefix="supplier-pending-book-writer-") as directory:
+        rt, ids, _, _ = finance_fixture(directory, split=True)
+        book = accounting.path(rt.runtime_dir)
+        with closing(sqlite3.connect(book)) as db:
+            assert db.execute("PRAGMA journal_mode=delete").fetchone()[0] == "delete"
+        committing, finished = threading.Event(), threading.Event()
+        errors = []
+
+        def change_book():
+            try:
+                with closing(sqlite3.connect(book, timeout=3)) as db, db:
+                    db.set_trace_callback(lambda sql: committing.set() if sql == "COMMIT" else None)
+                    db.execute("UPDATE accounting_revisions SET payload=payload || ' '")
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        native_reserve = processing._reserve_completion_sources
+        peer = threading.Thread(target=change_book)
+        @contextmanager
+        def reserve(runtime, paths):
+            with native_reserve(runtime, paths):
+                if not committing.is_set():
+                    peer.start()
+                    assert committing.wait(2)
+                    until = time.monotonic() + 2
+                    while True:
+                        try:
+                            with closing(sqlite3.connect(book.as_uri()+"?mode=ro", uri=True, timeout=0)) as probe:
+                                probe.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+                        except sqlite3.OperationalError as exc:
+                            assert (exc.sqlite_errorcode & 255) == sqlite3.SQLITE_BUSY, exc
+                            break
+                        assert time.monotonic() < until, "peer failed to reach its pending COMMIT"
+                        time.sleep(.005)
+                yield
+
+        with patch.object(processing, "_reserve_completion_sources", reserve):
+            result = _reconcile(rt)
+        peer.join(5)
+        assert finished.is_set() and not errors, errors
+        assert result["status"] == "pending" and all(r["reason_code"] == "supplier_completion_handoff_changed" for r in result["operations"]), result
+        with closing(source.readonly(rt.db_path)) as db:
+            assert not db.execute("SELECT 1 FROM "+processing.COMPLETIONS).fetchone()
+            assert {r[0] for r in db.execute("SELECT operation_id FROM "+processing.ATTEMPTS)} == set(ids)
+        print("pending source writer commits between retries; previous receipts remain unconfirmed")
+
+
 if __name__ == '__main__':
     read_cases()
     history_cases()
     processing_cases()
     guarded_commit_restoration()
     commit_drift_cases()
+    commit_boundary_reservations()
+    readonly_source_reservations()
+    waiting_book_writer()
