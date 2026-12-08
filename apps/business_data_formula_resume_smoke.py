@@ -1550,6 +1550,96 @@ class ComplaintsResumeTests(unittest.TestCase):
         self.assertEqual(formula.preview(self.runtime, **self.preview_options), original)
         self.assertTrue(barrier.barrier_status(self.runtime)['active'])
 
+    def _complete_stand_deploy(self, owner, sha):
+        (self.app / '.wb-core-runtime-sha').write_text(sha + '\n')
+        (self.app / '.wb-core-deploy.json').write_text(json.dumps(dict(
+            schema_version='wb_core_deploy_metadata_v2', commit=sha, deployment_complete=True)))
+        deploy.finish(self.runtime, owner, sha, app_dir=self.app,
+                      registry_reader=lambda: dict(active_state='active', main_pid=42))
+
+    def test_new_window_after_cancel_uses_only_new_baseline(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        self.deploy_complaints()
+        prepared = premerge.claim(self.runtime, 'old-cancelled', **ctx)
+        deploy.cancel_prepared(self.runtime, 'old-cancelled', prepared['fingerprint'])
+        restored = self.apply(self.prepare())
+        new_window = 'new-independent-window'
+        pause.pause(self.runtime, **dict(self.pause_options, window_id=new_window))
+        baseline = pause.load_state(self.runtime)['baseline_fingerprint']
+        singleton = self.runtime / held.FILENAME
+        original = singleton.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            premerge.claim(self.runtime, 'old-cancelled', **ctx)
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            premerge.claim(self.runtime, restored['operation_id'], **ctx)
+        fragment = self.units / DRAINED_UNIT
+        before = fragment.read_bytes()
+        fragment.write_bytes(before + b'# later foreign change\n')
+        with self.assertRaisesRegex(RuntimeError, 'unit configuration changed'):
+            premerge.claim(self.runtime, 'release-new-window', **ctx)
+        self.assertEqual(singleton.read_bytes(), original)
+        fragment.write_bytes(before)
+        fresh = premerge.claim(self.runtime, 'release-new-window', **ctx)
+        self.assertEqual((fresh['window_id'], fresh['baseline_fingerprint']), (new_window, baseline))
+        self.assertFalse(singleton.exists())
+        self.assertEqual(held.operation_file(self.runtime, 'old-cancelled').read_bytes(), original)
+        self.assertIsNone(held.read_claim(self.runtime, 'release-new-window'))
+        deploy.start(self.runtime, 'release-new-window', 'e' * 40, formula_context=ctx)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_new_window_after_lost_claim_keeps_unstarted_operation_in_old_window(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        plan = formula.preview(self.runtime, **self.preview_options)
+        with patch.object(deploy, '_save', side_effect=OSError('lost owner write')), self.assertRaises(OSError):
+            premerge.claim(self.runtime, 'old-staged-operation', **ctx)
+        self.apply(plan)
+        pause.pause(self.runtime, **dict(self.pause_options, window_id='new-independent-window'))
+        with self.assertRaisesRegex(RuntimeError, 'different window'):
+            premerge.claim(self.runtime, 'old-staged-operation', **ctx)
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            premerge.claim(self.runtime, plan['operation_id'], **ctx)
+        fresh = premerge.claim(self.runtime, 'release-new-window', **ctx)
+        self.assertEqual(fresh['window_id'], 'new-independent-window')
+        self.assertEqual(held.read_claim(self.runtime, 'old-staged-operation')['plan'], plan)
+        self.assertIsNone(held.read_claim(self.runtime, fresh['operation_id']))
+
+    def test_new_window_after_completed_formula_can_claim_after_next_deploy(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        old, next_release = 'payment-0252', 'combined-release'
+        premerge.claim(self.runtime, old, **ctx)
+        deploy.start(self.runtime, old, 'b' * 40, formula_context=ctx)
+        self._complete_stand_deploy(old, 'b' * 40)
+        self.preview_options.update(operation_id=old, expected_sha='b' * 40)
+        first = formula.preview(self.runtime, **self.preview_options)
+        self.apply(first)
+        second_window = 'new-independent-window'
+        pause.pause(self.runtime, **dict(self.pause_options, window_id=second_window))
+        # Simulate a lost owner write after retiring the first window's
+        # singleton. Re-reading the old completed receipt remains possible.
+        with patch.object(deploy, '_save', side_effect=OSError('lost owner write')), self.assertRaises(OSError):
+            premerge.claim(self.runtime, next_release, **ctx)
+        self.assertEqual(deploy.load(self.runtime)['operation_id'], old)
+        self.assertEqual(self.apply(first)['window_id'], first['window_id'])
+        self.assertFalse((self.runtime / held.FILENAME).exists())
+        premerge.claim(self.runtime, next_release, **ctx)
+        deploy.start(self.runtime, next_release, 'c' * 40, formula_context=ctx)
+        self.install_complaints()
+        self._complete_stand_deploy(next_release, 'c' * 40)
+        self.preview_options.update(operation_id=next_release, expected_sha='c' * 40, window_id=second_window)
+        plan = self.prepare()
+        self.assertIsNone(plan['delta']['preceding_formula_claim'])
+        later = premerge.claim(self.runtime, 'next-post-combined', **ctx)
+        self.assertEqual(later['window_id'], second_window)
+        self.assertEqual(held.read_claim(self.runtime, later['operation_id'])['plan'], plan)
+        self.assertEqual(premerge.claim(self.runtime, 'next-post-combined', **ctx), later)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
     def test_future_premerge_and_presync_claim_keep_both_deltas_held(self):
         from ci import held_formula_deploy_claim as premerge
         ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)

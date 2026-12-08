@@ -131,6 +131,15 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
             raise RuntimeError('terminal deploy cancellation cannot be restarted')
         old = load(runtime)
         state = _binding(runtime, old if old and old['phase'] in ACTIVE else None)
+        from packages.application import business_data_formula_resume as formula
+        if formula.load(runtime, operation) is not None:
+            raise RuntimeError('terminal deploy operation already owns a restore receipt')
+        existing_claim = held_formula.read_claim(runtime, operation)
+        if existing_claim is not None:
+            source = existing_claim['plan']
+            if (source['window_id'] != state['window_id']
+                    or source['baseline_fingerprint'] != state['baseline_fingerprint']):
+                raise RuntimeError('held deploy operation belongs to a different window')
         result = quiet_reader()
         if result.get('quiet') is not True:
             raise RuntimeError('deploy requires fresh held/quiet proof')
@@ -147,6 +156,7 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
             raise RuntimeError('terminal deploy operation cannot be restarted')
         if old and old['phase'] == 'cancelled':
             held_formula.retain_legacy_cancellation(runtime, old)
+        held_formula.retire_prior_window_claim(runtime, old, state['window_id'])
         if formula_plan is not None:
             held_formula.retain_claim(runtime, operation, old, formula_plan)
         return _save(runtime, dict(schema=SCHEMA, phase='prepared', operation_id=operation,
