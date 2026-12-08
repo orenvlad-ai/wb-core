@@ -135,7 +135,7 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
             pause._unchanged(state, result)
         else:
             from packages.application import business_data_held_formula as held_formula
-            formula_plan = held_formula.unchanged(runtime, state, result, **formula_context)
+            formula_plan = held_formula.unchanged(runtime, state, result, deploy_claim=True, **formula_context)
         if old and old['phase'] in ACTIVE:
             if old['operation_id'] != operation:
                 raise RuntimeError('another deploy owns the maintenance pause')
@@ -149,7 +149,7 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
             expected_sha='', updated_at='', fingerprint=''))
 
 
-def start(runtime, operation, expected_sha, *, recovery=False):
+def start(runtime, operation, expected_sha, *, recovery=False, formula_context=None):
     runtime = Path(runtime).resolve()
     _sha(expected_sha)
     if not _selected(runtime) and load(runtime) is None:
@@ -166,6 +166,18 @@ def start(runtime, operation, expected_sha, *, recovery=False):
                 # Canonical recovery has its own reviewed, one-shot stage claim.
                 return value
             raise RuntimeError('deploy mutation already started; same-operation readback/recovery required')
+        from packages.application import business_data_held_formula as held_formula
+        from packages.application.business_data_schedule_profile import read_private
+        retained = read_private(runtime / held_formula.FILENAME, optional=True)
+        if formula_context is not None:
+            context = formula_context() if callable(formula_context) else formula_context
+            current = pause.readback(runtime, **{k: v for k, v in context.items()
+                if k in {'systemd', 'activity_reader', 'proc_root'}})
+            if current.get('quiet') is not True:
+                raise RuntimeError('deploy start requires fresh quiet proof')
+            held_formula.unchanged(runtime, _binding(runtime, value), current, deploy_claim=True, **context)
+        elif retained and retained.get('operation_id') == operation:
+            raise RuntimeError('deploy start requires fresh retained claim proof')
         return _save(runtime, dict(value, phase='mutation_started', expected_sha=expected_sha))
 
 
@@ -245,8 +257,8 @@ def remote_shell(action, *, app_dir, runtime_dir, env_file, operation, expected_
                 + 'python3 -m packages.application.business_data_deploy_protection '
                 + shlex.join(args))
     proof_bootstrap = ''
-    if action == 'claim':
-        # The second claim runs before sync. Load the exact merged proof code in
+    if action in {'claim', 'start'}:
+        # The second claim and mutation boundary run before sync. Load the exact merged proof code in
         # this process only, like the owner bootstrap; never alter installed files.
         for module in ('business_data_formula_resume', 'business_data_held_formula'):
             module_path = Path(__file__).with_name(module + '.py')
@@ -311,7 +323,11 @@ def _main(argv=None):
             quiet = lambda: {}
         result = claim(args.runtime_dir, args.operation, quiet_reader=quiet, formula_context=formula_context)
     elif args.action in {'start', 'recovery-start'}:
-        result = start(args.runtime_dir, args.operation, args.expected_sha, recovery=args.action == 'recovery-start')
+        def prepared_context():
+            systemd, _, activity = _clients(args.runtime_dir, args.env_file, include_activity_reader=True)
+            return dict(app_dir=args.app_dir, systemd=systemd, activity_reader=activity)
+        result = start(args.runtime_dir, args.operation, args.expected_sha,
+            recovery=args.action == 'recovery-start', formula_context=prepared_context)
     elif args.action == 'check':
         result = require_owner(args.runtime_dir, args.operation, args.expected_sha) or {'status': 'legacy_profile'}
     elif args.action == 'status':

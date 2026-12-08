@@ -41,7 +41,14 @@ def claim(runtime, operation, *, app_dir, systemd, activity_reader,
         except RuntimeError:
             # The existing exact proof checks actual source hashes, completed
             # markers, canonical fragment/dropins, loaded config and all writers.
-            plan = formula.preview(runtime, operation_id=old['operation_id'],
+            options = {}
+            # Older installed versions support only the formula pin. Keep their
+            # premerge claim usable while bootstrapping the first new target.
+            if hasattr(formula, 'COMPLAINTS_TARGET'):
+                unit = formula.COMPLAINTS_UNIT
+                if pause._unit_fingerprint(state['baseline']['units'][unit]) != pause._unit_fingerprint(current['units'][unit]):
+                    options['target_kind'] = formula.COMPLAINTS_TARGET
+            plan = formula.preview(runtime, operation_id=old['operation_id'], **options,
                 window_id=state['window_id'], expected_sha=old['expected_sha'],
                 app_dir=Path(app_dir), unit_directory=unit_directory, systemd=systemd,
                 activity_reader=activity_reader, proc_root=proc_root)

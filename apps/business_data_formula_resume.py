@@ -22,6 +22,7 @@ def main(argv=None):
     p.add_argument('--env-file', required=True, type=Path)
     p.add_argument('--base-url', default='')
     p.add_argument('--operation-id', required=True)
+    p.add_argument('--target', choices=(formula.FORMULA_TARGET, formula.COMPLAINTS_TARGET), default=formula.FORMULA_TARGET)
     p.add_argument('--window-id', default='')
     p.add_argument('--expected-sha', default='')
     p.add_argument('--reviewed-plan', type=Path)
@@ -37,7 +38,7 @@ def main(argv=None):
         options = dict(systemd=SystemdClient(), activity_reader=lambda: client._request(pause.ACTIVITY_PATH))
         if args.action == 'preview':
             result = formula.preview(args.runtime_dir, operation_id=args.operation_id, window_id=args.window_id,
-                expected_sha=args.expected_sha, app_dir=args.app_dir, **options)
+                expected_sha=args.expected_sha, app_dir=args.app_dir, target_kind=args.target, **options)
         elif args.action == 'status':
             result = dict(transition=formula.load(args.runtime_dir, args.operation_id),
                 barrier=barrier_status(args.runtime_dir), current=pause.readback(args.runtime_dir, **options))
@@ -46,6 +47,7 @@ def main(argv=None):
                 raise RuntimeError('private reviewed plan is required')
             plan = schedule.read_private(args.reviewed_plan)
             if (plan['operation_id'] != args.operation_id or plan['window_id'] != args.window_id
+                    or plan.get('target_kind', formula.FORMULA_TARGET) != args.target
                     or plan['expected_sha'] != args.expected_sha or plan['app_dir'] != str(args.app_dir.absolute())):
                 raise RuntimeError('CLI exact deployment/operation/window differs from plan')
             result = formula.apply(args.runtime_dir, reviewed_plan=plan, expected_fingerprint=args.expected_fingerprint,

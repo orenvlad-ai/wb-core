@@ -24,7 +24,19 @@ from packages.application import business_data_write_barrier as barrier
 from packages.application import business_data_schedule_profile as schedule
 
 UNIT = 'wb-core-web-vitrina-finished-snapshot.service'
-UNIT_RELATIVE = 'artifacts/registry_upload_http_entrypoint/systemd/' + UNIT
+FORMULA_TARGET = 'canonical_formula_epoch'
+COMPLAINTS_TARGET = 'complaints_http_dependency_removal'
+COMPLAINTS_UNIT = 'wb-core-feedbacks-auto-complaints-tick.service'
+# Reviewed bytes of the old and new fragment. Only After= and Wants= lose
+# wb-core-registry-http.service. No caller-provided hash or replacement text.
+COMPLAINTS_BEFORE = '070afed7b5d926c3b528e93378928c71f8a0540bbe26c458f1054de80e8d2dea'
+COMPLAINTS_AFTER = '30c70017109d90da5ea2b0f60237b07a86c94fbd7e89fda0730bcdae79404fca'
+SYSTEMD_DIRECTORY = 'artifacts/registry_upload_http_entrypoint/systemd'
+UNIT_RELATIVE = SYSTEMD_DIRECTORY + '/' + UNIT
+# Older pauses predate collection of After/Wants. These are the actual implicit
+# and explicit After dependencies on our canonical systemd host layout.
+COMPLAINTS_AFTER_UNITS = {'-.mount', 'basic.target', 'network.target', 'sysinit.target',
+                          'system.slice', 'systemd-journald.socket'}
 CONTRACT_RELATIVE = 'artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json'
 TARGET_RELATIVE = 'artifacts/registry_upload_http_entrypoint/input/hosted_runtime_target__europe_api.json'
 DIRECTORY = '.business-data-formula-resume'
@@ -53,7 +65,11 @@ BUYER_GUARD_SOURCES = {
         '27c48a9edfe35fcda3b0c7dd222c9aea14b1c381dd1764ac5cd4861fc7047eed',
     ),
     'packages/application/business_data_procedure_admission.py': '2ba3dd96c2879bbece12e3133edffb4758bcb305d24663fbe133255a91d02096',
-    'packages/application/business_data_write_barrier.py': 'f39e27d2c9f54812a565bc670fd79ea5132552caf8c82d9bc4360d2d408bb116',
+    'packages/application/business_data_write_barrier.py': (
+        'f39e27d2c9f54812a565bc670fd79ea5132552caf8c82d9bc4360d2d408bb116',
+        # Same admission checks; release receipt now names its reviewed target.
+        '0d1781c610a375b93c946d5f5c639c8b65619af378e1548dc20015cb7b346f47',
+    ),
 }
 
 
@@ -83,7 +99,9 @@ JOURNALED_GUARD_SOURCES = {
 GUARDED_SERVICE_SPECS = {
     'wb-core-feedbacks-auto-complaints-tick.service': (
         'apps/sheet_vitrina_v1_feedbacks_auto_complaints_tick.py',
-        '72fe10ab5b945544876af534ee9fa4e1b7caca64ea364e8f6b15cb87905d2430',
+        ('72fe10ab5b945544876af534ee9fa4e1b7caca64ea364e8f6b15cb87905d2430',
+         # The narrow complaints service still enters guard_cli before main.
+         'a7e7a9980151518e8ab03fe3925a81051dc996470bd318bedcd1d898e65a3e83'),
         'WB Core Feedbacks Auto Complaints Due Tick', '--runtime-dir {runtime}'),
     'wb-core-sheet-vitrina-health-candidate.service': (
         'apps/sheet_vitrina_v1_health_tick.py',
@@ -442,6 +460,72 @@ def _delta(baseline, current, app, unit_directory, epoch):
         old_unit_digest=pause.fingerprint(before), new_unit_digest=pause.fingerprint(after))
 
 
+def _target_delta(runtime, baseline, current, app, directory, authority, target, *, preceding_claim=None):
+    epoch = authority['new_epoch']
+    if target == FORMULA_TARGET:
+        return _delta(baseline, current, app, directory, epoch)
+    if target != COMPLAINTS_TARGET:
+        raise RuntimeError('formula resume unknown target')
+    original = baseline['units'][COMPLAINTS_UNIT]
+    loaded = current['units'][COMPLAINTS_UNIT]['properties']
+    prior = original['properties']
+    fragment = directory / COMPLAINTS_UNIT
+    packaged = app / SYSTEMD_DIRECTORY / COMPLAINTS_UNIT
+    installed = _bytes(fragment)
+    if (_hash(installed) != COMPLAINTS_AFTER or installed != _bytes(packaged)
+            or any(v.get('FragmentPath') != str(fragment) or v.get('DropInPaths') != ''
+                   for v in (prior, loaded))):
+        raise RuntimeError('formula resume complaints canonical fragment/dropins differ')
+    before = pause.fingerprint([dict(path=str(fragment), sha256=COMPLAINTS_BEFORE)])
+    after = pause.fingerprint([dict(path=str(fragment), sha256=COMPLAINTS_AFTER)])
+    if prior.get('UnitContentDigest') != before or loaded.get('UnitContentDigest') != after:
+        raise RuntimeError('formula resume complaints before/after digest differs')
+    command, = (line.removeprefix('ExecStart=') for line in installed.decode().splitlines()
+                if line.startswith('ExecStart='))
+    config = _loaded_configuration(loaded)
+    if (config != _loaded_configuration(prior, running_baseline=original)
+            or config['ExecStart'][1] != (('/usr/bin/python3', command, 'no'),)):
+        raise RuntimeError('formula resume complaints loaded command/configuration differs')
+    # Systemd adds ordering dependencies (e.g. journal, slice, mounts). Verify
+    # the two reviewed directives took effect and bind all loaded dependencies
+    # to the reviewed plan across every restore and retained-claim readback.
+    after_units = sorted(loaded.get('After', '').split())
+    wants = sorted(loaded.get('Wants', '').split())
+    if (loaded.get('NeedDaemonReload') != 'no' or wants != ['network.target']
+            or 'network.target' not in after_units or 'wb-core-registry-http.service' in after_units):
+        raise RuntimeError('formula resume complaints loaded dependencies differ')
+    if any(key in prior for key in ('After', 'Wants', 'NeedDaemonReload')):
+        if prior.get('NeedDaemonReload') != 'no':
+            raise RuntimeError('formula resume complaints prior loaded configuration unproven')
+        for key, actual in (('After', after_units), ('Wants', wants)):
+            if sorted(prior.get(key, '').split()) != sorted([*actual, 'wb-core-registry-http.service']):
+                raise RuntimeError('formula resume complaints prior loaded dependencies differ')
+    elif after_units != sorted(COMPLAINTS_AFTER_UNITS):
+        raise RuntimeError('formula resume complaints historical loaded ordering differs')
+    target_spec = json.loads(_bytes(app / TARGET_RELATIVE))
+    managed = [v for v in target_spec['managed_systemd_units'] if v.get('name') == COMPLAINTS_UNIT]
+    if managed != [dict(name=COMPLAINTS_UNIT, enable=False, restart=False)]:
+        raise RuntimeError('formula resume complaints managed target differs')
+    formula_delta = None
+    previous = None
+    if not _same_unit_configuration(baseline['units'][UNIT], current['units'][UNIT], original_is_baseline=True):
+        formula_delta = _delta(baseline, current, app, directory, epoch)
+        from packages.application import business_data_held_formula as held_formula
+        # Before the next sync the retained claim already authenticates this
+        # previous completed plan. Its predecessor file was replaced by that
+        # same claim. CLI preview/apply always require the current file.
+        previous = preceding_claim or held_formula.preceding_formula(runtime, authority, app, directory, formula_delta)
+    else:
+        formula_props = current['units'][UNIT]['properties']
+        formula_fragment = _bytes(directory / UNIT)
+        if (formula_props['FragmentPath'] != str(directory / UNIT) or formula_fragment != _bytes(app / UNIT_RELATIVE)
+                or PIN.findall(formula_fragment.decode()) != [epoch] or PIN.findall(formula_props['ExecStart']) != [epoch]):
+            raise RuntimeError('formula resume unchanged canonical formula pin differs')
+    return dict(unit=COMPLAINTS_UNIT, old_fragment_sha256=COMPLAINTS_BEFORE, installed_fragment_sha256=COMPLAINTS_AFTER,
+                old_unit_digest=before, new_unit_digest=after, loaded_after=after_units, loaded_wants=wants,
+                formula_delta=formula_delta, preceding_formula_claim=previous)
+
+
 def _buyer_native_read(command):
     """One native read, bounded in bytes and elapsed time; never retry."""
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -717,7 +801,7 @@ def _observe(runtime, plan, systemd, activity_reader, proc_root, *, final=False,
     completions, proven_units = {}, {}
     for unit, original in plan['baseline']['units'].items():
         actual = current['units'][unit]
-        if unit != UNIT:
+        if unit != UNIT and not (unit == COMPLAINTS_UNIT and plan.get('target_kind') == COMPLAINTS_TARGET):
             try:
                 same = _same_unit_configuration(original, actual, original_is_baseline=True)
             except RuntimeError as exc:
@@ -745,12 +829,14 @@ def _observe(runtime, plan, systemd, activity_reader, proc_root, *, final=False,
     app, directory = Path(plan['app_dir']), Path(plan['unit_directory'])
     authority = _authority(runtime, plan['operation_id'], plan['window_id'], plan['expected_sha'], app, directory, systemd,
         _completed_owner=_completed_owner)
-    if authority != plan['authority'] or _delta(plan['baseline'], current, app, directory, authority['new_epoch']) != plan['delta']:
+    if authority != plan['authority'] or _target_delta(runtime, plan['baseline'], current, app, directory,
+            authority, plan.get('target_kind', FORMULA_TARGET),
+            preceding_claim=plan['delta'].get('preceding_formula_claim') if _completed_owner is not None else None) != plan['delta']:
         raise RuntimeError('formula resume exact deployment/configuration proof changed')
     return old, current
 
 
-def preview(runtime_dir, *, operation_id, window_id, expected_sha, app_dir,
+def preview(runtime_dir, *, operation_id, window_id, expected_sha, app_dir, target_kind=FORMULA_TARGET,
             unit_directory=Path('/etc/systemd/system'), systemd, activity_reader, proc_root=Path('/proc')):
     runtime, app, directory = Path(runtime_dir).resolve(), Path(app_dir).absolute(), Path(unit_directory).absolute()
     _path(runtime, operation_id)
@@ -774,7 +860,9 @@ def preview(runtime_dir, *, operation_id, window_id, expected_sha, app_dir,
         baseline=old['baseline'], baseline_fingerprint=old['baseline_fingerprint'], authority=authority,
         held_service_states={u: [v['is_enabled'], v['is_active']] for u, v in old['hold_readback']['units'].items()
             if u.endswith('.service')},
-        delta=_delta(old['baseline'], current, app, directory, authority['new_epoch']))
+        delta=_target_delta(runtime, old['baseline'], current, app, directory, authority, target_kind))
+    if target_kind != FORMULA_TARGET:
+        plan['target_kind'] = target_kind
     _observe(runtime, plan, systemd, activity_reader, proc_root)
     plan['fingerprint'] = pause.fingerprint(plan)
     return plan
@@ -832,7 +920,7 @@ def prove_recorded_release(state, released_barrier):
             or proof.get('plan_fingerprint') != plan['baseline_fingerprint'] or proof.get('released_by') != state['actor']
             or not proof.get('released_at') or proof.get('state_fingerprint') != barrier._fingerprint(
                 {k: v for k, v in proof.items() if k != 'state_fingerprint'})
-            or restore.get('status') != 'restored' or restore.get('target_kind') != 'canonical_formula_epoch'
+            or restore.get('status') != 'restored' or restore.get('target_kind') != plan.get('target_kind', FORMULA_TARGET)
             or restore.get('exact_target_state_restored') is not True or restore.get('exact_prior_state_restored') is not False
             or restore.get('operation_id') != plan['operation_id'] or restore.get('target_fingerprint') != plan['fingerprint']
             or restore.get('readback_fingerprint') != barrier._fingerprint(receipt)):
@@ -910,6 +998,7 @@ def apply(runtime_dir, *, reviewed_plan, expected_fingerprint, actor, reason,
             return _complete_bookkeeping(runtime, state, released, fault)
         if not state:
             fresh = preview(runtime, operation_id=plan['operation_id'], window_id=plan['window_id'],
+                target_kind=plan.get('target_kind', FORMULA_TARGET),
                 expected_sha=plan['expected_sha'], app_dir=Path(plan['app_dir']), unit_directory=Path(plan['unit_directory']),
                 systemd=systemd, activity_reader=activity_reader, proc_root=proc_root)
             if fresh != plan:
