@@ -24,6 +24,10 @@ def main():
     sub.add_parser("publish-catalog")
     q = sub.add_parser("quiesce-legacy")
     q.add_argument("--evidence", required=True)
+    q = sub.add_parser("prepare-legacy-return")
+    q.add_argument("--transition-id", required=True)
+    q.add_argument("--quiesce-request-id", required=True)
+    q.add_argument("--evidence", required=True)
     for name in ("replace", "revoke", "restore-actor"):
         q = sub.add_parser(name)
         q.add_argument("--actor", required=True)
@@ -46,6 +50,18 @@ def main():
                 ensure_ascii=False,
             )
         )
+        return
+    if args.action == "prepare-legacy-return":
+        from packages.application.search_cluster_cleaner_lifecycle import prepare_legacy_return
+        from packages.application.search_cluster_cleaner_admission import AdmissionGuard
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+        from packages.application.storage_registry import StoreRegistry
+
+        store = CleanerStore(StoreRegistry(args.runtime_dir), admission_dir=args.admission_dir)
+        result = prepare_legacy_return(store, AdmissionGuard(args.admission_dir, store),
+                                       transition_id=args.transition_id, request_id=args.quiesce_request_id,
+                                       evidence=args.evidence)
+        print(json.dumps(result, ensure_ascii=False))
         return
     web = CleanerWeb.from_env(args.runtime_dir)
     cleaner = web.require_service()

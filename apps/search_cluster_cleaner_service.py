@@ -27,6 +27,7 @@ from packages.application.business_data_procedure_admission import (
     admitted_write,
 )
 from packages.application.search_cluster_cleaner_web import STAGE_E_CONFIG_PATH
+from packages.application.search_cluster_cleaner_lifecycle import dedicated_service_lease
 
 
 def maintain_inputs(cleaner, stop, admission_dir=None, identity=None):
@@ -74,6 +75,11 @@ def main():
     config = load_registry_upload_http_entrypoint_config()
     if args.runtime_dir:
         config = replace(config, runtime_dir=args.runtime_dir.resolve())
+    with dedicated_service_lease(args.admission_dir.resolve()):
+        serve(args, config, identity)
+
+
+def serve(args, config, identity):
     initialize_admission(config.runtime_dir)
     entrypoint = cleaner_service_entrypoint(config.runtime_dir)
     entrypoint.cleaner_web.service_owner = True

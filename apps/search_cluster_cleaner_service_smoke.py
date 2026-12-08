@@ -97,6 +97,228 @@ class ServiceChecks(unittest.TestCase):
                 server.server_close()
                 thread.join()
 
+    def test_held_rollback_returns_to_one_real_legacy_listener_and_worker(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        from contextlib import ExitStack
+        from urllib.request import Request
+        from apps.search_cluster_cleaner_stage_e_recovery_smoke import Sandbox
+        from apps.search_cluster_cleaner_web_fixture import running_fixture, PREFIX
+        from packages.application.business_data_write_barrier import acquire_barrier, confirm_barrier_hold, barrier_status
+        from packages.application.change_registry import ChangeRegistryRepository
+        from packages.application.search_cluster_cleaner_admission import AdmissionGuard, process_identity
+        from packages.application.search_cluster_cleaner_lifecycle import (
+            REQUEST, RECEIPT, dedicated_service_lease, prepare_legacy_return, request_quiesce,
+        )
+        from packages.application.search_cluster_cleaner_migration import shadow_import, cutover, rollback
+        from packages.application.search_cluster_cleaner_web import CleanerWeb
+
+        with running_fixture() as f, Sandbox() as box, ExitStack() as cleanup:
+            store = f.cleaner.store
+            guard = AdmissionGuard(box.admission, store)
+            guard.initialize_held(account=f.cleaner.account, generation=f.web.generation, evidence="drill")
+            ChangeRegistryRepository(store.registry.runtime_dir).initialize_schema()
+            box.package.update(seller_id=f.cleaner.account.seller_id, account_scope=f.cleaner.account.account_scope,
+                               generation=f.web.generation)
+            box.write_package()
+            _atomic(box.admission / "stage-e-config.json", dict(
+                seller_id=f.cleaner.account.seller_id, account_scope=f.cleaner.account.account_scope,
+                generation=f.web.generation, owner_username="owner", approved_package_path=str(box.package_path)))
+            # Install the stock entry files beside private release markers. All other imports
+            # come from the checkout. The real child uses its normal PID flock and maintenance loop.
+            (box.app / "apps").mkdir()
+            for script in ("search_cluster_cleaner_self_service_worker.py", "search_cluster_cleaner_stage_e.py",
+                           "search_cluster_cleaner_service.py", "registry_upload_http_entrypoint_live.py"):
+                shutil.copy2(ROOT / "apps" / script, box.app / "apps" / script)
+            box.env.write_text("")
+            cleanup.enter_context(patch.object(live, "ROOT", box.app))
+            cleanup.enter_context(patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}))
+            window = dict(window_id="legacy-return-drill", plan_fingerprint="sha256:" + "c" * 64)
+            acquire_barrier(f.runtime_dir, **window, window_kind="rollback_drill", approval_reference="fixture-drill",
+                            actor="fixture-owner", reason="verify held legacy owner")
+            confirm_barrier_hold(f.runtime_dir, **window, maintenance_state=dict(
+                schema_version="business_data_maintenance_v1", phase="held", hold_readback=dict(quiet=True)))
+
+            def start(port):
+                return live.start_cleaner_contour(f.server, f.entrypoint, f.runtime_dir, port=port,
+                                                  env_file=box.env, admission_dir=box.admission)
+
+            def close(contour):
+                server, thread, worker = contour
+                worker.close()
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
+
+            def assert_worker(worker):
+                deadline = time.monotonic() + 12
+                while worker.status() != "maintenance" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(worker.status(), "maintenance")
+                health = json.loads((box.admission / "self-service-worker-health.json").read_text())
+                self.assertIs(health["service_owner"], False)
+                self.assertEqual(health["identity"], process_identity(worker.process.pid))
+                self.assertEqual(health["supervisor_identity"], process_identity())
+                return worker.process.pid
+
+            first = start(0)
+            cleanup.callback(close, first)
+            port = first[0].server_port
+            old_pid = assert_worker(first[2])
+            receipt = request_quiesce(f.runtime_dir, evidence="quiesce before cutover")
+            first[1].join(5)
+            self.assertIsNotNone(first[2].process.poll())
+            self.assertFalse(first[1].is_alive())
+            self.assertFalse(first[2].thread.is_alive())
+            self.assertIsNone(process_identity(old_pid))
+            shadow = shadow_import(store, guard, evidence="isolated shadow")
+            cutover(store, guard, evidence="isolated cutover", expected_shadow_digest=shadow["digest"])
+            log = cleanup.enter_context(tempfile.TemporaryFile(mode="w+"))
+            dedicated = subprocess.Popen([
+                sys.executable, str(box.app / "apps/search_cluster_cleaner_service.py"),
+                "--runtime-dir", str(f.runtime_dir), "--admission-dir", str(box.admission),
+                "--port", str(port), "--env-file", str(box.env),
+            ], stdout=log, stderr=log)
+
+            def stop_dedicated():
+                if dedicated.poll() is None:
+                    dedicated.terminate()
+                    dedicated.wait(timeout=12)
+            cleanup.callback(stop_dedicated)
+            health_path = box.admission / "self-service-worker-health.json"
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline and dedicated.poll() is None:
+                health = json.loads(health_path.read_text())
+                if health["service_owner"] and health["state"] == "maintenance":
+                    break
+                time.sleep(0.05)
+            else:
+                log.seek(0)
+                self.fail("dedicated worker did not enter maintenance: " + log.read())
+            self.assertEqual(health["supervisor_identity"], process_identity(dedicated.pid))
+            dedicated_child = health["identity"]
+            result = rollback(store, guard, evidence="isolated rollback")
+            keys = dict(transition_id=result["transition_id"], request_id=receipt["request_id"], evidence="held return")
+            with self.assertRaises(CleanerError) as occupied:
+                prepare_legacy_return(store, guard, **keys)
+            self.assertEqual(occupied.exception.code, "cleaner_owner_busy")
+            self.assertTrue((f.runtime_dir / REQUEST).exists())
+            stop_dedicated()
+            self.assertEqual(dedicated.returncode, 0)
+            self.assertNotEqual(process_identity(dedicated_child["pid"]), dedicated_child)
+            marker = f.runtime_dir / REQUEST
+            guard_before = guard.path.read_bytes()
+            self.assertTrue(marker.exists())
+            self.assertEqual(start(port), (None, None, None))
+            self.assertIsNotNone(f.login())
+            for replacement in (dict(transition_id="0" * 64), dict(request_id="0" * 32)):
+                with self.assertRaises(CleanerError):
+                    prepare_legacy_return(store, guard, **(keys | replacement))
+                self.assertTrue(marker.exists())
+            with dedicated_service_lease(box.admission), self.assertRaisesRegex(CleanerError, "служба"):
+                prepare_legacy_return(store, guard, **keys)
+
+            # Crash boundaries release locks; only the last removal permits startup.
+            for stage in ("archived", "receipt_removed", "gate_removed"):
+                def crash(at):
+                    if at == stage:
+                        raise RuntimeError(at)
+                with self.assertRaisesRegex(RuntimeError, stage):
+                    prepare_legacy_return(store, guard, **keys, hook=crash)
+                self.assertEqual(marker.exists(), stage != "gate_removed")
+            prepared = prepare_legacy_return(store, guard, **keys)
+            self.assertEqual(prepared["status"], "prepared")
+            self.assertFalse((f.runtime_dir / RECEIPT).exists())
+            archive = json.loads((box.admission / ("cleaner-legacy-return-" + keys["transition_id"] + ".json")).read_text())
+            self.assertEqual(archive["request"]["request_id"], keys["request_id"])
+            self.assertEqual(archive["receipt"]["request_id"], keys["request_id"])
+            self.assertTrue(archive["receipt"]["listener_released"])
+            self.assertEqual(guard.path.read_bytes(), guard_before)
+            # An explicit primary startup supplies a fresh web entrypoint exactly as a service restart does.
+            f.entrypoint.cleaner_web = CleanerWeb(f.cleaner, generation=f.web.generation, approved_targets=[])
+            restarted = start(port)
+            cleanup.callback(close, restarted)
+            pid = assert_worker(restarted[2])
+            with self.assertRaises(OSError):
+                start(port)
+            duplicate = subprocess.run(restarted[2].process.args, timeout=10, capture_output=True)
+            self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+            self.assertEqual(assert_worker(restarted[2]), pid)
+            self.assertEqual(prepare_legacy_return(store, guard, **keys), prepared)
+            cli = subprocess.run([sys.executable, str(ROOT / "apps/search_cluster_cleaner_authority.py"),
+                                  "--runtime-dir", str(f.runtime_dir), "--admission-dir", str(box.admission),
+                                  "prepare-legacy-return", "--transition-id", keys["transition_id"],
+                                  "--quiesce-request-id", keys["request_id"], "--evidence", keys["evidence"]],
+                                 timeout=15, check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(cli.stdout), prepared)
+            with f.owner.open(Request("http://127.0.0.1:" + str(port) + PREFIX + "/summary"), timeout=5) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.load(response)["manual_worker_state"], "maintenance")
+            self.assertTrue(barrier_status(f.runtime_dir)["hold_confirmed"])
+            self.assertEqual(guard.path.read_bytes(), guard_before)
+
+    def test_legacy_return_requires_owner_complete_seals_and_stopped_dedicated_service(self):
+        import fcntl
+        from packages.application.search_cluster_cleaner_lifecycle import (
+            REQUEST, RECEIPT, acknowledge, prepare_legacy_return,
+        )
+        from packages.application.search_cluster_cleaner_migration import shadow_import, cutover, rollback
+        from packages.application.search_cluster_cleaner_admission import process_identity
+        from packages.application import search_cluster_cleaner_web as web_module
+
+        with fixture() as f:
+            f.start()
+            with f.worker() as (worker, _, __):
+                worker.tick()
+            self.assertTrue(f.guard._load()["seals"])
+            runtime = f.store.registry.runtime_dir
+            req = "1" * 32
+            _atomic(runtime / REQUEST, dict(version=1, request_id=req, evidence="fixture", requested_at=time.time()))
+            ack = acknowledge(runtime)
+            shadow = shadow_import(f.store, f.guard, evidence="fixture")
+            cutover(f.store, f.guard, evidence="fixture", expected_shadow_digest=shadow["digest"])
+            result = rollback(f.store, f.guard, evidence="fixture")
+            keys = dict(transition_id=result["transition_id"], request_id=req, evidence="fixture")
+
+            def rejected(code=None):
+                with self.assertRaises(CleanerError) as raised:
+                    prepare_legacy_return(f.store, f.guard, **keys)
+                if code:
+                    self.assertEqual(raised.exception.code, code)
+                self.assertTrue((runtime / REQUEST).exists())
+
+            state = f.guard._load()
+            self.assertTrue(state["seals"])
+            for changes, code in (
+                (dict(hold=False), "external_hold"), (dict(owner=process_identity()), "external_hold"),
+                (dict(storage_path="wrong"), None), (dict(seals={}), "restore_journal_gap"),
+                (dict(seals=state["seals"] | {"missing": {"target": "11:101", "digest": "missing"}}), "restore_journal_gap"),
+            ):
+                f.guard._save(state | changes)
+                rejected(code)
+                f.guard._save(state)
+            marker = runtime / "cleaner_storage_transition.json"
+            original = json.loads(marker.read_text())
+            _atomic(marker, original | dict(pending=True, kind="rollback"))
+            rejected()
+            _atomic(marker, original)
+            _atomic(runtime / RECEIPT, ack | dict(request_id="0" * 32))
+            rejected("quiesce_not_confirmed")
+            _atomic(runtime / RECEIPT, ack)
+            with (f.guard.directory / "self-service-worker.lock").open("a+b") as worker_lock:
+                fcntl.flock(worker_lock, fcntl.LOCK_EX)
+                rejected("cleaner_owner_busy")
+            health = f.guard.directory / "self-service-worker-health.json"
+            _atomic(health, dict(service_owner=True, identity=process_identity(), supervisor_identity=process_identity()))
+            rejected("dedicated_service_alive")
+            health.unlink()
+            with patch.object(web_module, "STAGE_E_CONFIG_PATH", f.guard.directory / "stage-e-config.json"), \
+                 patch("apps.secondary_worker_deploy.unit_state", return_value={"ActiveState": "active"}):
+                rejected("dedicated_service_alive")
+            self.assertEqual(prepare_legacy_return(f.store, f.guard, **keys)["status"], "prepared")
+
     def test_cutover_rejects_live_legacy_parent_during_child_backoff(self):
         from packages.application.search_cluster_cleaner_admission import (
             process_identity,
