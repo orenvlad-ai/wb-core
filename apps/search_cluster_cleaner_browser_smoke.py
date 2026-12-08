@@ -104,8 +104,9 @@ def profile_command_browser(browser, fixture):
     def seed_version(request_id):
         revision = fixture.request('/profiles/101')[1]['revision']
         status, _, _ = fixture.request('/profiles/101/versions', dict(
-            request_id=request_id, expected_revision=revision, profile=PROFILE))
+            request_id=request_id, expected_revision=revision, profile=dict(PROFILE, source=request_id)))
         assert status == 202
+        return fixture.request('/profiles/101')[1]
 
     seed_version('fixture-profile-draft')
     page = browser.new_page()
@@ -181,17 +182,30 @@ def profile_command_browser(browser, fixture):
 
     # A real revision conflict must leave the unsaved form intact.
     open_profile('101')
-    seed_version('fixture-profile-conflict')
+    peer = seed_version('fixture-profile-conflict')
+    models.select_option(['17 pro'])
+    form.locator('[data-kc-profile-kind]').select_option('matte')
+    form.locator('[data-kc-profile-frame]').select_option('none')
+    form.locator('[data-kc-profile-date]').fill('2026-10-19')
     source.fill('Сохранить ввод при отказе')
     with page.expect_request(lambda request: request.url.endswith('/101/versions')):
         save.click()
     route = pending.pop()
     response = route.fetch()
-    assert response.status == 409
-    with page.expect_response(lambda response: '/keyword-cleaner/reviews' in response.url):
-        route.fulfill(response=response)
+    assert response.status == 409 and route.request.post_data_json['expected_revision'] < peer['revision']
+    page.route('**/keyword-cleaner/profiles/101', lambda route: route.fulfill(status=503, json={}))
+    route.fulfill(response=response)
+    message = page.locator('[data-kc-message]')
+    expect(message).to_contain_text('Не удалось обновить версии товара 101')
+    expect(save).to_be_disabled()
+    expect(source).to_have_value('Сохранить ввод при отказе')
+    form.evaluate('(form) => form.requestSubmit()')
+    page.unroute('**/keyword-cleaner/profiles/101')
+    open_profile('101')
+    versions = form.locator('[data-kc-profile-versions]')
+    expect(versions).to_contain_text('fixture-profile-conflict')
+    expect(message).to_contain_text('Список версий товара 101 обновлён')
     expect(save).to_be_enabled()
-    expect(form).to_have_attribute('aria-busy', 'false')
     expect(popup).to_be_hidden()
     expect(source).to_have_value('Сохранить ввод при отказе')
     assert len(posts) == 3
@@ -222,6 +236,65 @@ def profile_command_browser(browser, fixture):
     expect(activate).to_be_enabled()
     expect(source).to_have_value('Сохранить ввод при отказе')
     assert len(posts) == 3 and not pending
+
+    # The next explicit save appends our draft to the head the operator saw.
+    with page.expect_request(lambda request: request.url.endswith('/101/versions')):
+        save.click()
+    route = pending.pop()
+    body = route.request.post_data_json
+    assert body['expected_revision'] == peer['revision']
+    assert body['profile'] == dict(category='phone_screen_glass', models=['17 pro'], kind='matte',
+        frame='none', source='Сохранить ввод при отказе', verified_at='2026-10-19T00:00:00Z')
+    response = route.fetch()
+    assert response.status == 202
+    route.fulfill(response=response)
+    confirm(body['request_id'])
+    saved = fixture.request('/profiles/101')[1]
+    assert saved['versions'][0]['source'] == body['profile']['source']
+    assert saved['versions'][1:] == peer['versions'] and saved['active_version'] == peer['active_version']
+
+    # A competing draft must not change the explicit activation target.
+    intended_version = 2
+    version_row = versions.locator('.kc-version').filter(has_text='Версия 2 ·')
+    peer = seed_version('fixture-activation-conflict')
+    source.fill('Черновик при выборе версии')
+    for outcome in (409, 202):
+        with page.expect_request(lambda request: request.url.endswith('/101/activate')):
+            version_row.get_by_role('button').click()
+        route = pending.pop()
+        body = route.request.post_data_json
+        assert body['version'] == intended_version
+        response = route.fetch()
+        assert response.status == outcome
+        route.fulfill(response=response)
+        if outcome == 409:
+            expect(versions).to_contain_text('fixture-activation-conflict')
+            expect(message).to_contain_text('Проверьте выбранную версию 2')
+            expect(source).to_have_value('Черновик при выборе версии')
+            assert len(posts) == 5
+        else:
+            assert body['expected_revision'] == peer['revision']
+            confirm(body['request_id'])
+    assert fixture.request('/profiles/101')[1]['active_version'] == intended_version
+
+    # A conflict read already in flight cannot take over another product.
+    seed_version('fixture-stale-conflict-read')
+    conflict_reads = []
+    page.route('**/keyword-cleaner/profiles/101', lambda route: conflict_reads.append(route))
+    with page.expect_request(lambda request: request.url.endswith('/101/versions')):
+        save.click()
+    route = pending.pop()
+    response = route.fetch()
+    assert response.status == 409
+    with page.expect_request(lambda request: request.url.endswith('/profiles/101')):
+        route.fulfill(response=response)
+    open_profile('102')
+    source.fill('Свой черновик 102')
+    with page.expect_response(lambda response: response.url.endswith('/profiles/101')):
+        conflict_reads.pop().continue_()
+    expect(form.locator('[data-kc-profile-title]')).to_have_text('Товар WB 102')
+    expect(source).to_have_value('Свой черновик 102')
+    assert len(posts) == 7 and not pending
     page.unroute_all(behavior='wait')
     page.close()
 
