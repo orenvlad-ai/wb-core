@@ -64,11 +64,11 @@ class HeldFormulaTests(unittest.TestCase):
     def test_different_prepared_owner_cannot_reuse_receipt(self):
         self.first_claim()
         deploy._save(self.runtime, dict(deploy.load(self.runtime), operation_id='foreign-deploy'))
-        with self.assertRaisesRegex(RuntimeError, 'binding differs'): self.check()
+        with self.assertRaisesRegex(RuntimeError, 'preceding deploy claim is absent'): self.check()
 
     def test_mutation_started_cannot_reuse_premerge_receipt(self):
         self.first_claim()
-        deploy.start(self.runtime, 'next-deploy', 'b' * 40)
+        deploy.start(self.runtime, 'next-deploy', 'b' * 40, formula_context=self.context())
         with self.assertRaisesRegex(RuntimeError, 'binding differs'): self.check()
 
     def test_receipt_modification_and_installed_drift_fail_closed(self):
@@ -87,7 +87,7 @@ class HeldFormulaTests(unittest.TestCase):
         before = self.held_bytes()
         self.first_claim(); self.native_claim()
         next_sha = 'b' * 40
-        deploy.start(self.runtime, 'next-deploy', next_sha)
+        deploy.start(self.runtime, 'next-deploy', next_sha, formula_context=self.context())
         contract_path = self.app / formula.CONTRACT_RELATIVE
         contract = json.loads(contract_path.read_text())
         source = self.app / 'packages/application/fbs_snapshot_cost.py'

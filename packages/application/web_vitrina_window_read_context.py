@@ -7,13 +7,15 @@ readers borrow it without closing, committing, or starting a new transaction.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import os
 from pathlib import Path
 import sqlite3
 from typing import Iterator
+
+from packages.application.storage_registry import StoreRegistry, generation_pin
 
 
 class WindowReadContextError(RuntimeError):
@@ -75,13 +77,16 @@ class WindowReadContext:
             raise WindowReadContextError("window operational store is not pinned")
         return self._operational_generation
 
-    def start(self) -> None:
+    def start(self, store_registry: StoreRegistry | None = None) -> None:
         if not self.operational_db_path.is_file():
             raise WindowReadContextError("window operational store is missing")
         before_open = os.stat(self.operational_db_path)
-        physical = sqlite3.connect(
-            self.operational_db_path.as_uri() + "?mode=ro", uri=True,
-        )
+        if store_registry is None:
+            physical = sqlite3.connect(self.operational_db_path.as_uri() + "?mode=ro", uri=True)
+        else:
+            if store_registry.resolve("operational") != self.operational_db_path:
+                raise WindowReadContextError("metadata runtime points to a different operational generation")
+            physical = store_registry.connect("operational", mode="ro", operation="vitrina_metadata_shell")
         try:
             physical.row_factory = sqlite3.Row
             physical.execute("PRAGMA query_only=ON")
@@ -209,15 +214,16 @@ def borrowed_operational_connection(path: Path) -> _BorrowedConnection | None:
 
 @contextmanager
 def window_read_context(
-    operational_db_path: Path, *, runtime_dir: Path | None = None,
+    operational_db_path: Path, *, runtime_dir: Path | None = None, store_registry: StoreRegistry | None = None,
 ) -> Iterator[WindowReadContext]:
     if _ACTIVE.get() is not None:
         raise WindowReadContextError("nested window read contexts are not supported")
     context = WindowReadContext(operational_db_path, runtime_dir=runtime_dir)
-    context.start()
-    token = _ACTIVE.set(context)
-    try:
-        yield context
-    finally:
-        _ACTIVE.reset(token)
-        context.close()
+    with (generation_pin(store_registry.runtime_dir) if store_registry is not None else nullcontext()):
+        context.start(store_registry)
+        token = _ACTIVE.set(context)
+        try:
+            yield context
+        finally:
+            _ACTIVE.reset(token)
+            context.close()

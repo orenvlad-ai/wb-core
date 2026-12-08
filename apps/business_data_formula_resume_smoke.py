@@ -153,7 +153,7 @@ class FormulaResumeTests(unittest.TestCase):
             for unit, (relative, expected, description, arguments) in formula.GUARDED_SERVICE_SPECS.items():
                 source = self.app / relative; source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_bytes((ROOT / relative).read_bytes())
-                self.assertEqual(formula._hash(source.read_bytes()), expected)
+                self.assertIn(formula._hash(source.read_bytes()), expected if isinstance(expected, tuple) else (expected,))
                 data = (ROOT / ('artifacts/registry_upload_http_entrypoint/systemd/' + unit)).read_bytes().replace(
                     b'/opt/wb-core-runtime/app', str(self.app).encode()).replace(
                     b'/opt/wb-core-runtime/state', str(self.runtime).encode())
@@ -185,6 +185,8 @@ class FormulaResumeTests(unittest.TestCase):
                     service['properties'].update(MainPID='0', SubState='dead', ExecMainStartTimestamp='')
                     service['properties']['ExecStart'] = service['properties']['ExecStart'].replace(RUNNING_TAIL, RESET_TAIL)
             self.systemd.disable_now = drain_after_timer_stops
+        if hasattr(self, 'before_pause'):
+            self.before_pause()
         pause.pause(self.runtime, **self.pause_options)
         self.baseline = deepcopy(pause.load_state(self.runtime)['baseline'])
         deploy.claim(self.runtime, OP, quiet_reader=lambda: pause.readback(self.runtime, **self.options))
@@ -1289,6 +1291,394 @@ class FormulaResumeTests(unittest.TestCase):
                 wake.coordinate(self.runtime,edge)
                 launch.assert_called_once()
             self.assertEqual(formula.load(self.runtime,OP)['phase'],'committed')
+
+
+class ComplaintsResumeTests(unittest.TestCase):
+    setUp = FormulaResumeTests.setUp
+    apply = FormulaResumeTests.apply
+
+    def before_pause(self):
+        self.complaints = formula.COMPLAINTS_UNIT
+        relative = Path(formula.SYSTEMD_DIRECTORY) / self.complaints
+        self.packaged = self.app / relative
+        self.fragment = self.units / self.complaints
+        self.after = (ROOT / relative).read_bytes()
+        self.before = self.after.replace(b'=network.target\n', b'=network.target wb-core-registry-http.service\n')
+        self.assertEqual(formula._hash(self.before), formula.COMPLAINTS_BEFORE)
+        self.packaged.write_bytes(self.before)
+        self.fragment.write_bytes(self.before)
+        self.props = self.systemd.states[self.complaints]['properties']
+        command = next(line[10:] for line in self.before.decode().splitlines() if line.startswith('ExecStart='))
+        self.props['ExecStart'] = '{ path=/usr/bin/python3 ; argv[]=' + command + ' ; ignore_errors=no ; ' + RESET_TAIL + ' }'
+        if self._testMethodName == 'test_new_window_restore_and_retry':
+            # This pause starts with the formula already installed and loaded.
+            (self.units / formula.UNIT).write_bytes(self.new_artifact)
+            props = self.systemd.states[formula.UNIT]['properties']
+            props['ExecStart'] = props['ExecStart'].replace(self.old_epoch, self.new_epoch)
+            self.props.update(After=' '.join(sorted(formula.COMPLAINTS_AFTER_UNITS)) + ' wb-core-registry-http.service',
+                              Wants='network.target wb-core-registry-http.service', NeedDaemonReload='no')
+        # Older snapshots have the exact digest and lack dependency properties.
+
+    def install_complaints(self):
+        self.fragment.write_bytes(self.after)
+        self.packaged.write_bytes(self.after)
+        self.props.update(After=' '.join(sorted(formula.COMPLAINTS_AFTER_UNITS, reverse=True)),
+                          Wants='network.target', NeedDaemonReload='no')
+
+    def deploy_complaints(self):
+        from ci import held_formula_deploy_claim as premerge
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        operation, sha = 'combined-deploy', 'd' * 40
+        premerge.claim(self.runtime, operation, **ctx)
+        deploy.start(self.runtime, operation, sha, formula_context=ctx)
+        self.install_complaints()
+        (self.app / '.wb-core-runtime-sha').write_text(sha + '\n')
+        (self.app / '.wb-core-deploy.json').write_text(json.dumps(dict(
+            schema_version='wb_core_deploy_metadata_v2', commit=sha, deployment_complete=True)))
+        deploy.finish(self.runtime, operation, sha, app_dir=self.app,
+                      registry_reader=lambda: dict(active_state='active', main_pid=42))
+        self.preview_options.update(operation_id=operation, expected_sha=sha)
+
+    def prepare(self):
+        return formula.preview(self.runtime, **self.preview_options, target_kind=formula.COMPLAINTS_TARGET)
+
+    def test_new_window_restore_and_retry(self):
+        self.install_complaints()
+        plan = self.prepare()
+        self.assertIsNone(plan['delta']['formula_delta'])
+        self.assertEqual(plan['delta']['unit'], self.complaints)
+        with self.assertRaisesRegex(RuntimeError, 'fault after first start'):
+            def fail(point):
+                if point.startswith('timer:start:'):
+                    raise RuntimeError('fault after first start')
+            self.apply(plan, _fault=fail)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+        self.assertEqual(formula.load(self.runtime, OP)['phase'], 'restoring')
+        self.fragment.write_bytes(self.after + b'# external change\n')
+        calls = list(self.systemd.calls)
+        with self.assertRaisesRegex(RuntimeError, 'complaints canonical'):
+            self.apply(plan)
+        self.assertEqual(self.systemd.calls, calls)
+        self.fragment.write_bytes(self.after)
+        receipt = self.apply(plan)
+        self.assertEqual(receipt['delta'], plan['delta'])
+        for timer in pause.TIMERS:
+            for field in ('is_active', 'is_enabled'):
+                self.assertEqual(receipt['units'][timer][field], self.baseline['units'][timer][field])
+        calls = list(self.systemd.calls)
+        self.assertEqual(self.apply(plan), receipt)
+        self.assertEqual(self.systemd.calls, calls)
+        self.assertEqual(barrier._load_state(self.runtime)['restore']['target_kind'], formula.COMPLAINTS_TARGET)
+        self.assertEqual(pause.load_state(self.runtime)['baseline'], self.baseline)
+
+    def test_chain_0249_then_0252_then_complaints(self):
+        from ci import held_formula_deploy_claim as premerge
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        initial = formula.preview(self.runtime, **self.preview_options)
+        for operation, sha in [('payment-0252', 'b' * 40), ('combined-0248-0250', 'c' * 40)]:
+            owner = premerge.claim(self.runtime, operation, **ctx)
+            self.assertEqual(owner['phase'], 'prepared')
+            self.assertEqual(deploy.claim(self.runtime, operation,
+                quiet_reader=lambda: pause.readback(self.runtime, **self.options), formula_context=ctx), owner)
+            with self.assertRaisesRegex(RuntimeError, 'retained claim proof'):
+                deploy.start(self.runtime, operation, sha)
+            marker = self.app / '.wb-core-runtime-sha'
+            saved = marker.read_bytes()
+            marker.write_text('e' * 40)
+            with self.assertRaisesRegex(RuntimeError, 'markers differ'):
+                deploy.start(self.runtime, operation, sha, formula_context=ctx)
+            self.assertEqual(deploy.load(self.runtime), owner)
+            marker.write_bytes(saved)
+            deploy.start(self.runtime, operation, sha, formula_context=ctx)
+            if operation == 'combined-0248-0250':
+                self.install_complaints()
+            marker.write_text(sha + '\n')
+            (self.app / '.wb-core-deploy.json').write_text(json.dumps(dict(
+                schema_version='wb_core_deploy_metadata_v2', commit=sha, deployment_complete=True)))
+            deploy.finish(self.runtime, operation, sha, app_dir=self.app,
+                registry_reader=lambda: dict(active_state='active', main_pid=42))
+            self.preview_options.update(operation_id=operation, expected_sha=sha)
+            self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+        with self.assertRaisesRegex(RuntimeError, 'foreign unit configuration'):
+            formula.preview(self.runtime, **self.preview_options)
+        with self.assertRaisesRegex(RuntimeError, 'unit configuration changed'):
+            pause.resume(self.runtime, **self.pause_options)
+        plan = self.prepare()
+        self.assertEqual(plan['delta']['formula_delta'], initial['delta'])
+        self.assertEqual(plan['authority']['owner']['operation_id'], 'combined-0248-0250')
+        self.assertEqual(self.apply(plan)['expected_sha'], 'c' * 40)
+        self.assertEqual(pause.load_state(self.runtime)['baseline'], self.baseline)
+
+    def test_combined_requires_preceding_completed_formula_receipt(self):
+        from packages.application import business_data_held_formula as held
+        self.install_complaints()
+        with self.assertRaisesRegex(RuntimeError, 'preceding deploy claim is absent'):
+            self.prepare()
+        self.fragment.write_bytes(self.before)
+        self.packaged.write_bytes(self.before)
+        self.deploy_complaints()
+        plan = self.prepare()
+        self.assertEqual(plan['delta']['preceding_formula_claim']['operation_id'], OP)
+        path = held.operation_file(self.runtime, plan['operation_id'])
+        proof = json.loads(path.read_bytes())
+        proof['operation_id'] = 'other-deploy'
+        proof['fingerprint'] = pause.fingerprint({k: v for k, v in proof.items() if k != 'fingerprint'})
+        barrier._atomic_write_private_json(path, proof)
+        with self.assertRaisesRegex(RuntimeError, 'claim copies differ'):
+            self.apply(plan)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_cli_review_and_explicit_apply(self):
+        from apps import business_data_formula_resume as cli
+        self.deploy_complaints()
+        private = self.root / 'reviewed-plan.json'
+        base = ['--runtime-dir', str(self.runtime), '--app-dir', str(self.app),
+                '--env-file', str(self.root / 'env'), '--expected-sha', self.preview_options['expected_sha'],
+                '--operation-id', self.preview_options['operation_id'],
+                '--window-id', self.pause_options['window_id']]
+        target = ['--target', formula.COMPLAINTS_TARGET]
+        preview_native, apply_native = formula.preview, formula.apply
+        def preview(runtime, **options):
+            options.update(unit_directory=self.units, proc_root=self.proc)
+            return preview_native(runtime, **options)
+        def apply(runtime, **options):
+            return apply_native(runtime, **options, proc_root=self.proc)
+        def run(*args):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc = cli.main(list(args))
+            return rc, json.loads(output.getvalue())
+        with patch.object(cli, 'SystemdClient', return_value=self.systemd), \
+                patch.object(cli, 'RuntimeScheduleClient', return_value=SimpleNamespace(_request=lambda path: self.activity())), \
+                patch.object(cli, '_read_env_file', return_value={}), patch.object(cli, '_build_web_auth_cookie', return_value=''), \
+                patch.object(formula, 'preview', side_effect=preview), patch.object(formula, 'apply', side_effect=apply):
+            rc, plan = run('preview', *base, *target)
+            self.assertEqual(rc, 0)
+            barrier._atomic_write_private_json(private, plan)
+            review = ['--reviewed-plan', str(private), '--expected-fingerprint', plan['fingerprint'],
+                      '--actor', 'test', '--reason', 'explicit target approved']
+            self.assertEqual(run('apply', *base, *review)[0], 1)
+            self.assertEqual(run('apply', *base, *target, *review)[0], 0)
+            self.assertEqual(run('apply', *base, *target, *review)[1]['delta'], plan['delta'])
+
+    def _check_claim_boundaries(self, target):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        def preview():
+            return formula.preview(self.runtime, target_kind=target, **self.preview_options)
+        def claim(op):
+            return premerge.claim(self.runtime, op, **ctx)
+        installed = deploy.load(self.runtime)
+        original = preview()
+        calls = list(self.systemd.calls)
+        op = 'next-premerge-release'
+        # Predecessor may have been installed by a v1 runner with only the
+        # singleton. Prove archiving that predecessor before it is replaced.
+        legacy = self.runtime / held.FILENAME
+        if legacy.exists():
+            archived = held.operation_file(self.runtime, installed['operation_id'])
+            archived.unlink()
+        with patch.object(deploy, '_save', side_effect=OSError('owner write failed')), self.assertRaises(OSError):
+            claim(op)
+        self.assertEqual(deploy.load(self.runtime), installed)
+        self.assertEqual(preview(), original)
+        with self.assertRaisesRegex(RuntimeError, 'unconsumed'):
+            claim('other-incomplete-claim')
+        # The owner marker can commit even if its audit/response is lost.
+        with patch.object(barrier, '_append_private_audit', side_effect=OSError('lost ack')), self.assertRaises(OSError):
+            claim(op)
+        prepared = deploy.load(self.runtime)
+        self.assertEqual(claim(op), prepared)
+        fingerprint = prepared['fingerprint']
+        with self.assertRaisesRegex(RuntimeError, 'proof changed'):
+            deploy.cancel_prepared(self.runtime, op, 'sha256:' + '0' * 64)
+        # Cancellation intent blocks start if its owner write failed.
+        with patch.object(deploy, '_save', side_effect=OSError('owner write failed')), self.assertRaises(OSError):
+            deploy.cancel_prepared(self.runtime, op, fingerprint)
+        with self.assertRaisesRegex(RuntimeError, 'cancellation must finish'):
+            deploy.start(self.runtime, op, 'e' * 40, formula_context=ctx)
+        with patch.object(barrier, '_append_private_audit', side_effect=OSError('lost ack')), self.assertRaises(OSError):
+            deploy.cancel_prepared(self.runtime, op, fingerprint)
+        cancelled = deploy.cancel_prepared(self.runtime, op, fingerprint)
+        self.assertEqual(cancelled, deploy.load(self.runtime))
+        self.assertEqual(cancelled['phase'], 'cancelled')
+        self.assertEqual(preview(), original)
+        registry = self.systemd.states['wb-core-registry-http.service']['properties']
+        with patch.dict(registry, MainPID='43'), self.assertRaisesRegex(RuntimeError, 'predecessor live proof differs'):
+            claim('foreign-registry-restart')
+        self.assertEqual(deploy.load(self.runtime), cancelled)
+        with self.assertRaisesRegex(RuntimeError, 'cancelled deploy operation cannot be restarted'):
+            claim(op)
+        fresh = claim('replacement-release')
+        with self.assertRaisesRegex(RuntimeError, 'proof changed'):
+            deploy.cancel_prepared(self.runtime, op, fingerprint)
+        self.assertEqual(deploy.load(self.runtime), fresh)
+        self.assertEqual(claim('replacement-release'), fresh)
+        with patch.object(barrier, '_append_private_audit', side_effect=OSError('lost ack')), self.assertRaises(OSError):
+            deploy.start(self.runtime, 'replacement-release', 'e' * 40, formula_context=ctx)
+        started = deploy.load(self.runtime)
+        self.assertEqual(started['phase'], 'mutation_started')
+        with self.assertRaisesRegex(RuntimeError, 'already started'):
+            deploy.start(self.runtime, 'replacement-release', 'e' * 40, formula_context=ctx)
+        self.assertEqual(deploy.load(self.runtime), started)
+        self.assertEqual(self.systemd.calls, calls)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_claim_faults_and_cancel_after_formula_release(self):
+        self._check_claim_boundaries(formula.FORMULA_TARGET)
+
+    def test_claim_faults_and_cancel_after_combined_release(self):
+        self.deploy_complaints()
+        self._check_claim_boundaries(formula.COMPLAINTS_TARGET)
+
+    def test_legacy_singleton_cancelled_before_upgrade(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        original = formula.preview(self.runtime, **self.preview_options)
+        # Layout written by the old premerge claim and installed v1 cancel.
+        prepared = premerge.claim(self.runtime, 'cancelled-before-upgrade', **ctx)
+        held.operation_file(self.runtime, prepared['operation_id']).unlink()
+        deploy._save(self.runtime, dict(prepared, phase='cancelled'))
+        self.assertEqual(formula.preview(self.runtime, **self.preview_options), original)
+        replacement = premerge.claim(self.runtime, 'new-release', **ctx)
+        self.assertEqual(replacement['phase'], 'prepared')
+        deploy.cancel_prepared(self.runtime, 'new-release', replacement['fingerprint'])
+        with self.assertRaisesRegex(RuntimeError, 'cancelled deploy operation cannot be restarted'):
+            premerge.claim(self.runtime, 'cancelled-before-upgrade', **ctx)
+        self.assertEqual(formula.preview(self.runtime, **self.preview_options), original)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def _complete_stand_deploy(self, owner, sha):
+        (self.app / '.wb-core-runtime-sha').write_text(sha + '\n')
+        (self.app / '.wb-core-deploy.json').write_text(json.dumps(dict(
+            schema_version='wb_core_deploy_metadata_v2', commit=sha, deployment_complete=True)))
+        deploy.finish(self.runtime, owner, sha, app_dir=self.app,
+                      registry_reader=lambda: dict(active_state='active', main_pid=42))
+
+    def test_new_window_after_cancel_uses_only_new_baseline(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        self.deploy_complaints()
+        prepared = premerge.claim(self.runtime, 'old-cancelled', **ctx)
+        deploy.cancel_prepared(self.runtime, 'old-cancelled', prepared['fingerprint'])
+        restored = self.apply(self.prepare())
+        new_window = 'new-independent-window'
+        pause.pause(self.runtime, **dict(self.pause_options, window_id=new_window))
+        baseline = pause.load_state(self.runtime)['baseline_fingerprint']
+        singleton = self.runtime / held.FILENAME
+        original = singleton.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'cancelled deploy operation cannot be restarted'):
+            premerge.claim(self.runtime, 'old-cancelled', **ctx)
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            premerge.claim(self.runtime, restored['operation_id'], **ctx)
+        fragment = self.units / DRAINED_UNIT
+        before = fragment.read_bytes()
+        fragment.write_bytes(before + b'# later foreign change\n')
+        with self.assertRaisesRegex(RuntimeError, 'unit configuration changed'):
+            premerge.claim(self.runtime, 'release-new-window', **ctx)
+        self.assertEqual(singleton.read_bytes(), original)
+        fragment.write_bytes(before)
+        fresh = premerge.claim(self.runtime, 'release-new-window', **ctx)
+        self.assertEqual((fresh['window_id'], fresh['baseline_fingerprint']), (new_window, baseline))
+        self.assertFalse(singleton.exists())
+        self.assertEqual(held.operation_file(self.runtime, 'old-cancelled').read_bytes(), original)
+        self.assertIsNone(held.read_claim(self.runtime, 'release-new-window'))
+        deploy.start(self.runtime, 'release-new-window', 'e' * 40, formula_context=ctx)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_new_window_after_lost_claim_keeps_unstarted_operation_in_old_window(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        plan = formula.preview(self.runtime, **self.preview_options)
+        with patch.object(deploy, '_save', side_effect=OSError('lost owner write')), self.assertRaises(OSError):
+            premerge.claim(self.runtime, 'old-staged-operation', **ctx)
+        self.apply(plan)
+        pause.pause(self.runtime, **dict(self.pause_options, window_id='new-independent-window'))
+        with self.assertRaisesRegex(RuntimeError, 'different window'):
+            premerge.claim(self.runtime, 'old-staged-operation', **ctx)
+        with self.assertRaisesRegex(RuntimeError, 'terminal deploy'):
+            premerge.claim(self.runtime, plan['operation_id'], **ctx)
+        fresh = premerge.claim(self.runtime, 'release-new-window', **ctx)
+        self.assertEqual(fresh['window_id'], 'new-independent-window')
+        self.assertEqual(held.read_claim(self.runtime, 'old-staged-operation')['plan'], plan)
+        self.assertIsNone(held.read_claim(self.runtime, fresh['operation_id']))
+
+    def test_new_window_after_completed_formula_can_claim_after_next_deploy(self):
+        from ci import held_formula_deploy_claim as premerge
+        from packages.application import business_data_held_formula as held
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        old, next_release = 'payment-0252', 'combined-release'
+        premerge.claim(self.runtime, old, **ctx)
+        deploy.start(self.runtime, old, 'b' * 40, formula_context=ctx)
+        self._complete_stand_deploy(old, 'b' * 40)
+        self.preview_options.update(operation_id=old, expected_sha='b' * 40)
+        first = formula.preview(self.runtime, **self.preview_options)
+        self.apply(first)
+        second_window = 'new-independent-window'
+        pause.pause(self.runtime, **dict(self.pause_options, window_id=second_window))
+        # Simulate a lost owner write after retiring the first window's
+        # singleton. Re-reading the old completed receipt remains possible.
+        with patch.object(deploy, '_save', side_effect=OSError('lost owner write')), self.assertRaises(OSError):
+            premerge.claim(self.runtime, next_release, **ctx)
+        self.assertEqual(deploy.load(self.runtime)['operation_id'], old)
+        self.assertEqual(self.apply(first)['window_id'], first['window_id'])
+        self.assertFalse((self.runtime / held.FILENAME).exists())
+        premerge.claim(self.runtime, next_release, **ctx)
+        deploy.start(self.runtime, next_release, 'c' * 40, formula_context=ctx)
+        self.install_complaints()
+        self._complete_stand_deploy(next_release, 'c' * 40)
+        self.preview_options.update(operation_id=next_release, expected_sha='c' * 40, window_id=second_window)
+        plan = self.prepare()
+        self.assertIsNone(plan['delta']['preceding_formula_claim'])
+        later = premerge.claim(self.runtime, 'next-post-combined', **ctx)
+        self.assertEqual(later['window_id'], second_window)
+        self.assertEqual(held.read_claim(self.runtime, later['operation_id'])['plan'], plan)
+        self.assertEqual(premerge.claim(self.runtime, 'next-post-combined', **ctx), later)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_future_premerge_and_presync_claim_keep_both_deltas_held(self):
+        from ci import held_formula_deploy_claim as premerge
+        ctx = dict(app_dir=self.app, unit_directory=self.units, **self.options)
+        self.deploy_complaints()
+        owner = premerge.claim(self.runtime, 'next-deploy', **ctx)
+        self.assertEqual(premerge.claim(self.runtime, 'next-deploy', **ctx), owner)
+        self.assertEqual(deploy.claim(self.runtime, 'next-deploy',
+            quiet_reader=lambda: pause.readback(self.runtime, **self.options), formula_context=ctx), owner)
+        self.props['NeedDaemonReload'] = 'yes'
+        with self.assertRaisesRegex(RuntimeError, 'loaded dependencies'):
+            deploy.start(self.runtime, 'next-deploy', 'e' * 40, formula_context=ctx)
+        self.assertEqual(deploy.load(self.runtime), owner)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
+
+    def test_foreign_config_and_dropins_refuse_before_any_timer(self):
+        self.deploy_complaints()
+        plan = self.prepare()
+        other = self.units / DRAINED_UNIT
+        extra = self.units / 'foreign.conf'
+        extra.write_text('[Service]\nEnvironment=X=1\n')
+        calls = list(self.systemd.calls)
+        for path in (self.fragment, self.packaged, other):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b'# unexpected\n')
+                with self.assertRaises(RuntimeError):
+                    self.apply(plan)
+                path.write_bytes(saved)
+        for key, value in dict(DropInPaths=str(extra), After='wb-core-registry-http.service network.target',
+                               Wants='network.target surprise.service', NeedDaemonReload='yes',
+                               ExecStart=self.props['ExecStart'].replace('--runtime-dir', '--another-dir')).items():
+            with self.subTest(property=key), patch.dict(self.props, {key: value}), self.assertRaises(RuntimeError):
+                self.apply(plan)
+        with patch.dict(self.props, After=self.props['After'] + ' foreign.service'), self.assertRaisesRegex(
+                RuntimeError, 'historical loaded ordering'):
+            self.prepare()
+        self.assertEqual(self.systemd.calls, calls)
+        self.assertFalse((self.runtime / formula.DIRECTORY).exists())
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
 
 
 if __name__ == '__main__':

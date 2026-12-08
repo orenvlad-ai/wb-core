@@ -122,8 +122,13 @@ class ProjectionTests(unittest.TestCase):
                     owner.submit_selected(payload)
                 thread.assert_not_called()
             self.assertEqual(owner.submit_jobs.path.read_bytes(),bad)
-            with self.assertRaisesRegex(ValueError,'inventory_invalid'):
-                journal.journal(self.primary(runtime),allowed_domains={'feedback_complaint'},feedback_scope=self.scope(runtime))
+            db = self.primary(runtime)
+            listing = journal.journal(db,allowed_domains={'feedback_complaint'},feedback_scope=self.scope(runtime))
+            self.assertEqual((listing['status'], listing['items'], listing['unavailable_domains']),
+                             ('partial', [], ['feedback_complaint']))
+            with self.assertRaises(journal.HistoryUnavailable):
+                journal.read_acceptance(db,'feedback-complaint:exact',allowed_domains={'feedback_complaint'},
+                                        feedback_scope=self.scope(runtime))
 
 
     def test_native_complaint_atomic_request_manifest_repeat_conflict_busy_and_scope(self):

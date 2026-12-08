@@ -43,7 +43,7 @@ LEGACY_QUERY='стекло iphone 16 pro max без салфетки'
 
 
 @contextmanager
-def running_integration_fixture(port=0):
+def running_integration_fixture(port=0, *, allow_child_tick=lambda: True):
     with Sandbox() as box:
         # Approved baseline grants a return for a phrase already in minus.
         row=dict(advert_id=11,nm_id=101,query='OLD',decision='allow',observed_state='excluded',provenance={'synthetic':True})
@@ -118,7 +118,7 @@ def running_integration_fixture(port=0):
                     while not stop.is_set():
                         try:
                             if parent.pending_batches():parent.tick()
-                            if child.pending_jobs():child.tick()
+                            if child.pending_jobs() and allow_child_tick():child.tick()
                         except Exception as exc:
                             errors.append(repr(exc))
                         stop.wait(0.3)

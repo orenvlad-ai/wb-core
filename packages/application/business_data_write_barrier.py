@@ -654,7 +654,7 @@ def release_formula_target_barrier(
         state.update(phase='released', active=False, released_at=released_at, released_by=normalized_actor,
             release_reason=normalized_reason, restore=dict(status='restored',
                 exact_target_state_restored=True, exact_prior_state_restored=False,
-                operation_id=operation_id, target_kind='canonical_formula_epoch',
+                operation_id=operation_id, target_kind=plan.get('target_kind', formula.FORMULA_TARGET),
                 target_fingerprint=plan['fingerprint'], readback_fingerprint=_fingerprint(receipt)))
         state['state_fingerprint'] = _fingerprint({k: v for k, v in state.items() if k != 'state_fingerprint'})
         _atomic_write_private_json(_state_path(runtime), state)

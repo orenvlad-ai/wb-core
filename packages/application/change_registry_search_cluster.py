@@ -8,10 +8,43 @@ import hashlib
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
+from functools import lru_cache
 
 DOMAIN_TABLE = 'change_registry_search_cluster_queries'
 EVIDENCE_TABLE = 'change_registry_search_cluster_readbacks'
+PAYLOAD_TABLE = 'change_registry_search_cluster_payloads'
+CHUNKS_TABLE = 'change_registry_search_cluster_payload_chunks'
+EVIDENCE_CHUNK_BYTES = 32768
+
+
+@lru_cache(maxsize=1)
+def _canonical_tracked_payload_objects():
+    from packages.application.change_registry import ensure_change_registry_schema
+    from packages.application import dependency_proof as proof
+    with closing(sqlite3.connect(':memory:')) as template:
+        ensure_change_registry_schema(template)
+        rows = set(template.execute(
+            "SELECT type,name,sql FROM sqlite_schema WHERE tbl_name IN (?,?) AND sql IS NOT NULL",
+            (PAYLOAD_TABLE, CHUNKS_TABLE)))
+    for table in (PAYLOAD_TABLE, CHUNKS_TABLE):
+        rows.add(('revision', table, ''))
+        rows.update(('trigger', *proof._trigger(table, event)) for event in ('INSERT', 'UPDATE', 'DELETE'))
+    return frozenset(rows)
+
+
+def verify_tracked_payload_pair(conn):
+    from packages.application.dependency_proof import REVISIONS
+    from packages.contracts.search_cluster_cleaner import CleanerError
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (REVISIONS,)).fetchone():
+        return
+    rows = {tuple(row) for row in conn.execute(
+        f'SELECT type,name,sql FROM sqlite_schema WHERE tbl_name IN (?1,?2) AND sql IS NOT NULL '
+        f"UNION ALL SELECT 'revision',table_name,'' FROM {REVISIONS} WHERE table_name IN (?1,?2)",
+        (PAYLOAD_TABLE, CHUNKS_TABLE))}
+    if rows and rows != _canonical_tracked_payload_objects():
+        raise CleanerError('migration_dependency_schema', 'Не подтверждены обе таблицы доказательств и их ревизии', 409)
 
 
 def needs_schema_migration(conn) -> bool:
@@ -116,9 +149,92 @@ def migrate_search_cluster_schema(conn, schema_sql, *, upgrade_bidirectional=Fal
           evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),evidence_digest TEXT NOT NULL,
           UNIQUE(change_item_id,observed_at,evidence_digest));
     """)
-    for table in (DOMAIN_TABLE,EVIDENCE_TABLE):
+    payload_schema = f"""
+        CREATE TABLE IF NOT EXISTS {PAYLOAD_TABLE}(
+          evidence_digest TEXT PRIMARY KEY, byte_count INTEGER NOT NULL,
+          chunk_count INTEGER NOT NULL, content_sha256 TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS {CHUNKS_TABLE}(
+          evidence_digest TEXT NOT NULL, chunk_no INTEGER NOT NULL,
+          payload BLOB NOT NULL, content_sha256 TEXT NOT NULL,
+          PRIMARY KEY(evidence_digest,chunk_no));
+    """
+    from packages.application.dependency_proof import REVISIONS
+    immutable = (DOMAIN_TABLE, EVIDENCE_TABLE)
+    # A legacy tracked receiver keeps its inline proofs until the explicit
+    # cleaner transfer installs both payload tables and revision triggers in
+    # one commit. Ordinary HTTP schema setup must preserve complete coverage.
+    tracked = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (REVISIONS,)).fetchone()
+    if not tracked:
+        conn.executescript(payload_schema)
+        immutable += (PAYLOAD_TABLE, CHUNKS_TABLE)
+    for table in immutable:
         for op in ('UPDATE','DELETE'):
             conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT,'immutable cluster evidence'); END")
+
+
+def missing_evidence_chunks(conn, evidence_digest, raw):
+    """Verify the staged rows before inserting anything in the owner's transaction."""
+    missing = {}
+    for start in range(0, len(raw), EVIDENCE_CHUNK_BYTES):
+        index = start // EVIDENCE_CHUNK_BYTES
+        chunk = raw[start:start + EVIDENCE_CHUNK_BYTES]
+        missing[index] = (evidence_digest, index, chunk, hashlib.sha256(chunk).hexdigest())
+    for index, payload, checksum in conn.execute(
+        f'SELECT chunk_no,payload,content_sha256 FROM {CHUNKS_TABLE} WHERE evidence_digest=?', (evidence_digest,)
+    ):
+        expected = missing.pop(index, None)
+        if expected is None or (payload, checksum) != expected[2:]:
+            raise ValueError('conflicting staged cleaner evidence chunk')
+    return missing.values()
+
+
+def evidence_reference(conn, evidence, evidence_digest):
+    """Store an immutable proof once; old inline evidence remains readable."""
+    from packages.application.change_registry import canonical_json
+    # A legacy owner (including an old schema before shadow import) keeps the
+    # exact inline contract. No schema creation occurs in a business write.
+    normalized=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleaner_audit_normalized_evidence'").fetchone()
+    ready=all(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone() for table in (PAYLOAD_TABLE,CHUNKS_TABLE))
+    if not normalized or not ready:return canonical_json(evidence)
+    reference=canonical_json({'cleaner_evidence_ref':evidence_digest,'version':1})
+    if conn.execute(f'SELECT 1 FROM {PAYLOAD_TABLE} WHERE evidence_digest=?',(evidence_digest,)).fetchone():
+        return reference
+    raw=canonical_json(evidence).encode('utf-8')
+    missing = missing_evidence_chunks(conn, evidence_digest, raw)
+    conn.executemany(f'INSERT INTO {CHUNKS_TABLE} VALUES(?,?,?,?)', missing)
+    count = (len(raw) + EVIDENCE_CHUNK_BYTES - 1) // EVIDENCE_CHUNK_BYTES
+    conn.execute(f'INSERT INTO {PAYLOAD_TABLE} VALUES(?,?,?,?)',
+                 (evidence_digest,len(raw),count,hashlib.sha256(raw).hexdigest()))
+    return reference
+
+
+def resolve_evidence(conn, encoded, evidence_digest):
+    from packages.application.change_registry import canonical_digest
+    value=json.loads(encoded)
+    if set(value)=={'cleaner_evidence_ref','version'}:
+        if value['version']!=1 or value['cleaner_evidence_ref']!=evidence_digest:
+            raise ValueError('invalid cleaner evidence reference')
+        metadata=conn.execute(f'SELECT * FROM {PAYLOAD_TABLE} WHERE evidence_digest=?',(evidence_digest,)).fetchone()
+        rows=list(conn.execute(f'SELECT chunk_no,payload,content_sha256 FROM {CHUNKS_TABLE} WHERE evidence_digest=? ORDER BY chunk_no',(evidence_digest,)))
+        if not metadata or len(rows)!=metadata['chunk_count'] or any(r['chunk_no']!=i or hashlib.sha256(r['payload']).hexdigest()!=r['content_sha256'] for i,r in enumerate(rows)):
+            raise ValueError('incomplete cleaner evidence payload')
+        raw=b''.join(r['payload'] for r in rows)
+        if len(raw)!=metadata['byte_count'] or hashlib.sha256(raw).hexdigest()!=metadata['content_sha256']:
+            raise ValueError('cleaner evidence payload checksum mismatch')
+        value=json.loads(raw)
+    if canonical_digest(value)!=evidence_digest:raise ValueError('cleaner evidence fingerprint mismatch')
+    return value
+
+
+def read_operation_evidence(conn, operation_id):
+    """Stable full evidence read API for both inline history and normalized rows."""
+    rows=conn.execute(f"SELECT r.* FROM {EVIDENCE_TABLE} r JOIN change_registry_items i USING(change_item_id) WHERE i.operation_id=? ORDER BY r.observed_at,r.evidence_id",(operation_id,))
+    cache={};result=[]
+    for row in rows:
+        key=(row['evidence_digest'],row['evidence_json'])
+        if key not in cache:cache[key]=resolve_evidence(conn,row['evidence_json'],row['evidence_digest'])
+        result.append(dict(row,evidence=cache[key]))
+    return result
 
 
 def _table_needs_bidirectional(conn,table):
@@ -191,6 +307,7 @@ def confirm_in_transaction(conn, *, operation_id, present_queries, observed_at, 
     from packages.application.change_registry import canonical_digest, canonical_json, MAPPING_VERSION
     if not conn.in_transaction: raise RuntimeError('atomic caller transaction required')
     now=_time(observed_at);evidence_digest=canonical_digest(evidence);result={}
+    encoded_evidence=evidence_reference(conn,evidence,evidence_digest)
     for item in conn.execute('SELECT * FROM change_registry_items WHERE operation_id=? AND target_kind=\'search_cluster\'',(operation_id,)).fetchall():
         domain=conn.execute(f'SELECT query FROM {DOMAIN_TABLE} WHERE seller_id=? AND account_scope=? AND advert_id=? AND nm_id=? AND query_hash=?',
             (item['seller_id'],item['account_scope'],item['advert_id'],item['nm_id'],item['query_hash'])).fetchone()
@@ -210,7 +327,7 @@ def confirm_in_transaction(conn, *, operation_id, present_queries, observed_at, 
         eid=_id('crcb_',item['change_item_id'],now,evidence_digest)
         if not conn.execute(f'SELECT 1 FROM {EVIDENCE_TABLE} WHERE evidence_id=?',(eid,)).fetchone():
             _insert(conn,EVIDENCE_TABLE,dict(evidence_id=eid,change_item_id=item['change_item_id'],fact_id=fact,
-                observed_at=now,evidence_json=canonical_json(evidence),evidence_digest=evidence_digest))
+                observed_at=now,evidence_json=encoded_evidence,evidence_digest=evidence_digest))
         result[item['query_hash']]=fact
     return result
 
@@ -220,6 +337,7 @@ def reject_in_transaction(conn, *, operation_id, observed_at, evidence):
     from packages.application.change_registry import canonical_digest, canonical_json
     if not conn.in_transaction: raise RuntimeError('atomic caller transaction required')
     now=_time(observed_at);evidence_digest=canonical_digest(evidence)
+    encoded_evidence=evidence_reference(conn,evidence,evidence_digest)
     for item in conn.execute("SELECT * FROM change_registry_items WHERE operation_id=? AND target_kind='search_cluster'",(operation_id,)).fetchall():
         attempt=_id('crca_',item['change_item_id'])
         existing=conn.execute('SELECT state FROM change_registry_attempt_events WHERE attempt_id=? AND sequence_no=3',(attempt,)).fetchone()
@@ -231,4 +349,4 @@ def reject_in_transaction(conn, *, operation_id, observed_at, evidence):
         eid=_id('crcb_',item['change_item_id'],now,evidence_digest)
         if not conn.execute(f'SELECT 1 FROM {EVIDENCE_TABLE} WHERE evidence_id=?',(eid,)).fetchone():
             _insert(conn,EVIDENCE_TABLE,dict(evidence_id=eid,change_item_id=item['change_item_id'],fact_id=None,
-                observed_at=now,evidence_json=canonical_json(evidence),evidence_digest=evidence_digest))
+                observed_at=now,evidence_json=encoded_evidence,evidence_digest=evidence_digest))

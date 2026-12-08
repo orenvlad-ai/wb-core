@@ -239,8 +239,9 @@ class Tests(unittest.TestCase):
         due = lambda: SheetVitrinaV1LivePlanBlock.list_due_closed_day_retries(live)
         calls = []
         def refresh(**kw): calls.append(kw); return {'snapshot_id': 'fixture', 'refreshed_at': OBS}
+        (self.runtime.parent / 'scheduler').mkdir()
         harness = NS(now_factory=live.now_factory, sheet_plan_block=NS(list_due_closed_day_retries=due, list_due_current_capture_retries=lambda **kw: []),
-            _sheet_cycle_lock=nullcontext(), _run_sheet_refresh=refresh, runtime=NS(list_temporal_source_closure_states=lambda **kw: []),
+            _sheet_cycle_lock=nullcontext(), _run_sheet_refresh=refresh, runtime=NS(runtime_dir=self.runtime.parent / "scheduler", list_temporal_source_closure_states=lambda **kw: []),
             build_sheet_server_context=lambda: {}, build_sheet_manual_context=lambda: {})
         result = RegistryUploadHttpEntrypoint.run_sheet_temporal_closure_retry_cycle(harness)
         self.assertEqual(result['scheduled_dates'], ['2026-09-12']); self.assertEqual([c['as_of_date'] for c in calls], ['2026-09-12'])

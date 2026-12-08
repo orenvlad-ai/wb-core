@@ -561,6 +561,13 @@ class SkuInventoryBalanceBlock:
             "operator_scope": user_key,
         }
 
+    def get_domain_settings(self, *, user_key: str) -> dict[str, Any]:
+        """Calculation inputs never require a personal-store session or view."""
+        from packages.application.personal_ui_store import domain_record
+        record = domain_record(self.runtime, user_key, CONFIG_KEY)
+        config = dict(record.get("config") or {}) if record.get("status") == "ok" else {}
+        return {"calculation": _sanitize_calculation_settings(config.get("calculation"))}
+
     def save_settings(self, payload: Mapping[str, Any], *, user_key: str, actor: str = '') -> dict[str, Any]:
         calculation = _sanitize_calculation_settings(payload.get("calculation"))
         table = _sanitize_table_preferences(payload.get("table"))
@@ -610,11 +617,10 @@ class SkuInventoryBalanceBlock:
             payload.get("idempotency_key"),
             "idempotency_key",
         )
-        settings_payload = self.get_settings(user_key=user_key)
         settings = _sanitize_calculation_settings(
             payload.get("calculation")
             if isinstance(payload.get("calculation"), Mapping)
-            else settings_payload.get("calculation")
+            else self.get_domain_settings(user_key=user_key).get("calculation")
         )
         request_payload = {"calculation": settings}
         request_json = _json(request_payload)
@@ -1052,11 +1058,10 @@ class SkuInventoryBalanceBlock:
         normalized_operation_id = (
             _operation_token(operation_id, "operation_id") if operation_id else None
         )
-        settings_payload = self.get_settings(user_key=user_key)
         settings = _sanitize_calculation_settings(
             payload.get("calculation")
             if isinstance(payload.get("calculation"), Mapping)
-            else settings_payload.get("calculation")
+            else self.get_domain_settings(user_key=user_key).get("calculation")
         )
         source = self.sku_management_block.build_inventory_balance_evidence(
             user_key=user_key,

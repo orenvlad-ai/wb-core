@@ -33,6 +33,7 @@ from packages.application.change_registry import (
     OBSERVER_JOB_EVENTS_TABLE,
     OBSERVER_JOBS_TABLE,
     OBSERVER_LEASES_TABLE,
+    ChangeRegistryNotFound,
     ChangeRegistryRepository,
     canonical_digest,
     canonical_json,
@@ -1637,8 +1638,17 @@ class ChangeRegistryReadSurface:
                     (subject_id, self.seller_id, self.account_scope),
                 ).fetchone()
             return row is not None
+        if subject_kind == "fact" and subject_id:
+            try:
+                repository = ChangeRegistryRepository(self.runtime_dir)
+                with repository._subject_reader("fact", subject_id) as (conn, _):
+                    row = conn.execute(
+                        f"SELECT seller_id,account_scope FROM {FACTS_TABLE} WHERE fact_id=?", (subject_id,)
+                    ).fetchone()
+                return row is not None and tuple(row) == (self.seller_id, self.account_scope)
+            except ChangeRegistryNotFound:
+                return False
         table_and_id = {
-            "fact": (FACTS_TABLE, "fact_id"),
             "checkpoint": (CHECKPOINTS_TABLE, "checkpoint_id"),
             "identity_incident": (IDENTITY_INCIDENTS_TABLE, "incident_id"),
         }.get(subject_kind)

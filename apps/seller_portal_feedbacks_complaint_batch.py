@@ -143,33 +143,26 @@ def run_batch(
             else storage_state_path
         )
         validate_storage_state_path_for_runtime(storage_state_path, runtime_dir)
-        with seller_portal_automation_lock(
+        return _run_batch_locked(
+            date_from=date_from,
+            date_to=date_to,
+            stars=stars,
+            is_answered=is_answered,
             runtime_dir=runtime_dir,
-            owner=CONTRACT_NAME,
-            purpose="complaint_batch" if not dry_run else "complaint_batch_dry_run",
-            run_id=run_id,
-            expected_max_seconds=max(600, max_runs_per_day * max(1, int(timeout_ms / 1000) + 120)),
-        ) as lock:
-            return _run_batch_locked(
-                date_from=date_from,
-                date_to=date_to,
-                stars=stars,
-                is_answered=is_answered,
-                runtime_dir=runtime_dir,
-                storage_state_path=storage_state_path,
-                wb_bot_python=wb_bot_python,
-                output_root=output_root,
-                start_url=start_url,
-                max_api_rows=max_api_rows,
-                max_submit=max_submit,
-                max_runs_per_day=max_runs_per_day,
-                timeout_ms=timeout_ms,
-                headless=headless,
-                dry_run=dry_run,
-                submit_confirmation=submit_confirmation,
-                write_artifacts=write_artifacts,
-                automation_lock=lock.public_payload(),
-            )
+            storage_state_path=storage_state_path,
+            wb_bot_python=wb_bot_python,
+            output_root=output_root,
+            start_url=start_url,
+            max_api_rows=max_api_rows,
+            max_submit=max_submit,
+            max_runs_per_day=max_runs_per_day,
+            timeout_ms=timeout_ms,
+            headless=headless,
+            dry_run=dry_run,
+            submit_confirmation=submit_confirmation,
+            write_artifacts=write_artifacts,
+            automation_lock={},
+        )
     except SellerPortalAutomationBusy as exc:
         return _batch_preflight_error_report(date_from, date_to, stars, is_answered, run_id, "automation_lock", busy_response_payload(exc.lock_payload), output_root, write_artifacts)
     except SellerPortalStorageStatePolicyError as exc:

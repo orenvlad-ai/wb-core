@@ -1,7 +1,7 @@
 [Unit]
 Description=WB Core Feedbacks Auto Complaints Due Tick
-After=network.target wb-core-registry-http.service
-Wants=network.target wb-core-registry-http.service
+After=network.target
+Wants=network.target
 
 [Service]
 Type=oneshot

@@ -34,6 +34,271 @@ def dismiss_acceptance(page):
     expect(popup).to_be_hidden()
 
 
+def profile_loading_browser(browser, fixture):
+    page = browser.new_page()
+    browser_login(page, fixture)
+    held_summary, older_profile, writes = [], [], []
+    page.on('request', lambda request: writes.append(request.url)
+            if request.method == 'POST' and PREFIX in request.url else None)
+    page.route('**' + PREFIX + '/summary', lambda route: held_summary.append(route))
+    page.route('**' + PREFIX + '/profiles/101', lambda route: older_profile.append(route))
+    page.reload(wait_until='domcontentloaded')
+    page.locator('[data-kc-profiles-open]').click()
+    form = page.locator('[data-kc-profile-form]')
+    models = form.locator('[data-kc-profile-models]')
+    source = form.locator('[data-kc-profile-source]')
+
+    def open_profile(nm):
+        page.locator('[data-kc-profile-number]').fill(nm)
+        page.locator('[data-kc-profile-find] button').click()
+
+    with page.expect_response(lambda response: response.url.endswith('/profiles/102')):
+        open_profile('102')
+    expect(form).to_be_hidden()
+    with page.expect_request(lambda request: request.url.endswith('/profiles/101')):
+        open_profile('101')
+    with page.expect_response(lambda response: response.url.endswith('/profiles/102')):
+        open_profile('102')
+    assert len(held_summary) == 1
+    response = held_summary[0].fetch()
+    catalog = response.json()['models']
+    assert response.status == 200 and '17 pro' in catalog
+    held_summary[0].fulfill(response=response)
+    expect(form).to_be_visible()
+    expect(form.locator('[data-kc-profile-save]')).to_be_enabled()
+    assert models.locator('option').evaluate_all('(options) => options.map(o => o.value)') == catalog
+    models.select_option(['17 pro'])
+    source.fill('Черновик совместимости')
+    with page.expect_response(lambda response: response.url.endswith('/profiles/101')):
+        older_profile[0].continue_()
+    with page.expect_response(lambda response: response.url.endswith('/profiles/102')):
+        open_profile('102')
+    expect(form).to_have_attribute('aria-busy', 'false')
+    expect(form.locator('[data-kc-profile-title]')).to_have_text('Товар WB 102')
+    expect(models).to_have_values(['17 pro'])
+    expect(source).to_have_value('Черновик совместимости')
+
+    page.unroute('**' + PREFIX + '/summary')
+    page.route('**' + PREFIX + '/summary', lambda route: route.fulfill(status=503, json={}))
+    page.reload(wait_until='domcontentloaded')
+    expect(page.locator('[data-kc-page="profiles"]')).to_be_visible()
+    with page.expect_response(lambda response: response.url.endswith('/summary') and response.status == 503):
+        open_profile('102')
+    expect(form).to_have_attribute('aria-busy', 'false')
+    expect(page.locator('[data-kc-message]')).to_contain_text('Не удалось')
+    expect(form).to_be_hidden()
+    page.unroute('**' + PREFIX + '/summary')
+    open_profile('102')
+    expect(form).to_be_visible()
+    expect(form.locator('[data-kc-profile-save]')).to_be_enabled()
+    expect(page.locator('[data-kc-message]')).not_to_contain_text('Не удалось')
+    assert models.locator('option').evaluate_all('(options) => options.map(o => o.value)') == catalog
+    assert writes == []
+    page.unroute_all(behavior='wait')
+    page.close()
+
+
+def profile_command_browser(browser, fixture):
+    from apps.search_cluster_cleaner_web_fixture import PROFILE
+
+    def seed_version(request_id):
+        revision = fixture.request('/profiles/101')[1]['revision']
+        status, _, _ = fixture.request('/profiles/101/versions', dict(
+            request_id=request_id, expected_revision=revision, profile=dict(PROFILE, source=request_id)))
+        assert status == 202
+        return fixture.request('/profiles/101')[1]
+
+    seed_version('fixture-profile-draft')
+    page = browser.new_page()
+    browser_login(page, fixture)
+    page.locator('[data-kc-profiles-open]').click()
+    form = page.locator('[data-kc-profile-form]')
+    save = form.locator('[data-kc-profile-save]')
+    source = form.locator('[data-kc-profile-source]')
+    models = form.locator('[data-kc-profile-models]')
+    activate = form.get_by_role('button', name='Активировать версию').first
+    popup = page.get_by_role('dialog', name='Принято', exact=True)
+    pending, lookups, posts = [], [], []
+    page.on('request', lambda request: posts.append(request.url)
+            if request.method == 'POST' and PREFIX in request.url else None)
+    page.route('**/keyword-cleaner/profiles/101/*', lambda route: pending.append(route))
+
+    def open_profile(nm):
+        page.locator('[data-kc-profile-number]').fill(nm)
+        page.locator('[data-kc-profile-find] button').click()
+        expect(form.locator('[data-kc-profile-title]')).to_have_text('Товар WB ' + nm)
+        expect(form).to_have_attribute('aria-busy', 'false')
+
+    def confirm(request_id):
+        expect(popup.locator('[data-ff-operation-receipt]')).to_have_attribute(
+            'data-ff-operation-receipt', 'cleaner-request:' + request_id)
+        dismiss_acceptance(page)
+        expect(save).to_be_enabled()
+        expect(form).to_have_attribute('aria-busy', 'false')
+
+    # A successful save belongs to the first opening of 101. A newly edited
+    # 101 after a visit to 102 has its own draft even though the SKU matches.
+    open_profile('101')
+    source.fill('Сохранённый черновик 101')
+    with page.expect_request(lambda request: request.url.endswith('/101/versions')):
+        save.click()
+    open_profile('102')
+    open_profile('101')
+    models.select_option(['17 pro'])
+    source.fill('Новый ввод по 101')
+    route = pending.pop()
+    response = route.fetch()
+    assert response.status == 202
+    route.fulfill(response=response)
+    confirm(route.request.post_data_json['request_id'])
+    expect(source).to_have_value('Новый ввод по 101')
+    expect(models).to_have_values(['17 pro'])
+    assert fixture.request('/profiles/101')[1]['versions'][0]['source'] == 'Сохранённый черновик 101'
+
+    # A transport success with another ID cannot confirm activation. Only
+    # readback of the original command can display its receipt.
+    page.route('**/keyword-cleaner/requests/*', lambda route: lookups.append(route))
+    open_profile('102')
+    open_profile('101')
+    with page.expect_request(lambda request: request.url.endswith('/101/activate')):
+        activate.click()
+    open_profile('102')
+    source.fill('Черновик по 102')
+    route = pending.pop()
+    request_id = route.request.post_data_json['request_id']
+    response = route.fetch()
+    assert response.status == 202
+    payload = response.json()
+    payload['acceptance']['operation_id'] = 'cleaner-request:other-operation'
+    with page.expect_request(lambda request: request.url.endswith('/requests/' + request_id)):
+        route.fulfill(status=202, json=payload)
+    expect(popup).to_be_hidden()
+    assert len(lookups) == 1
+    lookups.pop().continue_()
+    confirm(request_id)
+    expect(form.locator('[data-kc-profile-title]')).to_have_text('Товар WB 102')
+    expect(source).to_have_value('Черновик по 102')
+    assert fixture.request('/profiles/101')[1]['active_version'] == route.request.post_data_json['version']
+
+    # A real revision conflict must leave the unsaved form intact.
+    open_profile('101')
+    peer = seed_version('fixture-profile-conflict')
+    models.select_option(['17 pro'])
+    form.locator('[data-kc-profile-kind]').select_option('matte')
+    form.locator('[data-kc-profile-frame]').select_option('none')
+    form.locator('[data-kc-profile-date]').fill('2026-10-19')
+    source.fill('Сохранить ввод при отказе')
+    with page.expect_request(lambda request: request.url.endswith('/101/versions')):
+        save.click()
+    route = pending.pop()
+    response = route.fetch()
+    assert response.status == 409 and route.request.post_data_json['expected_revision'] < peer['revision']
+    page.route('**/keyword-cleaner/profiles/101', lambda route: route.fulfill(status=503, json={}))
+    route.fulfill(response=response)
+    message = page.locator('[data-kc-message]')
+    expect(message).to_contain_text('Не удалось обновить версии товара 101')
+    expect(save).to_be_disabled()
+    expect(source).to_have_value('Сохранить ввод при отказе')
+    form.evaluate('(form) => form.requestSubmit()')
+    page.unroute('**/keyword-cleaner/profiles/101')
+    open_profile('101')
+    versions = form.locator('[data-kc-profile-versions]')
+    expect(versions).to_contain_text('fixture-profile-conflict')
+    expect(message).to_contain_text('Список версий товара 101 обновлён')
+    expect(save).to_be_enabled()
+    expect(popup).to_be_hidden()
+    expect(source).to_have_value('Сохранить ввод при отказе')
+    assert len(posts) == 3
+
+    # The latest summary revokes edit access before the slower reviews GET.
+    def read_only_summary(route):
+        payload = route.fetch().json()
+        payload['configuration']['can_edit'] = False
+        route.fulfill(json=payload)
+
+    reviews = []
+    page.route('**/keyword-cleaner/summary', read_only_summary)
+    page.route('**/keyword-cleaner/reviews*', lambda route: reviews.append(route))
+    with page.expect_request(lambda request: '/keyword-cleaner/reviews' in request.url):
+        page.locator('[data-kc-refresh]').click()
+    expect(save).to_be_disabled()
+    expect(activate).to_be_disabled()
+    form.evaluate('(form) => form.requestSubmit()')
+    activate.evaluate("(button) => button.dispatchEvent(new MouseEvent('click', {bubbles:true}))")
+    expect(popup).to_be_hidden()
+    expect(source).to_have_value('Сохранить ввод при отказе')
+    reviews.pop().continue_()
+    expect(page.locator('[data-kc-alerts]')).to_contain_text('только назначенному владельцу')
+    page.unroute('**/keyword-cleaner/reviews*')
+    page.unroute('**/keyword-cleaner/summary')
+    page.locator('[data-kc-refresh]').click()
+    expect(save).to_be_enabled()
+    expect(activate).to_be_enabled()
+    expect(source).to_have_value('Сохранить ввод при отказе')
+    assert len(posts) == 3 and not pending
+
+    # The next explicit save appends our draft to the head the operator saw.
+    with page.expect_request(lambda request: request.url.endswith('/101/versions')):
+        save.click()
+    route = pending.pop()
+    body = route.request.post_data_json
+    assert body['expected_revision'] == peer['revision']
+    assert body['profile'] == dict(category='phone_screen_glass', models=['17 pro'], kind='matte',
+        frame='none', source='Сохранить ввод при отказе', verified_at='2026-10-19T00:00:00Z')
+    response = route.fetch()
+    assert response.status == 202
+    route.fulfill(response=response)
+    confirm(body['request_id'])
+    saved = fixture.request('/profiles/101')[1]
+    assert saved['versions'][0]['source'] == body['profile']['source']
+    assert saved['versions'][1:] == peer['versions'] and saved['active_version'] == peer['active_version']
+
+    # A competing draft must not change the explicit activation target.
+    intended_version = 2
+    version_row = versions.locator('.kc-version').filter(has_text='Версия 2 ·')
+    peer = seed_version('fixture-activation-conflict')
+    source.fill('Черновик при выборе версии')
+    for outcome in (409, 202):
+        with page.expect_request(lambda request: request.url.endswith('/101/activate')):
+            version_row.get_by_role('button').click()
+        route = pending.pop()
+        body = route.request.post_data_json
+        assert body['version'] == intended_version
+        response = route.fetch()
+        assert response.status == outcome
+        route.fulfill(response=response)
+        if outcome == 409:
+            expect(versions).to_contain_text('fixture-activation-conflict')
+            expect(message).to_contain_text('Проверьте выбранную версию 2')
+            expect(source).to_have_value('Черновик при выборе версии')
+            assert len(posts) == 5
+        else:
+            assert body['expected_revision'] == peer['revision']
+            confirm(body['request_id'])
+    assert fixture.request('/profiles/101')[1]['active_version'] == intended_version
+
+    # A conflict read already in flight cannot take over another product.
+    seed_version('fixture-stale-conflict-read')
+    conflict_reads = []
+    page.route('**/keyword-cleaner/profiles/101', lambda route: conflict_reads.append(route))
+    with page.expect_request(lambda request: request.url.endswith('/101/versions')):
+        save.click()
+    route = pending.pop()
+    response = route.fetch()
+    assert response.status == 409
+    with page.expect_request(lambda request: request.url.endswith('/profiles/101')):
+        route.fulfill(response=response)
+    open_profile('102')
+    source.fill('Свой черновик 102')
+    with page.expect_response(lambda response: response.url.endswith('/profiles/101')):
+        conflict_reads.pop().continue_()
+    expect(form.locator('[data-kc-profile-title]')).to_have_text('Товар WB 102')
+    expect(source).to_have_value('Свой черновик 102')
+    assert len(posts) == 7 and not pending
+    page.unroute_all(behavior='wait')
+    page.close()
+
+
 def daily_register_browser(output):
     base=dict(batch_id='daily-test',state='partial',local_date='2026-11-01',due_at='2026-10-31T22:45:00Z',started_at='2026-10-31T22:45:00Z',finished_at='2026-11-01T00:01:00Z',checked_campaigns=61,completed_campaigns=59,discovered_campaigns=61,checked_keys=9158,confirmed_excluded=7,archived_retired=44,confirmed_returned=2,deferred_count=1,failed_count=0,held_count=0,unknown_pairs=0,summary_available=True)
     rows=[base,dict(base,state='complete',confirmed_excluded=0,archived_retired=0,deferred_count=0),dict(base,state='complete',unknown_pairs=1),dict(base,state='partial',held_count=1),dict(base,state='failed',failed_count=1),dict(base,state='partial',summary_available=False,confirmed_excluded=None,archived_retired=None,deferred_count=None,failed_count=None,held_count=None,unknown_pairs=None)]
@@ -623,6 +888,11 @@ def run(output:Path):
                 try:route.abort('failed')
                 except Exception:pass
             page.unroute_all(behavior='ignoreErrors');page.close()
+        with running_fixture() as f:
+            profile_loading_browser(browser, f)
+            check('profile_uses_loaded_models_and_preserves_current_draft')
+            profile_command_browser(browser, f)
+            check('profile_commands_preserve_selection_and_respect_current_permissions')
         browser.close()
     from apps.search_cluster_cleaner_batch_recovery_browser_smoke import run as run_batch_recovery
     daily_register_browser(output)

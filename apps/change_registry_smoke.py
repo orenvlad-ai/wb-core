@@ -74,6 +74,8 @@ def _assert_schema_contract(db_path: Path) -> None:
         OBSERVER_LEASES_TABLE,
         "change_registry_search_cluster_queries",
         "change_registry_search_cluster_readbacks",
+        "change_registry_search_cluster_payloads",
+        "change_registry_search_cluster_payload_chunks",
     }
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row

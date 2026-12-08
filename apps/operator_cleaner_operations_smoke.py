@@ -73,9 +73,16 @@ class CleanerTests(unittest.TestCase):
         db=self.registry.resolve('operational');before=db.read_bytes()
         self.assertEqual(self.listing()['total'],1);self.assertEqual(self.listing(search='foreign')['total'],0)
         identity='cleaner-request:fixture-settings-001'
-        for scope in (replace(self.scope,actor='unknown'),replace(self.scope,generation='other')):
-            self.assertEqual(self.listing(scope)['total'],0)
-            self.assertIsNone(journal.read_acceptance(db,identity,allowed_domains={source.DOMAIN},cleaner_scope=scope))
+        other_actor = replace(self.scope, actor='unknown')
+        self.assertEqual(self.listing(other_actor)['status'], 'ready')
+        self.assertEqual(self.listing(other_actor)['total'], 0)
+        self.assertIsNone(journal.read_acceptance(db, identity, allowed_domains={source.DOMAIN}, cleaner_scope=other_actor))
+        for scope in (replace(self.scope, generation='other'), None):
+            listing = journal.journal(db, allowed_domains={source.DOMAIN}, cleaner_scope=scope)
+            self.assertEqual((listing['status'], listing['total'], listing['unavailable_domains']), ('partial', 0, [source.DOMAIN]))
+            with self.assertRaises(journal.HistoryUnavailable):
+                journal.read_acceptance(db, identity, allowed_domains={source.DOMAIN}, cleaner_scope=scope)
+            self.assertIsNone(journal.read_acceptance(db, identity, allowed_domains=set(), cleaner_scope=scope))
         self.assertEqual(self.listing(allowed=set())['total'],0);self.assertEqual(self.listing(page=100)['items'],[])
         with patch.object(CleanerStore,'initialize',side_effect=AssertionError('GET bootstrap forbidden')):
             self.assertEqual(self.listing()['total'],1)

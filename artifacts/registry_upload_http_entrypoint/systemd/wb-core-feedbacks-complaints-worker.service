@@ -1,0 +1,22 @@
+[Unit]
+Description=WB Core dedicated complaint queue worker
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wb-core-runtime/app
+Environment=PYTHONUNBUFFERED=1
+Environment=REGISTRY_UPLOAD_RUNTIME_DIR=/opt/wb-core-runtime/state
+EnvironmentFile=/opt/wb-ai/.env
+ExecStart=/usr/bin/python3 /opt/wb-core-runtime/app/apps/feedbacks_complaints_worker.py --runtime-dir /opt/wb-core-runtime/state --systemd-service
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=180
+KillSignal=SIGTERM
+CPUQuota=25%
+MemoryMax=768M
+TasksMax=128
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

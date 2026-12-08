@@ -30,6 +30,25 @@ def process_identity(pid=None):
         raise CleanerError('process_identity_unknown','Не удалось проверить старый процесс',409)
 
 
+def verify_dispatch_seals(state, conn):
+    """A restored file must contain every irrevocable send admission."""
+    seals = state.get('seals')
+    if not isinstance(seals, dict):
+        raise CleanerError('restore_journal_gap', 'Отсутствует журнал внешнего допуска', 409)
+    if not seals:
+        return
+    missing = conn.execute("""
+        SELECT 1 FROM json_each(?) AS seal
+        LEFT JOIN cleaner_write_operations AS op ON op.operation_id=seal.key
+        WHERE op.operation_id IS NULL OR op.dispatch_count IS NOT 1 OR op.account IS NOT ?
+           OR op.target IS NOT json_extract(seal.value,'$.target')
+           OR op.candidate_digest IS NOT json_extract(seal.value,'$.digest')
+        LIMIT 1
+    """, (json.dumps(seals, separators=(',', ':')), state['account'])).fetchone()
+    if missing:
+        raise CleanerError('restore_journal_gap', 'Восстановленная копия не содержит всех допусков; требуется сверка', 409)
+
+
 class AdmissionGuard:
     def __init__(self, directory: Path, store):
         self.directory=Path(directory).resolve();self.store=store
@@ -72,11 +91,33 @@ class AdmissionGuard:
         if old and process_identity(old['pid'])==old:
             raise CleanerError('writer_alive','Старый PID и время старта ещё существуют',409)
 
+    def _verify_storage_transition(self):
+        journal = self.directory / "cleaner-storage-transition.json"
+        try:
+            manifest = json.loads(self.store.manifest_path.read_text()) if self.store.manifest_path.exists() else {}
+            if not journal.exists() and not manifest.get("transition_id"):
+                return
+            transition = json.loads(journal.read_text())
+            if (transition["phase"] != "done" or not transition["id"]
+                    or transition["id"] != manifest.get("transition_id")
+                    or transition["result"] != manifest):
+                raise ValueError("storage transition mismatch")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CleanerError(
+                "storage_transition_pending", "Внешний журнал и владелец хранилища требуют сверки", 423
+            ) from exc
+
     def _reconcile(self,state,conn):
-        for operation,seal in state['seals'].items():
-            row=conn.execute('SELECT account,target,candidate_digest,dispatch_count FROM cleaner_write_operations WHERE operation_id=?',(operation,)).fetchone()
-            if not row or row['dispatch_count']!=1 or row['account']!=state['account'] or row['target']!=seal['target'] or row['candidate_digest']!=seal['digest']:
-                raise CleanerError('restore_journal_gap','Восстановленная копия не содержит всех допусков; требуется сверка',409)
+        self._verify_storage_transition()
+        if state.get('storage_path') and Path(state['storage_path']).resolve()!=self.store.path.resolve():
+            raise CleanerError('external_hold','Право записи передано другому хранилищу',409)
+        for operation in state.get('rollback_reconcile_ids', ()):
+            receipt = conn.execute(
+                'SELECT state FROM cleaner_write_operations WHERE operation_id=?', (operation,)
+            ).fetchone()
+            if not receipt or receipt['state'] not in {'confirmed', 'rejected'}:
+                raise CleanerError('rollback_readback_required', 'Перед возвратом требуется сверка принятой операции', 409)
+        verify_dispatch_seals(state, conn)
 
     def activate(self,*,account,generation,evidence):
         """Explicit server release/recovery entry; never called from web/env/tick.
@@ -275,6 +316,7 @@ class AdmissionGuard:
 
     @contextmanager
     def session(self,*,account,generation,manual_capability=None):
+        self.require_service_owner()
         with self._lock():
             state=self._load();self._previous_stopped(state)
             manual=manual_capability is not None
@@ -290,6 +332,7 @@ class AdmissionGuard:
             session=AdmissionSession(self,state,identity,manual=manual)
             try:yield session
             finally:
+                session.release_authority()
                 session.active=False
                 current=self._load()
                 if current.get('owner')==identity:
@@ -306,6 +349,7 @@ class AdmissionGuard:
         A crash leaves the hold set and the durable seals intact.  It therefore
         blocks another submit until an explicit readback/recovery procedure.
         """
+        self.require_service_owner()
         if not isinstance(capability,dict) or not capability.get('run_id') or not capability.get('scope_digest'):
             raise CleanerError('manual_capability_invalid','Нет точного ручного допуска',422)
         with self._lock():
@@ -321,10 +365,22 @@ class AdmissionGuard:
         with self.session(account=account,generation=generation,manual_capability=dict(capability)) as session:
             yield session
 
+    def require_service_owner(self):
+        if (self.store.registry.runtime_dir/'cleaner-legacy-quiesce.json').exists() and os.environ.get('CLEANER_SERVICE_PROCESS')!='1':
+            raise CleanerError('external_hold','Прежний исполнитель остановлен для переключения',409)
+        if getattr(self.store,'separated',False) and os.environ.get('CLEANER_SERVICE_PROCESS')!='1':
+            raise CleanerError('external_hold','После переключения отправляет только служба чистки',409)
+
 
 class AdmissionSession:
     def __init__(self,guard,state,identity,*,manual=False):
         self.guard,self.state,self.identity,self.manual=guard,state,identity,manual;self.active=True;self.rights=set();self._sealed_here=set()
+        self._authority_leases={}
+
+    def release_authority(self,operation=None):
+        for key in [operation] if operation else list(self._authority_leases):
+            lease=self._authority_leases.pop(key,None)
+            if lease:lease.__exit__(None,None,None)
 
     def check(self,conn,account,generation):
         current=self.guard._load()
@@ -340,6 +396,13 @@ class AdmissionSession:
                     or target not in capability.get('targets',[]) or capability.get('operation_id')):
                 raise CleanerError('manual_capability_lost','Ручной допуск не соответствует операции',409)
         if operation in self.state['seals']:raise CleanerError('dispatch_sealed','Допуск уже использован',409)
+        if getattr(self.guard.store,'separated',False):
+            from packages.application.search_cluster_cleaner_authority import CleanerAuthority,run_actor
+            with self.guard.store.read() as conn:
+                actor=run_actor(conn,self.state['account'],run_id)
+            lease=CleanerAuthority(self.guard.directory,self.guard.store).permit(self.state, target,actor=actor)
+            lease.__enter__()
+            self._authority_leases[operation]=lease
         self.state['seals'][operation]=dict(target=target,digest=candidate_digest)
         if self.manual:
             # Bind the newly minted durable operation to this one capability.
@@ -354,6 +417,7 @@ class AdmissionSession:
         if not self.active or operation not in self._sealed_here:raise CleanerError('external_hold','Нет нового допуска этого процесса')
         self._sealed_here.remove(operation)
         self.rights.add(operation)
+        self.release_authority(operation)
 
     def submit_once(self,operation,call):
         if not self.active or operation not in self.rights or process_identity()!=self.identity:

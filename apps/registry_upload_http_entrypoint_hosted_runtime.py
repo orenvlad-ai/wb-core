@@ -1084,6 +1084,21 @@ def deploy_current_checkout(
         else None
     )
 
+    secondary_commands = {}
+    if getattr(target, 'target_id', '') == 'wb_core_eu_hosted_runtime_active':
+        from apps.secondary_worker_deploy import capture_shell
+        deploy_sha = _git_output(["git", "rev-parse", "HEAD"]).strip().lower()
+        deploy_operation = resolve_deploy_operation(deploy_sha)
+        secondary_runtime = target.runtime_env['REGISTRY_UPLOAD_RUNTIME_DIR']
+        secondary_commands['capture'] = _remote_shell_command(
+            target, capture_shell(secondary_runtime, deploy_operation, deploy_sha))
+        for phase in ('update', 'before_complete', 'after_complete'):
+            secondary_commands[phase] = _remote_shell_command(
+                target, f"cd {shlex.quote(target.target_dir)} && " + shlex.join([
+                    '/usr/bin/python3', 'apps/secondary_worker_deploy.py', phase,
+                    '--runtime-dir', secondary_runtime, '--operation', deploy_operation,
+                    '--expected-sha', deploy_sha]))
+
     summary = {
         "ok": True,
         "dry_run": dry_run,
@@ -1094,6 +1109,7 @@ def deploy_current_checkout(
             "deploy_metadata": deploy_metadata_command,
             "deploy_completion_metadata": deploy_completion_metadata_command,
             "cleaner_precomplete_probe": cleaner_precomplete_probe_command,
+            "secondary_workers": secondary_commands,
             "seller_portal_recovery_os_dependencies": seller_recovery_os_dependencies_command,
             "seller_portal_owner_runtime_os_dependencies": seller_owner_os_dependencies_command,
             "runtime_pip_install": runtime_pip_install_command,
@@ -1184,6 +1200,7 @@ def deploy_current_checkout(
         command: list[str],
         *,
         allow_transport_reconciliation: bool = True,
+        indeterminate_readback: list[str] | None = None,
     ) -> None:
         if protection_started:
             if command[0] == 'rsync':
@@ -1197,6 +1214,9 @@ def deploy_current_checkout(
         except subprocess.CalledProcessError as exc:
             if exc.returncode != 255:
                 raise
+            if indeterminate_readback:
+                run_stage("readback", indeterminate_readback, allow_transport_reconciliation=False)
+                return
             reconcile_transport_failure(
                 stage,
                 exc,
@@ -1216,6 +1236,8 @@ def deploy_current_checkout(
                        timeout=120, check=True)
     protection_started = True
     run_stage("mkdir", mkdir_command)
+    if secondary_commands:
+        run_stage("secondary-worker-baseline", secondary_commands["capture"], allow_transport_reconciliation=False)
     run_stage("sync", rsync_plan)
     protection_synced = True
     run_stage("chown", chown_target_dir_command)
@@ -1261,6 +1283,9 @@ def deploy_current_checkout(
             systemd_commands["reconcile"],
             allow_transport_reconciliation=False,
         )
+    if secondary_commands:
+        run_stage("secondary-worker-update", secondary_commands["update"],
+                  indeterminate_readback=secondary_commands["before_complete"])
     if root_storage_commands.get("release_bridge"):
         # The managed service has no task-scoped authority and may refresh the
         # artifact during deploy; publish the exact bridge-bound status last.
@@ -1284,6 +1309,8 @@ def deploy_current_checkout(
         )
     if cleaner_precomplete_probe_command:
         run_stage("readback",cleaner_precomplete_probe_command,allow_transport_reconciliation=False)
+    if secondary_commands:
+        run_stage("readback", secondary_commands["before_complete"], allow_transport_reconciliation=False)
     # The exact SHA markers are written before dependency/schema work so an
     # interrupted rollout is observable. The cleaner worker has proved its
     # initialized, queue-readable armed state while this flag was still false;
@@ -1292,6 +1319,10 @@ def deploy_current_checkout(
         "metadata-complete",
         deploy_completion_metadata_command,
     )
+    if secondary_commands:
+        run_stage("readback", _build_cleaner_release_probe_command(target, phase='after_complete'),
+                  allow_transport_reconciliation=False)
+        run_stage("readback", secondary_commands["after_complete"], allow_transport_reconciliation=False)
     # Finish only after every restart/readback and exact complete markers. It
     # releases ownership only; the explicit maintenance pause remains held.
     if os.environ.get('WB_CORE_RELEASE_DEFER_DEPLOY_OWNER_FINISH') != 'true':
@@ -15309,12 +15340,18 @@ def _build_managed_systemd_commands(
     install_steps: list[str] = []
     if target.has_managed_systemd_units:
         install_steps.append(f"install -d {shlex.quote(target.systemd_unit_directory)}")
+        from packages.application.secondary_worker_release import UNITS as secondary_units
         for unit in target.managed_systemd_units:
-            install_steps.append(
-                "install -m 0644 "
-                f"{shlex.quote(_remote_systemd_unit_source_path(target, unit.name))} "
-                f"{shlex.quote(_remote_systemd_unit_destination_path(target, unit.name))}"
-            )
+            destination = shlex.quote(_remote_systemd_unit_destination_path(target, unit.name))
+            install = (f"install -m 0644 {shlex.quote(_remote_systemd_unit_source_path(target, unit.name))} "
+                       f"{destination}")
+            if unit.name in secondary_units:
+                # Installing into /etc would replace a persistent mask or shadow
+                # an effective /run mask. Leave both kinds untouched.
+                runtime_unit = shlex.quote('/run/systemd/system/' + unit.name)
+                install = (f"if ! test {destination} -ef /dev/null && ! test {runtime_unit} -ef /dev/null; "
+                           f"then {install}; fi")
+            install_steps.append(install)
 
     retire_steps: list[str] = ["set -eu"]
     for unit_name in target.retired_systemd_units:

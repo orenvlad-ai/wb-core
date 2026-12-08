@@ -10,8 +10,11 @@ from packages.application.search_cluster_cleaner_web import profile_title
 CONFIG_PATH = Path('/var/lib/wb-core/search-cluster-cleaner-admission/stage-e-config.json')
 
 
-def approved_context(cleaner, generation: str, *, fixture_admission=None, config_path: Path = CONFIG_PATH):
+def approved_context(cleaner, generation: str, *, fixture_admission=None, config_path: Path | None = None):
     """Load the immutable admission upper bound; never bootstrap on GET."""
+    if config_path is None:
+        from packages.application.search_cluster_cleaner_web import stage_e_config_path
+        config_path=stage_e_config_path()
     if fixture_admission is not None:
         admitted = {(row['advert_id'], row['nm_id']) for row in fixture_admission if row.get('state') == 'verified'}
         return admitted, {}, set()
@@ -34,7 +37,7 @@ def approved_context(cleaner, generation: str, *, fixture_admission=None, config
     return set(), approved_profiles, set(source)
 
 
-def eligibility_rows(cleaner, generation: str, catalog: list[Target], *, fixture_admission=None, config_path: Path = CONFIG_PATH) -> list[dict]:
+def eligibility_rows(cleaner, generation: str, catalog: list[Target], *, fixture_admission=None, config_path: Path | None = None) -> list[dict]:
     admitted, approved_profiles, approved_skus = approved_context(cleaner, generation, fixture_admission=fixture_admission, config_path=config_path)
     current = {}
     for target in catalog:

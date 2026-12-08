@@ -66,6 +66,25 @@ def main() -> None:
             runtime.load_sheet_vitrina_ready_snapshot = original_loader
         if actual != expected:
             raise AssertionError(f"light calendar lost default snapshot columns: {expected} != {actual}")
+        from packages.application.storage_registry import (
+            MANIFEST_FILENAME, StorageRegistryError, atomic_write_manifest, build_manifest,
+        )
+        from packages.application.web_vitrina_window_read_context import window_read_context
+        # Current data exist at this path, but this file has no declared split identity.
+        split = build_manifest(
+            state="cutover", canonical_source="split", generation_epoch="new",
+            raw_generation_id="raw", raw_relative_path="raw.sqlite", raw_watermark="1",
+            operational_generation_id="op", operational_relative_path=runtime.db_path.name,
+            operational_watermark="1", rollback_generation_id="old", source_fingerprint="fixture",
+        )
+        atomic_write_manifest(runtime.runtime_dir / MANIFEST_FILENAME, split)
+        try:
+            with window_read_context(runtime.db_path, store_registry=runtime.store_registry):
+                raise AssertionError("metadata shell accepted a different operational generation")
+        except StorageRegistryError as exc:
+            if "identity" not in str(exc):
+                raise
+
         print("shell_metadata_calendar: ok ->", len(actual), older_day)
 
 

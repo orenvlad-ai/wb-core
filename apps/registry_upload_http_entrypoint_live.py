@@ -125,13 +125,17 @@ def start_buyer_login_contour(server, *, port: int = BUYER_LOGIN_HTTP_PORT):
 
 class CleanerWorkerSupervisor:
     """Keep the readback-only recovery worker alive with bounded restarts."""
-    def __init__(self,runtime_dir:Path):
+    def __init__(self,runtime_dir:Path,*,service_owner=False,env_file=None,admission_dir=None):
         self.runtime_dir=runtime_dir
         self.process=None
         self.stopping=threading.Event()
         self.thread=threading.Thread(target=self._run,name='cleaner-worker-supervisor',daemon=True)
         self.last_exit=None
         self.last_start_at=None
+        self.service_owner=service_owner
+        self.env_file=Path(env_file or '/opt/wb-ai/.env')
+        self.admission_dir=Path(admission_dir or '/var/lib/wb-core/search-cluster-cleaner-admission')
+        self.on_quiesce=None
 
     def start(self):
         self._spawn()
@@ -139,12 +143,20 @@ class CleanerWorkerSupervisor:
 
     def _spawn(self):
         self.process=subprocess.Popen([sys.executable,str(ROOT/'apps/search_cluster_cleaner_self_service_worker.py'),
-            '--runtime-dir',str(self.runtime_dir)],stdin=subprocess.DEVNULL,close_fds=True)
+            '--runtime-dir',str(self.runtime_dir),'--env-file',str(self.env_file),'--admission-dir',str(self.admission_dir)],stdin=subprocess.DEVNULL,close_fds=True,
+            env=dict(os.environ,CLEANER_SERVICE_PROCESS='1' if self.service_owner else '0',CLEANER_STAGE_E_CONFIG_PATH=str(self.admission_dir/'stage-e-config.json')))
         self.last_start_at=time.time()
 
     def _run(self):
         backoff=1.0
         while not self.stopping.wait(2):
+            if not self.service_owner:
+                from packages.application.search_cluster_cleaner_lifecycle import requested,acknowledge
+                if requested(self.runtime_dir):
+                    self._stop_child()
+                    if self.on_quiesce:self.on_quiesce()
+                    acknowledge(self.runtime_dir)
+                    return
             process=self.process
             if process is None:continue
             result=process.poll()
@@ -164,7 +176,7 @@ class CleanerWorkerSupervisor:
         process=self.process
         if not process or process.poll() is not None:return 'down'
         try:
-            value=json.loads(Path('/var/lib/wb-core/search-cluster-cleaner-admission/self-service-worker-health.json').read_text(encoding='utf-8'))
+            value=json.loads((self.admission_dir/'self-service-worker-health.json').read_text(encoding='utf-8'))
             if value.get('pid')==process.pid:
                 state=str(value.get('state') or 'down')
                 # The worker refreshes busy every two seconds even during a
@@ -176,22 +188,25 @@ class CleanerWorkerSupervisor:
 
     def close(self):
         self.stopping.set()
+        self._stop_child()
+        self.thread.join(timeout=5)
+
+    def _stop_child(self):
         process=self.process
         if process and process.poll() is None:
             process.terminate()
             try:process.wait(timeout=5)
             except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
-        self.thread.join(timeout=5)
 
 
-def _cleaner_contour_configured(entrypoint, runtime_dir:Path) -> bool:
+def _cleaner_contour_configured(entrypoint, runtime_dir:Path,*,config_path=None) -> bool:
     """Opt in only for the private, package-bound current manual account."""
     web=getattr(entrypoint,'cleaner_web',None)
     cleaner=getattr(web,'cleaner',None)
     if cleaner is None:return False
     try:
         from apps.search_cluster_cleaner_stage_e import _package
-        config=json.loads(STAGE_E_CONFIG_PATH.read_text(encoding='utf-8'))
+        config=json.loads(Path(config_path or STAGE_E_CONFIG_PATH).read_text(encoding='utf-8'))
         if set(config)!={'seller_id','account_scope','generation','owner_username','approved_package_path'}:
             return False
         if (config['seller_id']!=cleaner.account.seller_id or config['account_scope']!=cleaner.account.account_scope
@@ -210,9 +225,21 @@ def _cleaner_contour_configured(entrypoint, runtime_dir:Path) -> bool:
         raise
 
 
-def start_cleaner_contour(server,entrypoint,runtime_dir:Path):
+def start_cleaner_contour(server,entrypoint,runtime_dir:Path,*,service_owner=False,port=8776,env_file=None,admission_dir=None):
     """Return no listener/worker on unrelated or unconfigured registry hosts."""
-    if not _cleaner_contour_configured(entrypoint,runtime_dir):return None,None,None
+    cleaner=getattr(getattr(entrypoint,'cleaner_web',None),'cleaner',None)
+    if not service_owner:
+        from packages.application.search_cluster_cleaner_lifecycle import requested,acknowledge
+        if requested(runtime_dir):
+            entrypoint.cleaner_web.service_address=('127.0.0.1',port)
+            acknowledge(runtime_dir)
+            return None,None,None
+    if not service_owner and cleaner is not None and getattr(getattr(cleaner,'store',None),'separated',False):
+        # Main HTTP owns neither the queue transactions nor a WB executor.
+        entrypoint.cleaner_web.service_address=('127.0.0.1',port)
+        return None,None,None
+    config_path=Path(admission_dir)/'stage-e-config.json' if admission_dir else None
+    if not _cleaner_contour_configured(entrypoint,runtime_dir,config_path=config_path):return None,None,None
     primary_handler=server.RequestHandlerClass
     class CleanerOnlyHandler(primary_handler):
         def do_GET(self):  # noqa: N802
@@ -221,11 +248,26 @@ def start_cleaner_contour(server,entrypoint,runtime_dir:Path):
         def do_POST(self):  # noqa: N802
             if not cleaner_handles(urlsplit(self.path).path):self.send_error(404);return
             super().do_POST()
-    cleaner_server=RegistryUploadHttpServer(('127.0.0.1',8776),CleanerOnlyHandler)
+        def do_PATCH(self):  # noqa: N802
+            if not cleaner_handles(urlsplit(self.path).path):self.send_error(404);return
+            super().do_PATCH()
+        def do_DELETE(self):  # noqa: N802
+            if not cleaner_handles(urlsplit(self.path).path):self.send_error(404);return
+            super().do_DELETE()
+    class CleanerOnlyServer(RegistryUploadHttpServer):
+        def service_actions(self):
+            # The primary server alone owns cycle wakeups. Cleaner HTTP must
+            # never dispatch a pending cycle simply because it is serving.
+            pass
+    cleaner_server=CleanerOnlyServer(('127.0.0.1',port),CleanerOnlyHandler)
     cleaner_thread=threading.Thread(target=cleaner_server.serve_forever,name='cleaner-http',daemon=True)
     cleaner_thread.start()
     try:
-        cleaner_worker=CleanerWorkerSupervisor(runtime_dir)
+        cleaner_worker=CleanerWorkerSupervisor(runtime_dir,service_owner=service_owner,env_file=env_file,admission_dir=admission_dir)
+        def release_listener():
+            cleaner_server.shutdown();cleaner_server.server_close();cleaner_thread.join(timeout=5)
+            entrypoint.cleaner_web.service_address=('127.0.0.1',port)
+        cleaner_worker.on_quiesce=release_listener
         cleaner_worker.start()
     except BaseException:
         cleaner_server.shutdown();cleaner_server.server_close();cleaner_thread.join(timeout=5)

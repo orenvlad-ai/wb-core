@@ -18,6 +18,9 @@ from packages.contracts.search_cluster_cleaner import Account, CleanerError, MOD
 
 STAGE_E_CONFIG_PATH=Path('/var/lib/wb-core/search-cluster-cleaner-admission/stage-e-config.json')
 
+def stage_e_config_path():
+    return Path(os.environ.get('CLEANER_STAGE_E_CONFIG_PATH') or STAGE_E_CONFIG_PATH)
+
 
 class CleanerWeb:
     def __init__(self, cleaner: KeywordCleaner | None = None, *, generation: str = "", origin: str = "", approved_targets: list[dict] | None = None, batch_catalog_targets: list[Target] | None = None):
@@ -72,19 +75,22 @@ class CleanerWeb:
             return dict(self._catalog_names),self._catalog_error,self._catalog_loading
 
     @classmethod
-    def from_env(cls, runtime_dir: Path) -> "CleanerWeb":
+    def from_env(cls, runtime_dir: Path, *, admission_dir: Path | None = None) -> "CleanerWeb":
         # No implicit identity, generation or admission from an old backup.
         values={key:os.environ.get(key,"").strip() for key in ('SELLER_PORTAL_CANONICAL_SUPPLIER_ID','CLEANER_ACCOUNT_SCOPE','CLEANER_OPERATIONAL_GENERATION','CLEANER_OWNER_USERNAME')}
         if not all(values.values()):
             try:
-                stored=json.loads(STAGE_E_CONFIG_PATH.read_text(encoding='utf-8'))
+                stored=json.loads(stage_e_config_path().read_text(encoding='utf-8'))
                 if set(stored)=={'seller_id','account_scope','generation','owner_username','approved_package_path'}:
                     values=dict(SELLER_PORTAL_CANONICAL_SUPPLIER_ID=stored['seller_id'],CLEANER_ACCOUNT_SCOPE=stored['account_scope'],CLEANER_OPERATIONAL_GENERATION=stored['generation'],CLEANER_OWNER_USERNAME=stored['owner_username'])
             except (OSError,ValueError,TypeError):pass
         seller,scope,generation=(values[k] for k in ('SELLER_PORTAL_CANONICAL_SUPPLIER_ID','CLEANER_ACCOUNT_SCOPE','CLEANER_OPERATIONAL_GENERATION'))
         if not all((seller, scope, generation)):
             return cls()
-        cleaner = KeywordCleaner(CleanerStore(StoreRegistry(runtime_dir)), Account(seller, scope),
+        locator = admission_dir
+        if locator is None and (os.environ.get('CLEANER_STAGE_E_CONFIG_PATH') or stage_e_config_path().is_file()):
+            locator = stage_e_config_path().parent
+        cleaner = KeywordCleaner(CleanerStore(StoreRegistry(runtime_dir), admission_dir=locator), Account(seller, scope),
                                  owner_username=values['CLEANER_OWNER_USERNAME'])
         # Schema and baseline are installed by the governed Stage E bootstrap.
         # A web process must never turn a GET or a restart into a migration.
@@ -112,6 +118,9 @@ class CleanerWeb:
     def require_mutation(self, principal: Principal) -> KeywordCleaner:
         cleaner = self.require_service()
         principal.require_owner(cleaner.owner_username)
+        if ((cleaner.store.registry.runtime_dir/'cleaner-legacy-quiesce.json').exists()
+                and not getattr(self,'service_owner',False)):
+            raise CleanerError('cleaner_transition_in_progress','Приём команд чистки приостановлен для переключения',423)
         if not self.configuration(principal)["generation_matches"]:
             raise CleanerError("generation_mismatch", "Работа приостановлена до проверки восстановления", 409)
         return cleaner
@@ -136,6 +145,9 @@ class CleanerWeb:
                         profile_required_count=None, target_holds=None, errors=["not_initialized"], indicator=True,
                         transport_enabled=False, profiles=[], models=sorted(MODEL_CATALOG))
         result = self.cleaner.summary(principal)
+        if getattr(self.cleaner.store,'separated',False):
+            from packages.application.search_cluster_cleaner_audit_transport import audit_status
+            result['audit_delivery']=audit_status(self.cleaner.store)
         with self.cleaner.store.read() as c:
             result["inflight_count"] = c.execute("SELECT count(*) FROM cleaner_write_operations WHERE account=? AND state IN ('dispatching','submitted')", (self.cleaner.key,)).fetchone()[0]
             queued_work=c.execute("SELECT 1 FROM cleaner_runs WHERE account=? AND state IN ('queued','accepted','running') LIMIT 1",(self.cleaner.key,)).fetchone()

@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -125,7 +126,8 @@ def _run(
     )
 
 
-def main() -> None:
+@patch('apps.hosted_runtime_transport_reconcile._requires_worker_readback', return_value=False)
+def main(_old_contract) -> None:
     assert classify_disconnect(255) == "transport-indeterminate"
     assert classify_disconnect(1) == "failed"
 
@@ -291,6 +293,29 @@ def main() -> None:
     else:
         raise AssertionError("wrong canonical target must fail before SSH")
 
+    # The same HTTP evidence is insufficient for a revision with dedicated workers.
+    class WorkerReadback(ScenarioRunner):
+        def __call__(self, command):
+            shell = command[-1]
+            if 'secondary_worker_deploy.py after_complete' in shell:
+                assert 'search_cluster_cleaner_release_probe.py --phase after_complete' in shell
+                self.operations.append('worker-after')
+                return _result(1)
+            if '.safe-finalize.' in shell:
+                assert 'secondary_worker_deploy.py before_complete' in shell
+                assert 'search_cluster_cleaner_release_probe.py --phase before_complete' in shell
+                self.operations.append('safe-finalize')
+                return _result(255)  # CAS applied; reply was lost.
+            return super().__call__(command)
+
+    _old_contract.return_value = True
+    terminal = WorkerReadback([_result(payload=_evidence())])
+    assert not _run(terminal, allow_repairs=False)['healthy']
+    assert terminal.operations == ['readback', 'worker-after']
+    after_cas = WorkerReadback([_result(payload=_evidence(deployment_complete=False)), _result(payload=_evidence())])
+    result = _run(after_cas, allow_repairs=False, allow_safe_finalize=True)
+    assert not result['healthy'] and result['safe_finalize_applied']
+    assert after_cas.operations == ['readback', 'safe-finalize', 'readback', 'worker-after']
     print("hosted_runtime_transport_reconcile_smoke: ok")
 
 

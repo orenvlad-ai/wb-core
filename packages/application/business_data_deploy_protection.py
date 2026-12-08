@@ -125,8 +125,21 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
     if not _selected(runtime) and load(runtime) is None:
         return {'status': 'legacy_profile'}
     with _locked(runtime):
+        from packages.application import business_data_held_formula as held_formula
+        from packages.application.business_data_schedule_profile import read_private
+        if read_private(held_formula.operation_file(runtime, operation, cancellation=True), optional=True) is not None:
+            raise RuntimeError('terminal deploy cancellation cannot be restarted')
         old = load(runtime)
         state = _binding(runtime, old if old and old['phase'] in ACTIVE else None)
+        from packages.application import business_data_formula_resume as formula
+        if formula.load(runtime, operation) is not None:
+            raise RuntimeError('terminal deploy operation already owns a restore receipt')
+        existing_claim = held_formula.read_claim(runtime, operation)
+        if existing_claim is not None:
+            source = existing_claim['plan']
+            if (source['window_id'] != state['window_id']
+                    or source['baseline_fingerprint'] != state['baseline_fingerprint']):
+                raise RuntimeError('held deploy operation belongs to a different window')
         result = quiet_reader()
         if result.get('quiet') is not True:
             raise RuntimeError('deploy requires fresh held/quiet proof')
@@ -134,14 +147,16 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
         if formula_context is None:
             pause._unchanged(state, result)
         else:
-            from packages.application import business_data_held_formula as held_formula
-            formula_plan = held_formula.unchanged(runtime, state, result, **formula_context)
+            formula_plan = held_formula.unchanged(runtime, state, result, deploy_claim=True, **formula_context)
         if old and old['phase'] in ACTIVE:
             if old['operation_id'] != operation:
                 raise RuntimeError('another deploy owns the maintenance pause')
             return old
         if old and old['operation_id'] == operation:
             raise RuntimeError('terminal deploy operation cannot be restarted')
+        if old and old['phase'] == 'cancelled':
+            held_formula.retain_legacy_cancellation(runtime, old)
+        held_formula.retire_prior_window_claim(runtime, old, state['window_id'])
         if formula_plan is not None:
             held_formula.retain_claim(runtime, operation, old, formula_plan)
         return _save(runtime, dict(schema=SCHEMA, phase='prepared', operation_id=operation,
@@ -149,7 +164,7 @@ def claim(runtime, operation, *, quiet_reader, formula_context=None):
             expected_sha='', updated_at='', fingerprint=''))
 
 
-def start(runtime, operation, expected_sha, *, recovery=False):
+def start(runtime, operation, expected_sha, *, recovery=False, formula_context=None):
     runtime = Path(runtime).resolve()
     _sha(expected_sha)
     if not _selected(runtime) and load(runtime) is None:
@@ -166,6 +181,20 @@ def start(runtime, operation, expected_sha, *, recovery=False):
                 # Canonical recovery has its own reviewed, one-shot stage claim.
                 return value
             raise RuntimeError('deploy mutation already started; same-operation readback/recovery required')
+        from packages.application import business_data_held_formula as held_formula
+        from packages.application.business_data_schedule_profile import read_private
+        if read_private(held_formula.operation_file(runtime, operation, cancellation=True), optional=True) is not None:
+            raise RuntimeError('prepared deploy cancellation must finish before mutation')
+        retained = held_formula.read_claim(runtime, operation)
+        if formula_context is not None:
+            context = formula_context() if callable(formula_context) else formula_context
+            current = pause.readback(runtime, **{k: v for k, v in context.items()
+                if k in {'systemd', 'activity_reader', 'proc_root'}})
+            if current.get('quiet') is not True:
+                raise RuntimeError('deploy start requires fresh quiet proof')
+            held_formula.unchanged(runtime, _binding(runtime, value), current, deploy_claim=True, **context)
+        elif retained and retained.get('operation_id') == operation:
+            raise RuntimeError('deploy start requires fresh retained claim proof')
         return _save(runtime, dict(value, phase='mutation_started', expected_sha=expected_sha))
 
 
@@ -185,12 +214,28 @@ def require_owner(runtime, operation=None, expected_sha=None):
 
 def cancel_prepared(runtime, operation, fingerprint):
     """Exact preview-bound cancellation releases ownership, never the pause."""
-    with _locked(Path(runtime)):
+    from packages.application import business_data_held_formula as held_formula
+    from packages.application import business_data_schedule_profile as schedule
+    runtime = Path(runtime).resolve()
+    marker = held_formula.operation_file(runtime, operation, cancellation=True)
+    with _locked(runtime):
         value = load(runtime)
+        prior = schedule.read_private(marker, optional=True)
+        if prior is not None:
+            schedule.signed(prior, 'held_deploy_cancellation_v1')
+            if prior['operation_id'] != operation or prior['prepared_fingerprint'] != fingerprint:
+                raise RuntimeError('prepared deploy cancellation proof changed')
+            if value and value['phase'] == 'cancelled' and value['operation_id'] == operation:
+                return value
         if (not value or value['operation_id'] != operation or value['phase'] != 'prepared'
                 or value['fingerprint'] != fingerprint):
             raise RuntimeError('prepared deploy cancellation proof changed')
         _binding(runtime, value)
+        if held_formula.read_claim(runtime, operation) is not None and prior is None:
+            record = dict(schema_version='held_deploy_cancellation_v1', operation_id=operation,
+                          prepared_fingerprint=fingerprint)
+            record['fingerprint'] = pause.fingerprint(record)
+            barrier._atomic_write_private_json(marker, record)
         return _save(runtime, dict(value, phase='cancelled'))
 
 
@@ -245,8 +290,8 @@ def remote_shell(action, *, app_dir, runtime_dir, env_file, operation, expected_
                 + 'python3 -m packages.application.business_data_deploy_protection '
                 + shlex.join(args))
     proof_bootstrap = ''
-    if action == 'claim':
-        # The second claim runs before sync. Load the exact merged proof code in
+    if action in {'claim', 'start'}:
+        # The second claim and mutation boundary run before sync. Load the exact merged proof code in
         # this process only, like the owner bootstrap; never alter installed files.
         for module in ('business_data_formula_resume', 'business_data_held_formula'):
             module_path = Path(__file__).with_name(module + '.py')
@@ -311,7 +356,11 @@ def _main(argv=None):
             quiet = lambda: {}
         result = claim(args.runtime_dir, args.operation, quiet_reader=quiet, formula_context=formula_context)
     elif args.action in {'start', 'recovery-start'}:
-        result = start(args.runtime_dir, args.operation, args.expected_sha, recovery=args.action == 'recovery-start')
+        def prepared_context():
+            systemd, _, activity = _clients(args.runtime_dir, args.env_file, include_activity_reader=True)
+            return dict(app_dir=args.app_dir, systemd=systemd, activity_reader=activity)
+        result = start(args.runtime_dir, args.operation, args.expected_sha,
+            recovery=args.action == 'recovery-start', formula_context=prepared_context)
     elif args.action == 'check':
         result = require_owner(args.runtime_dir, args.operation, args.expected_sha) or {'status': 'legacy_profile'}
     elif args.action == 'status':

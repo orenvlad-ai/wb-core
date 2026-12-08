@@ -57,6 +57,15 @@ def _config(runtime_dir:Path, *, bootstrap:bool, admission_dir:Path) -> tuple[St
             seller,scope,configured_generation,owner=stored['seller_id'],stored['account_scope'],stored['generation'],stored['owner_username']
             package=Path(stored['approved_package_path']).expanduser()
         except (OSError,ValueError,KeyError,TypeError):pass
+    # The approved business generation remains bound to the cleaner's own
+    # settings and external guard after separation. An unrelated operational
+    # restore must not substitute a generation for this authoritative source.
+    with CleanerStore(registry, admission_dir=admission_dir).audit_source() as local:
+        if local is not None:
+            settings=local.execute('SELECT generation FROM cleaner_settings WHERE account=?',
+                                   (Account(seller,scope).key,)).fetchone() if seller and scope else None
+            if not settings:_fail('cleaner_stage_e_config_invalid')
+            generation=settings['generation']
     if not seller or not scope or not owner or configured_generation != generation or not package.is_absolute() or not package.is_file():_fail('cleaner_stage_e_config_invalid')
     return registry,Account(seller,scope),generation,owner,package.resolve()
 
@@ -449,7 +458,7 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
              'admit_profiles_recover':{'mode','extension_id','extension_sha256','original_operation_id'}}
     if mode not in allowed or set(request)!=allowed[mode]:_fail('request_invalid')
     registry,account,generation,owner,package_path=_config(runtime_dir,bootstrap=mode in {'bootstrap','bootstrap_recover'},admission_dir=admission_dir)
-    service=KeywordCleaner(CleanerStore(registry),account,owner_username=owner)
+    service=KeywordCleaner(CleanerStore(registry, admission_dir=admission_dir),account,owner_username=owner)
     if mode in {'reconcile_drift_hold','repair_daily_coverage'}:
         from packages.application.search_cluster_cleaner_receipt_repair import execute as repair
         return repair(service,generation,request,envelope,
@@ -610,7 +619,9 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
         guard=AdmissionGuard(admission_dir.resolve(),service.store)
         if guard.recover_unsubmitted_manual_run(cleaner=service,generation=generation,
                 production_operation_id=operation_id,run_id=request['run_id']):
-            return dict(operation_id=operation_id,state='not_submitted')
+            with service.store.read() as c:
+                wait=c.execute("SELECT json_extract(facts,'$.reason') FROM cleaner_events WHERE account=? AND run_id=? AND kind='resource_wait' ORDER BY sequence DESC LIMIT 1",(service.key,request['run_id'])).fetchone()
+            return dict(operation_id=operation_id,state='not_submitted',**({'read_error':wait[0]} if wait else {}))
     except CleanerError:
         pass
     with service.store.read() as c:

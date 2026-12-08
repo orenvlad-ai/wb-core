@@ -9,8 +9,10 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from packages.application import operator_autoanswers_settings as source,operator_operations as journal
 from packages.application.wb_autoanswers_runtime import AutoanswersRepository,AutoanswersRuntimeError,autoanswers_settings_revision
@@ -197,6 +199,20 @@ class SettingsTests(unittest.TestCase):
 
 
 class BrowserTests(unittest.TestCase):
+    def wait_for_committed_selector_and_waiting_tab(self, other, held, posts):
+        deadline = time.monotonic() + 15
+        pending = """async () => (await navigator.locks.query()).pending.some(
+            lock => lock.name === aiSettingsFenceKey("selector"))"""
+        while held['route'] is None or not other.evaluate(pending):
+            self.assertLess(time.monotonic(), deadline, 'Missing native POST response or waiting selector tab')
+            other.wait_for_timeout(20)
+        self.assertEqual(len(posts), 1)
+
+    def expect_receipt_get(self, page, base, identity):
+        url = base + '/v1/sheet-vitrina-v1/operations/' + quote(identity, safe='')
+        return page.expect_response(lambda response: response.request.method == 'GET'
+                                    and response.url == url and response.status == 200)
+
     def test_actual_native_HTTP_form_lost_response_two_tabs_reload_GET_ONLY_AND_OFF(self):
         from apps.operator_feedback_forms_browser_smoke import native_server
         from packages.adapters import registry_upload_http_entrypoint as web
@@ -220,6 +236,7 @@ class BrowserTests(unittest.TestCase):
                 posts.append(route.request.post_data_json)
                 response=route.fetch()
                 self.assertEqual(response.status,200,response.text())
+                self.assertEqual(response.json()['acceptance']['operation_id'],posts[-1]['operation_id'])
                 if len(posts)==1:held['route']=route
                 else:route.abort('failed')
             context.route('**/autoanswers/settings',post_lost)
@@ -232,8 +249,7 @@ class BrowserTests(unittest.TestCase):
             page.evaluate('()=>{window.aiPending=updateAutoanswersSettings({selector_state:"manual"});}')
             page.wait_for_function('localStorage.getItem(aiSettingsFenceKey("selector"))!==null')
             other.evaluate('()=>{window.aiPending=updateAutoanswersSettings({selector_state:"manual"});}')
-            other.wait_for_timeout(100)
-            self.assertEqual(len(posts),1);self.assertIsNotNone(held['route'])
+            self.wait_for_committed_selector_and_waiting_tab(other, held, posts)
             held['route'].abort('failed')
             page.evaluate('async()=>await window.aiPending');other.evaluate('async()=>await window.aiPending')
             self.assertEqual(len(posts),1);self.assertTrue(f.repo.settings().master_enabled)
@@ -241,11 +257,12 @@ class BrowserTests(unittest.TestCase):
             lost['get']=False
             # OFF is a separate native command with fresh epoch; uncertain ON
             # is retained and does not block the explicit stop action.
-            page.evaluate('async()=>await updateAutoanswersSettings({selector_state:"off"})')
-            self.assertEqual(len(posts),2);self.assertFalse(f.repo.settings().master_enabled)
-            self.assertEqual(posts[1]['expected_policy_epoch'],posts[0]['expected_policy_epoch'])
-            page.locator('#operator-ai-settings-receipt').evaluate('node=>node.close()')
-            page.reload();page.evaluate('async()=>await loadAutoanswersSettings()')
+            with self.expect_receipt_get(page, base, posts[0]['operation_id']):
+                page.evaluate('async()=>await updateAutoanswersSettings({selector_state:"off"})')
+                self.assertEqual(len(posts),2);self.assertFalse(f.repo.settings().master_enabled)
+                self.assertEqual(posts[1]['expected_policy_epoch'],posts[0]['expected_policy_epoch'])
+                page.locator('#operator-ai-settings-receipt').evaluate('node=>node.close()')
+                page.reload();page.evaluate('async()=>await loadAutoanswersSettings()')
             self.assertEqual(len(posts),2);self.assertEqual(app.autoanswers_lifecycle.reconcile_calls,2)
             self.assertIsNone(page.evaluate('localStorage.getItem(aiSettingsFenceKey("selector"))'))
             self.assertEqual(page.locator('#operator-ai-settings-receipt .ff-operation-status').inner_text(),'Ожидает обработки')
@@ -322,8 +339,7 @@ class BrowserTests(unittest.TestCase):
             page.evaluate('()=>{window.aiUnknown=updateAutoanswersSettings({selector_state:"manual"});}')
             page.wait_for_function('localStorage.getItem(aiSettingsFenceKey("selector"))!==null')
             other.evaluate('()=>{window.aiUnknown=updateAutoanswersSettings({selector_state:"manual"});}')
-            other.wait_for_timeout(100)
-            self.assertEqual(len(posts),1);self.assertIsNotNone(held['route'])
+            self.wait_for_committed_selector_and_waiting_tab(other, held, posts)
             identity=posts[0]['operation_id'];calls=app.autoanswers_lifecycle.reconcile_calls
             held['route'].fulfill(status=400,content_type='application/json',body=json.dumps(dict(error='postcommit projection unknown',code='unknown_native_readback')))
             page.evaluate('async()=>await window.aiUnknown');other.evaluate('async()=>await window.aiUnknown')
@@ -345,7 +361,8 @@ class BrowserTests(unittest.TestCase):
                 wrongStatus:aiSettingsPrecommitRejected({httpStatus:400,code:"policy_epoch_stale"})})''')
             self.assertEqual(proof,dict(cas=True,auth=True,unknown=False,projection=False,wrongStatus=False))
             failed['GET']=False
-            page.evaluate('async()=>await loadAutoanswersSettings()')
+            with self.expect_receipt_get(page, base, identity):
+                page.evaluate('async()=>await loadAutoanswersSettings()')
             self.assertIsNone(page.evaluate('localStorage.getItem(aiSettingsFenceKey("selector"))'))
             self.assertEqual(page.locator('#operator-ai-settings-receipt [data-ff-operation-receipt]').count(),1)
             self.assertEqual(len(posts),1);self.assertEqual(app.autoanswers_lifecycle.reconcile_calls,calls)

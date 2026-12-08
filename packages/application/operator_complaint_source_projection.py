@@ -215,11 +215,13 @@ def during_read():
     """Inert test seam; no writes or repair in this reader."""
 
 
-def read(path, *, max_projection_bytes=None):
+def read(path, *, max_projection_bytes=None, missing_ok=True):
     safe_path(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {}
     with os.fdopen(fd, 'rb') as stream:
         descriptor = os.fstat(fd)

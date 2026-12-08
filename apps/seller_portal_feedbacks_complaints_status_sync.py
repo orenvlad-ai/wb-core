@@ -101,8 +101,15 @@ def run_status_sync_for_runtime(
     timeout_ms: int = 20000,
     write_artifacts: bool = True,
     run_id: str | None = None,
+    exact_feedback_id: str = "",
+    expected_seller_id: str = "",
 ) -> dict[str, Any]:
     run_id = str(run_id or "").strip() or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    from packages.application.feedback_complaints_dispatch import isolated
+    from packages.application.feedback_complaints_readback import seller_ids
+    strict_identity = isolated(runtime_dir) or bool(exact_feedback_id)
+    canonical_seller = str(os.environ.get('SELLER_PORTAL_CANONICAL_SUPPLIER_ID') or '').strip()
+    expected_seller_id = expected_seller_id or canonical_seller
     journal = JsonFileFeedbacksComplaintJournal(runtime_dir)
     records_before = journal.list_records()
     target_statuses = _normalize_record_statuses(record_statuses)
@@ -179,6 +186,7 @@ def run_status_sync_for_runtime(
         )
         validate_storage_state_path_for_runtime(storage_state_path, runtime_dir)
         lock = acquire_seller_portal_automation_lock(
+            inherit_operation=True,
             runtime_dir=runtime_dir,
             owner=SYNC_CONTRACT_NAME,
             purpose="status_sync",
@@ -200,7 +208,19 @@ def run_status_sync_for_runtime(
         _maybe_write(report, output_dir, write_artifacts)
         return report
     try:
-        session = check_session(scout_config)
+        session = dict(check_session(scout_config))
+        # Retain the freshly observed live identity independently of any legacy
+        # storage-state fallback. A cookie/profile file is not WB readback.
+        session['live_supplier_context'] = dict(session.get('supplier_context') or {})
+        if strict_identity:
+            if (not expected_seller_id or canonical_seller != expected_seller_id or not session.get('ok')
+                    or seller_ids(session['live_supplier_context']) != {expected_seller_id}):
+                report['session'] = session
+                report['errors'].append({'stage':'session','code':'exact_seller_session_unconfirmed','message':'Fresh seller identity is not confirmed'})
+                report['finished_at'] = _iso_now()
+                _maybe_write(report, output_dir, write_artifacts)
+                return report
+            report['readback_contract'] = 'seller_feedback_exact_v1'
         session = _augment_session_with_storage_supplier_context(session, storage_state_path)
         report["session"] = session
         if not session.get("ok") and not _can_try_direct_complaints_routes(session):
@@ -259,6 +279,7 @@ def run_status_sync_for_runtime(
                             my,
                             run_id=run_id,
                             record_statuses="all" if target_statuses is None else sorted(target_statuses),
+                            strict_identity=strict_identity,
                         )
                 finally:
                     context.close()
@@ -364,6 +385,7 @@ def _apply_status_updates(
     *,
     run_id: str,
     record_statuses: Any = DEFAULT_RECORD_STATUSES,
+    strict_identity: bool = False,
 ) -> None:
     all_records = list(records)
     target_statuses = _normalize_record_statuses(record_statuses)
@@ -400,6 +422,7 @@ def _apply_status_updates(
     report["aggregate"]["answered_oldest_review_date"] = str((answered_stats or {}).get("oldest_review_date") or "")
     updates: list[dict[str, Any]] = []
     best_matches: dict[str, dict[str, Any]] = {}
+    ambiguous_ids: set[str] = set()
     matched_candidate_count = 0
     weak_matches_rejected = 0
     unmatched = 0
@@ -407,7 +430,7 @@ def _apply_status_updates(
         (row, _status_from_answered_row(row)) for row in answered_rows
     ]:
         candidate = _match_complaint_row_to_record(row, records)
-        if not candidate:
+        if not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
             if _weak_complaint_row_to_record(row, records):
                 weak_matches_rejected += 1
             unmatched += 1
@@ -427,11 +450,18 @@ def _apply_status_updates(
             "match_kind": candidate.get("kind") or "unknown",
         }
         previous = best_matches.get(feedback_id)
+        if previous is not None and strict_identity:ambiguous_ids.add(feedback_id)
         if previous is None or _sync_match_rank(current) > _sync_match_rank(previous):
             best_matches[feedback_id] = current
     duplicate_matches_skipped = max(0, matched_candidate_count - len(best_matches))
     for feedback_id, item in best_matches.items():
+        if feedback_id in ambiguous_ids:continue
         row = item["row"]
+        if strict_identity:
+            from packages.application.feedback_complaints_readback import seller_ids
+            expected = seller_ids((report.get("session") or {}).get("live_supplier_context") or {})
+            observed = seller_ids(row) | seller_ids(row.get("hidden_ids") or {})
+            if len(expected) != 1 or (observed and observed != expected):continue
         updated = journal.update_status(
             feedback_id,
             status=str(item.get("status") or "waiting_response"),
@@ -464,24 +494,23 @@ def _apply_status_updates(
 
 
 def _match_complaint_row_to_record(row: Mapping[str, Any], records: list[Mapping[str, Any]]) -> dict[str, Any] | None:
-    hidden_ids = row.get("hidden_ids") if isinstance(row.get("hidden_ids"), Mapping) else {}
-    feedback_id = str(
-        hidden_ids.get("feedback_id")
-        or row.get("feedback_id")
-        or row.get("seller_portal_feedback_id")
-        or row.get("review_id")
-        or ""
-    ).strip()
-    if feedback_id:
-        for record in records:
-            if str(record.get("feedback_id") or "").strip() == feedback_id:
-                return {"record": record, "reason": "feedback_id", "score": 100, "kind": "direct_id"}
+    from packages.application.feedback_complaints_readback import feedback_ids
+    explicit = feedback_ids(row)
+    if explicit:
+        if len(explicit) != 1:return None
+        identity = next(iter(explicit))
+        candidates = [record for record in records if str(record.get('feedback_id') or '').strip() == identity]
+        if len(candidates) == 1:
+            return {'record': candidates[0], 'reason':'feedback_id', 'score':100, 'kind':'direct_id'}
+        # An explicitly different review is never a text/composite match.
+        return None
     row_text = _norm(row.get("review_text_snippet"))
     row_product = _norm(row.get("product_title"))
     row_article = _norm(row.get("supplier_article") or row.get("nm_id") or row.get("wb_article"))
     row_category = _norm(row.get("complaint_reason"))
     row_description = _norm(row.get("complaint_description"))
     best: dict[str, Any] | None = None
+    tied = False
     for record in records:
         record_text = _record_review_text(record)
         record_product = _norm(record.get("product_name"))
@@ -519,7 +548,10 @@ def _match_complaint_row_to_record(row: Mapping[str, Any], records: list[Mapping
         candidate = {"record": record, "reason": "+".join(reasons), "score": score, "kind": "strong_composite"}
         if best is None or int(candidate["score"]) > int(best["score"]):
             best = candidate
-    return best
+            tied = False
+        elif int(candidate["score"]) == int(best["score"]):
+            tied = True
+    return None if tied else best
 
 
 def _weak_complaint_row_to_record(row: Mapping[str, Any], records: list[Mapping[str, Any]]) -> bool:

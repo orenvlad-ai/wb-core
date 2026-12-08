@@ -351,7 +351,26 @@
       "pip": ["openpyxl==3.1.5"]
     },
     "operator_spp_jobs": {"patterns": ["packages/application/operator_spp_jobs.py", "packages/application/wb_spp_tester.py", "packages/application/operator_operations.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"], "commands": [["python3", "apps/operator_spp_job_recovery_smoke.py"]], "pip": ["apsw==3.53.4.0", "openpyxl==3.1.5", "playwright==1.58.0"]},
-    "operator_business_settings": {"patterns": ["packages/application/operator_business_settings.py", "packages/application/operator_operations.py", "packages/application/registry_upload_db_backed_runtime.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/application/sku_inventory_balance.py", "packages/application/sku_management.py", "apps/operator_business_settings_fixture.py"], "commands": [["python3", "apps/operator_business_settings_smoke.py"]], "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]},
+    "personal_ui_settings": {
+      "patterns": [
+        "packages/application/personal_ui_*.py",
+        "apps/personal_ui_*.py",
+        "packages/application/operator_business_settings.py",
+        "packages/application/sku_inventory_balance.py",
+        "packages/application/sku_management.py",
+        "packages/application/registry_upload_db_backed_runtime.py",
+        "packages/adapters/registry_upload_http_entrypoint.py",
+        "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"
+      ],
+      "commands": [
+        ["python3", "apps/personal_ui_transfer_smoke.py"],
+        ["python3", "apps/personal_ui_identity_smoke.py"],
+        ["python3", "apps/personal_ui_mixed_smoke.py"],
+        ["python3", "apps/sheet_vitrina_v1_user_config_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "operator_business_settings": {"patterns": ["packages/application/personal_ui_*.py", "packages/application/operator_business_settings.py", "packages/application/operator_operations.py", "packages/application/registry_upload_db_backed_runtime.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/application/sku_inventory_balance.py", "packages/application/sku_management.py", "apps/operator_business_settings_fixture.py"], "commands": [["python3", "apps/operator_business_settings_smoke.py"]], "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]},
     "operator_feedback_schedules": {"patterns": ["packages/application/operator_feedback_complaint_schedules.py", "packages/application/sheet_vitrina_v1_feedbacks_auto_complaints.py", "packages/application/operator_operations.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"], "commands": [["python3", "apps/operator_feedback_schedules_smoke.py"]], "pip": ["apsw==3.53.4.0", "openpyxl==3.1.5", "playwright==1.58.0"]},
     "operator_complaint_runs": {"patterns": ["packages/application/operator_complaint_runs.py", "packages/application/operator_complaint_source_projection.py", "packages/application/operator_feedback_complaint_schedules.py", "packages/application/sheet_vitrina_v1_feedbacks_auto_complaints.py", "packages/application/operator_operations.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"], "commands": [["python3", "apps/operator_complaint_runs_smoke.py"], ["python3", "apps/operator_complaint_runs_http_smoke.py"], ["python3", "apps/operator_complaint_runs_browser_smoke.py"]], "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]},
     "operator_feedback_analysis_settings": {"patterns": ["packages/application/operator_feedback_analysis_settings.py", "packages/application/sheet_vitrina_v1_feedbacks_ai.py", "packages/application/operator_operations.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"], "commands": [["python3", "apps/operator_json_business_settings_smoke.py"]], "pip": ["apsw==3.53.4.0", "openpyxl==3.1.5", "playwright==1.58.0"]},
@@ -595,12 +614,53 @@
       ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
+    "secondary_worker_deploy": {
+      "patterns": [
+        "apps/secondary_worker_deploy*.py",
+        "apps/feedbacks_complaints_worker.py",
+        "apps/search_cluster_cleaner_service.py",
+        "apps/search_cluster_cleaner_release_probe*.py",
+        "apps/hosted_runtime_transport_reconcile.py",
+        "apps/registry_upload_http_entrypoint_hosted_runtime.py",
+        "packages/application/secondary_worker_release.py",
+        "artifacts/registry_upload_http_entrypoint/systemd/wb-core-search-cluster-cleaner.service",
+        "artifacts/registry_upload_http_entrypoint/systemd/wb-core-feedbacks-complaints-worker.service"
+      ],
+      "commands": [
+        ["python3", "apps/secondary_worker_deploy_smoke.py"],
+        ["python3", "apps/hosted_runtime_transport_reconcile_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_release_probe_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_release_readiness_smoke.py"]
+      ]
+    },
+    "feedbacks_complaints_isolation": {
+      "patterns": [
+        "packages/application/feedback_complaints_*.py",
+        "packages/application/secondary_service_entrypoints.py",
+        "apps/secondary_services_startup_smoke.py",
+        "packages/application/sheet_vitrina_v1_feedbacks*complaints.py",
+        "apps/seller_portal_automation_guard.py",
+        "apps/seller_portal_feedbacks_complaint*.py",
+        "apps/feedbacks_complaints*.py",
+        "apps/feedbacks_operational_isolation_smoke.py",
+        "apps/sheet_vitrina_v1_feedbacks_auto_complaints_tick.py"
+      ],
+      "commands": [
+        ["python3", "apps/feedbacks_complaints_isolation_smoke.py"],
+        ["python3", "apps/feedbacks_operational_isolation_smoke.py"],
+        ["python3", "apps/feedbacks_complaints_maintenance_smoke.py"],
+        ["python3", "apps/secondary_services_startup_smoke.py"],
+        ["python3", "apps/feedbacks_complaints_recovery_identity_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
+    },
     "search_cluster_cleaner": {
       "patterns": [
         "packages/contracts/search_cluster_cleaner.py",
         "packages/domain/search_cluster_*.py",
         "packages/application/search_cluster_cleaner*.py",
         "apps/search_cluster_cleaner*.py",
+        "apps/cleaner_warehouse_cycle_acceptance.py",
         "apps/registry_upload_http_entrypoint_live.py",
         "apps/registry_upload_http_entrypoint_hosted_runtime.py",
         "artifacts/registry_upload_http_entrypoint/nginx/public_route_allowlist.json",
@@ -621,6 +681,15 @@
           "apps/search_cluster_cleaner_holdout_smoke.py"
         ],
         ["python3", "apps/search_cluster_cleaner_write_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_separation_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_rollback_concurrency_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_rollback_source_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_audit_resume_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_audit_small_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_local_authority_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_capacity_resume_smoke.py"],
+        ["python3", "apps/search_cluster_cleaner_service_smoke.py"],
+        ["python3", "apps/cleaner_warehouse_cycle_acceptance.py", "cleaner_tx", "--split"],
         ["python3", "apps/search_cluster_cleaner_unknown_minus_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_initial_empty_smoke.py"],
         ["python3", "apps/search_cluster_cleaner_registry_smoke.py"],
@@ -2045,6 +2114,8 @@
     "operator_external_projections": {
       "patterns": [
         "packages/application/operator_external_operations.py",
+        "packages/application/operator_journal_sources.py",
+        "apps/operator_module_history_smoke.py",
         "packages/application/operator_operations.py",
         "packages/application/registry_upload_http_entrypoint.py",
         "packages/adapters/registry_upload_http_entrypoint.py",
@@ -2054,6 +2125,7 @@
         "apps/operator_external_forms_browser_smoke.py"
       ],
       "commands": [
+        ["python3", "apps/operator_module_history_smoke.py"],
         [
           "python3",
           "apps/operator_external_operations_smoke.py"

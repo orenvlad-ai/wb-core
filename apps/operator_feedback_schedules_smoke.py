@@ -83,7 +83,10 @@ class ScheduleTests(unittest.TestCase):
         body=self.body()
         with patch.object(source,'MAX_RECEIPTS',0):
             with self.assertRaisesRegex(source.SourceRejected,'capacity'):self.save(body)
-        self.assertIsNone(self.read());self.save(body);proof=source.raw(self.store.path)[source.LEDGER]
+        self.assertFalse(self.store.path.exists())
+        with self.assertRaises(journal.HistoryUnavailable):
+            self.read()
+        self.save(body);proof=source.raw(self.store.path)[source.LEDGER]
         self.store.add_run(dict(run_id='synthetic',status='running'))
         with patch.object(source,'MAX_READ_BYTES',1):
             with self.assertRaisesRegex(ValueError,'size_exceeded'):self.read()

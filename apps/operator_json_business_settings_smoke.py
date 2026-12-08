@@ -84,7 +84,9 @@ class PromptTests(unittest.TestCase):
         body=self.body(); path=self.block.prompt_store.path
         with patch.object(source,'atomic_write',side_effect=OSError('synthetic before replacement')):
             with self.assertRaises(OSError):self.save(body)
-        self.assertFalse(path.exists()); self.assertIsNone(self.read())
+        self.assertFalse(path.exists())
+        with self.assertRaises(journal.HistoryUnavailable):
+            self.read()
         with patch.object(source,'MAX_RECEIPTS',0):
             with self.assertRaisesRegex(source.SourceRejected,'capacity'):self.save(body)
         self.assertFalse(path.exists())
@@ -128,7 +130,10 @@ class PromptTests(unittest.TestCase):
 
     def test_native_symlink_source_denied_and_GET_creates_no_source_lock(self):
         path=self.block.prompt_store.path; lock=path.with_suffix(path.suffix+'.lock')
-        self.block.get_prompt(); self.read(); self.assertFalse(path.exists());self.assertFalse(lock.exists())
+        self.block.get_prompt()
+        with self.assertRaises(journal.HistoryUnavailable):
+            self.read()
+        self.assertFalse(path.exists());self.assertFalse(lock.exists())
         target=self.runtime/'foreign.json';target.write_text('{}');path.symlink_to(target)
         with self.assertRaisesRegex(ValueError,'path_unsafe'):self.read()
         with self.assertRaisesRegex(ValueError,'path_unsafe'):self.save(dict(operation_id='analysis-settings:fixture_identity_0001',prompt='Test',model='gpt-5.5',expected_source_revision=source.revision({})))

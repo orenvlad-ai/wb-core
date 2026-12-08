@@ -12,6 +12,62 @@ It restores the original timer enabled/active pairs and releases the same held
 barrier only after its exact target is independently proven. Receipt fields are
 `exact_target_state_restored=true`, `exact_prior_state_restored=false`.
 
+## Complaints timer dependency change (0248)
+
+For a completed deployment that removes the HTTP dependency from the complaints
+tick, preview the separate target explicitly. Use the final installed SHA, the
+completed deployment operation and the original maintenance window. Store the
+full JSON privately (mode 0600), verify its fingerprint and review every delta.
+
+```sh
+python3 apps/business_data_formula_resume.py preview \
+  --target complaints_http_dependency_removal \
+  --runtime-dir "$runtime" --app-dir "$app" --env-file "$env_file" \
+  --operation-id "$operation" --window-id "$window" --expected-sha "$sha"
+```
+
+The target accepts the two reviewed SHA-256 fragment hashes, the packaged and
+installed file, the original aggregate and canonical loaded ExecStart. It requires
+empty drop-ins, a loaded network dependency, removal of the registry dependency
+from both After and Wants, and NeedDaemonReload=no. New baselines retain both
+loaded dependency sets. For older baselines the prior directives are bound by
+the reviewed pre-change fragment digest. Their post-change After set must match
+the verified systemd installation: `-.mount`, `basic.target`, `network.target`,
+`sysinit.target`, `system.slice` and `systemd-journald.socket`. The reviewed
+plan retains the complete observed ordering set. It also verifies the original or independently proven
+formula pin and its live source hashes. When both units differ, the preceding
+private deployment claim must link this operation to the same window, original
+baseline, previously completed SHA, exact formula delta and live source hashes.
+The reviewed plan retains the predecessor operation, SHA and plan fingerprint.
+All other units, timer pairs, raw controls,
+owner, activity and admission checks use the normal exact target procedure.
+
+Only after the owner authorizes release of this window, run the same CLI with
+`apply`, the same identity arguments and target, plus `--reviewed-plan`,
+`--expected-fingerprint`, `--actor` and `--reason`. Read back the receipt and
+original timer pairs. An interrupted apply resumes with precisely that same
+plan and operation. Repeat after release returns the saved dated receipt.
+The release train can validate and retain this proof for a later held deployment
+without restoring timers. At the next mutation boundary it rechecks the same
+prepared claim against the installed revision. Preview and deployment keep the
+business write barrier held.
+
+The runtime retains each claim in a private operation-specific file. The
+legacy singleton remains readable by older release runners. If the owner write
+or acknowledgement is interrupted, read the owner and retry only the same
+operation. A prepared cancellation records its reviewed fingerprint before
+setting the terminal marker. Retry an interrupted cancellation with the same
+fingerprint. A cancelled prepared operation cannot start. Its predecessor is
+the installed owner only when the retained claim and a new read of the installed
+SHA, artifacts, baseline and barrier prove it. An already-started deployment
+continues to require its own recovery procedure.
+
+A subsequent independent pause starts with its own unchanged baseline. Its
+first claim archives the previous window's verified singleton before advancing
+the owner. A staged successor without a durable owner in that singleton requires the exact released
+predecessor plan. Operation-specific proofs and cancellation records remain
+bound to their original window.
+
 ## Required proof
 
 - Existing canonical deploy owner is `complete`, with the exact operation,

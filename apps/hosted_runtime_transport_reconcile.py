@@ -96,6 +96,22 @@ def _exact_sha(value: str, name: str) -> str:
     return normalized
 
 
+def _requires_worker_readback(sha, *, root=ROOT):
+    """Choose the contract from the exact trusted Git tree, never remote files."""
+    result = subprocess.run(['git', 'ls-tree', '--name-only', sha, '--', 'apps/secondary_worker_deploy.py'],
+                            cwd=root, text=True, capture_output=True, check=True, timeout=20)
+    return result.stdout.strip() == 'apps/secondary_worker_deploy.py'
+
+
+def _worker_proof_shell(target, phase, sha, operation):
+    runtime = target.runtime_env['REGISTRY_UPLOAD_RUNTIME_DIR']
+    cleaner = shlex.join(['/usr/bin/python3', 'apps/search_cluster_cleaner_release_probe.py',
+                          '--phase', phase, '--expected-sha', sha, '--runtime-dir', runtime])
+    workers = shlex.join(['/usr/bin/python3', 'apps/secondary_worker_deploy.py', phase,
+                          '--operation', operation, '--expected-sha', sha, '--runtime-dir', runtime])
+    return f'cd {shlex.quote(target.target_dir)} && {cleaner} && {workers}'
+
+
 def _remote_command(
     target: HostedRuntimeTarget,
     operation: str,
@@ -106,6 +122,7 @@ def _remote_command(
     expected_main_pid: int = 0,
     expected_post_metadata_sha256: str = "",
     deploy_operation: str = "",
+    worker_proof_required: bool = False,
 ) -> list[str]:
     target_dir = shlex.quote(target.target_dir.rstrip("/"))
     service = shlex.quote(target.service_name)
@@ -209,6 +226,11 @@ def _remote_command(
             " except FileNotFoundError: pass\n"
             "print(json.dumps({'status':'finalized','metadata_sha256':expected_post},sort_keys=True))\nPY"
         )
+        if worker_proof_required:
+            proof = _worker_proof_shell(target, 'before_complete', expected_sha, deploy_operation)
+            shell = proof + ' && (\n' + shell + '\n)'
+    elif operation == 'worker-readback':
+        shell = _worker_proof_shell(target, 'after_complete', expected_sha, deploy_operation)
     elif operation == "daemon-reload":
         shell = "systemctl daemon-reload"
     elif operation == "restart":
@@ -361,6 +383,18 @@ def reconcile(
         raise ValueError("attempts must be between 1 and 5")
 
     history: list[dict[str, Any]] = []
+    worker_proof = (target.target_id == 'wb_core_eu_hosted_runtime_active'
+                    and _requires_worker_readback(expected))
+
+    def workers_confirmed(attempt):
+        if not worker_proof:
+            return True
+        result = runner(_remote_command(target, 'worker-readback', expected_sha=expected,
+                                         deploy_operation=deploy_operation))
+        history.append(dict(attempt=attempt, operation='secondary-workers-after-complete',
+                            returncode=result.returncode))
+        return result.returncode == 0
+
     repairs_applied = False
     safe_finalize_applied = False
     safe_finalize_plan: dict[str, Any] | None = None
@@ -374,6 +408,8 @@ def reconcile(
                 target.target_id,
                 require_deployment_complete=require_deployment_complete,
             ):
+                if evidence.deployment_complete and not workers_confirmed(attempt):
+                    break
                 return {
                     "status": "reconciled",
                     "transport": "transport-indeterminate",
@@ -443,7 +479,7 @@ def reconcile(
                             expected_metadata_sha256=evidence.metadata_sha256,
                             expected_runtime_sha256=evidence.runtime_sha256,
                             expected_main_pid=evidence.main_pid,
-                            deploy_operation=deploy_operation,
+                            deploy_operation=deploy_operation, worker_proof_required=worker_proof,
                             expected_post_metadata_sha256=str(
                                 safe_finalize_plan["expected_effects"][
                                     "post_metadata_sha256"
@@ -495,6 +531,8 @@ def reconcile(
                         and post.runtime_sha256 == evidence.runtime_sha256
                     ):
                         safe_finalize_applied = True
+                        if not workers_confirmed(attempt):
+                            break
                         return {
                             "status": "reconciled",
                             "transport": "transport-indeterminate",

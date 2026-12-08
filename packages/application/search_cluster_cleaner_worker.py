@@ -4,7 +4,7 @@ import json
 from contextlib import nullcontext
 import time
 from packages.application.search_cluster_cleaner import KeywordCleaner
-from packages.contracts.search_cluster_cleaner import CleanerError, ReadSource, Target, digest
+from packages.contracts.search_cluster_cleaner import CleanerError, ReadSource, Target, digest, RESOURCE_WAIT_CODES
 
 
 class CleanerWorker:
@@ -32,12 +32,19 @@ class CleanerWorker:
         if self.readback:
             try:self._readback() # independent of enabled/account slot
             except CleanerError as exc:return dict(state='held',reason=exc.code)
+        if self.writer:
+            from packages.application.search_cluster_cleaner_audit_transport import require_dispatch_capacity
+            try:require_dispatch_capacity(app.store)
+            except CleanerError as exc:
+                if exc.code in RESOURCE_WAIT_CODES:return dict(state='waiting',reason=exc.code)
+                raise
         app.scheduler_tick();run=app.claim_run(generation=self.generation)
         if not run:return None
         rid,token=run['run_id'],run['worker_token']
         with app.store.transaction() as c:
             app._lease(c,rid,token,self.generation)
             c.execute('UPDATE cleaner_runs SET transport_enabled=? WHERE run_id=?',(int(self.writer is not None),rid))
+            if run['reason'] in RESOURCE_WAIT_CODES:c.execute("UPDATE cleaner_runs SET reason='' WHERE run_id=?",(rid,))
         start=self.monotonic();attempted=0;reason='';remaining=[]
         try:
             if run['kind']=='manual_apply':
@@ -66,6 +73,7 @@ class CleanerWorker:
                             app._lease(c,rid,token,self.generation)
                             app._record_target(c,rid,target,'done',snapshot.complete,'',snapshot.observed_at,{},snapshot.source_times)
                     except CleanerError as exc:
+                        if exc.code in RESOURCE_WAIT_CODES:return self._park(run,token,target,exc.code)
                         if exc.code in {'disabled','lease_lost','generation_conflict'}:raise
                         app.record_target_error(rid,token,self.generation,target,exc.code)
                         if exc.code in {'unauthorized','forbidden','account_mismatch','external_hold','restore_journal_gap','target_budget','read_budget'}:
@@ -87,6 +95,7 @@ class CleanerWorker:
                         app.record_snapshot(rid,token,self.generation,snapshot)
                         if snapshot.complete:self._apply(rid,token,snapshot)
                 except CleanerError as exc:
+                    if exc.code in RESOURCE_WAIT_CODES:return self._park(run,token,target,exc.code)
                     if exc.code in {'lease_lost','generation_conflict','disabled'}:raise
                     app.record_target_error(rid,token,self.generation,target,exc.code,retry_after_seconds=int(getattr(exc,'retry_after',0)))
                     if exc.code in {'unauthorized','account_mismatch','forbidden','external_hold','restore_journal_gap'}:
@@ -103,6 +112,15 @@ class CleanerWorker:
             return app.finish_run(rid,token,self.generation,reason=exc.code,remaining=remaining)
         except (TimeoutError,ConnectionError,OSError):
             return app.finish_run(rid,token,self.generation,reason='catalog_unavailable',remaining=remaining)
+
+    def _park(self,run,token,target,reason):
+        app=self.cleaner;rid=run['run_id']
+        with app.store.transaction() as c:
+            app._lease(c,rid,token,self.generation)
+            c.execute("UPDATE cleaner_run_targets SET state='resume_required',reason=? WHERE run_id=? AND target=?",(reason,rid,target.key))
+            c.execute("UPDATE cleaner_runs SET state='queued',phase='waiting_resources',reason=?,worker_token=NULL,worker_generation=NULL,lease_expires_at=NULL WHERE run_id=?",(reason,rid))
+            app._event(c,'resource_wait',dict(reason=reason,target=target.key),run_id=rid)
+        return dict(run_id=rid,state='queued',reason=reason)
 
 
 class ManualCleanerWorker:
@@ -157,6 +175,10 @@ class ManualCleanerWorker:
             production_operation_id=production_operation_id,prestate_sha256=expected_prestate,
             candidate_sha256=reviewed_candidate or expected_candidate)
         token=run['worker_token'];scope_digest=self._scope(run_id,targets)
+        if run['reason'] in RESOURCE_WAIT_CODES:
+            with self.cleaner.store.transaction() as c:
+                self.cleaner._lease(c,run_id,token,self.generation)
+                c.execute("UPDATE cleaner_runs SET reason='' WHERE run_id=?",(run_id,))
         if run['kind']=='scan':
             try:
                 snapshots=self._read(targets)
@@ -186,6 +208,15 @@ class ManualCleanerWorker:
                 # durable for the separate readback-only production action.
                 readback=CleanerReadback(self.cleaner,self.source,generation=self.generation)
                 for operation in operations:readback.tick(operation_id=operation)
+            except CleanerError as exc:
+                if exc.code in RESOURCE_WAIT_CODES:
+                    with self.cleaner.store.transaction() as c:
+                        # The exact recovery path must still prove no seal or
+                        # dispatch before it can requeue this same manual run.
+                        c.execute('UPDATE cleaner_runs SET lease_expires_at=?,reason=? WHERE run_id=? AND worker_token=?',
+                                  (self.cleaner.clock(),exc.code,run_id,token))
+                        self.cleaner._event(c,'resource_wait',dict(reason=exc.code),run_id=run_id)
+                raise
             finally:
                 self.cleaner.close_manual_window()
         return self.cleaner.finish_run(run_id,token,self.generation,manual_only=True)
