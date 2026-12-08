@@ -1247,7 +1247,7 @@
       ],
       "commands": [
         ["python3", "apps/supplier_payment_distribution_smoke.py"],
-        ["python3", "apps/supplier_payment_distribution_browser_smoke.py"]
+        ["python3", "apps/operator_cny_documents_browser_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5", "pypdf==6.4.1", "playwright==1.58.0"]
     },
