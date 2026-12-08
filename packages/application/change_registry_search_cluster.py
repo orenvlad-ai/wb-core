@@ -172,6 +172,22 @@ def migrate_search_cluster_schema(conn, schema_sql, *, upgrade_bidirectional=Fal
             conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT,'immutable cluster evidence'); END")
 
 
+def missing_evidence_chunks(conn, evidence_digest, raw):
+    """Verify the staged rows before inserting anything in the owner's transaction."""
+    missing = {}
+    for start in range(0, len(raw), EVIDENCE_CHUNK_BYTES):
+        index = start // EVIDENCE_CHUNK_BYTES
+        chunk = raw[start:start + EVIDENCE_CHUNK_BYTES]
+        missing[index] = (evidence_digest, index, chunk, hashlib.sha256(chunk).hexdigest())
+    for index, payload, checksum in conn.execute(
+        f'SELECT chunk_no,payload,content_sha256 FROM {CHUNKS_TABLE} WHERE evidence_digest=?', (evidence_digest,)
+    ):
+        expected = missing.pop(index, None)
+        if expected is None or (payload, checksum) != expected[2:]:
+            raise ValueError('conflicting staged cleaner evidence chunk')
+    return missing.values()
+
+
 def evidence_reference(conn, evidence, evidence_digest):
     """Store an immutable proof once; old inline evidence remains readable."""
     from packages.application.change_registry import canonical_json
@@ -184,11 +200,11 @@ def evidence_reference(conn, evidence, evidence_digest):
     if conn.execute(f'SELECT 1 FROM {PAYLOAD_TABLE} WHERE evidence_digest=?',(evidence_digest,)).fetchone():
         return reference
     raw=canonical_json(evidence).encode('utf-8')
-    chunks=[raw[start:start+EVIDENCE_CHUNK_BYTES] for start in range(0,len(raw),EVIDENCE_CHUNK_BYTES)]
-    conn.executemany(f'INSERT INTO {CHUNKS_TABLE} VALUES(?,?,?,?)',
-                    [(evidence_digest,i,chunk,hashlib.sha256(chunk).hexdigest()) for i,chunk in enumerate(chunks)])
+    missing = missing_evidence_chunks(conn, evidence_digest, raw)
+    conn.executemany(f'INSERT INTO {CHUNKS_TABLE} VALUES(?,?,?,?)', missing)
+    count = (len(raw) + EVIDENCE_CHUNK_BYTES - 1) // EVIDENCE_CHUNK_BYTES
     conn.execute(f'INSERT INTO {PAYLOAD_TABLE} VALUES(?,?,?,?)',
-                 (evidence_digest,len(raw),len(chunks),hashlib.sha256(raw).hexdigest()))
+                 (evidence_digest,len(raw),count,hashlib.sha256(raw).hexdigest()))
     return reference
 
 

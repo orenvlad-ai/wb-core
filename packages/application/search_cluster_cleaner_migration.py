@@ -568,18 +568,42 @@ def shadow_import(store, guard=None, *, evidence):
         return receipt
 
 
-def _verify_linked_payloads(conn):
+def _verify_linked_payloads(conn, *, allow_staged=False):
     from packages.application import change_registry_search_cluster as domain
+    from packages.application.change_registry import canonical_json
     domain.verify_tracked_payload_pair(conn)
     if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (domain.PAYLOAD_TABLE,)).fetchone():
         return
     # Administrative transfer can carry a payload even while its historical
     # readback is still inline. Check each selected payload just once, using
     # the same decoding, chunk checksums and digest as a real reference read.
-    for metadata in conn.execute(_history_queries()[domain.PAYLOAD_TABLE]):
-        key = metadata['evidence_digest']
+    if not conn.execute(
+        f'SELECT EXISTS(SELECT 1 FROM {domain.PAYLOAD_TABLE}) OR EXISTS(SELECT 1 FROM {domain.CHUNKS_TABLE})'
+    ).fetchone()[0]:
+        return
+    readbacks = _history_queries()[domain.EVIDENCE_TABLE]
+    linked = f'SELECT DISTINCT evidence_digest FROM ({readbacks})'
+    # Start with the transferred readbacks. The two primary-key probes need
+    # neither foreign payloads nor the bytes of a partially staged chunk.
+    for key, has_metadata in conn.execute(f'''
+        SELECT r.evidence_digest, p.evidence_digest IS NOT NULL
+        FROM ({linked}) r LEFT JOIN {domain.PAYLOAD_TABLE} p USING(evidence_digest)
+        WHERE p.evidence_digest IS NOT NULL OR EXISTS(
+            SELECT 1 FROM {domain.CHUNKS_TABLE} ch WHERE ch.evidence_digest=r.evidence_digest)
+    '''):
+        if not has_metadata and not allow_staged:
+            raise CleanerError('migration_audit_pending',
+                               'Найдены фрагменты без метаданных. Перенос ожидает сверки публикации доказательства чистки', 423)
         try:
-            domain.resolve_evidence(conn, canonical(dict(cleaner_evidence_ref=key, version=1)), key)
+            if has_metadata:
+                domain.resolve_evidence(conn, canonical(dict(cleaner_evidence_ref=key, version=1)), key)
+            else:
+                # Transport can have an exact staged prefix and inline historical
+                # evidence. Any already-normalized reference must still resolve.
+                row = conn.execute(f"""SELECT evidence_json FROM ({readbacks}) WHERE evidence_digest=?
+                    ORDER BY (json_type(evidence_json,'$.cleaner_evidence_ref') IS NOT NULL) DESC LIMIT 1""", (key,)).fetchone()
+                evidence = domain.resolve_evidence(conn, row[0], key)
+                domain.missing_evidence_chunks(conn, key, canonical_json(evidence).encode('utf-8'))
         except (ValueError, TypeError, KeyError) as exc:
             raise CleanerError('migration_audit_gap', 'Не подтверждено связанное доказательство чистки', 409) from exc
 
@@ -1497,7 +1521,7 @@ def localize(store, guard, *, evidence, hook=None):
                 raise CleanerError('transition_identity_conflict', 'Исходная копия изменилась', 409)
             receiver_check = _verify_localize_receiver(target, source)
             counts = merge_cleaner_history(source, target)
-            _verify_linked_payloads(target)
+            _verify_linked_payloads(target, allow_staged=True)
             target.execute('UPDATE cleaner_audit_source SET acknowledged=? WHERE singleton=1',
                            (receiver_check['received_sequence'],))
             stream = target.execute('SELECT stream_id FROM cleaner_audit_source WHERE singleton=1').fetchone()[0]

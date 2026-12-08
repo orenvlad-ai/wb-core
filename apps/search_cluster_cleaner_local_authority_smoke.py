@@ -81,7 +81,7 @@ class AuthorityChecks(unittest.TestCase):
     def test_partial_payload_pair_and_linked_incomplete_metadata_preserve_owner(self):
         from packages.application import change_registry_search_cluster as domain, dependency_proof as proof
         from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
-        for shape in ('metadata only', 'chunks only', 'missing chunk', 'complete'):
+        for shape in ('metadata only', 'chunks only', 'missing chunk', 'staged chunk', 'complete'):
             with self.subTest(shape=shape), fixture() as f:
                 self.run_once(f)
                 f.guard.hold(reason='offline')
@@ -91,9 +91,9 @@ class AuthorityChecks(unittest.TestCase):
                     inline, key = c.execute(f'SELECT evidence_json,evidence_digest FROM {domain.EVIDENCE_TABLE} LIMIT 1').fetchone()
                     data = inline.encode()
                     checksum = hashlib.sha256(data).hexdigest()
-                    if shape != 'chunks only':
+                    if shape not in ('chunks only', 'staged chunk'):
                         c.execute(f'INSERT INTO {domain.PAYLOAD_TABLE} VALUES(?,?,1,?)', (key, len(data), checksum))
-                    if shape in ('chunks only', 'complete'):
+                    if shape in ('chunks only', 'staged chunk', 'complete'):
                         c.execute(f'INSERT INTO {domain.CHUNKS_TABLE} VALUES(?,0,?,?)', (key, data, checksum))
                     if shape in ('metadata only', 'chunks only'):
                         missing = domain.CHUNKS_TABLE if shape == 'metadata only' else domain.PAYLOAD_TABLE
@@ -127,20 +127,81 @@ class AuthorityChecks(unittest.TestCase):
                              lambda: cutover(f.store, f.guard, evidence='next', expected_shadow_digest=shadow['digest'])):
                     with self.assertRaises(CleanerError) as failure:
                         call()
-                    self.assertEqual(failure.exception.code, 'migration_audit_gap' if shape == 'missing chunk' else 'migration_dependency_schema')
+                    expected = {'missing chunk': 'migration_audit_gap', 'staged chunk': 'migration_audit_pending'}
+                    self.assertEqual(failure.exception.code, expected.get(shape, 'migration_dependency_schema'))
                 self.assertFalse(f.store.separated)
                 self.assertEqual((receipt.read_bytes(), f.guard.path.read_bytes()), saved)
                 with f.store.read() as c:
                     self.assertEqual(domain.resolve_evidence(c, inline, key), json.loads(inline))
                     if shape in ('metadata only', 'chunks only'):
                         self.assertIsNone(c.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (missing,)).fetchone())
-                    if shape == 'chunks only':
+                    if shape in ('chunks only', 'staged chunk'):
                         self.assertEqual(tuple(c.execute(f'SELECT * FROM {domain.CHUNKS_TABLE} WHERE evidence_digest=?',
                                                         (key,)).fetchone()), (key, 0, data, checksum))
                     else:
                         self.assertEqual(tuple(c.execute(f'SELECT * FROM {domain.PAYLOAD_TABLE} WHERE evidence_digest=?',
                                                         (key,)).fetchone()), (key, len(data), 1, checksum))
                 self.assertEqual(len(f.fake.writes), 1)
+
+    def test_localize_and_confirm_resume_real_staged_chunk_batch(self):
+        from packages.application import change_registry_search_cluster as domain
+        from packages.application.change_registry import canonical_digest, canonical_json
+        from packages.application import search_cluster_cleaner_audit_stage as staging
+        with fixture() as f:
+            self.run_once(f)
+            f.clock.advance(2)
+            with f.store.transaction() as c:
+                op, inline = c.execute(f'SELECT operation_id,evidence_json FROM {domain.EVIDENCE_TABLE} '
+                                       'JOIN change_registry_items USING(change_item_id) LIMIT 1').fetchone()
+                evidence = dict(json.loads(inline), sample='x' * (10 * domain.EVIDENCE_CHUNK_BYTES))
+                key = canonical_digest(evidence)
+                raw = canonical_json(evidence).encode()
+                confirm = dict(operation_id=op, observed_at=f.clock(), before_at=f.clock(),
+                               present_queries=set(evidence['minus']), evidence=evidence)
+                domain.confirm_in_transaction(c, **confirm)
+            f.guard.hold(reason='offline')
+            shadow = shadow_import(f.store, f.guard, evidence='initial copy')
+            cutover(f.store, f.guard, evidence='start transport', expected_shadow_digest=shadow['digest'],
+                    audit_mode='legacy_transport')
+            with f.store.read() as c:
+                sequence = c.execute('SELECT max(sequence) FROM cleaner_audit_outbox').fetchone()[0]
+            def crash_after_batch(where, event):
+                if where == 'after_write_transaction' and event.get('audit_phase') == 'payload_chunk' and event['sequence'] == sequence:
+                    raise Crash()
+            with patch.object(staging, 'small_publication', return_value=False), self.assertRaises(Crash):
+                for _ in range(sequence + 1):
+                    deliver_audit(f.store, hook=crash_after_batch)
+            parts = f'SELECT chunk_no,payload,content_sha256 FROM {domain.CHUNKS_TABLE} WHERE evidence_digest=? ORDER BY chunk_no'
+            meta = f'SELECT 1 FROM {domain.PAYLOAD_TABLE} WHERE evidence_digest=?'
+            with f.store.registry.session('operational', mode='ro', operation='inspect_committed_batch') as c:
+                prefix = [tuple(r) for r in c.execute(parts, (key,))]
+                self.assertEqual([r[0] for r in prefix], list(range(8)))
+                self.assertIsNone(c.execute(meta, (key,)).fetchone())
+            localize(f.store, f.guard, evidence='retain staged proof')
+            with f.store.transaction() as c:
+                self.assertEqual([tuple(r) for r in c.execute(parts, (key,))], prefix)
+                tail = raw[8 * domain.EVIDENCE_CHUNK_BYTES:9 * domain.EVIDENCE_CHUNK_BYTES]
+                for index, data, checksum in ((99, tail, hashlib.sha256(tail).hexdigest()),
+                                              (8, b'foreign', hashlib.sha256(b'foreign').hexdigest()),
+                                              (8, tail, '0' * 64)):
+                    c.execute('SAVEPOINT invalid_part')
+                    c.execute(f'INSERT INTO {domain.CHUNKS_TABLE} VALUES(?,?,?,?)', (key, index, data, checksum))
+                    with self.assertRaisesRegex(ValueError, 'conflicting staged'):
+                        domain.confirm_in_transaction(c, **confirm)
+                    self.assertIsNone(c.execute(meta, (key,)).fetchone())
+                    self.assertEqual(len(list(c.execute(parts, (key,)))), len(prefix) + 1)
+                    c.execute('ROLLBACK TO invalid_part')
+                    c.execute('RELEASE invalid_part')
+                domain.confirm_in_transaction(c, **confirm)
+            with f.store.read() as c:
+                rows = [tuple(r) for r in c.execute(parts, (key,))]
+                self.assertEqual(rows[:len(prefix)], prefix)
+                self.assertGreater(len(rows), len(prefix))
+                self.assertEqual(b''.join(r[1] for r in rows), raw)
+                reference = canonical_json(dict(cleaner_evidence_ref=key, version=1))
+                self.assertEqual(domain.resolve_evidence(c, reference, key), evidence)
+            self.assertTrue(f.guard._load()['hold'])
+            self.assertEqual(len(f.fake.writes), 1)
 
     def test_offline_images_restore_two_points_without_replacing_operational_or_admission(self):
         from apps.search_cluster_cleaner_recovery_image import restore, snapshot
