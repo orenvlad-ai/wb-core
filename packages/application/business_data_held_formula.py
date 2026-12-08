@@ -100,6 +100,14 @@ def unchanged(runtime, state, current, *, app_dir, systemd, activity_reader,
     """Return an exact plan only for canonical formula drift; never resume."""
     runtime = Path(runtime).resolve()
     owner = deploy.load(runtime) if deploy_claim else None
+    if owner and owner['phase'] in {'complete', 'cancelled'}:
+        if owner['window_id'] != state['window_id']:
+            # This independent held window has its own timer/config snapshot.
+            # The completed deployment from another window grants no delta.
+            pause._unchanged(state, current)
+            return None
+        if owner['baseline_fingerprint'] != state['baseline_fingerprint']:
+            raise RuntimeError('held deploy reused window has a different baseline')
     retained = (read_claim(runtime, owner['operation_id'])
                 if deploy_claim and owner and owner['phase'] in {'prepared', 'cancelled'} else None)
     if not retained or retained.get('operation_id') != owner['operation_id']:
@@ -160,6 +168,32 @@ def complaints_changed(state, current):
     unit = formula.COMPLAINTS_UNIT
     return (pause._unit_fingerprint(state['baseline']['units'][unit])
             != pause._unit_fingerprint(current['units'][unit]))
+
+
+def retire_prior_window_claim(runtime, owner, window_id):
+    if not owner or owner['window_id'] == window_id or owner['phase'] not in {'complete', 'cancelled'}:
+        return
+    path = Path(runtime) / FILENAME
+    previous = schedule.read_private(path, optional=True)
+    if previous is None:
+        return
+    # A lost write may also have staged a successor without creating its
+    # owner. Only the exact archived release of that predecessor closes it.
+    schedule.signed(previous, SCHEMA)
+    plan = previous['plan']
+    if previous.get('operation_id') == owner['operation_id']:
+        _bound_plan(runtime, owner, plan['app_dir'], plan['unit_directory'])
+    else:
+        released = formula.load(runtime, plan['operation_id'])
+        if (not released or released['phase'] != 'released' or released['plan'] != plan
+                or plan['window_id'] != owner['window_id']
+                or plan['baseline_fingerprint'] != owner['baseline_fingerprint']
+                or completed_owner(runtime, owner, plan['app_dir'], plan['unit_directory']) != plan['authority']['owner']):
+            raise RuntimeError('unconsumed held formula claim proof exists')
+    _retain_exact(operation_file(runtime, previous['operation_id']), previous)
+    path.unlink()
+    # The succeeding owner save fsyncs this same directory. Before that save
+    # the prior owner still resolves its immutable copy on a retry.
 
 
 def retain_claim(runtime, operation, owner, plan):

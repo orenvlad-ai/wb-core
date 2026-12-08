@@ -62,6 +62,12 @@ the installed owner only when the retained claim and a new read of the installed
 SHA, artifacts, baseline and barrier prove it. An already-started deployment
 continues to require its own recovery procedure.
 
+A subsequent independent pause starts with its own unchanged baseline. Its
+first claim archives the previous window's verified singleton before advancing
+the owner. A staged successor without a durable owner in that singleton requires the exact released
+predecessor plan. Operation-specific proofs and cancellation records remain
+bound to their original window.
+
 ## Required proof
 
 - Existing canonical deploy owner is `complete`, with the exact operation,
