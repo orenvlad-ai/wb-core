@@ -80,7 +80,8 @@ class HeldClaimTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.claim(readback_only=True)
         prepared = self.claim()
-        deploy.start(self.runtime, prepared['operation_id'], 'b' * 40)
+        deploy.start(self.runtime, prepared['operation_id'], 'b' * 40,
+                     formula_context=dict(app_dir=self.app, unit_directory=self.units, **self.options))
         for readback in (False, True):
             with self.assertRaises(RuntimeError):
                 self.claim(readback_only=readback)
