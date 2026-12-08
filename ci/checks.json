@@ -1236,6 +1236,21 @@
       "commands": [["python3", "apps/supplier_financial_documents_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
     },
+    "supplier_payment_distribution": {
+      "patterns": [
+        "packages/application/supplier_payment_*.py",
+        "packages/adapters/templates/sheet_vitrina_v1_payment_distribution.js",
+        "packages/application/cny_ledger.py",
+        "packages/application/supplier_financial_documents.py",
+        "packages/application/operator_supplier_history_sources.py",
+        "apps/supplier_payment_distribution*_smoke.py"
+      ],
+      "commands": [
+        ["python3", "apps/supplier_payment_distribution_smoke.py"],
+        ["python3", "apps/operator_cny_documents_browser_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1", "playwright==1.58.0"]
+    },
     "supplier_invoice_correction": {
       "patterns": ["packages/application/supplier_invoice_*.py", "packages/adapters/templates/sheet_vitrina_v1_invoice_correction.js", "apps/supplier_invoice_correction_smoke.py"],
       "commands": [["python3", "apps/supplier_invoice_correction_smoke.py"]],

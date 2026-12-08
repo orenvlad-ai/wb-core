@@ -204,6 +204,7 @@ def build_supplier_payment_readiness(
     seen: set[str] = set()
     derived_paid = Decimal("0")
     allocation_invalid = False
+    has_distributed_payment = False
     for raw in cny_documents:
         document = dict(raw)
         if str(document.get("document_type") or "") != CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT:
@@ -214,6 +215,11 @@ def build_supplier_payment_readiness(
             FINANCIAL_DOCUMENT_PARSE_STATUS_PARSED,
         }:
             continue
+        if "payment_counted" in document:
+            has_distributed_payment = True
+            if not document["payment_counted"]:
+                allocation_invalid = True
+                continue
         identity = str(document.get("document_id") or "").strip() or "sha256:" + hashlib.sha256(
             json.dumps(
                 {
@@ -240,7 +246,7 @@ def build_supplier_payment_readiness(
         )
 
     header_paid = _parse_decimal(shipment.get("cny_paid_amount"))
-    confirmed_paid = max(Decimal("0"), header_paid or Decimal("0"), derived_paid)
+    confirmed_paid = derived_paid if has_distributed_payment else max(Decimal("0"), header_paid or Decimal("0"), derived_paid)
     blockers: list[dict[str, str]] = []
     if allocation_invalid:
         blockers.append({"code": "supplier_payment_allocation_invalid", "reason_ru": "Не подтверждено распределение оплаты и переплаты поставщику."})
@@ -578,6 +584,10 @@ def build_supplier_payment_fee_blocks(
                 }[status],
                 "evidence_source": evidence_source,
                 "fee_line_count": len(fee_rows),
+                **({"allocation_comment": " ".join(
+                    f"По выписке {item['bank_amount']} {item['currency']}, на этот инвойс отнесено {item['amount']} {item['currency']} пропорционально оплате по ПП № {payment_number}."
+                    for item in fee_rows if item.get("payment_line_id") and item.get("bank_amount") is not None
+                )} if payment.get("invoice_payment_line") else {}),
                 "fee_total": fee_totals.get(currencies[0]) if len(currencies) == 1 else None,
                 "fee_currency": currencies[0] if len(currencies) == 1 else "",
                 "fee_totals": fee_totals,
@@ -632,11 +642,13 @@ def build_supplier_payment_fee_blocks(
 
 
 def supplier_payment_fee_fingerprint(payment: Mapping[str, Any]) -> str:
+    from packages.application import supplier_payment_parts as invoice_parts
     payload = {
         "document_id": str(payment.get("document_id") or ""),
         "linked_financial_document_id": str(payment.get("linked_financial_document_id") or ""),
         "operation_date": str(payment.get("operation_date") or payment.get("document_date") or "")[:10],
-        "amount": str(payment.get("cny_amount") or payment.get("amount") or ""),
+        "amount": str(payment.get("bank_amount_cny") or payment.get("cny_amount") or payment.get("amount") or ""),
+        **({"allocation_revision": revision} if (revision := invoice_parts.distribution(payment).get("revision")) else {}),
         "currency": str(payment.get("currency") or "CNY").upper(),
     }
     return "sha256:" + hashlib.sha256(
@@ -943,14 +955,15 @@ class SupplierFinancialDocumentsBlock:
     ) -> dict[str, Any]:
         self._ensure_supplier_order(supplier_order_id)
         shipment = _supplier_order_shipment_with_linked_contract(self.runtime, self.runtime.load_supplier_shipment(supplier_order_id) or {})
-        stored_documents = self.runtime.list_supplier_financial_documents(
-            supplier_order_id
-        )
+        from packages.application import supplier_payment_parts as invoice_parts
+        facts = invoice_parts.runtime_sources(self.runtime, supplier_order_id)
+        facts = invoice_parts.dto_sources(facts) if facts is not None else None
+        stored_documents = facts["financial_documents"] if facts is not None else self.runtime.list_supplier_financial_documents(supplier_order_id)
         all_documents = [
             apply_supplier_order_document_match(self._with_download_path(item), shipment)
             for item in (
                 self._refresh_saved_document_parses(stored_documents)
-                if refresh_saved_parses
+                if refresh_saved_parses and facts is None
                 else stored_documents
             )
         ]
@@ -972,12 +985,9 @@ class SupplierFinancialDocumentsBlock:
         lines = self._with_cny_fee_equivalents(
             [
                 item
-                for item in self.runtime.list_supplier_financial_expense_lines(
-                    supplier_order_id
-                )
-                if str(item.get("financial_document_id") or "")
-                in active_document_ids
-            ]
+                for item in (facts["financial_expense_lines"] if facts is not None else self.runtime.list_supplier_financial_expense_lines(supplier_order_id))
+                if str(item.get("financial_document_id") or "") in active_document_ids
+            ], facts=facts
         )
         return {
             "contract_name": "sheet_vitrina_v1_supplier_financial_documents",
@@ -1775,6 +1785,8 @@ class SupplierFinancialDocumentsBlock:
         file_bytes: bytes,
         uploaded_filename: str | None = None,
         uploaded_content_type: str | None = None,
+        anchor_choices: Mapping[str, Any] | None = None,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         self._ensure_supplier_order(supplier_order_id)
         if not file_bytes:
@@ -1785,14 +1797,14 @@ class SupplierFinancialDocumentsBlock:
         content_type = str(uploaded_content_type or "").split(";", 1)[0].strip().lower() or FINANCIAL_DOCUMENT_CONTENT_TYPE
         file_sha256 = hashlib.sha256(file_bytes).hexdigest()
         existing = self._find_existing_bank_fee_statement(supplier_order_id, file_sha256)
-        if existing is not None:
+        if existing is not None and not refresh and not anchor_choices:
             return self._bank_fee_statement_preview_response(existing, idempotent=True)
 
         existing_preview = self._find_bank_fee_preview(
             supplier_order_id=supplier_order_id,
             source_sha256=file_sha256,
         )
-        if existing_preview is not None:
+        if existing_preview is not None and not refresh and not anchor_choices:
             return self._bank_fee_statement_preview_response(
                 existing_preview,
                 idempotent=True,
@@ -1848,10 +1860,14 @@ class SupplierFinancialDocumentsBlock:
             self.runtime,
             self.runtime.load_supplier_shipment(supplier_order_id) or {},
         )
+        assignments = self.runtime.list_supplier_bank_operation_assignments()
+        existing_anchors = {item["semantic_operation_id"]: (item.get("raw") or {}).get("matched_anchor_document_id")
+                            for item in assignments}
         preview = build_bank_fee_statement_import_preview(
             normalized,
             shipment=shipment,
-            payment_documents=self._supplier_order_payment_documents(supplier_order_id),
+            payment_documents=self._supplier_order_payment_documents(supplier_order_id, all_orders=True),
+            target_shipment_id=supplier_order_id, anchor_choices=anchor_choices, existing_anchors=existing_anchors,
             existing_operation_ids=self._existing_bank_fee_operation_ids(
                 supplier_order_id
             ),
@@ -1955,7 +1971,15 @@ class SupplierFinancialDocumentsBlock:
         )
         return response
 
-    def confirm_bank_fee_statement_import(
+    def confirm_bank_fee_statement_import(self, supplier_order_id, document_id, **options):
+        # Competing previews may name different files, invoices and logical groups
+        # of the same statement. Serialize the final read/merge/native transaction.
+        import fcntl
+        with (self.runtime.runtime_dir / "supplier-bank-statement-confirm.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._confirm_bank_fee_statement_import(supplier_order_id, document_id, **options)
+
+    def _confirm_bank_fee_statement_import(
         self,
         supplier_order_id: str,
         document_id: str,
@@ -1990,6 +2014,8 @@ class SupplierFinancialDocumentsBlock:
             raise ValueError(
                 "stale bank fee preview: logical grouping contract changed"
             )
+        if document.get("supplier_order_id") != supplier_order_id:
+            raise ValueError("Предпросмотр выписки относится к другой поставке.")
         expected_revision = str(statement_import.get("target_revision") or "")
         source_sha256 = str(document.get("file_sha256") or "")
         if (
@@ -2011,10 +2037,6 @@ class SupplierFinancialDocumentsBlock:
             statement_file_sha256=source_sha256,
             exclude_document_id=document_id,
         )
-        if not expected_revision or current_revision != expected_revision:
-            raise ValueError(
-                "stale bank fee preview: payment or document revision changed"
-            )
         confirmed_operation_ids = {
             str(value)
             for value in statement_import.get("confirmed_operation_ids") or []
@@ -2033,7 +2055,7 @@ class SupplierFinancialDocumentsBlock:
             dict(item)
             for item in statement_import.get("matched_fee_rows") or []
             if str(item.get("confidence") or "") in BANK_FEE_IMPORTABLE_CONFIDENCES
-            and bool(item.get("import_allowed", True))
+            and (bool(item.get("import_allowed", True)) or item.get("operation_status") == "already_imported")
         ]
         rows_by_operation_id = {
             str(item.get("semantic_operation_id") or ""): item
@@ -2065,9 +2087,37 @@ class SupplierFinancialDocumentsBlock:
                 "selected bank statement operations are not present in the exact preview: "
                 + ",".join(unknown_ids)
             )
+        if not requested_operation_ids:
+            raise ValueError("Выберите банковские комиссии для подтверждения.")
+        existing_references = self._existing_bank_fee_operation_index(supplier_order_id)
+        for operation_id in requested_operation_ids:
+            ref = _statement_reference_identity(rows_by_operation_id[operation_id])
+            if existing_references.get(ref, set()) - {operation_id}:
+                raise ValueError("Сумма или реквизиты ранее сохранённой банковской строки изменились. Сверьте выписку.")
+        already = set()
+        for assignment in self.runtime.list_supplier_bank_operation_assignments():
+            operation_id = assignment["semantic_operation_id"]
+            if operation_id not in requested_operation_ids:
+                continue
+            anchor = _mapping_or_json(assignment.get("raw") or assignment.get("raw_json")).get("matched_anchor_document_id")
+            if anchor != rows_by_operation_id[operation_id].get("matched_anchor_document_id"):
+                raise ValueError("Эта комиссия уже подтверждена по другому ПП.")
+            already.add(operation_id)
+        if requested_operation_ids and already == requested_operation_ids:
+            # Concurrent previews can refer to the same debit through different orders.
+            # Return the actual saved source and resume its own downstream work.
+            if not document.get("expense_lines"):
+                assignment = next(a for a in self.runtime.list_supplier_bank_operation_assignments()
+                                  if a["semantic_operation_id"] in already)
+                stored = self.runtime.load_supplier_financial_document(supplier_order_id=assignment["supplier_order_id"], document_id=assignment["financial_document_id"])
+                if stored and stored.get("parse_status") == "confirmed":
+                    document = stored
+                    supplier_order_id = assignment["supplier_order_id"]
+        elif not expected_revision or current_revision != expected_revision:
+            raise ValueError("stale bank fee preview: payment or document revision changed")
         matched_rows = [
             rows_by_operation_id[operation_id]
-            for operation_id in sorted(requested_operation_ids - confirmed_operation_ids)
+            for operation_id in sorted(requested_operation_ids - confirmed_operation_ids - already)
             if not bool(rows_by_operation_id[operation_id].get("already_imported"))
         ]
         if not matched_rows:
@@ -2232,20 +2282,29 @@ class SupplierFinancialDocumentsBlock:
             return {'operation_applied': True, 'readback_confirmed': True, 'status': 'pending', 'http_status': 202,
                     'pending_phase': 'derived_replay', 'message': 'Документ сохранён. Ожидает обработки.'}
         result = prepared_result if prepared_result is not None else resume_supplier_preparation(self.runtime, supplier_order_id)
+        from packages.application.supplier_payment_parts import related_owners
+        from packages.application.registry_upload_db_backed_runtime import _connect
+        with _connect(self.runtime.db_path) as conn:
+            other_orders = sorted(related_owners(conn, supplier_order_id) - {supplier_order_id})
+        recipients = {supplier_order_id: result}
+        for order in other_orders:
+            recipients[order] = resume_supplier_preparation(self.runtime, order)
+        pending = next((value for value in recipients.values() if value.get("status") == "pending"), result)
         outcome = {
             "operation_applied": True,
             "cny_ledger_replay": result.get("cny_ledger_replay", {}),
             "cny_documents_archived": result.get("cny_documents_archived", []),
             "cny_documents_status_changed": result.get("cny_documents_status_changed", []),
-            "warehouse_targeted_recalculation": result,
+            "warehouse_targeted_recalculation": pending,
+            **({"invoice_preparation": recipients} if other_orders else {}),
             "own_product_capital": result.get("own_product_capital", {}),
             "own_product_capital_preparation": result.get("own_product_capital_preparation", {}),
         }
-        if result.get("status") == "pending":
+        if pending.get("status") == "pending":
             outcome.update({"status": "pending", "http_status": 202, "readback_confirmed": True,
-                            "retryable": bool(result.get("retryable", True)), "pending_phase": "derived_replay",
+                            "retryable": bool(pending.get("retryable", True)), "pending_phase": "derived_replay",
                             "message": "Документ сохранён. Связанный пересчёт ожидает обработки.",
-                            "durable_retry_identity": {key: result[key] for key in ("stable_source_id", "source_revision") if result.get(key)}})
+                            "durable_retry_identity": {key: pending[key] for key in ("stable_source_id", "source_revision") if pending.get(key)}})
         return outcome
 
     def _saved_document_payload(self, supplier_order_id: str, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -2286,6 +2345,7 @@ class SupplierFinancialDocumentsBlock:
                 )
                 if str(item.get("document_id") or "") != exclude_document_id
             ],
+            "account_payment_anchors": self._supplier_order_payment_documents(supplier_order_id, all_orders=True),
             "cny_payment_documents": [
                 {
                     "document_id": str(item.get("document_id") or ""),
@@ -2996,6 +3056,8 @@ class SupplierFinancialDocumentsBlock:
                     ):
                         path.unlink(missing_ok=True)
                         continue
+                    if statement_import.get("target_revision") != self._bank_fee_preview_revision(supplier_order_id, statement_file_sha256=source_sha256, exclude_document_id=document["document_id"]):
+                        continue
                     return document
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
@@ -3134,6 +3196,11 @@ class SupplierFinancialDocumentsBlock:
         supplier_order_id: str,
     ) -> dict[str, set[str]]:
         result: dict[str, set[str]] = {}
+        for assignment in self.runtime.list_supplier_bank_operation_assignments():
+            raw = assignment.get("raw") or {}
+            identity = _statement_reference_identity(raw.get("row") or raw)
+            if identity:
+                result.setdefault(identity, set()).add(assignment["semantic_operation_id"])
         for line in self.runtime.list_supplier_financial_expense_lines(
             supplier_order_id
         ):
@@ -3149,11 +3216,18 @@ class SupplierFinancialDocumentsBlock:
                 result.setdefault(reference_identity, set()).add(operation_id)
         return result
 
-    def _supplier_order_payment_documents(self, supplier_order_id: str) -> list[dict[str, Any]]:
+    def _supplier_order_payment_documents(self, supplier_order_id: str, *, all_orders=False) -> list[dict[str, Any]]:
+        from packages.application import supplier_payment_parts as invoice_parts
         payments: list[dict[str, Any]] = []
         linked_financial_document_ids: set[str] = set()
         seen_payment_keys: set[str] = set()
-        for document in self.runtime.list_supplier_financial_documents(supplier_order_id):
+        bank_documents = self.runtime.list_cny_documents() if hasattr(self.runtime, "list_cny_documents") else []
+        shared = invoice_parts.anchors(bank_documents)
+        financial_sources = (self.runtime.list_supplier_financial_documents_all() if all_orders and hasattr(self.runtime, "list_supplier_financial_documents_all")
+                             else self.runtime.list_supplier_financial_documents(supplier_order_id))
+        for document in financial_sources:
+            if document.get("parse_status") == "excluded":
+                continue
             if str(document.get("document_type") or "") != FINANCIAL_DOCUMENT_TYPE_BANK_TRANSFER_APPLICATION:
                 continue
             normalized = dict(document.get("normalized_parse") or {})
@@ -3161,6 +3235,7 @@ class SupplierFinancialDocumentsBlock:
                 continue
             payment = {
                 "source": "financial_document",
+                "invoice_owners": sorted(invoice_parts.owners(shared.get(document.get("document_id"), {})) or {str(document.get("supplier_order_id") or supplier_order_id)}),
                 "document_id": str(document.get("document_id") or ""),
                 "document_number": str(document.get("document_number") or normalized.get("document_number") or ""),
                 "document_date": str(document.get("document_date") or normalized.get("document_date") or ""),
@@ -3178,10 +3253,12 @@ class SupplierFinancialDocumentsBlock:
             seen_payment_keys.add(_supplier_payment_dedupe_key(payment))
             payments.append(payment)
         if hasattr(self.runtime, "list_cny_documents"):
-            for document in self.runtime.list_cny_documents():
+            for document in bank_documents:
+                eligible = invoice_parts.owners(document) or {str(document.get("source_order_id") or "")}
                 if (
                     str(document.get("document_type") or "") != CNY_DOCUMENT_TYPE_SUPPLIER_PAYMENT
-                    or str(document.get("source_order_id") or "").strip() != str(supplier_order_id or "").strip()
+                    or document.get("status") == "excluded" or not any(eligible)
+                    or (not all_orders and supplier_order_id not in eligible)
                 ):
                     continue
                 linked_financial_document_id = str(document.get("linked_financial_document_id") or "").strip()
@@ -3190,6 +3267,7 @@ class SupplierFinancialDocumentsBlock:
                 normalized = dict(document.get("parsed_payload") or {})
                 payment = {
                     "source": "cny_ledger_document",
+                    "invoice_owners": sorted(eligible),
                     "document_id": str(document.get("document_id") or ""),
                     "document_number": str(document.get("document_number") or normalized.get("document_number") or ""),
                     "document_date": str(document.get("operation_date") or normalized.get("document_date") or ""),
@@ -3206,7 +3284,7 @@ class SupplierFinancialDocumentsBlock:
                     "beneficiary_account": str(normalized.get("beneficiary_account") or ""),
                 }
                 dedupe_key = _supplier_payment_dedupe_key(payment)
-                if dedupe_key in seen_payment_keys:
+                if not all_orders and dedupe_key in seen_payment_keys:
                     continue
                 seen_payment_keys.add(dedupe_key)
                 payments.append(payment)
@@ -3247,15 +3325,15 @@ class SupplierFinancialDocumentsBlock:
             )
         return payload
 
-    def _with_cny_fee_equivalents(self, lines: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    def _with_cny_fee_equivalents(self, lines: list[Mapping[str, Any]], *, facts=None) -> list[dict[str, Any]]:
         cny_documents_by_natural_key = {
             str(document.get("natural_key") or ""): document
-            for document in self.runtime.list_cny_documents()
+            for document in (facts["cny_documents"] if facts is not None else self.runtime.list_cny_documents())
             if str(document.get("natural_key") or "")
         }
         operations_by_document_id = {
             str(operation.get("source_document_id") or ""): operation
-            for operation in self.runtime.list_cny_ledger_operations()
+            for operation in (facts["cny_operations"] if facts is not None else self.runtime.list_cny_ledger_operations())
             if str(operation.get("source_document_id") or "")
         }
         enriched_lines: list[dict[str, Any]] = []
@@ -3294,22 +3372,19 @@ class SupplierFinancialDocumentsBlock:
             if fallback_header is None:
                 raise ValueError(f"supplier shipment not found: {shipment_id}")
             detail = {"header": fallback_header, "lines": []}
-        documents = [
-            item
-            for item in self._refresh_saved_document_parses(
-                self.runtime.list_supplier_financial_documents(normalized_shipment_id)
-            )
-            if str(item.get("parse_status") or "")
-            != FINANCIAL_DOCUMENT_PARSE_STATUS_EXCLUDED
-        ]
+        from packages.application import supplier_payment_parts as parts
+        attributed = parts.runtime_sources(self.runtime, normalized_shipment_id)
+        attributed = parts.dto_sources(attributed) if attributed is not None else None
+        saved = (attributed["financial_documents"] if attributed is not None else
+                 self._refresh_saved_document_parses(self.runtime.list_supplier_financial_documents(normalized_shipment_id)))
+        documents = [item for item in saved if item.get("parse_status") != FINANCIAL_DOCUMENT_PARSE_STATUS_EXCLUDED]
         active_document_ids = {
             str(item.get("document_id") or "") for item in documents
         }
         expense_lines = [
             item
-            for item in self.runtime.list_supplier_financial_expense_lines(
-                normalized_shipment_id
-            )
+            for item in (attributed["financial_expense_lines"] if attributed is not None else
+                         self.runtime.list_supplier_financial_expense_lines(normalized_shipment_id))
             if str(item.get("financial_document_id") or "")
             in active_document_ids
         ]
@@ -3422,7 +3497,7 @@ class SupplierFinancialDocumentsBlock:
 
     def _with_download_path(self, document: Mapping[str, Any]) -> dict[str, Any]:
         payload = dict(document)
-        supplier_order_id = str(payload.get("supplier_order_id") or "")
+        supplier_order_id = str(payload.get("bank_order_id") or payload.get("supplier_order_id") or "")
         document_id = str(payload.get("document_id") or "")
         payload["download_path"] = financial_document_download_path(supplier_order_id, document_id)
         return payload
@@ -6357,7 +6432,11 @@ def build_bank_fee_statement_import_preview(
     payment_documents: list[Mapping[str, Any]],
     existing_operation_ids: set[str] | None = None,
     existing_operation_index: Mapping[str, set[str]] | None = None,
+    target_shipment_id: str = "", anchor_choices: Mapping[str, Any] | None = None,
+    existing_anchors: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    existing_anchors = existing_anchors or {}
+    owner_by_anchor = {d["document_id"]: d.get("invoice_owners", []) for d in payment_documents if d.get("document_id")}
     anchors = [_payment_anchor_from_document(document) for document in payment_documents]
     anchors = [anchor for anchor in anchors if anchor.get("amount_cny") is not None or anchor.get("operation_number")]
     statement_rows = [dict(item) for item in statement.get("operations") or []]
@@ -6373,6 +6452,39 @@ def build_bank_fee_statement_import_preview(
             match = _match_fee_row_to_anchor(row, anchor, anchor_payload, shipment=shipment)
             if match["confidence"] in BANK_FEE_IMPORTABLE_CONFIDENCES:
                 matched_fee_rows.append({**row, **match})
+    by_fee = defaultdict(list)
+    for candidate in matched_fee_rows:
+        by_fee[candidate["semantic_operation_id"]].append(candidate)
+    matched_fee_rows = []
+    for fee_id, candidates in by_fee.items():
+        def strength(candidate):
+            reasons = candidate.get("match_reasons") or []
+            return (int("fee row references same operation number" in reasons),
+                    int("fee purpose contains same CNY payment amount" in reasons),
+                    int(candidate.get("confidence") == BANK_FEE_CONFIDENCE_STRONG))
+        strongest = max(map(strength, candidates))
+        candidates = sorted((c for c in candidates if strength(c) == strongest), key=lambda c:c["matched_anchor_document_id"])
+        candidates_by_id = {c["matched_anchor_document_id"]:c for c in candidates}
+        eligible = [c for c in candidates_by_id.values() if not target_shipment_id or target_shipment_id in owner_by_anchor.get(c["matched_anchor_document_id"], [])]
+        if not eligible:
+            continue
+        row = eligible[0]
+        saved_anchor = existing_anchors.get(fee_id)
+        if saved_anchor and saved_anchor in {c["matched_anchor_document_id"] for c in eligible}:
+            row = candidates_by_id[saved_anchor]
+        elif len(candidates_by_id) > 1:
+            choices = (anchor_choices or {}).get(fee_id) or {}
+            chosen = choices.get("document_id")
+            reason = str(choices.get("reason") or "").strip()
+            if chosen:
+                if not reason or chosen not in {c["matched_anchor_document_id"] for c in eligible}:
+                    raise ValueError("Выберите подходящий платёж и укажите основание по выписке.")
+                row = {**candidates_by_id[chosen], "operator_anchor_reason": reason}
+            else:
+                row = {**row, "ambiguous_anchors": [{"document_id":c["matched_anchor_document_id"],
+                        "number":c["matched_anchor_operation_number"], "amount_cny":c.get("matched_anchor_amount_cny"),
+                        "selectable":c in eligible} for c in candidates_by_id.values()]}
+        matched_fee_rows.append(row)
     matched_ids = {str(item.get("row_id") or "") for item in matched_fee_rows}
     for row in statement_rows:
         row_id = str(row.get("row_id") or "")
@@ -6396,8 +6508,9 @@ def build_bank_fee_statement_import_preview(
             conflict=bool(
                 existing_by_reference.get(_statement_reference_identity(row), set())
                 - {str(row.get("semantic_operation_id") or "")}
-            ),
-            ambiguous=bool(row.get("section_review_required")),
+            ) or (row["semantic_operation_id"] in existing_anchors and
+                  row.get("matched_anchor_document_id") != existing_anchors[row["semantic_operation_id"]]),
+            ambiguous=bool(row.get("section_review_required") or row.get("ambiguous_anchors")),
         )
         for row in matched_fee_rows
     ]
@@ -6464,10 +6577,10 @@ def _statement_preview_import_state(
     conflict: bool,
     ambiguous: bool,
 ) -> dict[str, Any]:
-    if already_imported:
-        status = "already_imported"
-    elif conflict:
+    if conflict:
         status = "conflict"
+    elif already_imported:
+        status = "already_imported"
     elif ambiguous:
         status = "needs_review"
     else:
@@ -6668,7 +6781,7 @@ def _logical_fee_group_states(
         }
         status = (
             "new"
-            if statuses == {"new"}
+            if statuses in ({"new"}, {"new", "already_imported"}, {"new", "confirmed"})
             else "already_imported"
             if statuses == {"already_imported"}
             else "conflict"

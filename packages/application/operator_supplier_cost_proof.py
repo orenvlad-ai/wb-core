@@ -29,6 +29,10 @@ def numerical_supplier_state(conn, shipment_id, *, business_day=None):
     }
     operands = {key: [dict(row) for row in conn.execute(f"SELECT * FROM sheet_vitrina_v1_{table} WHERE {field}=? ORDER BY {order}", (shipment_id,))]
                 for key, (table, field, order) in queries.items()}
+    from packages.application.supplier_payment_parts import scoped_sources
+    shared = scoped_sources(conn, shipment_id)
+    if shared is not None:
+        operands.update(shared, invoice_parts_projected=True)
     from packages.application.supplier_invoice_versions import select_sources
     select_sources(conn, operands, day=business_day)
     allocation = _supplier_cost_allocations(operands).get(shipment_id)

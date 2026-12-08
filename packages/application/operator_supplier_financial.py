@@ -24,8 +24,8 @@ SCOPES = 'sheet_vitrina_v1_operator_supplier_financial_cost_scopes'
 CORE = 'sheet_vitrina_v1_operator_supplier_financial_core_proofs'
 ACCOUNT_CORE_PREFIX = 'cny_account:authority:'
 _ACTION = ContextVar('supplier_financial_source_action', default=None)
-FINANCIAL_ACTIONS = frozenset({'confirm_upload', 'confirm_import', 'exclude', 'status', 'zero_fee'})
-TITLES = {'confirm_upload': 'Добавление финансовых документов', 'confirm_import': 'Добавление комиссий',
+FINANCIAL_ACTIONS = frozenset({'confirm_upload', 'confirm_import', 'exclude', 'status', 'zero_fee', 'distribute_payment'})
+TITLES = {'distribute_payment': 'Распределение платежа по инвойсам', 'confirm_upload': 'Добавление финансовых документов', 'confirm_import': 'Добавление комиссий',
           'exclude': 'Исключение финансового документа', 'status': 'Изменение финансового документа',
           'zero_fee': 'Подтверждение отсутствия комиссий',
           'cny_upload': 'Добавление документа CNY', 'cny_opening': 'Начальный остаток CNY',
