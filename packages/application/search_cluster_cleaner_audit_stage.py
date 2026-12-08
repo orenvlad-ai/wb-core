@@ -354,7 +354,7 @@ def _chunk_writer(store, operation, pending):
         sqlite3.Connection.execute(c, "PRAGMA main.wal_checkpoint(PASSIVE)").fetchone()
 
 
-def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, small=False):
+def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, small=False, journal_observer=None):
     """Preload only immutable dictionary rows; no operation/item/fact is visible."""
     import time
     from packages.application.search_cluster_cleaner_audit_transport import (
@@ -404,6 +404,8 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, s
                 generation = c.execute("SELECT generation FROM cleaner_audit_receiver").fetchone()
                 if not generation or generation[0] != meta["receiver_generation"]:
                     raise CleanerError("audit_generation_mismatch", "Поколение получателя изменилось", 409)
+                if journal_observer:
+                    journal_observer(c)
                 for row in batch:
                     old = c.execute(
                         f"SELECT query FROM {domain.DOMAIN_TABLE} WHERE {keys}", row[:5],
@@ -433,7 +435,7 @@ def stage_queries(store, path, meta, event, *, max_transactions=16, hook=None, s
     )
 
 
-def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None, small=False):
+def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None, small=False, journal_observer=None):
     """Private immutable blobs arrive in bounded transactions, without public facts."""
     import hashlib
     import time
@@ -501,6 +503,8 @@ def stage_payloads(store, path, meta, event, *, max_transactions=16, hook=None, 
                             "Поколение получателя изменилось",
                             409,
                         )
+                    if journal_observer:
+                        journal_observer(c)
                     for row in batch:
                         previous = c.execute(
                             f"SELECT payload,content_sha256 FROM {domain.CHUNKS_TABLE} WHERE evidence_digest=? AND chunk_no=?",

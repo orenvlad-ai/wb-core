@@ -25,7 +25,7 @@ def main():
     parser.add_argument("action", choices=["budget", "shadow", "cutover", "localize", "rollback"])
     parser.add_argument("--runtime-dir", type=Path, required=True)
     parser.add_argument("--admission-dir", type=Path, required=True)
-    parser.add_argument("--evidence")
+    parser.add_argument("--evidence", help="for shadow use a unique request reference; reuse it to read back the same result")
     parser.add_argument("--expected-shadow-digest")
     parser.add_argument("--phase", choices=["shadow", "cutover", "localize", "rollback"], help="read-only budget phase")
     args = parser.parse_args()

@@ -364,6 +364,43 @@ def _file_digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+def _shadow_history_digest(c, *, local):
+    queries = _history_queries()
+    if local:
+        for row in c.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'cleaner_audit_*'"):
+            queries[row[0]] = f'SELECT * FROM "{row[0]}"'
+    checksums = {}
+    for table, query in queries.items():
+        # Each domain table has a stable SQLite primary key, including chunks.
+        columns = list(c.execute(f'PRAGMA table_info("{table}")'))
+        if not columns:
+            continue
+        keys = [r[1] for r in sorted(columns, key=lambda r: r[5]) if r[5]]
+        if not keys:
+            raise CleanerError('shadow_stale', 'Не подтверждён ключ журнала ' + table, 409)
+        order = ','.join('"' + k.replace('"', '""') + '"' for k in keys)
+        checksum = hashlib.sha256()
+        for row in c.execute('SELECT * FROM (' + query.partition(' ORDER BY ')[0] + ') ORDER BY ' + order):
+            values = [dict(blob_sha256=hashlib.sha256(v).hexdigest()) if isinstance(v, bytes) else v for v in row]
+            checksum.update(canonical(values).encode() + b'\n')
+        checksums[table] = checksum.hexdigest()
+    return digest(checksums)
+
+
+def _read_ready_shadow(source, destination, ready):
+    with closing(_connect(source, ro=True)) as current, closing(_connect(destination, ro=True)) as shadow:
+        current.execute('BEGIN')
+        shadow.execute('BEGIN')
+        generation = shadow.execute('SELECT receiver_generation FROM cleaner_audit_source WHERE singleton=1').fetchone()
+        for db, local in ((current, False), (shadow, True)):
+            if (_inventory(db)['digest'] != ready['digest']
+                    or digest(_cleaner_schema(db, _tables(db))[0]) != ready['schema_digest']
+                    or _shadow_history_digest(db, local=local) != ready['local_history' if local else 'source_history']):
+                raise CleanerError('shadow_stale', 'Изменилось содержимое подтверждённой теневой копии или источника', 409)
+        if _receiver_generation(current) != ready['receiver_generation'] or tuple(generation or ()) != (ready['receiver_generation'],):
+            raise CleanerError('audit_generation_mismatch', 'Изменилось поколение журнала теневой копии', 409)
+
+
 def _reset_shadow(destination, intent):
     # All callers hold the cleaner owner lock. No published receipt has named
     # this UUID since creation, and its original inode is still at the path.
@@ -418,19 +455,21 @@ def shadow_import(store, guard=None, *, evidence):
                         or [identity.st_dev, identity.st_ino] != intent['stage_inode']
                         or (published and ready != receipt)):
                     raise CleanerError('shadow_stale', 'Не подтверждена готовая теневая копия', 409)
-                if not published:
-                    if intent['binding'] != binding or _file_digest(receipt_path) != intent['previous_receipt']:
+                same_request = ready['evidence'] == evidence
+                if not published or same_request:
+                    if intent['binding'] != binding or (not published and _file_digest(receipt_path) != intent['previous_receipt']):
                         raise CleanerError('shadow_stale', 'Изменился исходный владелец готовой копии', 409)
-                    _save(receipt_path, ready)
-                _retire_shadow_intent(intent_path)
-                if intent['binding'] == binding:
-                    return ready
-                # The published receipt survived an entire later owner change.
-                # Keep its file and start a new build from the current owner.
+                    _read_ready_shadow(source, destination, ready)
+                    if not published:
+                        _save(receipt_path, ready)
+                    if same_request:
+                        return ready
+                # Keep the current confirmed file and receipt when a new request
+                # starts. Only replace the external intent after its preflight.
                 intent = None
         if intent:
-            if intent['binding'] != binding:
-                raise CleanerError('shadow_stale', 'Изменился владелец незавершённой теневой копии', 409)
+            if intent['binding'] != binding or intent.get('evidence') != evidence:
+                raise CleanerError('shadow_stale', 'Изменился запрос или владелец незавершённой теневой копии', 409)
             if _file_digest(receipt_path) != intent['previous_receipt']:
                 raise CleanerError('shadow_stale', 'Изменилась прежняя квитанция теневой копии', 409)
             if _hot_journal(source):
@@ -454,7 +493,7 @@ def shadow_import(store, guard=None, *, evidence):
                 identity = os.fstat(fd)
                 os.fsync(fd)
                 _sync_directory(runtime)
-                intent = dict(id=token, binding=binding, previous_receipt=_file_digest(receipt_path),
+                intent = dict(id=token, evidence=evidence, binding=binding, previous_receipt=_file_digest(receipt_path),
                               stage_inode=[identity.st_dev, identity.st_ino])
                 _save(intent_path, intent)
             finally:
@@ -477,7 +516,6 @@ def shadow_import(store, guard=None, *, evidence):
         intent['ready_receipt'] = receipt
         _save(intent_path, intent)
         _save(receipt_path, receipt)
-        _retire_shadow_intent(intent_path)
         return receipt
 
 
@@ -503,8 +541,10 @@ def _build_shadow(store, source_path, destination, receiver, budget, evidence):
         _copy_registry(source, target)
         _seed_history(target)
         tables = _tables(source)
-        if (_inventory(target) != inventory
-                or _cleaner_schema(source, tables)[0] != _cleaner_schema(target, tables)[0]):
+        schema = _cleaner_schema(source, tables)[0]
+        source_history = _shadow_history_digest(source, local=False)
+        local_history = _shadow_history_digest(target, local=True)
+        if (_inventory(target) != inventory or schema != _cleaner_schema(target, tables)[0]):
             raise RuntimeError("shadow inventory mismatch")
         target.commit()
         target.execute("PRAGMA journal_mode=WAL")
@@ -522,6 +562,7 @@ def _build_shadow(store, source_path, destination, receiver, budget, evidence):
         path=destination.name,
         source=str(source_path),
         receiver_generation=receiver,
+        schema_digest=digest(schema), source_history=source_history, local_history=local_history,
         storage_budget=budget,
         evidence=evidence,
         **inventory,
@@ -1114,9 +1155,14 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
         with retained.read() as c:
             event_count = c.execute("SELECT count(*) FROM cleaner_audit_outbox").fetchone()[0]
         progress_budget = 1 + event_count * (1 + MAX_ITEMS + (MAX_EVENT_BYTES // EVIDENCE_CHUNK_BYTES + 1))
+        def witness_receiver_write(connection):
+            if _receiver_generation(connection) != generation:
+                raise CleanerError('audit_generation_mismatch', 'Изменился получатель отката', 409)
+            _record_journal(connection, destination, value, _transition_paths(store, guard)[1])
+
         while progress_budget > 0:
             try:
-                result = _deliver_audit(retained, administrative_export=True)
+                result = _deliver_audit(retained, administrative_export=True, journal_observer=witness_receiver_write)
             except sqlite3.OperationalError as exc:
                 interrupted_write = (
                     getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
@@ -1147,7 +1193,7 @@ def _rollback_owned(store, guard, *, evidence, hook=None):
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("BEGIN IMMEDIATE")
             _verify_rollback_receiver(source, target)
-            _record_journal(target, destination, value, _transition_paths(store, guard)[1])
+            witness_receiver_write(target)
             # Offline owner transfer also preserves annotations and legacy-only
             # history, neither of which is represented in the WB outbox.
             merge_cleaner_history(source, target)

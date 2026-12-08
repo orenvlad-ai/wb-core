@@ -468,7 +468,7 @@ def deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None):
         return _deliver_audit(store, limit=limit, budget_ms=budget_ms, hook=hook)
 
 
-def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administrative_export=False):
+def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administrative_export=False, journal_observer=None):
     """Receiver cursor is authoritative, including after either DB is restored.
 
     No transaction spans databases or a network wait. Max 16 events per tick,
@@ -579,7 +579,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administ
             stage_path, payload = materialize(store, meta, event)
             small = small_publication(stage_path, compact_prepare=not wait_reason)
             hook("after_stage", event)
-            staged_queries = stage_queries(store, stage_path, meta, event, hook=hook, small=small)
+            staged_queries = stage_queries(store, stage_path, meta, event, hook=hook, small=small, journal_observer=journal_observer)
             transaction_ms.extend(staged_queries["transaction_ms"])
             if not staged_queries["complete"]:
                 return dict(
@@ -588,7 +588,7 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administ
                     staged_chunks=staged_queries["staged_chunks"],
                     pending_chunks=staged_queries["pending_chunks"],
                 )
-            staged = stage_payloads(store, stage_path, meta, event, hook=hook, small=small)
+            staged = stage_payloads(store, stage_path, meta, event, hook=hook, small=small, journal_observer=journal_observer)
             transaction_ms.extend(staged["transaction_ms"])
             if not staged["complete"]:
                 return dict(
@@ -626,6 +626,8 @@ def _deliver_audit(store, *, limit=MAX_BATCH, budget_ms=250, hook=None, administ
                     # Reserve 50ms for COMMIT/rollback and filesystem scheduling.
                     deadline = transaction_started + (TRANSACTION_BUDGET_MS - 50) / 1000
                     c.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
+                    if journal_observer:
+                        journal_observer(c)
                     publish(c, meta=meta, event=event, payload=payload, small=small)
                     hook("before_receiver_commit", event)
                     commit_started = time.monotonic()
