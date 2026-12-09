@@ -296,7 +296,16 @@ def _session_failure(nm_id: int, surface: str) -> dict[str, Any]:
 
 def _read_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id: str, *, batch_deadline: float) -> dict[str, Any]:
     """Read one card without closing the shared authenticated Chrome process."""
-    result = _unknown(nm_id)
+    result = dict(_unknown(nm_id), card_attempted=False)
+    try:
+        return _probe_product_in_batch(pipe, nm_id, account_target_id, result, batch_deadline=batch_deadline)
+    except Exception:
+        result["reason"] = "authenticated_price_probe_failed" if result["card_attempted"] else "buyer_card_setup_failed"
+        return result
+
+
+def _probe_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id: str, result: dict[str, Any],
+                            *, batch_deadline: float) -> dict[str, Any]:
     session = str(pipe.call("Target.attachToTarget", {"targetId": account_target_id, "flatten": True}).get("sessionId") or "")
     if not session:
         return result
@@ -412,10 +421,7 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None, budget_se
                     for row in rest:
                         on_result(row)
                 break
-            try:
-                row = _read_product_in_batch(pipe, nm_id, account_target_id, batch_deadline=batch_deadline)
-            except Exception:
-                row = _unknown(nm_id, "authenticated_price_probe_failed")
+            row = _read_product_in_batch(pipe, nm_id, account_target_id, batch_deadline=batch_deadline)
             results.append(row)
             if on_result is not None:
                 on_result(row)
