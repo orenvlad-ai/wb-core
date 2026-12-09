@@ -521,10 +521,10 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr == 1692 and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
-                raise RecoveryError('pr1692-untrusted-release-marker')
+                raise RecoveryError(f'pr{pr}-untrusted-release-marker')
             found.append(parsed)
     return found
 
@@ -533,6 +533,9 @@ def _validate_original_receipt(
     value: Mapping[str, Any], *, case: RecoveryCase = RecoveryCase.STORAGE_TAIL,
     release_run_id: int = EXPECTED_ACTIVATION_RELEASE_RUN_ID,
 ) -> dict[str, Any]:
+    if release_run_id == 48292555958:
+        from ci.pr1697_completion import validate_original_receipt
+        return validate_original_receipt(value)
     required = {
         "schema": release.RECEIPT_SCHEMA,
         "state": "blocked",
@@ -610,6 +613,9 @@ def _prove_failed_stage(
     raw_log: bytes, gate_run_id: int, job_name: str, *, case: RecoveryCase = RecoveryCase.STORAGE_TAIL,
     release_run_id: int = EXPECTED_ACTIVATION_RELEASE_RUN_ID,
 ) -> dict[str, Any]:
+    if release_run_id == 48292555958:
+        from ci.pr1697_completion import prove_job
+        return prove_job(raw_log, gate_run_id, job_name)
     text = raw_log.decode("utf-8", errors="replace")
     if release_run_id == PR1692_RUN:
         from ci.pr1692_completion import prove_job
@@ -829,6 +835,8 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
     if len(deployed_jobs) != 1:
         raise RecoveryError("release-deployed-job-count-invalid")
     deployed_job = deployed_jobs[0]
+    if release_run_id == 48292555958 and deployed_job.get('id') != 148263705718:
+        raise RecoveryError('pr1697-original-job-id')
     if release_run_id == PR1692_RUN and deployed_job.get('id') != 147841081138:
         raise RecoveryError('pr1692-original-job-id')
     failed_steps = [
@@ -2166,6 +2174,9 @@ def recheck_backup_capacity_proof(target: Any, preview: Mapping[str, Any]) -> di
 
 
 def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> dict[str, Any]:
+    if release_run_id == 48292555958:
+        from ci.pr1697_completion import run
+        return run(client, target, 'preview')
     if release_run_id == PR1692_RUN:
         from ci.pr1692_completion import terminal_readback
         return terminal_readback(client, target, publish=False)
@@ -2314,6 +2325,13 @@ def existing_recovery_readback(
 ) -> dict[str, Any] | None:
     """Resolve a prior claim without constructing a new incomplete preview."""
 
+    if release_run_id == 48292555958:
+        from ci.pr1697_completion import run, SOURCE, PR, RUN
+        operation = recovery_operation_id(RUN, SOURCE)
+        if _matching_comments(client, PR, _claim_marker(operation)) or _matching_comments(client, PR, _receipt_marker(operation)):
+            return run(client, target, 'apply', expected_fingerprint)
+        return None
+
     if release_run_id == PR1692_RUN:
         from ci.pr1692_completion import terminal_readback
         return terminal_readback(client, target, publish=True, fingerprint=expected_fingerprint)
@@ -2407,6 +2425,9 @@ def apply_recovery(
     expected_fingerprint: str,
     target: Any,
 ) -> dict[str, Any]:
+    if preview.get('release_run_id') == 48292555958:
+        from ci.pr1697_completion import run
+        return run(client, target, 'apply', expected_fingerprint)
     if preview.get("release_run_id") == PR1692_RUN:
         from ci.pr1692_completion import terminal_readback
         return terminal_readback(client, target, publish=True, fingerprint=expected_fingerprint)
