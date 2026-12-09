@@ -134,6 +134,7 @@
         "apps/sheet_vitrina_v1_card_rating_history_smoke.py",
         "apps/sheet_vitrina_v1_settings_lazy_browser_smoke.py",
         "apps/sheet_vitrina_v1_settings_sources_sessions_browser_smoke.py",
+        "apps/wb_buyer_viewer_ui_smoke.py",
         "apps/sheet_vitrina_v1_web_vitrina_current_tail_browser_smoke.py",
         "apps/sheet_vitrina_v1_web_vitrina_user_config_browser_smoke.py",
         "apps/sku_inventory_balance_browser_smoke.py",
@@ -787,6 +788,7 @@
     },
     "root_storage_admission": {
       "patterns": [
+        "packages/application/search_cluster_cleaner_storage_registration.py",
         "packages/application/web_source_rollback_registration.py",
         "apps/web_source_rollback_registration.py",
         "packages/application/root_storage_policy.py",
@@ -798,6 +800,18 @@
           "python3",
           "apps/root_storage_policy_smoke.py"
         ]
+      ],
+      "pip": []
+    },
+    "cleaner_storage_presync_transition": {
+      "patterns": [
+        "apps/cleaner_storage_presync_transition.py",
+        "apps/registry_upload_http_entrypoint_hosted_runtime.py",
+        "packages/application/search_cluster_cleaner_storage_registration.py",
+        "ci/pr1696_presync_assessment_smoke.py"
+      ],
+      "commands": [
+        ["python3", "ci/pr1696_presync_assessment_smoke.py"]
       ],
       "pip": []
     },
