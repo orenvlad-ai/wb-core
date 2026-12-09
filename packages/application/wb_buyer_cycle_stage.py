@@ -528,6 +528,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
     reason = 'human_confirmation_required' if paused else ''
     run_ids = []
     session_retries = 0
+    consecutive_empty_batches = 0
     notifications = 0
     while not reason:
         reason = window_stop()
@@ -622,8 +623,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                 batch_session = 'two_factor_required'
             elif any(word in why for word in ('login_required', 'login_redirect', 'session_expired')) and not batch_session:
                 batch_session = 'session_unavailable'
-            real_card = (row.get('card_attempted') is True or row.get('authenticated_session_proof') is True
-                         or why == 'authenticated_price_probe_failed') and nm in by_nm and not outside_window
+            real_card = (row.get('card_attempted') is True or observation['status'] == 'observed') and not outside_window
             terminal = observation['status'] == 'observed' or (real_card and generation_proved and why == 'authenticated_price_unavailable')
             discount_reason = (observation['effective_discount_reason'] if observation['status'] == 'observed'
                                and observation['effective_nonwallet_discount'] is None else '')
@@ -637,10 +637,22 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                     raise ValueError('buyer observation exceeds bound')
                 con.execute('INSERT OR IGNORE INTO wb_buyer_authenticated_observations(run_id,nm_id,business_date,measured_at,status,payload_json) VALUES(?,?,?,?,?,?)',
                             (run_id, obs['nm_id'], business_date_from_timestamp(obs['measured_at']), obs['measured_at'], obs['status'], raw))
+            batch_attempts = 0
+            dispatched_at = stamp(now()).isoformat()
             for nm, observed_status, terminal, why, discount_reason, actual_at in queue_updates:
-                con.execute('UPDATE wb_buyer_cycle_queue SET state=?,reason=?,discount_reason=?,attempts=attempts+1,run_id=?,last_attempt_at=?,actual_attempt_at=?,last_observation_at=? WHERE slot_key=? AND nm_id=?',
-                            ('observed' if observed_status == 'observed' else 'unavailable' if terminal else 'pending', why, discount_reason, run_id,
-                             stamp(now()).isoformat(), actual_at, actual_at if observed_status == 'observed' else '', slot_key, nm))
+                if not actual_at:
+                    # Dispatch rotates the queue. Only a card check replaces prior evidence.
+                    con.execute("""UPDATE wb_buyer_cycle_queue SET last_attempt_at=?,
+                        reason=CASE WHEN actual_attempt_at='' THEN ? ELSE reason END,
+                        run_id=CASE WHEN actual_attempt_at='' THEN ? ELSE run_id END
+                        WHERE slot_key=? AND nm_id=?""", (dispatched_at, why, run_id, slot_key, nm))
+                    continue
+                batch_attempts += 1
+                con.execute("""UPDATE wb_buyer_cycle_queue SET state=?,reason=?,discount_reason=?,attempts=attempts+1,
+                    run_id=?,last_attempt_at=?,actual_attempt_at=?,last_observation_at=? WHERE slot_key=? AND nm_id=?""",
+                    ('observed' if observed_status == 'observed' else 'unavailable' if terminal else 'pending',
+                     why, discount_reason, run_id, dispatched_at, actual_at,
+                     actual_at if observed_status == 'observed' else '', slot_key, nm))
             if context_changed:
                 con.execute("""UPDATE wb_buyer_cycle_queue SET state='pending',reason='context_changed',discount_reason='',
                     actual_attempt_at='',last_observation_at='' WHERE slot_key=?""", (slot_key,))
@@ -656,6 +668,10 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                 notifications += notification.rowcount
                 con.execute('UPDATE wb_buyer_cycle_sessions SET paused=1,reason=? WHERE context_key=?', (batch_session, context_key))
         run_ids.append(run_id)
+        if batch_attempts:
+            consecutive_empty_batches = 0
+        else:
+            consecutive_empty_batches += 1
         if context_changed:
             auth_run_reference, profile_reference = next(iter(batch_contexts)) if len(batch_contexts) == 1 else ('', '')
             reason = 'context_changed'
@@ -667,6 +683,8 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             session_retries += 1
             if session_retries >= 2:
                 reason = batch_session
+        elif consecutive_empty_batches >= 2:
+            reason = window_stop() or 'buyer_reader_no_progress'
     slot, jobs = _state(runtime, slot_key)
     pending = [r['nm_id'] for r in jobs if r['state'] == 'pending']
     if reason == 'budget_exhausted' and jobs and all(r['state'] == 'observed' for r in jobs):

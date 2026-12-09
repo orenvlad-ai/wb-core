@@ -148,6 +148,15 @@ def _batch_rechecks_auth_and_streams_partial() -> None:
     assert pipe.navigations == ["https://www.wildberries.ru/lk",
                                 "https://www.wildberries.ru/catalog/497416931/detail.aspx"]
 
+    with patch.object(pipe, 'call', side_effect=RuntimeError('attach failed')):
+        setup_failure = price._read_product_in_batch(pipe, 1, "fixture-account", batch_deadline=price.time.monotonic() + 5)
+    assert setup_failure['card_attempted'] is False and setup_failure['reason'] == 'buyer_card_setup_failed'
+    with (patch.object(price, "_evaluate", side_effect=evaluate),
+          patch.object(price, "_product_target", side_effect=RuntimeError('card read failed'))):
+        card_failure = price._read_product_in_batch(pipe, 1, "fixture-account", batch_deadline=price.time.monotonic() + 5)
+    assert card_failure['card_attempted'] is True and card_failure['reason'] == 'authenticated_price_probe_failed'
+    assert pipe.navigations[-1].endswith('/catalog/1/detail.aspx')
+
     emitted = []
     fake = SimpleNamespace(
         visible_surface=lambda: "account",
@@ -166,7 +175,7 @@ def _batch_rechecks_auth_and_streams_partial() -> None:
           patch.object(price.auth, "_stop_chrome"), patch.object(price.auth, "_stop_process"),
           patch.object(price.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
           patch.object(Path, "touch"), patch.object(os, "chmod"),
-          patch.object(price, "_read_product_in_batch", side_effect=[first, RuntimeError("fixture"),
+          patch.object(price, "_probe_product_in_batch", side_effect=[first, RuntimeError("fixture"),
                                                               RuntimeError("fixture"), RuntimeError("fixture")])):
         rows = price._read_batch_in_runner([1, 2, 3, 4, 5], on_result=emitted.append)
     assert len(rows) == len(emitted) == 5

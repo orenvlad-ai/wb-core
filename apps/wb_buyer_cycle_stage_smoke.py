@@ -76,6 +76,67 @@ class StageSmoke(unittest.TestCase):
         with stage.connect(self.runtime) as con:
             self.assertEqual(con.execute('SELECT COUNT(*) FROM wb_buyer_authenticated_observations').fetchone()[0], 3)
 
+    def test_cutoff_tail_gets_a_real_card_attempt_in_the_same_slot(self):
+        roster = list(range(1, 98))
+        unavailable = {61, 62, 63, 81, 82, 83, 84, 85, 86}
+        visits = []
+
+        def reader(ids, **kwargs):
+            rows = []
+            failures = 0
+            for index, nm in enumerate(ids):
+                visits.append(nm)
+                if nm in unavailable:
+                    rows.append(dict(chrome._unknown(nm), card_attempted=True,
+                                     measured_at=self.clock.now().isoformat()))
+                    failures += 1
+                else:
+                    rows.extend(self.read([nm]))
+                    failures = 0
+                if failures == 3:
+                    rows.extend(dict(chrome._unknown(tail, 'authenticated_price_batch_probe_failures'),
+                                     measured_at=self.clock.now().isoformat()) for tail in ids[index + 1:])
+                    break
+            return rows
+
+        result = self.run_stage(requested_nm_ids=roster, priority_nm_ids=[], buyer_read=reader)
+        self.assertEqual(result['pending_nm_ids'], [])
+        self.assertCountEqual(visits, roster)
+        self.assertCountEqual(result['observed_nm_ids'], set(roster) - unavailable)
+        self.assertCountEqual(result['unavailable_nm_ids'], unavailable)
+        with stage.connect(self.runtime) as con:
+            self.assertEqual(con.execute('SELECT count(*) FROM wb_buyer_cycle_queue WHERE attempts=1').fetchone()[0], 97)
+        self.assertEqual(self.run_stage(), result)
+
+    def test_reader_without_any_card_evidence_is_bounded(self):
+        def empty(ids, **kwargs):
+            self.calls.append(ids)
+            return [dict(chrome._unknown(nm, 'authenticated_price_probe_failed'),
+                         measured_at=self.clock.now().isoformat()) for nm in ids]
+        result = self.run_stage(buyer_read=empty)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(result['reason'], 'buyer_reader_no_progress')
+        self.assertCountEqual(result['pending_nm_ids'], [1, 2, 3])
+        with stage.connect(self.runtime) as con:
+            self.assertEqual(con.execute('SELECT SUM(attempts) FROM wb_buyer_cycle_queue').fetchone()[0], 0)
+
+    def test_unvisited_retry_retains_last_real_card_evidence(self):
+        def reader(ids, **kwargs):
+            self.calls.append(ids)
+            if len(self.calls) == 1:
+                return [dict(chrome._unknown(1, 'authenticated_price_probe_failed'), card_attempted=True,
+                             measured_at=self.clock.now().isoformat())]
+            return []
+
+        result = self.run_stage(requested_nm_ids=[1], buyer_read=reader)
+        self.assertEqual(result['pending_nm_ids'], [1])
+        item, = result['item_states']
+        self.assertEqual(item['reason'], 'authenticated_price_probe_failed')
+        with stage.connect(self.runtime) as con:
+            obs, = con.execute('SELECT run_id,measured_at FROM wb_buyer_authenticated_observations')
+            self.assertEqual(tuple(obs), (item['run_id'], item['attempted_at']))
+            self.assertEqual(con.execute('SELECT attempts FROM wb_buyer_cycle_queue').fetchone()[0], 1)
+
     def test_scheduled_stage_window_starts_on_entry_and_returns_early(self):
         from packages.application.sheet_vitrina_v1_cycle import _buyer_source_input
         with heavy_admitted(self.root, operation='switch'):
