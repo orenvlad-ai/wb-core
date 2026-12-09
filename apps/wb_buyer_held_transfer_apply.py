@@ -7,7 +7,6 @@ under real locks. Interrupted submission is readback-only through this adapter.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import re
 
@@ -16,16 +15,12 @@ from packages.application import business_data_maintenance_pause as pause
 from packages.application import business_data_schedule_profile as schedule
 from packages.application import business_data_write_barrier as barrier
 from packages.application.business_data_deploy_protection import _clients
-from packages.application.business_data_formula_resume import _bytes, assert_no_partial_transition
-from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
-from packages.application import wb_buyer_cycle_stage as stage
 from packages.application import wb_buyer_held_transfer as core
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET_RELATIVE = 'artifacts/registry_upload_http_entrypoint/input/hosted_runtime_target__europe_api.json'
+TARGET_RELATIVE = core.TARGET_RELATIVE
 CONTRACT = 'wb_buyer_held_transfer_v1'
-FIELDS = {'window_id', 'baseline_fingerprint', 'expected_owner', 'owner',
-          'expected_policy_fingerprint', 'expected_sha', 'actor', 'budget_seconds', 'reserve_seconds'}
+FIELDS = core.TRANSFER_FIELDS
 
 
 def _require(condition, reason):
@@ -50,22 +45,7 @@ def _validate(request, operation_id):
 
 
 def _target():
-    # No target/runtime/env override or remote command is accepted from a request.
-    target = json.loads(_bytes(ROOT / TARGET_RELATIVE))
-    _require(all(target.get(key) == value for key, value in (
-        ('target_id', 'wb_core_eu_hosted_runtime_active'), ('target_status', 'active'),
-        ('target_role', 'primary_live'), ('target_lifecycle', 'current_live'))), 'buyer-transfer-canonical-target-required')
-    _require(target.get('target_dir') == str(ROOT), 'buyer-transfer-run-on-installed-target')
-    runtime_raw = (target.get('runtime_env') or {}).get('REGISTRY_UPLOAD_RUNTIME_DIR')
-    env_raw = target.get('environment_file')
-    _require(isinstance(runtime_raw, str) and isinstance(env_raw, str), 'buyer-transfer-target-paths-absent')
-    runtime_dir, env_file = Path(runtime_raw), Path(env_raw)
-    _require(runtime_dir.is_absolute() and env_file.is_absolute()
-             and runtime_dir == runtime_dir.resolve() and env_file == env_file.resolve(),
-             'buyer-transfer-target-paths-not-canonical')
-    runtime = RegistryUploadDbBackedRuntime(runtime_dir)
-    _require(runtime.db_path.is_file(), 'buyer-transfer-operational-source-absent')
-    return runtime, env_file, schedule.fingerprint(target)
+    return core.installed_target(ROOT)
 
 
 def _matches(receipt, request, operation_id, runtime):
@@ -85,24 +65,12 @@ class WbBuyerHeldTransferAdapter:
         _require(observed['current_owner'] == request['expected_owner']
                  and observed['current_policy_fingerprint'] == request['expected_policy_fingerprint'],
                  'buyer-transfer-policy-prestate-changed')
-        state, held = core._binding(runtime.runtime_dir, request)
-        schedule.assert_no_partial_transition(runtime.runtime_dir)
-        assert_no_partial_transition(runtime.runtime_dir)
-        selector = schedule.load_selector(runtime.runtime_dir)
-        _require(selector is not None, 'buyer-transfer-selected-calendar-required')
-        deployment = core._deployment(ROOT, request['expected_sha'])
         systemd, _, activity = _clients(runtime.runtime_dir, env_file, include_activity_reader=True)
         quiet = pause.readback(runtime.runtime_dir, systemd=systemd, activity_reader=activity)
         _require(quiet.get('quiet') is True, 'buyer-transfer-quiet-required')
+        state, _ = core._binding(runtime.runtime_dir, request)
         pause._unchanged(state, quiet)
-        with stage.connect(runtime) as con:
-            con.execute('BEGIN')
-            source = core._source(con)
-        material = dict(request=dict(request), operation_id=operation_id, target_fingerprint=target_fingerprint,
-            runtime_dir=str(runtime.runtime_dir), db_path=str(runtime.db_path), deployment_fingerprint=deployment,
-            pause_fingerprint=schedule.fingerprint(state), barrier_fingerprint=schedule.fingerprint(held),
-            selector_fingerprint=schedule.fingerprint(selector), source_fingerprint=source,
-            policy_fingerprint=observed['current_policy_fingerprint'])
+        material = core.capture_prestate(runtime, request=request, operation_id=operation_id, app_dir=ROOT)
         return dict(operation_id=operation_id, target=str(runtime.db_path),
             scope=dict(action=CONTRACT, **request), prestate_sha256=schedule.fingerprint(material),
             candidate_sha256=schedule.fingerprint(dict(action=CONTRACT, operation_id=operation_id, **request)),
@@ -121,7 +89,8 @@ class WbBuyerHeldTransferAdapter:
             # One call only. No adapter resume or automatic retry after ambiguity.
             core.transfer(runtime, operation_id=operation_id, app_dir=ROOT,
                 systemd=systemd, activity_reader=activity,
-                expected_source_fingerprint=fresh['prepared']['source_fingerprint'], **request)
+                expected_source_fingerprint=fresh['prepared']['source_fingerprint'],
+                expected_prestate=fresh['prepared'], **request)
         except Exception as exc:
             raise AmbiguousSubmit('buyer-transfer-submit-readback-only') from exc
         return dict(operation_id=operation_id, disposition='submitted')

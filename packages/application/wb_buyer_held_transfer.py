@@ -33,6 +33,9 @@ TABLE = 'wb_buyer_held_transfers'
 SCHEMA = 'wb_buyer_held_transfer_v1'
 SOURCE_TABLES = ('wb_buyer_authenticated_runs', 'wb_buyer_authenticated_observations',
                  'wb_buyer_authenticated_catalog_batches', 'wb_buyer_cycle_legacy_progress')
+TARGET_RELATIVE = 'artifacts/registry_upload_http_entrypoint/input/hosted_runtime_target__europe_api.json'
+TRANSFER_FIELDS = {'window_id', 'baseline_fingerprint', 'expected_owner', 'owner',
+                   'expected_policy_fingerprint', 'expected_sha', 'actor', 'budget_seconds', 'reserve_seconds'}
 
 
 def _policy(root):
@@ -125,6 +128,64 @@ def _source(con):
     return 'sha256:' + digest.hexdigest()
 
 
+def installed_target(app):
+    """Resolve only the canonical installed contract; never caller-supplied paths."""
+    from packages.application.business_data_formula_resume import _bytes
+    from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+    raw = _bytes(app / TARGET_RELATIVE)
+    target = json.loads(raw)
+    if (not all(target.get(key) == value for key, value in (
+            ('target_id', 'wb_core_eu_hosted_runtime_active'), ('target_status', 'active'),
+            ('target_role', 'primary_live'), ('target_lifecycle', 'current_live')))
+            or target.get('target_dir') != str(app)):
+        raise RuntimeError('buyer transfer requires the canonical installed target')
+    runtime_raw = (target.get('runtime_env') or {}).get('REGISTRY_UPLOAD_RUNTIME_DIR')
+    env_raw = target.get('environment_file')
+    if not isinstance(runtime_raw, str) or not isinstance(env_raw, str):
+        raise RuntimeError('buyer transfer target paths are absent')
+    root, env_file = Path(runtime_raw), Path(env_raw)
+    if (not root.is_absolute() or not env_file.is_absolute()
+            or root != root.resolve() or env_file != env_file.resolve()):
+        raise RuntimeError('buyer transfer target paths are not canonical')
+    runtime = RegistryUploadDbBackedRuntime(root)
+    if not runtime.db_path.is_file():
+        raise RuntimeError('buyer transfer operational source is absent')
+    return runtime, env_file, 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+
+def capture_prestate(runtime, *, request, operation_id, app_dir):
+    """One read-only snapshot format for preview and native locked comparison."""
+    app = Path(app_dir).resolve()
+    actual, env_file, target_fingerprint = installed_target(app)
+    if (actual.runtime_dir.resolve() != Path(runtime.runtime_dir).resolve()
+            or actual.db_path.resolve() != Path(runtime.db_path).resolve()):
+        raise RuntimeError('buyer transfer installed runtime target changed')
+    root = actual.runtime_dir.resolve()
+    state, held = _binding(root, request)
+    schedule.assert_no_partial_transition(root)
+    from packages.application.business_data_formula_resume import assert_no_partial_transition
+    assert_no_partial_transition(root)
+    selector = schedule.load_selector(root)
+    if selector is None:
+        raise RuntimeError('buyer transfer requires the selected calendar')
+    deployment = _deployment(app, request['expected_sha'])
+    policy, policy_digest = _policy(root)
+    with stage.connect(actual) as con:
+        con.execute('BEGIN')
+        source = _source(con)
+    return dict(request={key: request[key] for key in TRANSFER_FIELDS}, operation_id=operation_id,
+        app_dir=str(app), env_file=str(env_file), target_fingerprint=target_fingerprint,
+        runtime_dir=str(root), db_path=str(actual.db_path.resolve()), deployment_fingerprint=deployment,
+        deploy_owner_fingerprint=schedule.fingerprint(deploy.load(root)),
+        pause_fingerprint=schedule.fingerprint(state), barrier_fingerprint=schedule.fingerprint(held),
+        selector_fingerprint=schedule.fingerprint(selector), source_fingerprint=source,
+        current_owner=(policy or {'mode': 'legacy'})['mode'], policy_fingerprint=policy_digest)
+
+
+def _policy_bytes_fingerprint(policy):
+    return 'sha256:' + hashlib.sha256((barrier._canonical_json(policy) + '\n').encode()).hexdigest()
+
+
 def _read_receipt(con, operation_id):
     if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
         return None
@@ -177,7 +238,7 @@ def transfer(runtime, *, expected_owner, owner, window_id, baseline_fingerprint,
              systemd, activity_reader, budget_seconds=stage.DEFAULT_BUDGET_SECONDS,
              reserve_seconds=stage.DEFAULT_RESERVE_SECONDS, proc_root=Path('/proc'),
              now=stage.utc_now, fault=lambda event: None, expected_source_fingerprint=None,
-             recover_only=False):
+             recover_only=False, expected_prestate=None, expected_receipt_fingerprint=None):
     """Perform/recover one exact CAS; reverse is a new operation with a new CAS.
 
     A completed old operation is observation-only, even after a reverse. If the
@@ -216,6 +277,13 @@ def transfer(runtime, *, expected_owner, owner, window_id, baseline_fingerprint,
             raise RuntimeError('buyer transfer operation request changed')
         if prior and prior['phase'] == 'committed':
             return transfer_status(runtime, operation_id)
+        if prior:
+            if not recover_only:
+                raise RuntimeError('buyer transfer already prepared; readback only, explicit recovery required')
+            if prior['fingerprint'] != expected_receipt_fingerprint:
+                raise RuntimeError('buyer transfer recovery receipt fingerprint changed')
+            if expected_source_fingerprint is not None and not prior.get('approved_prestate'):
+                raise RuntimeError('buyer transfer recovery lacks its approved prestate')
         original_state, original_barrier = _binding(root, request)
         schedule.assert_no_partial_transition(root)
         from packages.application.business_data_formula_resume import assert_no_partial_transition
@@ -235,6 +303,31 @@ def transfer(runtime, *, expected_owner, owner, window_id, baseline_fingerprint,
             if not prior and (before_fingerprint != expected_policy_fingerprint
                               or (before or {'mode': 'legacy'})['mode'] != expected_owner):
                 raise RuntimeError('buyer transfer exact policy CAS failed')
+            # Re-read every approved authority inside all native exclusions,
+            # before schema provisioning or any other mutation. The approved
+            # bytes of this pause incarnation cannot be replaced by a re-hold.
+            approved_prestate = prior.get('approved_prestate') if prior else expected_prestate
+            if approved_prestate is not None:
+                actual = capture_prestate(runtime, request=request, operation_id=operation_id, app_dir=app)
+                expected = dict(approved_prestate)
+                if prior:
+                    expected['source_fingerprint'] = prior['source_after']
+                    if before == prior['policy_after']:
+                        expected['current_owner'] = prior['policy_after']['mode']
+                        expected['policy_fingerprint'] = _policy_bytes_fingerprint(prior['policy_after'])
+                if actual != expected:
+                    raise RuntimeError('buyer transfer exact approved prestate changed')
+            with stage.connect(runtime) as con:
+                con.execute('BEGIN')
+                if prior:
+                    if (prior['deployment_fingerprint'] != deployment
+                            or prior['selector_fingerprint'] != schedule.fingerprint(selector)
+                            or prior['pause_fingerprint'] != schedule.fingerprint(original_state)
+                            or prior['barrier_fingerprint'] != schedule.fingerprint(original_barrier)
+                            or prior['source_after'] != _source(con)):
+                        raise RuntimeError('buyer transfer prepared evidence changed; no replay')
+                elif expected_source_fingerprint is not None and _source(con) != expected_source_fingerprint:
+                    raise RuntimeError('buyer transfer source prestate CAS failed')
             # Schema provisioning is local/idempotent and has no source effect.
             stage.ensure_queue(runtime)
             with stage.connect(runtime, True) as con:
@@ -264,6 +357,8 @@ def transfer(runtime, *, expected_owner, owner, window_id, baseline_fingerprint,
                         selector_fingerprint=schedule.fingerprint(selector),
                         pause_fingerprint=schedule.fingerprint(original_state),
                         barrier_fingerprint=schedule.fingerprint(original_barrier))
+                    if approved_prestate is not None:
+                        receipt['approved_prestate'] = approved_prestate
                     _save(con, receipt)
                 else:
                     receipt = prior

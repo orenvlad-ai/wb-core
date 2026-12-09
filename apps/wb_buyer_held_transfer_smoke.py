@@ -275,6 +275,7 @@ assert ADAPTERS[name] is not None
         self.assert_held()
 
     def test_launcher_source_changes_between_review_and_native_write(self):
+        original_schema = self.rows("SELECT name, sql FROM sqlite_master ORDER BY name")
         native_transfer = held.transfer
         def change_after_checks(*args, **options):
             self.seed('late-committed-batch', NOW, [811], [811])
@@ -289,8 +290,34 @@ assert ADAPTERS[name] is not None
                 self.assertEqual(write.call_count, 1)
             self.assertEqual(execute('readback')['state'], 'not_submitted')
         self.assertEqual(self.status()['status'], 'not_found')
+        self.assertEqual(self.rows("SELECT name, sql FROM sqlite_master ORDER BY name"), original_schema)
         self.assertEqual(stage.load_policy(self.root)['mode'], 'legacy')
         self.assert_held()
+
+    def test_same_window_held_again_invalidates_review_before_any_write(self):
+        original_schema = self.rows("SELECT name, sql FROM sqlite_master ORDER BY name")
+        original_pause = pause.load_state(self.root)
+        native_transfer = held.transfer
+
+        def rehold(*args, **options):
+            pause.pause(self.root, **self.hold_args)
+            current = pause.load_state(self.root)
+            self.assertEqual(current['window_id'], original_pause['window_id'])
+            self.assertEqual(current['baseline_fingerprint'], original_pause['baseline_fingerprint'])
+            self.assertNotEqual(current['held_at'], original_pause['held_at'])
+            return native_transfer(*args, **options)
+
+        with self.launcher_fixture() as execute:
+            plan = execute('preview')
+            with patch.object(held, 'transfer', side_effect=rehold) as submit:
+                execute('apply', expected_prestate=plan['prestate_sha256'],
+                        expected_candidate=plan['candidate_sha256'])
+                self.assertEqual(submit.call_count, 1)
+            self.assertEqual(execute('readback')['state'], 'not_submitted')
+        self.assertEqual(self.rows("SELECT name, sql FROM sqlite_master ORDER BY name"), original_schema)
+        self.assertEqual(self.observations(), self.source)
+        self.assertEqual(stage.load_policy(self.root)['mode'], 'legacy')
+        self.assertTrue(pause.readback(self.root, **self.readers)['quiet'])
 
     def test_launcher_ambiguous_reply_reads_committed_operation_without_resubmit(self):
         from apps.production_apply_launcher import ADAPTERS, AmbiguousSubmit
@@ -314,6 +341,36 @@ assert ADAPTERS[name] is not None
         self.assertEqual(self.status()['current_owner'], 'cycle')
         self.assertEqual(self.observations(), self.source)
         self.assert_held()
+
+    def test_concurrent_first_submits_cannot_recover_each_other(self):
+        ready, release = FORK.Event(), FORK.Event()
+        native = held.transfer
+        with self.launcher_fixture() as execute:
+            plan = execute('preview')
+            bindings = dict(expected_prestate=plan['prestate_sha256'], expected_candidate=plan['candidate_sha256'])
+
+            def delayed(*args, **kwargs):
+                ready.set()
+                if not release.wait(10):
+                    raise TimeoutError('timed out waiting for the prepared receipt')
+                return native(*args, **kwargs)
+
+            def second_submit():
+                with patch.object(held, 'transfer', side_effect=delayed):
+                    result = execute('apply', **bindings)
+                    self.assertEqual(result['readback']['native_status'], 'prepared')
+
+            with child(second_submit) as pending:
+                try:
+                    self.assertTrue(ready.wait(5))
+                    self.interrupt_registered_transfer(execute, 'prepared')
+                finally:
+                    release.set()
+                pending.join(10)
+                self.assertEqual(pending.exitcode, 0)
+            self.assertEqual((self.status()['status'], self.status()['current_owner']), ('prepared', 'legacy'))
+            self.recover()
+            self.assertEqual(execute('readback')['state'], 'applied')
 
     def test_launcher_interruption_needs_explicit_receipt_bound_recovery(self):
         native = held.transfer
@@ -404,17 +461,40 @@ assert ADAPTERS[name] is not None
             process.join(10)
             self.assertEqual(process.exitcode, 77)
 
+    def interrupt_registered_transfer(self, execute, point):
+        plan = execute('preview')
+        native = held.transfer
+
+        def stop(phase):
+            if phase == point:
+                os._exit(77)
+
+        def apply():
+            with patch.object(held, 'transfer', side_effect=lambda *a, **kw: native(*a, **kw, fault=stop)):
+                execute('apply', expected_prestate=plan['prestate_sha256'],
+                        expected_candidate=plan['candidate_sha256'])
+
+        with child(apply) as process:
+            process.join(10)
+            self.assertEqual(process.exitcode, 77)
+
+    def recover(self):
+        receipt = self.status()['receipt']
+        return self.control_cli('recover-held', '--operation-id', OP,
+                                '--receipt-fingerprint', receipt['fingerprint'])
+
     def check_recovery(self, point, pending, owner):
-        self.kill_at(point)
-        result = self.status()
-        self.assertEqual((result['status'], result['current_owner']), (pending, owner))
-        self.assertEqual(self.observations(), self.source)
-        self.assert_held()
-        with self.assertRaises((RuntimeError, ValueError)):
-            self.transfer(actor='different delegate')
-        with self.assertRaises((RuntimeError, ValueError)):
-            self.transfer(operation_id='different-transfer')
-        self.transfer()
+        with self.launcher_fixture() as execute:
+            self.interrupt_registered_transfer(execute, point)
+            result = self.status()
+            self.assertEqual((result['status'], result['current_owner']), (pending, owner))
+            self.assertEqual(self.observations(), self.source)
+            self.assert_held()
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.transfer(actor='different delegate')
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.transfer(operation_id='different-transfer')
+            self.recover()
         self.assertEqual(self.status()['status'], 'committed')
         self.assertEqual(self.observations(), self.source)
         self.assertEqual(self.rows('SELECT mode FROM wb_buyer_cycle_transitions'), [('cycle',)])
@@ -427,30 +507,32 @@ assert ADAPTERS[name] is not None
         self.check_recovery('policy_committed', 'policy_committed_receipt_pending', 'cycle')
 
     def test_source_drift_after_interruption_refuses_stale_recovery(self):
-        self.kill_at('prepared')
-        self.seed('later-batch', NOW, [801], [801])
-        changed_source = self.observations()
-        with self.assertRaises((RuntimeError, ValueError)):
-            self.transfer()
+        with self.launcher_fixture() as execute:
+            self.interrupt_registered_transfer(execute, 'prepared')
+            self.seed('later-batch', NOW, [801], [801])
+            changed_source = self.observations()
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.recover()
         self.assertEqual(self.observations(), changed_source)
         self.assertEqual(stage.load_policy(self.root)['mode'], 'legacy')
         self.assert_held()
 
     def test_recovery_after_explicit_restore_never_changes_owner(self):
-        self.kill_at('prepared')
-        self.assertEqual(self.status()['current_owner'], 'legacy')
-        result = pause.resume(self.root, **self.hold_args)
-        self.assertTrue(result['exact_prior_state_restored'])
-        with self.assertRaises((RuntimeError, ValueError)):
-            self.transfer()
-        self.assertFalse(barrier.barrier_status(self.root)['active'])
-        self.assertEqual(stage.load_policy(self.root)['mode'], 'legacy')
-        self.assertEqual(self.observations(), self.source)
         next_window = 'next-spp-test-window'
-        pause.pause(self.root, **{**self.hold_args, 'window_id': next_window})
+        with self.launcher_fixture() as execute:
+            self.interrupt_registered_transfer(execute, 'prepared')
+            self.assertEqual(self.status()['current_owner'], 'legacy')
+            result = pause.resume(self.root, **self.hold_args)
+            self.assertTrue(result['exact_prior_state_restored'])
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.recover()
+            self.assertFalse(barrier.barrier_status(self.root)['active'])
+            self.assertEqual(stage.load_policy(self.root)['mode'], 'legacy')
+            self.assertEqual(self.observations(), self.source)
+            pause.pause(self.root, **{**self.hold_args, 'window_id': next_window})
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.recover()
         baseline = pause.load_state(self.root)['baseline_fingerprint']
-        with self.assertRaises((RuntimeError, ValueError)):
-            self.transfer()
         result = self.transfer(operation_id='next-spp-transfer', window_id=next_window,
                                baseline_fingerprint=baseline)
         self.assertEqual((result['status'], result['current_owner']), ('committed', 'cycle'))

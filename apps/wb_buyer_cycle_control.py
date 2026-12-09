@@ -59,6 +59,7 @@ def main():
         result = held.transfer(
             installed, operation_id=args.operation_id, app_dir=adapter.ROOT,
             systemd=systemd, activity_reader=activity, recover_only=True,
+            expected_receipt_fingerprint=args.receipt_fingerprint,
             expected_source_fingerprint=original['expected_source_fingerprint'],
             **{field: original[field] for field in adapter.FIELDS})
     else:
