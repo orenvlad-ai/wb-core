@@ -321,6 +321,16 @@
   },
   "producers": [
     {
+      "owner": "search_cluster_cleaner_active_store",
+      "classification": "essential_bounded_business_writer",
+      "path_patterns": [],
+      "selector_bound_store": {
+        "contract_version": "wb_core_cleaner_storage_registration_v1",
+        "runtime_dir": "/opt/wb-core-runtime/state",
+        "admission_dir": "/var/lib/wb-core/search-cluster-cleaner-admission"
+      }
+    },
+    {
       "owner": "web_source_publication_rollback",
       "classification": "retained_no_active_writer",
       "path_patterns": [],

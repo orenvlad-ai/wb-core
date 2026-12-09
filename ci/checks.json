@@ -787,6 +787,7 @@
     },
     "root_storage_admission": {
       "patterns": [
+        "packages/application/search_cluster_cleaner_storage_registration.py",
         "packages/application/web_source_rollback_registration.py",
         "apps/web_source_rollback_registration.py",
         "packages/application/root_storage_policy.py",
@@ -798,6 +799,18 @@
           "python3",
           "apps/root_storage_policy_smoke.py"
         ]
+      ],
+      "pip": []
+    },
+    "cleaner_storage_presync_transition": {
+      "patterns": [
+        "apps/cleaner_storage_presync_transition.py",
+        "apps/registry_upload_http_entrypoint_hosted_runtime.py",
+        "packages/application/search_cluster_cleaner_storage_registration.py",
+        "ci/pr1696_presync_assessment_smoke.py"
+      ],
+      "commands": [
+        ["python3", "ci/pr1696_presync_assessment_smoke.py"]
       ],
       "pip": []
     },

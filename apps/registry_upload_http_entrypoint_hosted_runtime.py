@@ -1226,8 +1226,16 @@ def deploy_current_checkout(
     # Never let a deploy/restart proceed against a missing hosted auth contour.
     run_stage("auth-preflight", auth_env_preflight_command)
     if root_storage_commands.get("preflight"):
-        run_stage("root-storage-preflight", root_storage_commands["preflight"],
-                  allow_transport_reconciliation=False)
+        try:
+            run_stage("root-storage-preflight", root_storage_commands["preflight"],
+                      allow_transport_reconciliation=False)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 3:
+                raise
+            from apps.cleaner_storage_presync_transition import eligible, run_transition
+            if not eligible(target):
+                raise
+            run_transition(target)
     # A prepared claim may originate before merge in the trusted runner. The
     # bootstrap path proves the existing held old pause before loading new code.
     # Both requests are bounded; ambiguity stops before any runtime mutation.

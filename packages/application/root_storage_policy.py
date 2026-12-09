@@ -14,6 +14,12 @@ import stat
 import subprocess
 from typing import Any, Mapping
 
+from packages.application.search_cluster_cleaner_storage_registration import (
+    CONTRACT as CLEANER_STORAGE_CONTRACT,
+    OWNER as CLEANER_STORAGE_OWNER,
+    registered_cleaner_store,
+)
+
 from packages.application.web_source_rollback_registration import (
     CONTRACT as WEB_SOURCE_ROLLBACK_CONTRACT,
     OWNER as WEB_SOURCE_ROLLBACK_OWNER,
@@ -157,6 +163,16 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
             }
         ):
             raise RootStoragePolicyError("operation-bound rollback registration policy drift")
+        selector_bound = producer.get("selector_bound_store")
+        if selector_bound is not None or owner == CLEANER_STORAGE_OWNER:
+            if (owner != CLEANER_STORAGE_OWNER or patterns
+                    or classification != CLASS_ESSENTIAL
+                    or selector_bound != {
+                        "contract_version": CLEANER_STORAGE_CONTRACT,
+                        "runtime_dir": "/opt/wb-core-runtime/state",
+                        "admission_dir": "/var/lib/wb-core/search-cluster-cleaner-admission",
+                    }):
+                raise RootStoragePolicyError("selector-bound cleaner registration policy drift")
         owner_ids.add(owner)
         producers_by_owner[owner] = producer
     try:
@@ -573,6 +589,8 @@ def admit_root_write(
     )
 
     producer = _producer_by_owner(resolved_policy, normalized_owner)
+    if normalized_owner == CLEANER_STORAGE_OWNER:
+        raise RootStoragePolicyError("cleaner file registration grants no write admission")
     if producer is None:
         raise RootStoragePolicyError(
             f"unregistered large root writer owner: {normalized_owner}"
@@ -1087,18 +1105,41 @@ def _producer_by_owner(policy: Mapping[str, Any], owner: str) -> dict[str, Any] 
     return None
 
 
-def _producer_for_path(policy: Mapping[str, Any], path: Path) -> dict[str, Any] | None:
+def _producer_for_path(
+    policy: Mapping[str, Any], path: Path, *, scanned_stat: os.stat_result | None = None,
+) -> dict[str, Any] | None:
     value = str(path)
     matches: list[dict[str, Any]] = []
     for producer in list(policy.get("producers") or []):
         bound = producer.get("operation_bound_artifact")
+        selected = producer.get("selector_bound_store")
+        selector_match = (
+            producer.get("owner") == CLEANER_STORAGE_OWNER
+            and isinstance(selected, Mapping)
+            and selected.get("contract_version") == CLEANER_STORAGE_CONTRACT
+            and registered_cleaner_store(
+                path, runtime=Path(str(selected.get("runtime_dir", ""))),
+                admission_dir=Path(str(selected.get("admission_dir", ""))),
+                scanned_stat=scanned_stat,
+            )
+        )
+        if selector_match and scanned_stat is not None:
+            try:
+                current = path.lstat()
+                selector_match = (
+                    stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                    and (current.st_dev, current.st_ino)
+                    == (scanned_stat.st_dev, scanned_stat.st_ino)
+                )
+            except OSError:
+                selector_match = False
         operation_match = (
             producer.get("owner") == WEB_SOURCE_ROLLBACK_OWNER
             and isinstance(bound, Mapping)
             and bound.get("contract_version") == WEB_SOURCE_ROLLBACK_CONTRACT
             and registered_image(path, runtime=Path(str(bound["runtime_dir"])))
         )
-        if operation_match or any(fnmatchcase(value, str(pattern)) for pattern in producer.get("path_patterns") or []):
+        if selector_match or operation_match or any(fnmatchcase(value, str(pattern)) for pattern in producer.get("path_patterns") or []):
             matches.append(dict(producer))
     if len(matches) > 1:
         raise RootStoragePolicyError(f"large root file matches multiple producers: {value}")
@@ -1282,7 +1323,7 @@ def _scan_large_files(policy: Mapping[str, Any], *, root_device: int) -> list[di
                     continue
                 if not path.is_file() or stat.st_dev != root_device or stat.st_size < threshold:
                     continue
-                producer = _producer_for_path(policy, path)
+                producer = _producer_for_path(policy, path, scanned_stat=stat)
                 results.append(
                     {
                         "path": str(path),

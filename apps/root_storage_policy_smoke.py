@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import sys
+from contextlib import ExitStack
 from copy import deepcopy
+import fcntl
 import json
+import os
+import shutil
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -346,12 +350,154 @@ def _operation_bound_rollback_images(loaded: dict) -> None:
         original_stat = image.stat()
         image.write_bytes(original_body.replace(b"source", b"SOURCE", 1))
         # Same size and restored mtime still cannot conceal changed ctime.
-        import os
         os.utime(image, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
         assert not rollback.registered_image(image, runtime=runtime)
         image.unlink()
         image.symlink_to(foreign)
         assert not rollback.registered_image(image, runtime=runtime)
+
+
+def _cleaner_selected_store(loaded: dict) -> None:
+    from apps.search_cluster_cleaner_write_fixture import FakeWB, Fixture
+    from packages.application import search_cluster_cleaner_storage_registration as registration
+    from packages.application.search_cluster_cleaner_migration import cutover, shadow_import
+
+    owner = "search_cluster_cleaner_active_store"
+    with TemporaryDirectory() as directory:
+        base = Path(directory).resolve()
+        f = Fixture(base, "http://127.0.0.1:1", FakeWB())
+        runtime = f.store.registry.runtime_dir
+        admission = f.guard.directory
+        changed = deepcopy(loaded)
+        producer = next(item for item in changed["producers"] if item["owner"] == owner)
+        assert producer["path_patterns"] == []
+        producer["selector_bound_store"].update(runtime_dir=str(runtime), admission_dir=str(admission))
+
+        def registered(path):
+            return policy.registered_producer_for_path(changed, path)
+
+        def snapshot():
+            return {p: (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns)
+                    for p in base.rglob("*") if p.is_file()}
+
+        f.guard.hold(reason="offline storage check")
+        shadow = shadow_import(f.store, f.guard, evidence="storage policy smoke")
+        active = runtime / shadow["path"]
+        before = snapshot()
+        assert registered(active) is None
+        assert snapshot() == before
+        cutover(f.store, f.guard, evidence="storage policy smoke", expected_shadow_digest=shadow["digest"])
+        assert f.store.path == active
+        sibling = runtime / "cleaner-shadow-00000000000000000000000000000001.sqlite3"
+        shutil.copyfile(active, sibling)
+        changed["scan_roots"] = [str(runtime)]
+        changed["filesystems"] = {"root": str(base)}
+        changed["thresholds_bytes"]["large_output"] = active.stat().st_size
+        observed = {**changed["storage_registry"]["filesystems"]["root"], "device": base.stat().st_dev,
+                    "mount_options": "rw", "available_bytes": 11 * policy.GIB}
+        before = snapshot()
+        # Root status is a metadata read. It may not open SQLite or create its WAL/SHM.
+        with patch("sqlite3.connect", side_effect=AssertionError("storage scan opened SQLite")), patch.object(
+            policy, "_filesystem_status", return_value=observed
+        ):
+            status = policy.collect_root_storage_status(policy=changed)
+            assert registered(active)["owner"] == owner
+            assert registered(sibling) is None
+        assert snapshot() == before
+        owners = {row["path"]: row["owner"] for row in status["large_root_files"]}
+        assert owners[str(active)] == owner
+        unregistered = {row["path"] for row in status["unregistered_large_root_files"]}
+        assert str(sibling) in unregistered and str(active) not in unregistered
+        assert {"unregistered_large_root_producer", "root_storage_hard", "storage_reserve_breach"} <= {
+            alert["code"] for alert in status["alerts"]}
+        assert not status["safe_for_discretionary_root_writes"]
+
+        # A scan captures size and inode before it classifies the path. If
+        # those bytes belonged to a different file, the row must stay unknown.
+        actual_stat = Path.stat
+        replacement = sibling.stat()
+        seen = False
+        def first_stat_from_other_file(path, *args, **kwargs):
+            nonlocal seen
+            if path == active and kwargs.get("follow_symlinks") is False and not seen:
+                seen = True
+                return replacement
+            return actual_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", first_stat_from_other_file):
+            scanned = policy._scan_large_files(changed, root_device=base.stat().st_dev)
+        row = next(item for item in scanned if item["path"] == str(active))
+        assert seen and row["inode"] == replacement.st_ino and row["registered"] is False
+        assert row["owner"] is None
+
+        for destination in (active, sibling):
+            try:
+                policy.admit_root_write(owner=owner, destination=destination, predicted_output_bytes=1, policy=changed)
+            except policy.RootStoragePolicyError as exc:
+                assert "no write admission" in str(exc)
+            else:
+                raise AssertionError("cleaner file registration admitted a write")
+
+        for control, changes in (
+            (f.store.manifest_path, {"audit_generation": "different"}),
+            (f.guard.path, {"storage_path": str(sibling)}),
+            (f.guard.path, {"storage_owner": {}}),
+            (runtime / "cleaner_storage_transition.json", {"pending": True}),
+            (admission / "cleaner-storage-transition.json", {"phase": "intent"}),
+            (admission / "cleaner-shadow-build.json", {"stage_inode": [active.stat().st_dev, sibling.stat().st_ino]}),
+        ):
+            original = control.read_bytes()
+            control.write_text(json.dumps({**json.loads(original), **changes}))
+            assert registered(active) is None, str(control)
+            control.write_bytes(original)
+
+        lock = runtime / "cleaner-storage.lock"
+        with lock.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert registered(active) is None
+        saved = lock.rename(base / "saved.lock")
+        assert registered(active) is None and not lock.exists()
+        saved.rename(lock)
+
+        writer_lock = admission / "writer.lock"
+        saved = writer_lock.rename(base / "saved.lock")
+        assert registered(active)["owner"] == owner and not writer_lock.exists()
+        saved.rename(writer_lock)
+        f.guard.activate(account=f.account, generation="g1", evidence="offline writer test")
+        with patch.dict(os.environ, {"CLEANER_SERVICE_PROCESS": "1"}):
+            with f.guard.session(account=f.account, generation="g1"):
+                assert registered(active)["owner"] == owner
+
+            # Start a real writer after the scan has observed the old PID.
+            # The scan keeps its storage lock across this change of business owner.
+            read_json = registration._json
+            with ExitStack() as writer:
+                def start_writer_during_scan(path):
+                    value = read_json(path)
+                    if path == f.guard.path:
+                        writer.enter_context(f.guard.session(account=f.account, generation="g1"))
+                    return value
+
+                with patch.object(registration, "_json", side_effect=start_writer_during_scan):
+                    assert registered(active)["owner"] == owner
+                assert f.guard._load()["owner"]["pid"] == os.getpid()
+            assert f.guard._load()["owner"] is None
+
+        retained = base / "original.sqlite3"
+        active.rename(retained)
+        shutil.copyfile(retained, active)
+        assert registered(active) is None  # byte-identical replacement, new inode
+        active.unlink()
+        active.symlink_to(retained)
+        assert registered(active) is None
+        active.unlink()
+        retained.rename(active)
+        alias = runtime / "alias.sqlite3"
+        os.link(active, alias)
+        assert registered(active) is None and registered(alias) is None
+        alias.unlink()
+        assert registered(active)["owner"] == owner
+        assert f.fake.calls == []
 
 
 def main() -> int:
@@ -371,6 +517,7 @@ def main() -> int:
     _warehouse_placement_transition(loaded)
     _warehouse_native_writer_mount_guard(loaded)
     _operation_bound_rollback_images(loaded)
+    _cleaner_selected_store(loaded)
     print("root_storage_policy_smoke: ok")
     return 0
 
