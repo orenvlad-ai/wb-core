@@ -196,6 +196,19 @@ def _credit_legacy_progress(con, slot_key, slot_utc, day, auth_reference, profil
             WHERE slot_key=? AND nm_id=? AND attempts=0""", (reason, actual, run_id, slot_key, nm))
 
 
+def _reconcile_running_runs(con, at):
+    """Bookkeeping only; caller must prove no live producer before entering."""
+    runs = con.execute("SELECT * FROM wb_buyer_authenticated_runs WHERE status='running'").fetchall()
+    reconciled = []
+    for run in runs:
+        seen = {r[0] for r in con.execute("SELECT nm_id FROM wb_buyer_authenticated_observations WHERE run_id=? AND (status='observed' OR json_extract(payload_json,'$.reason')='authenticated_price_unavailable')", (run['run_id'],))}
+        pending = [nm for nm in json.loads(run['requested_nm_ids_json']) if nm not in seen]
+        con.execute("UPDATE wb_buyer_authenticated_runs SET status='partial',finished_at=? WHERE run_id=?", (stamp(at).isoformat(), run['run_id']))
+        con.execute('UPDATE wb_buyer_authenticated_catalog_batches SET remaining_nm_ids_json=? WHERE run_id=?', (json.dumps(pending), run['run_id']))
+        reconciled.append({'run_id': run['run_id'], 'remaining_nm_ids': pending})
+    return reconciled
+
+
 def switch_owner(runtime, *, mode, budget_seconds=DEFAULT_BUDGET_SECONDS,
                  reserve_seconds=DEFAULT_RESERVE_SECONDS, now=utc_now):
     """EX proves the previous writer exited; reconcile crash debt before switch.
@@ -216,14 +229,7 @@ def switch_owner(runtime, *, mode, budget_seconds=DEFAULT_BUDGET_SECONDS,
             raise ValueError('invalid buyer budget')
     ensure_queue(runtime)
     with connect(runtime, True) as con:
-        runs = con.execute("SELECT * FROM wb_buyer_authenticated_runs WHERE status='running'").fetchall()
-        reconciled = []
-        for run in runs:
-            seen = {r[0] for r in con.execute("SELECT nm_id FROM wb_buyer_authenticated_observations WHERE run_id=? AND (status='observed' OR json_extract(payload_json,'$.reason')='authenticated_price_unavailable')", (run['run_id'],))}
-            pending = [nm for nm in json.loads(run['requested_nm_ids_json']) if nm not in seen]
-            con.execute("UPDATE wb_buyer_authenticated_runs SET status='partial',finished_at=? WHERE run_id=?", (stamp(now()).isoformat(), run['run_id']))
-            con.execute('UPDATE wb_buyer_authenticated_catalog_batches SET remaining_nm_ids_json=? WHERE run_id=?', (json.dumps(pending), run['run_id']))
-            reconciled.append({'run_id': run['run_id'], 'remaining_nm_ids': pending})
+        reconciled = _reconcile_running_runs(con, stamp(now()))
         if mode == 'cycle':
             _import_legacy_progress(con, stamp(now()))
         con.execute('INSERT INTO wb_buyer_cycle_transitions(changed_at,mode,reconciled_runs_json) VALUES(?,?,?)',
