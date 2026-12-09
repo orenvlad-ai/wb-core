@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _sources_payload  # noqa: E402
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium, _sources_payload  # noqa: E402
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_SETTINGS_UI_PATH, DEFAULT_SOURCES_SESSIONS_PATH,
     DEFAULT_WB_BUYER_RECOVERY_START_PATH, DEFAULT_WB_BUYER_RECOVERY_STATUS_PATH,
@@ -175,7 +175,7 @@ def main() -> None:
     output = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/wbc0081-buyer-ui")
     output.mkdir(parents=True, exist_ok=True)
     with Fixture() as fixture, sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = _launch_chromium(playwright)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         errors: list[str] = []
         page.on("pageerror", lambda error: errors.append(str(error)))
