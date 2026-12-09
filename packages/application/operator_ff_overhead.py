@@ -870,6 +870,13 @@ class _CompletionReadset:
         self.connection=connection
         self.queries={}
 
+    @property
+    def in_transaction(self) -> bool:
+        return self.connection.in_transaction
+
+    def rollback(self) -> None:
+        self.connection.rollback()
+
     def execute(self, sql, parameters=()):
         cursor=self.connection.execute(sql,parameters)
         if sql.lstrip().upper().startswith(('SELECT','PRAGMA')):

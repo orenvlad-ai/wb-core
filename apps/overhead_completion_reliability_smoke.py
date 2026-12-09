@@ -20,6 +20,40 @@ from packages.application.warehouse_recovery_policy import WarehouseRecoveryRegi
 
 
 class CompletionReliabilityTests(unittest.TestCase):
+    def test_catalog_snapshot_keeps_transaction_ownership_and_tracks_both_tables(self):
+        from tempfile import TemporaryDirectory
+        from packages.application import sku_catalog
+        from packages.application.dependency_proof import DetachedReadConnection
+
+        path = Path(self.enterContext(TemporaryDirectory())) / 'catalog.db'
+        with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path)) as conn:
+            writer.execute(f'CREATE TABLE {sku_catalog.ITEMS}(nm_id INTEGER)')
+            writer.execute(f'CREATE TABLE {sku_catalog.GROUPS}(group_key TEXT)')
+            writer.execute(f'INSERT INTO {sku_catalog.ITEMS} VALUES(42)')
+            writer.execute(f"INSERT INTO {sku_catalog.GROUPS} VALUES('glass')")
+            writer.commit()
+            conn.execute('PRAGMA query_only=ON')
+            reads = operations._CompletionReadset(DetachedReadConnection(conn))
+
+            for borrowed in (False, True):
+                with self.subTest(borrowed=borrowed):
+                    if borrowed:
+                        conn.execute('BEGIN')
+                    snapshot = sku_catalog.read_catalog_snapshot(reads)
+                    self.assertEqual(snapshot.items[0]['nm_id'], 42)
+                    self.assertEqual(snapshot.groups[0]['group_key'], 'glass')
+                    self.assertEqual(conn.in_transaction, borrowed)
+                    conn.rollback()
+
+            # Both catalog tables must contribute row bytes to the completion proof.
+            for table, column, value in ((sku_catalog.ITEMS, 'nm_id', 43),
+                                         (sku_catalog.GROUPS, 'group_key', 'film')):
+                with self.subTest(table=table):
+                    seal = reads.seal()
+                    with writer:
+                        writer.execute(f'UPDATE {table} SET {column}=?', (value,))
+                    self.assertNotEqual(reads.seal()['digest'], seal['digest'])
+
     def test_weekly_raw_pages_preserve_the_native_seal_and_reject_source_drift(self):
         from tempfile import TemporaryDirectory
         from packages.application import wb_finance_weekly as finance
