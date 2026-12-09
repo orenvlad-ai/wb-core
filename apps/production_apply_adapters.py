@@ -18,6 +18,9 @@ class Adapter(Protocol):
 
 
 _ADAPTER_TYPES: dict[str, tuple[str, str]] = {
+    "wb_buyer_held_transfer_v1": (
+        "apps.wb_buyer_held_transfer_apply", "WbBuyerHeldTransferAdapter",
+    ),
     "fbo_lifecycle_activation_v1": (
         "packages.application.fbo_lifecycle_activation", "FboLifecycleActivationAdapter",
     ),

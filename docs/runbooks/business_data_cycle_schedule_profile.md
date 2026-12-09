@@ -396,6 +396,60 @@ uses `confirm-session` for the verified current generation. The next scheduled
 slot picks up eligible work and retains the measurement's actual date and time.
 The status of a previously finished slot remains evidence of that slot.
 
+### Transfer buyer ownership during a maintenance pause
+
+Use the held transfer when the selected three-hour calendar is already paused
+and the pause must remain held. Record the window ID and baseline fingerprint from
+`apps/business_data_maintenance_pause.py status`, plus the full installed SHA
+confirmed by the deploy receipt. Choose a unique operation ID. Read the current
+buyer owner and its exact policy fingerprint before applying the transfer.
+
+```sh
+python3 apps/wb_buyer_cycle_control.py --runtime-dir "$RUNTIME" held-status \
+  --operation-id "$OP"
+```
+
+On the deployed host use the installed Production Apply launcher and the
+`wb_buyer_held_transfer_v1` adapter. Include `window_id`, `baseline_fingerprint`,
+`expected_sha`, `expected_owner`, `owner`, `expected_policy_fingerprint`,
+`actor`, `budget_seconds` and `reserve_seconds` in the JSON request. For the
+trial use `legacy` to `cycle` with 2400 and 9600 seconds. Preserve the one
+request, preview and both receipts in the operation's private directory.
+
+```sh
+python3 apps/production_apply_launcher.py preview --adapter wb_buyer_held_transfer_v1 \
+  --operation-id "$OP" --request-json "$REQUEST" --output "$PREVIEW"
+python3 apps/production_apply_launcher.py apply --adapter wb_buyer_held_transfer_v1 \
+  --operation-id "$OP" --request-json "$REQUEST" --output "$RECEIPT" \
+  --expected-prestate "$PREVIEW_PRESTATE" --expected-candidate "$PREVIEW_CANDIDATE"
+python3 apps/production_apply_launcher.py readback --adapter wb_buyer_held_transfer_v1 \
+  --operation-id "$OP" --request-json "$REQUEST" --output "$READBACK"
+```
+
+Take both expected digests from the reviewed preview. Submit once and check the
+launcher readback shows `applied`.
+Read `held-status` again with the same operation ID. A completed transfer shows
+`status=committed` and `current_owner=cycle`. Check the original window is
+still held, its baseline matches and the timers remain paused. Completed
+measurements keep their real dates. Queue credit requires a measurement in the
+same slot and a matching buyer session and profile.
+
+After a connection loss, read the receipt before taking action. `prepared`
+means the accounting transaction completed. `policy_committed_receipt_pending`
+means the owner already changed. If the original window still holds and the
+operator has confirmed the incomplete phase, the installed recovery command
+uses the request retained in the receipt:
+
+```sh
+python3 apps/wb_buyer_cycle_control.py --runtime-dir "$RUNTIME" recover-held \
+  --operation-id "$OP" --receipt-fingerprint "$INCOMPLETE_RECEIPT_FP"
+```
+
+Read the same operation again after recovery. A `superseded` receipt describes
+an earlier owner. A separately authorized
+return to legacy uses a new operation ID, `owner=legacy`, `expected_owner=cycle`
+and the freshly read policy fingerprint.
+
 Positive dated orders or physical WB / available FBS stock raise the SKU's
 measurement priority. Missing rows, observed zeroes and confirmed activity have
 separate states. Assortment and business-completeness results are diagnostic.

@@ -24,6 +24,11 @@ def main():
     switch.add_argument('owner', choices=('cycle', 'legacy'))
     switch.add_argument('--budget-seconds', type=float, default=stage.DEFAULT_BUDGET_SECONDS)
     switch.add_argument('--reserve-seconds', type=float, default=stage.DEFAULT_RESERVE_SECONDS)
+    recovery = commands.add_parser('recover-held', help='Complete one previously prepared held transfer')
+    recovery.add_argument('--operation-id', required=True)
+    recovery.add_argument('--receipt-fingerprint', required=True)
+    receipt = commands.add_parser('held-status', help='Read the current policy and the receipt for one transfer')
+    receipt.add_argument('--operation-id', required=True)
     commands.add_parser('confirm-session')
     args = parser.parse_args()
     root = args.runtime_dir.resolve()
@@ -31,6 +36,32 @@ def main():
     if args.action == 'status':
         queue = stage.queue_readback(runtime) if runtime.db_path.exists() else {'slots': [], 'human_attention': []}
         result = {'policy': stage.load_policy(root), **queue}
+    elif args.action == 'held-status':
+        from packages.application.wb_buyer_held_transfer import transfer_status
+        result = transfer_status(runtime, args.operation_id)
+    elif args.action == 'recover-held':
+        from apps import wb_buyer_held_transfer_apply as adapter
+        from packages.application.business_data_write_barrier import _validate_fingerprint
+        from packages.application import wb_buyer_held_transfer as held
+        installed, env_file, _ = adapter._target()
+        if root != installed.runtime_dir:
+            raise ValueError('held recovery requires the installed runtime')
+        observed = held.transfer_status(installed, args.operation_id)
+        receipt = observed['receipt']
+        if (observed['status'] not in {'prepared', 'policy_committed_receipt_pending'}
+                or receipt['fingerprint'] != args.receipt_fingerprint):
+            raise ValueError('held recovery requires the exact incomplete receipt')
+        original = receipt['request']
+        if not original.get('expected_source_fingerprint'):
+            raise ValueError('held recovery requires the reviewed source fingerprint')
+        _validate_fingerprint(original['expected_source_fingerprint'])
+        systemd, _, activity = adapter._clients(root, env_file, include_activity_reader=True)
+        result = held.transfer(
+            installed, operation_id=args.operation_id, app_dir=adapter.ROOT,
+            systemd=systemd, activity_reader=activity, recover_only=True,
+            expected_receipt_fingerprint=args.receipt_fingerprint,
+            expected_source_fingerprint=original['expected_source_fingerprint'],
+            **{field: original[field] for field in adapter.FIELDS})
     else:
         try:
             with heavy_admitted(root, operation='buyer-owner-control'):
