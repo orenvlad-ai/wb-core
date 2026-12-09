@@ -27,6 +27,8 @@ UNIT = 'wb-core-web-vitrina-finished-snapshot.service'
 FORMULA_TARGET = 'canonical_formula_epoch'
 COMPLAINTS_TARGET = 'complaints_http_dependency_removal'
 COMPLAINTS_UNIT = 'wb-core-feedbacks-auto-complaints-tick.service'
+COMPLAINTS_TIMER = 'wb-core-feedbacks-auto-complaints-tick.timer'
+COMPLAINTS_TIMER_SHA256 = 'fee60b153b3dfc9c18a63eb23c79dfe0c11f6bb39b57fab636ae05c025c43444'
 # Reviewed bytes of the old and new fragment. Only After= and Wants= lose
 # wb-core-registry-http.service. No caller-provided hash or replacement text.
 COMPLAINTS_BEFORE = '070afed7b5d926c3b528e93378928c71f8a0540bbe26c458f1054de80e8d2dea'
@@ -462,6 +464,21 @@ def _delta(baseline, current, app, unit_directory, epoch):
         old_unit_digest=pause.fingerprint(before), new_unit_digest=pause.fingerprint(after))
 
 
+def _prove_complaints_timer(baseline, current, app, directory):
+    fragment = directory / COMPLAINTS_TIMER
+    installed = _bytes(fragment)
+    if (_hash(installed) != COMPLAINTS_TIMER_SHA256
+            or installed != _bytes(app / SYSTEMD_DIRECTORY / COMPLAINTS_TIMER)):
+        raise RuntimeError('formula resume complaints timer fragment differs')
+    digest = pause.fingerprint([dict(path=str(fragment), sha256=COMPLAINTS_TIMER_SHA256)])
+    for snapshot in (baseline, current):
+        props = snapshot['units'][COMPLAINTS_TIMER]['properties']
+        if (props.get('LoadState') != 'loaded' or props.get('Triggers') != COMPLAINTS_UNIT
+                or props.get('FragmentPath') != str(fragment) or props.get('DropInPaths') != ''
+                or props.get('UnitContentDigest') != digest):
+            raise RuntimeError('formula resume complaints timer trigger or loaded fragment differs')
+
+
 def _target_delta(runtime, baseline, current, app, directory, authority, target, *, preceding_claim=None):
     epoch = authority['new_epoch']
     if target == FORMULA_TARGET:
@@ -496,6 +513,11 @@ def _target_delta(runtime, baseline, current, app, directory, authority, target,
     if (loaded.get('NeedDaemonReload') != 'no' or wants != ['network.target']
             or 'network.target' not in after_units or 'wb-core-registry-http.service' in after_units):
         raise RuntimeError('formula resume complaints loaded dependencies differ')
+    # Loading the timer adds its implicit Before=service edge. Keep the
+    # reviewed order and plan fingerprint; the receipt retains the raw After.
+    if COMPLAINTS_TIMER in after_units and COMPLAINTS_TIMER not in prior.get('After', '').split():
+        _prove_complaints_timer(baseline, current, app, directory)
+        after_units.remove(COMPLAINTS_TIMER)
     if any(key in prior for key in ('After', 'Wants', 'NeedDaemonReload')):
         if prior.get('NeedDaemonReload') != 'no':
             raise RuntimeError('formula resume complaints prior loaded configuration unproven')
