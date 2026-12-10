@@ -2922,7 +2922,8 @@ _DOM_CANDIDATE_SCRIPT = r"""
   const preferred = kind === 'feedback'
     ? (feedbackBaseRows.length ? feedbackBaseRows : Array.from(document.querySelectorAll('[data-testid="feedback-item"], article, li')))
     : Array.from(document.querySelectorAll(complaintDataRows)).filter(
-        row => !row.closest('thead') && !row.querySelector('th, [role="columnheader"]')
+        row => !row.closest('thead') && !row.querySelector('[role="columnheader"]') &&
+          (!row.querySelector('th') || row.matches('tbody > tr[data-testid="Base-table-row"][role="button"]'))
       );
   const fallback = kind === 'feedback' && !feedbackBaseRows.length
     ? Array.from(document.querySelectorAll('[data-testid], [data-test-id], [data-qa], div'))

@@ -111,8 +111,10 @@ def _assert_complaint_table_dom() -> None:
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 150) == ""
             page.evaluate("""() => { setTimeout(() => {
                 document.querySelector('[role=status]').remove();
-                document.querySelector('tbody').innerHTML = '<tr style="height:50px"><td>Защитное стекло</td>' +
-                    '<td>Причина Спам-реклама</td><td>Описание Отзыв от 09.12.2026</td></tr>';
+                document.querySelector('tbody').innerHTML = '<tr style="height:50px" role="button" data-testid="Base-table-row">' +
+                    '<th data-testid="Base-table-cell">Защитное стекло</th>' +
+                    '<th data-testid="Base-table-cell">Причина Спам-реклама</th>' +
+                    '<th data-testid="Base-table-cell">Описание Отзыв от 09.12.2026</th></tr>';
             }, 250); }""")
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 1500) == "ready"
             assert len(scout.extract_visible_complaint_rows(page, max_rows=20)) == 1
