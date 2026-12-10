@@ -675,12 +675,12 @@ def open_my_complaints_status_tab(page: Page, config: ScoutConfig, key: str, tab
     }
     try:
         page.goto(direct_url, wait_until="domcontentloaded")
-        _wait_settle(page, 3000)
+        state = _wait_for_complaints_status_tab(page, direct_url, tab_label, config.timeout_ms)
         result["final_url"] = page.url
-        if _looks_like_login(page):
+        if state == "login" or _looks_like_login(page):
             result["blocker"] = "seller portal redirected to login/auth page"
             return result
-        if _my_complaints_status_tab_loaded(page, tab_label):
+        if state == "ready":
             result["ok"] = True
             return result
     except PlaywrightError as exc:
@@ -695,12 +695,12 @@ def open_my_complaints_status_tab(page: Page, config: ScoutConfig, key: str, tab
     clicked = _click_tab_like(page, tab_label)
     result["method"] = "direct_url_then_tab_fallback"
     result["tab_clicked"] = clicked
-    _wait_settle(page, 2000)
+    state = _wait_for_complaints_status_tab(page, direct_url, tab_label, config.timeout_ms) if clicked else ""
     result["final_url"] = page.url
-    if _looks_like_login(page):
+    if state == "login" or _looks_like_login(page):
         result["blocker"] = "seller portal redirected to login/auth page"
         return result
-    result["ok"] = bool(clicked and _my_complaints_status_tab_loaded(page, tab_label))
+    result["ok"] = state == "ready"
     if not result["ok"] and not result["blocker"]:
         result["blocker"] = f"{tab_label} tab was not reached"
     return result
@@ -2149,32 +2149,56 @@ def _is_feedbacks_questions_page(page: Page) -> bool:
     return bool(has_feedback_tabs and "/feedbacks/" in url)
 
 
-def _my_complaints_status_tab_loaded(page: Page, tab_label: str) -> bool:
-    try:
-        body = page.locator("body").inner_text(timeout=4000)
-    except PlaywrightError:
-        return False
-    text = _norm_text(body)
-    url = page.url.lower()
-    return bool(
-        "/feedbacks/complaints-tab" in url
-        and "Мои жалобы" in text
-        and tab_label in text
-        and "Товар" in text
-        and "Причина" in text
-        and ("Описание" in text or "Отзыв" in text)
-    )
+def _wait_for_complaints_status_tab(page: Page, direct_url: str, label: str, timeout_ms: int) -> str:
+    # Navigation and table rendering are separate on WB. Allow a bounded render
+    # window for the dedicated worker, whose browser shares a 25% CPU quota.
+    deadline = time.monotonic() + max(1, min(2 * timeout_ms, 60000)) / 1000
+    while True:
+        try:
+            remaining = max(1, int((deadline - time.monotonic()) * 1000))
+            body = page.locator("body").inner_text(timeout=min(remaining, 1500))
+            if _login_screen(page.url, body):
+                return "login"
+            route = page.url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+            if route == direct_url and "Мои жалобы" in body and label in body:
+                lines = {_norm_text(line).lower().rstrip(".") for line in body.splitlines()}
+                if lines.intersection({"нет жалоб", "жалоб пока нет", "у вас пока нет жалоб"}) and not any(
+                    line.startswith("загрузка") for line in lines
+                ):
+                    empty = page.locator(
+                        '[role="status"], [data-testid*="empty" i], [class*="empty" i]'
+                    ).filter(has_text=re.compile(r"^\s*(нет жалоб|жалоб пока нет|у вас пока нет жалоб)[.\s]*$", re.I))
+                    if empty.first.is_visible():
+                        return "ready"
+                if all(word in body for word in ("Товар", "Причина")) and ("Описание" in body or "Отзыв" in body):
+                    rows = extract_visible_complaint_rows(page, max_rows=20)
+                    if any(_complaint_row_has_sync_evidence(row) for row in rows):
+                        return "ready"
+        except PlaywrightTimeoutError:
+            pass
+        except PlaywrightError:
+            return ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        page.wait_for_timeout(min(500, max(1, int(remaining * 1000))))
+
+
+def _login_screen(url: str, body: str) -> bool:
+    if any(marker in url.lower() for marker in ("seller-auth", "passport", "login")):
+        return True
+    text = body.lower()
+    return "войти" in text and any(marker in text for marker in ("телефон", "пароль", "qr"))
 
 
 def _looks_like_login(page: Page) -> bool:
-    url = page.url.lower()
-    if "seller-auth" in url or "passport" in url or "login" in url:
+    if _login_screen(page.url, ""):
         return True
     try:
-        text = page.locator("body").inner_text(timeout=1500).lower()
+        body = page.locator("body").inner_text(timeout=1500)
     except PlaywrightError:
-        return False
-    return "войти" in text and ("телефон" in text or "пароль" in text or "qr" in text)
+        body = ""
+    return _login_screen(page.url, body)
 
 
 def _modal_visible(page: Page) -> bool:
@@ -2887,12 +2911,23 @@ _DOM_CANDIDATE_SCRIPT = r"""
     };
   };
   const feedbackBaseRows = Array.from(document.querySelectorAll('tr[data-testid="Base-table-row"][role="button"], [data-testid="Base-table-row"][role="button"]'));
+  // Read each complaint once at its data row. Cells, table headers and tab
+  // containers also contain the status words but do not represent complaints.
+  const complaintDataRows = [
+    'tbody > tr:has(> td)',
+    '[data-testid="Base-table-row"]:has([data-testid="Base-table-cell"])',
+    '[role="row"]:has(> [role="cell"], > [role="gridcell"])',
+    'article[data-complaint-id]', 'li[data-complaint-id]'
+  ].join(',');
   const preferred = kind === 'feedback'
     ? (feedbackBaseRows.length ? feedbackBaseRows : Array.from(document.querySelectorAll('[data-testid="feedback-item"], article, li')))
-    : Array.from(document.querySelectorAll('[data-testid="Base-table-row"], tr, [role="row"], article, li'));
-  const fallback = kind === 'feedback' && feedbackBaseRows.length
-    ? []
-    : Array.from(document.querySelectorAll('[data-testid], [data-test-id], [data-qa], div'));
+    : Array.from(document.querySelectorAll(complaintDataRows)).filter(
+        row => !row.closest('thead') && !row.querySelector('[role="columnheader"]') &&
+          (!row.querySelector('th') || row.matches('tbody > tr[data-testid="Base-table-row"][role="button"]'))
+      );
+  const fallback = kind === 'feedback' && !feedbackBaseRows.length
+    ? Array.from(document.querySelectorAll('[data-testid], [data-test-id], [data-qa], div'))
+    : [];
   const all = [];
   const seenElements = new Set();
   for (const el of preferred.concat(fallback)) {
