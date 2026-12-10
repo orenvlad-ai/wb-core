@@ -109,6 +109,7 @@ CLEANER_PROFILE = {
     "operation_id": "release-v3-25425fa6463f2f9f279c3b123cae971b",
 }
 
+PR1701_RUN = 48412870508
 PR1692_RUN = 48168828685
 CLEANER_PROFILES = {
     PR1692_RUN: {
@@ -521,7 +522,7 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr in {1692, 1697, 1699} and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697, 1699, 1701} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
                 raise RecoveryError(f'pr{pr}-untrusted-release-marker')
@@ -543,6 +544,10 @@ def _validate_original_receipt(
     value: Mapping[str, Any], *, case: RecoveryCase = RecoveryCase.STORAGE_TAIL,
     release_run_id: int = EXPECTED_ACTIVATION_RELEASE_RUN_ID,
 ) -> dict[str, Any]:
+    if release_run_id == PR1701_RUN:
+        from ci import pr1701_secondary_recovery as workers
+        workers.require(value == workers.SOURCE, 'original-receipt')
+        return dict(value)
     if profile := installed_completion(release_run_id):
         return profile.validate_original_receipt(value)
     required = {
@@ -622,6 +627,9 @@ def _prove_failed_stage(
     raw_log: bytes, gate_run_id: int, job_name: str, *, case: RecoveryCase = RecoveryCase.STORAGE_TAIL,
     release_run_id: int = EXPECTED_ACTIVATION_RELEASE_RUN_ID,
 ) -> dict[str, Any]:
+    if release_run_id == PR1701_RUN:
+        from ci.pr1701_secondary_recovery import prove_failure
+        return prove_failure(raw_log, gate_run_id, job_name)
     if profile := installed_completion(release_run_id):
         return profile.prove_job(raw_log, gate_run_id, job_name)
     text = raw_log.decode("utf-8", errors="replace")
@@ -846,6 +854,9 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
     profile = installed_completion(release_run_id)
     if profile and deployed_job.get('id') != profile.JOB:
         raise RecoveryError(f'pr{profile.PR}-original-job-id')
+    if release_run_id == PR1701_RUN:
+        from ci import pr1701_secondary_recovery as workers
+        workers.require(deployed_job.get('id') == workers.JOB, 'original-job-id')
     if release_run_id == PR1692_RUN and deployed_job.get('id') != 147841081138:
         raise RecoveryError('pr1692-original-job-id')
     failed_steps = [
@@ -1845,6 +1856,8 @@ def preview_fingerprint(payload: Mapping[str, Any]) -> str:
     }
     if payload.get('pr1483_preparation_continuation') is not None:
         stable['pr1483_preparation_continuation'] = payload['pr1483_preparation_continuation']
+    if payload['release_run_id'] == PR1701_RUN:
+        stable['secondary_baseline'] = payload['secondary_baseline']
     if payload['release_run_id'] == PR1692_RUN:
         stable['worker_readbacks'] = payload['worker_readbacks']
     if "activation_completion_proof" in payload:
@@ -2258,6 +2271,9 @@ def build_preview(client: release.GitHub, release_run_id: int, target: Any) -> d
         result['stages'].insert(result['stages'].index('deployment-metadata-cas-complete'), 'cleaner-before-complete-probe')
     if storage_tail_precomplete_case(case, release_run_id):
         result['stages'].insert(result['stages'].index('deployment-metadata-cas-complete'), 'cleaner-before-complete-probe')
+    if release_run_id == PR1701_RUN:
+        from ci import pr1701_secondary_recovery as workers
+        workers.plan(target, result)
     result["preview_fingerprint"] = preview_fingerprint(result)
     return result
 
@@ -2315,6 +2331,9 @@ def _finish_deploy_protection(target, source):
 
 
 def _finish_recovery_owner(target, source, release_run_id, final):
+    if release_run_id == PR1701_RUN:
+        from ci import pr1701_secondary_recovery as workers
+        workers.final_readback(target)
     nested = nested_cleaner_evidence(release_run_id)
     if nested is None:
         return _finish_deploy_protection(target, source)
@@ -2487,10 +2506,11 @@ def apply_recovery(
         stages.append(recheck_backup_capacity_proof(target, preview))
     else:
         stages.append(_must_succeed("root-storage-readback", commands["root_storage_readback"]))
-    stages.extend([
-        _must_succeed("status", commands["status"]),
-        _must_succeed("auth", commands["auth"]),
-    ])
+    if release_run_id != PR1701_RUN:
+        stages.extend([
+            _must_succeed("status", commands["status"]),
+            _must_succeed("auth", commands["auth"]),
+        ])
 
     if unchanged_dependency_tail_case(case):
         stages.append(_must_succeed("systemd-barrier-preflight", commands["normal_activation_tail"]["barrier"]))
@@ -2521,6 +2541,9 @@ def apply_recovery(
             collect_existing_started_owner(target, preview['source'])
         ) != canonical_bytes(started_owner):
             raise RecoveryError('existing-started-owner-drift-after-claim')
+        if release_run_id == PR1701_RUN:
+            from ci import pr1701_secondary_recovery as workers
+            stages.extend(workers.update_workers(target, preview, commands))
         if backup_capacity_case(case, release_run_id):
             stages.append(recheck_backup_capacity_proof(target, preview))
         if preview.get('pr1483_preparation_continuation') is not None:
@@ -2603,6 +2626,10 @@ def apply_recovery(
         if ((case is RecoveryCase.SQLITE_ACTIVATION or unchanged_dependency_tail_case(case)) or cleaner_completion_case(case, release_run_id) or backup_capacity_case(case, release_run_id) or storage_tail_precomplete_case(case, release_run_id)):
             stages.extend(buyer_reserve())
             stages.append(_must_succeed("cleaner-before-complete-probe", protected(commands["cleaner_precomplete_probe"])))
+        if release_run_id == PR1701_RUN:
+            workers.verify_held(collect_existing_started_owner(target, preview['source']))
+            workers.live_proof(target, pristine=False)
+            stages.extend(workers.verify_phase(target, 'before_complete'))
         before_completion = collect_prestate(
             target, preview["source"]["merge_sha"], require_incomplete=True, case=case
         )
