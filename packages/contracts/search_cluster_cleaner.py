@@ -130,6 +130,7 @@ class Target:
     status: int = 9
     name: str = ""
     contract_verified: bool = False
+    campaign_bid_evidence: str = ""
 
     @property
     def key(self) -> str:

@@ -201,6 +201,21 @@
     }
   },
   "groups": {
+    "wb_campaign_details": {
+      "patterns": [
+        "packages/adapters/wb_campaign_details.py", "packages/adapters/ads_bids_block.py",
+        "packages/adapters/wb_promotion.py", "packages/adapters/search_cluster_cleaner_wb.py",
+        "packages/application/wb_terminal_campaign_archive.py", "packages/application/change_registry_source_acquisition.py",
+        "packages/application/sheet_vitrina_v1_ads.py", "apps/ads_historical_recovery.py",
+        "apps/wb_campaign_*smoke.py", "apps/wb_terminal_campaign_archive*.py"
+      ],
+      "commands": [
+        ["python3", "apps/wb_campaign_details_smoke.py"],
+        ["python3", "apps/wb_campaign_cycle_stand_smoke.py"],
+        ["python3", "apps/wb_terminal_campaign_archive_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5"]
+    },
     "bidder_monitor": {
       "patterns": [
         "apps/bidder_monitor_*.py",

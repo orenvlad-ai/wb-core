@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -230,6 +231,11 @@ def main() -> None:
         block = SkuManagementBlock(runtime=runtime, runtime_dir=runtime_dir, prices_block=prices, ads_block=ads, stocks_block=FakeStocksBlock(), sales_history=FakeSalesHistory(), buyer_price_source=buyer_source, now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", sleep=lambda _: None, readback_attempts=2, readback_delay_seconds=0)
         _settings_and_table(block)
         _quick_detail_narrow_call_graph(block, prices_source, ads_source)
+        with patch.object(ads, "_load_campaigns", side_effect=RuntimeError("incomplete campaign catalog")):
+            bulk = block.build_table(user_key="operator")["rows"]
+            detail = block.build_sku_detail(NM_ID, user_key="operator")["row"]
+            for row in [*bulk, detail]:
+                assert row["campaign_count"] is None and row["placement_count"] is None
         missing_sales = SkuManagementBlock(runtime=runtime, runtime_dir=runtime_dir, prices_block=prices, ads_block=ads, stocks_block=FakeStocksBlock(), sales_history=EmptySalesHistory(), buyer_price_source=FakeBuyer(), now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", sleep=lambda _: None, readback_attempts=2, readback_delay_seconds=0)
         missing_sales_row = next(item for item in missing_sales.build_table(user_key="operator")["rows"] if item["nm_id"] == NM_ID)
         if missing_sales_row["risk"] != "unknown" or missing_sales_row["daily_demand"] is not None:

@@ -28677,7 +28677,7 @@
       if(key==="product")return String(row.name||row.nm_id||"");
       if(key==="risk")return row.risk==="unknown"||row.risk_rank==null||Number(row.risk_rank)<0?null:Number(row.risk_rank);
       if(key==="promo")return row.promo_count==null?null:Number(row.promo_count);
-      if(key==="campaigns")return Number(row.campaign_count||0);
+      if(key==="campaigns")return row.campaign_count==null?null:Number(row.campaign_count);
       if(key==="nearest_inbound")return row.nearest_supplier_inbound&&row.nearest_supplier_inbound.arrival_date?String(row.nearest_supplier_inbound.arrival_date):null;
       if(key==="current_bid")return row.bid_sort_value==null?(row.current_bid==null?null:Number(row.current_bid)):Number(row.bid_sort_value);
       if(key==="diagnostics")return String(row.quality||"");
@@ -28724,7 +28724,7 @@
       if(id==="buyer_price")return td(money(row.buyer_price)+'<br><span class="panel-meta">'+escapeHtml(row.buyer_price_quality||"missing")+' · '+escapeHtml(skuSnapshotUpdatedLabel(row.buyer_price_updated_at||row.buyer_price_freshness))+'</span>',"sku-cell-number");
       if(id==="spp_proxy")return td(pct(row.spp_proxy)+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.spp_proxy_updated_at))+'</span>',"sku-cell-number");
       if(id==="promo")return td(escapeHtml(row.promo_label||"н/д")+'<br><span class="panel-meta">Участвует: '+escapeHtml(row.promo_participation==null?"н/д":Number(row.promo_participation)>0?"да":"нет")+' · доступно: '+escapeHtml(row.promo_count==null?"н/д":row.promo_count)+' · '+escapeHtml(skuSnapshotUpdatedLabel(row.promo_freshness))+'</span>');
-      if(id==="campaigns"){const names=Array.from(new Set((row.ad_options||[]).map(function(item){return item.campaign_name||String(item.advert_id||"");}).filter(Boolean)));return td(escapeHtml(String(row.campaign_count||0))+' / '+escapeHtml(String(row.placement_count||0))+(names.length?'<br><span class="panel-meta sku-cell-truncate">'+escapeHtml(names.join(", "))+'</span>':"")+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.campaigns_updated_at))+'</span>',"wrap",names.join(", "));}
+      if(id==="campaigns"){const names=Array.from(new Set((row.ad_options||[]).map(function(item){return item.campaign_name||String(item.advert_id||"");}).filter(Boolean)));return td(escapeHtml(String(row.campaign_count??"н/д"))+' / '+escapeHtml(String(row.placement_count??"н/д"))+(names.length?'<br><span class="panel-meta sku-cell-truncate">'+escapeHtml(names.join(", "))+'</span>':"")+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.campaigns_updated_at))+'</span>',"wrap",names.join(", "));}
       if(id==="current_bid")return td(renderSkuBidEditor(row),"sku-cell-number");
       if(id==="ads_drr"||id==="ads_drr_attributed"||id==="margin_pct")return td(pct(row[id]),"sku-cell-number");
       if(id==="ads_spend_rub")return td(money(row.ads_spend_rub),"sku-cell-number");

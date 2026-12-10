@@ -887,7 +887,7 @@ class ChangeRegistryObserver:
             observed = int(
                 counts.get("goods", 0)
                 if source_name == "prices"
-                else counts.get("detail_campaigns", 0)
+                else counts.get("covered_campaigns", counts.get("detail_campaigns", 0))
             )
             if source_name == "prices":
                 expected = observed
@@ -912,6 +912,7 @@ class ChangeRegistryObserver:
                     if isinstance(value, int)
                 },
                 "interval": dict(source.get("interval") or {}),
+                "historical_archive": dict(source.get("historical_archive") or {}),
                 "persistence": dict(snapshot.get("persistence") or {}),
                 "wb_mutation_calls": dict(snapshot.get("wb_mutation_calls") or {}),
             })

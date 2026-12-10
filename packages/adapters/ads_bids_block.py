@@ -3,10 +3,13 @@
 import json
 import time
 from pathlib import Path
-from typing import Any, Mapping, Protocol
-from urllib import error, parse, request as urllib_request
+from typing import Any, Mapping, Protocol, Sequence
+from urllib import error, request as urllib_request
 
 from packages.adapters.official_api_runtime import DEFAULT_WB_API_TOKEN_ENV, load_runtime_config
+from packages.adapters.wb_campaign_details import (
+    campaign_details_version, count_statuses, read_campaign_batch, read_campaign_list,
+)
 from packages.contracts.ads_bids_block import AdsBidsRequest
 
 
@@ -47,6 +50,7 @@ class HttpBackedAdsBidsSource:
         max_ids_per_request: int = 50,
         batch_sleep_seconds: float = 22.0,
     ) -> None:
+        self.campaign_version = campaign_details_version()
         self._default_base_url = base_url.rstrip("/")
         self._token_env_var = token_env_var
         self._base_url_env_var = base_url_env_var
@@ -66,15 +70,25 @@ class HttpBackedAdsBidsSource:
             token=runtime.token,
             timeout_seconds=runtime.timeout_seconds,
         )
-        advert_ids = self._extract_advert_ids(count_payload)
-        rows = self._fetch_raw_rows(
-            base_url=runtime.base_url,
-            token=runtime.token,
-            advert_ids=advert_ids,
-            snapshot_date=request.snapshot_date,
-            nm_ids=request.nm_ids,
-            timeout_seconds=runtime.timeout_seconds,
-        )
+
+        def get(path: str) -> Mapping[str, Any]:
+            return self._get_json(url=runtime.base_url + path, token=runtime.token,
+                                  timeout_seconds=runtime.timeout_seconds)
+
+        if self.campaign_version == "v3":
+            adverts = read_campaign_list(get, count_statuses(count_payload), [9],
+                                         wait=lambda: time.sleep(self._batch_sleep_seconds))
+        else:
+            adverts = []
+            ids = self._extract_advert_ids(count_payload)
+            size = max(1, min(self._max_ids_per_request, 50))
+            for offset in range(0, len(ids), size):
+                if offset:
+                    time.sleep(self._batch_sleep_seconds)
+                page = read_campaign_batch(get, "v2", ids[offset:offset + size], statuses=[9])
+                if isinstance(page.get("adverts"), list):
+                    adverts.extend(page["adverts"])
+        rows = self._raw_rows(adverts, snapshot_date=request.snapshot_date, nm_ids=request.nm_ids)
         return {
             "snapshot_date": request.snapshot_date,
             "requested_nm_ids": request.nm_ids,
@@ -83,90 +97,67 @@ class HttpBackedAdsBidsSource:
             },
         }
 
-    def _fetch_raw_rows(
-        self,
-        *,
-        base_url: str,
-        token: str,
-        advert_ids: list[int],
-        snapshot_date: str,
-        nm_ids: list[int],
-        timeout_seconds: float,
-    ) -> list[Mapping[str, Any]]:
+    def _raw_rows(self, adverts: Sequence[Mapping[str, Any]], *, snapshot_date: str, nm_ids: list[int]) -> list[Mapping[str, Any]]:
         wanted = set(nm_ids)
         fetched_at = f"{snapshot_date} 21:30:00"
         rows: list[Mapping[str, Any]] = []
-        batches = [
-            advert_ids[i : i + self._max_ids_per_request]
-            for i in range(0, len(advert_ids), self._max_ids_per_request)
-        ]
+        for advert in adverts:
+            advert_id = advert.get("id") or advert.get("advertId")
+            if not isinstance(advert_id, int):
+                continue
+            bid_type = str(advert.get("bid_type") or "")
+            placements = advert.get("settings", {}).get("placements") or {}
+            allow_search = placements.get("search") is not False
+            allow_reco = placements.get("recommendations") is not False
+            nm_settings = advert.get("nm_settings")
+            if not isinstance(nm_settings, list):
+                continue
 
-        for index, batch in enumerate(batches):
-            query = parse.urlencode({"ids": ",".join(str(x) for x in batch), "statuses": 9})
-            payload = self._get_json(
-                url=f"{base_url}/api/advert/v2/adverts?{query}",
-                token=token,
-                timeout_seconds=timeout_seconds,
-            )
-            adverts = payload.get("adverts")
-            if not isinstance(adverts, list):
-                adverts = []
-
-            for advert in adverts:
-                advert_id = advert.get("id") or advert.get("advertId")
-                if not isinstance(advert_id, int):
-                    continue
-                bid_type = str(advert.get("bid_type") or "")
-                placements = advert.get("settings", {}).get("placements") or {}
-                allow_search = placements.get("search") is not False
-                allow_reco = placements.get("recommendations") is not False
-                nm_settings = advert.get("nm_settings")
-                if not isinstance(nm_settings, list):
+            for nm_setting in nm_settings:
+                nm_id = nm_setting.get("nm_id")
+                if not isinstance(nm_id, int) or nm_id not in wanted:
                     continue
 
-                for nm_setting in nm_settings:
-                    nm_id = nm_setting.get("nm_id")
-                    if not isinstance(nm_id, int) or nm_id not in wanted:
-                        continue
+                bids_kopecks = nm_setting.get("bids_kopecks")
+                if not isinstance(bids_kopecks, Mapping):
+                    bids = nm_setting.get("bids")
+                    if isinstance(bids, Mapping):
+                        bids_kopecks = {
+                            "search": float(bids.get("search", 0)) * 100,
+                            "recommendations": float(bids.get("recommendations", 0)) * 100,
+                        }
+                    else:
+                        bids_kopecks = {}
 
-                    bids_kopecks = nm_setting.get("bids_kopecks")
-                    if not isinstance(bids_kopecks, Mapping):
-                        bids = nm_setting.get("bids")
-                        if isinstance(bids, Mapping):
-                            bids_kopecks = {
-                                "search": float(bids.get("search", 0)) * 100,
-                                "recommendations": float(bids.get("recommendations", 0)) * 100,
-                            }
-                        else:
-                            bids_kopecks = {}
-
-                    if allow_search and bids_kopecks.get("search") is not None:
-                        rows.append(
-                            {
-                                "fetched_at": fetched_at,
-                                "snapshot_date": snapshot_date,
-                                "nmId": nm_id,
-                                "advertId": advert_id,
-                                "bid_type": bid_type,
-                                "placement": "search",
-                                "bid_kopecks": float(bids_kopecks["search"]),
-                            }
-                        )
-                    if allow_reco and bids_kopecks.get("recommendations") is not None:
-                        rows.append(
-                            {
-                                "fetched_at": fetched_at,
-                                "snapshot_date": snapshot_date,
-                                "nmId": nm_id,
-                                "advertId": advert_id,
-                                "bid_type": bid_type,
-                                "placement": "recommendations",
-                                "bid_kopecks": float(bids_kopecks["recommendations"]),
-                            }
-                        )
-
-            if index < len(batches) - 1:
-                time.sleep(self._batch_sleep_seconds)
+                unified = self.campaign_version == "v3" and placements.get("combined") is True
+                if unified:
+                    # This legacy two-column snapshot displays the unified price in both zones.
+                    bid = bids_kopecks["combined"]
+                    bids_kopecks = {"search": bid, "recommendations": bid}
+                if (allow_search or unified) and bids_kopecks.get("search") is not None:
+                    rows.append(
+                        {
+                            "fetched_at": fetched_at,
+                            "snapshot_date": snapshot_date,
+                            "nmId": nm_id,
+                            "advertId": advert_id,
+                            "bid_type": bid_type,
+                            "placement": "search",
+                            "bid_kopecks": float(bids_kopecks["search"]),
+                        }
+                    )
+                if (allow_reco or unified) and bids_kopecks.get("recommendations") is not None:
+                    rows.append(
+                        {
+                            "fetched_at": fetched_at,
+                            "snapshot_date": snapshot_date,
+                            "nmId": nm_id,
+                            "advertId": advert_id,
+                            "bid_type": bid_type,
+                            "placement": "recommendations",
+                            "bid_kopecks": float(bids_kopecks["recommendations"]),
+                        }
+                    )
 
         return rows
 

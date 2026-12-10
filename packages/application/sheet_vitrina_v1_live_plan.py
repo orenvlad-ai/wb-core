@@ -390,7 +390,7 @@ SOURCE_DIAGNOSTIC_SPECS = {
         "module": "packages.application.ads_bids_block",
         "block": "AdsBidsBlock",
         "adapter": "HttpBackedAdsBidsSource",
-        "endpoint": "GET /adv/v1/promotion/count + GET /api/advert/v2/adverts",
+        "endpoint": "GET /adv/v1/promotion/count + GET /api/advert/{version}/adverts",
     },
     "stocks": {
         "module": "packages.application.stocks_block",
@@ -6989,6 +6989,14 @@ def _format_log_event(event: str, **fields: Any) -> str:
     return " ".join(parts)
 
 
+def _diagnostic_endpoint(source_key: str, spec: Mapping[str, Any]):
+    endpoint = spec.get("endpoint")
+    if source_key == "ads_bids":
+        from packages.adapters.wb_campaign_details import campaign_details_version
+        return endpoint.format(version=campaign_details_version())
+    return endpoint
+
+
 def _emit_source_request_log(
     emit: LivePlanLogEmitter,
     *,
@@ -7023,7 +7031,7 @@ def _emit_source_request_log(
             module=spec.get("module"),
             block=spec.get("block"),
             adapter=spec.get("adapter"),
-            endpoint=spec.get("endpoint"),
+            endpoint=_diagnostic_endpoint(source_key, spec),
             **request_context,
         )
     )
@@ -7041,7 +7049,7 @@ def _emit_source_status_log(emit: LivePlanLogEmitter, status: LiveSourceStatus) 
             module=spec.get("module"),
             block=spec.get("block"),
             adapter=spec.get("adapter"),
-            endpoint=spec.get("endpoint"),
+            endpoint=_diagnostic_endpoint(status.source_key, spec),
             kind=status.kind,
             freshness=status.freshness,
             snapshot_date=status.snapshot_date,

@@ -107,6 +107,7 @@ class _NormalizedAcquisition:
     expected_target_count: int
     observed_target_count: int
     completeness_digest: str
+    historical_advert_ids: tuple[int, ...]
 
 
 class ChangeRegistryBaselineEngine:
@@ -274,7 +275,7 @@ class ChangeRegistryBaselineEngine:
                         current_by_key=current_by_key,
                         excluded_advert_ids={
                             incident.advert_id for incident in normalized.incidents
-                        },
+                        } | set(normalized.historical_advert_ids),
                     )
 
                 if normalized.status == "complete" and previous is not None:
@@ -1065,6 +1066,7 @@ def _normalize_acquisition(
         raise ChangeRegistryError("Ads campaigns evidence must be an array")
     incidents: list[_Incident] = []
     seen_advert_ids: set[int] = set()
+    historical_ids: set[int] = set()
     for campaign in campaigns:
         if not isinstance(campaign, Mapping):
             raise ChangeRegistryError("Ads campaign evidence must be an object")
@@ -1072,6 +1074,41 @@ def _normalize_acquisition(
         if advert_id in seen_advert_ids:
             raise ChangeRegistryConflict("duplicate Ads advert_id is ambiguous")
         seen_advert_ids.add(advert_id)
+        if campaign.get("source_support") == "historical_terminal_v2_archive":
+            history = ads.get("historical_archive") or {}
+            if (campaign.get("historical_only") is not True
+                    or campaign.get("manifest_status") != 7
+                    or campaign.get("campaign_target_actionable") is not False
+                    or campaign.get("bids") != []
+                    or any(key in campaign for key in ("mapping", "campaign_state", "payment_model", "payment_unit", "raw_status"))
+                    or campaign.get("archive_digest") != history.get("archive_digest")
+                    or campaign.get("terminal_count_fingerprint") != history.get("terminal_count_fingerprint")
+                    or advert_id not in (history.get("historical_ids") or [])):
+                raise ChangeRegistryConflict("historical campaign cannot carry current observations")
+            campaign_digest = _digest(campaign.get("record_digest"), "historical record_digest")
+            unsigned_campaign = dict(campaign)
+            unsigned_campaign.pop("record_digest", None)
+            if canonical_digest(unsigned_campaign) != campaign_digest:
+                raise ChangeRegistryConflict("historical record digest differs")
+            _digest(history.get("archive_digest"), "archive_digest")
+            _digest(history.get("terminal_count_fingerprint"), "terminal_count_fingerprint")
+            historical_ids.add(advert_id)
+            candidates_raw = campaign.get("historical_nm_ids")
+            if not isinstance(candidates_raw, list):
+                raise ChangeRegistryError("historical identity evidence is missing")
+            candidates = tuple(sorted({_positive_int(value, "historical nm_id") for value in candidates_raw}))
+            if len(candidates) == 1:
+                # Coverage anchor only; no historical state, payment model or bid
+                # becomes a fresh exact observation. Prevent false re-creation.
+                for field in sorted(FIELD_BY_TARGET["campaign"]):
+                    _merge_observation(observation_map, _Observation(
+                        target=target_identity("campaign", nm_id=candidates[0], advert_id=advert_id),
+                        parameter_field=field, status="inapplicable", value=CanonicalValue("missing"),
+                        health_code="historical_terminal_not_current", evidence_digest=campaign_digest))
+            else:
+                incidents.append(_Incident(incident_kind="campaign_nm_mapping_cardinality", advert_id=advert_id,
+                                           candidate_nm_ids=candidates, evidence_digest=campaign_digest))
+            continue
         mapping = campaign.get("mapping")
         if not isinstance(mapping, Mapping):
             raise ChangeRegistryError("campaign mapping evidence is missing")
@@ -1154,6 +1191,8 @@ def _normalize_acquisition(
         else:
             raise ChangeRegistryConflict("campaign mapping evidence is ambiguous")
 
+    if sorted(historical_ids) != sorted((ads.get("historical_archive") or {}).get("historical_ids") or []):
+        raise ChangeRegistryConflict("historical campaign coverage differs")
     observations = tuple(sorted(observation_map.values(), key=lambda item: item.key))
     incidents_tuple = tuple(
         sorted(
@@ -1228,6 +1267,7 @@ def _normalize_acquisition(
         expected_target_count=expected_units,
         observed_target_count=min(expected_units, observed_units),
         completeness_digest=canonical_digest(completeness_basis),
+        historical_advert_ids=tuple(sorted(historical_ids)),
     )
 
 
