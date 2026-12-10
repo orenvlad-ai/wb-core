@@ -31,6 +31,11 @@ def event(day, quantity=10, target='A'):
         'shipment_id': 's', 'label': 's', 'status': 'in_transit'}
 
 
+def wb_event(number, day, remaining):
+    return {'nm_id':1, 'supply_id':number, 'planned_date':day,
+            'remaining_quantity':remaining, 'forecast_quantity':remaining}
+
+
 def create_wb_registry(conn):
     conn.execute('''CREATE TABLE sheet_vitrina_v1_wb_supplies(supply_id TEXT PRIMARY KEY,wb_supply_id,
         cache_key,preorder_id,status_id,supply_date,raw_list_json,raw_detail_json,raw_goods_json,
@@ -64,6 +69,22 @@ class WbAppointmentTests(unittest.TestCase):
                            e['remaining_quantity']) for e in rows],[(i,1,12,10,2) for i in ('3','4','6')])
         self.conn.execute('UPDATE sheet_vitrina_v1_wb_supplies SET status_id=5 WHERE supply_id=?',('4',))
         self.assertEqual([e['supply_id'] for e in read_wb_arrivals(self.conn,{1})[0]],['3','6'])
+
+    def test_cancelled_returned_and_missing_from_official_list(self):
+        self.conn.execute('CREATE TABLE sheet_vitrina_v1_ff_stock_wb_supply_lifecycle(supply_id TEXT PRIMARY KEY, lifecycle_state TEXT)')
+        states = [('31','missing_confirmed'),('32','cancelled_confirmed'),('33','returned'),('60','missing_confirmed')]
+        self.conn.executemany('INSERT INTO sheet_vitrina_v1_ff_stock_wb_supply_lifecycle VALUES(?,?)',states)
+        goods = [{'nmID':1,'quantity':100,'acceptedQuantity':25}]
+        for sid, _ in states:
+            add_wb_supply(self.conn,sid,6 if sid == '60' else 3,goods)
+        add_wb_supply(self.conn,'34',3,goods,info={'is_cancelled':True})
+        rows, warnings = read_wb_arrivals(self.conn,{1})
+        self.assertEqual([(r['supply_id'],r['remaining_quantity'],r['forecast_quantity']) for r in rows],
+                         [('31',75,None),('60',75,75)])
+        self.assertIn('отсутствует',rows[0]['forecast_note'])
+        self.assertTrue(warnings)
+        self.conn.execute("UPDATE sheet_vitrina_v1_ff_stock_wb_supply_lifecycle SET lifecycle_state='active_seen' WHERE supply_id='31'")
+        self.assertEqual(read_wb_arrivals(self.conn,{1})[0][0]['forecast_quantity'],75)
 
     def test_missing_evidence_and_degraded_rows_do_not_mask_other_supplies(self):
         line = [{'nmID':1,'quantity':20}]
@@ -108,6 +129,21 @@ class WbAppointmentTests(unittest.TestCase):
 
 
 class ForecastTests(unittest.TestCase):
+    def test_fractional_demand_first_zero_before_later_wb_and_consistent_color(self):
+        today = date(2026,12,10)
+        inputs = dict(today=today, quantity=5, daily_demand=15/14, inbounds=[],
+                      wb_units={date(2026,12,11):25, date(2027,1,8):1000})
+        self.assertEqual(first_deficit_date(**inputs),'2027-01-07')
+        full = forecast_cells(horizon_days=31,**inputs)
+        self.assertEqual(full[28]['quantity'],0)
+        self.assertEqual(full[29]['quantity'],1000)
+        window = forecast_cells(horizon_days=12,date_offset=14,**inputs)
+        self.assertEqual(window,full[14:26])
+        self.assertEqual((window[0]['quantity'],window[0]['cover_days'],window[0]['color']),(15,14,'yellow'))
+        self.assertEqual((window[7]['cover_days'],window[7]['color']),(7,'orange'))
+        del inputs['wb_units'][date(2027,1,8)]
+        self.assertEqual(first_deficit_date(**inputs),'2027-01-07')
+
     def test_arrival_start_of_zero_day_rescues_it(self):
         events = [event('2026-09-06', 20)]
         cells = forecast_cells(today=TODAY, horizon_days=5, quantity=10, daily_demand=10, inbounds=events)
@@ -295,7 +331,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(result['rows'][0]['current_stock'],100)
         self.assertNotIn('market',result['rows'][0])
 
-    def test_wb_markers_do_not_change_forecast_and_stay_on_destination(self):
+    def test_wb_receipts_carry_through_aggregate_forecast_and_deficit_only(self):
         path = self.service._path(14)
         path.parent.mkdir()
         row = self.base['rows'][0]
@@ -305,24 +341,63 @@ class CacheTests(unittest.TestCase):
         path.write_text(json.dumps(self.base))
         original = self.service.get_snapshot()['rows'][0]
         self.base['wb_arrivals'] = [
-            {'nm_id':1,'supply_id':str(n),'planned_date':day,'remaining_quantity':100+n}
+            wb_event(str(n),day,100+n)
             for n,day in enumerate(('2026-09-04','2026-09-06','2026-09-06','2026-09-10'))]
+        self.base['wb_arrivals'] += [
+            wb_event('today','2026-09-05',7),wb_event('pending','2026-09-06',None)]
         path.write_text(json.dumps(self.base))
         with patch('packages.application.stock_monitor.read_wb_arrivals', side_effect=AssertionError('GET read WB')):
             response = self.service.get_snapshot()
-            window = self.service.get_snapshot(date_offset=1, view_days=2)
+            short = self.service.get_snapshot(horizon_days=2)
+            window = self.service.get_snapshot(date_offset=3, view_days=4)
         self.assertNotIn('wb_arrivals',response)
         got = response['rows'][0]
+        self.assertEqual(got['current_stock'],115)
+        self.assertEqual([cell['quantity'] for cell in got['cells'][:6]], [122,335,325,315,305,398])
+        self.assertEqual(got['deficit_date'],'2026-10-20')
+        self.assertEqual(short['rows'][0]['deficit_date'],got['deficit_date'])
+        self.assertEqual(window['rows'][0]['cells'],got['cells'][3:7])
         for target in (got, got['warehouses'][1]):
             self.assertEqual(target['cells'][0]['wb_arrivals'][0]['planned_date'],'2026-09-04')
-            self.assertEqual([e['supply_id'] for e in target['cells'][1]['wb_arrivals']],['1','2'])
-        self.assertEqual(window['rows'][0]['cells'],got['cells'][1:3])
+            self.assertEqual([e['supply_id'] for e in target['cells'][1]['wb_arrivals']],['1','2','pending'])
+        self.assertEqual(got['cells'][1]['inbounds'],self.base['inbounds'])
+        self.assertEqual(got['cells'][5]['inbounds'],[])
         self.assertEqual(got['warehouses'][0],original['warehouses'][0])
-        self.assertIsNone(got['warehouses'][1]['cells'][1]['quantity'])
-        for target in (got,got['warehouses'][1]):
-            for cell in target['cells']:
-                cell.pop('wb_arrivals',None)
-        self.assertEqual(got,original)
+        self.assertEqual([c['quantity'] for c in got['warehouses'][1]['cells'][:2]],[15,None])
+
+    def test_wb_receipt_with_fractional_demand_and_missing_sources(self):
+        path = self.service._path(14)
+        path.parent.mkdir()
+        row = self.base['rows'][0]
+        row['warehouses'][0]['current_stock'] = 288
+        row['avg_daily_sales'] = 1501 / 14
+        self.base['wb_arrivals'] = [wb_event('123','2026-09-06',1500)]
+        path.write_text(json.dumps(self.base))
+        got = self.service.get_snapshot(horizon_days=3)['rows'][0]
+        self.assertEqual([c['quantity'] for c in got['cells']],[288,1680.786,1573.571])
+        self.assertEqual(got['deficit_days'],17)
+        row['avg_daily_sales'] = None
+        path.write_text(json.dumps(self.base))
+        got = self.service.get_snapshot(horizon_days=3)['rows'][0]
+        self.assertEqual([c['quantity'] for c in got['cells']],[288,None,None])
+        self.assertIsNone(got['deficit_date'])
+        row['avg_daily_sales'] = 10
+        row['warehouses'][0]['current_stock'] = None
+        path.write_text(json.dumps(self.base))
+        got = self.service.get_snapshot(horizon_days=3)['rows'][0]
+        self.assertEqual([c['quantity'] for c in got['cells']],[None,None,None])
+        self.assertIsNone(got['deficit_date'])
+
+    def test_legacy_wb_marker_needs_refresh_to_establish_forecast_quantity(self):
+        path = self.service._path(14)
+        path.parent.mkdir()
+        self.base['wb_arrivals'] = [{'nm_id':1,'supply_id':'123','planned_date':'2026-09-06','remaining_quantity':1500}]
+        path.write_text(json.dumps(self.base))
+        got = self.service.get_snapshot(horizon_days=2)
+        cell = got['rows'][0]['cells'][1]
+        self.assertEqual(cell['quantity'],90)
+        self.assertEqual(cell['wb_arrivals'][0]['remaining_quantity'],1500)
+        self.assertTrue(any('Пересчитайте' in warning for warning in got['warnings']))
 
     def test_reference_failure_does_not_prevent_new_stock_publication(self):
         from unittest.mock import Mock
@@ -421,6 +496,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(rows[1]['name'],'iPhone 14')
             self.assertEqual(rows[1]['category'],'Anti-spy')
             self.assertEqual(rows[1]['current_stock'],28)
+            self.assertEqual(rows[1]['cells'][1]['quantity'],19)  # 28 - 10 + (1000 - 999)
             self.assertEqual(rows[1]['avg_daily_sales'],10)  # never sum with FBS 100/day
             self.assertEqual(rows[1]['forecast_state'],'ready')
             self.assertEqual(rows[1]['warehouses'][0]['avg_daily_sales'],100)

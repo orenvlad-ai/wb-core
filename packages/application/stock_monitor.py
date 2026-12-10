@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from itertools import chain
 import fcntl
 import hashlib
 import json
@@ -180,15 +181,41 @@ def read_expected_shipments(conn, *, today, moscow_facility_id, delivery_days=30
     return events, list(dict.fromkeys(warnings))
 
 
-def first_deficit_date(*, today, quantity, daily_demand, inbounds):
+def _inbound_calendar(*, today, inbounds, wb_units):
+    amounts = dict(wb_units or {})
+    factory = defaultdict(list)
+    for event in inbounds:
+        day = date.fromisoformat(event['arrival_date'])
+        if day >= today:
+            amounts[day] = amounts.get(day, 0) + event['quantity']
+            factory[day].append(event)
+    return amounts, factory
+
+
+def _days_of_stock(stock, demand):
+    days = stock / demand
+    whole = round(days)
+    # A fractional daily average can put an exact zero day just above an integer.
+    if whole and math.isclose(days, whole, rel_tol=0, abs_tol=1e-9):
+        return whole
+    return days
+
+
+def _stock_after_sales(stock, demand, elapsed_days):
+    if stock is None or elapsed_days == 0:
+        return stock
+    if demand is None:
+        return None
+    if demand > 0 and elapsed_days >= _days_of_stock(stock, demand):
+        return 0
+    return max(0, stock - elapsed_days * demand)
+
+
+def first_deficit_date(*, today, quantity, daily_demand, inbounds, wb_units=None):
     """Find the first zero day event-wise, including beyond the visible window."""
     if quantity is None or daily_demand is None:
         return None
-    supply = {}
-    for item in inbounds:
-        day = date.fromisoformat(item['arrival_date'])
-        if day >= today:
-            supply[day] = supply.get(day, 0) + float(item['quantity'])
+    supply, _ = _inbound_calendar(today=today, inbounds=inbounds, wb_units=wb_units)
     stock, cursor = float(quantity) + supply.pop(today, 0), today
     if stock <= 0:
         return today.isoformat()
@@ -196,57 +223,42 @@ def first_deficit_date(*, today, quantity, daily_demand, inbounds):
         return None
     for arrival, incoming in sorted(supply.items()):
         days = (arrival - cursor).days
-        exhaustion = math.ceil(stock / daily_demand)
+        exhaustion = math.ceil(_days_of_stock(stock, daily_demand))
         # An arrival at the start of the zero day rescues that day.
         if exhaustion < days:
             return (cursor + timedelta(days=exhaustion)).isoformat()
-        stock = max(0, stock - days * daily_demand) + incoming
+        stock = _stock_after_sales(stock, daily_demand, days) + incoming
         cursor = arrival
-    exhaustion = math.ceil(stock / daily_demand)
+    exhaustion = math.ceil(_days_of_stock(stock, daily_demand))
     try:
         return (cursor + timedelta(days=exhaustion)).isoformat()
     except OverflowError:
         return None
 
 
-def forecast_cells(*, today, horizon_days, quantity, daily_demand, inbounds, date_offset=0):
-    arrivals = {}
-    for event in inbounds:
-        if event['arrival_date'] >= today.isoformat():
-            arrivals.setdefault(event['arrival_date'], []).append(event)
+def forecast_cells(*, today, horizon_days, quantity, daily_demand, inbounds, date_offset=0, wb_units=None):
+    supply, factory = _inbound_calendar(today=today, inbounds=inbounds, wb_units=wb_units)
     window_start = today + timedelta(days=date_offset)
-    stock = quantity
-    if date_offset and stock is not None:
-        if daily_demand is None:
-            stock = None
-        else:
-            cursor = today
-            for arrival, events in sorted(arrivals.items()):
-                arrived = date.fromisoformat(arrival)
-                if arrived >= window_start:
-                    break
-                stock = max(0, stock - (arrived - cursor).days * daily_demand) + sum(e['quantity'] for e in events)
-                cursor = arrived
-            stock = max(0, stock - (window_start - cursor).days * daily_demand)
+    anchor, opening_stock = today, quantity
+    earlier_arrivals = sorted(day for day in supply if day < window_start)
+    visible = (window_start + timedelta(days=i) for i in range(horizon_days))
     cells = []
-    for offset in range(horizon_days):
-        day = (window_start + timedelta(days=offset)).isoformat()
-        shipments = arrivals.get(day, [])
-        if stock is not None:
-            if offset and daily_demand is not None:
-                stock = max(0, stock - daily_demand)
-            if offset and daily_demand is None:
-                stock = None
+    for day in chain(earlier_arrivals, visible):
+        stock = _stock_after_sales(opening_stock, daily_demand, (day - anchor).days)
+        if day in supply:
             if stock is not None:
-                stock += sum(event['quantity'] for event in shipments)
-        cover = stock / daily_demand if stock is not None and daily_demand and daily_demand > 0 else None
+                stock += supply[day]
+            anchor, opening_stock = day, stock
+        if day < window_start:
+            continue
+        cover = _days_of_stock(stock, daily_demand) if stock is not None and daily_demand and daily_demand > 0 else None
         color = ('unknown' if stock is None else 'red' if stock == 0 else
                  'unknown' if cover is None else 'green' if cover >= 30 else
                  'yellow' if cover >= 14 else 'orange' if cover >= 7 else 'red')
-        cells.append({'date': day, 'quantity': round(stock, 3) if stock is not None else None,
+        cells.append({'date': day.isoformat(), 'quantity': round(stock, 3) if stock is not None else None,
             'cover_days': round(cover, 3) if cover is not None else None,
             'bar_ratio': min(1, cover / 30) if cover is not None else None,
-            'color': color, 'inbounds': shipments})
+            'color': color, 'inbounds': factory.get(day, [])})
     return cells
 
 
@@ -525,10 +537,18 @@ class StockMonitorService:
         if len(inbounds) != len(base['inbounds']):
             warnings.append('Просроченные неподтверждённые поступления исключены из прогноза.')
         wb_by_sku = defaultdict(dict)
-        for event in base.pop('wb_arrivals', ()):  # Snapshots predating WB markers remain readable.
-            # Keep an open overdue appointment visible today with its ORIGINAL
-            # date in the card. It is never an input to the quantity forecast.
-            day = max(event['planned_date'], common['report_date'])
+        wb_units_by_sku = defaultdict(lambda: defaultdict(int))
+        wb_arrivals = base.pop('wb_arrivals', ())
+        if any('forecast_quantity' not in event and event.get('remaining_quantity') and
+                event['planned_date'] >= common['report_date'] for event in wb_arrivals):
+            warnings.append('Пересчитайте мониторинг, чтобы учесть поставки на WB в общем прогнозе.')
+        for event in wb_arrivals:
+            planned = date.fromisoformat(event['planned_date'])
+            remaining = event.get('forecast_quantity')
+            if planned >= today and remaining is not None and remaining > 0:
+                wb_units_by_sku[event['nm_id']][planned] += remaining
+            # An overdue appointment is still visible, pending a new ETA.
+            day = max(planned, today).isoformat()
             if common['dates'][0] <= day <= common['dates'][-1]:
                 wb_by_sku[event['nm_id']].setdefault(day, []).append(event)
         rows = []
@@ -556,7 +576,7 @@ class StockMonitorService:
                 row['warnings'] = [*row['warnings'], 'Общий прогноз недоступен: остатки одного из складов не подтверждены.']
             row_events = [event for event in inbounds if event['nm_id'] == row['nm_id']]
             rows.append(_project_row(row, today=today, horizon_days=visible_days, date_offset=date_offset,
-                inbounds=row_events, wb_days=wb_days))
+                inbounds=row_events, wb_days=wb_days, wb_units=wb_units_by_sku.get(row['nm_id'])))
         rows.sort(key=lambda r: (r['forecast_state'] == 'ready', r['deficit_date'] or '9999-12-31', r['name'].casefold()))
         return {**base, **common, 'rows': rows, 'warnings': list(dict.fromkeys(warnings)),
             'status': 'ready' if all(r['forecast_state'] == 'ready' for r in rows) else 'partial',
@@ -599,11 +619,11 @@ def _source_admitted(source, now):
     return -300 <= age <= STOCK_MAX_AGE_SECONDS
 
 
-def _project_row(row, *, today, horizon_days, inbounds, date_offset=0, wb_days=None):
+def _project_row(row, *, today, horizon_days, inbounds, date_offset=0, wb_days=None, wb_units=None):
     quantity, demand = row['current_stock'], row['avg_daily_sales']
-    deficit = first_deficit_date(today=today, quantity=quantity, daily_demand=demand, inbounds=inbounds)
+    deficit = first_deficit_date(today=today, quantity=quantity, daily_demand=demand, inbounds=inbounds, wb_units=wb_units)
     cells = forecast_cells(today=today, horizon_days=horizon_days, quantity=quantity,
-        daily_demand=demand, inbounds=inbounds, date_offset=date_offset)
+        daily_demand=demand, inbounds=inbounds, date_offset=date_offset, wb_units=wb_units)
     if wb_days:
         for cell in cells:
             if cell['date'] in wb_days:

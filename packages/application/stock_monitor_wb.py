@@ -28,8 +28,9 @@ def _header_count(headers, *fields):
     return None
 
 
-def _supply_events(row, number, nm_ids):
-    from packages.application.wb_supplies import _detail_is_fresh_for_list, _parse_iso_datetime
+def _supply_events(row, number, nm_ids, absent):
+    from packages.application.ff_stock_ledger import _record_is_confirmed_cancelled
+    from packages.application.wb_supplies import ACTIVE_RECONCILE_STATUS_IDS, _detail_is_fresh_for_list, _parse_iso_datetime
 
     info = json.loads(row['normalized_row_json'])
     if not isinstance(info, dict):
@@ -39,8 +40,11 @@ def _supply_events(row, number, nm_ids):
         record[key] = json.loads(row[key + '_json'] or '{}') or {}
         if not isinstance(record[key], dict):
             raise ValueError('нет карточки поставки')
-    if _record_is_doprinato(record, info):
+    lifecycle_id = str(info.get('supply_id') or info.get('wb_supply_id') or row['supply_id'] or number).strip()
+    state = absent.get(lifecycle_id) if row['status_id'] in ACTIVE_RECONCILE_STATUS_IDS else None
+    if _record_is_doprinato(record, info) or _record_is_confirmed_cancelled(record) or state in ('cancelled_confirmed', 'returned'):
         return [], ''
+    forecast_note = 'Поставка отсутствует в подтверждённом списке WB. Приход исключён из прогноза.' if state == 'missing_confirmed' else ''
     if row['enrichment_status'] in ('failed', 'partial'):
         raise ValueError('не удалось обновить состав поставки')
     try:
@@ -95,14 +99,16 @@ def _supply_events(row, number, nm_ids):
         item_note = note or (missing_note if nm in missing_accepted else '')
         if nm not in nm_ids or quantity == 0 or (not item_note and quantity <= accepted[nm]):
             continue
+        remaining = None if item_note else quantity - accepted[nm]
         events.append({
             'nm_id': nm, 'supply_id': number, 'planned_date': planned.isoformat(),
             'warehouse': info.get('planned_warehouse_name') or info.get('warehouse_name') or '',
             'status_id': row['status_id'], 'status_label': _status_label(row['status_id']), 'planned_quantity': quantity,
             'accepted_quantity': None if nm in missing_accepted else accepted[nm],
-            'remaining_quantity': None if item_note else quantity - accepted[nm], 'acceptance_note': item_note,
+            'remaining_quantity': remaining, 'acceptance_note': item_note,
+            'forecast_quantity': None if forecast_note else remaining, 'forecast_note': forecast_note,
             'observed_at': row['last_enriched_at'] or row['synced_at']})
-    return events, note or (missing_note if missing_accepted else '')
+    return events, forecast_note or note or (missing_note if missing_accepted else '')
 
 
 def read_wb_arrivals(conn, nm_ids):
@@ -111,6 +117,10 @@ def read_wb_arrivals(conn, nm_ids):
     statuses = sorted(ELIGIBLE_WB_SUPPLY_STATUS_IDS)
     params = ','.join('?' for _ in statuses)
     try:
+        absent = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='sheet_vitrina_v1_ff_stock_wb_supply_lifecycle'").fetchone():
+            absent = dict(conn.execute('''SELECT supply_id, lifecycle_state FROM sheet_vitrina_v1_ff_stock_wb_supply_lifecycle
+                WHERE lifecycle_state IN ('missing_confirmed','cancelled_confirmed','returned')'''))
         rows = conn.execute(f'''SELECT supply_id, wb_supply_id, cache_key, preorder_id, status_id,
                     supply_date, raw_list_json, raw_detail_json, raw_goods_json, normalized_row_json,
                     enrichment_status, last_enriched_at, synced_at FROM sheet_vitrina_v1_wb_supplies
@@ -125,7 +135,7 @@ def read_wb_arrivals(conn, nm_ids):
                 continue
             by_number[number] = []
             try:
-                by_number[number], note = _supply_events(row, number, nm_ids)
+                by_number[number], note = _supply_events(row, number, nm_ids, absent)
                 if note:
                     warnings.append(f'Поставка WB № {number}. {note}')
             except (TypeError, ValueError, KeyError):
