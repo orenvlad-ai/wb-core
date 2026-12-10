@@ -97,6 +97,15 @@ class WbAppointmentTests(unittest.TestCase):
         self.assertEqual([by_id[n]['accepted_quantity'] for n in ('20','21','22')],[99,None,None])
         self.assertTrue(any('23' in w and 'Полнота' in w for w in warnings))
 
+    def test_missing_accepted_line_is_local_to_its_sku(self):
+        goods = [{'nmID':1,'quantity':50,'acceptedQuantity':50}, {'nmID':2,'quantity':100},
+                 {'nmID':3,'quantity':60,'acceptedQuantity':10}]
+        add_wb_supply(self.conn,'26',4,goods,listing={'quantity':210})
+        rows,warnings = read_wb_arrivals(self.conn,{1,2,3})
+        self.assertEqual([(r['nm_id'],r['remaining_quantity']) for r in rows],[(2,None),(3,50)])
+        self.assertTrue(warnings and rows[0]['acceptance_note'])
+        self.assertFalse(rows[1]['acceptance_note'])
+
 
 class ForecastTests(unittest.TestCase):
     def test_arrival_start_of_zero_day_rescues_it(self):

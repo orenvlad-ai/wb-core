@@ -85,23 +85,24 @@ def _supply_events(row, number, nm_ids):
     if declared_accepted is not None and (total_received > declared_accepted or
             (not missing_accepted and total_received != declared_accepted)):
         note = f'Приёмка уточняется. По карточке WB принято {declared_accepted} шт., по строкам — {total_received} шт.'
-    elif missing_accepted:
-        note = 'Приёмка уточняется. WB указал принятое количество не по всем строкам.'
     observed = _parse_iso_datetime(row['last_enriched_at'])
     updated = _parse_iso_datetime(listing.get('updatedDate') or listing.get('updated_at') or listing.get('updated_date'))
     if not note and updated and (not observed or updated > observed):
         note = 'Приёмка уточняется. Карточка WB обновилась после последней загрузки состава.'
-    events = [
-        {'nm_id': nm, 'supply_id': number, 'planned_date': planned.isoformat(),
-         'warehouse': info.get('planned_warehouse_name') or info.get('warehouse_name') or '',
-         'status_id': row['status_id'], 'status_label': _status_label(row['status_id']), 'planned_quantity': quantity,
-         'accepted_quantity': None if nm in missing_accepted else accepted[nm],
-         'remaining_quantity': None if note else quantity - accepted[nm], 'acceptance_note': note,
-         'observed_at': row['last_enriched_at'] or row['synced_at']}
-        for nm, quantity in sorted(sent.items())
-        if nm in nm_ids and quantity > 0 and (note or quantity > accepted[nm])
-    ]
-    return events, note
+    missing_note = 'Приёмка уточняется. WB указал принятое количество не по всем строкам артикула.'
+    events = []
+    for nm, quantity in sorted(sent.items()):
+        item_note = note or (missing_note if nm in missing_accepted else '')
+        if nm not in nm_ids or quantity == 0 or (not item_note and quantity <= accepted[nm]):
+            continue
+        events.append({
+            'nm_id': nm, 'supply_id': number, 'planned_date': planned.isoformat(),
+            'warehouse': info.get('planned_warehouse_name') or info.get('warehouse_name') or '',
+            'status_id': row['status_id'], 'status_label': _status_label(row['status_id']), 'planned_quantity': quantity,
+            'accepted_quantity': None if nm in missing_accepted else accepted[nm],
+            'remaining_quantity': None if item_note else quantity - accepted[nm], 'acceptance_note': item_note,
+            'observed_at': row['last_enriched_at'] or row['synced_at']})
+    return events, note or (missing_note if missing_accepted else '')
 
 
 def read_wb_arrivals(conn, nm_ids):
