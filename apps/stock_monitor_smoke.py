@@ -20,6 +20,7 @@ from packages.application.stock_monitor import (
     read_national_samples, STOCK_MAX_AGE_SECONDS,
 )
 from packages.application.fbs_demand_history import FbsDemandHistory
+from packages.application.stock_monitor_wb import read_wb_arrivals
 
 NOW = datetime(2026, 9, 5, 10, 10, tzinfo=timezone.utc)
 TODAY = date(2026, 9, 5)
@@ -28,6 +29,55 @@ TODAY = date(2026, 9, 5)
 def event(day, quantity=10, target='A'):
     return {'nm_id': 1, 'arrival_date': day, 'quantity': quantity, 'target_facility_id': target,
         'shipment_id': 's', 'label': 's', 'status': 'in_transit'}
+
+
+def create_wb_registry(conn):
+    conn.execute('''CREATE TABLE sheet_vitrina_v1_wb_supplies(supply_id TEXT PRIMARY KEY,wb_supply_id,
+        cache_key,preorder_id,status_id,supply_date,raw_list_json,raw_detail_json,raw_goods_json,
+        normalized_row_json,enrichment_status,last_enriched_at,synced_at)''')
+
+
+def add_wb_supply(conn, sid, status, goods, day='2026-09-06', *, info=None, enrichment='ok'):
+    header = {'planned_warehouse_name': 'Склад назначения', **(info or {})}
+    conn.execute('INSERT INTO sheet_vitrina_v1_wb_supplies VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (sid,sid,'supply:'+sid,None,status,day,None,None,json.dumps(goods),json.dumps(header),
+         enrichment,NOW.isoformat(),NOW.isoformat()))
+
+
+class WbAppointmentTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(':memory:')
+        self.conn.row_factory = sqlite3.Row
+        self.addCleanup(self.conn.close)
+        create_wb_registry(self.conn)
+
+    def test_active_statuses_partial_multi_barcode_and_final(self):
+        lines = [{'nmID':1,'quantity':7,'acceptedQuantity':9},
+                 {'nmID':1,'quantity':5,'acceptedQuantity':1},
+                 {'nmID':2,'quantity':4,'acceptedQuantity':5}]
+        for status in range(1,7):
+            add_wb_supply(self.conn,str(status),status,lines)
+        add_wb_supply(self.conn,'10',4,lines,info={'virtual_type_id':5})
+        rows, warnings = read_wb_arrivals(self.conn,{1,2})
+        self.assertEqual(warnings,[])
+        self.assertEqual([(e['supply_id'],e['nm_id'],e['planned_quantity'],e['accepted_quantity'],
+                           e['remaining_quantity']) for e in rows],[(i,1,12,10,2) for i in ('3','4','6')])
+        self.conn.execute('UPDATE sheet_vitrina_v1_wb_supplies SET status_id=5 WHERE supply_id=?',('4',))
+        self.assertEqual([e['supply_id'] for e in read_wb_arrivals(self.conn,{1})[0]],['3','6'])
+
+    def test_missing_evidence_and_degraded_rows_do_not_mask_other_supplies(self):
+        line = [{'nmID':1,'quantity':20}]
+        add_wb_supply(self.conn,'10',3,line,info={'accepted_quantity':0})
+        add_wb_supply(self.conn,'11',4,line,info={'accepted_quantity':2})
+        add_wb_supply(self.conn,'12',3,line,day='')
+        add_wb_supply(self.conn,'13',4,[{'nmID':0,'quantity':2,'acceptedQuantity':0}])
+        add_wb_supply(self.conn,'14',4,line,enrichment='failed')
+        add_wb_supply(self.conn,'15',4,[{'nmID':1,'quantity':False,'acceptedQuantity':0}])
+        rows, warnings = read_wb_arrivals(self.conn,{1})
+        self.assertEqual([(r['supply_id'],r['remaining_quantity']) for r in rows],[('10',20)])
+        self.assertEqual(len(warnings),5)
+        self.conn.execute('DROP TABLE sheet_vitrina_v1_wb_supplies')
+        self.assertTrue(read_wb_arrivals(self.conn,{1})[1])
 
 
 class ForecastTests(unittest.TestCase):
@@ -218,6 +268,35 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(result['rows'][0]['current_stock'],100)
         self.assertNotIn('market',result['rows'][0])
 
+    def test_wb_markers_do_not_change_forecast_and_stay_on_destination(self):
+        path = self.service._path(14)
+        path.parent.mkdir()
+        row = self.base['rows'][0]
+        row['warehouses'].append({**row['warehouses'][0],'facility_id':'wb','name':'Склад WB',
+                                  'current_stock':15,'avg_daily_sales':None})
+        self.base['inbounds'] = [event('2026-09-06',20)]
+        path.write_text(json.dumps(self.base))
+        original = self.service.get_snapshot()['rows'][0]
+        self.base['wb_arrivals'] = [
+            {'nm_id':1,'supply_id':str(n),'planned_date':day,'remaining_quantity':100+n}
+            for n,day in enumerate(('2026-09-04','2026-09-06','2026-09-06','2026-09-10'))]
+        path.write_text(json.dumps(self.base))
+        with patch('packages.application.stock_monitor.read_wb_arrivals', side_effect=AssertionError('GET read WB')):
+            response = self.service.get_snapshot()
+            window = self.service.get_snapshot(date_offset=1, view_days=2)
+        self.assertNotIn('wb_arrivals',response)
+        got = response['rows'][0]
+        for target in (got, got['warehouses'][1]):
+            self.assertEqual(target['cells'][0]['wb_arrivals'][0]['planned_date'],'2026-09-04')
+            self.assertEqual([e['supply_id'] for e in target['cells'][1]['wb_arrivals']],['1','2'])
+        self.assertEqual(window['rows'][0]['cells'],got['cells'][1:3])
+        self.assertEqual(got['warehouses'][0],original['warehouses'][0])
+        self.assertIsNone(got['warehouses'][1]['cells'][1]['quantity'])
+        for target in (got,got['warehouses'][1]):
+            for cell in target['cells']:
+                cell.pop('wb_arrivals',None)
+        self.assertEqual(got,original)
+
     def test_reference_failure_does_not_prevent_new_stock_publication(self):
         from unittest.mock import Mock
         self.service._ads_loader = Mock(return_value={'index':{1:[{'status':9,'payment_type':'cpm',
@@ -295,6 +374,8 @@ class IntegrationTests(unittest.TestCase):
                     ('sales_funnel_history',day,NOW.isoformat(),json.dumps({'kind':'success','date_from':day,'date_to':day,
                     'items':[{'date':day,'nm_id':1,'metric':'orderCount','value':10},
                              {'date':day,'nm_id':2,'metric':'orderCount','value':0}]})))
+            create_wb_registry(conn)
+            add_wb_supply(conn,'322',4,[{'nmID':1,'quantity':1000,'acceptedQuantity':999}])
             conn.commit(); conn.close()
             before = path.read_bytes()
             history = FbsDemandHistory({'A':{1:{'2026-09-03':100,'2026-09-04':100},2:{}},'B':{1:{},2:{}}},
@@ -305,6 +386,7 @@ class IntegrationTests(unittest.TestCase):
                 refreshed = service.refresh_snapshot(period_days=2)
             self.assertEqual(refreshed['sku_count'],2)
             saved=json.loads(service._path(2).read_text())
+            self.assertEqual([(e['nm_id'],e['remaining_quantity']) for e in saved['wb_arrivals']],[(1,1)])
             self.assertEqual([row['nm_id'] for row in saved['rows']],[2,1])
             self.assertEqual([row['group_order'] for row in saved['rows']],[0,1])
             result = service.get_snapshot(period_days=2)

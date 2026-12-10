@@ -60,8 +60,20 @@
     .sm-zero-cross { display:none; position:absolute; top:50%; left:50%; width:7px; height:7px; transform:translate(-50%,-50%); }
     .sm-zero-cross::before,.sm-zero-cross::after { content:""; position:absolute; left:0; top:3px; width:7px; height:1px; background:var(--sm-red); transform:rotate(45deg); }
     .sm-zero-cross::after { transform:rotate(-45deg); }
-    .sm-inbound { position:absolute; right:1px; top:1px; width:7px; height:7px; border:1px solid var(--sm-blue); border-radius:50%; background:var(--panel-bg); }
-    .sm-inbound.is-transit { background:var(--sm-blue); }
+    .sm-arrival-marker { --sm-mark:#5cebd1; display:inline-flex; flex:0 0 auto; align-items:center; justify-content:center; box-sizing:border-box; height:15px; width:15px; border:1.5px solid var(--sm-mark); border-radius:3px; color:var(--sm-mark); background:color-mix(in srgb,var(--sm-mark) 12%,var(--panel-bg)); font:700 10px/1 system-ui,sans-serif; }
+    .sm-arrival-marker.is-wb { --sm-mark:#e0b3ff; width:19px; border-radius:8px; font-size:9px; }
+    .sm-arrival-marker.is-moving { color:#17191f; background:var(--sm-mark); }
+    .sm-arrival-markers { display:flex; width:100%; flex-wrap:wrap; align-items:center; justify-content:center; gap:1px; }
+    .sm-cell.has-arrivals { height:auto; min-height:33px; flex-direction:column; gap:1px; padding:2px 1px 6px; }
+    .sm-cell.has-arrivals .sm-zero-cross { top:auto; bottom:2px; transform:translateX(-50%); }
+    .sm-cell.has-arrivals[aria-pressed=true] { background:var(--panel-subtle); box-shadow:inset 0 -2px 0 var(--muted); }
+    .sm-arrival-key { display:flex; align-items:center; flex-wrap:wrap; gap:4px 14px; margin:8px 0; color:var(--muted); font-size:11px; }
+    .sm-arrival-key > span { display:inline-flex; align-items:center; gap:5px; }
+    .sm-arrival-item { display:flex; justify-content:space-between; flex-wrap:wrap; align-items:center; gap:4px 15px; padding:6px 8px; margin:5px 0; border-left:3px solid #5cebd1; background:var(--panel-bg); white-space:normal; }
+    .sm-arrival-item.is-wb { border-color:#e0b3ff; }
+    .sm-arrival-item strong { display:inline-flex; align-items:center; gap:5px; }
+    .sm-arrival-info, .sm-arrival-amount small { display:block; color:var(--muted); font-size:11px; }
+    .sm-arrival-amount { text-align:right; font-variant-numeric:tabular-nums; }
     .sm-panel[data-display=numbers] .sm-track { display:none; }
     .sm-panel[data-display=bars] .sm-zero-cross { display:block; }
     .sm-panel[data-display=bars] .sm-number { visibility:hidden; }
@@ -85,9 +97,10 @@
     <details class="sm-skus"><summary data-sm-sku-summary>SKU</summary><div class="sm-column-menu sm-sku-menu"><div class="sm-sku-actions"><button type="button" class="sm-button" data-sm-sku-all>Все</button><button type="button" class="sm-button" data-sm-sku-none>Снять все</button></div><div class="sm-sku-list" data-sm-sku-list>Список появится после загрузки снимка.</div></div></details>
   </form>
   <p class="sm-status" data-sm-status role="status" aria-live="polite"></p>
+  <div class="sm-arrival-key" aria-label="Обозначения поступлений"><span><b class="sm-arrival-marker" aria-hidden="true">Ф</b>Фабрика → ФФ</span><span><b class="sm-arrival-marker is-wb" aria-hidden="true">WB</b>ФФ → склад WB</span><span>Контур — план · Заливка — в пути или на приёмке</span></div>
   <div class="sm-scroll" data-sm-scroll tabindex="0" aria-label="Таблица прогноза остатков; прокручивается по датам"><table class="sm-table" data-sm-table aria-label="Остатки SKU по дням"></table></div>
   <div class="sm-detail" data-sm-detail role="status" aria-live="polite"></div>
-  <p class="sm-legend"><span>Шкала запаса:</span><span><i></i>≥ 30 дней</span><span><i style="background:var(--sm-yellow)"></i>14–29</span><span><i style="background:var(--sm-orange)"></i>7–13</span><span><i style="background:var(--sm-red)"></i>&lt; 7</span><span>○ На производстве · ● В пути</span><span>— Нет надёжного прогноза</span></p>
+  <p class="sm-legend"><span>Шкала запаса:</span><span><i></i>≥ 30 дней</span><span><i style="background:var(--sm-yellow)"></i>14–29</span><span><i style="background:var(--sm-orange)"></i>7–13</span><span><i style="background:var(--sm-red)"></i>&lt; 7</span><span>— Нет надёжного прогноза</span></p>
   <p class="sm-legend"><span>До дефицита, дней:</span><span><i style="background:var(--sm-red)"></i>&lt; 30</span><span><i style="background:var(--sm-orange)"></i>30–59</span><span><i style="background:var(--sm-yellow)"></i>60–89 / 121–150</span><span><i></i>90–120 · ориентир</span><span><i style="background:var(--sm-pink)"></i>151–180</span><span><i style="background:var(--sm-rose)"></i>&gt; 180 · избыток</span></p>
   <details class="sm-quality"><summary>Качество данных и правила прогноза</summary><div data-sm-quality></div></details>
   <script>
@@ -169,8 +182,65 @@
       if(days<=180)return {color:'pink',label:'Повышенный запас: 151–180 дней'};
       return {color:'rose',label:'Избыток запаса: больше 180 дней'};
     }
-    function cellDetail(row,cell){const lines=[row.name+' · '+dayLabel(cell.date),'Остаток: '+quantity(cell.quantity)+' шт.','Средний расход: '+number(row.avg_daily_sales)+' шт./д.','Запас: '+number(cell.cover_days)+' д.'];(cell.inbounds || []).forEach(function(s){lines.push((s.status==='in_transit'?'В пути':'На производстве')+': '+(s.label || s.shipment_id)+' · +'+quantity(s.quantity)+' шт. · '+dayLabel(s.arrival_date));}); const quality=qualityText(row);if(quality)lines.push(quality);return lines.join('\n');}
-    function cellHtml(row,cell,rowKey,index){cell=cell || {date:state.data.dates[index],quantity:null,color:'unknown',inbounds:[]};const unknown=cell.quantity==null;const ratio=cell.bar_ratio!=null?cell.bar_ratio:cell.cover_days==null?null:Math.min(1,Math.max(0,cell.cover_days/30));const color=['green','yellow','orange','red'].includes(cell.color)?cell.color:'red';const inbound=cell.inbounds || [];const track=unknown?'':Number(cell.quantity)===0?'<i class="sm-zero-cross" aria-hidden="true"></i>':ratio==null?'':'<i class="sm-track"><span class="sm-fill" style="width:'+Math.min(100,Math.max(0,ratio*100))+'%;background:var(--sm-'+color+')"></span></i>';return '<td class="sm-day '+(index===0?'sm-today':'')+'"><button type="button" class="sm-button sm-cell" data-sm-cell="'+index+'" data-sm-row="'+escape(rowKey)+'" title="'+escape(cellDetail(row,cell))+'"><span class="sm-number '+(unknown?'is-unknown':'')+'">'+quantity(cell.quantity,true)+'</span>'+track+(inbound.length?'<i class="sm-inbound '+(inbound.some(function(s){return s.status==='in_transit';})?'is-transit':'')+'"></i>':'')+'</button></td>';}
+    function stockDetail(row,cell){
+      const lines=[row.name+' · '+dayLabel(cell.date),'Остаток: '+quantity(cell.quantity)+' шт.',
+        'Средний расход: '+number(row.avg_daily_sales)+' шт./д.','Запас: '+number(cell.cover_days)+' д.'];
+      const quality=qualityText(row);
+      if(quality)lines.push(quality);
+      return lines.join('\n');
+    }
+    function arrivalItems(cell){
+      const items=(cell.inbounds || []).map(function(s){
+        return {kind:'factory',moving:s.status==='in_transit',title:'Инвойс '+(s.label || s.shipment_id),
+          route:[s.warehouse,s.status==='in_transit'?'В пути':'На производстве'].filter(Boolean).join(' · '),
+          info:'Расчётная дата прихода на ФФ '+dayLabel(s.arrival_date),
+          caption:'Ожидается с фабрики',amount:s.quantity};
+      });
+      for(const s of cell.wb_arrivals || []){
+        const timing=(s.planned_date<cell.date?'Плановая дата прошла · ':'По плану ')+s.planned_date.split('-').reverse().join('.');
+        const amounts='В поставке '+quantity(s.planned_quantity)+' шт. · Принято WB '+quantity(s.accepted_quantity)+' шт.';
+        items.push({kind:'wb',moving:s.status_id!==3,title:'Поставка WB № '+s.supply_id,
+          route:[s.warehouse || 'Склад WB не указан',s.status_label,timing].filter(Boolean).join(' · '),
+          info:amounts+(s.observed_at?' · Данные на '+dateTime(s.observed_at):''),
+          caption:s.status_id===3?'По плану на WB':'Осталось к приёмке',amount:s.remaining_quantity});
+      }
+      return items;
+    }
+    function arrivalMarker(kind,moving){
+      const wb=kind==='wb';
+      return '<span aria-hidden="true" class="sm-arrival-marker'+(wb?' is-wb':'')+(moving?' is-moving':'')+'">'+(wb?'WB':'Ф')+'</span>';
+    }
+    function showCellDetail(row,cell,product){
+      const items=arrivalItems(cell), stock=stockDetail(row,cell);
+      if(!items.length){detail.textContent=stock;return;}
+      const cards=items.map(function(item){
+        return '<div class="sm-arrival-item'+(item.kind==='wb'?' is-wb':'')+'"><div><strong>'+arrivalMarker(item.kind,item.moving)+escape(item.title)+'</strong>'+
+          '<span class="sm-arrival-info">'+escape(item.route)+'</span><span class="sm-arrival-info">'+escape(item.info)+'</span></div>'+
+          '<div class="sm-arrival-amount"><small>'+escape(item.caption)+'</small><b>'+quantity(item.amount)+' шт.</b></div></div>';
+      });
+      detail.innerHTML='<b>'+escape(product.name)+' · '+dayLabel(cell.date)+'</b>'+cards.join('')+
+        '<details><summary>Остаток и расход</summary>'+escape(stock)+'</details>';
+    }
+    function cellHtml(row,cell,rowKey,index){
+      cell=cell || {date:state.data.dates[index],quantity:null,color:'unknown'};
+      const unknown=cell.quantity==null;
+      const ratio=cell.bar_ratio!=null?cell.bar_ratio:cell.cover_days==null?null:Math.min(1,Math.max(0,cell.cover_days/30));
+      const color=['green','yellow','orange','red'].includes(cell.color)?cell.color:'red';
+      const track=unknown?'':Number(cell.quantity)===0?'<i class="sm-zero-cross" aria-hidden="true"></i>':ratio==null?'':'<i class="sm-track"><span class="sm-fill" style="width:'+Math.min(100,Math.max(0,ratio*100))+'%;background:var(--sm-'+color+')"></span></i>';
+      let label=stockDetail(row,cell), markers='';
+      if(cell.inbounds?.length || cell.wb_arrivals?.length){
+        const items=arrivalItems(cell);
+        for(const kind of ['factory','wb']){
+          const group=items.filter(item=>item.kind===kind);
+          if(group.length)markers+=arrivalMarker(kind,group.some(item=>item.moving));
+        }
+        label+='\n'+items.map(item=>[item.title,item.route,item.info,item.caption+' '+quantity(item.amount)+' шт.'].join(' · ')).join('\n');
+      }
+      return '<td class="sm-day '+(index===0?'sm-today':'')+'"><button type="button" class="sm-button sm-cell'+(markers?' has-arrivals':'')+'" data-sm-cell="'+index+'" data-sm-row="'+escape(rowKey)+'" title="'+escape(label)+'"'+
+        (markers?' aria-pressed="false" aria-label="'+escape(label)+'"':'')+'>'+
+        (markers?'<span class="sm-arrival-markers">'+markers+'</span>':'')+
+        '<span class="sm-number '+(unknown?'is-unknown':'')+'">'+quantity(cell.quantity,true)+'</span>'+track+'</button></td>';
+    }
     function rowHtml(row,parent,key,start,end){let offset='24px';const child=!!parent;let html='<tr class="'+(child?'sm-child':'')+'"><td class="sm-fixed" style="left:0;width:24px">'+(!child?'<button class="sm-button sm-sort" data-sm-expand="'+escape(key)+'" aria-expanded="'+state.expanded.has(key)+'" aria-label="Показать склады '+escape(row.name)+'">'+(state.expanded.has(key)?'▾':'▸')+'</button>':'')+'</td>';visibleColumns().forEach(function(c,i,list){let content='';const quality=qualityText(row);if(c.key==='name')content='<span title="'+escape(quality || row.name)+'">'+escape(row.name || 'SKU '+row.nm_id)+(warnText(row)?' <span class="sm-warn">!</span>':'')+'</span>';if(c.key==='category')content=child?'':'<span title="'+escape(row.category || '')+'">'+escape(categoryLabel(row) || '—')+'</span>';if(c.key==='avg')content='<span title="'+escape(quality)+'">'+number(row.avg_daily_sales)+'</span>';if(c.key==='deficit'){const tone=deficitAppearance(row),style=tone.color?'color:var(--sm-'+tone.color+')':'';content=row.deficit_date?'<button class="sm-button sm-deficit" style="'+style+'" data-sm-jump="'+escape(row.deficit_date)+'" title="'+escape(tone.label+' · '+row.deficit_date+' · перейти к дате')+'">'+number(row.deficit_days)+' д.</button>':row.forecast_state==='unavailable'?'—':'<span style="'+style+'" title="При текущем расходе дефицит не ожидается">∞</span>'; }if(c.market){const metric=marketMetric(row,c.key),tooltip=child?'Цена и ставки относятся ко всему SKU; см. основную строку.':marketTooltip(row,c);content='<span class="sm-market '+(!child&&metric.status==='stale'?'sm-warn':'')+'" data-sm-market="'+c.key+'" data-sm-market-row="'+escape(key)+'" title="'+escape(tooltip)+'">'+(child?'—':marketNumber(marketValue(row,c.key),c.key))+'</span>';}html+='<td class="sm-fixed '+(i===list.length-1?'sm-last':'')+'" style="left:calc('+offset+');width:var(--sm-width-'+c.key+')">'+content+'</td>';offset+=' + var(--sm-width-'+c.key+')';});if(start)html+='<td style="width:calc(var(--sm-width-day) * '+start+')"></td>';for(let i=start;i<end;i++)html+=cellHtml(row,(row.cells || [])[i],key,i);const tail=state.data.dates.length-end;if(tail)html+='<td style="width:calc(var(--sm-width-day) * '+tail+')"></td>';return html+'</tr>';}
     function render(){if(!state.data || state.resizing)return;const dates=state.data.dates || [];const rows=getRows();const start=Math.min(state.start,Math.max(0,dates.length-1));const end=Math.min(dates.length,start+90);const cols=visibleColumns();let offset='24px';let colgroup='<colgroup><col style="width:24px">'+cols.map(function(c){return '<col style="width:var(--sm-width-'+c.key+')">';}).join('');if(start)colgroup+='<col style="width:calc(var(--sm-width-day) * '+start+')">';colgroup+=dates.slice(start,end).map(function(){return '<col style="width:var(--sm-width-day)">';}).join('');if(dates.length>end)colgroup+='<col style="width:calc(var(--sm-width-day) * '+(dates.length-end)+')">';colgroup+='</colgroup>';let head='<thead><tr><th class="sm-fixed" style="left:0;width:24px" aria-label="Раскрытие складов"></th>';cols.forEach(function(c,i){const active=state.sort.key===c.key;head+='<th class="sm-fixed '+(i===cols.length-1?'sm-last':'')+'" style="left:calc('+offset+')" aria-sort="'+(active?(state.sort.asc?'ascending':'descending'):'none')+'"><button class="sm-button sm-sort" data-sm-sort="'+c.key+'" title="'+escape(c.title || c.label)+'">'+c.label+(active?(state.sort.asc?' ↑':' ↓'):'')+'</button>'+resizeHandle(c.key)+'</th>';offset+=' + var(--sm-width-'+c.key+')';});if(start)head+='<th></th>';for(let i=start;i<end;i++){const active=state.sort.key==='date'&&state.sort.index===i;head+='<th class="sm-day '+(i===0?'sm-today':'')+'" aria-sort="'+(active?(state.sort.asc?'ascending':'descending'):'none')+'"><button class="sm-button sm-sort" data-sm-sort="date" data-sm-index="'+i+'" title="'+escape(dates[i])+'">'+dayLabel(dates[i])+(active?(state.sort.asc?'↑':'↓'):'')+'</button>'+resizeHandle('day',i)+'</th>';}if(dates.length>end)head+='<th></th>';head+='</tr></thead>';let body='<tbody>';rows.forEach(function(row){const key=String(row.nm_id);body+=rowHtml(row,null,key,start,end);if(state.expanded.has(key))(row.warehouses || []).forEach(function(warehouse,index){body+=rowHtml(warehouse,row,key+':'+index,start,end);});});body+='</tbody>';table.style.width='calc('+offset+' + var(--sm-width-day) * '+dates.length+')';table.innerHTML=colgroup+head+body;table.setAttribute('aria-rowcount',String(rows.length+1));if(!rows.length){const noneSelected=(state.data.rows || []).length>0&&(state.data.rows || []).every(function(row){return state.hiddenSkus.has(String(row.nm_id));});table.innerHTML='<tbody><tr><td class="sm-empty">'+(noneSelected?'Не выбраны SKU. <button type="button" class="sm-button" data-sm-sku-all>Показать все</button>':form.elements.search.value?'SKU не найдены.':'Нет SKU для мониторинга.')+'</td></tr></tbody>';}root.dataset.display=form.elements.display.value;}
     function updateMetadata(){const data=state.data;const freshness=data.freshness || {};root.querySelector('[data-sm-meta]').textContent='Расчёт: '+dateTime(data.generated_at)+' · Среднее: '+data.period_days+' д. · FBS: '+dateTime(freshness.fbs_captured_at)+' · WB: '+dateTime(freshness.wb_captured_at);const warnings=(data.warnings || []).slice();if(data.generated_at&&Date.now()-Date.parse(data.generated_at)>3*3600000)warnings.unshift('Прогноз рассчитан больше 3 часов назад');status.textContent=warnings.length?warnings.join(' · '):'Показано '+(data.rows || []).length+' SKU · среднее по '+data.period_days+' подходящим дням';status.dataset.tone=warnings.length?'warning':'';const items=['Среднее собирает подходящие полные дни из доступной истории. Настройки мониторинга независимы от рекомендаций.','Остатки взяты из снимков. Снимок до 72 часов используется без вычитания предполагаемых продаж до начала прогноза.','Поставки без склада назначения учитываются на FBS Москва. Остаток не уходит ниже нуля; поступление доступно в день прибытия.'].concat(warnings);(data.rows || []).forEach(function(row){const quality=qualityText(row);if(quality)items.push(row.name+': '+quality);(row.warehouses || []).forEach(function(w){const q=qualityText(w);if(q)items.push(row.name+' / '+w.name+': '+q);});});root.querySelector('[data-sm-quality]').innerHTML='<ul>'+items.map(function(item){return '<li>'+escape(item).replace(/\n/g,'<br>')+'</li>';}).join('')+'</ul>';}
@@ -185,7 +255,18 @@
     form.elements.display.addEventListener('change',render);
     root.querySelector('[data-sm-refresh]').addEventListener('click',function(){load();});
     root.querySelectorAll('[data-sm-column]').forEach(function(node){node.addEventListener('change',function(){node.checked?state.hidden.delete(node.dataset.smColumn):state.hidden.add(node.dataset.smColumn);try{localStorage.setItem(storageKey,JSON.stringify(Array.from(state.hidden)));localStorage.setItem(marketStorageKey,JSON.stringify(marketColumns.filter(function(c){return !state.hidden.has(c.key);}).map(function(c){return c.key;})));}catch(_){}render();});});
-    table.addEventListener('click',function(event){if(event.target.closest('[data-sm-resize]'))return;const expand=event.target.closest('[data-sm-expand]');if(expand){const key=expand.dataset.smExpand;state.expanded.has(key)?state.expanded.delete(key):state.expanded.add(key);render();return;}const sort=event.target.closest('[data-sm-sort]');if(sort){const key=sort.dataset.smSort,index=Number(sort.dataset.smIndex);const same=state.sort.key===key&&(key!=='date'||state.sort.index===index);state.sort={key:key,index:index,asc:same?!state.sort.asc:true};render();return;}const target=event.target.closest('[data-sm-jump]');if(target){jump(target.dataset.smJump);return;}const cell=event.target.closest('[data-sm-cell]');if(cell){const keys=cell.dataset.smRow.split(':');let row=(state.data.rows || []).find(function(r){return String(r.nm_id)===keys[0];});if(row&&keys.length>1)row=(row.warehouses || [])[Number(keys[1])];if(row)detail.textContent=cellDetail(row,(row.cells || [])[Number(cell.dataset.smCell)] || {date:state.data.dates[Number(cell.dataset.smCell)],quantity:null});}});
+    table.addEventListener('click',function(event){if(event.target.closest('[data-sm-resize]'))return;const expand=event.target.closest('[data-sm-expand]');if(expand){const key=expand.dataset.smExpand;state.expanded.has(key)?state.expanded.delete(key):state.expanded.add(key);render();return;}const sort=event.target.closest('[data-sm-sort]');if(sort){const key=sort.dataset.smSort,index=Number(sort.dataset.smIndex);const same=state.sort.key===key&&(key!=='date'||state.sort.index===index);state.sort={key:key,index:index,asc:same?!state.sort.asc:true};render();return;}const target=event.target.closest('[data-sm-jump]');if(target){jump(target.dataset.smJump);return;}
+      const cell=event.target.closest('[data-sm-cell]');
+      if(!cell)return;
+      const keys=cell.dataset.smRow.split(':'), product=(state.data.rows || []).find(r=>String(r.nm_id)===keys[0]);
+      const row=keys.length>1?product?.warehouses?.[Number(keys[1])]:product;
+      if(!row)return;
+      const previous=table.querySelector('.sm-cell[aria-pressed=true]');
+      if(previous)previous.setAttribute('aria-pressed','false');
+      if(cell.classList.contains('has-arrivals'))cell.setAttribute('aria-pressed','true');
+      const index=Number(cell.dataset.smCell);
+      showCellDetail(row,row.cells?.[index] || {date:state.data.dates[index],quantity:null},product);
+    });
     function persistWidths(){try{localStorage.setItem(widthStorageKey,JSON.stringify(state.widths));}catch(_){} }
     function finishResize(handle){const key=handle.dataset.smResize,index=handle.dataset.smResizeIndex,oldWidth=state.resizing?state.resizing.width:Number(handle.getAttribute('aria-valuenow'));const previousLeft=state.resizing?state.resizing.left:scroll.scrollLeft,left=key==='day'?previousLeft/oldWidth*widthFor('day'):previousLeft,top=state.resizing?state.resizing.top:scroll.scrollTop;state.resizing=null;applyWidths();persistWidths();render();scroll.scrollLeft=left;scroll.scrollTop=top;const target=Array.from(table.querySelectorAll('[data-sm-resize]')).find(function(node){return node.dataset.smResize===key&&(index==null || node.dataset.smResizeIndex===index);});if(target)target.focus({preventScroll:true});}
     let widthFrame=0;
