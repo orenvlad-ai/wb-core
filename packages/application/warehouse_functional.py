@@ -6313,6 +6313,8 @@ class WarehouseFunctionalBlock:
             )
             from packages.application.fulfillment_recalc_intents import require_current_cost_layers
             require_current_cost_layers(conn)
+            from packages.application.vitrina_fbo_intake_cost import capture_list_receipt
+            vitrina_fbo_list_receipt = capture_list_receipt(conn)
             conn.commit()
         # The version timestamp describes the completed coherent local capture,
         # not the instant before the (potentially slow) WB fetch or DB read.  A
@@ -6351,6 +6353,7 @@ class WarehouseFunctionalBlock:
             "local_source_digest": local_digest,
             "wb_supply_source_digest": "sha256:" + _hash(supply_revisions),
             "supply_revisions": supply_revisions,
+            "vitrina_fbo_list_receipt": vitrina_fbo_list_receipt,
             "wb_snapshot": wb_snapshot,
             "watermarks": {
                 "captured_at": captured_at,
@@ -7064,6 +7067,9 @@ class WarehouseFunctionalBlock:
                     else:
                         quality = "wb_cost_unavailable"
                         provenance["missing_cost_reason"] = str(bridge["reason"])
+                        if bridge["reason"] == "initial_wb_fbo_source_unresolved":
+                            from packages.application.vitrina_fbo_intake_cost import PROOF, intake_witness
+                            provenance[PROOF] = intake_witness(nm_id, capture, ff_outbound_wac_by_supply_nm)
             _add_bucket(
                 buckets,
                 stage=STAGE_WB,

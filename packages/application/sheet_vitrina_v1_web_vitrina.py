@@ -730,6 +730,14 @@ class SheetVitrinaV1WebVitrinaBlock:
         rows = filter_visible_rows(self.runtime.db_path, rows)
         if output_row_ids is not None:
             rows = [row for row in rows if row.row_id in output_row_ids]
+        from packages.application.vitrina_fbo_intake_cost import apply_rows as apply_intake_cost
+        intake_dates = [
+            day for day in snapshot.date_columns
+            if day != current_business_date_iso(now) or (management_book_mode and inventory_snapshot is not None)
+        ]
+        if management_book_mode:
+            rows = apply_intake_cost(rows, runtime=self.runtime, metadata=snapshot.metadata or {},
+                                     dates=intake_dates)
         source_temporal_policies = effective_source_temporal_policies(snapshot.source_temporal_policies)
         current_incident_policy = get_policy_state(
             self.runtime,
