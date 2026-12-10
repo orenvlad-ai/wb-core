@@ -2445,6 +2445,7 @@ def legacy_tail_regressions() -> None:
 def main() -> None:
     subprocess.run([sys.executable, str(ROOT / "ci/pr1697_completion_smoke.py")], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / "ci/pr1699_completion_smoke.py")], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, str(ROOT / "ci/pr1701_secondary_recovery_smoke.py")], cwd=ROOT, check=True)
     test_existing_started_owner_real_state()
     test_existing_started_owner_apply_binding()
     test_existing_started_owner_full_native_tail()
