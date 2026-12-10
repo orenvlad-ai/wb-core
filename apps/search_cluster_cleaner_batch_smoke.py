@@ -409,7 +409,9 @@ def main():
     with Sandbox() as box:
         web=CleanerWeb(ready_service(box),generation='monolith')
         owner=Principal('owner',True,True,True)
-        with patch.object(CleanerWbSource,'from_env',side_effect=RuntimeError('synthetic catalog outage')) as source:
+        with patch('packages.application.search_cluster_cleaner_web.time') as web_clock, \
+             patch.object(CleanerWbSource,'from_env',side_effect=RuntimeError('synthetic catalog outage')) as source:
+            web_clock.monotonic.return_value = 30.0
             assert web.batch_eligibility(owner)['loading']
             for _ in range(100):
                 result=web.batch_eligibility(owner)
