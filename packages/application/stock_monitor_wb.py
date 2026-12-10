@@ -20,15 +20,27 @@ def _units(value):
     return value
 
 
+def _header_count(headers, *fields):
+    for header in headers:
+        for field in fields:
+            if header.get(field) is not None:
+                return _units(header[field])
+    return None
+
+
 def _supply_events(row, number, nm_ids):
+    from packages.application.wb_supplies import _detail_is_fresh_for_list, _parse_iso_datetime
+
     info = json.loads(row['normalized_row_json'])
     if not isinstance(info, dict):
         raise ValueError('нет карточки поставки')
     record = dict(row, normalized=info)
     for key in ('raw_list', 'raw_detail'):
-        record[key] = json.loads(row[key + '_json'] or 'null')
+        record[key] = json.loads(row[key + '_json'] or '{}') or {}
+        if not isinstance(record[key], dict):
+            raise ValueError('нет карточки поставки')
     if _record_is_doprinato(record, info):
-        return []
+        return [], ''
     if row['enrichment_status'] in ('failed', 'partial'):
         raise ValueError('не удалось обновить состав поставки')
     try:
@@ -38,28 +50,58 @@ def _supply_events(row, number, nm_ids):
     goods = json.loads(row['raw_goods_json'] or 'null')
     if not isinstance(goods, list) or not goods:
         raise ValueError('нет состава поставки')
+    listing, detail = record['raw_list'], record['raw_detail']
+    headers = [listing]
+    if _detail_is_fresh_for_list(raw_detail=detail, raw_list=listing):
+        headers.append(detail)
+    declared = _header_count(headers, 'quantity', 'plannedQuantity', 'planned_quantity', 'addedQuantity', 'added_quantity')
+    declared_accepted = _header_count(headers, 'acceptedQuantity', 'accepted_quantity')
     sent, accepted = defaultdict(int), defaultdict(int)
-    # An explicit supply-wide zero certifies zero for every line. A missing
-    # line count at partial acceptance cannot be inferred from a nonzero total.
-    zero_accepted = info.get('accepted_quantity') in (0, '0') and not isinstance(info.get('accepted_quantity'), bool)
+    missing_accepted = set()
     for good in resolved_goods(record, goods, strict=True):
         nm = goods_nm_id(good)
         if not nm:
             raise ValueError('не определён артикул в составе')
-        if nm not in nm_ids:
-            continue
         packed = _units(good.get('quantity', good.get('qty')))
         received = good.get('acceptedQuantity', good.get('accepted_quantity'))
         sent[nm] += packed
-        accepted[nm] += 0 if received is None and zero_accepted else _units(received)
-    return [
+        if received is None:
+            missing_accepted.add(nm)
+        else:
+            accepted[nm] += _units(received)
+    total_received = sum(accepted.values())
+    # Only an independent explicit zero covers missing lines. The registry's
+    # normalized goods.*_total may have silently skipped those very lines.
+    if declared_accepted == 0 and total_received == 0:
+        missing_accepted.clear()
+    packed_total = sum(sent.values())
+    if declared is not None and declared != packed_total:
+        return [], 'Количество в карточке WB расходится с составом поставки.'
+    # The registry fetches a single page of up to 1000 rows. At its limit,
+    # both independent totals are needed to establish a complete composition.
+    if len(goods) >= 1000 and (declared != packed_total or declared_accepted != total_received or missing_accepted):
+        return [], 'Полнота состава на границе страницы WB не подтверждена.'
+    note = ''
+    if declared_accepted is not None and (total_received > declared_accepted or
+            (not missing_accepted and total_received != declared_accepted)):
+        note = f'Приёмка уточняется. По карточке WB принято {declared_accepted} шт., по строкам — {total_received} шт.'
+    elif missing_accepted:
+        note = 'Приёмка уточняется. WB указал принятое количество не по всем строкам.'
+    observed = _parse_iso_datetime(row['last_enriched_at'])
+    updated = _parse_iso_datetime(listing.get('updatedDate') or listing.get('updated_at') or listing.get('updated_date'))
+    if not note and updated and (not observed or updated > observed):
+        note = 'Приёмка уточняется. Карточка WB обновилась после последней загрузки состава.'
+    events = [
         {'nm_id': nm, 'supply_id': number, 'planned_date': planned.isoformat(),
          'warehouse': info.get('planned_warehouse_name') or info.get('warehouse_name') or '',
          'status_id': row['status_id'], 'status_label': _status_label(row['status_id']), 'planned_quantity': quantity,
-         'accepted_quantity': accepted[nm], 'remaining_quantity': quantity - accepted[nm],
+         'accepted_quantity': None if nm in missing_accepted else accepted[nm],
+         'remaining_quantity': None if note else quantity - accepted[nm], 'acceptance_note': note,
          'observed_at': row['last_enriched_at'] or row['synced_at']}
-        for nm, quantity in sorted(sent.items()) if quantity > accepted[nm]
+        for nm, quantity in sorted(sent.items())
+        if nm in nm_ids and quantity > 0 and (note or quantity > accepted[nm])
     ]
+    return events, note
 
 
 def read_wb_arrivals(conn, nm_ids):
@@ -82,7 +124,9 @@ def read_wb_arrivals(conn, nm_ids):
                 continue
             by_number[number] = []
             try:
-                by_number[number] = _supply_events(row, number, nm_ids)
+                by_number[number], note = _supply_events(row, number, nm_ids)
+                if note:
+                    warnings.append(f'Поставка WB № {number}. {note}')
             except (TypeError, ValueError, KeyError):
                 warnings.append(f'Поставка WB № {number}: нет подтверждённой даты или полного состава для метки.')
     except sqlite3.Error:

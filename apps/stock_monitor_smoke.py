@@ -37,10 +37,10 @@ def create_wb_registry(conn):
         normalized_row_json,enrichment_status,last_enriched_at,synced_at)''')
 
 
-def add_wb_supply(conn, sid, status, goods, day='2026-09-06', *, info=None, enrichment='ok'):
+def add_wb_supply(conn, sid, status, goods, day='2026-09-06', *, info=None, listing=None, detail=None, enrichment='ok'):
     header = {'planned_warehouse_name': 'Склад назначения', **(info or {})}
     conn.execute('INSERT INTO sheet_vitrina_v1_wb_supplies VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        (sid,sid,'supply:'+sid,None,status,day,None,None,json.dumps(goods),json.dumps(header),
+        (sid,sid,'supply:'+sid,None,status,day,json.dumps(listing),json.dumps(detail),json.dumps(goods),json.dumps(header),
          enrichment,NOW.isoformat(),NOW.isoformat()))
 
 
@@ -67,17 +67,35 @@ class WbAppointmentTests(unittest.TestCase):
 
     def test_missing_evidence_and_degraded_rows_do_not_mask_other_supplies(self):
         line = [{'nmID':1,'quantity':20}]
-        add_wb_supply(self.conn,'10',3,line,info={'accepted_quantity':0})
+        add_wb_supply(self.conn,'10',3,line,detail={'acceptedQuantity':0})
         add_wb_supply(self.conn,'11',4,line,info={'accepted_quantity':2})
         add_wb_supply(self.conn,'12',3,line,day='')
         add_wb_supply(self.conn,'13',4,[{'nmID':0,'quantity':2,'acceptedQuantity':0}])
         add_wb_supply(self.conn,'14',4,line,enrichment='failed')
         add_wb_supply(self.conn,'15',4,[{'nmID':1,'quantity':False,'acceptedQuantity':0}])
         rows, warnings = read_wb_arrivals(self.conn,{1})
-        self.assertEqual([(r['supply_id'],r['remaining_quantity']) for r in rows],[('10',20)])
+        self.assertEqual([(r['supply_id'],r['remaining_quantity']) for r in rows],[('10',20),('11',None)])
         self.assertEqual(len(warnings),5)
         self.conn.execute('DROP TABLE sheet_vitrina_v1_wb_supplies')
         self.assertTrue(read_wb_arrivals(self.conn,{1})[1])
+
+    def test_header_disagreement_missing_acceptance_and_same_sku_on_another_page(self):
+        goods = [{'nmID':1,'quantity':100,'acceptedQuantity':99},{'nmID':2,'quantity':20,'acceptedQuantity':19}]
+        add_wb_supply(self.conn,'20',4,goods,detail={'quantity':120,'acceptedQuantity':119})
+        missing = [{'nmID':1,'quantity':100},{'nmID':2,'quantity':20,'acceptedQuantity':0}]
+        add_wb_supply(self.conn,'21',4,missing,info={'accepted_quantity':0,'accepted_quantity_evidence':'goods.acceptedQuantity_total'})
+        add_wb_supply(self.conn,'22',4,missing,listing={'statusID':4}, detail={'statusID':3,'acceptedQuantity':0})
+        page = [{'nmID':1,'quantity':1,'acceptedQuantity':0}] * 1000
+        add_wb_supply(self.conn,'23',3,page)
+        add_wb_supply(self.conn,'24',3,page,listing={'quantity':1000,'acceptedQuantity':0})
+        add_wb_supply(self.conn,'25',4,goods,listing={'quantity':120,'acceptedQuantity':118})
+        rows, warnings = read_wb_arrivals(self.conn,{1})
+        by_id = {r['supply_id']:r for r in rows}
+        self.assertEqual(set(by_id),{'20','21','22','24','25'})
+        self.assertIn('119 шт., по строкам — 118 шт.',by_id['20']['acceptance_note'])
+        self.assertEqual([by_id[n]['remaining_quantity'] for n in ('20','21','22','24','25')],[None,None,None,1000,1])
+        self.assertEqual([by_id[n]['accepted_quantity'] for n in ('20','21','22')],[99,None,None])
+        self.assertTrue(any('23' in w and 'Полнота' in w for w in warnings))
 
 
 class ForecastTests(unittest.TestCase):

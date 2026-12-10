@@ -49,6 +49,10 @@ def fixture(period=14, horizon=60, date_offset=0):
                         {"supply_id": "104", "status_id": 3, "status_label": "Отгрузка разрешена",
                          "warehouse": "Склад Восток", "planned_date": cell["date"],
                          "planned_quantity": 25, "accepted_quantity": 0, "remaining_quantity": 25}]
+                elif cell['date'] == '2026-10-09':
+                    cell['wb_arrivals'] = [{'supply_id':'105','status_id':4,'status_label':'Идёт приёмка',
+                        'planned_date':cell['date'],'planned_quantity':100,'accepted_quantity':99,
+                        'remaining_quantity':None,'acceptance_note':'По карточке WB принято 119 шт., по строкам — 118 шт.'}]
         rows.append(row)
     for row in rows:
         nm = row["nm_id"]
@@ -241,6 +245,9 @@ def shell_checks():
             assert first_cell.locator('.sm-number').evaluate("el=>el.getBoundingClientRect().height") <= 15
             assert first_cell.evaluate("el=>Math.abs(el.closest('td').getBoundingClientRect().width-38)<1")
             marked = page.locator('[data-sm-row="3"][data-sm-cell="2"]')
+            page.locator('[data-sm-row="3"][data-sm-cell="1"]').click()
+            assert page.locator('[data-sm-detail] .sm-arrival-amount b').inner_text() == 'Уточняется'
+            assert 'по строкам — 118' in page.locator('[data-sm-detail]').inner_text()
             assert marked.locator('.sm-arrival-marker').all_text_contents() == ['Ф','WB']
             assert marked.locator('.is-wb.is-moving').count() == 1
             assert marked.locator('.sm-arrival-marker').first.evaluate("el=>el.getBoundingClientRect().height") == 15
