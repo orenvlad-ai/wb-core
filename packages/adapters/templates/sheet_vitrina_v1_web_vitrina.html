@@ -18162,7 +18162,11 @@
         if (cell.formatter_id === "rating" && cellValue(row, "metric_key") === "avg_card_rating") {
           return formatNumber(numberValue, 5, false);
         }
-        const decimals = formatter && typeof formatter.decimals === "number" ? formatter.decimals : 0;
+        let decimals = formatter && typeof formatter.decimals === "number" ? formatter.decimals : 0;
+        if (cell.cell_kind === "money") {
+          const metric = cellValue(row, "metric_key");
+          if (metric === "our_wb_unit_cost_rub" || metric === "total_our_wb_unit_cost_rub") decimals = 2;
+        }
         const suffix = formatter && formatter.suffix ? formatter.suffix : "";
         const valueMultiplier = formatter && typeof formatter.value_multiplier === "number" ? formatter.value_multiplier : 1;
         return formatNumber(numberValue * valueMultiplier, decimals, formatter ? formatter.thousands_separator !== false : true) + suffix;
