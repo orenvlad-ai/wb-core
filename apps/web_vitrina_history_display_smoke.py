@@ -103,9 +103,6 @@ def main():
                 prototype_cell[:5] = [value, str(value), kind, formatter, "renderer:" + kind + ":" + formatter]
             row["values"] = [[i, *values[c["id"]]] for i, c in enumerate(static)] + [
                 [len(static) + i, *prototype_cell] for i in range(len(dates))]
-        cost_row = next(row for row in totals if row["row_id"] == "TOTAL|total_our_wb_unit_cost_rub")
-        for cell, amount in zip(cost_row["values"][-3:], (129.81072, 128.91743, 130)):
-            cell[1:] = [amount, str(amount), "money", "money_rub", "renderer:money:money_rub"]
         # This is the actual Gravity catalog shape: renderer IDs without rules.
         table.pop("formatters", None)
         for _, kind, formatter, _ in specs:
@@ -145,9 +142,6 @@ def main():
             for row, (_, _, _, expected) in zip(totals, specs):
                 cell = page.locator('[data-table-body] td[data-row-id="' + row["row_id"] + '"][data-col-id="date:2026-04-20"]')
                 assert cell.inner_text() == expected, (row["row_id"], cell.inner_text(), expected)
-            for day, expected in zip(dates[-3:], ("129,81 ₽", "128,92 ₽", "130,00 ₽")):
-                cell = page.locator(f'td[data-row-id="{cost_row["row_id"]}"][data-col-id="date:{day}"]')
-                assert cell.inner_text() == expected, (day, cell.inner_text(), expected)
             assert page.locator("[data-table-summary-updated-at]").get_attribute("data-table-summary-updated-at") == saved.isoformat()
             assert "21:20" in page.locator("[data-table-summary-line]").inner_text()
             def assert_badge_visible():

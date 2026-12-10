@@ -261,6 +261,14 @@ def check_http_ui(server):
         page.wait_for_function("!document.querySelector('[data-snapshot-pilot-toolbar]').hidden")
         assert not calls, calls
         assert len(config_reads) == 1
+        for metric, value, expected in (('total_our_wb_unit_cost_rub', 129.81072, '129,81 ₽'),
+                                        ('our_wb_unit_cost_rub', 128.91743, '128,92 ₽'),
+                                        ('our_wb_unit_cost_rub', 130, '130,00 ₽'),
+                                        ('total_orderSum', 130, '130 ₽')):
+            rendered = page.evaluate("""([metric, value]) => formatCellValue(
+                {cell_kind: 'money', formatter_id: 'money_rub', value},
+                {values: {metric_key: {value: metric}}})""", [metric, value])
+            assert rendered == expected, (metric, rendered, expected)
         # Catalog migrations may save during initial load. Wait for that existing
         # background work before checking that modal edits do not submit writes.
         page.wait_for_function("() => { const c=state.metricPresentation.serverConfig; return !c.saveTimer && !c.saveInFlight && !c.savePending && !c.dirty; }")
