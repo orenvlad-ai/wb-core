@@ -371,8 +371,9 @@ def main():
     # The count endpoint can include completed campaigns omitted by the detail
     # endpoint. Their absence must not hide exact active/paused candidates.
     with Sandbox() as box:
-        source=object.__new__(CleanerWbSource)
-        source.monotonic=time.monotonic
+        source = CleanerWbSource(account=ready_service(box).account,
+                                 runtime=OfficialApiRuntimeConfig("synthetic", "http://127.0.0.1", 2),
+                                 fixture=True)
         count={'all':4,'adverts':[{'status':status,'type':8,'count':1,'advert_list':[{'advertId':advert}]} for advert,status in ((11,9),(12,11),(14,7),(15,-1))]}
         def advert(advert_id,status):
             return dict(id=advert_id,settings=dict(payment_type='cpm',name='Campaign '+str(advert_id)),bid_type='manual',status=status,nm_settings=[dict(nm_id=101)])
