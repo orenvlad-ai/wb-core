@@ -958,7 +958,7 @@ class AdsHistoricalRecovery:
             "all_campaign_digest": all_campaign_digest,
             "excluded_completed_before_scope_count": len(excluded_completed),
             "excluded_created_after_scope_count": len(excluded_created),
-            "creation_source": '/api/advert/v2/adverts' if creation_times else None,
+            "creation_source": getattr(self.source, 'creation_source', '/api/advert/v2/adverts') if creation_times else None,
             "unsupported_overlap_count": len(unsupported_overlaps),
             "unsupported_overlaps": unsupported_overlaps,
             "campaigns": campaign_manifest,

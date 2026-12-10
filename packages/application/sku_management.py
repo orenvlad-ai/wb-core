@@ -976,9 +976,11 @@ class SkuManagementBlock:
             prices_payload = {"rows": []}
             source_warnings.append(f"price evidence error: {exc}")
         price_by_nm = {int(row["nmID"]): row for row in prices_payload.get("rows", [])}
+        campaign_counts_known = True
         try:
             ads_payload = self.ads_block.build_sku_table()
         except Exception as exc:
+            campaign_counts_known = False
             ads_payload = {"rows": []}
             source_warnings.append(f"advertising evidence error: {exc}")
         ads_by_nm = {int(row["nm_id"]): row for row in ads_payload.get("rows", []) if int(row.get("nm_id") or 0) in set(nm_ids)}
@@ -1089,8 +1091,8 @@ class SkuManagementBlock:
                     or snapshots.get("promo_participation__date")
                     or snapshots.get("promo_count_by_price__date")
                     or "",
-                    "campaign_count": ads.get("campaign_count", 0),
-                    "placement_count": ads.get("placement_count", 0),
+                    "campaign_count": ads.get("campaign_count", 0) if campaign_counts_known else None,
+                    "placement_count": ads.get("placement_count", 0) if campaign_counts_known else None,
                     "campaigns_updated_at": ads_updated_at,
                     "ad_options": options,
                     "current_bid": current_bid,
@@ -1484,6 +1486,7 @@ class SkuManagementBlock:
                 else "missing"
             ),
         }
+        placement_counts_known = True
         try:
             placement_read = self._measure_phase(
                 phases_ms,
@@ -1508,6 +1511,7 @@ class SkuManagementBlock:
                 for item in placement_index.get(normalized_nm_id, [])
             ]
         except Exception as exc:
+            placement_counts_known = False
             ad_options = []
             source_warnings.append(
                 "advertising placement evidence unavailable "
@@ -1572,8 +1576,8 @@ class SkuManagementBlock:
             ),
             "campaign_count": len(
                 {int(item.get("advert_id") or 0) for item in ad_options}
-            ),
-            "placement_count": len(ad_options),
+            ) if placement_counts_known else None,
+            "placement_count": len(ad_options) if placement_counts_known else None,
             "campaigns_updated_at": bid_updated_at,
             "ad_options": ad_options,
             "current_bid": (

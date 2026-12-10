@@ -82,10 +82,17 @@ class CleanerWorker:
                 return app.finish_run(rid,token,self.generation,reason=reason,remaining=remaining)
             targets,errors=self.source.catalog()
             app.sync_catalog(rid,token,self.generation,targets,errors)
+            # Partial discovery preserves the existing queue. Do not update
+            # decisions or release holds from a previous scan's target metadata.
+            confirmed_pairs = ({t.key for t in targets}
+                               if errors and getattr(self.source, "campaign_version", "v2") == "v3" else None)
             while self.monotonic()-start<self.max_seconds and attempted<self.max_targets:
                 app.scheduler_tick();target=app.next_scan_target(rid,token,self.generation)
                 if target is None:break
                 app.renew_lease(rid,token,self.generation,phase='reading');attempted+=1
+                if confirmed_pairs is not None and target.key not in confirmed_pairs:
+                    app.record_target_error(rid,token,self.generation,target,'adverts_unconfirmed')
+                    continue
                 if target.unsupported_reason:
                     app.record_target_error(rid,token,self.generation,target,target.unsupported_reason);continue
                 try:

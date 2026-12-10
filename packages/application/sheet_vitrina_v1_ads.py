@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
 from packages.application import sku_catalog
+from packages.adapters.wb_campaign_details import CampaignDetailsError
 from packages.adapters.wb_promotion import (
     HttpBackedWbPromotionSource,
     WbPromotionApiError,
@@ -284,6 +285,13 @@ class SheetVitrinaV1AdsBlock:
             "read_scope": "exact_advert_placement_without_stats_min_recommendations",
         }
 
+    def _confirmed_adverts(self, ids: Sequence[int], *, statuses: Sequence[int]) -> Mapping[str, Any]:
+        fetch = getattr(self.source, "fetch_confirmed_adverts", self.source.fetch_adverts)
+        try:
+            return fetch(ids, statuses=statuses)
+        except CampaignDetailsError as exc:
+            raise SheetVitrinaV1AdsError(str(exc), http_status=503) from exc
+
     def preflight_bid_targets(
         self,
         targets: Sequence[Mapping[str, Any]],
@@ -310,7 +318,7 @@ class SheetVitrinaV1AdsBlock:
         payload: Mapping[str, Any] = {}
         for attempt in range(2):
             try:
-                payload = self.source.fetch_adverts(
+                payload = self._confirmed_adverts(
                     advert_ids,
                     statuses=sorted(SUPPORTED_BID_STATUSES),
                 )
@@ -341,9 +349,7 @@ class SheetVitrinaV1AdsBlock:
             campaign = campaigns.get(advert_id)
             if campaign is None:
                 for item in group:
-                    results[item["target_key"]] = _bulk_preflight_error(
-                        item, "campaign_not_found", "Кампания не найдена в WB."
-                    )
+                    results[item["target_key"]] = _campaign_unavailable(item, payload)
                 continue
             candidate_nm_ids = sorted(
                 {
@@ -537,7 +543,7 @@ class SheetVitrinaV1AdsBlock:
 
         normalized = [_normalize_bulk_bid_target(item) for item in targets]
         advert_ids = sorted({item["advert_id"] for item in normalized})
-        payload = self.source.fetch_adverts(
+        payload = self._confirmed_adverts(
             advert_ids,
             statuses=sorted(SUPPORTED_BID_STATUSES),
         )
@@ -554,6 +560,9 @@ class SheetVitrinaV1AdsBlock:
         results: list[dict[str, Any]] = []
         for item in normalized:
             campaign = campaigns.get(item["advert_id"])
+            if campaign is None and _campaign_unconfirmed(payload, item["advert_id"]):
+                results.append(_campaign_unavailable(item, payload))
+                continue
             candidate_nm_ids = sorted(
                 {
                     int(value)
@@ -607,7 +616,7 @@ class SheetVitrinaV1AdsBlock:
 
         normalized = [_normalize_campaign_state_target(item) for item in targets]
         advert_ids = sorted({item["advert_id"] for item in normalized})
-        payload = self.source.fetch_adverts(
+        payload = self._confirmed_adverts(
             advert_ids, statuses=sorted(CAMPAIGN_STATE_BY_STATUS)
         )
         raw_adverts = payload.get("adverts") if isinstance(payload, Mapping) else []
@@ -625,9 +634,7 @@ class SheetVitrinaV1AdsBlock:
             campaign = campaigns.get(item["advert_id"])
             if campaign is None:
                 results.append(
-                    _bulk_preflight_error(
-                        item, "campaign_not_found", "Кампания не найдена в WB."
-                    )
+                    _campaign_unavailable(item, payload)
                 )
                 continue
             candidate_nm_ids = sorted(
@@ -729,7 +736,7 @@ class SheetVitrinaV1AdsBlock:
     ) -> list[dict[str, Any]]:
         normalized = [_normalize_campaign_state_target(item) for item in targets]
         advert_ids = sorted({item["advert_id"] for item in normalized})
-        payload = self.source.fetch_adverts(
+        payload = self._confirmed_adverts(
             advert_ids, statuses=sorted(CAMPAIGN_STATE_BY_STATUS)
         )
         raw_adverts = payload.get("adverts") if isinstance(payload, Mapping) else []
@@ -1149,7 +1156,13 @@ class SheetVitrinaV1AdsBlock:
                 return cached
         count_payload = self.source.fetch_campaign_count()
         advert_ids = extract_advert_ids_from_count(count_payload)
-        adverts_payload = self.source.fetch_adverts(advert_ids, statuses=sorted(SUPPORTED_BID_STATUSES))
+        if getattr(self.source, "campaign_version", "v2") == "v3":
+            try:
+                adverts_payload = self.source.fetch_campaign_catalog(count_payload, statuses=sorted(SUPPORTED_BID_STATUSES))
+            except CampaignDetailsError as exc:
+                raise SheetVitrinaV1AdsError(str(exc), http_status=503) from exc
+        else:
+            adverts_payload = self.source.fetch_adverts(advert_ids, statuses=sorted(SUPPORTED_BID_STATUSES))
         raw_adverts = adverts_payload.get("adverts") if isinstance(adverts_payload, Mapping) else []
         campaigns = [_parse_campaign(advert) for advert in raw_adverts if isinstance(advert, Mapping)]
         campaigns = [campaign for campaign in campaigns if campaign["advert_id"] > 0]
@@ -1178,10 +1191,12 @@ class SheetVitrinaV1AdsBlock:
                     and int(item.get("advert_id") or 0) == advert_id
                 ]
         if not campaigns:
-            adverts_payload = self.source.fetch_adverts(
+            adverts_payload = self._confirmed_adverts(
                 [advert_id],
                 statuses=sorted(SUPPORTED_BID_STATUSES),
             )
+            if _campaign_unconfirmed(adverts_payload, advert_id):
+                raise SheetVitrinaV1AdsError("WB не подтвердил данные кампании.", http_status=503)
             raw_adverts = (
                 adverts_payload.get("adverts")
                 if isinstance(adverts_payload, Mapping)
@@ -1685,6 +1700,16 @@ def _normalize_campaign_state_target(value: Mapping[str, Any]) -> dict[str, Any]
         "current_campaign_state": current_state,
         "requested_campaign_state": requested_state,
     }
+
+
+def _campaign_unconfirmed(payload: Mapping[str, Any], advert_id: int) -> bool:
+    return advert_id in payload.get("missing_ids", ()) or advert_id in payload.get("invalid_ids", ())
+
+
+def _campaign_unavailable(item: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
+    if _campaign_unconfirmed(payload, item["advert_id"]):
+        return _bulk_preflight_error(item, "campaign_unconfirmed", "WB не подтвердил данные кампании.")
+    return _bulk_preflight_error(item, "campaign_not_found", "Кампания не найдена в WB.")
 
 
 def _bulk_preflight_error(

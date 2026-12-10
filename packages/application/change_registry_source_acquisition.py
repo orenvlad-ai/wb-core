@@ -15,6 +15,8 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import hashlib
 import re
+import os
+from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -111,6 +113,7 @@ class ChangeRegistrySourceAcquirer:
         now_fn: Callable[[], datetime | str] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         config: SourceAcquisitionConfig | None = None,
+        terminal_archive_path: Path | None = None,
     ) -> None:
         self.seller_id = _identity(seller_id, "seller_id")
         self.account_scope = _identity(account_scope, "account_scope")
@@ -119,6 +122,8 @@ class ChangeRegistrySourceAcquirer:
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.sleep_fn = sleep_fn or time.sleep
         self.config = config or SourceAcquisitionConfig()
+        archive_path = terminal_archive_path or os.environ.get("CHANGE_REGISTRY_TERMINAL_ARCHIVE_PATH", "")
+        self.terminal_archive_path = Path(archive_path) if archive_path else None
 
     def acquire(self) -> dict[str, Any]:
         started_at = self._now()
@@ -285,6 +290,9 @@ class ChangeRegistrySourceAcquirer:
 
     def _acquire_ads(self) -> dict[str, Any]:
         started_at = self._now()
+        version = getattr(self.ads_source, "campaign_version", "v2")
+        detail_source = "wb_promotion_adverts_" + version
+        detail_endpoint = "/api/advert/" + version + "/adverts"
         issues: list[dict[str, Any]] = []
         retry_events: list[dict[str, Any]] = []
         count_groups: list[dict[str, Any]] = []
@@ -324,6 +332,15 @@ class ChangeRegistrySourceAcquirer:
             for advert_id, entry in count_entries.items()
             if bool(entry["legacy_count_only"])
         )
+        archive = None
+        historical: dict[int, dict[str, Any]] = {}
+        if version == "v3" and self.terminal_archive_path is not None:
+            from packages.application.wb_terminal_campaign_archive import load_terminal_archive, TerminalArchiveError
+            try:
+                archive = load_terminal_archive(self.terminal_archive_path, seller_id=self.seller_id,
+                                                account_scope=self.account_scope)
+            except TerminalArchiveError:
+                issues.append(_schema_issue(detail_source, "terminal_archive_invalid"))
         detail_batches: list[dict[str, Any]] = []
         details: dict[int, Mapping[str, Any]] = {}
         pacer = _Pacer(self.config.ads_detail_min_interval_seconds, self.sleep_fn)
@@ -333,12 +350,11 @@ class ChangeRegistrySourceAcquirer:
         ):
             try:
                 payload, retries = self._call_with_rate_limit_retry(
-                    lambda current_batch=tuple(batch): self.ads_source.fetch_adverts(
-                        current_batch,
-                        statuses=None,
-                        payment_type="",
-                    ),
-                    endpoint=ADS_DETAIL_ENDPOINT,
+                    lambda current_batch=tuple(batch): (
+                        self.ads_source.fetch_confirmed_adverts(current_batch, statuses=None)
+                        if version == "v3" else self.ads_source.fetch_adverts(
+                            current_batch, statuses=None, payment_type="")),
+                    endpoint=detail_endpoint,
                     pacer=pacer,
                 )
             except _SourceFailure as exc:
@@ -349,23 +365,26 @@ class ChangeRegistrySourceAcquirer:
             if not isinstance(raw_adverts, list):
                 issues.append(
                     _schema_issue(
-                        ADS_DETAIL_SOURCE,
+                        detail_source,
                         "adverts_not_array",
                         identities=batch,
                         evidence_digest=_digest_any(payload),
                     )
                 )
                 break
+            if version == "v3" and payload.get("invalid_ids"):
+                issues.append(_schema_issue(detail_source, "invalid_or_unstable_campaign_details",
+                                            identities=payload["invalid_ids"], evidence_digest=_digest_any(payload)))
             observed_ids: list[int] = []
             for raw_advert in raw_adverts:
                 if not isinstance(raw_advert, Mapping):
-                    issues.append(_schema_issue(ADS_DETAIL_SOURCE, "advert_not_object"))
+                    issues.append(_schema_issue(detail_source, "advert_not_object"))
                     continue
                 advert_id = _positive_int_field(raw_advert, ("id", "advertId"))
                 if advert_id is None:
                     issues.append(
                         _schema_issue(
-                            ADS_DETAIL_SOURCE,
+                            detail_source,
                             "advert_id_missing_or_invalid",
                             evidence_digest=_digest_any(raw_advert),
                         )
@@ -375,7 +394,7 @@ class ChangeRegistrySourceAcquirer:
                 if advert_id in details:
                     issues.append(
                         _schema_issue(
-                            ADS_DETAIL_SOURCE,
+                            detail_source,
                             "duplicate_detail_advert_id",
                             identities=[advert_id],
                         )
@@ -384,26 +403,58 @@ class ChangeRegistrySourceAcquirer:
             batch_evidence = {
                 "batch": batch_number,
                 "method": "GET",
-                "endpoint": ADS_DETAIL_ENDPOINT,
+                "endpoint": detail_endpoint,
                 "requested_ids": list(batch),
                 "observed_ids": sorted(observed_ids),
                 "requested_count": len(batch),
                 "observed_count": len(observed_ids),
+                "read_consistency": "two_matching_reads" if version == "v3" else "single_read",
                 "response_digest": _digest_any(payload),
                 "rate_limit_retry_count": len(retries),
             }
             detail_batches.append(batch_evidence)
-            if sorted(observed_ids) != sorted(batch):
+            missing = set(batch) - set(observed_ids)
+            if archive is not None:
+                from packages.application.wb_terminal_campaign_archive import historical_campaign, archive_omission_matches
+                explicit_missing = payload.get("missing_ids", [])
+                invalid_ids = payload.get("invalid_ids", [])
+                for missing_id in sorted(missing):
+                    entry = count_entries[missing_id]
+                    if (entry["campaign_status"] == 7 and isinstance(explicit_missing, list)
+                            and missing_id in explicit_missing and isinstance(invalid_ids, list)
+                            and missing_id not in invalid_ids and archive_omission_matches(entry, archive)):
+                        historical[missing_id] = historical_campaign(entry, archive)
+            unresolved = (set(batch) ^ set(observed_ids)) - set(historical)
+            if unresolved:
                 issues.append(
                     _schema_issue(
-                        ADS_DETAIL_SOURCE,
+                        detail_source,
                         "count_detail_mismatch",
-                        identities=sorted(set(batch) ^ set(observed_ids)),
+                        identities=sorted(unresolved),
                         evidence_digest=canonical_digest(batch_evidence),
                     )
                 )
 
-        campaigns: list[dict[str, Any]] = []
+        historical_count_confirmation = None
+        if historical:
+            # A completed campaign may have changed while the detail reads ran.
+            # Only the omitted IDs require archive parity; new terminal campaigns
+            # with live v3 details must not invalidate the sealed old archive.
+            try:
+                confirmation, retries = self._call_with_rate_limit_retry(
+                    self.ads_source.fetch_campaign_count, endpoint=ADS_COUNT_ENDPOINT, pacer=None)
+                retry_events.extend(retries)
+                parsed_confirmation = _parse_ads_count_manifest(confirmation) if isinstance(confirmation, Mapping) else None
+                historical_count_confirmation = _digest_any(confirmation)
+                if (parsed_confirmation is None or parsed_confirmation["issues"]
+                        or any(advert_id not in parsed_confirmation["entries"]
+                               or not archive_omission_matches(parsed_confirmation["entries"][advert_id], archive)
+                               for advert_id in historical)):
+                    issues.append(_schema_issue(detail_source, "historical_omission_count_changed", identities=sorted(historical)))
+            except _SourceFailure as exc:
+                issues.append(dict(exc.evidence))
+
+        campaigns: list[dict[str, Any]] = list(historical.values())
         incidents: list[dict[str, Any]] = []
         for advert_id in legacy_ids:
             campaigns.append(_legacy_campaign(count_entries[advert_id]))
@@ -412,7 +463,7 @@ class ChangeRegistrySourceAcquirer:
             if entry is None:
                 issues.append(
                     _schema_issue(
-                        ADS_DETAIL_SOURCE,
+                        detail_source,
                         "detail_id_absent_from_count_manifest",
                         identities=[advert_id],
                     )
@@ -424,6 +475,8 @@ class ChangeRegistrySourceAcquirer:
                 seller_id=self.seller_id,
                 account_scope=self.account_scope,
                 observed_at=self._now(),
+                detail_source=detail_source,
+                disabled_bid_inapplicable=(version == "v3"),
             )
             campaigns.append(campaign)
             if incident is not None:
@@ -431,12 +484,12 @@ class ChangeRegistrySourceAcquirer:
             issues.extend(campaign_issues)
 
         observed_detail_ids = sorted(details)
-        if observed_detail_ids != detail_ids:
+        if sorted(set(observed_detail_ids) | set(historical)) != detail_ids:
             issues.append(
                 _schema_issue(
-                    ADS_DETAIL_SOURCE,
+                    detail_source,
                     "joint_detail_coverage_incomplete",
-                    identities=sorted(set(detail_ids) ^ set(observed_detail_ids)),
+                    identities=sorted(set(detail_ids) ^ (set(observed_detail_ids) | set(historical))),
                 )
             )
         campaigns.sort(key=lambda item: (int(item["advert_id"]), canonical_json(item)))
@@ -455,9 +508,9 @@ class ChangeRegistrySourceAcquirer:
                     "response_digest": count_response_digest,
                 },
                 "detail": {
-                    "source_id": ADS_DETAIL_SOURCE,
+                    "source_id": detail_source,
                     "method": "GET",
-                    "endpoint": ADS_DETAIL_ENDPOINT,
+                    "endpoint": detail_endpoint,
                     "max_ids_per_request": ADS_DETAIL_BATCH_LIMIT,
                     "official_limit": {
                         "period_seconds": 60,
@@ -476,6 +529,13 @@ class ChangeRegistrySourceAcquirer:
                 "detail_expected_ids": detail_ids,
                 "legacy_count_only_ids": legacy_ids,
             },
+            "historical_archive": {
+                "archive_digest": archive["archive_digest"] if archive else None,
+                "terminal_count_fingerprint": archive["terminal_count_fingerprint"] if archive else None,
+                "historical_ids": sorted(historical),
+                "count_confirmation_digest": historical_count_confirmation,
+                "usage": "historical_only_never_current_bid_or_write_source",
+            },
             "detail_batches": detail_batches,
             "campaigns": campaigns,
             "identity_incidents": incidents,
@@ -483,6 +543,8 @@ class ChangeRegistrySourceAcquirer:
                 "manifest_campaigns": len(count_entries),
                 "detail_campaigns": len(details),
                 "legacy_count_only_campaigns": len(legacy_ids),
+                "historical_campaigns": len(historical),
+                "covered_campaigns": len(details) + len(legacy_ids) + len(historical),
                 "bids": sum(len(item.get("bids", [])) for item in campaigns),
                 "identity_incidents": len(incidents),
                 "issues": len(issues),
@@ -800,6 +862,8 @@ def _normalize_campaign_detail(
     seller_id: str,
     account_scope: str,
     observed_at: str,
+    detail_source: str = ADS_DETAIL_SOURCE,
+    disabled_bid_inapplicable: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
     issues: list[dict[str, Any]] = []
     advert_id = int(count_entry["advert_id"])
@@ -814,7 +878,7 @@ def _normalize_campaign_detail(
         if "nm_settings" not in raw_advert:
             issues.append(
                 _schema_issue(
-                    ADS_DETAIL_SOURCE,
+                    detail_source,
                     "nm_settings_missing",
                     identities=[advert_id],
                     evidence_digest=_digest_any(raw_advert),
@@ -823,7 +887,7 @@ def _normalize_campaign_detail(
         elif raw_nm_settings is not None:
             issues.append(
                 _schema_issue(
-                    ADS_DETAIL_SOURCE,
+                    detail_source,
                     "nm_settings_not_array",
                     identities=[advert_id],
                     evidence_digest=_digest_any(raw_advert),
@@ -835,14 +899,14 @@ def _normalize_campaign_detail(
     for raw_nm in raw_nm_settings:
         if not isinstance(raw_nm, Mapping):
             issues.append(
-                _schema_issue(ADS_DETAIL_SOURCE, "nm_setting_not_object", identities=[advert_id])
+                _schema_issue(detail_source, "nm_setting_not_object", identities=[advert_id])
             )
             continue
         nm_id = _positive_int_field(raw_nm, ("nm_id", "nmId"))
         if nm_id is None:
             issues.append(
                 _schema_issue(
-                    ADS_DETAIL_SOURCE,
+                    detail_source,
                     "nm_setting_identity_invalid",
                     identities=[advert_id],
                     evidence_digest=_digest_any(raw_nm),
@@ -865,7 +929,7 @@ def _normalize_campaign_detail(
             "advert_id": advert_id,
             "candidate_nm_ids": unique_candidates,
             "candidate_count": len(unique_candidates),
-            "source_surface": ADS_DETAIL_SOURCE,
+            "source_surface": detail_source,
             "observed_at": observed_at,
             "evidence_digest": _digest_any(raw_advert),
             "persistence_status": "not_persisted",
@@ -890,7 +954,7 @@ def _normalize_campaign_detail(
     if detail_status is None:
         issues.append(
             _schema_issue(
-                ADS_DETAIL_SOURCE,
+                detail_source,
                 "count_detail_status_unknown",
                 identities=[advert_id],
                 evidence_digest=_digest_any(raw_advert),
@@ -899,7 +963,7 @@ def _normalize_campaign_detail(
     elif detail_status != int(count_entry["campaign_status"]):
         issues.append(
             _schema_issue(
-                ADS_DETAIL_SOURCE,
+                detail_source,
                 "count_detail_status_mismatch",
                 identities=[advert_id],
                 evidence_digest=_digest_any(raw_advert),
@@ -920,7 +984,7 @@ def _normalize_campaign_detail(
     ):
         issues.append(
             _schema_issue(
-                ADS_DETAIL_SOURCE,
+                detail_source,
                 "placements_not_object",
                 identities=[advert_id],
                 evidence_digest=_digest_any(settings.get("placements")),
@@ -929,7 +993,7 @@ def _normalize_campaign_detail(
     if invalid_placement_flags:
         issues.append(
             _schema_issue(
-                ADS_DETAIL_SOURCE,
+                detail_source,
                 "invalid_placement_flag",
                 identities=[advert_id],
                 evidence_digest=_digest_any(settings.get("placements")),
@@ -947,7 +1011,7 @@ def _normalize_campaign_detail(
         ):
             issues.append(
                 _schema_issue(
-                    ADS_DETAIL_SOURCE,
+                    detail_source,
                     "bids_not_object",
                     identities=[advert_id, nm_id],
                     evidence_digest=_digest_any(raw_bid_map),
@@ -956,14 +1020,16 @@ def _normalize_campaign_detail(
         if invalid_bid_keys:
             issues.append(
                 _schema_issue(
-                    ADS_DETAIL_SOURCE,
+                    detail_source,
                     "unsupported_bid_placement",
                     identities=[advert_id, nm_id],
                     evidence_digest=_digest_any(raw_bid_map),
                 )
             )
         for placement in PLACEMENTS:
-            if placement in bid_map:
+            if disabled_bid_inapplicable and placement_flags.get(placement) is False:
+                bid_observation = _inapplicable("placement_disabled_by_source")
+            elif placement in bid_map:
                 bid_observation = bid_map[placement]
             elif placement in placement_flags and placement_flags[placement] is False:
                 bid_observation = _inapplicable("placement_disabled_by_source")
@@ -972,7 +1038,7 @@ def _normalize_campaign_detail(
             if bid_observation["status"] == "error":
                 issues.append(
                     _schema_issue(
-                        ADS_DETAIL_SOURCE,
+                        detail_source,
                         "invalid_bid_scalar",
                         identities=[advert_id, nm_id],
                         evidence_digest=_digest_any(raw_nm),
@@ -1003,7 +1069,7 @@ def _normalize_campaign_detail(
     if duplicate_nm_ids:
         issues.append(
             _schema_issue(
-                ADS_DETAIL_SOURCE,
+                detail_source,
                 "duplicate_nm_setting",
                 identities=[advert_id, *duplicate_nm_ids],
                 evidence_digest=_digest_any(raw_advert),
@@ -1023,7 +1089,7 @@ def _normalize_campaign_detail(
     ):
         issues.append(
             _schema_issue(
-                ADS_DETAIL_SOURCE,
+                detail_source,
                 "invalid_campaign_scalar",
                 identities=[advert_id],
                 evidence_digest=_digest_any(raw_advert),

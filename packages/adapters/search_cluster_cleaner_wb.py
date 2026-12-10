@@ -18,6 +18,9 @@ import os
 import threading
 import time
 from urllib import parse
+from packages.adapters.wb_campaign_details import (
+    CampaignDetailsError, campaign_details_version, confirmed_rows, read_campaign_batch,
+)
 from packages.adapters.official_api_runtime import load_runtime_config, DEFAULT_WB_API_TOKEN_ENV
 from packages.contracts.search_cluster_cleaner import Account, CleanerError, Target, Snapshot, query_hash, utcnow
 from packages.domain.search_cluster_sources import union_snapshot
@@ -108,6 +111,7 @@ class CleanerWbSource:
         if fixture:valid=url.scheme=='http' and url.hostname in {'127.0.0.1','::1'} and not url.path
         if not valid:raise CleanerError('account_mismatch','Неподтверждённый адрес WB')
         self.account,self.runtime,self.clock,self.monotonic=account,runtime,clock,monotonic
+        self.campaign_version = campaign_details_version()
         self.limiter=limiter or AccountLimiter.shared(account.key)
         self.initial_empty_policy=None
         self._slot=None;self._target_deadline=None
@@ -224,7 +228,18 @@ class CleanerWbSource:
         finally:connection.close()
 
     def _adverts(self,ids,deadline,*,strict=True):
-        body=self._call('GET','/api/advert/v2/adverts?'+parse.urlencode({'ids':','.join(map(str,ids))}),deadline=deadline)
+        def read():
+            return read_campaign_batch(lambda path: self._call('GET', path, deadline=deadline),
+                                       self.campaign_version, ids)
+        try:
+            body = read()
+            if self.campaign_version == 'v3' and strict:
+                body = confirmed_rows(body, read())
+        except CampaignDetailsError as exc:
+            raise WbReadError('adverts_malformed') from exc
+        invalid = body.get('invalid_ids', []) if isinstance(body, dict) else []
+        if invalid and strict:
+            raise WbReadError('adverts_unconfirmed')
         if not isinstance(body,dict) or not isinstance(body.get('adverts'),list):raise WbReadError('adverts_malformed')
         result=[];seen=set()
         for ad in body['adverts']:
@@ -236,10 +251,19 @@ class CleanerWbSource:
             for item in nms:
                 if not isinstance(item,dict) or type(item.get('nm_id')) is not int or item['nm_id']<=0 or item['nm_id'] in nm_seen:raise WbReadError('adverts_nm_identity')
                 nm_seen.add(item['nm_id'])
-                result.append(Target(ad['id'],item['nm_id'],settings['payment_type'],ad['bid_type'],ad['status'],str(settings.get('name','')),ad['bid_type']=='manual'))
-        missing=sorted(set(ids)-seen)
+                bid_evidence = ''
+                if self.campaign_version == 'v3':
+                    bid_evidence = json.dumps(item['bids_kopecks'], sort_keys=True, separators=(',', ':'))
+                result.append(Target(ad['id'], item['nm_id'], settings['payment_type'], ad['bid_type'],
+                                     ad['status'], str(settings.get('name','')), ad['bid_type']=='manual',
+                                     campaign_bid_evidence=bid_evidence))
+        missing=sorted(set(ids)-seen-set(invalid))
         if missing and strict:raise WbReadError('adverts_missing')
-        return result if strict else (result,['adverts_missing:'+str(i) for i in missing])
+        if strict:
+            return result
+        errors = ['adverts_missing:'+str(i) for i in missing]
+        errors.extend('adverts_unconfirmed:'+str(i) for i in invalid)
+        return result, errors
 
     def count_statuses(self,deadline):
         """Validate the complete official campaign-ID set before exact detail reads."""
@@ -263,6 +287,10 @@ class CleanerWbSource:
         for offset in range(0,len(ids),50):
             try:
                 values,missing=self._adverts(ids[offset:offset+50],deadline,strict=False)
+                if self.campaign_version == 'v3':
+                    changed = {t.advert_id for t in values if statuses[t.advert_id] != t.status}
+                    values = [t for t in values if t.advert_id not in changed]
+                    missing.extend('adverts_unconfirmed:'+str(i) for i in sorted(changed))
                 targets.extend(values);errors.extend(missing)
             except WbReadError as exc:
                 if exc.code in {'unauthorized','forbidden'}:raise

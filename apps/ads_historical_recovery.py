@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from packages.adapters.wb_campaign_details import CampaignDetailsError, V2, V3, campaign_details_version, read_campaign_batch
 from packages.application.ads_historical_recovery import (  # noqa: E402
     AdsHistoricalRecovery,
     AdsHistoricalRecoveryError,
@@ -57,6 +58,8 @@ class OfficialAdsHistoricalSource:
             )
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise AdsHistoricalRecoveryError("official ads timeout must be finite and positive")
+        self.campaign_version = campaign_details_version()
+        self.creation_source = V3 if self.campaign_version == "v3" else V2
         self._token = token.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = float(timeout_seconds)
@@ -73,8 +76,11 @@ class OfficialAdsHistoricalSource:
             batch = list(campaign_ids[offset : offset + MAX_IDS_PER_REQUEST])
             if offset:
                 time.sleep(1)
-            query = parse.urlencode({'ids': ','.join(str(value) for value in batch)})
-            payload = self._get_json(f'{self._base_url}/api/advert/v2/adverts?{query}')
+            try:
+                payload = read_campaign_batch(lambda path: self._get_json(self._base_url + path),
+                                              self.campaign_version, batch)
+            except CampaignDetailsError as exc:
+                raise AdsHistoricalRecoveryError(str(exc)) from exc
             adverts = payload.get('adverts') if isinstance(payload, dict) else None
             if not isinstance(adverts, list):
                 raise AdsHistoricalRecoveryError('official campaign details are incomplete')
@@ -84,6 +90,8 @@ class OfficialAdsHistoricalSource:
                 stamps = advert.get('timestamps') if isinstance(advert, dict) else None
                 if type(campaign_id) is not int or campaign_id not in batch or campaign_id in returned:
                     raise AdsHistoricalRecoveryError('official campaign detail identity is invalid')
+                if self.campaign_version == "v3" and advert.get("status") not in {9, 11}:
+                    raise AdsHistoricalRecoveryError('official campaign status changed during recovery')
                 created = stamps.get('created') if isinstance(stamps, dict) else None
                 if not isinstance(created, str) or not created:
                     raise AdsHistoricalRecoveryError('official campaign creation date is missing')

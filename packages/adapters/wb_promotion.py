@@ -10,6 +10,9 @@ import time
 from typing import Any, Mapping, Protocol, Sequence
 from urllib import error, parse, request as urllib_request
 
+from packages.adapters.wb_campaign_details import (
+    Get, campaign_details_version, confirmed_rows, count_statuses, read_campaign_batch, read_campaign_list,
+)
 from packages.adapters.official_api_runtime import DEFAULT_WB_API_TOKEN_ENV, load_runtime_config
 
 
@@ -133,7 +136,9 @@ class HttpBackedWbPromotionSource:
         timeout_seconds: float = 30.0,
         max_ids_per_request: int = 50,
         batch_sleep_seconds: float = 0.25,
+        campaign_version: str | None = None,
     ) -> None:
+        self.campaign_version = campaign_details_version(campaign_version)
         self._default_base_url = base_url.rstrip("/")
         self._token_env_var = token_env_var
         self._base_url_env_var = base_url_env_var
@@ -158,28 +163,53 @@ class HttpBackedWbPromotionSource:
         statuses: Sequence[int] | None = None,
         payment_type: str = "",
     ) -> Mapping[str, Any]:
+        return self._exact_adverts(advert_ids, statuses=statuses, payment_type=payment_type, confirm=False)
+
+    def fetch_confirmed_adverts(self, advert_ids: Sequence[int], *, statuses: Sequence[int] | None = None) -> Mapping[str, Any]:
+        return self._exact_adverts(advert_ids, statuses=statuses, payment_type="", confirm=True)
+
+    def _detail_get(self) -> Get:
         runtime = self._runtime()
-        adverts: list[Mapping[str, Any]] = []
-        ids = [int(value) for value in advert_ids if _is_int_like(value)]
-        batches = _chunks(ids, self._max_ids_per_request)
+
+        def get(path: str) -> Any:
+            return self._request_json(method="GET", url=runtime.base_url + path,
+                                      token=runtime.token, timeout_seconds=runtime.timeout_seconds)
+
+        return get
+
+    def fetch_campaign_catalog(self, count: Mapping[str, Any], *, statuses: Sequence[int]) -> Mapping[str, Any]:
+        return {"adverts": read_campaign_list(
+            self._detail_get(), count_statuses(count), statuses,
+            wait=lambda: time.sleep(self._batch_sleep_seconds),
+        )}
+
+    def _exact_adverts(self, advert_ids: Sequence[int], *, statuses: Sequence[int] | None,
+                       payment_type: str, confirm: bool) -> Mapping[str, Any]:
+        get = self._detail_get()
+        version = self.campaign_version
+        if version == "v2":
+            ids = list(dict.fromkeys(int(value) for value in advert_ids if _is_int_like(value)))
+        else:
+            ids = list(advert_ids)
+            if any(type(value) is not int or value <= 0 for value in ids) or len(set(ids)) != len(ids):
+                raise ValueError("expected distinct positive campaign IDs")
+        batches = _chunks(ids, max(1, min(50, self._max_ids_per_request)))
+        adverts, missing, invalid = [], [], []
         for index, batch in enumerate(batches):
-            params: dict[str, str] = {"ids": ",".join(str(value) for value in batch)}
-            if statuses:
-                params["statuses"] = ",".join(str(int(value)) for value in statuses)
-            if str(payment_type or "").strip():
-                params["payment_type"] = str(payment_type).strip()
-            payload = self._request_json(
-                method="GET",
-                url=f"{runtime.base_url}/api/advert/v2/adverts?{parse.urlencode(params)}",
-                token=runtime.token,
-                timeout_seconds=runtime.timeout_seconds,
-            )
-            raw_adverts = payload.get("adverts") if isinstance(payload, Mapping) else None
-            if isinstance(raw_adverts, list):
-                adverts.extend(item for item in raw_adverts if isinstance(item, Mapping))
-            if index < len(batches) - 1:
+            if index:
                 time.sleep(self._batch_sleep_seconds)
-        return {"adverts": adverts}
+            payload = read_campaign_batch(get, version, batch, statuses=statuses, payment_type=payment_type)
+            if confirm and version == "v3":
+                time.sleep(self._batch_sleep_seconds)
+                second = read_campaign_batch(get, version, batch, statuses=statuses, payment_type=payment_type)
+                payload = confirmed_rows(payload, second)
+            if isinstance(payload, Mapping) and isinstance(payload.get("adverts"), list):
+                adverts.extend(ad for ad in payload["adverts"] if isinstance(ad, Mapping))
+                missing.extend(payload.get("missing_ids", []))
+                invalid.extend(payload.get("invalid_ids", []))
+        if version == "v2":
+            return {"adverts": adverts}
+        return {"adverts": adverts, "missing_ids": missing, "invalid_ids": invalid}
 
     def fetch_min_bids(
         self,

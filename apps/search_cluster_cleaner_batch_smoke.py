@@ -371,8 +371,9 @@ def main():
     # The count endpoint can include completed campaigns omitted by the detail
     # endpoint. Their absence must not hide exact active/paused candidates.
     with Sandbox() as box:
-        source=object.__new__(CleanerWbSource)
-        source.monotonic=time.monotonic
+        source = CleanerWbSource(account=ready_service(box).account,
+                                 runtime=OfficialApiRuntimeConfig("synthetic", "http://127.0.0.1", 2),
+                                 fixture=True)
         count={'all':4,'adverts':[{'status':status,'type':8,'count':1,'advert_list':[{'advertId':advert}]} for advert,status in ((11,9),(12,11),(14,7),(15,-1))]}
         def advert(advert_id,status):
             return dict(id=advert_id,settings=dict(payment_type='cpm',name='Campaign '+str(advert_id)),bid_type='manual',status=status,nm_settings=[dict(nm_id=101)])
@@ -408,7 +409,9 @@ def main():
     with Sandbox() as box:
         web=CleanerWeb(ready_service(box),generation='monolith')
         owner=Principal('owner',True,True,True)
-        with patch.object(CleanerWbSource,'from_env',side_effect=RuntimeError('synthetic catalog outage')) as source:
+        with patch('packages.application.search_cluster_cleaner_web.time') as web_clock, \
+             patch.object(CleanerWbSource,'from_env',side_effect=RuntimeError('synthetic catalog outage')) as source:
+            web_clock.monotonic.return_value = 30.0
             assert web.batch_eligibility(owner)['loading']
             for _ in range(100):
                 result=web.batch_eligibility(owner)

@@ -248,7 +248,7 @@ class CleanerWriter:
                 raise CleanerError('candidate_changed','Кандидат изменён',409)
             if s['revision']!=versions['settings_revision'] or versions['rules_digest']!=app.rules_digest:raise CleanerError('settings_changed','Настройки изменились',409)
             if c.execute('SELECT 1 FROM cleaner_target_holds WHERE account=? AND target=?',(app.key,row['target'])).fetchone():raise CleanerError('target_hold','Цель приостановлена',409)
-            if not fresh.complete or fresh.target.unsupported_reason or asdict(fresh.target)!=versions['target'] or list(membership)!=versions['membership'] or sorted(fresh.minus)!=before:
+            if not fresh.complete or fresh.target.unsupported_reason or fresh.target!=Target(**versions['target']) or list(membership)!=versions['membership'] or sorted(fresh.minus)!=before:
                 raise CleanerError('preflight_drift','Свежая цель изменилась',409)
             if versions.get('initial_empty_evidence')!=fresh.initial_empty_evidence:
                 raise CleanerError('initial_empty_preflight_drift','Начальный допуск изменился',409)
