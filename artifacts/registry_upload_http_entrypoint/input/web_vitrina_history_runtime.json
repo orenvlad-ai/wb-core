@@ -2,10 +2,10 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:06d4f163e0dbb5c81a39bfae078ace009c30415008929f6979a02ff8cf4e1383",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:ccfe3ec4bb046e3567e95e0246f72ccd891d4f945da25c92114e278fa61cb89c",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "eeb1459cccea4237263a13a3489d8ec5b9060833409bca00ac1cba227a156944",
-    "packages/application/sheet_vitrina_v1_web_vitrina.py": "78b845fc626698b5cbb58197fcbefc9ca02a36e17281c9821c79ce33b6931e48",
+    "packages/application/sheet_vitrina_v1_web_vitrina.py": "a79fe6a0cad5a717e1a770ce7307d9ff28eaaf6fbe5593b4af1595e831972ace",
     "packages/application/sheet_vitrina_v1_inventory_planning.py": "379b513e50bc13c4c4bc616e9c17a6b7d37ec5253bc08c303964fcc6d5ec1701",
     "packages/application/management_inventory_history.py": "8fd19d91d31f8682da44cf7c87f38a5faf22d1c5430b7a81fb946ec01bd6cbd2",
     "packages/application/inventory_planning_read_model.py": "ac20c696878d0b726be074f873f7084463cef3352761f92e553789b44b9619ca",
@@ -63,7 +63,8 @@
     "packages/application/stock_catalog_scope.py": "b42a63f3749cac3c1a23052baa98af1c3a7e85c25df21b7a302a80f3d3ff85f1",
     "packages/application/wb_buyer_authenticated_observations.py": "767c2fc67b5bd8f15c617d75b8a5f87b89198e20ecb01a41f66c019927431690",
     "packages/application/sheet_vitrina_v1_authenticated_buyer.py": "7f202e3ead5217e617da442633d23b301e35ce4b0cbc72a340a0f746550f3508",
-    "packages/application/wb_buyer_projection_history.py": "e7ea511e232cb20f323743d75412be004ad754ccef3c8d22734397629f759cb4"
+    "packages/application/wb_buyer_projection_history.py": "e7ea511e232cb20f323743d75412be004ad754ccef3c8d22734397629f759cb4",
+    "packages/application/vitrina_fbo_intake_cost.py": "43892417201e996cfdf3cc9e5f8a3a919e7bbdb49a9cd183d75f3bf6da2a2dbd"
   },
   "group_migration_root": "/mnt/wb-core-extra100/web-vitrina-history-groups-candidate",
   "repair_code_hashes": {

@@ -96,6 +96,7 @@ STATUS_LABELS_RU = {
 
 OFFICIAL_STATUS_IDS = (1, 2, 3, 4, 5, 6)
 PLANNED_STATUS_ID = 2
+UNFILTERED_COMPLETE_LIST = "Unfiltered WB supply list, active and historical slices complete"
 ACTIVE_RECONCILE_STATUS_IDS = (1, 2, 3, 4)
 ACTIVE_SUPPLY_BACKED_STATUS_IDS = (2, 3, 4)
 HISTORICAL_STATUS_IDS = (5, 6)
@@ -598,6 +599,10 @@ class WbSuppliesBlock:
             may_have_more=list_result.raw_count >= list_result.limit,
             logs=[
                 _run_log(completed_at, "latest-window sync completed"),
+                *([_run_log(completed_at, UNFILTERED_COMPLETE_LIST)] if (
+                    not request["dates"] and not request["status_ids"] and active_reconciliation_complete
+                    and not partial_status_slices and list_result.raw_count < list_result.limit
+                ) else []),
                 *[
                     _run_log(completed_at, f"deleted active supply {cache_key} absent from WB active status slice")
                     for cache_key in deleted_active_keys[:50]

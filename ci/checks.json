@@ -1693,6 +1693,8 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/vitrina_fbo_intake_cost.py",
+        "apps/vitrina_fbo_intake_cost_smoke.py",
         "packages/application/wb_buyer_authenticated_observations.py",
         "packages/application/sheet_vitrina_v1_authenticated_buyer.py",
         "packages/application/wb_buyer_projection_history.py",
@@ -1763,6 +1765,7 @@
       ],
       "commands": [
         ["python3", "apps/web_vitrina_dated_source_quality_smoke.py"],
+        ["python3", "apps/vitrina_fbo_intake_cost_smoke.py"],
         ["python3", "apps/web_vitrina_history_activation_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
