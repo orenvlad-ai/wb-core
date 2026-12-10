@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import shutil
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from apps import seller_portal_feedbacks_complaints_scout as scout
 from apps.seller_portal_feedbacks_complaints_scout import (
     DEFAULT_WB_BOT_PYTHON,
     LOCAL_OUTPUT_ROOT,
@@ -29,10 +33,94 @@ def main() -> None:
     _assert_row_menu_parser()
     _assert_category_parser()
     _assert_my_complaints_parser()
+    _assert_async_status_navigation()
+    _assert_complaint_tab_readiness()
+    if "--browser" in sys.argv:
+        _assert_complaint_table_dom()
     _assert_matching_scores()
     _assert_no_submit_guard()
     _assert_session_missing_blocker()
     print("seller_portal_feedbacks_complaints_scout_smoke: OK")
+
+
+def _assert_async_status_navigation() -> None:
+    config = SimpleNamespace(start_url="https://fixture.invalid", timeout_ms=20000)
+    for key, label, outcomes, expected, clicks in (
+        ("pending", "Ждут ответа", ["ready"], True, []),
+        ("answered", "Есть ответ", ["timeout", "ready"], True, ["Мои жалобы", "Есть ответ"]),
+        ("pending", "Ждут ответа", ["timeout", "timeout"], False, ["Мои жалобы", "Ждут ответа"]),
+        ("answered", "Есть ответ", ["login"], False, []),
+    ):
+        page = Mock()
+        path = "/feedbacks/complaints-tab/" + ("not-answered" if key == "pending" else "answered")
+        page.url = config.start_url + path
+        results = iter(outcomes)
+
+        def wait(page_arg, url, selected, timeout_ms):
+            assert url == page.url and selected == label and timeout_ms == config.timeout_ms
+            return next(results)
+
+        with (patch.object(scout, "_wait_for_complaints_status_tab", side_effect=wait) as ready,
+              patch.object(scout, "_looks_like_login", return_value=False),
+              patch.object(scout, "_click_tab_like", return_value=True) as click,
+              patch.object(scout, "_wait_settle")):
+            result = scout.open_my_complaints_status_tab(page, config, key, label)
+        assert result["ok"] is expected and ready.call_count == len(outcomes)
+        assert [args.args[-1] for args in click.call_args_list] == clicks
+
+
+def _assert_complaint_tab_readiness() -> None:
+    url = "https://fixture.invalid/feedbacks/complaints-tab/not-answered"
+    headers = "Мои жалобы Ждут ответа Есть ответ Товар Причина Описание"
+    page = Mock()
+    for path, body, observations, expected in (
+        (url, headers + "\nЗагрузка…", [[], [{"review_date": "09.12.2026"}]], "ready"),
+        (url, headers + "\nЗагрузка…", [[]], ""),
+        (url, headers + "\nНет жалоб", [], "ready"),
+        (url, headers + "\nУ вас пока нет жалоб\nЗагрузка…", [[]], ""),
+        (url, "Войти по телефону", [], "login"),
+        (url.replace("not-answered", "answered"), headers, [], ""),
+    ):
+        page.url = path
+        page.locator.return_value.inner_text.return_value = body
+        clock = [0.0]
+        page.wait_for_timeout.side_effect = lambda ms: clock.__setitem__(0, clock[0] + ms / 1000)
+        seen = list(observations)
+        def rows(*args, **kwargs):
+            return seen.pop(0) if seen else []
+        with (patch.object(scout.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(scout, "extract_visible_complaint_rows", side_effect=rows)):
+            assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 400) == expected
+        assert not seen
+
+
+def _assert_complaint_table_dom() -> None:
+    url = "https://fixture.invalid/feedbacks/complaints-tab/not-answered"
+    html = """<main>Мои жалобы Ждут ответа Есть ответ
+      <div role="status">Загрузка…</div>
+      <table style="width:100%"><thead><tr style="height:45px"><th>Товар</th><th>Причина</th>
+        <th>Описание</th><th>Статус</th><th>Отзыв</th></tr></thead><tbody></tbody></table></main>"""
+    with scout.sync_playwright() as playwright:
+        chrome = shutil.which("google-chrome") or playwright.chromium.executable_path
+        browser = playwright.chromium.launch(executable_path=chrome)
+        try:
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            page.goto(url)
+            assert scout.extract_visible_complaint_rows(page, max_rows=20) == []
+            assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 150) == ""
+            page.evaluate("""() => { setTimeout(() => {
+                document.querySelector('[role=status]').remove();
+                document.querySelector('tbody').innerHTML = '<tr style="height:50px"><td>Защитное стекло</td>' +
+                    '<td>Причина Спам-реклама</td><td>Описание Отзыв от 09.12.2026</td></tr>';
+            }, 250); }""")
+            assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 1500) == "ready"
+            assert len(scout.extract_visible_complaint_rows(page, max_rows=20)) == 1
+            page.locator("tbody").evaluate("el => el.replaceChildren()")
+            page.locator("main").evaluate("el => el.insertAdjacentHTML('beforeend','<div role=status>Нет жалоб</div>')")
+            assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 500) == "ready"
+        finally:
+            browser.close()
 
 
 def _assert_feedback_parser() -> None:
