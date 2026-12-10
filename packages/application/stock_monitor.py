@@ -7,6 +7,7 @@ atomic files in this module's cache directory.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -25,6 +26,7 @@ from packages.business_time import current_business_date_iso
 from packages.application.fbs_demand_history import load_daily_fbs_demand, estimate_fbs_demand
 from packages.application.official_fbs_stock_read import current_official_fbs_facilities
 from packages.application.stock_catalog_scope import read_stock_catalog_scope
+from packages.application.stock_monitor_wb import read_wb_arrivals
 from packages.application.inventory_planning_read_model import (
     _active_wb_snapshot, _wb_items, FUNCTIONAL_ACTIVE_TABLE, WB_SNAPSHOTS_TABLE,
 )
@@ -429,6 +431,11 @@ class StockMonitorService:
                     delivery_days, settings_source = int(value), 'last_fbs_fulfillment_order_settings'
             inbounds, warnings = read_expected_shipments(conn, today=today,
                 moscow_facility_id=moscow, delivery_days=delivery_days)
+            wb_arrivals, wb_warnings = read_wb_arrivals(conn, set(nm_ids))
+            warnings.extend(wb_warnings)
+            facility_names = {f['facility_id']: f['name'] for f in facilities}
+            for event in inbounds:
+                event['warehouse'] = facility_names.get(event['target_facility_id'], '')
         history = load_daily_fbs_demand(self.observer_db_path, report_date=today,
             nm_ids=nm_ids, warehouse_facility_map=warehouse_map)
         rows = []
@@ -465,13 +472,13 @@ class StockMonitorService:
                 not any(w['current_stock'] is not None for r in rows for w in r['warehouses']) or
                 not any(r['avg_daily_sales'] is not None or any(w['avg_daily_sales'] is not None for w in r['warehouses']) for r in rows)):
             raise ValueError('Источники остатков или спроса недоступны; предыдущий снимок мониторинга сохранён.')
-        material = {'rows': rows, 'inbounds': inbounds, 'catalog_scope': scope['scope_digest'],
+        material = {'rows': rows, 'inbounds': inbounds, 'wb_arrivals': wb_arrivals, 'catalog_scope': scope['scope_digest'],
                     'observer': history.coverage, 'delivery_days': delivery_days}
         fingerprint = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         return {'schema_version': SCHEMA_VERSION, 'contract_name': 'stock_monitor',
             'contract_version': SCHEMA_VERSION, 'status': 'ready' if all(r['current_stock'] is not None and r['avg_daily_sales'] is not None for r in rows) else 'partial',
             'generated_at': now.isoformat(), 'report_date': today.isoformat(), 'period_days': period_days,
-            'rows': rows, 'inbounds': inbounds, 'warnings': warnings,
+            'rows': rows, 'inbounds': inbounds, 'wb_arrivals': wb_arrivals, 'warnings': warnings,
             'source_fingerprint': fingerprint, 'catalog_version': scope['catalog_version'],
             'catalog_purpose': 'stock',
             'delivery_days': delivery_days, 'delivery_settings_source': settings_source,
@@ -517,9 +524,17 @@ class StockMonitorService:
         inbounds = [event for event in base['inbounds'] if event['arrival_date'] >= today.isoformat()]
         if len(inbounds) != len(base['inbounds']):
             warnings.append('Просроченные неподтверждённые поступления исключены из прогноза.')
+        wb_by_sku = defaultdict(dict)
+        for event in base.pop('wb_arrivals', ()):  # Snapshots predating WB markers remain readable.
+            # Keep an open overdue appointment visible today with its ORIGINAL
+            # date in the card. It is never an input to the quantity forecast.
+            day = max(event['planned_date'], common['report_date'])
+            if common['dates'][0] <= day <= common['dates'][-1]:
+                wb_by_sku[event['nm_id']].setdefault(day, []).append(event)
         rows = []
         for saved in base['rows']:
             row = dict(saved)
+            wb_days = wb_by_sku.get(row['nm_id'])
             children = []
             for stored in saved['warehouses']:
                 child = dict(stored)
@@ -530,7 +545,8 @@ class StockMonitorService:
                 elif _source_age(child['stock_source'], now) > 9 * 3600:
                     child['warnings'].append('Снимок старше 9 часов; количество с даты снимка не корректировалось.')
                 child_events = [event for event in inbounds if event['nm_id'] == row['nm_id'] and event['target_facility_id'] == child['facility_id']]
-                children.append(_project_row(child, today=today, horizon_days=visible_days, date_offset=date_offset, inbounds=child_events))
+                children.append(_project_row(child, today=today, horizon_days=visible_days, date_offset=date_offset,
+                    inbounds=child_events, wb_days=wb_days if child['facility_id'] == 'wb' else None))
             row['warehouses'] = children
             values = [child['current_stock'] for child in children]
             row['current_stock'] = sum(values) if all(v is not None for v in values) else None
@@ -539,7 +555,8 @@ class StockMonitorService:
             if row['current_stock'] is None:
                 row['warnings'] = [*row['warnings'], 'Общий прогноз недоступен: остатки одного из складов не подтверждены.']
             row_events = [event for event in inbounds if event['nm_id'] == row['nm_id']]
-            rows.append(_project_row(row, today=today, horizon_days=visible_days, date_offset=date_offset, inbounds=row_events))
+            rows.append(_project_row(row, today=today, horizon_days=visible_days, date_offset=date_offset,
+                inbounds=row_events, wb_days=wb_days))
         rows.sort(key=lambda r: (r['forecast_state'] == 'ready', r['deficit_date'] or '9999-12-31', r['name'].casefold()))
         return {**base, **common, 'rows': rows, 'warnings': list(dict.fromkeys(warnings)),
             'status': 'ready' if all(r['forecast_state'] == 'ready' for r in rows) else 'partial',
@@ -582,11 +599,16 @@ def _source_admitted(source, now):
     return -300 <= age <= STOCK_MAX_AGE_SECONDS
 
 
-def _project_row(row, *, today, horizon_days, inbounds, date_offset=0):
+def _project_row(row, *, today, horizon_days, inbounds, date_offset=0, wb_days=None):
     quantity, demand = row['current_stock'], row['avg_daily_sales']
     deficit = first_deficit_date(today=today, quantity=quantity, daily_demand=demand, inbounds=inbounds)
+    cells = forecast_cells(today=today, horizon_days=horizon_days, quantity=quantity,
+        daily_demand=demand, inbounds=inbounds, date_offset=date_offset)
+    if wb_days:
+        for cell in cells:
+            if cell['date'] in wb_days:
+                cell['wb_arrivals'] = wb_days[cell['date']]
     return {**row, 'forecast_state': 'ready' if quantity is not None and demand is not None else 'unavailable',
         'warnings': list(dict.fromkeys(row['warnings'])), 'deficit_date': deficit,
         'deficit_days': (date.fromisoformat(deficit) - today).days if deficit else None,
-        'cells': forecast_cells(today=today, horizon_days=horizon_days, quantity=quantity,
-            daily_demand=demand, inbounds=inbounds, date_offset=date_offset)}
+        'cells': cells}

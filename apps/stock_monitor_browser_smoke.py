@@ -37,6 +37,22 @@ def fixture(period=14, horizon=60, date_offset=0):
                                                "warning": "Снимок 2 дня назад"},
                               "demand_quality": {"qualified_days": 5, "requested_days": period,
                                                  "first_date": "2026-09-01", "last_date": "2026-10-07"}}]
+        if nm == 3:
+            # The WB marker coexists with a factory arrival on the aggregate row.
+            row["cells"] = [dict(cell) for cell in row["cells"]]
+            for cell in row["cells"]:
+                if cell["inbounds"]:
+                    cell["wb_arrivals"] = [{
+                        "supply_id": "103", "status_id": 4, "status_label": "Идёт приёмка",
+                        "warehouse": "Склад <Юг>", "planned_date": cell["date"],
+                        "planned_quantity": 1000, "accepted_quantity": 999, "remaining_quantity": 1},
+                        {"supply_id": "104", "status_id": 3, "status_label": "Отгрузка разрешена",
+                         "warehouse": "Склад Восток", "planned_date": cell["date"],
+                         "planned_quantity": 25, "accepted_quantity": 0, "remaining_quantity": 25}]
+                elif cell['date'] == '2026-10-09':
+                    cell['wb_arrivals'] = [{'supply_id':'105','status_id':4,'status_label':'Идёт приёмка',
+                        'planned_date':cell['date'],'planned_quantity':100,'accepted_quantity':99,
+                        'remaining_quantity':None,'acceptance_note':'По карточке WB принято 119 шт., по строкам — 118 шт.'}]
         rows.append(row)
     for row in rows:
         nm = row["nm_id"]
@@ -228,6 +244,34 @@ def shell_checks():
             assert first_cell.evaluate("el=>el.getBoundingClientRect().height") <= 30
             assert first_cell.locator('.sm-number').evaluate("el=>el.getBoundingClientRect().height") <= 15
             assert first_cell.evaluate("el=>Math.abs(el.closest('td').getBoundingClientRect().width-38)<1")
+            marked = page.locator('[data-sm-row="3"][data-sm-cell="2"]')
+            page.locator('[data-sm-row="3"][data-sm-cell="1"]').click()
+            assert page.locator('[data-sm-detail] .sm-arrival-amount b').inner_text() == 'Уточняется'
+            assert 'по строкам — 118' in page.locator('[data-sm-detail]').inner_text()
+            assert marked.locator('.sm-arrival-marker').all_text_contents() == ['Ф','WB']
+            assert marked.locator('.is-wb.is-moving').count() == 1
+            assert marked.locator('.sm-arrival-marker').first.evaluate("el=>el.getBoundingClientRect().height") == 15
+            assert page.locator('[data-stock-monitor]').evaluate("el=>getComputedStyle(el).getPropertyValue('--panel-bg').trim()") == '#17191f'
+            width_handle = page.locator('[data-sm-resize="day"]').first
+            width_handle.press("Home")
+            assert width_handle.get_attribute("aria-valuenow") == '30'
+            for mode in ('numbers','bars','both'):
+                page.locator('[name="display"]').select_option(mode)
+                assert marked.evaluate("""cell => {
+                    const [f,w] = Array.from(cell.querySelectorAll('.sm-arrival-marker'), m=>m.getBoundingClientRect());
+                    const n = cell.querySelector('.sm-number').getBoundingClientRect(), b = cell.getBoundingClientRect();
+                    return f.left >= b.left && w.right <= b.right && Math.max(f.bottom,w.bottom) <= n.top+0.5 &&
+                        (f.right <= w.left+0.5 || f.bottom <= w.top+0.5);
+                }"""), mode
+            marked.focus()
+            marked.press('Enter')
+            card = page.locator('[data-sm-detail]')
+            assert card.locator('.sm-arrival-item').count() == 3
+            assert 'Склад <Юг>' in card.inner_text() and 'Поставка <A>' in card.inner_text()
+            assert [x.replace('\xa0',' ') for x in card.locator('.sm-arrival-amount b').all_text_contents()] == ['200 шт.','1 шт.','25 шт.']
+            assert marked.get_attribute('aria-pressed') == 'true'
+            for _ in range(2):
+                width_handle.press("ArrowRight")
             page.locator('[data-sm-expand="3"]').click()
             market_keys = ["seller_price", "buyer_wallet_price", "promo_participation", "cpm_bid", "cpc_bid"]
             assert all(page.locator(f'[data-sm-sort="{key}"]').count() == 0 for key in market_keys)
