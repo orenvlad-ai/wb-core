@@ -84,6 +84,23 @@ class RecoveryTest(unittest.TestCase):
         self.inventory([])
         self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="recovery")["admitted"], 0)
         self.assertEqual(self.repo.get_feedback("absent-local")["ai_jobs"], [])
+    def test_resumed_last_slot_and_wait_counters_use_first_observation(self):
+        self.enable()
+        self.repo.update_settings(max_materialized_processing_jobs=1, actor_id="admin")
+        self.terminal("blocked", "CONTENT_VALIDATION_FAILED")
+        self.clock.advance(60)
+        self.insert("waiting")
+        self.clock.advance(3600)
+        recent = feedback("recent")
+        recent["productValuation"] = 1
+        self.repo.upsert_feedback(recent, source_stream="unanswered", run_kind="steady")
+        self.inventory(["recent", "blocked", "waiting"])
+        self.repo.recover_unanswered_inventory(actor_id="worker")
+        live = self.repo.unanswered_inventory_status()
+        self.assertEqual((live["regular"], live["overdue"], live["blocked"]), (1, 1, 1))
+        self.assertEqual((live["oldest_wait_seconds"], live["oldest_active_seconds"]), (3660, 3600))
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["feedback_id"], "waiting")
+
     def test_stale_inventory_does_not_authorize_recovery(self):
         self.insert("old")
         self.enable()

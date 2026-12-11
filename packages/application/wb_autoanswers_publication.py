@@ -102,10 +102,10 @@ class AutoanswersPublicationWorker:
                     key,
                     error_code=f"wb_readback_http_{exc.status_code}",
                     retry_after_seconds=max(300, exc.retry_after_seconds or 0),
-                    worker_id=self.worker_id,
+                    worker_id=self.worker_id, lease_until=claimed["lease_until"],
                 )
             stored = self.repository.record_publication_readback(
-                key, answer_text=None, worker_id=self.worker_id,
+                key, answer_text=None, worker_id=self.worker_id, lease_until=claimed["lease_until"],
                 failure_code=f"wb_readback_http_{exc.status_code}",
             )
             return {"publication_key": key, "state": stored["state"], "write_attempted": False}
@@ -114,7 +114,7 @@ class AutoanswersPublicationWorker:
                 key,
                 error_code="wb_readback_transport",
                 retry_after_seconds=300,
-                worker_id=self.worker_id,
+                worker_id=self.worker_id, lease_until=claimed["lease_until"],
             )
         failure = None
         if detail and str(detail.get("id") or "") != str(claimed["feedback_id"]):
@@ -125,6 +125,6 @@ class AutoanswersPublicationWorker:
             key,
             answer_text=None if failure else _readback_answer(detail),
             failure_code=failure,
-            worker_id=self.worker_id,
+            worker_id=self.worker_id, lease_until=claimed["lease_until"],
         )
         return {"publication_key": key, "state": stored["state"], "write_attempted": False}

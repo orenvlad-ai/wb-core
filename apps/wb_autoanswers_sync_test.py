@@ -67,6 +67,15 @@ class SyncTest(unittest.TestCase):
         detail = self.repo.get_feedback("history")
         self.assertEqual(detail["ai_jobs"], [])
 
+    def test_steady_page_sorts_before_allocating_last_slot(self) -> None:
+        self.repo.update_settings(master_enabled=True, mode="auto_all", max_materialized_processing_jobs=1, actor_id="admin")
+        newest = {**feedback("recent"), "createdDate": "2026-07-20T11:59:00Z"}
+        self.source.pages = [[newest, feedback("earlier")]]
+        result = self.service.steady_sync_tick(is_answered=False)
+        self.assertEqual(result["enqueued"], 1)
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["feedback_id"], "earlier")
+        self.assertEqual(self.repo.get_feedback("recent")["ai_jobs"], [])
+
     def test_steady_sync_persists_then_enqueues_exactly_once(self) -> None:
         self.repo.update_settings(master_enabled=True, actor_id="admin")
         self.source.pages = [[feedback("new")], [feedback("new")]]

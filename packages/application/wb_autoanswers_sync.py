@@ -14,6 +14,7 @@ from packages.adapters.wb_autoanswers import (
 from packages.application.wb_autoanswers_runtime import (
     AutoanswersRepository,
     AutoanswersRuntimeError,
+    automatic_admission_order,
     iso_utc,
     parse_timestamp,
 )
@@ -203,7 +204,7 @@ class WbFeedbackSyncService:
                 skip=int(cursor.get("skip") or 0),
             )
             upserted = 0
-            enqueued = 0
+            pending = {}
             for row in page.rows:
                 if not _inside_history_window(row):
                     continue
@@ -214,7 +215,14 @@ class WbFeedbackSyncService:
                     sync_run_id=run_id,
                 )
                 upserted += int(outcome["is_new"] or outcome["content_changed"] or outcome["observation_changed"])
-                enqueued += self._enqueue_if_possible(outcome, "steady_sync", "wb-feedback-sync")
+                pending[outcome["feedback_id"]] = outcome
+            # WB returns newest first. Settle the page before assigning the
+            # final available slot, including when there is no active sweep.
+            eligible = (item for item in pending.values() if item["auto_enqueue"])
+            enqueued = sum(
+                self._enqueue_if_possible(item, "steady_sync", "wb-feedback-sync")
+                for item in sorted(eligible, key=lambda item: automatic_admission_order(item, now))
+            )
             completed_window = not page.has_more
             if completed_window:
                 next_cursor: dict[str, Any] = {}
