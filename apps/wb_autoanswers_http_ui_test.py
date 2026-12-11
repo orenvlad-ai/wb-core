@@ -310,12 +310,12 @@ class HttpUiTest(unittest.TestCase):
         self.assertIn("data-autoanswers-content-progress-bars", html)
         self.assertIn("Отзывы с содержанием", html)
         self.assertIn(
-            "Живая очередь соблюдает буквальный порядок: отзывы с содержанием 1★ → 2★ → 3★ → 4★ → 5★ → пустые.",
+            "При равной оценке сначала отвечаем на старые отзывы. Через час ожидания в WebCore отзыв получает приоритет перед новыми.",
             html,
         )
         self.assertIn("Начальный состав", html)
         self.assertIn("Добавлено после старта", html)
-        self.assertIn('" · приоритет " +', html)
+        self.assertIn('" · первая группа по оценке " +', html)
         self.assertIn("data-autoanswers-stop-reason", html)
         self.assertIn("Без ответа Wildberries", html)
         self.assertIn('data-autoanswers-filter="system_answer"', html)

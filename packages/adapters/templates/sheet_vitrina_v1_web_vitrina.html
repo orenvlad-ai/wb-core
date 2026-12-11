@@ -695,6 +695,11 @@
     .autoanswers-live-backlog[data-backlog-tone="success"] { border-color:var(--success-text); background:var(--success-bg); color:var(--success-text); }
     .autoanswers-live-backlog[data-backlog-tone="warning"] { border-color:var(--warning-text); background:var(--warning-bg); color:var(--warning-text); }
     .autoanswers-live-backlog[data-backlog-tone="error"] { border-color:var(--error-text); background:var(--error-bg); color:var(--error-text); }
+    [data-autoanswers-escalations], [data-autoanswers-case] {
+      padding:12px; border-radius:8px; background:var(--warning-bg); color:var(--warning-text);
+      overflow-wrap:anywhere; line-height:1.5;
+    }
+    [data-autoanswers-escalations] .button { max-width:100%; height:auto; white-space:normal; margin:4px 4px 0 0; }
     .autoanswers-queue-dashboard { margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:12px; background:var(--panel-subtle); }
     .autoanswers-queue-grid { display:grid; grid-template-columns:repeat(6,minmax(110px,1fr)); gap:8px; }
     .autoanswers-queue-metric { min-width:0; padding:8px; border-radius:8px; background:var(--control-bg); }
@@ -6551,7 +6556,8 @@
 	              <p class="feedbacks-source-helper"><span data-autoanswers-budget-updated>Расходы ещё не обновлялись</span> · Точный остаток доступен в кабинете OpenAI · <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer">Баланс и пополнение OpenAI</a></p>
 	              <p class="autoanswers-progress" data-autoanswers-progress></p>
 	              <p class="autoanswers-live-backlog" data-autoanswers-live-backlog data-backlog-tone="unknown">Текущая очередь Wildberries ещё не сверена.</p>
-	              <section class="autoanswers-queue-dashboard" aria-label="Обработка отзывов"><strong>Обработка отзывов</strong><p class="feedbacks-source-helper" data-autoanswers-queue-context></p><div class="autoanswers-queue-grid" data-autoanswers-queue-metrics></div><section class="autoanswers-progress-card" data-autoanswers-progress-card="all"><h4>Все отзывы</h4><div data-autoanswers-progress-bars data-autoanswers-all-progress-bars></div></section><section class="autoanswers-progress-card is-content" data-autoanswers-progress-card="content-bearing"><h4>Отзывы с содержанием</h4><div data-autoanswers-content-progress-bars></div><p class="autoanswers-rating-barrier-note">Живая очередь соблюдает буквальный порядок: отзывы с содержанием 1★ → 2★ → 3★ → 4★ → 5★ → пустые. Новый более приоритетный отзыв будет выбран на следующем безопасном claim.</p></section><p class="autoanswers-stop-reason"><span data-autoanswers-stop-reason></span><button class="button secondary" type="button" data-autoanswers-increase-limit hidden>Увеличить лимит</button></p></section>
+              <section class="autoanswers-warning" data-autoanswers-escalations hidden aria-label="Проверка публикаций"></section>
+	              <section class="autoanswers-queue-dashboard" aria-label="Обработка отзывов"><strong>Обработка отзывов</strong><p class="feedbacks-source-helper" data-autoanswers-queue-context></p><div class="autoanswers-queue-grid" data-autoanswers-queue-metrics></div><section class="autoanswers-progress-card" data-autoanswers-progress-card="all"><h4>Все отзывы</h4><div data-autoanswers-progress-bars data-autoanswers-all-progress-bars></div></section><section class="autoanswers-progress-card is-content" data-autoanswers-progress-card="content-bearing"><h4>Отзывы с содержанием</h4><div data-autoanswers-content-progress-bars></div><p class="autoanswers-rating-barrier-note">Для новых отзывов сначала обрабатываем оценки от 1★ до 5★ с содержанием, затем пустые. При равной оценке сначала отвечаем на старые отзывы. Через час ожидания в WebCore отзыв получает приоритет перед новыми.</p></section><p class="autoanswers-stop-reason"><span data-autoanswers-stop-reason></span><button class="button secondary" type="button" data-autoanswers-increase-limit hidden>Увеличить лимит</button></p></section>
 	            </section>
 
 	            <section class="autoanswers-filters">
@@ -19195,6 +19201,37 @@
       }
     }
 
+    function autoanswersWait(seconds) {
+      if (!Number.isFinite(seconds) || seconds < 0) return "нет данных";
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 1) return "меньше минуты";
+      if (minutes < 60) return minutes + " мин";
+      const hours = Math.floor(minutes / 60);
+      return hours < 24 ? hours + " ч " + (minutes % 60) + " мин" : Math.floor(hours / 24) + " дн. " + (hours % 24) + " ч";
+    }
+
+    function renderUnconfirmedPublications(cases) {
+      const box = document.querySelector("[data-autoanswers-escalations]");
+      if (!box) return;
+      box.replaceChildren();
+      box.hidden = !Array.isArray(cases) || !cases.length;
+      if (box.hidden) return;
+      const heading = document.createElement("strong");
+      heading.textContent = "Без подтверждения WB от суток · " + cases.length;
+      box.append(heading);
+      const note = document.createElement("p");
+      note.textContent = "По журналу отправок нужна проверка в кабинете WB. Повторная отправка заблокирована.";
+      box.append(note);
+      cases.forEach(item => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "button secondary";
+        button.dataset.autoanswersOpen = item.feedback_id;
+        button.textContent = "Разобрать · " + (item.supplier_article || item.feedback_id) + " · " + autoanswersWait(item.age_seconds);
+        box.append(button);
+      });
+    }
+
     function renderAutoanswersServer() {
       const server = state.feedbacks.server;
       const settings = server.settings || {};
@@ -19280,6 +19317,7 @@
       }
       const reconciliation = server.reconciliation || {};
       const queue = server.runtime && server.runtime.progress ? server.runtime.progress : {};
+      renderUnconfirmedPublications((queue.live_backlog || {}).unconfirmed_publications);
       const liveBacklogNode = document.querySelector("[data-autoanswers-live-backlog]");
       if (liveBacklogNode) {
         const live = queue.live_backlog || {};
@@ -19297,6 +19335,14 @@
           : live.verified === true && live.fresh !== true
             ? "Текущая очередь Wildberries: данные сверки устарели, нужна новая сверка. Последняя сверка " + (live.completed_at || "—") + "."
             : "Текущее число отзывов без ответа в Wildberries ещё не подтверждено. Исторический прогресс не подтверждает отсутствие новых отзывов.";
+        if (currentKnown && Number.isInteger(live.regular)) {
+          liveBacklogNode.textContent = "Текущая очередь Wildberries · без ответа " + live.unresolved +
+            " · в очереди до часа " + live.regular + " · ждут от часа " + live.overdue + " · требуют разбора " + live.blocked;
+          if (live.unresolved) liveBacklogNode.textContent += " · самое долгое ожидание в WebCore " + autoanswersWait(live.oldest_wait_seconds);
+          if (live.blocked && live.oldest_active_seconds != null) liveBacklogNode.textContent += " · в рабочей очереди до " + autoanswersWait(live.oldest_active_seconds);
+          liveBacklogNode.textContent += " · с содержанием " + live.content_bearing + " · пустые " + live.rating_only +
+            " · технические ошибки " + live.technical_error + " · сверка " + (live.completed_at || "—");
+        }
         if ((queue.provider_pause || {}).active) liveBacklogNode.textContent += " · Вызовы AI приостановлены до " + queue.provider_pause.until;
       }
       const rolling = queue.rolling_admission || {};
@@ -19341,7 +19387,7 @@
           const counts = admissionRatings[kind] || {};
           return (admissionKindLabels[kind] || kind) + " " + Object.keys(counts).sort().map(function(rating) { return rating + "★:" + Number(counts[rating] || 0); }).join(",");
         }).join(" · ");
-        autoanswersQueueContextNode.textContent = "Режим: " + (modeLabels[queue.effective_mode] || queue.effective_mode || "—") + " · начальный состав " + Number(rolling.initial_membership || 0) + " · добавлено +" + Number(rolling.admitted_since_start || 0) + (ratingSummary ? (" (" + ratingSummary + ")") : "") + " · сейчас " + Number(rolling.current_total || 0) + " · приоритет " + (priorityLabels[String(rolling.current_priority_bucket || "")] || "нет ожидающих действий") + " · очередь обновлена " + (rolling.last_refresh_at || "—") + " · период с " + (scope.from || "—") + (scope.to ? (" по " + scope.to) : "") + " (" + scopeEvidence + ") · запуск " + (queue.transition_run_id || "не запущен") + " · " + timestamps;
+        autoanswersQueueContextNode.textContent = "Режим: " + (modeLabels[queue.effective_mode] || queue.effective_mode || "—") + " · начальный состав " + Number(rolling.initial_membership || 0) + " · добавлено +" + Number(rolling.admitted_since_start || 0) + (ratingSummary ? (" (" + ratingSummary + ")") : "") + " · сейчас " + Number(rolling.current_total || 0) + " · первая группа по оценке " + (priorityLabels[String(rolling.current_priority_bucket || "")] || "нет ожидающих действий") + " · очередь обновлена " + (rolling.last_refresh_at || "—") + " · период с " + (scope.from || "—") + (scope.to ? (" по " + scope.to) : "") + " (" + scopeEvidence + ") · запуск " + (queue.transition_run_id || "не запущен") + " · " + timestamps;
       }
       if (autoanswersProgressBarsNode) {
         const statusLabels = {paused_manual:"Приостановлено вручную",content_readback:"Проверяем публикацию содержательного отзыва",content_processing:"Обрабатывается отзыв с содержанием",content_waiting:"Ожидают отзывы с содержанием",rating_only_waiting:"Ожидают пустые отзывы",complete:"Завершено"};
@@ -19449,6 +19495,7 @@
         media_uncertain: "Не удалось проверить вложение",
         fallback_used: "Основной ответ не прошёл проверку",
         owner_policy_unsafe_public_reply: "Формулировка заблокирована правилами ответа",
+        publication_already_started: "По этому отзыву уже была отправка. Проводится проверка",
         readback_answer_missing: "WB пока не подтвердил отправку. Повторяем сверку",
         wb_readback_identity_mismatch: "WB вернул другой отзыв",
         frames_extracted: "Видео подготовлено",
@@ -19527,6 +19574,19 @@
       let actions = "";
       if (answerText) {
         actions = '<p class="autoanswers-warning">В Wildberries уже есть ответ. Новая публикация заблокирована.</p>';
+      } else if (row.unconfirmed_publication) {
+        const incident = row.unconfirmed_publication;
+        const original = publications.find(item => item.publication_key === incident.publication_key);
+        const result = incident.http_status == null ? "ответ сервера не получен" : "HTTP " + incident.http_status;
+        const verifiedEmpty = incident.last_error_code === "readback_answer_missing";
+        actions = '<div class="autoanswers-warning" data-autoanswers-case><strong>Проверьте публикацию в кабинете WB</strong>' +
+          '<p>Отзыв ' + escapeHtml(row.id) + ' · начало отправки ' + escapeHtml(incident.write_started_at) +
+          ' · ' + escapeHtml(result) + ' · попыток ' + Number(incident.attempts) + '.</p>' +
+          '<p>Исходный ответ к версии ' + Number(incident.content_version) + '</p><blockquote>' +
+          escapeHtml(original && original.exact_reply || "Текст недоступен") + '</blockquote>' +
+          (verifiedEmpty ? '<p>При последней проверке ответ не получен. WebCore продолжит сверку.</p>' :
+            '<p>Результат отправки неизвестен. Подтверждение WB недоступно.</p>') +
+          '<p>Сверьте ответ продавца с исходным текстом. Если ответа нет, передайте ID отзыва и время отправки в поддержку WB. Не отправляйте текст ещё раз.</p></div>';
       } else if (canRegenerate) {
         actions = '<div class="autoanswers-control-actions" style="margin-top:12px"><button class="button primary" type="button" data-autoanswers-regenerate="' + escapeHtml(latestJob.processing_key) + '" data-autoanswers-feedback-id="' + escapeHtml(row.id) + '">Перегенерировать с учётом медиа</button></div><p class="autoanswers-warning">Старый текст создан без доступного медиа и не может быть опубликован.</p>';
       } else if (canGenerate) {

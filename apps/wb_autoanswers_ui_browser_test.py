@@ -13,7 +13,10 @@ from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
 from apps.wb_autoanswers_production_ui_flow import _json_get
-from apps.wb_autoanswers_runtime_test import feedback, successful_result
+from apps.wb_autoanswers_runtime_test import MutableClock, feedback, successful_result
+from apps.wb_autoanswers_publication_test import FakeWbTransport
+from packages.application.wb_autoanswers_publication import AutoanswersPublicationWorker
+from packages.application.wb_autoanswers_runtime import iso_utc
 
 
 class _FakeJsonResponse:
@@ -117,6 +120,58 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                                 self.assertNotIn("без ответа 0", node.inner_text())
                 finally:
                     browser.close()
+
+    def test_unconfirmed_case_opens_read_only_from_queue_even_when_inventory_expires(self) -> None:
+        fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=True)
+        with fixture as base_url:
+            repo = fixture.entrypoint.autoanswers_repository
+            clock = MutableClock()
+            repo.now_factory = clock
+            repo.update_settings(master_enabled=True, mode="auto_all", actor_id="local_operator")
+            raw = feedback("lost-123")
+            raw["productDetails"]["supplierArticle"] = "Matte iPhone 17"
+            repo.upsert_feedback(raw, source_stream="unanswered", run_kind="steady")
+            repo.enqueue_processing(raw["id"], trigger_source="steady_sync", actor_id="sync")
+            job = repo.claim_processing_job(worker_id="ai")
+            repo.complete_generation(job["processing_key"], result=successful_result(), worker_id="ai")
+            transport = FakeWbTransport()
+            transport.current_details[raw["id"]] = raw
+            worker = AutoanswersPublicationWorker(repository=repo, transport=transport, worker_id="pub")
+            worker.run_once()
+            worker.run_once()
+            clock.advance(86400)
+            repo.upsert_feedback(feedback("waiting"), source_stream="unanswered", run_kind="steady")
+            clock.advance(3600)
+            repo.upsert_feedback(feedback("recent"), source_stream="unanswered", run_kind="steady")
+            repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={
+                "coverage_confirmed": True, "completed_at": iso_utc(clock()),
+                "feedback_ids": ["lost-123", "recent", "waiting"],
+            }, successful=True)
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                page = browser.new_page(viewport={"width": 1280, "height": 850})
+                page.route("**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
+                page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
+                box = page.locator("[data-autoanswers-escalations]")
+                box.wait_for()
+                live = page.locator("[data-autoanswers-live-backlog]")
+                for text in ("без ответа 3", "до часа 1", "ждут от часа 1", "требуют разбора 1", "1 дн. 1 ч", "1 ч 0 мин"):
+                    self.assertIn(text, live.inner_text())
+                clock.advance(901)
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.reload(wait_until="domcontentloaded")
+                box.wait_for()
+                self.assertIn("сверки устарели", live.inner_text())
+                self.assertNotIn("до часа 1", live.inner_text())
+                box.get_by_role("button", name="Разобрать", exact=False).click()
+                case = page.locator("[data-autoanswers-case]")
+                case.wait_for()
+                self.assertIn("lost-123", case.inner_text())
+                self.assertIn("HTTP 204", case.inner_text())
+                self.assertIn("поддержку WB", case.inner_text())
+                self.assertEqual(page.locator("[data-autoanswers-approve], [data-autoanswers-publish]").count(), 0)
+                self.assertEqual(len(transport.write_calls), 1)
+                browser.close()
 
     def test_production_json_get_retries_only_transient_connection_reset(self) -> None:
         context = _FakeContext(

@@ -118,6 +118,11 @@ PREVIOUS_POLICY_VERSION = "owner-policy-2026-08-01-v4"
 RATING_ONLY_TEMPLATE_POLICY_VERSION = "owner-policy-2026-07-21-v2"
 SAFE_PUBLIC_TEMPLATE_POLICY_VERSION = "owner-policy-2026-08-01-v4"
 DEFAULT_LEASE_SECONDS = 300
+QUEUE_PROMOTION = timedelta(hours=1)
+READBACK_ESCALATION = timedelta(days=1)
+# The bound cutoff uses the repository clock. This exception only relaxes
+# rating selection, never leases, run membership, retry delays or write guards.
+OVERDUE_SQL = "julianday(f.first_seen_at) <= julianday(?)"
 RECONCILIATION_STALL_THRESHOLD_SECONDS = 15 * 60
 RECONCILIATION_ACTION_OUTCOMES = frozenset(
     {
@@ -176,60 +181,54 @@ def iso_utc(value: datetime | None = None) -> str:
     return current.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _automatic_priority_order_sql(
-    alias: str,
-    *,
-    manual_predicate: str | None = None,
-) -> str:
-    """Return the canonical automatic queue order for a feedback SQL alias."""
+def automatic_admission_order(row: Mapping[str, Any], now: datetime) -> tuple:
+    """Sort persisted WB observations before spending limited queue slots."""
+    seen = parse_timestamp(row["first_seen_at"]) or now
+    created = parse_timestamp(row["created_at_wb"]) or seen
+    rating = AUTOMATIC_PRIORITY_INDETERMINATE
+    if row["content_classification"] == CONTENT_CLASS_CONTENT_BEARING and row["rating"] in range(1, 6):
+        rating = int(row["rating"])
+    elif row["content_classification"] == CONTENT_CLASS_RATING_ONLY:
+        rating = AUTOMATIC_PRIORITY_RATING_ONLY
+    overdue = seen <= now - QUEUE_PROMOTION
+    return (not row.get("attempts"), not overdue, created if overdue else now,
+            rating, created, row["feedback_id"])
 
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias):
-        raise ValueError("invalid automatic priority SQL alias")
-    if manual_predicate not in {
-        None,
-        "j.trigger_source='manual_generate'",
-        "p.request_source='manual'",
-    }:
-        raise ValueError("invalid manual priority SQL predicate")
-    retry_order = {
+
+def _automatic_priority_order_sql(
+    *, manual_predicate: str | None = None, promote_waiting: bool = True
+) -> str:
+    """Use one order for automatic admission, preparation and first send.
+
+    A live selection binds one extra cutoff. Preview membership has a stable,
+    time-independent order so crossing an hour cannot invalidate a preview.
+    """
+    retry_predicates = {
         "j.trigger_source='manual_generate'": "j.attempts>0",
         "p.request_source='manual'": "j.attempts>1 OR p.last_error_code IS NOT NULL",
-    }.get(manual_predicate)
-    manual_prefix = (
-        f"""
-        CASE WHEN {manual_predicate} THEN 0 ELSE 1 END,
-        CASE WHEN {manual_predicate} OR {retry_order} THEN 0 ELSE 1 END,
-        CASE WHEN {manual_predicate} THEN 0 ELSE
-          CASE {alias}.content_classification
-            WHEN '{CONTENT_CLASS_CONTENT_BEARING}' THEN 0
-            WHEN '{CONTENT_CLASS_INDETERMINATE}' THEN 1
-            ELSE 2 END
-        END,
-        CASE WHEN {manual_predicate} THEN 0 ELSE
-          CASE
-            WHEN {alias}.content_classification='{CONTENT_CLASS_CONTENT_BEARING}'
-              THEN CASE WHEN {alias}.rating BETWEEN 1 AND 5 THEN {alias}.rating ELSE 6 END
-            ELSE 0 END
-        END,
-        """
-        if manual_predicate
-        else f"""
-        CASE {alias}.content_classification
-          WHEN '{CONTENT_CLASS_CONTENT_BEARING}' THEN 0
-          WHEN '{CONTENT_CLASS_INDETERMINATE}' THEN 1
-          ELSE 2 END,
-        CASE
-          WHEN {alias}.content_classification='{CONTENT_CLASS_CONTENT_BEARING}'
-            THEN CASE WHEN {alias}.rating BETWEEN 1 AND 5 THEN {alias}.rating ELSE 6 END
-          ELSE 0 END,
-        """
-    )
-    return f"""
-        {manual_prefix}
-        CASE WHEN {alias}.created_at_wb IS NULL OR trim({alias}.created_at_wb)=''
-             THEN {alias}.first_seen_at ELSE {alias}.created_at_wb END DESC,
-        {alias}.feedback_id DESC
-    """.strip()
+    }
+    created = "COALESCE(julianday(f.created_at_wb), julianday(f.first_seen_at))"
+    order = []
+    if manual_predicate:
+        retry = retry_predicates[manual_predicate]
+        order.extend([
+            f"CASE WHEN {manual_predicate} THEN 0 ELSE 1 END",
+            f"CASE WHEN {manual_predicate} THEN {created} END DESC",
+            f"CASE WHEN {manual_predicate} THEN f.feedback_id END DESC",
+            f"CASE WHEN {retry} THEN 0 ELSE 1 END",
+        ])
+    if promote_waiting:
+        order.append(f"CASE WHEN {OVERDUE_SQL} THEN {created} END ASC NULLS LAST")
+    order.extend([
+        f"""CASE f.content_classification
+              WHEN '{CONTENT_CLASS_CONTENT_BEARING}' THEN 0
+              WHEN '{CONTENT_CLASS_INDETERMINATE}' THEN 1 ELSE 2 END""",
+        f"""CASE WHEN f.content_classification='{CONTENT_CLASS_CONTENT_BEARING}'
+                   AND f.rating BETWEEN 1 AND 5 THEN f.rating ELSE 6 END""",
+        f"{created} ASC",
+        "f.feedback_id ASC",
+    ])
+    return ", ".join(order)
 
 
 def _sha256_path(path: Path) -> str:
@@ -3061,6 +3060,9 @@ class AutoanswersRepository:
             "has_external_answer": bool(answer_text),
             "officially_processed_without_answer": processed_without_answer,
             "content_classification": content_classification,
+            "first_seen_at": first_seen_at,
+            "created_at_wb": created_at_wb,
+            "rating": content["rating"],
             "auto_eligible_epoch": eligible_epoch,
             "auto_enqueue": bool(
                 run_kind == "steady"
@@ -6395,6 +6397,7 @@ class AutoanswersRepository:
                   AND (
                     j.trigger_source='manual_generate'
                     OR j.attempts>0
+                    OR {OVERDUE_SQL}
                     OR ?=''
                     OR ?=1
                     OR (
@@ -6407,7 +6410,6 @@ class AutoanswersRepository:
                     )=?
                   )
                 ORDER BY {_automatic_priority_order_sql(
-                    "f",
                     manual_predicate="j.trigger_source='manual_generate'",
                 )}
                 LIMIT 1
@@ -6426,6 +6428,7 @@ class AutoanswersRepository:
                     MODE_MANUAL,
                     active_run_id,
                     active_run_id,
+                    iso_utc(now - QUEUE_PROMOTION),
                     active_run_id,
                     int(paid_blocked),
                     CONTENT_CLASS_CONTENT_BEARING,
@@ -6434,6 +6437,7 @@ class AutoanswersRepository:
                     AUTOMATIC_PRIORITY_INDETERMINATE,
                     AUTOMATIC_PRIORITY_RATING_ONLY,
                     priority_bucket,
+                    iso_utc(now - QUEUE_PROMOTION),
                 ),
             ).fetchone()
             if row is None:
@@ -6501,6 +6505,13 @@ class AutoanswersRepository:
                     (STATE_NEEDS_REVIEW, iso_utc(now), row["processing_key"]),
                 )
                 return None
+            if self._has_unconfirmed_write(conn, row["feedback_id"]):
+                conn.execute(
+                    "UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=?, last_error_code='publication_already_started', "
+                    "lease_owner=NULL, lease_until=NULL, updated_at=? WHERE processing_key=?",
+                    (STATE_NEEDS_REVIEW, iso_utc(now), row["processing_key"]),
+                )
+                return None
             if str(row["processing_kind"] or PROCESSING_KIND_FROZEN_AI) == PROCESSING_KIND_FROZEN_AI:
                 budget_stop = self._reserve_budget(
                     conn,
@@ -6559,18 +6570,63 @@ class AutoanswersRepository:
         until = parse_timestamp(value.get("until"))
         return {**value, "active": bool(until and until > self._now())}
 
+    @staticmethod
+    def _has_unconfirmed_write(conn: sqlite3.Connection, feedback_id: str) -> bool:
+        # WB accepts an answer for a feedback ID. A buyer edit changes the
+        # semantic version, but cannot establish that an earlier POST failed.
+        return conn.execute(
+            """SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs
+               WHERE feedback_id=? AND state<>'published'
+                 AND (write_started_at IS NOT NULL OR attempts>0) LIMIT 1""",
+            (feedback_id,),
+        ).fetchone() is not None
+
+    def _unconfirmed_publications(self, now: datetime, feedback_id: str | None = None) -> list[dict[str, Any]]:
+        """Outstanding single-send incidents survive pauses and stale WB snapshots.
+
+        Keep the original attempt and version visible across edits, outages
+        and stale snapshots. Only the feedback ID links it to the current row.
+        """
+        target = "AND p.feedback_id=?" if feedback_id is not None else ""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""SELECT p.feedback_id, p.write_started_at, p.attempts, p.last_error_code,
+                           p.available_at, p.state, f.supplier_article, a.http_status,
+                           a.transport_outcome, p.content_version, p.publication_key
+                    FROM sheet_vitrina_v1_wb_publication_jobs p
+                    JOIN sheet_vitrina_v1_wb_feedbacks f ON f.feedback_id=p.feedback_id
+                    JOIN sheet_vitrina_v1_wb_publication_attempts a
+                      ON a.publication_key=p.publication_key AND a.attempt_number=p.attempts
+                    WHERE p.state IN ('needs_review','publishing','publish_pending_readback','retryable_error')
+                      AND p.write_started_at IS NOT NULL AND p.attempts>0 {target}
+                      AND COALESCE(f.answer_text,'')=''
+                      AND COALESCE(json_extract(f.raw_json,'$.state'),'')<>'wbRu'
+                    ORDER BY p.write_started_at, p.feedback_id""",
+                (feedback_id,) if feedback_id is not None else (),
+            ).fetchall()
+        cases = []
+        for row in rows:
+            started = parse_timestamp(row["write_started_at"])
+            if started is not None and now - started >= READBACK_ESCALATION:
+                cases.append({**dict(row), "age_seconds": int((now - started).total_seconds())})
+        return cases
+
     def unanswered_inventory_status(self) -> dict[str, Any]:
         saved = self.sync_cursor("wb_feedback_full_unanswered_inventory")
         cursor = dict((saved or {}).get("cursor") or {})
+        now = self._now()
         completed = parse_timestamp(cursor.get("completed_at"))
         verified = bool(cursor.get("coverage_confirmed") and completed)
         result: dict[str, Any] = {
             "verified": verified, "completed_at": cursor.get("completed_at"),
-            "fresh": bool(verified and completed >= self._now() - timedelta(minutes=15)),
+            "fresh": bool(verified and now - timedelta(minutes=15) <= completed <= now),
             "observed_count": len(cursor.get("feedback_ids") or []) if verified else None,
             "unresolved": 0, "content_bearing": 0, "rating_only": 0, "indeterminate": 0,
             "missing_job": 0, "technical_error": 0, "policy_error": 0, "needs_review": 0,
             "awaiting_work": 0,
+            "regular": 0, "overdue": 0, "blocked": 0, "oldest_wait_seconds": None,
+            "oldest_active_seconds": None,
+            "unconfirmed_publications": self._unconfirmed_publications(now),
         }
         if not verified:
             return result
@@ -6594,6 +6650,20 @@ class AutoanswersRepository:
                         "technical_error" if recoverable_technical_failure(str(row["last_error_code"] or "")) else "policy_error"
                     ) if state == STATE_TERMINAL_ERROR else "awaiting_work"
                     result[bucket] += 1
+                    seen = parse_timestamp(row["first_seen_at"])
+                    wait = max(0, int((now - seen).total_seconds())) if seen else None
+                    if wait is not None:
+                        result["oldest_wait_seconds"] = max(result["oldest_wait_seconds"] or 0, wait)
+                    blocked = (
+                        state in {STATE_NEEDS_REVIEW, STATE_TERMINAL_ERROR, STATE_SKIPPED, STATE_PUBLISHED}
+                        or row["content_classification"] == CONTENT_CLASS_INDETERMINATE
+                    )
+                    if blocked:
+                        result["blocked"] += 1
+                    else:
+                        if wait is not None:
+                            result["oldest_active_seconds"] = max(result["oldest_active_seconds"] or 0, wait)
+                        result["overdue" if seen and now - seen >= QUEUE_PROMOTION else "regular"] += 1
         return result
 
     def record_provider_failure(self, *, error_code: str, retry_after_seconds: int = 0) -> int:
@@ -6862,12 +6932,7 @@ class AutoanswersRepository:
                         WHERE f.feedback_id IN ({','.join('?' for _ in batch)})""",
                     (PROMPT_BUNDLE_VERSION, *batch),
                 ).fetchall())
-            candidates.sort(key=lambda row: (
-                0 if row["attempts"] else 1,
-                int(row["rating"]) if row["content_classification"] == CONTENT_CLASS_CONTENT_BEARING and row["rating"] in range(1, 6)
-                else AUTOMATIC_PRIORITY_RATING_ONLY if row["content_classification"] == CONTENT_CLASS_RATING_ONLY else AUTOMATIC_PRIORITY_INDETERMINATE,
-                str(row["created_at_wb"] or row["first_seen_at"]), row["feedback_id"],
-            ))
+            candidates.sort(key=lambda row: automatic_admission_order(row, now))
             recovered_count = 0
             for row in candidates:
                 if recovered_count >= min(25, settings.max_materialized_processing_jobs):
@@ -8438,6 +8503,7 @@ class AutoanswersRepository:
                     or priority_bucket is None
                     or int(job["attempts"]) > 1
                     or feedback_bucket == priority_bucket
+                    or (parse_timestamp(feedback["first_seen_at"]) or now) <= now - QUEUE_PROMOTION
                 )
                 if enqueue_now:
                     self._create_publication_job(
@@ -8733,10 +8799,7 @@ class AutoanswersRepository:
                 raise AutoanswersRuntimeError("processing job not found", code="job_not_found")
             if str(job["state"]) not in {STATE_GENERATED, STATE_NEEDS_REVIEW}:
                 raise AutoanswersRuntimeError("job cannot be approved", code="invalid_approval_state")
-            if conn.execute(
-                "SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs WHERE processing_key=? AND write_started_at IS NOT NULL",
-                (processing_key_value,),
-            ).fetchone():
+            if self._has_unconfirmed_write(conn, job["feedback_id"]):
                 raise AutoanswersRuntimeError(
                     "a started publication can only be reconciled",
                     code="publication_already_started",
@@ -8824,7 +8887,8 @@ class AutoanswersRepository:
                    lease_owner=?,lease_until=?,available_at=?,updated_at=? WHERE publication_key=?""",
                 (worker_id, until, until, iso_utc(now), row["publication_key"]),
             )
-            return dict(row)
+            return {**dict(row), "state": STATE_PUBLISH_PENDING_READBACK, "lease_owner": worker_id,
+                    "lease_until": until, "available_at": until}
 
     def claim_publication_job(self, *, worker_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> dict[str, Any] | None:
         """Allow mandatory GET readback while OFF, but never claim a new write."""
@@ -8883,7 +8947,7 @@ class AutoanswersRepository:
                 """
                 SELECT * FROM sheet_vitrina_v1_wb_publication_jobs
                 WHERE (
-                    (state=? AND available_at<=?) OR
+                    (state=? AND available_at<=? AND (lease_until IS NULL OR lease_until<=?)) OR
                     (state=? AND retry_stage='readback' AND available_at<=?) OR
                     (state=? AND write_started_at IS NOT NULL AND lease_until<=?)
                 )
@@ -8891,6 +8955,7 @@ class AutoanswersRepository:
                 """,
                 (
                     STATE_PUBLISH_PENDING_READBACK,
+                    iso_utc(now),
                     iso_utc(now),
                     STATE_RETRYABLE_ERROR,
                     iso_utc(now),
@@ -8922,7 +8987,7 @@ class AutoanswersRepository:
                 )
                 if active_run_id and priority_bucket is not None:
                     ready = conn.execute(
-                        """
+                        f"""
                         SELECT j.*
                         FROM sheet_vitrina_v1_wb_autoanswer_jobs j
                         JOIN sheet_vitrina_v1_wb_feedbacks f
@@ -8941,30 +9006,29 @@ class AutoanswersRepository:
                             FROM sheet_vitrina_v1_wb_publication_jobs p
                             WHERE p.processing_key=j.processing_key
                           )
-                          AND (
+                          AND ({OVERDUE_SQL} OR (
                             CASE f.content_classification
                               WHEN ? THEN CASE WHEN f.rating BETWEEN 1 AND 5
                                                THEN f.rating ELSE ? END
                               WHEN ? THEN ?
                               ELSE ?
                             END
-                          )=?
-                        ORDER BY
-                          COALESCE(f.created_at_wb,f.first_seen_at) DESC,
-                          f.feedback_id DESC,
-                          f.content_version DESC
+                          )=?)
+                        ORDER BY {_automatic_priority_order_sql()}
                         LIMIT 1
                         """,
                         (
                             STATE_APPROVED,
                             int(settings_row["policy_epoch"]),
                             active_run_id,
+                            iso_utc(now - QUEUE_PROMOTION),
                             CONTENT_CLASS_CONTENT_BEARING,
                             AUTOMATIC_PRIORITY_INDETERMINATE,
                             CONTENT_CLASS_INDETERMINATE,
                             AUTOMATIC_PRIORITY_INDETERMINATE,
                             AUTOMATIC_PRIORITY_RATING_ONLY,
                             priority_bucket,
+                            iso_utc(now - QUEUE_PROMOTION),
                         ),
                     ).fetchone()
                     if ready is not None:
@@ -8996,6 +9060,7 @@ class AutoanswersRepository:
                       AND (
                         p.request_source='manual'
                         OR j.attempts>1 OR p.last_error_code IS NOT NULL
+                        OR {OVERDUE_SQL}
                         OR ?=''
                         OR (
                             CASE f.content_classification
@@ -9007,7 +9072,6 @@ class AutoanswersRepository:
                         )=?
                       )
                     ORDER BY {_automatic_priority_order_sql(
-                        "f",
                         manual_predicate="p.request_source='manual'",
                     )}
                     LIMIT 1
@@ -9020,6 +9084,7 @@ class AutoanswersRepository:
                         int(settings_row["policy_epoch"]),
                         active_run_id,
                         active_run_id,
+                        iso_utc(now - QUEUE_PROMOTION),
                         active_run_id,
                         CONTENT_CLASS_CONTENT_BEARING,
                         AUTOMATIC_PRIORITY_INDETERMINATE,
@@ -9027,6 +9092,7 @@ class AutoanswersRepository:
                         AUTOMATIC_PRIORITY_INDETERMINATE,
                         AUTOMATIC_PRIORITY_RATING_ONLY,
                         priority_bucket,
+                        iso_utc(now - QUEUE_PROMOTION),
                     ),
                 ).fetchone()
                 action = "write"
@@ -9169,6 +9235,8 @@ class AutoanswersRepository:
                 "WB already has an answer or processed disposition",
                 code="external_answer_present",
             )
+        if self._has_unconfirmed_write(conn, publication["feedback_id"]):
+            raise AutoanswersRuntimeError("prior WB send requires verification", code="publication_already_started")
         if final_reply_hash(publication["exact_reply"]) != str(publication["normalized_reply_sha256"]):
             raise AutoanswersRuntimeError("publication reply hash mismatch", code="publication_reply_hash_mismatch")
         if not bool(processing["node_contract_valid"]) or not bool(processing["hard_gates_passed"]):
@@ -9280,7 +9348,9 @@ class AutoanswersRepository:
             ).fetchone()
             if row is None:
                 raise AutoanswersRuntimeError("publication job not found", code="publication_not_found")
-            if str(row["state"]) != STATE_PUBLISHING or row["write_started_at"]:
+            if (str(row["state"]) != STATE_PUBLISHING or row["write_started_at"]
+                    or row["lease_owner"] != _clean_text(worker_id)
+                    or (parse_timestamp(row["lease_until"]) or now) <= now):
                 raise AutoanswersRuntimeError("publication is not write-ready", code="publication_not_write_ready")
             self._assert_publication_invariants(conn, row)
             attempt_number = int(
@@ -9337,6 +9407,9 @@ class AutoanswersRepository:
                 """,
                 (_clean_text(outcome), http_status, iso_utc(now), attempt_id, publication_key_value),
             )
+            if row["state"] != STATE_PUBLISHING or row["lease_owner"] != _clean_text(worker_id):
+                # A recovered GET may already own (or have confirmed) this attempt.
+                return
             conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_wb_publication_jobs
@@ -9369,12 +9442,22 @@ class AutoanswersRepository:
                 next_state=STATE_PUBLISH_PENDING_READBACK,
             )
 
+    @staticmethod
+    def _owns_readback(row: sqlite3.Row, worker_id: str, lease_until: str | None, now: datetime) -> bool:
+        return (
+            row["state"] == STATE_PUBLISH_PENDING_READBACK
+            and row["lease_owner"] == _clean_text(worker_id)
+            and (lease_until is None or lease_until == row["lease_until"])
+            and (parse_timestamp(row["lease_until"]) or now) > now
+        )
+
     def record_publication_readback(
         self,
         publication_key_value: str,
         *,
         answer_text: str | None,
         worker_id: str,
+        lease_until: str | None = None,
         failure_code: str | None = None,
     ) -> dict[str, Any]:
         now = self._now()
@@ -9389,6 +9472,9 @@ class AutoanswersRepository:
             ).fetchone()
             if row is None:
                 raise AutoanswersRuntimeError("publication job not found", code="publication_not_found")
+            if not self._owns_readback(row, worker_id, lease_until, now):
+                return {"publication_key": publication_key_value, "state": row["state"],
+                        "write_attempted": False, "stale_readback": True}
             if failure_code:
                 state = STATE_NEEDS_REVIEW
                 error_code = failure_code
@@ -9408,6 +9494,17 @@ class AutoanswersRepository:
             next_check = iso_utc(now)
             if error_code == "readback_answer_missing":
                 age = now - (parse_timestamp(row["write_started_at"]) or now)
+                if age >= READBACK_ESCALATION and not conn.execute(
+                    "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_audit_events "
+                    "WHERE aggregate_id=? AND event_type='publication_escalated' LIMIT 1",
+                    (publication_key_value,),
+                ).fetchone():
+                    self._audit(
+                        conn, aggregate_type="publication_job", aggregate_id=publication_key_value,
+                        event_type="publication_escalated", actor_type="worker", actor_id=_clean_text(worker_id),
+                        details={"reason": error_code, "write_started_at": row["write_started_at"],
+                                 "attempts": row["attempts"]}, at=now,
+                    )
                 delay = timedelta(minutes=5) if age < timedelta(hours=1) else timedelta(hours=6)
                 next_check = iso_utc(now + delay)
             conn.execute(
@@ -9529,6 +9626,7 @@ class AutoanswersRepository:
         error_code: str,
         retry_after_seconds: int,
         worker_id: str,
+        lease_until: str | None = None,
     ) -> dict[str, Any]:
         now = self._now()
         with self.transaction() as conn:
@@ -9538,6 +9636,9 @@ class AutoanswersRepository:
             ).fetchone()
             if row is None:
                 raise AutoanswersRuntimeError("publication job not found", code="publication_not_found")
+            if not self._owns_readback(row, worker_id, lease_until, now):
+                return {"publication_key": publication_key_value, "state": row["state"],
+                        "write_attempted": False, "stale_readback": True}
             failures = int(conn.execute(
                 "SELECT COUNT(*) FROM sheet_vitrina_v1_wb_autoanswers_audit_events "
                 "WHERE aggregate_type='publication_job' AND aggregate_id=? AND event_type='publication_readback_retry'",
@@ -9649,7 +9750,7 @@ class AutoanswersRepository:
             LEFT JOIN sheet_vitrina_v1_wb_publication_jobs p
               ON p.processing_key=j.processing_key
             WHERE {' AND '.join(clauses)}
-            ORDER BY {_automatic_priority_order_sql("f")}
+            ORDER BY {_automatic_priority_order_sql(promote_waiting=False)}
             """,
             [PROMPT_BUNDLE_VERSION, *params],
         ).fetchall()
@@ -10728,7 +10829,7 @@ class AutoanswersRepository:
             )
             outstanding = int(
                 conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*)
                     FROM sheet_vitrina_v1_wb_autoanswer_jobs j
                     JOIN sheet_vitrina_v1_wb_feedbacks f
@@ -10736,6 +10837,7 @@ class AutoanswersRepository:
                     WHERE j.policy_epoch=? AND j.state IN (?,?,?)
                       AND (
                         j.state=?
+                        OR {OVERDUE_SQL}
                         OR (
                           CASE f.content_classification
                             WHEN ? THEN CASE WHEN f.rating BETWEEN 1 AND 5
@@ -10752,6 +10854,7 @@ class AutoanswersRepository:
                         STATE_PROCESSING,
                         STATE_RETRYABLE_ERROR,
                         STATE_PROCESSING,
+                        iso_utc(now - QUEUE_PROMOTION),
                         CONTENT_CLASS_CONTENT_BEARING,
                         AUTOMATIC_PRIORITY_INDETERMINATE,
                         CONTENT_CLASS_INDETERMINATE,
@@ -10842,6 +10945,7 @@ class AutoanswersRepository:
                 AUTOMATIC_PRIORITY_INDETERMINATE,
                 AUTOMATIC_PRIORITY_RATING_ONLY,
                 priority_bucket,
+                iso_utc(now - QUEUE_PROMOTION),
                 int(queue_blocked),
                 int(paid_blocked),
                 CONTENT_CLASS_RATING_ONLY,
@@ -10858,7 +10962,7 @@ class AutoanswersRepository:
                 )
             if sweep["scope_to"]:
                 params.append(sweep["scope_to"])
-            params.append(settings.policy_epoch)
+            params.extend([settings.policy_epoch, iso_utc(now - QUEUE_PROMOTION)])
             params.append(min(25, max(1, min(int(batch_size), capacity if not queue_blocked else 25))))
             candidates = conn.execute(
                 f"""
@@ -10894,6 +10998,7 @@ class AutoanswersRepository:
                         ELSE ?
                       END
                     )=?
+                    OR {OVERDUE_SQL}
                   )
                   AND (?=0 OR COALESCE(f.answer_text,'')<>''
                        OR COALESCE(json_extract(f.raw_json,'$.state'),'')='wbRu'
@@ -10925,7 +11030,7 @@ class AutoanswersRepository:
                     WHEN j.state IN ('needs_review','terminal_error','skipped','published') THEN 1
                     ELSE 0
                   END,
-                  {_automatic_priority_order_sql("f")}
+                  {_automatic_priority_order_sql()}
                 LIMIT ?
                 """,
                 params,
@@ -11416,6 +11521,9 @@ class AutoanswersRepository:
                 }
             )
         result = self._feedback_list_item(merged)
+        if publications:
+            cases = self._unconfirmed_publications(self._now(), feedback_id)
+            result["unconfirmed_publication"] = cases[0] if cases else None
         result.update(
             {
                 "media": [dict(item) for item in media],

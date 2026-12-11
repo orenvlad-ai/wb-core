@@ -194,6 +194,10 @@ class PublicationTest(unittest.TestCase):
         self.assertIsNone(self.worker.run_once())
         self.assertEqual(len(self.transport.write_calls), 1)
 
+        self.clock.advance(86400)
+        cases = self.repo.unanswered_inventory_status()["unconfirmed_publications"]
+        self.assertEqual([(c["feedback_id"], c["last_error_code"]) for c in cases], [("outage", "wb_readback_http_503")])
+
     def test_bounded_readback_failures_release_active_sweep_rating_priority(self) -> None:
         self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
         for name, rating in (("priority-one", 1), ("priority-two", 2)):
@@ -285,7 +289,7 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(self.worker.run_once()["state"], "needs_review")
         self.assertIsNone(self.repo.claim_missing_readback(worker_id="recheck"))
         self.clock.advance(301)
-        missing = self.repo.claim_missing_readback(worker_id="recheck")
+        missing = self.repo.claim_missing_readback(worker_id=self.worker.worker_id)
         self.assertIsNone(self.repo.claim_missing_readback(worker_id="another"))
         self.approved("new")
         self.transport.status = 204
@@ -293,6 +297,72 @@ class PublicationTest(unittest.TestCase):
         self.transport.readbacks = [feedback("lost", answer=reply)]
         self.assertEqual(self.worker.readback(missing)["state"], "published")
         self.assertEqual([fid for fid, _ in self.transport.write_calls], ["lost", "new"])
+
+    def test_day_old_ambiguous_send_escalates_once_and_only_matching_readback_closes_it(self) -> None:
+        self.approved("lost")
+        reply = self.repo.get_feedback("lost")["generated_reply"]
+        self.transport.status = WbAutoanswersTransportError("timeout")
+        self.worker.run_once()
+        self.worker.run_once()
+        self.clock.advance(86399)
+        self.assertFalse(self.repo.unanswered_inventory_status()["unconfirmed_publications"])
+        self.clock.advance(1)
+        for _ in range(2):
+            # Even without a usable inventory, the original incident is actionable.
+            live = self.repo.unanswered_inventory_status()
+            self.assertFalse(live["fresh"])
+            self.assertEqual([case["feedback_id"] for case in live["unconfirmed_publications"]], ["lost"])
+            self.assertIsNone(self.worker.run_once())
+            self.worker.readback(self.repo.claim_missing_readback(worker_id="publication-test"))
+            self.clock.advance(6 * 3600)
+        detail = self.repo.get_feedback("lost")
+        self.assertEqual(detail["unconfirmed_publication"]["attempts"], 1)
+        self.assertEqual(sum(a["event_type"] == "publication_escalated" for a in detail["audit"]), 1)
+        self.transport.readbacks = [feedback("lost", answer=reply)]
+        self.worker.readback(self.repo.claim_missing_readback(worker_id="publication-test"))
+        self.assertFalse(self.repo.unanswered_inventory_status()["unconfirmed_publications"])
+        self.assertEqual(self.repo.get_feedback("lost")["processing_status"], "published")
+        self.assertEqual(len(self.transport.write_calls), 1)
+
+    def test_buyer_edit_keeps_ambiguous_attempt_and_prevents_a_second_post(self) -> None:
+        self.approved("edited")
+        self.transport.status = WbAutoanswersTransportError("timeout")
+        self.worker.run_once()
+        self.worker.run_once()
+        self.clock.advance(86400)
+        self.repo.upsert_feedback(feedback("edited", text="Дополнение"), source_stream="unanswered", run_kind="steady")
+        self.repo.enqueue_processing("edited", trigger_source="steady_sync", actor_id="sync")
+        self.assertIsNone(self.repo.claim_processing_job(worker_id="ai"))
+        self.assertIsNone(self.worker.run_once())
+        detail = self.repo.get_feedback("edited")
+        self.assertEqual(detail["content_version"], 2)
+        self.assertEqual(detail["unconfirmed_publication"]["content_version"], 1)
+        self.assertEqual(detail["ai_jobs"][0]["last_error_code"], "publication_already_started")
+        self.assertEqual(detail["ai_jobs"][0]["attempts"], 0)
+        self.assertEqual(len(self.transport.write_calls), 1)
+
+    def test_live_and_reclaimed_leases_exclude_late_readbacks(self) -> None:
+        self.approved("race")
+        self.worker.run_once()
+        first = self.repo.claim_publication_job(worker_id="same-worker", lease_seconds=10)
+        self.assertIsNone(self.repo.claim_publication_job(worker_id="other"))
+        self.clock.advance(11)
+        second = self.repo.claim_publication_job(worker_id="same-worker")
+        key = first["publication_key"]
+        ignored = self.repo.record_publication_readback_retry(
+            key, worker_id="same-worker", lease_until=first["lease_until"],
+            error_code="wb_readback_http_503", retry_after_seconds=300,
+        )
+        self.assertTrue(ignored["stale_readback"])
+        self.repo.record_publication_readback(
+            key, worker_id="same-worker", lease_until=second["lease_until"], answer_text=second["exact_reply"],
+        )
+        ignored = self.repo.record_publication_readback(
+            key, worker_id="same-worker", lease_until=first["lease_until"], answer_text=None,
+        )
+        self.assertTrue(ignored["stale_readback"])
+        self.assertEqual(self.repo.get_feedback("race")["processing_status"], "published")
+        self.assertEqual(len(self.transport.write_calls), 1)
 
     def test_readback_cannot_confirm_an_answer_on_another_review(self) -> None:
         self.approved()

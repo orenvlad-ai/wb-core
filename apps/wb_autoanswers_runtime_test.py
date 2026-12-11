@@ -946,7 +946,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(job1["processing_key"], job2["processing_key"])
         self.assertFalse(self.insert_new()["auto_enqueue"])
 
-    def test_transition_run_claims_all_content_newest_first_before_legacy_rating_jobs(self) -> None:
+    def test_transition_run_claims_content_by_rating_then_oldest_rating_only(self) -> None:
         self.repo.update_settings(
             master_enabled=True,
             mode="draft_only",
@@ -1006,13 +1006,13 @@ class RuntimeTest(unittest.TestCase):
 
         self.repo.reconcile_policy_sweep_once(worker_id="reconcile", batch_size=25)
         third = self.repo.claim_processing_job(worker_id="worker")
-        self.assertEqual(third["feedback_id"], "rating-new")
+        self.assertEqual(third["feedback_id"], "rating-old")
         self.repo.complete_rating_only_template(third["processing_key"], worker_id="worker")
         self.repo.reconcile_policy_sweep_once(worker_id="reconcile", batch_size=25)
         fourth = self.repo.claim_processing_job(worker_id="worker")
-        self.assertEqual(fourth["feedback_id"], "rating-old")
-        self.assertEqual(fourth["processing_key"], legacy_rating_job["processing_key"])
-        self.assertEqual(fourth["transition_run_id"], run_id)
+        self.assertEqual(fourth["feedback_id"], "rating-new")
+        self.assertEqual(third["processing_key"], legacy_rating_job["processing_key"])
+        self.assertEqual(third["transition_run_id"], run_id)
         with sqlite3.connect(self.repo.db_path) as conn:
             self.assertEqual(
                 conn.execute(
@@ -1084,14 +1084,14 @@ class RuntimeTest(unittest.TestCase):
                 run_kind="backfill",
             )
         expected = [
-            "content-1-new",
             "content-1-old",
+            "content-1-new",
             "content-2",
             "content-3",
             "content-4",
             "content-5-newest",
-            "rating-new",
             "rating-old",
+            "rating-new",
         ]
         preview = self.repo.preview_mode_transition(
             "draft_only",
@@ -1314,6 +1314,58 @@ class RuntimeTest(unittest.TestCase):
             [(row[0], row[1]) for row in rows],
             [("rolling-1", 1), ("rolling-rating", 1), ("rolling-rating", 2)],
         )
+
+    def test_oldest_ready_reply_precedes_later_equal_ratings(self) -> None:
+        self.enable("auto_all")
+        for hour in (10, 11, 9):
+            name = f"five-{hour}"
+            self.repo.upsert_feedback(
+                self.classified_feedback(name, text="отзыв", created_at=f"2026-07-20T{hour:02}:00:00Z"),
+                source_stream="unanswered", run_kind="steady",
+            )
+            self.repo.enqueue_processing(name, trigger_source="steady_sync", actor_id="sync")
+            job = self.repo.claim_processing_job(worker_id="worker")
+            self.repo.settle_budget(job["processing_key"], actual_cost_usd="0.01")
+            self.repo.complete_generation(job["processing_key"], result=successful_result(), worker_id="worker")
+        self.assertEqual(self.repo.claim_publication_job(worker_id="pub")["feedback_id"], "five-9")
+
+    def test_aged_reply_gets_a_turn_despite_new_rating_barrier(self) -> None:
+        self.repo.upsert_feedback(feedback("waiting"), source_stream="archive", run_kind="backfill")
+        preview = self.repo.preview_mode_transition("auto_all", actor_id="admin", run_max_usd="10")
+        self.repo.apply_mode_transition("auto_all", actor_id="admin", preview_id=preview["preview_id"])
+        self.repo.reconcile_policy_sweep_once(worker_id="reconcile")
+        slow = self.repo.claim_processing_job(worker_id="worker")
+        self.clock.advance(1)
+        self.repo.upsert_feedback(
+            self.classified_feedback("new-one", text="срочно", rating=1),
+            source_stream="unanswered", run_kind="steady",
+        )
+        self.repo.refresh_rolling_admissions(actor_id="scheduler")
+        self.repo.settle_budget(slow["processing_key"], actual_cost_usd="0.01")
+        self.repo.complete_generation(slow["processing_key"], result=successful_result(), worker_id="worker")
+        self.assertFalse(self.repo.get_feedback("waiting")["publications"])
+        self.clock.advance(3598)
+        self.assertIsNone(self.repo.claim_publication_job(worker_id="pub"))
+        self.clock.advance(1)
+        promoted = self.repo.claim_publication_job(worker_id="pub")
+        self.assertEqual((promoted["feedback_id"], promoted["action"]), ("waiting", "write"))
+
+    def test_aged_processing_crosses_rating_barrier_at_materialization_and_claim(self) -> None:
+        self.repo.upsert_feedback(feedback("waiting"), source_stream="archive", run_kind="backfill")
+        self.clock.advance(3600)
+        self.repo.upsert_feedback(
+            self.classified_feedback("one", text="срочно", rating=1),
+            source_stream="archive", run_kind="backfill",
+        )
+        preview = self.repo.preview_mode_transition("auto_all", actor_id="admin", run_max_usd="10")
+        self.repo.apply_mode_transition("auto_all", actor_id="admin", preview_id=preview["preview_id"])
+        self.repo.reconcile_policy_sweep_once(worker_id="sweep", batch_size=1)
+        job = self.repo.claim_processing_job(worker_id="worker")
+        self.assertEqual(job["feedback_id"], "waiting")
+        self.repo.settle_budget(job["processing_key"], actual_cost_usd="0.01")
+        self.repo.complete_generation(job["processing_key"], result=successful_result(), worker_id="worker")
+        self.assertEqual(len(self.repo.get_feedback("waiting")["publications"]), 1)
+        self.assertEqual(self.repo.claim_publication_job(worker_id="pub")["feedback_id"], "waiting")
 
     def test_new_high_priority_blocks_ready_lower_publication(self) -> None:
         self.repo.upsert_feedback(
