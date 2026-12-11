@@ -5,6 +5,7 @@ This changes local authorization only and never contacts WB or starts a job.
 """
 
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -22,6 +23,11 @@ def main():
     p.add_argument("--admission-dir", type=Path, required=True)
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("publish-catalog")
+    preview = sub.add_parser("preview-daily-grants")
+    preview.add_argument("--batch-id", required=True)
+    preview.add_argument("--expires-at", required=True, help="ISO 8601 with explicit UTC offset")
+    indexes = sub.add_parser("read-indexes")
+    indexes.add_argument("--apply-window", default="")
     q = sub.add_parser("quiesce-legacy")
     q.add_argument("--evidence", required=True)
     q = sub.add_parser("prepare-legacy-return")
@@ -39,6 +45,14 @@ def main():
         else:
             q.add_argument("--subject", required=True)
     args = p.parse_args()
+    if args.action == "read-indexes":
+        from packages.application.search_cluster_cleaner_indexes import prepare_indexes
+        from packages.application.search_cluster_cleaner_store import CleanerStore
+        from packages.application.storage_registry import StoreRegistry
+
+        store = CleanerStore(StoreRegistry(args.runtime_dir), admission_dir=args.admission_dir)
+        print(json.dumps(prepare_indexes(store, apply_window=args.apply_window)))
+        return
     if args.action == "quiesce-legacy":
         from packages.application.search_cluster_cleaner_lifecycle import (
             request_quiesce,
@@ -63,10 +77,16 @@ def main():
                                        evidence=args.evidence)
         print(json.dumps(result, ensure_ascii=False))
         return
-    web = CleanerWeb.from_env(args.runtime_dir)
+    web = CleanerWeb.from_env(args.runtime_dir, admission_dir=args.admission_dir)
     cleaner = web.require_service()
     authority = CleanerAuthority(args.admission_dir, cleaner.store)
-    if args.action == "publish-catalog":
+    if args.action == "preview-daily-grants":
+        expiry = datetime.fromisoformat(args.expires_at)
+        if expiry.utcoffset() is None:
+            raise ValueError("explicit time zone required")
+        result = authority.preview_daily_grants(cleaner, generation=web.generation,
+                                                batch_id=args.batch_id, expires_at=expiry.timestamp())
+    elif args.action == "publish-catalog":
         result = authority.publish_catalog(cleaner.account)
     elif args.action == "replace":
         result = authority.replace_permissions(

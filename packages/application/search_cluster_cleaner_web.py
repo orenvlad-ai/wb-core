@@ -4,6 +4,7 @@ No worker, source adapter or background work is created by the web application.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 import json
 from pathlib import Path
@@ -101,14 +102,14 @@ class CleanerWeb:
             raise CleanerError("not_initialized", "Чистка ещё не настроена на сервере", 503)
         return self.cleaner
 
-    def configuration(self, principal: Principal) -> dict:
+    def configuration(self, principal: Principal, *, _conn=None) -> dict:
         principal.require_read()
         cleaner = self.cleaner
         owner = bool(cleaner and cleaner.owner_username.strip())
         can_edit = owner and (principal.site_owner or principal.username.strip().casefold() == cleaner.owner_username.strip().casefold())
         generation_matches = False
         if cleaner:
-            with cleaner.store.read() as c:
+            with nullcontext(_conn) if _conn is not None else cleaner.store.read() as c:
                 settings = cleaner._settings(c)
                 generation_matches = bool(self.generation and self.generation == settings["generation"])
         return dict(configured=bool(cleaner), owner_configured=owner,
@@ -125,11 +126,11 @@ class CleanerWeb:
             raise CleanerError("generation_mismatch", "Работа приостановлена до проверки восстановления", 409)
         return cleaner
 
-    def _registry_ready(self) -> bool:
+    def _registry_ready(self, *, _conn=None) -> bool:
         """Read-only cutover gate for the explicit excluded 1→0 upgrade."""
         if not self.cleaner:return False
         from packages.application.change_registry_search_cluster import bidirectional_ready
-        with self.cleaner.store.read() as c:
+        with nullcontext(_conn) if _conn is not None else self.cleaner.store.read() as c:
             return bidirectional_ready(c)
 
     def _require_registry_ready(self) -> None:
@@ -137,53 +138,63 @@ class CleanerWeb:
             raise CleanerError('registry_upgrade_required','Ручная чистка ожидает проверенного обновления реестра',503)
 
     def summary(self, principal: Principal) -> dict:
-        config = self.configuration(principal)
+        principal.require_read()
         if not self.cleaner:
-            return dict(configuration=config, registry_ready=False, settings=dict(enabled=False, revision=None,
+            return dict(configuration=self.configuration(principal), registry_ready=False, settings=dict(enabled=False, revision=None,
                         schedule_time="07:00", timezone="Asia/Yekaterinburg", baseline_ready=False, restore_hold=True),
                         last_scan=None, current_work=None, queued=[], pending_count=None, unresolved_count=None,
                         profile_required_count=None, target_holds=None, errors=["not_initialized"], indicator=True,
                         transport_enabled=False, profiles=[], models=sorted(MODEL_CATALOG))
-        result = self.cleaner.summary(principal)
-        if getattr(self.cleaner.store,'separated',False):
-            from packages.application.search_cluster_cleaner_audit_transport import audit_status
-            result['audit_delivery']=audit_status(self.cleaner.store)
-        with self.cleaner.store.read() as c:
-            result["inflight_count"] = c.execute("SELECT count(*) FROM cleaner_write_operations WHERE account=? AND state IN ('dispatching','submitted')", (self.cleaner.key,)).fetchone()[0]
-            queued_work=c.execute("SELECT 1 FROM cleaner_runs WHERE account=? AND state IN ('queued','accepted','running') LIMIT 1",(self.cleaner.key,)).fetchone()
-            active_batch=self.cleaner._active_manual_batch(c)
-            latest_job=c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind='self_service_requested' ORDER BY sequence DESC LIMIT 1",(self.cleaner.key,)).fetchone()
-            active_job=False
-            if latest_job:
-                job_id=json.loads(latest_job['facts'])['job_id']
-                stage=c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id')=? ORDER BY sequence DESC LIMIT 1",(self.cleaner.key,job_id)).fetchone()
-                facts=json.loads(stage['facts']) if stage else json.loads(latest_job['facts'])
-                active_job=facts.get('state') not in {'complete','partial','failed','no_change'} or bool(facts.get('can_recheck'))
-            result['manual_queue_busy']=bool(queued_work or active_batch or active_job)
-        if not config["owner_configured"] or not config["generation_matches"] or not result["settings"]["baseline_ready"]:
-            result["settings"]["enabled"] = False
-        result.update(configuration=config, registry_ready=self._registry_ready(),
-                      profiles=self.profiles(principal), models=sorted(MODEL_CATALOG))
+        store = self.cleaner.store
+        # One verified snapshot per response. In local mode audit_status
+        # borrows the very same pinned connection, including the seal check.
+        with store.audit_source() if store.separated else nullcontext(None) as local:
+            with nullcontext(local) if local is not None else store.read() as c:
+                if not c.in_transaction:
+                    c.execute("BEGIN")
+                result = self._summary_snapshot(principal, c)
         result['manual_worker_alive']=bool(self.worker_alive and self.worker_alive())
         result['manual_worker_state']=self.worker_status() if self.worker_status else 'not_attached'
+        return result
+
+    def _summary_snapshot(self, principal, c):
+        config = self.configuration(principal, _conn=c)
+        result = self.cleaner.summary(principal, _conn=c)
+        if self.cleaner.store.separated:
+            from packages.application.search_cluster_cleaner_audit_transport import audit_status
+            result['audit_delivery']=audit_status(self.cleaner.store)
+        result["inflight_count"] = c.execute("SELECT count(*) FROM cleaner_write_operations WHERE account=? AND state IN ('dispatching','submitted')", (self.cleaner.key,)).fetchone()[0]
+        queued_work=c.execute("SELECT 1 FROM cleaner_runs WHERE account=? AND state IN ('queued','accepted','running') LIMIT 1",(self.cleaner.key,)).fetchone()
+        active_batch=self.cleaner._active_manual_batch(c)
+        latest_job=c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind='self_service_requested' ORDER BY sequence DESC LIMIT 1",(self.cleaner.key,)).fetchone()
+        active_job=False
+        if latest_job:
+            job_id=json.loads(latest_job['facts'])['job_id']
+            stage=c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id')=? ORDER BY sequence DESC LIMIT 1",(self.cleaner.key,job_id)).fetchone()
+            facts=json.loads(stage['facts']) if stage else json.loads(latest_job['facts'])
+            active_job=facts.get('state') not in {'complete','partial','failed','no_change'} or bool(facts.get('can_recheck'))
+        result['manual_queue_busy']=bool(queued_work or active_batch or active_job)
+        if not config["owner_configured"] or not config["generation_matches"] or not result["settings"]["baseline_ready"]:
+            result["settings"]["enabled"] = False
+        result.update(configuration=config, registry_ready=self._registry_ready(_conn=c),
+                      profiles=self.profiles(principal, _conn=c), models=sorted(MODEL_CATALOG))
         result['last_manual_job']=None
         result['last_manual_batch']=None
         if config['can_edit']:
-            with self.cleaner.store.read() as c:
-                recent=c.execute("SELECT request_id FROM cleaner_requests WHERE account=? AND actor=? AND route='manual-clean' ORDER BY created_at DESC,rowid DESC LIMIT 1",(self.cleaner.key,principal.username.strip().casefold())).fetchone()
-                recent_batch=c.execute("SELECT request_id FROM cleaner_requests WHERE account=? AND actor=? AND route='manual-batches' ORDER BY created_at DESC,rowid DESC LIMIT 1",(self.cleaner.key,principal.username.strip().casefold())).fetchone()
+            recent=c.execute("SELECT request_id FROM cleaner_requests WHERE account=? AND actor=? AND route='manual-clean' ORDER BY created_at DESC,rowid DESC LIMIT 1",(self.cleaner.key,principal.username.strip().casefold())).fetchone()
+            recent_batch=c.execute("SELECT request_id FROM cleaner_requests WHERE account=? AND actor=? AND route='manual-batches' ORDER BY created_at DESC,rowid DESC LIMIT 1",(self.cleaner.key,principal.username.strip().casefold())).fetchone()
             if recent:
-                result['last_manual_job']=self.cleaner.manual_job(recent['request_id'],principal)
+                result['last_manual_job']=self.cleaner.manual_job(recent['request_id'],principal,_conn=c)
             if recent_batch:
-                batch=self.cleaner.manual_batch_snapshot(recent_batch['request_id'],principal)
+                batch=self.cleaner.manual_batch_snapshot(recent_batch['request_id'],principal,_conn=c)
                 result['last_manual_batch']={key:batch[key] for key in ('batch_id','state','stage','created_at','updated_at')}
         result["indicator"] = bool(result["indicator"] or not config["owner_configured"] or not config["generation_matches"] or not result["settings"]["baseline_ready"])
         return result
 
-    def profiles(self, principal: Principal) -> list[dict]:
+    def profiles(self, principal: Principal, *, _conn=None) -> list[dict]:
         principal.require_read()
         cleaner = self.require_service()
-        with cleaner.store.read() as c:
+        with nullcontext(_conn) if _conn is not None else cleaner.store.read() as c:
             rows = c.execute("""SELECT nm_id FROM cleaner_profile_heads WHERE account=?
                 UNION SELECT nm_id FROM cleaner_observations WHERE account=? ORDER BY nm_id""", (cleaner.key, cleaner.key)).fetchall()
             result = []

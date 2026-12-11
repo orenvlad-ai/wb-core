@@ -98,6 +98,58 @@ class CleanerAuthority:
         _atomic(self.snapshot_path, value)
         return value
 
+    def preview_daily_grants(self, cleaner, *, generation, batch_id, expires_at):
+        """Draft the initial allowlist from a frozen daily request, never from a live catalog."""
+        from packages.application.search_cluster_cleaner import batch_child_id
+        from packages.application.search_cluster_cleaner_daily import occurrence_id
+
+        now = self.clock()
+        if not math.isfinite(expires_at) or not now < expires_at <= now + MAX_PERMISSION_LIFETIME:
+            raise ValueError("invalid expiry")
+        if self.path.exists():
+            raise CleanerError("authority_already_initialized", "Список разрешений уже существует", 409)
+        with self.store.read() as conn:
+            conn.execute("BEGIN")
+            if not self.store.separated or not self.store._audit_manifest():
+                raise CleanerError("local_store_required", "Нужна отдельная база чистки", 409)
+            settings = cleaner._settings(conn)
+            occurrence = conn.execute("""SELECT d.*,s.owner,s.actor_authority,s.generation,s.created_at AS slot
+                FROM cleaner_daily_occurrences d JOIN cleaner_daily_schedules s USING(account,schedule_id)
+                WHERE d.account=? AND d.batch_id=? AND d.state='batch_queued' AND s.enabled=1""",
+                (cleaner.key, batch_id)).fetchone()
+            if (not occurrence or generation != settings["generation"] or generation != occurrence["generation"]
+                    or json.loads(occurrence["details"]).get("slot_created_at") != occurrence["slot"]
+                    or occurrence_id(cleaner, occurrence["schedule_id"], occurrence["local_date"]) != batch_id
+                    or cleaner._active_manual_batch(conn) != batch_id):
+                raise CleanerError("schedule_changed", "Нет соответствующего незавершённого запуска", 409)
+            request = conn.execute("""SELECT facts FROM cleaner_events WHERE account=?
+                AND kind='self_service_batch_requested' AND json_extract(facts,'$.batch_id')=?
+                ORDER BY sequence LIMIT 1""", (cleaner.key, batch_id)).fetchone()
+            frozen = json.loads(request[0]) if request else {}
+            if (frozen.get("account_key") != cleaner.key or frozen.get("generation") != generation
+                    or frozen.get("actor") != occurrence["owner"]
+                    or frozen.get("actor_authority") != occurrence["actor_authority"]
+                    or frozen.get("daily_occurrence") != dict(schedule_id=occurrence["schedule_id"],
+                                                               local_date=occurrence["local_date"])
+                    or frozen.get("selected_categories") != ["active"] or not frozen.get("items")):
+                raise CleanerError("batch_authority_mismatch", "Не подтверждён состав плановой чистки", 409)
+            child = conn.execute("""SELECT facts FROM cleaner_events WHERE account=?
+                AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id')=?
+                ORDER BY sequence DESC LIMIT 1""", (cleaner.key, batch_child_id(batch_id, 0))).fetchone()
+            job = json.loads(child[0]) if child else {}
+            if (job.get("batch_id") != batch_id or job.get("batch_index") != 0 or job.get("state") != "waiting"
+                    or job.get("authority_wait_reason") not in {"dispatch_authority_revoked", "dispatch_permissions_missing"}
+                    or job.get("write_run_id") or job.get("stage", "fetching") != "fetching"):
+                raise CleanerError("job_changed", "Первая пара не ожидает начального допуска", 409)
+            targets = []
+            for item in frozen["items"]:
+                if item["status"] != "active" or any(type(item[k]) is not int or item[k] <= 0 for k in ("advert_id","nm_id")):
+                    raise ValueError("invalid frozen pair")
+                targets.append(f"{item['advert_id']}:{item['nm_id']}")
+            if len(set(targets)) != len(targets) or targets[0] != f"{job['advert_id']}:{job['nm_id']}":
+                raise ValueError("inconsistent frozen pairs")
+            return [dict(target=t, rules_version=settings["rules_version"], expires_at=expires_at) for t in targets]
+
     def replace_permissions(
         self, *, account, generation, grants, actor, expected_revision
     ):
@@ -184,6 +236,11 @@ class CleanerAuthority:
     @contextmanager
     def permit(self, admission, target, *, actor=None):
         with self._lock():
+            # Distinguish an unprovisioned owner from individual revocations.
+            # CleanerError is a ValueError, so keep this outside the broad guard.
+            if not self.path.is_file():
+                raise CleanerError("dispatch_permissions_missing",
+                                   "Для службы чистки не настроены разрешения на обработку кампаний", 409)
             try:
                 rights = self._read(self.path)
                 snapshot = self._read(self.snapshot_path)

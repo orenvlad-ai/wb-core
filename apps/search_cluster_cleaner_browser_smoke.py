@@ -332,6 +332,23 @@ def daily_register_browser(output):
      page.set_viewport_size({'width':390,'height':844})
      assert page.locator('[data-keyword-cleaner]').evaluate('(n)=>n.scrollWidth<=n.clientWidth+1')
      page.screenshot(path=str(output/'daily-register-mobile.png'),full_page=True)
+     # A direct return to the schedule must work without the heavy manual
+     # panel, a WB catalogue refresh or expanding the active batch.
+     rows[:] = [dict(base,state='running',wait_reason='dispatch_permissions_missing',
+                     finished_at=None,checked_keys=None,checked_campaigns=None,completed_campaigns=None,
+                     discovered_campaigns=63,confirmed_excluded=None,archived_retired=None,
+                     confirmed_returned=None,deferred_count=None,summary_available=False)]
+     requests=[]
+     page.on('request',lambda req: requests.append(req.url.split(PREFIX)[1]) if PREFIX+'/' in req.url else None)
+     page.reload(wait_until='domcontentloaded')
+     expect(table).to_be_visible()
+     expect(table).to_contain_text('Ожидает допуска')
+     expect(table).to_contain_text('не настроены разрешения')
+     expect(page.locator('[data-kc-scheduled-state]')).to_contain_text('Статус расписания недоступен')
+     expect(page.locator('[data-kc-refresh]')).to_be_hidden()
+     expect(page.locator('[data-kc-scheduled-refresh]')).to_be_visible()
+     assert sorted(requests)==['/daily-schedules','/daily-schedules/history?view=list'],requests
+     page.screenshot(path=str(output/'daily-wait-mobile.png'),full_page=True)
      page.route('**'+PREFIX+'/daily-schedules/history?view=list',lambda r:r.fulfill(status=503,json={}))
      page.locator('[data-kc-scheduled-refresh]').click()
      expect(page.locator('[data-kc-scheduled-timezone]')).to_contain_text('Показан предыдущий список')
@@ -339,6 +356,38 @@ def daily_register_browser(output):
      page.reload()
      page.locator('[data-kc-mode-tab="scheduled"]').click()
      expect(page.locator('[data-kc-scheduled-timezone]')).to_have_text('Не удалось загрузить историю чисток.')
+     page.route('**'+PREFIX+'/targets',lambda r:r.fulfill(json={'loading':True,'items':[]}),times=1)
+     with page.expect_response(lambda r:r.url.endswith(PREFIX+'/targets')):
+      page.locator('[data-kc-mode-tab="manual"]').click()
+     expect(page.locator('[data-kc-refresh]')).to_be_visible()
+     expect(page.locator('[data-kc-target-note]')).to_contain_text('Загружаем названия')
+     page.locator('[data-ads-section="bids"]').click()
+     with page.expect_response(lambda r:r.url.endswith(PREFIX+'/targets')):
+      page.locator('[data-ads-section="keyword-cleaner"]').click()
+     expect(page.locator('[data-kc-target-note]')).not_to_contain_text('Загружаем названия')
+     assert 'cleaner_view=scheduled' not in page.url
+     # A late failure of the hidden manual panel must not replace a valid
+     # schedule or present its generic refresh error below the table.
+     page.set_viewport_size({'width':1440,'height':940})
+     delayed=[]
+     page.route('**'+PREFIX+'/summary',lambda r:delayed.append(r),times=1)
+     page.route('**'+PREFIX+'/daily-schedules/history?view=list',lambda r:r.fulfill(json={'items':rows}))
+     page.route('**'+PREFIX+'/daily-schedules',lambda r:r.fulfill(json={
+         'timezone':'Asia/Yekaterinburg','schedules':[{'time':'03:45','enabled':True}]}))
+     with page.expect_request(lambda r:r.url.endswith(PREFIX+'/summary')):
+      page.reload(wait_until='domcontentloaded')
+     scheduled=page.locator('[data-kc-mode-tab="scheduled"]')
+     scheduled.click()
+     expect(table).to_contain_text('Ожидает допуска')
+     assert len(delayed)==1
+     with page.expect_response(lambda r:r.url.endswith(PREFIX+'/summary')):
+      delayed[0].fulfill(status=503,json={})
+     scheduled.hover()
+     expect(page.locator('[data-kc-message]')).to_have_text('')
+     expect(table).to_be_visible()
+     expect(scheduled).to_have_css('background-color',page.locator('[data-kc-mode-tab="manual"]').evaluate(
+         '(button)=>getComputedStyle(button).color'))
+     page.screenshot(path=str(output/'daily-wait-desktop.png'),full_page=True)
      assert not errors,errors
      browser.close()
 
