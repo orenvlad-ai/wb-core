@@ -128,18 +128,8 @@ class ManualCleanerCoordinator:
         with self.cleaner.store.read() as c:
             from packages.application.change_registry_search_cluster import bidirectional_ready
             if not bidirectional_ready(c):return []
-            rows=c.execute('''WITH ranked AS (
-                SELECT json_extract(facts,'$.job_id') AS id,
-                    json_extract(facts,'$.state') AS state,
-                    ROW_NUMBER() OVER (PARTITION BY json_extract(facts,'$.job_id') ORDER BY sequence DESC) AS newest,
-                    MIN(CASE WHEN kind='self_service_requested' THEN sequence END)
-                        OVER (PARTITION BY json_extract(facts,'$.job_id')) AS requested_at
-                FROM cleaner_events
-                WHERE account=? AND kind LIKE 'self_service_%' AND json_type(facts,'$.job_id') IS NOT NULL
-            ) SELECT id FROM ranked WHERE newest=1 AND requested_at IS NOT NULL
-                AND COALESCE(state,'queued') NOT IN ('complete','partial','failed','no_change')
-                ORDER BY requested_at''',(self.cleaner.key,)).fetchall()
-        return [row['id'] for row in rows]
+            from packages.application.search_cluster_cleaner_indexes import pending_commands
+            return pending_commands(c, self.cleaner.key, batches=False)
 
     def tick(self) -> dict|None:
         jobs=self.pending_jobs()
@@ -210,20 +200,22 @@ class ManualCleanerCoordinator:
                 if job.get('authority_wait_reason')!=exc.code:
                     self._save(job_id,state='waiting',authority_wait_reason=exc.code,error_code=exc.code,error=str(exc))
                 return
-            if job.get('authority_wait_reason'):
-                self._save(job_id,state='running',authority_wait_reason=None,error_code=None,error=None)
-        if self.cleaner.store.separated and not stage.endswith('_apply_claimed'):
+            # Both checks must pass before a waiting job becomes runnable.
+            # A temporary loss of permission must not reset a storage wait.
             from packages.application.search_cluster_cleaner_audit_transport import require_dispatch_capacity
             try:require_dispatch_capacity(self.cleaner.store)
             except CleanerError as exc:
                 if exc.code not in RESOURCE_WAIT_CODES:raise
-                if job.get('resource_wait_reason')!=exc.code:
-                    self._save(job_id,state='waiting',resource_wait_reason=exc.code,resource_wait_at=time.time(),error_code=exc.code,error=str(exc))
+                if job.get('authority_wait_reason') or job.get('resource_wait_reason')!=exc.code or job['state']!='waiting':
+                    self._save(job_id,state='waiting',authority_wait_reason=None,resource_wait_reason=exc.code,
+                               resource_wait_at=job.get('resource_wait_at') or time.time(),error_code=exc.code,error=str(exc))
                 return
-            if job.get('resource_wait_reason'):
-                paused=max(0,time.time()-float(job.get('resource_wait_at') or time.time()))
-                update=dict(state='running',resource_wait_reason=None,resource_wait_at=None,error_code=None,error=None)
-                if job.get('batch_write_deadline_at'):update['batch_write_deadline_at']=float(job['batch_write_deadline_at'])+paused
+            if job.get('resource_wait_reason') or job.get('authority_wait_reason'):
+                update=dict(state='running',authority_wait_reason=None,resource_wait_reason=None,
+                            resource_wait_at=None,error_code=None,error=None)
+                if job.get('resource_wait_at') and job.get('batch_write_deadline_at'):
+                    paused=max(0,time.time()-float(job['resource_wait_at']))
+                    update['batch_write_deadline_at']=float(job['batch_write_deadline_at'])+paused
                 self._save(job_id,**update)
                 job=self._job(job_id)
         if stage=='fetching':

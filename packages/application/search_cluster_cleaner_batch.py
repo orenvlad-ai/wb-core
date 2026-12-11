@@ -206,20 +206,25 @@ def _batch_events(conn,account,batch_id,count):
         run_ids.update(v for v in (initial.get('run_id'),initial.get('scan_run_id'),initial.get('write_run_id')) if v)
     for row in conn.execute("""SELECT run_id,kind,created_at,facts FROM cleaner_events
             WHERE account=? AND kind LIKE 'self_service_%'
-            AND json_extract(facts,'$.job_id') IN (SELECT value FROM json_each(?)) ORDER BY sequence""",
+            AND json_extract(facts,'$.job_id') IN (SELECT value FROM json_each(?))
+            ORDER BY json_extract(facts,'$.job_id') DESC,sequence""",
             (account,json.dumps(job_ids))):
         event=dict(row);facts=json.loads(event['facts'])
         result['jobs'].setdefault(facts['job_id'],[]).append(event)
         run_ids.update(v for v in (event['run_id'],facts.get('scan_run_id'),facts.get('write_run_id')) if v)
     if run_ids:
+        ids=json.dumps(sorted(run_ids))
+        # The former OR plus global ORDER BY forced a walk of every event
+        # for this account. Only relative ordering within a run is observable.
         for row in conn.execute("""SELECT run_id,kind,created_at,facts FROM cleaner_events
-                WHERE account=? AND (
-                    (run_id IN (SELECT value FROM json_each(?)) AND kind IN
-                     ('late_confirmation','initial_empty_basis','partial_snapshot_preview','external_state_drift'))
-                    OR (kind='manual_apply_prepared' AND json_extract(facts,'$.scan_run_id') IN (SELECT value FROM json_each(?))))
-                ORDER BY sequence""",(account,json.dumps(sorted(run_ids)),json.dumps(sorted(run_ids)))):
-            event=dict(row);result['runs'].setdefault(event['run_id'],[]).append(event)
-            if event['kind']=='manual_apply_prepared':result['prepared_scans'].add(json.loads(event['facts'])['scan_run_id'])
+                WHERE account=? AND run_id IN (SELECT value FROM json_each(?))
+                AND kind IN ('late_confirmation','initial_empty_basis','partial_snapshot_preview','external_state_drift')
+                ORDER BY run_id,sequence""",(account,ids)):
+            result['runs'].setdefault(row['run_id'],[]).append(dict(row))
+        for row in conn.execute("""SELECT json_extract(facts,'$.scan_run_id') FROM cleaner_events
+                WHERE account=? AND kind='manual_apply_prepared'
+                AND json_extract(facts,'$.scan_run_id') IN (SELECT value FROM json_each(?))""",(account,ids)):
+            result['prepared_scans'].add(row[0])
     return result
 
 
@@ -418,18 +423,8 @@ class BatchCleanerCoordinator:
         with self.cleaner.store.read() as c:
             from packages.application.change_registry_search_cluster import bidirectional_ready
             if not bidirectional_ready(c):return []
-            rows=c.execute('''WITH ranked AS (
-                SELECT json_extract(facts,'$.batch_id') AS id,
-                    json_extract(facts,'$.state') AS state,
-                    ROW_NUMBER() OVER (PARTITION BY json_extract(facts,'$.batch_id') ORDER BY sequence DESC) AS newest,
-                    MIN(CASE WHEN kind='self_service_batch_requested' THEN sequence END)
-                        OVER (PARTITION BY json_extract(facts,'$.batch_id')) AS requested_at
-                FROM cleaner_events
-                WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_type(facts,'$.batch_id') IS NOT NULL
-            ) SELECT id FROM ranked WHERE newest=1 AND requested_at IS NOT NULL
-                AND COALESCE(state,'queued') NOT IN ('complete','partial','failed')
-                ORDER BY requested_at''',(self.cleaner.key,)).fetchall()
-            return [row['id'] for row in rows]
+            from packages.application.search_cluster_cleaner_indexes import pending_commands
+            return pending_commands(c, self.cleaner.key, batches=True)
 
     def waiting_only(self) -> bool:
         ids=self.pending_batches()

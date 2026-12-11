@@ -462,6 +462,19 @@ class CleanerStore:
             yield conn
 
     @contextmanager
+    def local_schema_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Pin and verify the dedicated owner. DDL must not settle audit reservations."""
+        from packages.contracts.search_cluster_cleaner import CleanerError
+        with self._session(mode="ro", operation="cleaner_schema_owner"):
+            if not self._audit_manifest():
+                raise CleanerError("local_store_required", "Нужна отдельная база чистки", 409)
+            with self._session(mode="rw", operation="cleaner_read_indexes", isolation_level=None,
+                               validate_in_writer=True) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._check_open_file(conn, *self._verified_owner())
+                yield conn
+
+    @contextmanager
     def transaction(self, *, timeout_ms: int = 8000) -> Iterator[sqlite3.Connection]:
         # A manifest pin prevents migration during a transaction. No network
         # occurs here, whether the current owner is legacy or separated.
