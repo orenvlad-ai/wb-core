@@ -64,8 +64,10 @@ def source(conn,*,selected,scope,db_path):
 
 
 def _facts(conn,account,kind,field,identity):
-    row=conn.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE ? AND json_extract(facts,?)=? ORDER BY sequence DESC LIMIT 1",
-        (account,kind,'$.'+field,identity)).fetchone()
+    # Literal paths allow SQLite to use the same indexes as the cleaner.
+    path = {"job_id": "$.job_id", "batch_id": "$.batch_id"}[field]
+    row=conn.execute(f"SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE ? AND json_extract(facts,'{path}')=? ORDER BY sequence DESC LIMIT 1",
+        (account,kind,identity)).fetchone()
     return json.loads(row[0]) if row else {}
 
 
@@ -97,7 +99,7 @@ def _batch_job_facts(conn,account,job_ids):
     """Read child events once in the receipt's existing read snapshot."""
     result={}
     if not job_ids:return result
-    for event in conn.execute("SELECT kind,facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id') IN (SELECT value FROM json_each(?)) ORDER BY sequence DESC",(account,json.dumps(job_ids))):
+    for event in conn.execute("SELECT kind,facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id') IN (SELECT value FROM json_each(?)) ORDER BY json_extract(facts,'$.job_id'),sequence DESC",(account,json.dumps(job_ids))):
         facts=json.loads(event['facts']);job_id=facts['job_id']
         result.setdefault((job_id,'latest'),facts)
         if event['kind']=='self_service_requested':result.setdefault((job_id,'initial'),facts)

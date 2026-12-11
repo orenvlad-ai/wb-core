@@ -765,19 +765,49 @@ def repair_campaign_counts(cleaner,batch_id,*,expected_digest=None,repair_id=Non
                 checked=fields['checked_campaigns'],completed=fields['completed_campaigns'])
 
 
+def _current_wait(conn, account, batch_id, index):
+    """Only report a wait for the active child. Historical failures are not live alarms."""
+    from packages.application.search_cluster_cleaner import batch_child_id
+
+    if type(index) is not int or index < 0:
+        return None
+    child = conn.execute("""SELECT facts FROM cleaner_events WHERE account=?
+        AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id')=?
+        ORDER BY sequence DESC LIMIT 1""", (account, batch_child_id(batch_id, index))).fetchone()
+    if not child:
+        return None
+    facts = json.loads(child[0])
+    if (facts.get("batch_id") != batch_id or facts.get("batch_index") != index
+            or facts.get("state") != "waiting"):
+        return None
+    reason = facts.get("authority_wait_reason") or facts.get("resource_wait_reason")
+    if reason == "dispatch_permissions_missing":
+        return "dispatch_permissions_missing"
+    if facts.get("authority_wait_reason") or str(reason).startswith("dispatch_"):
+        return "dispatch_authority_wait"
+    if facts.get("resource_wait_reason"):
+        return "resource_wait"
+    return None
+
+
 def history(cleaner,principal:Principal,*,limit:int=30,saved_only:bool=False) -> dict:
     principal.require_read()
     if not schema_ready(cleaner):return dict(items=[],timezone='Asia/Yekaterinburg',available=False)
     with cleaner.store.read() as c:
+        c.execute('BEGIN')
         rows=c.execute('SELECT * FROM cleaner_daily_occurrences WHERE account=? ORDER BY due_at DESC LIMIT ?',
                        (cleaner.key,min(max(limit,1),100))).fetchall()
         queued=[row['batch_id'] for row in rows if row['state']=='batch_queued']
         batch_states={}
+        waits={}
         for batch_id in queued:
-            latest=c.execute("""SELECT json_extract(facts,'$.state') FROM cleaner_events
-                WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_extract(facts,'$.batch_id')=?
+            latest=c.execute("""SELECT json_extract(facts,'$.state'),json_extract(facts,'$.current_index')
+                FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_extract(facts,'$.batch_id')=?
                 ORDER BY sequence DESC LIMIT 1""",(cleaner.key,batch_id)).fetchone()
-            if latest:batch_states[batch_id]=latest[0] or 'queued'
+            if latest:
+                batch_states[batch_id]=latest[0] or 'queued'
+                if latest[0] == 'running':
+                    waits[batch_id] = _current_wait(c, cleaner.key, batch_id, latest[1])
     result=[]
     for row in rows:
         item=dict(schedule_id=row['schedule_id'],local_date=row['local_date'],due_at=row['due_at'],
@@ -785,6 +815,8 @@ def history(cleaner,principal:Principal,*,limit:int=30,saved_only:bool=False) ->
                   batch_id=row['batch_id'],discovered_campaigns=row['discovered_count'],
                   details=json.loads(row['details']),reason=row['reason'],checked_campaigns=row['checked_campaign_count'],
                   checked_keys=None,excluded=None,returned=None)
+        if row['state'] == 'batch_queued' and waits.get(row['batch_id']):
+            item['wait_reason'] = waits[row['batch_id']]
         item['checked_keys']=item['details'].get('checked_keys')
         item['excluded']=item['details'].get('excluded')
         item['returned']=item['details'].get('returned')

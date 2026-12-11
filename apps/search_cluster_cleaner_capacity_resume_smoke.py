@@ -169,7 +169,7 @@ class CapacityResumeTests(unittest.TestCase):
             self.assertEqual(len(f.fake.writes), 1)
 
     def test_final_permission_and_disk_races_keep_original_manual_identity(self):
-        for reason in ["dispatch_authority_revoked", "audit_storage_budget"]:
+        for reason in ["dispatch_authority_revoked", "dispatch_permissions_missing", "audit_storage_budget"]:
             with self.subTest(reason=reason), fixture() as f:
                 split(f)
                 disable(f)
@@ -197,7 +197,7 @@ class CapacityResumeTests(unittest.TestCase):
                 p = worker.preview(run_id=run, targets=[target])
                 seam = (
                     "packages.application.search_cluster_cleaner_authority.CleanerAuthority.permit"
-                    if reason == "dispatch_authority_revoked"
+                    if reason.startswith("dispatch_")
                     else "packages.application.search_cluster_cleaner_storage_budget.require_headroom"
                 )
                 with patch(

@@ -513,7 +513,13 @@ class KeywordCleaner:
             request=c.execute("SELECT actor,outcome,created_at FROM cleaner_requests WHERE account=? AND request_id=? AND route='manual-batches'",(self.key,batch_id)).fetchone()
             if not request or request['actor']!=principal.username.strip().casefold():
                 raise CleanerError('not_found','Массовая чистка не найдена',404)
-            rows=c.execute("SELECT kind,created_at,facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_extract(facts,'$.batch_id')=? ORDER BY sequence",(self.key,batch_id)).fetchall()
+            # A batch event is a full snapshot. Load only the immutable first
+            # and latest records in one statement, even after a long retry series.
+            rows=c.execute("""WITH bounds AS (
+                SELECT min(sequence) AS first, max(sequence) AS last FROM cleaner_events
+                WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_extract(facts,'$.batch_id')=?
+            ) SELECT created_at,facts FROM cleaner_events, bounds
+              WHERE sequence IN (bounds.first,bounds.last) ORDER BY sequence""",(self.key,batch_id)).fetchall()
             if not rows:raise CleanerError('batch_journal_missing','Журнал массовой чистки недоступен',503)
             original=json.loads(rows[0]['facts']);latest=json.loads(rows[-1]['facts'])
             return dict(batch_id=batch_id,items=original['items'],selected_categories=original['selected_categories'],
@@ -699,7 +705,7 @@ class KeywordCleaner:
                 raise CleanerError('not_found','Ручная чистка не найдена',404)
             initial=json.loads(request['outcome'])
             if _events is not None and _events['account']!=self.key:raise CleanerError('account_mismatch','Снимок другого аккаунта',409)
-            events=([dict(row) for row in c.execute("SELECT kind,created_at,facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id')=? ORDER BY sequence",(self.key,job_id))]
+            events=(c.execute("SELECT kind,created_at,facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.job_id')=? ORDER BY sequence DESC LIMIT 1",(self.key,job_id)).fetchall()
                     if _events is None else _events['jobs'].get(job_id,[]))
             latest=json.loads(events[-1]['facts']) if events else {}
             result=dict(initial)
@@ -1522,9 +1528,9 @@ class KeywordCleaner:
             if row['kind']=='late_confirmation':result['late_returned']+=facts.get('returned',0)
         return result
 
-    def summary(self,principal:Principal) -> dict:
+    def summary(self,principal:Principal,*,_conn=None) -> dict:
         principal.require_read();now=self.clock()
-        with self.store.read() as c:
+        with nullcontext(_conn) if _conn is not None else self.store.read() as c:
             s=self._settings(c)
             last=c.execute("SELECT * FROM cleaner_runs WHERE account=? AND kind='scan' ORDER BY created_at DESC LIMIT 1",(self.key,)).fetchone()
             active=c.execute("SELECT * FROM cleaner_runs WHERE account=? AND state IN('accepted','running')",(self.key,)).fetchone()

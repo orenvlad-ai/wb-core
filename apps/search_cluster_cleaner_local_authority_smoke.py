@@ -351,6 +351,157 @@ class AuthorityChecks(unittest.TestCase):
         with f.worker() as (w, _, __):
             return w.tick()
 
+    def test_daily_permission_preview_resumes_only_the_original_child(self):
+        import time
+        from types import SimpleNamespace
+        from apps.search_cluster_cleaner_write_fixture import OWNER
+        from packages.application.search_cluster_cleaner import batch_child_id
+        from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+        from packages.application.search_cluster_cleaner_daily import history, occurrence_id
+        from packages.application.search_cluster_cleaner_self_service import ManualCleanerCoordinator
+        from packages.application.search_cluster_cleaner_batch import BatchCleanerCoordinator
+        from packages.application.search_cluster_cleaner_web import CleanerWeb
+
+        with fixture() as f:
+            self.activate(f)
+            auth = CleanerAuthority(f.guard.directory, f.store)
+            auth.path.unlink()  # Fresh migration with no pair grants.
+            day = "2026-09-11"
+            batch = occurrence_id(f.app, "default", day)
+            child = batch_child_id(batch, 0)
+            target = dict(advert_id=11, nm_id=101)
+            with f.store.transaction() as c:
+                c.execute("UPDATE cleaner_settings SET enabled=0")
+                c.execute("UPDATE cleaner_daily_schedules SET enabled=1")
+                created = c.execute("SELECT created_at FROM cleaner_daily_schedules").fetchone()[0]
+                c.execute("""INSERT INTO cleaner_daily_occurrences
+                    (account,schedule_id,local_date,due_at,state,batch_id,details,reason,created_at,updated_at)
+                    VALUES(?,'default',?,?,'pending',?,?,'',?,?)""",
+                    (f.app.key, day, f.clock(), batch, json.dumps(dict(slot_created_at=created)), f.clock(), f.clock()))
+            f.app.start_manual_batch(dict(request_id=batch, targets=[target], selected_categories=["active"]), OWNER,
+                snapshot=[dict(target, eligible=True, status="active", status_code=9, campaign_name="Test", product_title="Test")],
+                daily_occurrence=("default", day))
+            with f.store.transaction() as c:
+                c.execute("UPDATE cleaner_daily_occurrences SET state='batch_queued' WHERE batch_id=?", (batch,))
+            f.app.record_manual_batch(batch, state="running", stage="fetching", current_index=0)
+            job = f.app.start_manual_clean(dict(target, request_id=child), OWNER, batch_id=batch, batch_index=0)
+            worker = ManualCleanerCoordinator(f.app, SimpleNamespace(admission_dir=f.guard.directory))
+            parent = BatchCleanerCoordinator(f.app, generation="g1")
+            before = (worker.pending_jobs(), parent.pending_batches())
+            self.assertEqual(before, ([child], [batch]))
+            self.install_read_indexes(f)
+            self.assertEqual(before, (worker.pending_jobs(), parent.pending_batches()))
+            for _ in range(2):
+                saved = worker.tick()
+                self.assertEqual(saved["authority_wait_reason"], "dispatch_permissions_missing")
+                self.assertEqual(saved["scan_run_id"], job["run_id"])
+            row = history(f.app, OWNER, saved_only=True)["items"][0]
+            self.assertEqual(row["wait_reason"], "dispatch_permissions_missing")
+            self.assertIsNone(row["checked_keys"])
+            web = CleanerWeb(f.app, generation="g1")
+            self.assertEqual(web.summary(OWNER)["last_manual_job"]["job_id"], child)
+            args = dict(generation="g1", batch_id=batch, expires_at=time.time()+3600)
+            with self.assertRaises(CleanerError):
+                auth.preview_daily_grants(f.app, **dict(args, generation="old"))
+            with self.assertRaises(ValueError):
+                auth.preview_daily_grants(f.app, **dict(args, expires_at=time.time()+31*86400))
+            grants = auth.preview_daily_grants(f.app, **args)
+            self.assertEqual([g["target"] for g in grants], ["11:101"])
+            self.assertFalse(auth.path.exists())
+            auth.replace_permissions(account=f.account, generation="g1", actor="owner", expected_revision=0, grants=grants)
+            with self.assertRaises(CleanerError):
+                auth.preview_daily_grants(f.app, **args)
+            # A second blocker can appear and disappear without freeing disk.
+            denied = CleanerError("audit_storage_budget", "fixture low space", 423)
+            with patch("packages.application.search_cluster_cleaner_audit_transport.require_dispatch_capacity",
+                       side_effect=denied), patch.object(worker, "_launch") as blocked:
+                since = worker.tick()["resource_wait_at"]
+                saved_rights = auth.path.with_suffix(".held")
+                auth.path.rename(saved_rights)
+                self.assertEqual(worker.tick()["authority_wait_reason"], "dispatch_permissions_missing")
+                saved_rights.rename(auth.path)
+                for _ in range(2):
+                    waiting = worker.tick()
+                    self.assertEqual(waiting["state"], "waiting")
+                    self.assertEqual(waiting["resource_wait_at"], since)
+                    self.assertEqual(waiting["scan_run_id"], job["run_id"])
+                    self.assertIsNone(waiting["authority_wait_reason"])
+                    self.assertEqual(history(f.app, OWNER, saved_only=True)["items"][0]["wait_reason"], "resource_wait")
+                blocked.assert_not_called()
+            with patch.object(worker, "_launch", return_value=dict(prestate_sha256="before", candidate_sha256="candidate")) as launch:
+                resumed = worker.tick()
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0], "preview")
+                self.assertEqual(launch.call_args.args[2]["run_id"], job["run_id"])
+            self.assertEqual(resumed["stage"], "scan_ready")
+            self.assertNotIn("wait_reason", history(f.app, OWNER, saved_only=True)["items"][0])
+            self.assertEqual(worker.pending_jobs(), [child])
+            self.assertEqual(f.fake.writes, [])
+
+    def install_read_indexes(self, f):
+        from packages.application import business_data_maintenance_pause as pause
+        from packages.application.search_cluster_cleaner_indexes import prepare_indexes
+        runtime = f.store.registry.runtime_dir
+        window = dict(window_id="fixture-0265", plan_fingerprint=pause.fingerprint({}))
+        actor = dict(actor="fixture", reason="test local index installation")
+        state = dict(**window, schema_version=pause.SCHEMA, phase="held", hold_readback=dict(quiet=True),
+                     baseline={}, baseline_fingerprint=window["plan_fingerprint"])
+        pause.acquire_barrier(runtime, **window, **actor, window_kind="maintenance_pause",
+                              approval_reference=window["window_id"])
+        pause.save_state(runtime, state, "fixture")
+        pause.confirm_barrier_hold(runtime, **window, maintenance_state=state)
+        try:
+            with self.assertRaises(CleanerError):
+                prepare_indexes(f.store, apply_window="other-window")
+            with pause._ExclusiveRestoreLock(runtime), self.assertRaises(RuntimeError):
+                prepare_indexes(f.store, apply_window=window["window_id"])
+            self.assertTrue(prepare_indexes(f.store, apply_window=window["window_id"])["ready"])
+        finally:
+            pause.release_barrier(runtime, **window, **actor,
+                                  restore_readback=dict(status="restored", exact_prior_state_restored=True))
+            pause.save_state(runtime, dict(state, phase="restored"), "fixture")
+
+    def test_index_install_is_explicit_bound_atomic_and_preserves_history(self):
+        from apps.search_cluster_cleaner_write_fixture import OWNER
+        from packages.application.search_cluster_cleaner_indexes import prepare_indexes, INDEXES
+        from packages.application.search_cluster_cleaner_web import CleanerWeb
+
+        with fixture() as f:
+            with self.assertRaises(CleanerError):
+                prepare_indexes(f.store, apply_window="fixture")
+            self.activate(f)
+            web = CleanerWeb(f.app, generation="g1")
+            original = web.summary(OWNER)
+            proof = f.guard.path.read_bytes()
+            self.assertEqual(prepare_indexes(f.store)["missing"], list(INDEXES))
+            with self.assertRaises(CleanerError):
+                prepare_indexes(f.store, apply_window="wrong")
+            from packages.application import search_cluster_cleaner_storage_budget as budget
+            denied = CleanerError("audit_storage_budget", "fixture out of space", 423)
+            for point in ("before", "commit"):
+                with self.subTest(point=point), patch.object(
+                    budget, "require_headroom", side_effect=[denied] if point == "before" else [{}, denied]
+                ), self.assertRaisesRegex(CleanerError, "fixture out of space"):
+                    self.install_read_indexes(f)
+                self.assertEqual(prepare_indexes(f.store)["missing"], list(INDEXES))
+            with patch.dict(INDEXES, {"cleaner_fixture_broken": "absent_entity(value)"}):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.install_read_indexes(f)
+            self.assertEqual(prepare_indexes(f.store)["missing"], list(INDEXES))
+            self.install_read_indexes(f)
+            self.assertEqual(prepare_indexes(f.store, apply_window="fixture")["requested"], [])
+            self.assertEqual(original, web.summary(OWNER))
+            self.assertEqual(proof, f.guard.path.read_bytes())
+            with f.store.read() as c:
+                plan = c.execute("""EXPLAIN QUERY PLAN SELECT actor,outcome FROM cleaner_requests
+                    WHERE account=? AND request_id=? AND route='manual-clean'""", (f.app.key, "irrelevant"))
+                self.assertTrue(any("cleaner_request_identity" in row[3] for row in plan))
+                for key, index in (("batch_id","cleaner_event_batch"), ("job_id","cleaner_event_job")):
+                    plan = c.execute(f"""EXPLAIN QUERY PLAN SELECT facts FROM cleaner_events
+                        WHERE account=? AND kind LIKE 'self_service_%' AND json_extract(facts,'$.{key}')=?
+                        ORDER BY sequence DESC LIMIT 1""", (f.app.key, "irrelevant")).fetchall()
+                    self.assertTrue(any(index in str(r[3]) for r in plan), [r[3] for r in plan])
+
     def test_warehouse_writer_lost_response_restart_zero_common_writes(self):
         with fixture() as f:
             self.activate(f)

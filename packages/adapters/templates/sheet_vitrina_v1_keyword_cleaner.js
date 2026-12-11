@@ -8,6 +8,12 @@
       batch:{eligibility:null,loading:false,error:null,selection:new Set(),selectionInitialized:false,selectionKey:null,selectionDropped:[],storageKey:null,rejectionKey:null,job:null,startedAt:null,timer:null,eligibilityTimer:null,polling:false,submitting:false,submitState:null,submitError:null,rechecking:false,details:new Map(),expanded:null,page:0,tableViews:new Map()}};
     const kcStates = {queued:'Ожидает проверки',accepted:'Проверка принята',running:'Проверка идёт',complete:'Выполнено',partial:'Выполнено частично',failed:'Не выполнено',stopped:'Остановлено',unresolved:'Проверяем результат WB',requires_review:'Требует разбора'};
     const kcReasons = {current_card_drift:'Изменились свойства товара, влияющие на правила чистки. Проверьте совместимость, тип и рамку.',current_card_semantics_unavailable:'WB не подтвердил совместимость, тип или рамку товара. Чистка остановлена до проверки карточки.',approved_card_source_mismatch:'Утверждённая карточка не подтверждает профиль товара. Нужна проверка исходной базы.',card_evidence_unavailable:'Проверка карточек товара не пройдена. Откройте пары для точных причин.',not_initialized:'Чистка ещё не настроена на сервере.',worker_heartbeat_missing:'Исполнитель давно не сообщал о работе.',scheduled_run_overdue:'Проверка по расписанию не была принята вовремя.',last_scan_partial:'Последняя проверка завершилась с ошибками или неполными данными.',profile_required:'Нужна настройка товара.',campaign_unavailable:'Кампания недоступна для проверки.',campaign_sku_missing:'WB не подтвердил этот товар в кампании.',campaign_catalog_unavailable:'Не удалось получить названия кампаний от WB. Повторяем чтение.',catalog_timeout:'WB не ответил вовремя. Повторяем чтение списка.',unsupported_campaign_status:'Для этого статуса кампания пока недоступна для чистки.',not_approved:'Пара не допущена к ручной чистке.',sku_not_approved:'Товар не допущен к ручной чистке.',manual_profile_mismatch:'Профиль товара не соответствует кампании.',target_held:'Чистка этой пары приостановлена.',batch_target_ineligible:'Пара больше недоступна. Обновите список.',batch_catalog_stale:'Список кампаний устарел. Обновите данные.',contract_not_verified:'Для этой кампании возможность обработки ещё не подтверждена.',payment_type_not_cpm:'Кампания не использует CPM.',read_failed:'Не удалось получить ключи от WB.',read_timeout:'WB не ответил вовремя.',source_incomplete:'WB вернул неполные данные.',minus_pair_omitted:'WB не вернул полный список исключений. Доступные ключи показаны предварительно; запись заблокирована.',budget_exhausted:'За отведённое время удалось проверить часть кампаний.',rate_limit:'Ожидаем доступности WB после ограничения запросов.',manual_admission_unavailable:'Список кампаний сейчас недоступен. Обновите данные позже.',account_mismatch:'Аккаунт WB не совпадает с владельцем чистки.',owner_session_required:'Нужна сессия назначенного владельца.',wb_unavailable:'WB временно недоступен. Проверка продолжится.',readback_pending:'Ожидаем подтверждения списка исключений от WB.',statistics_missing:'Нет точной статистики WB для части ключей; изменение отложено.',registry_upgrade_required:'Требуется техническое обновление реестра. Ручной запуск пока недоступен.'};
+    const kcWaitNotes={
+      dispatch_permissions_missing:'Для службы чистки не настроены разрешения на обработку кампаний.',
+      dispatch_authority_wait:'Ожидаем подтверждения допуска и актуального справочника товаров.',
+      resource_wait:'Служба ждёт доступности хранилища.'
+    };
+    Object.assign(kcReasons,kcWaitNotes,{dispatch_authority_revoked:kcWaitNotes.dispatch_authority_wait});
     const kcManualStages={fetching:'Получаем ключи и статистику WB',scan_ready:'Сверяем доступные ключи',scan_apply_claimed:'Сверяем доступные ключи',classifying:'Сверяем правила товара',prepare_ready:'Готовим изменения',prepare_previewed:'Проверяем состав изменений',prepare_apply_claimed:'Готовим изменения',write_previewing:'Сверяем список исключений WB',write_ready:'Изменение готово к отправке',write_apply_claimed:'Проверяем результат записи в WB',finished:'Собираем результат'};
     const kcManualHistoryState={queued:'Ожидает проверки',running:'Проверка идёт',ambiguous:'Уточняем результат WB',complete:'Чистка завершена',partial:'Чистка завершена частично',failed:'Чистка не выполнена',no_change:'Новых изменений нет'};
     const kcManualWorkerNotes={busy:'Исполнитель занят текущей проверкой. Попробуйте позже.',waiting_wb:'Группа ждёт повторного чтения WB. Новая чистка начнётся после её завершения.',armed:'Ручная чистка будет доступна после выпуска сервиса.',deployment_wait:'Ручная чистка будет доступна после выпуска сервиса.',storage_wait:'Исполнитель временно не может продолжить работу. Повторяем проверку состояния.',down:'Исполнитель ручной чистки не отвечает. Попробуйте позже.',starting:'Исполнитель ручной чистки запускается.',not_attached:'Исполнитель ручной чистки ещё не подключён.'};
@@ -86,10 +92,10 @@
       const knownJobTarget=job&&Number.isSafeInteger(job.advert_id)&&job.advert_id>0&&Number.isSafeInteger(job.nm_id)&&job.nm_id>0?{advert_id:job.advert_id,nm_id:job.nm_id}:null;
       const identity=selected||(!manual.targetTouched&&job&&(jobTarget||saved||knownJobTarget));exact.hidden=!identity;if(identity)exact.textContent='Выбрано: '+(identity.campaign_name||'Кампания')+' · кампания '+identity.advert_id+'; '+(identity.product_title||'товар WB')+' · товар WB '+identity.nm_id+'.';
       const note=active?'Чистим только выбранную пару.':manual.targetError?kcReason(manual.targetError):manual.targetLoading||!manual.targets?'Загружаем названия доступных кампаний и товаров…':!namedTargets.length?'Доступных кампаний с проверенными названиями пока нет. Обновите данные позже.':job&&job.state==='partial'&&job.can_recheck?'Сначала проверьте результат текущей операции WB.':selected&&selected.held_reason?'Чистка этой пары приостановлена: '+kcReason(selected.held_reason):selected&&!selected.profile_ready?'Для этого товара сначала настройте профиль.':!ready?'Ручной режим ожидает настройки.':!kc.summary.configuration.can_edit?'Запуск доступен только назначенному владельцу.':!kcManualWorkerReady()?(kcManualWorkerNotes[kc.summary.manual_worker_state]||'Исполнитель ручной чистки пока недоступен.'):kc.summary.manual_queue_busy?'Предыдущее задание ещё выполняется или ожидает сверки.':selected?'Запуск касается только выбранной пары.':'Выберите кампанию, затем товар.';kcText('target-note',note);}
-    async function kcManualTargets(refresh=false){clearTimeout(kc.manual.targetTimer);try{const data=await kcGet('/targets'+(refresh?'?refresh=1':''));kc.manual.targets=Array.isArray(data.items)?data.items:[];kc.manual.targetLoading=!!data.loading;kc.manual.targetError=data.error||null;}catch(error){kc.manual.targetLoading=false;kc.manual.targetError=error.code||error.message||'manual_admission_unavailable';}kcManualRender();if((kc.manual.targetLoading||kc.manual.targetError)&&kcVisible())kc.manual.targetTimer=setTimeout(()=>kcManualTargets(),kc.manual.targetError?5000:2000);}
-    function kcManualSchedule(){clearTimeout(kc.manual.timer);if(!kcVisible()||!kcManualActive()||kc.manual.polling)return;kc.manual.timer=setTimeout(kcManualPoll,2000);}
+    async function kcManualTargets(refresh=false){clearTimeout(kc.manual.targetTimer);if(kcMode==='scheduled')return;try{const data=await kcGet('/targets'+(refresh?'?refresh=1':''));kc.manual.targets=Array.isArray(data.items)?data.items:[];kc.manual.targetLoading=!!data.loading;kc.manual.targetError=data.error||null;}catch(error){kc.manual.targetLoading=false;kc.manual.targetError=error.code||error.message||'manual_admission_unavailable';}kcManualRender();if((kc.manual.targetLoading||kc.manual.targetError)&&kcVisible()&&kcMode==='manual')kc.manual.targetTimer=setTimeout(()=>kcManualTargets(),kc.manual.targetError?5000:2000);}
+    function kcManualSchedule(){clearTimeout(kc.manual.timer);if(kcMode==='scheduled'||!kcVisible()||!kcManualActive()||kc.manual.polling)return;kc.manual.timer=setTimeout(kcManualPoll,2000);}
     async function kcManualLoadRun(){const job=kc.manual.job;if(!job||!job.write_run_id||kc.manual.run)return;try{const run=await kcGet('/runs/'+encodeURIComponent(job.write_run_id));if(kc.manual.job&&kc.manual.job.job_id===job.job_id){kc.manual.run=run;kcManualRender();}}catch(_){kcMessage('Подробности записи WB пока недоступны. Нажмите «Обновить данные».');}}
-    async function kcManualPoll(){const manual=kc.manual;if(!manual.job||manual.polling||!kcVisible())return;manual.polling=true;try{const job=await kcGet('/manual-clean/'+encodeURIComponent(manual.job.job_id));if(manual.job&&manual.job.job_id!==job.job_id)return;manual.job=job;
+    async function kcManualPoll(){const manual=kc.manual;if(kcMode==='scheduled'||!manual.job||manual.polling||!kcVisible())return;manual.polling=true;try{const job=await kcGet('/manual-clean/'+encodeURIComponent(manual.job.job_id));if(manual.job&&manual.job.job_id!==job.job_id)return;manual.job=job;
         // A batch child belongs to the accepted parent command. Poll its progress
         // without presenting the child's internal receipt as a new user action.
         if(!job.batch_id)kcShowReceipt(job);
@@ -131,9 +137,9 @@
         batch.submitState='checking';kcBatchRender();pending.checks++;kcBatchPersistPending();try{const saved=await kcGet('/requests/'+encodeURIComponent(pending.request_id));if(saved&&saved.batch_id){kcOutcome(saved);kcClearPending();batch.submitState='accepted';kcMessage('Массовая чистка принята.');break;}throw new Error('unexpected request result');}catch(error){if(error.status===404&&pending.retry_receipt&&pending.definite_only===true){if(pending.attempts<3){await kcBatchPause(pending.retry_after_ms);next='post';continue;}kcBatchRejected('После повторных попыток. Можно запустить снова.');break;}if(pending.checks>=6){batch.submitState='waiting';kcMessage('Приём запуска пока не подтверждён. Номер запроса сохранён; проверьте результат.');break;}await kcBatchPause(2000);next='get';}}
       if(kc.pending===pending&&batch.submitState!=='waiting'){batch.submitState='waiting';kcMessage('Приём запуска пока не подтверждён. Номер запроса сохранён; проверьте результат.');}}
       finally{batch.submitting=false;kc.busy=false;kcRender();await kcLoad();}}
-    function kcBatchSchedule(){clearTimeout(kc.batch.timer);if(!kcVisible()||!kcBatchBusy()||kc.batch.polling)return;kc.batch.timer=setTimeout(kcBatchPoll,kc.batch.job?.state==='retry_wait'?10000:2000);}
+    function kcBatchSchedule(){clearTimeout(kc.batch.timer);if(kcMode==='scheduled'||!kcVisible()||!kcBatchBusy()||kc.batch.polling)return;kc.batch.timer=setTimeout(kcBatchPoll,kc.batch.job?.state==='retry_wait'?10000:2000);}
     function kcRefreshTerminalSummary(retries=8){if(kc.loading){if(retries>0)setTimeout(()=>kcRefreshTerminalSummary(retries-1),250);return;}kcLoad();}
-    async function kcBatchPoll(){const batch=kc.batch;if(!batch.job||batch.polling||!kcVisible())return;batch.polling=true;try{const old=batch.job,job=await kcGet('/manual-batches/'+encodeURIComponent(old.batch_id));if(!batch.job||batch.job.batch_id!==job.batch_id)return;const changed=old.updated_at!==job.updated_at||old.state!==job.state;if(changed)batch.details.clear();batch.job=job;kcBatchSave();if(kcNode('message').textContent.includes('Связь с массовой чисткой прервалась'))kcMessage('');kcRender();if(changed&&batch.expanded!=null)kcBatchLoadDetail(batch.expanded);if(changed&&['complete','partial','failed'].includes(job.state))kcRefreshTerminalSummary();}catch(error){kcMessage(error.status===401?'Сессия закончилась. Войдите заново.':'Связь с массовой чисткой прервалась. Повторяем только чтение результата.');}finally{batch.polling=false;kcBatchSchedule();}}
+    async function kcBatchPoll(){const batch=kc.batch;if(kcMode==='scheduled'||!batch.job||batch.polling||!kcVisible())return;batch.polling=true;try{const old=batch.job,job=await kcGet('/manual-batches/'+encodeURIComponent(old.batch_id));if(!batch.job||batch.job.batch_id!==job.batch_id)return;const changed=old.updated_at!==job.updated_at||old.state!==job.state;if(changed)batch.details.clear();batch.job=job;kcBatchSave();if(kcNode('message').textContent.includes('Связь с массовой чисткой прервалась'))kcMessage('');kcRender();if(changed&&batch.expanded!=null)kcBatchLoadDetail(batch.expanded);if(changed&&['complete','partial','failed'].includes(job.state))kcRefreshTerminalSummary();}catch(error){kcMessage(error.status===401?'Сессия закончилась. Войдите заново.':'Связь с массовой чисткой прервалась. Повторяем только чтение результата.');}finally{batch.polling=false;kcBatchSchedule();}}
     async function kcBatchLoadDetail(index){const batch=kc.batch,job=batch.job;if(!job||batch.details.has(index))return;try{const detail=await kcGet('/manual-batches/'+encodeURIComponent(job.batch_id)+'/items/'+index);if(batch.job&&batch.job.batch_id===job.batch_id){batch.details.set(index,detail);kcBatchRender();}}catch(_){kcMessage('Не удалось загрузить ключи этой пары. Нажмите «Подробности» ещё раз.');batch.expanded=null;kcBatchRender();}}
     async function kcBatchDetail(index){const batch=kc.batch;if(!batch.job)return;if(batch.expanded===index){batch.expanded=null;kcBatchRender();return;}batch.expanded=index;kcBatchRender();kcBatchLoadDetail(index);}
     async function kcBatchRecheck(job){const batch=kc.batch;if(!job||!job.job_id||!job.can_recheck||!kcManualWorkerReady()||batch.rechecking)return;batch.rechecking=true;batch.details.delete(batch.expanded);kcBatchRender();try{await kcCommand('/manual-clean/'+encodeURIComponent(job.job_id)+'/recheck',{});}finally{batch.rechecking=false;batch.details.delete(batch.expanded);await kcBatchPoll();if(batch.expanded!=null)kcBatchLoadDetail(batch.expanded);}}
@@ -161,26 +167,61 @@
       clearTimeout(kc.timer);
       clearTimeout(kc.manual.timer);
       clearTimeout(kc.batch.timer);
+      clearTimeout(kcScheduledTimer);
+      clearTimeout(kc.manual.targetTimer);
       if (selected === 'bids') {
         ensureAdsLoaded();
         kcLoadBadge();
       } else if (selected === 'keyword-cleaner') {
-        kcPage(url.searchParams.get('cleaner_view') || 'overview', false);
+        const view=url.searchParams.get('cleaner_view') || 'overview';
+        kcPage(view, false);
+        if(view==='scheduled'||(kcMode==='scheduled'&&kc.page==='overview')){
+          kcSetMode('scheduled',view!=='scheduled');return;
+        }
         kcLoad();
         kcScheduleStatus();
+        if(kc.manual.targetLoading||kc.manual.targetError)kcManualTargets();
         kcManualSchedule();
         kcBatchSchedule();
       }
     }
-    async function kcLoadBadge(){try{const data=await kcGet('/summary');document.querySelector('[data-kc-indicator]').hidden=!data.indicator;}catch(_){document.querySelector('[data-kc-indicator]').hidden=false;}}
+    async function kcLoadBadge(){try{const data=await kcReadSummary();document.querySelector('[data-kc-indicator]').hidden=!data.indicator;}catch(_){document.querySelector('[data-kc-indicator]').hidden=false;}}
     document.querySelectorAll('[data-ads-section]').forEach(button=>button.addEventListener('click',()=>activateAdsSection(button.dataset.adsSection)));
     function kcPage(name,persist=true){kc.page=['history','profiles'].includes(name)?name:'overview';kcRoot.querySelectorAll('[data-kc-page]').forEach(node=>node.hidden=node.dataset.kcPage!==kc.page);if(persist){const url=new URL(location.href);if(kc.page==='overview')url.searchParams.delete('cleaner_view');else url.searchParams.set('cleaner_view',kc.page);history.replaceState({},'',url);}if(kc.page==='history')kcLoadHistory();if(kc.page==='profiles')kcRenderProfiles();if(kc.page==='overview'&&kcMode==='scheduled')kcScheduledLoad();}
     let kcMode='manual',kcScheduledTimer=null,kcScheduledLoading=false;
     let kcScheduleStatusAt=0,kcScheduleStatusLoading=false;
-    async function kcScheduleStatus(force=false){if(kcScheduleStatusLoading||!kcVisible()||!force&&Date.now()-kcScheduleStatusAt<30000)return;kcScheduleStatusLoading=true;try{const data=await kcGet('/daily-schedules');const active=data.schedules.filter(row=>row.enabled).map(row=>row.time);kcText('schedule-label',active.length?'Расписание: '+active.join(', ')+' · '+data.timezone:'Расписание выключено');kcScheduleStatusAt=Date.now();}catch(_){kcText('schedule-label','Статус расписания недоступен');}finally{kcScheduleStatusLoading=false;}}
-    function kcSetMode(mode){kcMode=mode==='scheduled'?'scheduled':'manual';kcNode('manual-mode').hidden=kcMode!=='manual';kcNode('scheduled-mode').hidden=kcMode!=='scheduled';kcRoot.querySelectorAll('[data-kc-mode-tab]').forEach(button=>button.setAttribute('aria-pressed',button.dataset.kcModeTab===kcMode?'true':'false'));if(kcMode==='scheduled')kcScheduledLoad();else{clearTimeout(kcScheduledTimer);kcScheduleStatus(true);}}
+    async function kcScheduleStatus(force=false){if(kcScheduleStatusLoading||!kcVisible()||!force&&Date.now()-kcScheduleStatusAt<30000)return;kcScheduleStatusLoading=true;try{const data=await kcReadSchedules();const active=data.schedules.filter(row=>row.enabled).map(row=>row.time);kcText('schedule-label',active.length?'Расписание: '+active.join(', ')+' · '+data.timezone:'Расписание выключено');kcScheduleStatusAt=Date.now();}catch(_){kcText('schedule-label','Статус расписания недоступен');}finally{kcScheduleStatusLoading=false;}}
+    // Share only the request in flight. A later refresh always gets fresh data.
+    let kcSchedulesRead=null;
+    function kcReadSchedules(){
+      if(!kcSchedulesRead)kcSchedulesRead=kcGet('/daily-schedules').finally(()=>{kcSchedulesRead=null;});
+      return kcSchedulesRead;
+    }
+    function kcSetMode(mode,persist=true){
+      kcMode=mode==='scheduled'?'scheduled':'manual';
+      kcNode('manual-mode').hidden=kcMode!=='manual';
+      kcNode('scheduled-mode').hidden=kcMode!=='scheduled';
+      kcNode('refresh').hidden=kcMode==='scheduled';
+      kcRoot.querySelectorAll('[data-kc-mode-tab]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.kcModeTab===kcMode)));
+      if(persist){
+        const url=new URL(window.location.href);
+        if(kcMode==='scheduled')url.searchParams.set('cleaner_view','scheduled');
+        else url.searchParams.delete('cleaner_view');
+        history.replaceState({},'',url);
+      }
+      if(kcMode==='scheduled'){
+        clearTimeout(kc.timer);clearTimeout(kc.manual.timer);clearTimeout(kc.batch.timer);clearTimeout(kc.manual.targetTimer);
+        if(kcNode('message').textContent===kcSummaryError)kcMessage('');
+        kcScheduledLoad();
+      }else{
+        clearTimeout(kcScheduledTimer);
+        kc.stale=true;kcRender();kcLoad();kcScheduleStatus(true);
+        if(kc.manual.targetLoading||kc.manual.targetError)kcManualTargets();
+      }
+    }
     function kcScheduledDate(value,options={}){if(!value)return '—';const date=new Date(value);return Number.isNaN(date.valueOf())?'—':new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',...options}).format(date);}
     function kcScheduledStatus(item){
+      if(item.wait_reason&&kcWaitNotes[item.wait_reason])return {text:item.wait_reason==='resource_wait'?'Ожидает ресурсов':'Ожидает допуска',tone:'warning'};
       const proven=item.summary_available===true&&item.failed_count===0&&item.held_count===0&&item.unknown_pairs===0;
       if(item.state==='partial'&&proven&&item.deferred_count>0)return {text:'Завершено с замечанием',tone:'warning'};
       if(item.state==='complete'&&proven&&item.deferred_count===0)return {text:'Завершено',tone:'success'};
@@ -221,7 +262,7 @@
       const list=kcNode('scheduled-history');
       let needsRefresh=true;
       try{
-        kcGet('/daily-schedules').then(settings=>{
+        kcReadSchedules().then(settings=>{
           const active=settings.schedules.filter(row=>row.enabled).map(row=>row.time).join(', ');
           kcText('scheduled-state',active?'Включено: '+active+' · '+settings.timezone+(settings.pause_reason?' · '+settings.pause_reason:''):'Расписание выключено. Время по умолчанию: 03:45 · '+settings.timezone);
         }).catch(()=>kcText('scheduled-state','Статус расписания недоступен.'));
@@ -246,6 +287,7 @@
             const sameDay=item.finished_at&&new Date(started).toDateString()===new Date(item.finished_at).toDateString();
             title.append(kcMake('div','kc-note',timing+(item.finished_at?'–'+kcScheduledDate(item.finished_at,sameDay?timeOptions:{}):'')));
             const statusNode=kcMake('div','kc-status',status.text);statusNode.dataset.tone=status.tone;title.append(statusNode);
+            if(item.wait_reason&&kcWaitNotes[item.wait_reason])title.append(kcMake('div','kc-note',kcWaitNotes[item.wait_reason]));
             if(item.reason)title.append(kcMake('div','kc-note',item.reason));
             const issues=[];
             if(item.failed_count>0)issues.push('Ошибок: '+number(item.failed_count));
@@ -303,6 +345,7 @@
     }
     function kcRenderReviews(){const list=kcNode('reviews');list.replaceChildren();if(!kc.summary||!kc.summary.configuration.configured){list.append(kcMake('p','kc-note kc-empty','Список вопросов станет доступен после настройки.'));return;}if(!kc.reviews.length){const box=kcMake('div','kc-empty');box.append(kcMake('h3','',kc.summary.pending_count===0?'Все вопросы разобраны':'Не удалось загрузить вопросы'),kcMake('p','kc-note',kc.summary.pending_count===0?'Новые спорные запросы появятся здесь.':'Обновите данные, чтобы продолжить разбор.'));list.append(box);}
       kc.reviews.forEach(item=>{const row=kcMake('article','kc-row');row.dataset.kcReview=item.review_id;const content=kcMake('div','');content.append(kcMake('p','kc-query',item.query),kcMake('p','kc-note kc-product',item.product_title));const details=kcMake('details','kc-note');details.append(kcMake('summary','','Кампаний: '+item.campaign_count));(item.targets||[]).forEach(target=>details.append(kcMake('p','','Кампания '+target.advert_id+(target.observed_state==='excluded'?' · уже в исключениях':''))));content.append(details,kcMake('p','kc-note kc-reason',kcReason(item.reason)));const actions=kcMake('div','kc-actions');if(!item.profile_ready){actions.append(kcButton('Настроить товар',()=>{kcPage('profiles');kcOpenProfile(item.nm_id);}));}else{actions.append(kcButton('Оставить',()=>kcDecide(item,'allow'),!kcEdit()||kcBatchBusy()));const exclude=kcButton('Исключить',()=>kcDecide(item,'exclude'),!kcEdit()||kcBatchBusy()||!kc.summary.settings.baseline_ready);exclude.classList.add('kc-exclude');actions.append(exclude);}row.append(content,actions);list.append(row);});kcNode('reviews-more').hidden=!kc.reviewCursor;kcNode('reviews-more').disabled=kc.loading;}
+    const kcSummaryError='Не удалось обновить данные.';
     let kcSummaryRead, kcProfileCanEdit=false;
     function kcProfileEditable(){return kcProfileCanEdit&&!kc.profile?.revisionConflict&&kcEdit();}
     function kcRenderProfileAccess(){
@@ -318,7 +361,7 @@
       }).finally(()=>{kcSummaryRead=null;});
       return kcSummaryRead;
     }
-    async function kcLoad(more=false){if(kc.loading)return;kc.loading=true;clearTimeout(kc.timer);try{const summary=await kcReadSummary();let reviews={items:[],next_cursor:null};if(summary.configuration.configured)reviews=await kcGet('/reviews'+(more&&kc.reviewCursor?'?cursor='+encodeURIComponent(kc.reviewCursor):''));kc.summary=summary;kc.stale=false;kc.reviews=more?kc.reviews.concat(reviews.items):reviews.items;kc.reviewCursor=reviews.next_cursor;
+    async function kcLoad(more=false){if(kc.loading||kcMode==='scheduled'&&!kc.pending)return;kc.loading=true;clearTimeout(kc.timer);try{const summary=await kcReadSummary();if(kcMode==='scheduled'&&!kc.pending)return;let reviews={items:[],next_cursor:null};if(summary.configuration.configured)reviews=await kcGet('/reviews'+(more&&kc.reviewCursor?'?cursor='+encodeURIComponent(kc.reviewCursor):''));kc.summary=summary;kc.stale=false;if(kcNode('message').textContent===kcSummaryError)kcMessage('');kc.reviews=more?kc.reviews.concat(reviews.items):reviews.items;kc.reviewCursor=reviews.next_cursor;
         kc.storageKey='wb-keyword-cleaner-command:'+summary.configuration.command_scope;if(!kc.pending&&summary.configuration.command_scope){try{kc.pending=JSON.parse(sessionStorage.getItem(kc.storageKey)||'null');if(kc.pending&&kc.pending.path==='/manual-batches')kc.batch.submitState=kc.pending.checks>=6?'waiting':'checking';}catch(_){kcMessage('Не удалось прочитать сохранённую команду.');}}
         kc.manual.storageKey=summary.configuration.command_scope?'wb-keyword-cleaner-manual-job:'+summary.configuration.command_scope:null;
         kc.batch.storageKey=summary.configuration.command_scope?'wb-keyword-cleaner-batch-job:'+summary.configuration.command_scope:null;
@@ -335,9 +378,9 @@
           if(kcManualTerminal.has(kc.manual.job.state))kcManualLoadRun();
         }
         if(summary.last_manual_batch){const remote=summary.last_manual_batch,current=kc.batch.job;if(!current||current.batch_id!==remote.batch_id){kc.batch.job=remote;kc.batch.startedAt=Date.parse(remote.created_at||remote.updated_at)||Date.now();kc.batch.details.clear();kc.batch.expanded=null;kc.batch.page=0;kcBatchSave();}if(!kc.batch.job.items||new Date(remote.updated_at||0)>new Date(kc.batch.job.updated_at||0))kcBatchPoll();}
-        if(!kc.manual.targets&&!kc.manual.targetError)kcManualTargets();
-      }catch(error){kc.stale=true;kcMessage(error.status===403?'Нет доступа к чистке ключей.':error.status===401?'Сессия закончилась. Войдите заново.':'Не удалось обновить данные.');}finally{kc.loading=false;kcRender();kcSchedule();kcManualSchedule();kcBatchSchedule();}if(kc.pending&&!kc.busy)await kcRecover();}
-    function kcSchedule(){clearTimeout(kc.timer);if(!kcVisible())return;const data=kc.summary;const active=data&&(data.current_work||data.queued.length||data.unresolved_count);if(active||kc.stale){kc.timer=setTimeout(()=>kcLoad(),kc.delay);kc.delay=Math.min(30000,Math.round(kc.delay*1.6));}else kc.delay=1500;}
+        if(kcMode==='manual'&&!kc.manual.targets&&!kc.manual.targetError)kcManualTargets();
+      }catch(error){kc.stale=true;if(kcMode!=='scheduled')kcMessage(error.status===403?'Нет доступа к чистке ключей.':error.status===401?'Сессия закончилась. Войдите заново.':kcSummaryError);}finally{kc.loading=false;kcRender();kcSchedule();kcManualSchedule();kcBatchSchedule();}if(kc.pending&&!kc.busy)await kcRecover();}
+    function kcSchedule(){clearTimeout(kc.timer);if(kcMode==='scheduled'||!kcVisible())return;const data=kc.summary;const active=data&&(data.current_work||data.queued.length||data.unresolved_count);if(active||kc.stale){kc.timer=setTimeout(()=>kcLoad(),kc.delay);kc.delay=Math.min(30000,Math.round(kc.delay*1.6));}else kc.delay=1500;}
     function kcClearPending(){if(kc.storageKey)sessionStorage.removeItem(kc.storageKey);kc.pending=null;}
     function kcShowReceipt(result){if(!result||!OperatorAcceptance.acceptedOperation(result.acceptance))return;let box=kcRoot.querySelector('[data-kc-operation-receipt]');if(!box){box=kcMake('div','');box.dataset.kcOperationReceipt='';kcRoot.append(box);}OperatorAcceptance.renderReceipt(box,result.acceptance,{onClose:()=>box.replaceChildren()});}
     function kcOutcome(result){if(!kc.pending||!OperatorAcceptance.acceptedOperation(result.acceptance)||result.acceptance.operation_id!=='cleaner-request:'+kc.pending.request_id)throw new Error('Квитанция пока не подтверждена. Проверяем тот же запрос без новой отправки.');kcShowReceipt(result);let text='Изменения сохранены.';if(kc.pending&&kc.pending.path==='/manual-batches'){kcBatchAdopt(result);text='';}else if(kc.pending&&kc.pending.path==='/manual-clean'){kcManualAdopt(result);text='';}else if(kc.pending&&kc.pending.path.endsWith('/recheck')){if(kc.batch.job&&kc.batch.job.state==='attention_required'){kcBatchPoll();}else{kc.manual.run=null;kcManualAdopt({...kc.manual.job,...result,can_recheck:false});}text='Уточняем ту же операцию и продолжаем пару только после проверки отправки.';}else if(kc.pending&&kc.pending.path==='/runs')text=result.reused?'Проверка уже ожидает обработки.':'Проверка принята. Она появится в истории.';else if(kc.pending&&kc.pending.path.includes('/decision'))text=result.run_id?'Решение сохранено. Исключение ожидает обработки; результат WB ещё не подтверждён.':'Решение сохранено.';if(result.execution_blocked&&result.execution_blocked.length)text+=' Не выполнено: ключ пока не подтверждён свежей статистикой WB.';if(result.already_excluded&&result.already_excluded.length)text+=' Ключ уже в исключениях. Возврат не выполнялся.';if(result.admitted_operations)text+=' Проверка ранее отправленных изменений продолжится.';kcMessage(text);kc.pending.onAccepted?.();}
@@ -433,4 +476,4 @@
     kcNode('manual-advert').addEventListener('change',()=>{kc.manual.targetTouched=true;kcNode('manual-nm').value='';kcManualRender();});kcNode('manual-nm').addEventListener('change',()=>{kc.manual.targetTouched=true;kcManualRender();});
     kcNode('run').addEventListener('click',kcManualStart);kcNode('batch-open').addEventListener('click',kcBatchOpen);kcNode('batch-close').addEventListener('click',kcBatchClose);kcNode('batch-cancel').addEventListener('click',kcBatchClose);kcNode('batch-start').addEventListener('click',kcBatchStart);
     kcNode('history-open').addEventListener('click',()=>kcPage('history'));kcNode('profiles-open').addEventListener('click',()=>kcPage('profiles'));kcRoot.querySelectorAll('[data-kc-back]').forEach(button=>button.addEventListener('click',()=>kcPage('overview')));kcNode('reviews-more').addEventListener('click',()=>kcLoad(true));kcNode('history-more').addEventListener('click',()=>kcLoadHistory(true));kcNode('recover').addEventListener('click',()=>kcRecover(true));kcNode('batch-recover').addEventListener('click',()=>kcRecover(true));kcNode('refresh').addEventListener('click',()=>{kcManualTargets(true);if(kc.manual.job)kcManualPoll();if(kc.batch.job)kcBatchPoll();if(kcNode('batch-dialog').open)kcBatchEligibility(true);kcLoad();});
-    document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(kc.timer);clearTimeout(kc.manual.timer);clearTimeout(kc.manual.targetTimer);clearTimeout(kc.batch.timer);clearTimeout(kc.batch.eligibilityTimer);}else if(kcVisible()){kcLoad();kcManualPoll();kcBatchPoll();if(kc.manual.targetLoading)kcManualTargets();}});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(kcScheduledTimer);clearTimeout(kc.timer);clearTimeout(kc.manual.timer);clearTimeout(kc.manual.targetTimer);clearTimeout(kc.batch.timer);clearTimeout(kc.batch.eligibilityTimer);}else if(kcVisible()){if(kcMode==='scheduled'){kcScheduledLoad();return;}kcLoad();kcManualPoll();kcBatchPoll();if(kc.manual.targetLoading||kc.manual.targetError)kcManualTargets();}});
