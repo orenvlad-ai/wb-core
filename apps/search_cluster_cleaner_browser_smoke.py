@@ -366,6 +366,28 @@ def daily_register_browser(output):
       page.locator('[data-ads-section="keyword-cleaner"]').click()
      expect(page.locator('[data-kc-target-note]')).not_to_contain_text('Загружаем названия')
      assert 'cleaner_view=scheduled' not in page.url
+     # A late failure of the hidden manual panel must not replace a valid
+     # schedule or present its generic refresh error below the table.
+     page.set_viewport_size({'width':1440,'height':940})
+     delayed=[]
+     page.route('**'+PREFIX+'/summary',lambda r:delayed.append(r),times=1)
+     page.route('**'+PREFIX+'/daily-schedules/history?view=list',lambda r:r.fulfill(json={'items':rows}))
+     page.route('**'+PREFIX+'/daily-schedules',lambda r:r.fulfill(json={
+         'timezone':'Asia/Yekaterinburg','schedules':[{'time':'03:45','enabled':True}]}))
+     with page.expect_request(lambda r:r.url.endswith(PREFIX+'/summary')):
+      page.reload(wait_until='domcontentloaded')
+     scheduled=page.locator('[data-kc-mode-tab="scheduled"]')
+     scheduled.click()
+     expect(table).to_contain_text('Ожидает допуска')
+     assert len(delayed)==1
+     with page.expect_response(lambda r:r.url.endswith(PREFIX+'/summary')):
+      delayed[0].fulfill(status=503,json={})
+     scheduled.hover()
+     expect(page.locator('[data-kc-message]')).to_have_text('')
+     expect(table).to_be_visible()
+     expect(scheduled).to_have_css('background-color',page.locator('[data-kc-mode-tab="manual"]').evaluate(
+         '(button)=>getComputedStyle(button).color'))
+     page.screenshot(path=str(output/'daily-wait-desktop.png'),full_page=True)
      assert not errors,errors
      browser.close()
 
