@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -88,6 +89,14 @@ from packages.application.wb_autoanswers_chat_public import (
 
 SCHEMA_VERSION = 12  # owner v6 and bounded Astra reservation, no historical job rewrite
 AUTOANSWERS_STORE_SCHEMA_VERSION = 1
+# Immutable proof of the one PR1711 pre-v12 snapshot retained under source schema 11.
+_PR1711_ARCHIVE_PROOF = {
+    "operation": "release-v3-c733744f1b5489d4323f765da751fcc7",
+    "merge": "16b47f864a9ae8bca809450d9483558e1c329003",
+    "manifest_sha256": "9aff054f4a99f312fd6577508c6303fd13e8c608d615cfe0ca51879051a9d52a",
+    "snapshot_sha256": "6b47c9d493d13a6550718ed1c094b64860711d8042ca673b6a7ac1f18e5a1b54",
+    "owner_uid": 0,
+}
 AUTOANSWERS_DB_FILENAME = "wb_autoanswers_runtime.sqlite3"
 LEGACY_RUNTIME_DB_FILENAME = "registry_upload_runtime.sqlite3"
 AUTOANSWERS_STORE_MANIFEST = "wb_autoanswers_store_migration_v1.json"
@@ -269,6 +278,7 @@ def _verified_compressed_schema_backup_status(
     runtime_dir: Path,
     *,
     verify_bytes: bool,
+    required_source_database: str | None = None,
 ) -> dict[str, Any]:
     backup_dir = runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
     manifests = sorted(backup_dir.glob("*.sqlite3.zst.manifest.json")) if backup_dir.is_dir() else []
@@ -285,6 +295,11 @@ def _verified_compressed_schema_backup_status(
             or metadata.get("sqlite_integrity_check") != "ok"
         ):
             raise ValueError("compressed schema backup manifest contract mismatch")
+        if (
+            required_source_database is not None
+            and metadata.get("source_database") != required_source_database
+        ):
+            raise ValueError("compressed schema backup source database mismatch")
         archive = backup_dir / filename
         if not archive.is_file() or archive.stat().st_size != int(metadata.get("compressed_size") or -1):
             raise ValueError("compressed schema backup archive size mismatch")
@@ -1582,17 +1597,13 @@ class AutoanswersRepository:
 
         if not self.db_path.exists() or self.db_path.stat().st_size == 0:
             return None
-        compressed = _verified_compressed_schema_backup_status(
-            self.runtime_dir,
-            verify_bytes=True,
-        )
-        if int(compressed.get("count") or 0) > 0:
-            return (
-                self.runtime_dir
-                / "backups"
-                / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
-                / str(compressed["latest_filename"])
-            )
+        # A historical compressed snapshot cannot prove the current committed
+        # state. Every pending v12+ migration requires a fresh coherent raw copy.
+        if SCHEMA_VERSION < 12:
+            compressed = _verified_compressed_schema_backup_status(self.runtime_dir, verify_bytes=True)
+            if int(compressed.get("count") or 0) > 0:
+                return (self.runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
+                        / str(compressed["latest_filename"]))
         schema_root = f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
         backup_dir = (
             storage_destination_root(
@@ -1615,8 +1626,14 @@ class AutoanswersRepository:
         backup_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(backup_dir, 0o700)
         source_uri = f"file:{self.db_path.resolve()}?mode=ro"
+        created = False
         try:
+            # Never overwrite or remove an older copy, even on a name collision.
+            descriptor = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created = True
+            os.close(descriptor)
             with sqlite3.connect(source_uri, uri=True, timeout=60) as source:
+                source.execute("PRAGMA query_only=ON")
                 with sqlite3.connect(backup_path, timeout=60) as target:
                     source.backup(target)
             os.chmod(backup_path, 0o600)
@@ -1625,7 +1642,8 @@ class AutoanswersRepository:
             if integrity != "ok":
                 raise sqlite3.DatabaseError(f"backup integrity_check={integrity}")
         except Exception as exc:
-            backup_path.unlink(missing_ok=True)
+            if created:
+                backup_path.unlink(missing_ok=True)
             raise AutoanswersRuntimeError(
                 "verified backup failed; autoanswers schema was not applied",
                 code="schema_backup_failed",
@@ -3543,7 +3561,8 @@ class AutoanswersRepository:
             ).fetchone()
         backup_dir = self.runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
         backups = sorted(backup_dir.glob("*.sqlite3")) if backup_dir.is_dir() else []
-        compressed = _verified_compressed_schema_backup_status(
+        retained = self._retained_pr1711_schema_backup_status(verify_bytes=False)
+        compressed = retained if retained is not None else _verified_compressed_schema_backup_status(
             self.runtime_dir,
             verify_bytes=False,
         )
@@ -3608,6 +3627,7 @@ class AutoanswersRepository:
             ],
             "schema_migrations": [dict(row) for row in schema_rows],
             "schema_backup": {
+                **(retained or {}),
                 "count": len(backups) + int(compressed.get("count") or 0),
                 "latest_filename": (
                     backups[-1].name if backups else compressed.get("latest_filename")
@@ -4457,7 +4477,99 @@ class AutoanswersRepository:
             "last_confirmed_publication_at": runtime["last_confirmed_publication_at"] if runtime is not None else None,
         }
 
+    def _retained_pr1711_schema_backup_status(self, *, verify_bytes: bool) -> dict[str, Any] | None:
+        """Read one historical restore point; never grant migration backup admission."""
+
+        primary = self.runtime_dir / "backups" / "wb_autoanswers_schema_v12"
+        receipt_path = self.runtime_dir / ".pr1711-snapshot-location.json"
+        if (SCHEMA_VERSION != 12 or primary.exists() or primary.is_symlink()
+                or (not receipt_path.exists() and not receipt_path.is_symlink())
+                or not self._schema_version_is_applied()):
+            return None
+        try:
+            def require(ok: bool) -> None:
+                if not ok:
+                    raise ValueError("retained PR1711 schema backup proof drift")
+
+            registered = storage_destination_root(
+                "autoanswers_first_schema", relative_root="wb_autoanswers_schema_v11",
+            )
+            require(registered == self.runtime_dir / "backups" / "wb_autoanswers_schema_v11")
+            base = registered / "pr1711"
+            directory = base / "backups" / "wb_autoanswers_schema_v12"
+            filename = "registry_upload_runtime__pre_autoanswers_v12__streamed.sqlite3.zst"
+            archive = directory / filename
+            manifest = directory / (filename + ".manifest.json")
+            claim_path = self.runtime_dir / ".pr1711-snapshot-location-claim.json"
+            directories = [self.runtime_dir, self.runtime_dir / "backups", registered,
+                           base, base / "backups", directory]
+            files = [receipt_path, claim_path, archive, manifest]
+            def path_identity(path: Path, info: os.stat_result) -> tuple:
+                identity = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+                if path in files:
+                    identity += (info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                                 info.st_mode, info.st_uid, info.st_gid, info.st_nlink)
+                return identity
+
+            observed = {}
+            for path in directories + files:
+                info = path.lstat()
+                require(not path.is_symlink() and path.resolve() == path)
+                require(stat.S_ISDIR(info.st_mode) if path in directories else stat.S_ISREG(info.st_mode))
+                if path in files or path in (base, base / "backups", directory):
+                    require(info.st_uid == _PR1711_ARCHIVE_PROOF["owner_uid"] and info.st_mode & 0o077 == 0)
+                if path in files:
+                    require(info.st_nlink == 1)
+                observed[path] = path_identity(path, info)
+            require(sorted(p.name for p in directory.iterdir()) == [archive.name, manifest.name])
+            receipt = json.loads(receipt_path.read_bytes())
+            claim = json.loads(claim_path.read_bytes())
+            plan = claim["plan"]
+            fingerprint = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+            identity = [directory.stat().st_dev, directory.stat().st_ino,
+                        archive.stat().st_ino, manifest.stat().st_ino]
+            require(claim["fingerprint"] == fingerprint and plan["identity"] == identity)
+            require(plan["operation"] == _PR1711_ARCHIVE_PROOF["operation"]
+                    and plan["merge"] == _PR1711_ARCHIVE_PROOF["merge"]
+                    and plan["source_schema"] == 11 and plan["registry_owner"] == "autoanswers_first_schema"
+                    and plan["source"] == str(primary) and plan["destination"] == str(directory)
+                    and plan["prestate"]["prepared"]["pre_migration"]["versions"] == list(range(1, 12)))
+            raw_manifest = manifest.read_bytes()
+            require(hashlib.sha256(raw_manifest).hexdigest() == _PR1711_ARCHIVE_PROOF["manifest_sha256"])
+            metadata = json.loads(raw_manifest)
+            require(metadata["schema_version"] == 12 and metadata["source_database"] == AUTOANSWERS_DB_FILENAME
+                    and metadata["snapshot_filename"] == archive.stem
+                    and metadata["snapshot_sha256"] == _PR1711_ARCHIVE_PROOF["snapshot_sha256"])
+            checked = _verified_compressed_schema_backup_status(
+                base, verify_bytes=verify_bytes, required_source_database=AUTOANSWERS_DB_FILENAME,
+            )
+            require(checked == plan["prestate"]["backup"] and checked["count"] == 1
+                    and checked["snapshot_sha256"] == "sha256:" + _PR1711_ARCHIVE_PROOF["snapshot_sha256"])
+            require(receipt == {"state": "archived", "fingerprint": fingerprint,
+                    "operation": _PR1711_ARCHIVE_PROOF["operation"], "identity": identity,
+                    "location": str(base), "backup": checked})
+            for path, before in observed.items():
+                after = path.lstat()
+                require(not path.is_symlink() and path.resolve() == path
+                        and before == path_identity(path, after))
+                if path in (base, base / "backups", directory):
+                    require(after.st_uid == _PR1711_ARCHIVE_PROOF["owner_uid"] and after.st_mode & 0o077 == 0)
+            require(sorted(p.name for p in directory.iterdir()) == [archive.name, manifest.name])
+            relative = archive.relative_to(self.runtime_dir).as_posix()
+            return {**checked, "bytes_verified": verify_bytes, "source_database": AUTOANSWERS_DB_FILENAME,
+                    "source_schema_version": 11, "target_schema_version": 12,
+                    "archive_relative_path": relative,
+                    "manifest_relative_path": manifest.relative_to(self.runtime_dir).as_posix(),
+                    "restore_command": f"zstd --decompress --stdout {relative} > {archive.stem}"}
+        except Exception as exc:
+            raise AutoanswersRuntimeError(
+                "retained PR1711 schema backup verification failed", code="schema_backup_failed",
+            ) from exc
+
     def verified_schema_backup_status(self) -> dict[str, Any]:
+        retained = self._retained_pr1711_schema_backup_status(verify_bytes=True)
+        if retained is not None:
+            return retained
         backup_dir = self.runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
         backups = sorted(backup_dir.glob("*.sqlite3")) if backup_dir.is_dir() else []
         if not backups:

@@ -74,15 +74,29 @@ def _backup_reserve_boundary(loaded: dict) -> None:
             raise AssertionError("invalid backup reserve was accepted")
 
 
-def _autoanswers_v11_backup_admission(loaded: dict) -> None:
+def _autoanswers_current_schema_backup_admission(loaded: dict) -> None:
+    # Only the author of the isolated database backup needs the new destination.
+    assert policy.storage_destination_root(
+        "autoanswers_activation_candidate", policy=loaded,
+    ).name == "autoanswers-activation-candidates"
+
     from packages.application.wb_autoanswers_runtime import SCHEMA_VERSION
 
     owner = "autoanswers_first_schema"
+
     relative = f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
     contract = loaded["storage_registry"]["filesystems"]["backup"]
     assert policy.storage_destination_root(owner, relative_root=relative, policy=loaded) == (
         Path(contract["path"]) / relative
     ).resolve()
+    try:
+        policy.storage_destination_root(
+            owner, relative_root=f"wb_autoanswers_schema_v{SCHEMA_VERSION + 1}", policy=loaded,
+        )
+    except policy.RootStoragePolicyError as exc:
+        assert "destination root is not registered" in str(exc)
+    else:
+        raise AssertionError("an unregistered future autoanswers schema was accepted")
     # Offline filesystem/Finance facts; the native owner, destination, quota and
     # full reserve admission remain real, without an admission override.
     with TemporaryDirectory() as directory:
@@ -513,7 +527,7 @@ def main() -> int:
     assert policy.storage_level(11 * policy.GIB) == "hard"
     assert policy.storage_level(30 * policy.GIB) == "normal"
     _backup_reserve_boundary(loaded)
-    _autoanswers_v11_backup_admission(loaded)
+    _autoanswers_current_schema_backup_admission(loaded)
     _warehouse_placement_transition(loaded)
     _warehouse_native_writer_mount_guard(loaded)
     _operation_bound_rollback_images(loaded)

@@ -407,6 +407,40 @@ class RuntimeTest(unittest.TestCase):
             )
         return jobs
 
+    def test_schema_backup_contains_isolated_database_before_current_migration(self) -> None:
+        runtime_dir = Path(self.temp.name)
+        legacy_path = runtime_dir / LEGACY_RUNTIME_DB_FILENAME
+        with closing(sqlite3.connect(legacy_path)) as conn, conn:
+            conn.execute("CREATE TABLE backup_source_marker(value TEXT NOT NULL)")
+            conn.execute("INSERT INTO backup_source_marker VALUES('registry')")
+        with self.repo.transaction() as conn:
+            conn.execute("CREATE TABLE backup_source_marker(value TEXT NOT NULL)")
+            conn.execute("INSERT INTO backup_source_marker VALUES('isolated')")
+            conn.execute(
+                "DELETE FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations WHERE version=?",
+                (SCHEMA_VERSION,),
+            )
+        isolated_before = self._whole_schema_inventory(self.repo.db_path)
+        legacy_before = self._whole_schema_inventory(legacy_path)
+
+        self.repo.ensure_schema()
+
+        backup = self.repo.verified_schema_backup_status()
+        self.assertEqual(backup["count"], 1)
+        self.assertEqual(backup["integrity_check"], "ok")
+        backup_path = (runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
+                       / backup["latest_filename"])
+        self.assertEqual(self._whole_schema_inventory(backup_path), isolated_before)
+        self.assertEqual(self._whole_schema_inventory(legacy_path), legacy_before)
+        with closing(sqlite3.connect(backup_path.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            self.assertEqual(conn.execute("SELECT value FROM backup_source_marker").fetchall(),
+                             [("isolated",)])
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations WHERE version=?",
+                (SCHEMA_VERSION,),
+            ).fetchone()[0], 0)
+
     def test_schema_v11_preserves_complete_v10_whole_database_and_fresh_backup(self) -> None:
         self._seed_complete_v10_with_legacy_migration_operands()
         before = self._whole_schema_inventory(self.repo.db_path)
