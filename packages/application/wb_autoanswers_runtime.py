@@ -86,7 +86,7 @@ from packages.application.wb_autoanswers_chat_public import (
 )
 
 
-SCHEMA_VERSION = 11  # additive immutable typed settings audit guards
+SCHEMA_VERSION = 12  # owner v6 and bounded Astra reservation, no historical job rewrite
 AUTOANSWERS_STORE_SCHEMA_VERSION = 1
 AUTOANSWERS_DB_FILENAME = "wb_autoanswers_runtime.sqlite3"
 LEGACY_RUNTIME_DB_FILENAME = "registry_upload_runtime.sqlite3"
@@ -109,15 +109,21 @@ MAX_OPERATOR_PAID_REVIEWS_PER_HOUR = 200
 MAX_OPERATOR_PAID_REVIEW_CONCURRENCY = 4
 MAX_OPERATOR_INFLIGHT_ROLE_CALLS = 8
 MAX_OPERATOR_MATERIALIZED_PROCESSING_JOBS = 100
-# Conservative upper reservation covers the frozen pipeline's bounded normal
-# path plus two rewrite/validator cycles.  Settlement releases the difference.
+# Provider boundary limits each next role against this job's remaining reservation.
+MAX_ASTRA_RESERVATION_USD = Decimal("2.00")
 DEFAULT_JOB_RESERVATION_USD = Decimal("0.10")
-DEFAULT_ESTIMATED_REVIEW_COST_USD = Decimal("0.03")
+DEFAULT_ESTIMATED_REVIEW_COST_USD = Decimal("0.12")
+OWNER_REVIEW_ERRORS = frozenset({
+    "OWNER_PIPELINE_INVALID", "OWNER_DECISION_MISSING", "OPENAI_INCOMPLETE",
+    "ROLE_BUDGET_EXCEEDED", "PIPELINE_DEADLINE", "INPUT_COUNT_INVALID",
+})
+LEGACY_OWNER_V5 = "owner-policy-2026-08-08-v5"
 DEFAULT_POLICY_VERSION = OWNER_POLICY_VERSION
 PREVIOUS_POLICY_VERSION = "owner-policy-2026-08-01-v4"
 RATING_ONLY_TEMPLATE_POLICY_VERSION = "owner-policy-2026-07-21-v2"
 SAFE_PUBLIC_TEMPLATE_POLICY_VERSION = "owner-policy-2026-08-01-v4"
 DEFAULT_LEASE_SECONDS = 300
+PROCESSING_LEASE_SECONDS = 900  # media, 600s provider deadline and final checks
 QUEUE_PROMOTION = timedelta(hours=1)
 READBACK_ESCALATION = timedelta(days=1)
 # The bound cutoff uses the repository clock. This exception only relaxes
@@ -611,6 +617,14 @@ def autoanswers_operator_limits_contract() -> dict[str, Any]:
         ],
         "active_run_cap_mutable": False,
     }
+
+
+def _astra_reservation(hourly: Decimal) -> Decimal:
+    # Tiny operator budgets retain the prior micro-budget. The paid boundary
+    # must count the prompt first and refuse roles that would overspend.
+    if hourly <= DEFAULT_HOURLY_CAP_USD:
+        return DEFAULT_JOB_RESERVATION_USD
+    return min(hourly, MAX_ASTRA_RESERVATION_USD)
 
 
 def autoanswers_settings_revision(settings: AutoanswersSettings) -> str:
@@ -1508,6 +1522,24 @@ class AutoanswersRepository:
                     iso_utc(self._now()),
                 ),
             )
+            previous = conn.execute(
+                "SELECT * FROM sheet_vitrina_v1_wb_autoanswers_settings WHERE singleton=1"
+            ).fetchone()
+            if previous["policy_version"] == LEGACY_OWNER_V5:
+                reserved = _astra_reservation(_money(previous["hourly_cap_usd"]))
+                conn.execute(
+                    """UPDATE sheet_vitrina_v1_wb_autoanswers_settings
+                       SET policy_version=?, max_reservation_per_review_usd=?, updated_at=?
+                       WHERE singleton=1 AND policy_version=?""",
+                    (DEFAULT_POLICY_VERSION, str(reserved), applied_at, LEGACY_OWNER_V5),
+                )
+                self._audit(
+                    conn, aggregate_type="settings", aggregate_id="1",
+                    event_type="owner_policy_v6_activated", actor_type="migration", actor_id="schema_v12",
+                    details={"previous_policy": LEGACY_OWNER_V5, "policy_version": DEFAULT_POLICY_VERSION,
+                             "previous_reservation": previous["max_reservation_per_review_usd"],
+                             "reservation": str(reserved)}, at=self._now(),
+                )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -2488,14 +2520,14 @@ class AutoanswersRepository:
                     daily_cap_usd=?, monthly_cap_usd=?, hourly_cap_usd=?,
                     max_paid_reviews_per_hour=?, global_paid_review_concurrency=?,
                     max_inflight_role_calls=?, max_materialized_processing_jobs=?,
-                    warning_ratio=?, updated_at=?
+                    warning_ratio=?, max_reservation_per_review_usd=?, updated_at=?
                 WHERE singleton=1
                 """,
                 (
                     int(next_master), next_mode, epoch, policy_epoch, enabled_at,
                     str(daily), str(monthly), str(hourly), paid_per_hour,
                     paid_concurrency, role_concurrency, materialized_limit,
-                    str(ratio), iso_utc(now),
+                    str(ratio), str(_astra_reservation(hourly)), iso_utc(now),
                 ),
             )
             if policy_epoch != int(current["policy_epoch"]):
@@ -5022,6 +5054,19 @@ class AutoanswersRepository:
         return day, month
 
     @staticmethod
+    def _attempt_reservation(conn: sqlite3.Connection, key: str, attempt: int) -> Decimal | None:
+        # Partial settlement and orphan recovery can already have zeroed
+        # reserved_usd. The entry audit is immutable across limit changes.
+        row = conn.execute(
+            """SELECT json_extract(details_json,'$.reservation_usd')
+               FROM sheet_vitrina_v1_wb_autoanswers_audit_events
+               WHERE aggregate_id=? AND event_type='provider_call_boundary_entered'
+               AND json_extract(details_json,'$.attempt')=? ORDER BY rowid DESC LIMIT 1""",
+            (key, attempt),
+        ).fetchone()
+        return _money(row[0]) if row and row[0] else None
+
+    @staticmethod
     def _budget_uncertainty_candidates(
         conn: sqlite3.Connection,
     ) -> list[dict[str, Any]]:
@@ -5097,6 +5142,9 @@ class AutoanswersRepository:
         candidates: list[dict[str, Any]] = []
         for row in rows:
             candidate = dict(row)
+            bound = AutoanswersRepository._attempt_reservation(conn, row["processing_key"], int(row["attempts"]))
+            if bound:
+                candidate["attempt_reservation_usd"] = str(bound)
             candidate["recovery_action"] = (
                 "append_hold_and_terminalize_interrupted_processing"
                 if str(candidate.get("job_state") or "") == STATE_PROCESSING
@@ -5139,7 +5187,7 @@ class AutoanswersRepository:
         holds = [
             {
                 **candidate,
-                "upper_bound_usd": str(upper_bound),
+                "upper_bound_usd": candidate.get("attempt_reservation_usd") or str(upper_bound),
                 "upper_bound_kind": "conservative_contract_hold_not_actual_cost",
                 "effective_at": str(candidate["provider_call_started_at"]),
             }
@@ -5415,7 +5463,7 @@ class AutoanswersRepository:
             current_holds = [
                 {
                     **candidate,
-                    "upper_bound_usd": str(
+                    "upper_bound_usd": candidate.get("attempt_reservation_usd") or str(
                         _money(parsed_settings.max_reservation_per_review_usd)
                     ),
                     "upper_bound_kind": (
@@ -6254,7 +6302,7 @@ class AutoanswersRepository:
             return None
         return int(row["priority_bucket"])
 
-    def claim_processing_job(self, *, worker_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> dict[str, Any] | None:
+    def claim_processing_job(self, *, worker_id: str, lease_seconds: int = PROCESSING_LEASE_SECONDS) -> dict[str, Any] | None:
         settings = self.assert_effective_on(operation="AI processing")
         now = self._now()
         provider_pause = self.provider_pause_status()
@@ -6562,7 +6610,7 @@ class AutoanswersRepository:
             ).fetchone()
             if not paid_blocked:
                 self._set_stop_reason(conn, None, at=now)
-            return dict(claimed)
+            return {**dict(claimed), "role_budget_usd": float(settings.max_reservation_per_review_usd)}
 
     def provider_pause_status(self) -> dict[str, Any]:
         saved = self.sync_cursor("wb_autoanswers_provider_pause")
@@ -6721,7 +6769,8 @@ class AutoanswersRepository:
                effective_at,error_code,evidence_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
             ("legacy-technical:" + sha256_text(str(job["processing_key"])), job["processing_key"],
              attempt, job["transition_run_id"],
-             str(_money(settings.max_reservation_per_review_usd) * max(1, ambiguous_count)),
+             str((AutoanswersRepository._attempt_reservation(conn, job["processing_key"], attempt)
+                  or _money(settings.max_reservation_per_review_usd)) * max(1, ambiguous_count)),
              reservation["provider_call_started_at"], "provider_worker_crash" if crash else job["last_error_code"],
              canonical_json({"amount_semantics": "conservative_cap_hold_not_actual_cost",
                              "ambiguous_failure_count": max(1, ambiguous_count),
@@ -6809,8 +6858,9 @@ class AutoanswersRepository:
                 """SELECT json_extract(details_json,'$.source_evidence.source_reply_sha256') FROM sheet_vitrina_v1_wb_autoanswers_audit_events
                WHERE aggregate_id=? AND event_type='owner_policy_unsafe_public_reply_terminalized'
                AND json_extract(details_json,'$.source')='primary_completion'
+               AND json_extract(details_json,'$.semantic_error.policy_version')=?
                AND json_extract(details_json,'$.semantic_error.source_route')='public_only'
-               AND json_extract(details_json,'$.semantic_error.publication_route')='public_only' ORDER BY rowid DESC LIMIT 1""", (key,),
+               AND json_extract(details_json,'$.semantic_error.publication_route')='public_only' ORDER BY rowid DESC LIMIT 1""", (key, LEGACY_OWNER_V5),
             ).fetchone()
             source_hash = refusal_evidence[0] if refusal_evidence else None
         if not source_hash:
@@ -7088,7 +7138,7 @@ class AutoanswersRepository:
                 event_type="provider_call_boundary_entered",
                 actor_type="worker",
                 actor_id=_clean_text(worker_id),
-                details={},
+                details={"reservation_usd": str(reservation["reserved_usd"]), "attempt": int(job["attempts"])},
                 at=now,
             )
 
@@ -7224,7 +7274,9 @@ class AutoanswersRepository:
                     "raw_output_persisted",
                 }
             }
-            upper_bound = str(_money(settings["max_reservation_per_review_usd"]))
+            upper_bound = str(self._attempt_reservation(conn, processing_key_value, attempt)
+                              or _money(reservation["reserved_usd"])
+                              or _money(settings["max_reservation_per_review_usd"]))
             evidence = {
                 "error_code": code,
                 "attempt_number": attempt,
@@ -7990,18 +8042,12 @@ class AutoanswersRepository:
             route = str(result["final_route"])
             reply = str(result["final_reply"])
             reply_sha = final_reply_hash(reply)
-            next_state = STATE_GENERATED
-            review_reasons: list[str] = []
+            # Append-only evidence lacks the complete current classifier context.
+            # Preserve the paid draft for a human, never synthesize auto-approval.
+            next_state = STATE_NEEDS_REVIEW
+            review_reasons = ["recovered_decision_requires_review"]
             if route == "seller_chat":
-                next_state = STATE_NEEDS_REVIEW
                 review_reasons.append("seller_chat_review_only")
-            elif settings.mode == MODE_AUTO_ALL or (
-                settings.mode == MODE_AUTO_SAFE and route in AUTO_SAFE_ROUTES
-            ):
-                next_state = STATE_APPROVED
-            elif settings.mode == MODE_AUTO_SAFE:
-                next_state = STATE_NEEDS_REVIEW
-                review_reasons.append("route_not_in_auto_safe_allowlist")
             conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_wb_autoanswer_jobs
@@ -8293,7 +8339,8 @@ class AutoanswersRepository:
             stale = feedback is None or int(feedback["content_version"]) != int(job["content_version"])
             external_answer = _feedback_row_officially_resolved(feedback)
             stored_result = dict(result)
-            if settings.policy_version == DEFAULT_POLICY_VERSION and feedback is not None:
+            if (settings.policy_version == DEFAULT_POLICY_VERSION and feedback is not None
+                    and job["processing_kind"] != PROCESSING_KIND_RATING_ONLY_TEMPLATE):
                 before_policy_route = route
                 before_policy_reply_sha = final_reply_hash(reply)
                 try:
@@ -8324,7 +8371,7 @@ class AutoanswersRepository:
                     conn,
                     aggregate_type="processing_job",
                     aggregate_id=processing_key_value,
-                    event_type="owner_policy_v5_evaluated",
+                    event_type="owner_policy_v6_evaluated",
                     actor_type="policy",
                     actor_id=settings.policy_version,
                     details={
@@ -8547,6 +8594,7 @@ class AutoanswersRepository:
         error_code: str,
         worker_id: str,
     ) -> None:
+        final_state = (STATE_NEEDS_REVIEW if error_code in OWNER_REVIEW_ERRORS else STATE_TERMINAL_ERROR)
         now = self._now()
         with self.transaction() as conn:
             row = conn.execute(
@@ -8555,14 +8603,14 @@ class AutoanswersRepository:
             ).fetchone()
             if row is None:
                 raise AutoanswersRuntimeError("processing job not found", code="job_not_found")
-            assert_transition(str(row["state"]), STATE_TERMINAL_ERROR)
+            assert_transition(str(row["state"]), final_state)
             conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_wb_autoanswer_jobs
                 SET state=?, lease_owner=NULL, lease_until=NULL, last_error_code=?,
                     completed_at=?, updated_at=? WHERE processing_key=?
                 """,
-                (STATE_TERMINAL_ERROR, _clean_text(error_code), iso_utc(now), iso_utc(now), processing_key_value),
+                (final_state, _clean_text(error_code), iso_utc(now), iso_utc(now), processing_key_value),
             )
             reservation = conn.execute(
                 "SELECT * FROM sheet_vitrina_v1_wb_autoanswers_budget_reservations WHERE processing_key=?",
@@ -8591,13 +8639,13 @@ class AutoanswersRepository:
                 conn,
                 aggregate_type="processing_job",
                 aggregate_id=processing_key_value,
-                event_type="processing_terminal_error",
+                event_type="processing_needs_review" if final_state == STATE_NEEDS_REVIEW else "processing_terminal_error",
                 actor_type="worker",
                 actor_id=_clean_text(worker_id),
                 details={"error_code": error_code},
                 at=now,
                 previous_state=str(row["state"]),
-                next_state=STATE_TERMINAL_ERROR,
+                next_state=final_state,
             )
 
     def _create_publication_job(
@@ -9260,7 +9308,7 @@ class AutoanswersRepository:
                 code="rating_only_route_mismatch",
             )
         settings = conn.execute(
-            "SELECT policy_epoch FROM sheet_vitrina_v1_wb_autoanswers_settings WHERE singleton=1"
+            "SELECT policy_epoch,policy_version FROM sheet_vitrina_v1_wb_autoanswers_settings WHERE singleton=1"
         ).fetchone()
         if settings is None or int(publication["policy_epoch"] or 0) != int(settings["policy_epoch"]):
             raise AutoanswersRuntimeError("publication policy epoch is stale", code="policy_epoch_stale")
@@ -9311,6 +9359,23 @@ class AutoanswersRepository:
                 case_code=code,
             ):
                 raise AutoanswersRuntimeError("public chat invitation evidence is invalid", code="chat_invitation_invalid")
+            # Also fence pre-upgrade drafts. This check is write-only, so an
+            # earlier POST still proceeds to its mandatory readback unchanged.
+            if str(processing["processing_kind"]) == PROCESSING_KIND_FROZEN_AI:
+                exact = str(publication["exact_reply"] or "")
+                verification = _mapping(stored_result.get("server_owner_policy"))
+                validation = _mapping(verification.get("final_validation"))
+                if not (
+                    settings["policy_version"] == DEFAULT_POLICY_VERSION
+                    and verification.get("policy_version") == DEFAULT_POLICY_VERSION
+                    and validation.get("policy_version") == DEFAULT_POLICY_VERSION
+                    and validation.get("errors") == []
+                    and validation.get("reply_sha256") == verification.get("reply_sha256") == sha256_text(exact)
+                    and exact == processing["final_reply"] == stored_result.get("final_reply")
+                    and stored_result.get("final_route") == processing["final_route"]
+                    and validation.get("publication_route") == ("seller_chat" if stored_result.get("server_policy_transform") else processing["final_route"])
+                ):
+                    raise AutoanswersRuntimeError("unverified final reply", code="owner_final_validation_invalid")
 
     def record_publication_preflight_failure(self, publication_key_value: str, *, worker_id: str,
                                             error_code: str, retry_after_seconds: int | None = None) -> dict[str, Any]:

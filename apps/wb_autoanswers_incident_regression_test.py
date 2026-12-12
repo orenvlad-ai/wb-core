@@ -302,7 +302,7 @@ class IncidentRegressionTest(unittest.TestCase):
         self.repo.settle_budget(
             claimed["processing_key"], actual_cost_usd="0.03366850"
         )
-        self.clock.advance(301)
+        self.clock.advance(901)
         worker = AutoanswersProcessingWorker(
             repository=self.repo,
             bridge=NeverCalled(),  # type: ignore[arg-type]

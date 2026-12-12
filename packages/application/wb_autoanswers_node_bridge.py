@@ -21,7 +21,7 @@ from packages.contracts.wb_autoanswers import (
 )
 
 
-DEFAULT_TIMEOUT_SECONDS = 180
+DEFAULT_TIMEOUT_SECONDS = 630
 MAX_EMBEDDED_IMAGE_BYTES = 20 * 1024 * 1024
 
 
@@ -59,7 +59,7 @@ def _live_provider_failure(code: str, message: str) -> tuple[str, bool]:
         "UND_ERR_SOCKET",
     }
     text = message.strip().casefold()
-    if code.startswith("OPENAI_HTTP_2"):
+    if code == "OPENAI_RESPONSE_INVALID" or code.startswith("OPENAI_HTTP_2"):
         return "OPENAI_RESPONSE_INVALID", True
     if code.startswith("OPENAI_HTTP_5"):
         return code, True
@@ -220,7 +220,7 @@ class NodeAutoanswersBridge:
         self.runner_path = runner_path or (
             Path(__file__).resolve().parents[1]
             / "node"
-            / "wb_autoanswers_boundary_v1"
+            / "wb_autoanswers_v1_4_2" / "make_mvp" / "boundary"
             / "runner.mjs"
         )
         self.node_binary = node_binary
@@ -237,6 +237,7 @@ class NodeAutoanswersBridge:
         raw_input: Mapping[str, Any],
         execution_mode: str = "live",
         fixture_scenario: str | None = None,
+        reservation_usd: float | None = None,
     ) -> dict[str, Any]:
         payload_raw = {
             key: value
@@ -299,6 +300,7 @@ class NodeAutoanswersBridge:
             "processing_key": processing_key,
             "execution_mode": execution_mode,
             "raw_input": payload_raw,
+            "reservation_usd": reservation_usd,
         }
         if is_unspecified_missing_kit_input(raw_input):
             payload["local_policy"] = "unspecified-missing-kit-2026-10-23-v1"
@@ -327,6 +329,7 @@ class NodeAutoanswersBridge:
         case_code: str | None,
         reply: str,
         primary_issue: str | None,
+        composed: bool = False,
     ) -> dict[str, Any]:
         """Run the untouched frozen deterministic final guard for an exact manual edit."""
 
@@ -341,6 +344,7 @@ class NodeAutoanswersBridge:
                     "case_code": case_code,
                     "reply": str(reply),
                     "primary_issue": primary_issue,
+                    "composed": composed,
                 },
             }
         )

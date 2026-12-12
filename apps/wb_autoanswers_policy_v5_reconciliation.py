@@ -46,6 +46,7 @@ from packages.application.wb_autoanswers_runtime import (  # noqa: E402
 from packages.contracts.wb_autoanswers import publication_key  # noqa: E402
 
 
+V5_RECONCILIATION_TARGET = "owner-policy-2026-08-08-v5"
 CONTRACT = "wb_autoanswers_policy_v5_reconciliation_v1"
 APPLIED_EVENT = "owner_policy_v5_reconciliation_applied"
 ROW_EVENT = "owner_policy_v5_publication_rebound"
@@ -570,6 +571,10 @@ def apply_plan(
 ) -> dict[str, Any]:
     if not worker_hold_confirmed:
         raise RuntimeError("canonical Autoanswers worker hold is required")
+    # This historical operator action cannot re-sign old v4 drafts under
+    # whatever policy happens to ship today. Preserve its read-only receipts.
+    if OWNER_POLICY_VERSION != V5_RECONCILIATION_TARGET:
+        raise RuntimeError("v5 reconciliation closed for the installed owner policy")
     with closing(_open(runtime_dir, read_only=False)) as conn:
         existing = _applied_evidence(conn, expected_fingerprint)
         if existing is not None:

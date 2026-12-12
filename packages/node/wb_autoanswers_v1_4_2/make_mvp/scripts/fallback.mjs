@@ -12,7 +12,9 @@ function applicable(item, classification, finalRoute) {
   if ((item.issue_codes || []).length === 0 && issueCodes.size > 0) return false;
 
   const positiveCodes = codes(classification.positive_signals);
-  if ((item.positive_signal_codes || []).some((code) => !positiveCodes.has(code))) return false;
+  const templatePositives = new Set(item.positive_signal_codes || []);
+  if ([...templatePositives].some(code => !positiveCodes.has(code))) return false;
+  if ([...positiveCodes].some(code => !templatePositives.has(code))) return false;
   const riskFlags = new Set(classification.risk_flags || []);
   if ((item.risk_flags || []).some((flag) => !riskFlags.has(flag))) return false;
   return true;
@@ -47,7 +49,7 @@ export function selectApprovedFallback(library, classification, finalRoute, case
       case_code: finalRoute === "seller_chat" ? caseCode : null,
       draft_reply: reply,
       covered_issue_codes: [...issueCodes],
-      covered_positive_codes: [...positiveCodes],
+      covered_positive_codes: [...(item.positive_signal_codes || [])],
       used_fact_ids: [],
       applied_cta: finalRoute === "public_only" ? "none" : finalRoute,
       requested_materials: []

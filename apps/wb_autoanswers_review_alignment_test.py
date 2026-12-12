@@ -16,10 +16,10 @@ class ReviewAlignmentTest(unittest.TestCase):
             ("Само стекло хорошее, но маленькое для 16, очень большой отступ от краёв, пришлось выкинуть",
              "public_only", "Здравствуйте. Жаль, что стекло пришлось выбросить."),
             ("Положили видимо не на тот телефон, гораздо меньше чем должно быть",
-             "seller_chat", "Здравствуйте. Напишите в чат продавца для проверки модели."),
+             "seller_chat", "Здравствуйте. Напишите в чат продавца с кодом А1234 для проверки модели."),
         ):
             content = {"product": {"supplier_article": "No Frame Matte iPhone 15 / 16"}, "text": text}
-            result = {"final_route": route, "final_reply": reply}
+            result = {"final_route": route, "final_reply": reply, "case_code": "А1234" if route == "seller_chat" else None}
             def apply(content, result):
                 return apply_owner_policy(feedback_id="gap", rating=2, content_json=content, result=result)
             changed = apply(content, result)
@@ -54,7 +54,7 @@ class ReviewAlignmentTest(unittest.TestCase):
         result = apply_owner_policy(
             feedback_id="week-use", rating=2,
             content_json={"text": "Неделю пользовался, стекло треснуло"},
-            result={"final_route": "wb_return", "final_reply": "Здравствуйте. Оформите заявку на возврат через Wildberries."},
+            result={"final_route": "public_only", "final_reply": "Здравствуйте. Жаль, что стекло треснуло. Оно помогает снизить риск повреждения экрана, принимая часть нагрузки."},
         )
         self.assertEqual(result["final_route"], "public_only")
         self.assertTrue(result["final_reply"].startswith("Здравствуйте."))

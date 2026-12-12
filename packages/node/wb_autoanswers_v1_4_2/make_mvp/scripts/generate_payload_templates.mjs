@@ -3,7 +3,11 @@ import {mkdir, readFile, writeFile} from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {schemaForStructuredOutput} from "../frozen_bundle/tools/build_context.mjs";
-import {MODEL_ID, ROLE_MAX_OUTPUT_TOKENS, ROLE_OUTPUT_SCHEMA} from "./constants.mjs";
+import {ROLE_OUTPUT_SCHEMA} from "./constants.mjs";
+// The archived portable Telegram/Make templates have their own frozen profile.
+// Only the server runtime uses the live Astra execution settings.
+const MODEL_ID = "gpt-5.6-terra";
+const ROLE_MAX_OUTPUT_TOKENS = {classifier: 6000, writer: 3000, validator: 3000, rewrite: 3000};
 
 const mvpRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bundleRoot = path.join(mvpRoot, "frozen_bundle");

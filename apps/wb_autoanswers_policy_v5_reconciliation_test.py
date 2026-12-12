@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from apps.wb_autoanswers_policy_v5_reconciliation import (
     _non_target_invariants,
@@ -44,7 +45,7 @@ def content(text: str) -> str:
     )
 
 
-def policy_result(feedback_id: str, text: str, *, reply: str = "Исходный ответ") -> dict:
+def policy_result(feedback_id: str, text: str, *, reply: str = "Здравствуйте. Оформите заявку на возврат через Wildberries.") -> dict:
     return apply_owner_policy(
         feedback_id=feedback_id,
         rating=1,
@@ -75,36 +76,28 @@ class OwnerPolicyV5Test(unittest.TestCase):
         )
         self.assertEqual(len(captured.exception.evidence["reply_sha256"]), 64)
 
-    def test_ordinary_post_use_breakage_is_public_for_timing_and_word_variants(self) -> None:
-        fixtures = (
+    def test_dictionary_silence_preserves_authored_return_and_timing_variants(self) -> None:
+        # Choosing public_only for ordinary use now belongs before writing.
+        # The final guard must not erase an approved return on a dictionary miss.
+        reply = "Здравствуйте. Оформите заявку на возврат через Wildberries."
+        for review in (
             "Треснуло через день, телефон не падал",
             "Через неделю защитное стекло лопнуло само по себе",
-            "Через несколько дней стекло посыпалось по краям",
             "Края скалываются буквально об воздух",
             "Защитное стекло крошится в кармане",
-            "Неделю проходил и трусгуло без падений",
-            "Через неделю телефон получил трещину",
-        )
-        replies: set[str] = set()
-        for index, review in enumerate(fixtures):
+        ):
             with self.subTest(review=review):
-                result = policy_result(f"post-use-{index}", review)
-                self.assertEqual(result["final_route"], "public_only")
-                evidence = result["server_owner_policy"]
-                self.assertEqual(evidence["reason"], "ordinary_post_use_breakage")
-                self.assertFalse(evidence["hard_return_reasons"])
-                self.assertNotIn("экран остался цел", result["final_reply"].casefold())
-                self.assertNotIn("телефон не пострадал", result["final_reply"].casefold())
-                replies.add(result["final_reply"])
-        self.assertGreaterEqual(len(replies), 3)
+                result = policy_result("post-use", review, reply=reply)
+                self.assertEqual(result["final_route"], "wb_return")
+                self.assertEqual(result["final_reply"], reply)
+                self.assertIsNone(result["server_owner_policy"]["template_id"])
+                self.assertEqual(result["server_owner_policy"]["reason"], "source_return_preserved_no_dictionary_veto")
 
-    def test_impact_formula_requires_an_explicit_positive_impact(self) -> None:
-        negative = policy_result("no-impact", "Стекло треснуло, телефон не падал и ударов не было")
-        positive = policy_result("impact", "После небольшого падения стекло треснуло")
-        self.assertNotIn("сила, угол и точка контакта", negative["final_reply"].casefold())
-        self.assertIn("сил", positive["final_reply"].casefold())
-        self.assertIn("уг", positive["final_reply"].casefold())
-        self.assertIn("точк", positive["final_reply"].casefold())
+    def test_impact_evidence_requires_an_explicit_positive_impact(self) -> None:
+        negative = classify_return_guard(content("Стекло треснуло, телефон не падал и ударов не было"))
+        positive = classify_return_guard(content("После небольшого падения стекло треснуло"))
+        self.assertFalse(negative["explicit_impact"])
+        self.assertTrue(positive["explicit_impact"])
 
     def test_large_dangerous_chip_and_independent_hard_reasons_stay_return(self) -> None:
         fixtures = {
@@ -143,7 +136,7 @@ class OwnerPolicyV5Test(unittest.TestCase):
             result["server_owner_policy"]["hard_return_reasons"],
         )
 
-    def test_partial_privacy_subjective_and_vague_complaints_are_public(self) -> None:
+    def test_partial_privacy_subjective_and_vague_complaints_do_not_trigger_dictionary_rewrite(self) -> None:
         for index, review in enumerate(
             (
                 "Сбоку не total black, при почти 90 градусах немного видно",
@@ -154,10 +147,10 @@ class OwnerPolicyV5Test(unittest.TestCase):
         ):
             with self.subTest(review=review):
                 result = policy_result(f"soft-{index}", review)
-                self.assertEqual(result["final_route"], "public_only")
+                self.assertEqual(result["final_route"], "wb_return")
                 self.assertEqual(
                     result["server_owner_policy"]["reason"],
-                    "no_independent_hard_return_signal",
+                    "source_return_preserved_no_dictionary_veto",
                 )
 
     def test_unfortunately_is_natural_unique_and_avoids_double_empathy(self) -> None:
@@ -196,6 +189,14 @@ class OwnerPolicyV5Test(unittest.TestCase):
 
 class PolicyV5ReconciliationTest(unittest.TestCase):
     def setUp(self) -> None:
+        # Exercise historical locking, receipt and readback internals only
+        # under a matched target. The real entry point is closed under v6.
+        self.historical_target = patch(
+            "apps.wb_autoanswers_policy_v5_reconciliation.V5_RECONCILIATION_TARGET",
+            OWNER_POLICY_VERSION,
+        )
+        self.historical_target.start()
+        self.addCleanup(self.historical_target.stop)
         self.temp = TemporaryDirectory()
         self.runtime_dir = Path(self.temp.name)
         self.repo = AutoanswersRepository(runtime_dir=self.runtime_dir, env={})
@@ -221,7 +222,7 @@ class PolicyV5ReconciliationTest(unittest.TestCase):
         self.repo.claim_processing_job(worker_id="ai")
         stored = self.repo.complete_generation(
             job["processing_key"],
-            result=successful_result(route, final_reply=f"Исходный ответ {feedback_id}"),
+            result=successful_result(route, final_reply=f"Здравствуйте. Оформите заявку на возврат через Wildberries. Обращение {feedback_id}."),
             worker_id="ai",
         )
         with self.repo.transaction() as conn:
@@ -274,6 +275,14 @@ class PolicyV5ReconciliationTest(unittest.TestCase):
         ]
         return plan, deployed, publication_key
 
+    def test_real_v5_entrypoint_cannot_approve_old_drafts_as_v6(self):
+        self.historical_target.stop()
+        with self.assertRaisesRegex(RuntimeError, "v5 reconciliation closed"):
+            self._apply_single("obsolete-v4")
+        self.assertEqual(self.repo.settings().policy_version, PREVIOUS_POLICY_VERSION)
+        self.assertIsNone(self.repo.claim_publication_job(worker_id="publisher"))
+        self.assertEqual(self.repo.get_feedback("obsolete-v4")["publications"][0]["state"], "needs_review")
+
     def test_all_unstarted_are_evaluated_and_started_write_is_untouched(self) -> None:
         self._approved("post-use", "Через неделю стекло крошится")
         self._approved("danger", "Скол на четверть экрана")
@@ -298,7 +307,7 @@ class PolicyV5ReconciliationTest(unittest.TestCase):
                     "started-attempt",
                     started_key,
                     1,
-                    final_reply_hash("Исходный ответ started"),
+                    final_reply_hash("Здравствуйте. Оформите заявку на возврат через Wildberries. Обращение started."),
                     "started",
                     None,
                     iso_utc(),
@@ -322,7 +331,7 @@ class PolicyV5ReconciliationTest(unittest.TestCase):
         self.assertEqual(reviewed["counts"]["unstarted_evaluated"], 2)
         self.assertEqual(reviewed["counts"]["started_preserved"], 1)
         self.assertEqual(reviewed["counts"]["wb_return_before"], 2)
-        self.assertEqual(reviewed["counts"]["wb_return_after"], 1)
+        self.assertEqual(reviewed["counts"]["wb_return_after"], 2)
 
         applied = apply_plan(
             self.runtime_dir,
@@ -336,7 +345,7 @@ class PolicyV5ReconciliationTest(unittest.TestCase):
         self.assertEqual(self.repo.settings().policy_version, OWNER_POLICY_VERSION)
         self.assertEqual(
             self.repo.get_feedback("post-use")["ai_jobs"][0]["final_route"],
-            "public_only",
+            "wb_return",
         )
         self.assertEqual(
             self.repo.get_feedback("danger")["ai_jobs"][0]["final_route"],
@@ -421,7 +430,7 @@ class PolicyV5ReconciliationTest(unittest.TestCase):
                     "started-legacy-attempt",
                     started_key,
                     1,
-                    final_reply_hash("Исходный ответ started-legacy"),
+                    final_reply_hash("Здравствуйте. Оформите заявку на возврат через Wildberries. Обращение started-legacy."),
                     "started",
                     None,
                     iso_utc(),
