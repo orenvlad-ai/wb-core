@@ -1300,6 +1300,12 @@ class ComplaintsResumeTests(unittest.TestCase):
     def before_pause(self):
         self.complaints = formula.COMPLAINTS_UNIT
         relative = Path(formula.SYSTEMD_DIRECTORY) / self.complaints
+        self.timer = self.complaints.replace('.service', '.timer')
+        timer_relative = relative.with_name(self.timer)
+        timer_bytes = (ROOT / timer_relative).read_bytes()
+        (self.app / timer_relative).write_bytes(timer_bytes)
+        (self.units / self.timer).write_bytes(timer_bytes)
+        self.systemd.states[self.timer]['properties']['Triggers'] = self.complaints
         self.packaged = self.app / relative
         self.fragment = self.units / self.complaints
         self.after = (ROOT / relative).read_bytes()
@@ -1341,6 +1347,53 @@ class ComplaintsResumeTests(unittest.TestCase):
 
     def prepare(self):
         return formula.preview(self.runtime, **self.preview_options, target_kind=formula.COMPLAINTS_TARGET)
+
+    def test_own_timer_appears_after_first_enable_in_historical_window(self):
+        self.deploy_complaints()
+        plan = self.prepare()
+
+        def interrupt(point):
+            if point.startswith('timer:enable:'):
+                self.props['After'] += ' ' + self.timer
+                raise RuntimeError('interrupted after enable')
+
+        with self.assertRaisesRegex(RuntimeError, 'interrupted after enable'):
+            self.apply(plan, _fault=interrupt)
+        self.assertEqual(formula.load(self.runtime, plan['operation_id'])['phase'], 'restoring')
+        first_enable = self.systemd.calls[-1]
+        receipt = self.apply(plan)
+        self.assertEqual(receipt['delta'], plan['delta'])
+        self.assertEqual(receipt['target_fingerprint'], plan['fingerprint'])
+        self.assertIn(self.timer, receipt['units'][self.complaints]['properties']['After'].split())
+        self.assertEqual(self.systemd.calls.count(first_enable), 1)
+        for timer in pause.TIMERS:
+            for field in ('is_enabled', 'is_active'):
+                self.assertEqual(receipt['units'][timer][field], self.baseline['units'][timer][field])
+        self.assertFalse(barrier.barrier_status(self.runtime)['active'])
+
+    def test_implicit_order_requires_exact_timer_and_keeps_foreign_order_blocked(self):
+        self.deploy_complaints()
+        self.props['After'] += ' ' + self.timer
+        calls = list(self.systemd.calls)
+        timer_props = self.systemd.states[self.timer]['properties']
+        for value in ('', 'other.service'):
+            with self.subTest(trigger=value), patch.dict(timer_props, Triggers=value):
+                with self.assertRaisesRegex(RuntimeError, 'complaints timer trigger'):
+                    self.prepare()
+        with patch.dict(timer_props, LoadState='not-found'), self.assertRaisesRegex(RuntimeError, 'unit unavailable'):
+            self.prepare()
+        packaged = self.app / formula.SYSTEMD_DIRECTORY / self.timer
+        original = packaged.read_bytes()
+        packaged.write_bytes(original + b'# changed\n')
+        with self.assertRaisesRegex(RuntimeError, 'complaints timer fragment'):
+            self.prepare()
+        packaged.write_bytes(original)
+        for extra in ('another.timer', self.timer):
+            with self.subTest(extra=extra), patch.dict(self.props, After=self.props['After'] + ' ' + extra):
+                with self.assertRaisesRegex(RuntimeError, 'historical loaded ordering'):
+                    self.prepare()
+        self.assertEqual(self.systemd.calls, calls)
+        self.assertTrue(barrier.barrier_status(self.runtime)['active'])
 
     def test_new_window_restore_and_retry(self):
         self.install_complaints()
