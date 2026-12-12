@@ -28,6 +28,7 @@ from apps.wb_autoanswers_activation import (
     _deployment_quiesce,
     _integrity_check,
     _prepare_backup_capacity,
+    _prepare_legacy_backup_capacity,
     _schema_preparation_lock,
     run,
 )
@@ -42,6 +43,331 @@ GOOD_DEPENDENCIES = {
     "ffmpeg_present": True,
     "frozen_boundary_verified": True,
 }
+
+
+class IsolatedBackupCapacityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.runtime_dir = Path(self.temp.name)
+        self.repo = AutoanswersRepository(runtime_dir=self.runtime_dir, env={})
+
+    def pending(self) -> None:
+        with self.repo.transaction() as conn:
+            conn.execute("DELETE FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations WHERE version=?",
+                         (SCHEMA_VERSION,))
+
+    def assert_pending(self) -> None:
+        with closing(sqlite3.connect(self.repo.db_path)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations WHERE version=?",
+                (SCHEMA_VERSION,),
+            ).fetchone()[0], 0)
+
+    def archive(self) -> tuple[Path, dict]:
+        from packages.application.wb_autoanswers_runtime import COMPRESSED_SCHEMA_BACKUP_CONTRACT
+        with closing(sqlite3.connect(self.repo.db_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        directory = self.runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
+        directory.mkdir(parents=True)
+        archive = directory / "registry_upload_runtime__pre_autoanswers_v12__streamed.sqlite3.zst"
+        subprocess.run(["zstd", "--quiet", "-o", str(archive), str(self.repo.db_path)], check=True)
+        metadata = {
+            "contract": COMPRESSED_SCHEMA_BACKUP_CONTRACT, "schema_version": SCHEMA_VERSION,
+            "source_database": self.repo.db_path.name, "compressed_filename": archive.name,
+            "snapshot_filename": archive.stem,
+            "compressed_size": archive.stat().st_size,
+            "compressed_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "snapshot_sha256": hashlib.sha256(self.repo.db_path.read_bytes()).hexdigest(),
+            "sqlite_integrity_check": "ok",
+        }
+        manifest = archive.with_suffix(archive.suffix + ".manifest.json")
+        manifest.write_text(json.dumps(metadata))
+        return manifest, metadata
+
+    def test_installed_schema_skips_capacity_and_preserves_every_backup(self) -> None:
+        sentinel = self.runtime_dir / "backups" / "wb_autoanswers_schema_v11" / "keep.sqlite3"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"keep")
+        with patch("apps.wb_autoanswers_activation._verified_compressed_schema_backup_status",
+                   side_effect=AssertionError("already applied")), patch(
+            "apps.wb_autoanswers_activation.shutil.disk_usage",
+            side_effect=AssertionError("no write required"),
+        ):
+            result = _prepare_backup_capacity(self.runtime_dir)
+        self.assertEqual(result["reason"], "current_schema_applied")
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is required for stale archive regression")
+    def test_pending_migration_makes_fresh_raw_after_new_committed_data(self) -> None:
+        self.pending()
+        manifest, metadata = self.archive()
+        archive = manifest.with_name(manifest.name.removesuffix(".manifest.json"))
+        old_raw = manifest.parent / f"registry_upload_runtime__pre_autoanswers_v{SCHEMA_VERSION}__20000101.sqlite3"
+        with closing(sqlite3.connect(self.repo.db_path)) as source:
+            with closing(sqlite3.connect(old_raw)) as target:
+                source.backup(target)
+        retained = {path: path.read_bytes() for path in (manifest, archive, old_raw)}
+        with self.repo.transaction() as conn:
+            conn.execute("CREATE TABLE committed_after_archive(value TEXT NOT NULL)")
+            conn.execute("INSERT INTO committed_after_archive VALUES('must survive')")
+        with patch("apps.wb_autoanswers_activation.shutil.disk_usage",
+                   return_value=SimpleNamespace(free=100 * 1024 ** 3)):
+            self.assertEqual(_prepare_backup_capacity(self.runtime_dir)["status"], "ready")
+        self.repo.ensure_schema()
+        self.assertTrue(self.repo._schema_version_is_applied())
+        fresh = set(manifest.parent.glob("*.sqlite3")) - {old_raw}
+        self.assertEqual(len(fresh), 1)
+        with closing(sqlite3.connect(next(iter(fresh)).as_uri() + "?mode=ro", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT value FROM committed_after_archive").fetchall(), [("must survive",)])
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations WHERE version=?",
+                (SCHEMA_VERSION,),
+            ).fetchone()[0], 0)
+        for path, raw in retained.items():
+            self.assertEqual(path.read_bytes(), raw)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is required for stale archive regression")
+    def test_stale_archive_cannot_bypass_capacity_or_finance_admission(self) -> None:
+        from packages.application.root_storage_policy import RootStoragePolicyError
+        self.pending()
+        manifest, metadata = self.archive()
+        archive = manifest.with_name(manifest.name.removesuffix(".manifest.json"))
+        retained = {path: path.read_bytes() for path in (manifest, archive)}
+        with patch("apps.wb_autoanswers_activation.shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(RuntimeError, "backups retained"):
+                _prepare_backup_capacity(self.runtime_dir)
+        with patch("packages.application.wb_autoanswers_runtime.admit_root_write",
+                   side_effect=RootStoragePolicyError("backup_predicted_free_after_below_reserve")):
+            with self.assertRaises(RootStoragePolicyError):
+                self.repo.ensure_schema()
+        self.assert_pending()
+        self.assertEqual(list(manifest.parent.glob("*.sqlite3")), [])
+        for path, raw in retained.items():
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_backup_name_collision_preserves_existing_file_and_pending_schema(self) -> None:
+        from packages.application.wb_autoanswers_runtime import AutoanswersRuntimeError
+        self.pending()
+        self.repo.now_factory = MutableClock()
+        directory = self.runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
+        directory.mkdir(parents=True)
+        stamp = self.repo._now().strftime("%Y%m%dT%H%M%SZ")
+        existing = directory / f"registry_upload_runtime__pre_autoanswers_v{SCHEMA_VERSION}__{stamp}__aaaaaaaa.sqlite3"
+        existing.write_bytes(b"original backup")
+        with patch("packages.application.wb_autoanswers_runtime.uuid4", return_value=SimpleNamespace(hex="a" * 32)):
+            with self.assertRaises(AutoanswersRuntimeError):
+                self.repo.ensure_schema()
+        self.assertEqual(existing.read_bytes(), b"original backup")
+        self.assert_pending()
+
+    def test_pending_legacy_store_uses_raw_isolated_backup_after_copy(self) -> None:
+        from packages.application.wb_autoanswers_runtime import LEGACY_RUNTIME_DB_FILENAME
+        self.pending()
+        with closing(sqlite3.connect(self.repo.db_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        legacy = self.runtime_dir / LEGACY_RUNTIME_DB_FILENAME
+        os.replace(self.repo.db_path, legacy)
+        legacy_hash = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        with patch("apps.wb_autoanswers_activation.shutil.disk_usage",
+                   side_effect=AssertionError("do not assess the full registry size")), patch(
+            "apps.wb_autoanswers_activation.predict_sqlite_backup_bytes",
+            side_effect=AssertionError("wait for the isolated file"),
+        ):
+            self.assertEqual(_prepare_backup_capacity(self.runtime_dir)["status"], "deferred")
+        migrated = AutoanswersRepository(runtime_dir=self.runtime_dir, env={})
+        self.assertEqual(migrated.store_status["status"], "migrated")
+        self.assertTrue(migrated._schema_version_is_applied())
+        self.assertEqual(migrated.verified_schema_backup_status()["count"], 1)
+        self.assertEqual(hashlib.sha256(legacy.read_bytes()).hexdigest(), legacy_hash)
+
+    def test_deferred_legacy_copy_still_requires_native_finance_admission(self) -> None:
+        from packages.application.root_storage_policy import RootStoragePolicyError
+        from packages.application.wb_autoanswers_runtime import LEGACY_RUNTIME_DB_FILENAME
+        self.pending()
+        with closing(sqlite3.connect(self.repo.db_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        os.replace(self.repo.db_path, self.runtime_dir / LEGACY_RUNTIME_DB_FILENAME)
+        self.assertEqual(_prepare_backup_capacity(self.runtime_dir)["status"], "deferred")
+        with patch("packages.application.wb_autoanswers_runtime.admit_root_write",
+                   side_effect=RootStoragePolicyError("backup_predicted_free_after_below_reserve")):
+            with self.assertRaises(RootStoragePolicyError):
+                AutoanswersRepository(runtime_dir=self.runtime_dir, env={})
+        self.assert_pending()
+
+    def test_missing_capacity_preserves_legacy_backups_and_pending_schema(self) -> None:
+        self.pending()
+        sentinel = self.runtime_dir / "backups" / "wb_autoanswers_schema_v11" / "keep.sqlite3"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"keep")
+        with patch("apps.wb_autoanswers_activation.shutil.disk_usage",
+                   return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(RuntimeError, "backups retained"):
+                _prepare_backup_capacity(self.runtime_dir)
+        self.assert_pending()
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+
+    def test_raw_backup_still_requires_finance_admission_before_ddl(self) -> None:
+        from packages.application.root_storage_policy import RootStoragePolicyError
+        self.pending()
+        with patch("apps.wb_autoanswers_activation.shutil.disk_usage",
+                   return_value=SimpleNamespace(free=100 * 1024 ** 3)):
+            self.assertEqual(_prepare_backup_capacity(self.runtime_dir)["status"], "ready")
+        with patch("packages.application.wb_autoanswers_runtime.admit_root_write",
+                   side_effect=RootStoragePolicyError("backup_predicted_free_after_below_reserve")):
+            with self.assertRaises(RootStoragePolicyError):
+                self.repo.ensure_schema()
+        self.assert_pending()
+        self.assertEqual(list((self.runtime_dir / "backups").rglob("*.sqlite3")), [])
+
+
+@unittest.skipUnless(shutil.which("zstd"), "zstd is required for retained snapshot proof")
+class RetainedSchemaBackupTest(unittest.TestCase):
+    def setUp(self) -> None:
+        from packages.application import wb_autoanswers_runtime as runtime
+        self.runtime = runtime
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.runtime_dir = Path(self.temp.name).resolve()
+        self.repo = AutoanswersRepository(runtime_dir=self.runtime_dir, env={})
+        IsolatedBackupCapacityTest.pending(self)
+        manifest, metadata = IsolatedBackupCapacityTest.archive(self)
+        # Fixture: the historical snapshot precedes the already installed v12.
+        with self.repo.transaction() as conn:
+            conn.execute("INSERT INTO sheet_vitrina_v1_wb_autoanswers_schema_migrations(version,applied_at) VALUES(?,?)",
+                         (SCHEMA_VERSION, "2026-12-12T00:00:00Z"))
+        self.primary = manifest.parent
+        self.registered = self.runtime_dir / "backups" / "wb_autoanswers_schema_v11"
+        self.base = self.registered / "pr1711"
+        self.directory = self.base / "backups" / "wb_autoanswers_schema_v12"
+        self.directory.parent.mkdir(parents=True)
+        os.rename(self.primary, self.directory)
+        self.archive = self.directory / metadata["compressed_filename"]
+        self.manifest = self.directory / manifest.name
+        for path in (self.base, self.base / "backups", self.directory):
+            path.chmod(0o700)
+        for path in (self.archive, self.manifest):
+            path.chmod(0o600)
+        proof = {**runtime._PR1711_ARCHIVE_PROOF,
+                 "manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+                 "snapshot_sha256": metadata["snapshot_sha256"], "owner_uid": os.getuid()}
+        self.addCleanup(patch.stopall)
+        patch.object(runtime, "_PR1711_ARCHIVE_PROOF", proof).start()
+        patch.object(runtime, "storage_destination_root", return_value=self.registered).start()
+        checked = runtime._verified_compressed_schema_backup_status(self.base, verify_bytes=True)
+        identity = [self.directory.stat().st_dev, self.directory.stat().st_ino,
+                    self.archive.stat().st_ino, self.manifest.stat().st_ino]
+        plan = {"operation": proof["operation"], "merge": proof["merge"],
+                "source": str(self.primary), "destination": str(self.directory),
+                "source_schema": 11, "registry_owner": "autoanswers_first_schema", "identity": identity,
+                "prestate": {"backup": checked, "prepared": {"pre_migration": {"versions": list(range(1, 12))}}}}
+        fingerprint = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+        self.claim = self.runtime_dir / ".pr1711-snapshot-location-claim.json"
+        self.receipt = self.runtime_dir / ".pr1711-snapshot-location.json"
+        self.claim.write_text(json.dumps({"plan": plan, "fingerprint": fingerprint}))
+        self.receipt.write_text(json.dumps({"state": "archived", "fingerprint": fingerprint,
+            "operation": proof["operation"], "identity": identity, "location": str(self.base), "backup": checked}))
+        self.claim.chmod(0o600)
+        self.receipt.chmod(0o600)
+
+    def test_status_and_full_verification_return_runtime_relative_restore_path(self) -> None:
+        with patch.object(self.runtime, "_sha256_path", side_effect=AssertionError("no archive hash in status")), patch.object(
+            self.runtime, "_zstd_decompressed_sha256", side_effect=AssertionError("no restore in status"),
+        ):
+            status = self.repo.operational_status()["schema_backup"]
+        checked = self.repo.verified_schema_backup_status()
+        relative = self.archive.relative_to(self.runtime_dir).as_posix()
+        self.assertFalse(status["bytes_verified"])
+        self.assertTrue(checked["bytes_verified"])
+        self.assertEqual({k: v for k, v in status.items() if k != "bytes_verified"},
+                         {k: v for k, v in checked.items() if k != "bytes_verified"})
+        self.assertEqual(checked["archive_relative_path"], relative)
+        self.assertEqual(checked["source_schema_version"], 11)
+        self.assertEqual(checked["target_schema_version"], 12)
+        self.assertEqual(checked["restore_command"],
+                         f"zstd --decompress --stdout {relative} > {self.archive.stem}")
+
+    def test_concurrent_monitoring_files_in_shared_ancestors_do_not_invalidate_proof(self) -> None:
+        native = self.runtime._verified_compressed_schema_backup_status
+        calls = 0
+        def monitoring(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            (self.runtime_dir / f"monitor-{calls}.json").write_text("{}")
+            (self.runtime_dir / "backups" / f"monitor-{calls}.json").write_text("{}")
+            return native(*args, **kwargs)
+        with patch.object(self.runtime, "_verified_compressed_schema_backup_status", side_effect=monitoring):
+            self.assertEqual(self.repo.operational_status()["schema_backup"]["count"], 1)
+            self.assertTrue(self.repo.verified_schema_backup_status()["bytes_verified"])
+        self.assertEqual(calls, 2)
+
+    def test_protected_receipt_change_during_verification_still_fails_closed(self) -> None:
+        from packages.application.wb_autoanswers_runtime import AutoanswersRuntimeError
+        native = self.runtime._verified_compressed_schema_backup_status
+        def change_receipt(*args, **kwargs):
+            result = native(*args, **kwargs)
+            info = self.receipt.stat()
+            os.utime(self.receipt, ns=(info.st_atime_ns, info.st_mtime_ns + 1000000))
+            return result
+        with patch.object(self.runtime, "_verified_compressed_schema_backup_status", side_effect=change_receipt):
+            with self.assertRaises(AutoanswersRuntimeError):
+                self.repo.verified_schema_backup_status()
+
+    def test_receipt_absence_and_primary_path_preserve_native_behavior(self) -> None:
+        saved = self.receipt.read_bytes()
+        self.receipt.unlink()
+        with patch.object(self.repo, "_schema_version_is_applied",
+                          side_effect=AssertionError("no receipt means native behavior")):
+            self.assertEqual(self.repo.verified_schema_backup_status()["count"], 0)
+            self.assertEqual(self.repo.operational_status()["schema_backup"]["count"], 0)
+        self.receipt.write_bytes(saved)
+        self.receipt.chmod(0o600)
+        self.primary.mkdir()
+        self.assertEqual(self.repo.verified_schema_backup_status()["count"], 0)
+
+    def test_archive_never_skips_pending_or_future_schema_backup(self) -> None:
+        IsolatedBackupCapacityTest.pending(self)
+        self.assertEqual(self.repo.verified_schema_backup_status()["count"], 0)
+        with patch.object(self.runtime, "admit_root_write", side_effect=RuntimeError("raw backup required")):
+            with self.assertRaisesRegex(RuntimeError, "raw backup required"):
+                self.repo.ensure_schema()
+        with patch.object(self.runtime, "SCHEMA_VERSION", 13):
+            self.assertEqual(self.repo.verified_schema_backup_status()["count"], 0)
+            with patch.object(self.runtime, "admit_root_write", side_effect=RuntimeError("future raw backup required")):
+                with self.assertRaisesRegex(RuntimeError, "future raw backup required"):
+                    self.repo.ensure_schema()
+        self.assertTrue(self.archive.is_file())
+
+    def test_receipt_claim_manifest_and_archive_drift_fail_closed(self) -> None:
+        from packages.application.wb_autoanswers_runtime import AutoanswersRuntimeError
+        for path in (self.receipt, self.claim, self.manifest, self.archive):
+            with self.subTest(path=path.name):
+                raw = path.read_bytes()
+                path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+                with self.assertRaises(AutoanswersRuntimeError):
+                    self.repo.verified_schema_backup_status()
+                if path == self.archive:
+                    # Cheap status cannot detect same-size in-place byte corruption.
+                    self.assertFalse(self.repo.operational_status()["schema_backup"]["bytes_verified"])
+                else:
+                    with self.assertRaises(AutoanswersRuntimeError):
+                        self.repo.operational_status()
+                path.write_bytes(raw)
+
+    def test_symlinked_nested_directory_or_file_fails_closed(self) -> None:
+        from packages.application.wb_autoanswers_runtime import AutoanswersRuntimeError
+        retained = self.base.with_name("retained")
+        self.base.rename(retained)
+        self.base.symlink_to(retained, target_is_directory=True)
+        with self.assertRaises(AutoanswersRuntimeError):
+            self.repo.verified_schema_backup_status()
+        self.base.unlink()
+        retained.rename(self.base)
+        original = self.archive.with_name("outside.zst")
+        self.archive.rename(original)
+        self.archive.symlink_to(original)
+        with self.assertRaises(AutoanswersRuntimeError):
+            self.repo.verified_schema_backup_status()
 
 
 class ActivationTest(unittest.TestCase):
@@ -466,7 +792,7 @@ class ActivationTest(unittest.TestCase):
         shutil.copy2(database, redundant)
         sidecar = redundant.with_name(redundant.name + "-journal")
         sidecar.write_bytes(b"orphan")
-        cleanup = _prepare_backup_capacity(self.runtime_dir)
+        cleanup = _prepare_legacy_backup_capacity(self.runtime_dir)
         self.assertFalse(redundant.exists())
         self.assertFalse(sidecar.exists())
         self.assertEqual(cleanup["compaction"]["redundant_autoanswers_raw_removed"], 1)
@@ -504,7 +830,7 @@ class ActivationTest(unittest.TestCase):
             "apps.wb_autoanswers_activation.shutil.disk_usage",
             return_value=SimpleNamespace(free=300 * 1024 * 1024),
         ):
-            result = _prepare_backup_capacity(self.runtime_dir)
+            result = _prepare_legacy_backup_capacity(self.runtime_dir)
 
         self.assertEqual(result["status"], "ready")
         self.assertEqual(
@@ -554,7 +880,7 @@ class ActivationTest(unittest.TestCase):
                 SimpleNamespace(free=280 * mib),
             ],
         ):
-            result = _prepare_backup_capacity(self.runtime_dir)
+            result = _prepare_legacy_backup_capacity(self.runtime_dir)
 
         self.assertEqual(
             result["compaction"]["status"],
@@ -633,7 +959,7 @@ class ActivationTest(unittest.TestCase):
             return_value=SimpleNamespace(free=BACKUP_OPERATIONAL_HEADROOM_BYTES - 1),
         ):
             with self.assertRaisesRegex(RuntimeError, "operational headroom"):
-                _prepare_backup_capacity(self.runtime_dir)
+                _prepare_legacy_backup_capacity(self.runtime_dir)
 
         self.assertEqual(list((self.runtime_dir / "backups").rglob("*.zst")), [])
         with closing(sqlite3.connect(database)) as conn:
@@ -724,7 +1050,7 @@ class ActivationTest(unittest.TestCase):
                 SimpleNamespace(free=400 * mib),
             ],
         ):
-            result = _prepare_backup_capacity(self.runtime_dir)
+            result = _prepare_legacy_backup_capacity(self.runtime_dir)
 
         cleanup = result["compaction"]["superseded_cleanup"]
         self.assertEqual(cleanup["status"], "superseded_backups_removed")

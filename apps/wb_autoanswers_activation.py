@@ -1034,6 +1034,34 @@ def _create_streamed_current_compressed_schema_backup(runtime_dir: Path) -> dict
 
 
 def _prepare_backup_capacity(runtime_dir: Path) -> dict[str, Any]:
+    # v12 migrates the isolated store. Historical registry compaction and
+    # pruning cannot establish a restore point for that database.
+    if SCHEMA_VERSION < 12:
+        return _prepare_legacy_backup_capacity(runtime_dir)
+    before = _pre_migration_safety(runtime_dir)
+    versions = set(before.get("schema_versions") or [])
+    if set(range(1, SCHEMA_VERSION + 1)).issubset(versions):
+        return {"status": "not_required", "reason": "current_schema_applied"}
+    isolated = runtime_dir / AUTOANSWERS_DB_FILENAME
+    if not isolated.is_file():
+        # Registry size is unrelated to the isolated table subset. Its native
+        # store-copy guard runs first; fresh-backup admission follows on that copy.
+        return {"status": "deferred", "reason": "isolated_store_not_created"}
+    # Existing compressed/raw snapshots are historical evidence, not proof of
+    # the latest committed state. Require room for a new coherent raw backup.
+    # Native admission still enforces the complete shared Finance floor.
+    database = isolated
+    backup_root = runtime_dir / "backups"
+    backup_root.mkdir(parents=True, exist_ok=True)
+    required_free = predict_sqlite_backup_bytes(database) + BACKUP_FREE_HEADROOM_BYTES
+    available = shutil.disk_usage(backup_root).free
+    if available < required_free:
+        raise RuntimeError("insufficient capacity for isolated schema backup; backups retained")
+    return {"status": "ready", "free_before": available, "required_free": required_free,
+            "compaction": None, "source_database": AUTOANSWERS_DB_FILENAME}
+
+
+def _prepare_legacy_backup_capacity(runtime_dir: Path) -> dict[str, Any]:
     database = runtime_dir / "registry_upload_runtime.sqlite3"
     if not database.is_file():
         return {"status": "not_required", "reason": "database_missing"}
