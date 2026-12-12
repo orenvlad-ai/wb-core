@@ -43,6 +43,7 @@ from packages.adapters.official_api_runtime import DEFAULT_WB_API_TOKEN_ENV  # n
 from packages.application.wb_autoanswers_runtime import (  # noqa: E402
     AUTOANSWERS_DB_FILENAME,
     DEFAULT_POLICY_VERSION,
+    OWNER_REVIEW_ERRORS,
     EVALUATION_SIGNATURE,
     PREVIOUS_POLICY_VERSION,
     PROCESSING_KIND_FROZEN_AI,
@@ -50,6 +51,7 @@ from packages.application.wb_autoanswers_runtime import (  # noqa: E402
     PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE,
     PROMPT_BUNDLE_VERSION,
     STATE_APPROVED,
+    STATE_NEEDS_REVIEW,
     STATE_QUEUED,
     AutoanswersRepository,
     canonical_json,
@@ -63,6 +65,7 @@ from packages.application.wb_autoanswers_runtime import (  # noqa: E402
 
 
 from packages.application.wb_autoanswers_chat_public import promote_chat_invitation
+from packages.application.wb_autoanswers_owner_policy import OWNER_POLICY_CONTRACT, apply_owner_policy
 
 RETURN_QUESTION_REPLACEMENT = "generic_return_question_v1"
 MISSING_KIT_REPLACEMENT = "unspecified_missing_kit_v1"
@@ -624,14 +627,19 @@ def _return_question_replacement(
     if completed.returncode:
         raise RuntimeError("generic return replacement deterministic guard rejected: " + completed.stderr[:200])
     replacement = json.loads(completed.stdout)
-    promoted = promote_chat_invitation(replacement)
-    # Retain settled usage for audit; this replacement itself has no paid calls.
-    promoted["usage"] = result.get("usage") or {}
-    promoted["pipeline_result"] = {
+    # The exact deterministic scope has already been checked above. Validate
+    # the actual authored action before its public-transport projection.
+    replacement["usage"] = result.get("usage") or {}
+    replacement["pipeline_result"] = {
         "route": "seller_chat", "primary_issue": "MISSING_PARTS" if replacement_policy == MISSING_KIT_REPLACEMENT else "OTHER_SPECIFIC", "outcome": "ready",
         "publication_action": "reply", "policy_version": replacement["policy_version"],
         "model_call_count": 0,
     }
+    replacement = apply_owner_policy(
+        feedback_id=str(job["feedback_id"]), rating=int(feedback["rating"] or 0),
+        content_json=feedback["content_json"], result=replacement,
+    )
+    promoted = promote_chat_invitation(replacement)
     proof = {
         "policy_version": replacement["policy_version"],
         "source_result_sha256": sha256_text(str(job["result_json"])),
@@ -684,6 +692,17 @@ def _apply_return_question_replacement(
     )
 
 
+def _requires_preserved_review(row: Mapping[str, Any] | None) -> bool:
+    if not row:
+        return False
+    code = str(row.get("last_error_code") or "")
+    return bool(
+        code in OWNER_REVIEW_ERRORS or code.startswith("OWNER_")
+        or code == "owner_policy_unsafe_public_reply"
+        or row.get("media_uncertain") or row.get("regeneration_required")
+    )
+
+
 def _classify_action(
     row: Mapping[str, Any] | None,
     *,
@@ -694,19 +713,21 @@ def _classify_action(
         return "preexisting_external_answer"
     if row is None or not row.get("processing_key"):
         return "ingest_and_generate"
+    if row.get("publication_key") and (row.get("write_started_at") or int(row.get("write_attempt_count") or 0)):
+        return "readback_only"
+    if _requires_preserved_review(row):
+        return "preserve_review"
     if row.get("publication_key"):
-        if row.get("write_started_at") or int(row.get("write_attempt_count") or 0):
-            return "readback_only"
         return "repair_safe_public_provenance" if row.get("safe_public_provenance_repair") else "rebind_publication"
-    if row.get("last_error_code") == "owner_policy_unsafe_public_reply":
-        return "safe_public_recovery"
     if str(row.get("final_route") or "") == "seller_chat":
         return "safe_public_transform"
     if audited_complete:
         return "recover_audited_generation"
     if row.get("final_reply_sha256") and row.get("hard_gates_passed") and row.get("node_contract_valid"):
         return "enqueue_existing_generation"
-    return "safe_public_recovery"
+    if row.get("last_error_code") in {"reservation_missing", "stale_content_version", "node_invalid_json_repeated"}:
+        return "safe_public_recovery"
+    return "preserve_review"
 
 
 def build_plan(
@@ -743,7 +764,7 @@ def build_plan(
                 and completed_evidence.get("outcome") == "ready"
             )
         return_proof = None
-        if replacement_policy and not details_by_id[feedback_id]["answer_present"]:
+        if replacement_policy and not _requires_preserved_review(row) and not details_by_id[feedback_id]["answer_present"]:
             if row is None or not row.get("processing_key"):
                 raise RuntimeError("generic return replacement requires an existing reviewed job")
             full_job = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (row["processing_key"],)).fetchone()
@@ -751,10 +772,10 @@ def build_plan(
             _, return_proof = _return_question_replacement(conn, full_job, full_feedback, replacement_policy=replacement_policy)
             if return_proof["source_content_hash"] != details_by_id[feedback_id]["content_hash"]:
                 raise RuntimeError("generic return replacement remote content changed")
-        elif row and row.get("fallback_used") and not details_by_id[feedback_id]["answer_present"]:
+        elif row and not _requires_preserved_review(row) and row.get("fallback_used") and not details_by_id[feedback_id]["answer_present"]:
             raise RuntimeError("semantic fallback requires an explicit supported replacement policy")
         repair_proof = None
-        if row is not None and row.get("publication_key") and not details_by_id[feedback_id]["answer_present"] and not row.get("write_started_at") and not row.get("write_attempt_count"):
+        if row is not None and not _requires_preserved_review(row) and row.get("publication_key") and not details_by_id[feedback_id]["answer_present"] and not row.get("write_started_at") and not row.get("write_attempt_count"):
             full_job = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (row["processing_key"],)).fetchone()
             full_feedback = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?", (feedback_id,)).fetchone()
             full_publication = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_publication_jobs WHERE publication_key=?", (row["publication_key"],)).fetchone()
@@ -985,123 +1006,94 @@ def _archive_original_job(
     )
 
 
+def _current_verified_reply(job: Mapping[str, Any], result: Mapping[str, Any], route: str, reply: str) -> bool:
+    """A historical completion or classifier is not a current approval."""
+    proof = result.get("server_owner_policy") or {}
+    validation = (proof.get("final_validation") or {}) if isinstance(proof, Mapping) else {}
+    return bool(
+        job["policy_version"] == DEFAULT_POLICY_VERSION
+        and not job["last_error_code"]
+        and not job["media_uncertain"] and not job["regeneration_required"]
+        and not job["fallback_used"] and job["hard_gates_passed"] and job["node_contract_valid"]
+        and result.get("hard_gates_passed") is True and result.get("node_contract_valid") is True
+        and result.get("fallback_used") is False and result.get("media_uncertain") is False
+        and isinstance(proof, Mapping) and proof.get("policy_version") == DEFAULT_POLICY_VERSION
+        and proof.get("contract") == OWNER_POLICY_CONTRACT
+        and isinstance(validation, Mapping) and validation.get("errors") == []
+        and validation.get("contract") == OWNER_POLICY_CONTRACT
+        and validation.get("validator") == "standard_node_guard_final_and_owner_policy"
+        and validation.get("policy_version") == DEFAULT_POLICY_VERSION
+        and validation.get("publication_route") == route
+        and proof.get("reply_sha256") == validation.get("reply_sha256") == sha256_text(reply)
+        and result.get("final_reply") == job["final_reply"] == reply
+        and result.get("final_route") == job["final_route"] == route
+        and route in {"public_only", "wb_return", "wb_support"}
+    )
+
+
 def _set_generated_and_enqueue(
-    repo: AutoanswersRepository,
-    conn: sqlite3.Connection,
-    *,
-    job: Mapping[str, Any],
-    feedback: Mapping[str, Any],
-    route: str,
-    reply: str,
-    policy_epoch: int,
-    actor: str,
-    at: datetime,
-    source: str,
-) -> None:
-    selected_route = route
-    selected_reply = reply
-    transform: dict[str, Any] | None = None
-    if route == "seller_chat":
-        selected = safe_public_template(str(job["feedback_id"]), int(feedback["rating"] or 0))
-        selected_route = str(selected["route"])
-        selected_reply = str(selected["reply"])
-        transform = {
-            "contract": "wb_autoanswers_safe_public_policy_v1",
-            "source_route": route,
-            "source_reply_sha256": final_reply_hash(reply),
-            "template_id": selected["template_id"],
-            "template_policy_version": selected["template_policy_version"],
-            "publication_route": selected_route,
-            "publication_reply_sha256": final_reply_hash(selected_reply),
-            "operator_handoff": False,
-            "model_calls": 0,
-        }
-        _archive_original_job(
-            conn,
-            job,
-            reason="seller_chat_safe_public_policy_v4",
-            at=at,
+    repo: AutoanswersRepository, conn: sqlite3.Connection, *, job: Mapping[str, Any],
+    feedback: Mapping[str, Any], route: str, reply: str, policy_epoch: int,
+    actor: str, at: datetime, source: str,
+) -> str:
+    if _requires_preserved_review(dict(job)):
+        # Defense in depth for callers that bypass plan classification.
+        # Never erase the refusal or its recovery/media flags.
+        next_state = str(job["state"]) if job["state"] in {"needs_review", "terminal_error"} else STATE_NEEDS_REVIEW
+        if next_state != job["state"]:
+            conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=? WHERE processing_key=?", (next_state, job["processing_key"]))
+        return next_state
+    try:
+        original_result = json.loads(str(job["result_json"] or "{}"))
+    except (TypeError, ValueError):
+        original_result = {}
+    if not isinstance(original_result, dict):
+        original_result = {}
+    can_approve = source != "append_only_node_audit" and _current_verified_reply(job, original_result, route, reply)
+    result = dict(original_result)
+    case_code = original_result.get("case_code") if route == "seller_chat" else None
+    result.update(final_route=route, final_reply=reply, case_code=case_code)
+    if can_approve:
+        result = apply_owner_policy(
+            feedback_id=str(job["feedback_id"]), rating=int(feedback["rating"] or 0),
+            content_json=feedback["content_json"], result=result,
         )
-    digest = final_reply_hash(selected_reply)
-    result = {
-        "final_route": selected_route,
-        "final_reply": selected_reply,
-        "case_code": None,
-        "hard_gates_passed": True,
-        "fallback_used": False,
-        "media_uncertain": False,
-        "node_contract_valid": True,
-        "pipeline_result": {
-            "route": selected_route,
-            "publication_action": "draft",
-            "recovery_source": source,
-        },
-    }
-    if transform:
-        result["server_policy_recovery"] = transform
+        # Recovery can recheck an authored pair, never silently revise approval.
+        can_approve = result["final_reply"] == reply and result["final_route"] == route
+    _archive_original_job(conn, job, reason="current_verified_recovery" if can_approve else "recovered_decision_requires_review", at=at)
+    next_state = STATE_APPROVED if can_approve else STATE_NEEDS_REVIEW
+    reasons = [] if can_approve else ["recovered_decision_requires_review"]
+    if not can_approve:
+        result = {**original_result, "final_route": route, "final_reply": reply, "case_code": case_code}
+        result.pop("server_owner_policy", None)
+    digest = final_reply_hash(reply)
     conn.execute(
-        """
-        UPDATE sheet_vitrina_v1_wb_autoanswer_jobs
-        SET state=?,policy_epoch=?,policy_version=?,final_route=?,case_code=NULL,
-            final_reply=?,final_reply_sha256=?,result_json=?,hard_gates_passed=1,
-            fallback_used=0,media_uncertain=0,node_contract_valid=1,
-            regeneration_required=0,regeneration_reason=NULL,
-            review_reasons_json='[]',last_error_code=NULL,lease_owner=NULL,
+        """UPDATE sheet_vitrina_v1_wb_autoanswer_jobs
+        SET state=?,policy_epoch=?,policy_version=?,final_route=?,case_code=?,
+            final_reply=?,final_reply_sha256=?,result_json=?,
+            review_reasons_json=?,last_error_code=NULL,lease_owner=NULL,
             lease_until=NULL,retry_stage=NULL,completed_at=?,updated_at=?
-        WHERE processing_key=?
-        """,
-        (
-            STATE_APPROVED,
-            policy_epoch,
-            DEFAULT_POLICY_VERSION,
-            selected_route,
-            selected_reply,
-            digest,
-            canonical_json(result),
-            iso_utc(at),
-            iso_utc(at),
-            job["processing_key"],
-        ),
+        WHERE processing_key=?""",
+        (next_state, policy_epoch, DEFAULT_POLICY_VERSION, route, case_code, reply, digest,
+         canonical_json(result), canonical_json(reasons), iso_utc(at), iso_utc(at), job["processing_key"]),
     )
-    adopted = dict(job)
-    adopted.update(
-        {
-            "policy_epoch": policy_epoch,
-            "policy_version": DEFAULT_POLICY_VERSION,
-            "final_route": selected_route,
-            "final_reply": selected_reply,
-            "final_reply_sha256": digest,
-        }
-    )
-    repo._create_publication_job(
-        conn,
-        job=adopted,
-        reply=selected_reply,
-        reply_sha=digest,
-        request_source="automatic",
-        requested_by=None,
-        mode_at_enqueue="auto_all",
-        manual_edit_revision=None,
-        at=at,
-    )
+    if can_approve:
+        adopted = dict(job)
+        adopted.update(policy_epoch=policy_epoch, policy_version=DEFAULT_POLICY_VERSION,
+                       result_json=canonical_json(result))
+        repo._create_publication_job(
+            conn, job=adopted, reply=reply, reply_sha=digest,
+            request_source="automatic", requested_by=None, mode_at_enqueue="auto_all",
+            manual_edit_revision=None, at=at,
+        )
     repo._audit(
-        conn,
-        aggregate_type="processing_job",
-        aggregate_id=str(job["processing_key"]),
-        event_type="backlog_recovery_generation_adopted",
-        actor_type="recovery",
-        actor_id=actor,
-        details={
-            "source": source,
-            "route": selected_route,
-            "reply_sha256": digest,
-            "provider_calls": 0,
-            "operator_handoff": False,
-        },
-        at=at,
-        previous_state=str(job["state"]),
-        next_state=STATE_APPROVED,
+        conn, aggregate_type="processing_job", aggregate_id=str(job["processing_key"]),
+        event_type="backlog_recovery_generation_adopted", actor_type="recovery", actor_id=actor,
+        details={"source": source, "route": route, "reply_sha256": digest,
+                 "provider_calls": 0, "operator_handoff": not can_approve},
+        at=at, previous_state=str(job["state"]), next_state=next_state,
     )
+    return next_state
 
 
 def apply_plan(
@@ -1313,6 +1305,13 @@ def apply_plan(
                 )
                 applied_actions.append({"feedback_id": feedback_id, "action": "generation_queued"})
                 continue
+            if planned["action"] == "preserve_review":
+                # This is intentionally a no-op for the execution aggregate:
+                # retain refusal, flags, paid history and any reviewed text.
+                applied_actions.append({"feedback_id": feedback_id, "action": "review_preserved"})
+                continue
+            if _requires_preserved_review(dict(job)):
+                raise RuntimeError("review-required job changed after recovery preview")
             publication = conn.execute(
                 "SELECT * FROM sheet_vitrina_v1_wb_publication_jobs WHERE processing_key=?",
                 (job["processing_key"],),
@@ -1345,7 +1344,7 @@ def apply_plan(
                     repo._audit(conn, aggregate_type="processing_job", aggregate_id=str(job["processing_key"]),
                                 event_type="safe_public_recovery_provenance_repaired", actor_type="recovery", actor_id=actor,
                                 details={"previous_result": json.loads(str(job["result_json"])), "proof": repair_proof, "provider_calls": 0, "wb_posts": 0},
-                                at=at, previous_state=str(job["state"]), next_state=STATE_APPROVED)
+                                at=at, previous_state=str(job["state"]), next_state=str(job["state"]))
                 elif planned["action"] == "repair_safe_public_provenance":
                     raise RuntimeError(f"safe-public provenance disappeared after preview: {feedback_id}")
                 if adopted_route != str(job["final_route"] or ""):
@@ -1360,20 +1359,31 @@ def apply_plan(
                     }
                     adopted_result["final_route"] = adopted_route
                     adopted_result["final_reply"] = str(job["final_reply"] or "")
+                rebind_verified = str(job["processing_kind"]) != PROCESSING_KIND_FROZEN_AI or _current_verified_reply(
+                    job, adopted_result, adopted_route, str(job["final_reply"] or ""),
+                )
+                if rebind_verified and str(job["processing_kind"]) == PROCESSING_KIND_FROZEN_AI:
+                    checked = apply_owner_policy(feedback_id=feedback_id, rating=int(feedback["rating"] or 0),
+                                                 content_json=feedback["content_json"], result=adopted_result)
+                    rebind_verified = checked["final_reply"] == job["final_reply"] and checked["final_route"] == adopted_route
+                    if rebind_verified:
+                        adopted_result = checked
+                rebind_state = STATE_APPROVED if rebind_verified else STATE_NEEDS_REVIEW
+                rebind_reasons = [] if rebind_verified else ["recovered_decision_requires_review"]
                 conn.execute(
                     """
                     UPDATE sheet_vitrina_v1_wb_autoanswer_jobs
                     SET state=?,policy_epoch=?,policy_version=?,final_route=?,result_json=?,
-                        regeneration_required=0,regeneration_reason=NULL,
-                        review_reasons_json='[]',last_error_code=NULL,updated_at=?
+                        review_reasons_json=?,last_error_code=NULL,updated_at=?
                     WHERE processing_key=?
                     """,
                     (
-                        STATE_APPROVED,
+                        rebind_state,
                         next_epoch,
                         DEFAULT_POLICY_VERSION,
                         adopted_route,
                         canonical_json(adopted_result),
+                        canonical_json(rebind_reasons),
                         iso_utc(at),
                         job["processing_key"],
                     ),
@@ -1386,7 +1396,7 @@ def apply_plan(
                         lease_until=NULL,updated_at=? WHERE publication_key=?
                     """,
                     (
-                        STATE_APPROVED,
+                        rebind_state,
                         next_epoch,
                         iso_utc(at),
                         iso_utc(at),
@@ -1408,7 +1418,7 @@ def apply_plan(
                     },
                     at=at,
                     previous_state=str(publication["state"]),
-                    next_state=STATE_APPROVED,
+                    next_state=rebind_state,
                 )
                 applied_actions.append({"feedback_id": feedback_id, "action": "safe_public_provenance_repaired" if repaired is not None else "publication_rebound"})
                 continue
@@ -1427,7 +1437,7 @@ def apply_plan(
             )
             force_safe = planned["action"] == "safe_public_recovery"
             if not force_safe and str(job["final_route"] or "") == "seller_chat":
-                _set_generated_and_enqueue(
+                adopted_state = _set_generated_and_enqueue(
                     repo,
                     conn,
                     job=job,
@@ -1439,9 +1449,9 @@ def apply_plan(
                     at=at,
                     source="seller_chat_safe_public_transform",
                 )
-                applied_actions.append({"feedback_id": feedback_id, "action": "safe_public_transformed"})
+                applied_actions.append({"feedback_id": feedback_id, "action": "safe_public_transformed" if adopted_state == STATE_APPROVED else "recovered_decision_requires_review"})
             elif not force_safe and evidence is not None:
-                _set_generated_and_enqueue(
+                adopted_state = _set_generated_and_enqueue(
                     repo,
                     conn,
                     job=job,
@@ -1453,9 +1463,9 @@ def apply_plan(
                     at=at,
                     source="append_only_node_audit",
                 )
-                applied_actions.append({"feedback_id": feedback_id, "action": "audited_generation_recovered"})
+                applied_actions.append({"feedback_id": feedback_id, "action": "audited_generation_recovered" if adopted_state == STATE_APPROVED else "recovered_decision_requires_review"})
             elif not force_safe and job["final_reply"] and job["hard_gates_passed"] and job["node_contract_valid"]:
-                _set_generated_and_enqueue(
+                adopted_state = _set_generated_and_enqueue(
                     repo,
                     conn,
                     job=job,
@@ -1467,7 +1477,7 @@ def apply_plan(
                     at=at,
                     source="existing_valid_generation",
                 )
-                applied_actions.append({"feedback_id": feedback_id, "action": "existing_generation_enqueued"})
+                applied_actions.append({"feedback_id": feedback_id, "action": "existing_generation_enqueued" if adopted_state == STATE_APPROVED else "recovered_decision_requires_review"})
             else:
                 _archive_original_job(conn, job, reason="explicit_safe_public_recovery", at=at)
                 conn.execute(

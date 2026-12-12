@@ -2,8 +2,8 @@
 
 ## Назначение
 
-Модуль синхронизирует отзывы Wildberries, готовит ответы через замороженный AI
-bundle и публикует разрешённые ответы с обязательным readback.
+Модуль синхронизирует отзывы Wildberries, готовит ответы через GPT-6.3 Astra Extra High
+с контрактами пакета 1.4.2 и публикует разрешённые ответы с обязательным readback.
 
 Действующая бизнес-политика: [`../policies/WB_AUTOANSWERS_POLICY.md`](../policies/WB_AUTOANSWERS_POLICY.md).
 
@@ -19,6 +19,13 @@ WB GET → версии отзывов и медиа → processing job → bund
 новую версию. Ответ WB и служебное состояние наблюдения не входят в semantic
 content hash.
 
+В версии схемы 12 сервер переводит настройки v5 на v6 и пересчитывает резерв.
+Бюджеты оператора, режим, эпохи, исторические задания и опубликованные ответы
+сохраняются. Версию исполнения можно проверить в `pipeline_result.execution`
+и по данным фактических запросов ролей. Идентификатор исходного пакета
+сохраняется для идемпотентности. Проверка итогового текста доступна
+в `server_owner_policy.final_validation`.
+
 ## Код
 
 - `packages/contracts/wb_autoanswers.py` — состояния и публичные форматы;
@@ -28,7 +35,7 @@ content hash.
 - `packages/application/wb_autoanswers_publication.py` — публикация и readback;
 - `packages/application/wb_autoanswers_owner_policy.py` — server-owned guard;
 - `packages/adapters/wb_autoanswers.py` — WB API;
-- `packages/node/wb_autoanswers_v1_4_2/make_mvp/` — замороженный AI bundle;
+- `packages/node/wb_autoanswers_v1_4_2/make_mvp/` — серверные роли, проверка и неизменяемый каталог `frozen_bundle/`;
 - `apps/wb_autoanswers_readonly.py` и `apps/wb_autoanswers_lifecycle.py` —
   безопасные entrypoint.
 

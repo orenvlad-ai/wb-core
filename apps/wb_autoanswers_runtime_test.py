@@ -63,7 +63,12 @@ def feedback(
 def successful_result(route: str = "public_only", **overrides: object) -> dict:
     result = {
         "final_route": route,
-        "final_reply": "Спасибо за отзыв!",
+        "final_reply": "Здравствуйте. " + {
+            "wb_return": "Оформите заявку на возврат по браку через Wildberries.",
+            "wb_support": "Обратитесь в поддержку Wildberries.",
+            "seller_chat": "Напишите в чат продавца по коду А1234.",
+        }.get(route, "Спасибо за отзыв."),
+        "case_code": "А1234" if route == "seller_chat" else None,
         "hard_gates_passed": True,
         "fallback_used": False,
         "media_uncertain": False,
@@ -405,7 +410,7 @@ class RuntimeTest(unittest.TestCase):
     def test_schema_v11_preserves_complete_v10_whole_database_and_fresh_backup(self) -> None:
         self._seed_complete_v10_with_legacy_migration_operands()
         before = self._whole_schema_inventory(self.repo.db_path)
-        backup_dir = Path(self.temp.name) / "backups" / "wb_autoanswers_schema_v11"
+        backup_dir = Path(self.temp.name) / "backups" / "wb_autoanswers_schema_v12"
         old_backups = set(backup_dir.glob("*.sqlite3"))
         self.repo.ensure_schema()
         after = self._whole_schema_inventory(self.repo.db_path)
@@ -419,7 +424,7 @@ class RuntimeTest(unittest.TestCase):
         })
         self.assertEqual({key: after["schema"][key] for key in before["schema"]}, before["schema"])
         markers = "sheet_vitrina_v1_wb_autoanswers_schema_migrations"
-        self.assertEqual([row[0] for row in after["rows"][markers]], list(range(1, 12)))
+        self.assertEqual([row[0] for row in after["rows"][markers]], list(range(1, 13)))
         retained_rows = dict(after["rows"])
         retained_rows[markers] = [row for row in retained_rows[markers] if row[0] != 11]
         self.assertEqual(retained_rows, before["rows"])
@@ -442,7 +447,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT amount_usd FROM sheet_vitrina_v1_wb_autoanswers_budget_adjustments WHERE processing_key=?", (jobs["terminal"],)).fetchall(), [("-0.04000000",)])
             self.assertEqual(conn.execute("SELECT transition_run_id FROM sheet_vitrina_v1_wb_autoanswers_reconciliation_sweeps WHERE sweep_id='v10-sweep'").fetchone(), ("v10-sweep",))
             self.assertEqual(conn.execute("SELECT content_classification FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id='media'").fetchone(), ("content_bearing",))
-            self.assertEqual(conn.execute("SELECT version FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations ORDER BY version").fetchall(), [(version,) for version in range(1, 12)])
+            self.assertEqual(conn.execute("SELECT version FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations ORDER BY version").fetchall(), [(version,) for version in range(1, 13)])
 
     def test_schema_v8_adds_acknowledgements_without_rewriting_execution_evidence(
         self,
@@ -1506,7 +1511,7 @@ class RuntimeTest(unittest.TestCase):
             conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_wb_feedbacks
-                SET answer_text='Спасибо за отзыв!'
+                SET answer_text='Здравствуйте. Спасибо за отзыв.'
                 WHERE feedback_id='urgent-before-completion'
                 """
             )
@@ -2129,8 +2134,8 @@ class RuntimeTest(unittest.TestCase):
             ("auto_safe", "wb_return", "approved"),
             ("auto_safe", "wb_support", "approved"),
             ("auto_safe", "seller_chat", "approved"),
-            ("auto_safe", "unknown_route", "needs_review"),
-            ("auto_all", "unknown_route", "approved"),
+            ("auto_safe", "unknown_route", "terminal_error"),
+            ("auto_all", "unknown_route", "terminal_error"),
             ("auto_all", "seller_chat", "approved"),
         ):
             with self.subTest(mode=mode, route=route):
@@ -2170,8 +2175,8 @@ class RuntimeTest(unittest.TestCase):
                 repo.claim_processing_job(worker_id="worker")
                 result = successful_result("seller_chat", final_reply=reply, case_code=code)
                 stored = repo.complete_generation(job["processing_key"], result=result, worker_id="worker")
-                self.assertEqual(stored["state"], "needs_review")
-                self.assertEqual(stored["final_route"], "seller_chat")
+                self.assertEqual(stored["state"], "terminal_error")
+                self.assertEqual(stored["last_error_code"], "owner_policy_unsafe_public_reply")
                 self.assertEqual(repo.get_feedback("invalid-chat")["publications"], [])
 
     def test_five_selector_states_and_force_off_precedence(self) -> None:
@@ -2594,7 +2599,7 @@ class RuntimeTest(unittest.TestCase):
         # barrier authoritative after materialization.
         self.assertEqual(restarted.reconciliation_status()["state"], "queued")
         ready_detail = restarted.get_feedback("ready")
-        self.assertEqual(ready_detail["generated_reply"], "Спасибо за отзыв!")
+        self.assertEqual(ready_detail["generated_reply"], successful_result()["final_reply"])
         self.assertEqual(len(ready_detail["publications"]), 1)
         self.assertEqual(restarted.get_feedback("media-failed")["ai_jobs"][0]["state"], "queued")
         self.assertEqual(len(restarted.get_feedback("media-failed")["ai_revisions"]), 1)
@@ -2831,7 +2836,7 @@ class RuntimeTest(unittest.TestCase):
         self.repo.mark_provider_call_started(
             job["processing_key"], worker_id="worker-before-release"
         )
-        self.clock.advance(301)
+        self.clock.advance(901)
         self.assertEqual(self.repo.reconcile_stale_reservations(), 1)
 
         plan = self.repo.budget_reconciliation_plan()

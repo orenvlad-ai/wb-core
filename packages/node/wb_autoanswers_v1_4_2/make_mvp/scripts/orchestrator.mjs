@@ -1,24 +1,26 @@
+import {createHash} from "node:crypto";
 import {
   buildClassifierRequest,
   buildRewriteRequest,
   buildValidatorRequest,
   buildWriterRequest,
   readJson
-} from "../frozen_bundle/tools/build_context.mjs";
+} from "./build_context.mjs";
 import {auditEvent} from "./audit.mjs";
 import {allocateCaseCode, assertCaseCode} from "./case_code.mjs";
-import {MAX_REWRITES, PROMPT_BUNDLE_VERSION} from "./constants.mjs";
+import {MAX_REWRITES, MODEL_ID, PRICING, PROMPT_BUNDLE_VERSION} from "./constants.mjs";
 import {calculateJobCost, usageRecord} from "./cost_accounting.mjs";
 import {runDraftGuard} from "./draft_guard.mjs";
 import {applyReturnQuestionPolicy, RETURN_QUESTION_POLICY} from "./return_question_policy.mjs";
 import {isUnspecifiedMissingKit, missingKitReplacement, MISSING_KIT_POLICY} from "./missing_kit_policy.mjs";
-import {useNoframeGapReply, NOFRAME_GAP_POLICY, noframeGapReply} from "./noframe_gap_policy.mjs";
+import {useNoframeGapReply, applyNoframeGapPolicy, NOFRAME_GAP_POLICY, noframeGapReply} from "./noframe_gap_policy.mjs";
 import {selectApprovedFallback} from "./fallback.mjs";
 import {isReusableJob, makeIdempotencyKey} from "./idempotency.mjs";
 import {MemoryStore} from "./memory_store.mjs";
 import {normalizeTelegramInput} from "./normalizer.mjs";
 import {buildResponsesPayload} from "./payload_builder.mjs";
 import {assertGuardInvariants} from "./route_guard.mjs";
+import {OWNER_POLICY_VERSION, isOwnerDecision} from "./owner_policy.mjs";
 import {
   assertContract,
   assertRoleOutput,
@@ -75,7 +77,7 @@ function resultVersions() {
     classifier_prompt: PROMPT_BUNDLE_VERSION,
     writer_prompt: PROMPT_BUNDLE_VERSION,
     validator_prompt: PROMPT_BUNDLE_VERSION,
-    model: "gpt-5.6-terra"
+    model: MODEL_ID
   };
 }
 
@@ -138,10 +140,10 @@ export async function runJob(rawInput, dependencies = {}) {
   const now = dependencies.now || (() => new Date());
   if (typeof roleRunner !== "function") throw new Error("ROLE_RUNNER_REQUIRED");
 
-  const [productContext, fallbackLibrary, pricingProfile] = await Promise.all([
+  const pricingProfile = PRICING;
+  const [productContext, fallbackLibrary] = await Promise.all([
     readJson("contracts/product_context.json"),
-    readJson("contracts/route_fallbacks.json"),
-    readJson("pricing_profiles/terra.json")
+    readJson("contracts/route_fallbacks.json")
   ]);
   const reviewInput = normalizeTelegramInput(rawInput, productContext, {now});
   await assertContract("review_input.schema.json", reviewInput);
@@ -254,7 +256,7 @@ export async function runJob(rawInput, dependencies = {}) {
       await store.appendAudit(idempotencyKey, auditEvent("missing_kit_clarification", {
         policy_version: MISSING_KIT_POLICY, final_reply: replacement.final_reply, case_code: caseCode, model_calls: 0}, nowDate(now)));
       await store.appendAudit(idempotencyKey, auditEvent("job_complete", {
-        outcome: "ready", fallback_id: null, model_call_count: 0, cost, final_reply: replacement.final_reply}, nowDate(now)));
+        outcome: "ready", fallback_id: null, model_call_count: 0, cost, final_reply: replacement.final_reply, final_reply_sha256: createHash("sha256").update(replacement.final_reply).digest("hex")}, nowDate(now)));
       await store.rememberReply({idempotency_key: idempotencyKey, route: "seller_chat",
         primary_issue: "MISSING_PARTS", reply: replacement.final_reply, created_at: nowDate(now).toISOString()});
       job.result = result;
@@ -300,16 +302,14 @@ export async function runJob(rawInput, dependencies = {}) {
       for (const next of ["guarded", "drafted", "validated", "ready"]) {
         await transition(next, {policy_version: NOFRAME_GAP_POLICY});
       }
-      const classification = {...rawClassification, route: "public_only",
-        route_reason: `Предусмотренный отступ для чехла [${NOFRAME_GAP_POLICY}]`,
-        seller_investigation_subject: false, evidence_potential: false, required_evidence: []};
+      const classification = applyNoframeGapPolicy(rawClassification, reviewInput);
       const result = replyResult({reviewInput, classification, caseCode: null,
         drafts: [draft], validations: ["pass"], finalDraft: draft, outcome: "ready", modelCallCount});
       await assertContract("pipeline_result.schema.json", result);
       const cost = calculateJobCost(trace, pricingProfile);
       await store.appendAudit(idempotencyKey, auditEvent("noframe_gap_explanation", {
         policy_version: NOFRAME_GAP_POLICY, classification: rawClassification,
-        final_reply: gapReply}, nowDate(now)));
+        final_reply: gapReply, final_reply_sha256: createHash("sha256").update(gapReply).digest("hex")}, nowDate(now)));
       await store.appendAudit(idempotencyKey, auditEvent("job_complete", {
         outcome: "ready", fallback_id: null, model_call_count: modelCallCount, cost,
         final_reply: gapReply}, nowDate(now)));
@@ -329,9 +329,10 @@ export async function runJob(rawInput, dependencies = {}) {
         estimated_cost_usd: cost.estimated_cost_usd, fallback_id: null};
     }
 
-    const ownerClassification = applyReturnQuestionPolicy(rawClassification, reviewInput);
+    const gapClassification = applyNoframeGapPolicy(rawClassification, reviewInput);
+    const ownerClassification = applyReturnQuestionPolicy(gapClassification, reviewInput);
     const builtWriter = await buildWriterRequest(reviewInput, ownerClassification);
-    if (ownerClassification !== rawClassification) {
+    if (ownerClassification !== gapClassification) {
       builtWriter.request.draft_constraints.must_include.push("Напишите, пожалуйста, в чат с продавцом — мы постараемся разобраться в вашей ситуации. Указать единственный выделенный case code.");
       builtWriter.guard_events.push({guard_id: RETURN_QUESTION_POLICY, from: rawClassification.route, to: "seller_chat", reason: ownerClassification.route_reason});
     }
@@ -340,6 +341,7 @@ export async function runJob(rawInput, dependencies = {}) {
     const invariantErrors = assertGuardInvariants(classification);
     if (invariantErrors.length > 0) throw new Error(`ROUTE_GUARD_INVARIANT:${invariantErrors.join("|")}`);
     await store.appendAudit(idempotencyKey, auditEvent("route_guard", {
+      policy_version: isOwnerDecision(classification) ? OWNER_POLICY_VERSION : PROMPT_BUNDLE_VERSION,
       raw_route: rawClassification.route,
       final_route: classification.route,
       events: builtWriter.guard_events
@@ -429,7 +431,9 @@ export async function runJob(rawInput, dependencies = {}) {
       fallback_id: fallbackId,
       model_call_count: modelCallCount,
       cost,
-      final_reply: finalDraft.draft_reply
+      final_reply: finalDraft.draft_reply,
+      final_reply_sha256: createHash("sha256").update(finalDraft.draft_reply).digest("hex"),
+      policy_version: isOwnerDecision(classification) ? OWNER_POLICY_VERSION : PROMPT_BUNDLE_VERSION
     }, nowDate(now)));
     await store.rememberReply({
       idempotency_key: idempotencyKey,

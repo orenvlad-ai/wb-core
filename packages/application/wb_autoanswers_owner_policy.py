@@ -11,7 +11,7 @@ import unicodedata
 from typing import Any, Mapping, Sequence
 
 
-OWNER_POLICY_VERSION = "owner-policy-2026-08-08-v5"
+OWNER_POLICY_VERSION = "owner-policy-2026-12-12-v6"
 OWNER_POLICY_CONTRACT = "wb_autoanswers_owner_policy_v1"
 OWNER_POLICY_PATH = (
     Path(__file__).resolve().parents[1]
@@ -510,14 +510,6 @@ def classify_return_guard(content_json: Any) -> dict[str, Any]:
     }
 
 
-def _stable_choice(items: Sequence[Any], *identity: Any) -> tuple[str, int]:
-    if not items:
-        raise RuntimeError("WB Autoanswers owner-policy template list is empty")
-    digest = hashlib.sha256("|".join(str(item) for item in identity).encode("utf-8")).hexdigest()
-    index = int(digest, 16) % len(items)
-    return str(items[index]).strip(), index
-
-
 def _remove_unfortunately(text: str) -> str:
     value = re.sub(r"\s*,?\s*к\s+сожалению\s*,?\s*", " ", text, flags=re.IGNORECASE)
     value = re.sub(r"\s+([,.!?;:])", r"\1", value)
@@ -526,7 +518,10 @@ def _remove_unfortunately(text: str) -> str:
 
 
 def normalize_unfortunately(reply: str) -> tuple[str, str]:
-    """Enforce one natural phrase and never combine it with regret empathy."""
+    """Legacy utility retained for compatibility, not called after approval.
+
+    The final policy validates the authored message without restyling it.
+    """
 
     policy = _policy()
     rules = dict(policy.get("unfortunately") or {})
@@ -605,22 +600,120 @@ def _explain_noframe_gap(content_json: Any, pipeline: Mapping[str, Any], reply: 
     if not re.fullmatch(r"No Frame (?:Clean|Matte|Anti-Spy) iPhone [0-9 /A-Za-z]+", article):
         return reply, False
     text = _normalize(_content_text(content))
-    size_issue = pipeline.get("primary_issue") == "SIZE_FIT" or any(
-        issue.get("code") == "SIZE_FIT" for issue in pipeline.get("issues") or [] if isinstance(issue, Mapping)
-    )
+    # SIZE_FIT also covers the wrong model, camera cutout and skewed placement.
+    # A classification label alone cannot justify the perimeter explanation.
     explicit_gap = re.search(
         r"не доходит до (?:кра|рам)|не (?:закрывает|покрывает) (?:весь |полностью )?экран|"
-        r"не по размеру|меньше (?:чем |экрана)|"
+        r"не по размеру|меньше (?:чем |экрана)|маленьк\w* (?:для|на) |"
         r"(?:больш|огромн|заметн)\w* (?:зазор|отступ)|(?:остается|остаются) (?:зазор|отступ)",
         text,
     )
-    if not size_issue and not explicit_gap:
+    if not explicit_gap:
         return reply, False
-    # The approved full reply already explains the purpose. A passing mention
-    # of a case elsewhere in a mixed complaint is insufficient.
-    if "для совместимости с чехл" in reply.lower() or NOFRAME_CASE_NOTE in reply:
+    # Do not explain a camera cutout, installation skew or model mismatch away.
+    mismatch_only = re.search(r"вырез|камер|перекос|смещ|криво|не (?:та|тот|ту) модел", text)
+    perimeter = re.search(r"кра[яйе]|периметр|зазор|отступ|покрывает|закрывает", text)
+    oversized = re.search(r"больше (?:самого )?(?:экрана|телефона)|выступает за|вылезает за|слишком (?:широк|больш)", text)
+    if oversized or (mismatch_only and not perimeter):
+        return reply, False
+    explained = re.search(
+        r"(?:отступ|зазор|кра[яйе]|меньше).{0,180}(?:чехо?л|бортик)|"
+        r"(?:чехо?л|бортик).{0,180}(?:отступ|зазор|поддев|кра[яйе])",
+        _normalize(reply),
+    )
+    if explained:
         return reply, False
     return f"{reply} {NOFRAME_CASE_NOTE}", True
+
+
+def _device_damage_or_injury(text: str) -> bool:
+    """Positive safety evidence only; absence is never proof of a safe device."""
+    for clause in re.split(r"[,.!?;:\n]+", str(text or "")):
+        normalized = _normalize(clause)
+        for match in re.finditer(
+            r"(?:треснул\w*|разбил\w*|испортил\w*|повредил\w*|поврежден(?:а|о|ы)?\b|поцарапал\w*)"
+            r"(?:\s+(?:сам|самого|основной|основного|уже|весь|самый)){0,3}\s+(?:экран|дисплей|телефон|устройств)\w*|"
+            r"(?:экран|дисплей|телефон|устройств)\w*(?:\s+(?:сам|уже|тоже|также|полностью)){0,3}"
+            r"\s+(?:треснул\w*|разбил\w*|испортил\w*|повредил\w*|поврежден(?:а|о|ы)?\b|поцарапал\w*)", normalized,
+        ):
+            before = normalized[max(0, match.start() - 30):match.start()]
+            if not re.search(r"\b(?:не|без|чтобы не|может|если|мог|могло|могла)\s*$", before):
+                return True
+        if re.search(r"(?<!не )\b(?:порезал|порезала)\s+(?:руку|палец)|(?:есть )?риск травмы", normalized):
+            if not re.search(r"(?:нет|без|отсутствует)\s+риска?\s+травмы", normalized):
+                return True
+    return False
+
+
+def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any) -> dict[str, Any]:
+    """Validate the actual composed message with the standard offline Node guard.
+
+    The classifier and writer own semantic decisions. This boundary preserves
+    their answer, rejects explicit conflicts and never fabricates an alternative.
+    Infrastructure failures remain ordinary exceptions, not semantic refusals.
+    """
+    from packages.application.wb_autoanswers_node_bridge import NodeAutoanswersBridge
+
+    reply = str(result.get("final_reply") or "").strip()
+    route = str(result.get("final_route") or "")
+    pipeline = result.get("pipeline_result") or {}
+    if not isinstance(pipeline, Mapping):
+        raise ValueError("owner-policy requires a pipeline_result object")
+    # The boundary schema rejects overlong input before returning guard errors.
+    # Treat that known text violation as semantic, not infrastructure failure.
+    if len(reply.encode("utf-16-le")) // 2 > 900:
+        guard = {"passed": False, "errors": ["LENGTH_HARD"], "reply": reply}
+    else:
+        guard = NodeAutoanswersBridge(timeout_seconds=30).guard_final(
+            review_id=str(pipeline.get("review_id") or "owner-policy"),
+            review_version=str(pipeline.get("review_version") or "1"),
+            route=route,
+            case_code=result.get("case_code"),
+            reply=reply,
+            primary_issue=pipeline.get("primary_issue"),
+            composed=True,
+        )
+    errors = list(guard["errors"])
+    if not guard["passed"] and not errors:
+        errors.append("FINAL_GUARD_FAILED")
+    if guard["reply"] != reply:
+        errors.append("FINAL_GUARD_REPLY_MISMATCH")
+    safety_issue = pipeline.get("primary_issue") in {"DEVICE_DAMAGE_CLAIM", "INJURY_CLAIM"}
+    safety_issue = safety_issue or any(
+        isinstance(issue, Mapping) and issue.get("code") in {"DEVICE_DAMAGE_CLAIM", "INJURY_CLAIM"}
+        for issue in pipeline.get("issues") or []
+    )
+    if (safety_issue or _device_damage_or_injury(_content_text(content_json))) and route != "wb_return":
+        errors.append("G004")
+    positives = pipeline.get("positive_signals") or []
+    if positives and not re.search(r"спасибо|благодар|рады|радует|приятно|отметили|оценили", reply, re.IGNORECASE):
+        errors.append("POSITIVE_ACK_MISSING")
+    # The immutable pipeline route may be historical; it is not a second
+    # decision. Only the versioned pre-writing decision can contradict a route.
+    if "[wb-owner-policy-2026-12-12-v1]" in str(pipeline.get("route_reason") or ""):
+        if pipeline.get("route") != route:
+            errors.append("OWNER_DECISION_ROUTE_MISMATCH")
+    if route == "wb_return" and pipeline.get("review_mode") == "positive" and not pipeline.get("primary_issue"):
+        errors.append("RETURN_CONFLICTS_WITH_RESOLVED_POSITIVE_REVIEW")
+    matched = forbidden_public_reply_patterns(reply) if route == "public_only" else []
+    if matched:
+        errors.append("OWNER_PUBLIC_FORBIDDEN")
+    evidence = {
+        "contract": OWNER_POLICY_CONTRACT,
+        "policy_version": OWNER_POLICY_VERSION,
+        "source_route": route,
+        "publication_route": route,
+        "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+        "semantic_text_sha256": hashlib.sha256(_normalize(_content_text(content_json)).encode("utf-8")).hexdigest(),
+        "matched_forbidden_patterns": matched,
+        "errors": sorted(set(errors)),
+        "validator": "standard_node_guard_final_and_owner_policy",
+    }
+    if errors:
+        raise OwnerPolicyUnsafePublicReplyError(
+            "WB Autoanswers final composed reply failed owner-policy validation", evidence=evidence,
+        )
+    return evidence
 
 
 def apply_owner_policy(
@@ -630,9 +723,9 @@ def apply_owner_policy(
     content_json: Any,
     result: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Apply v5 to one immutable bundle result and return auditable evidence."""
+    """Preserve the authored decision and validate the exact composed reply."""
 
-    policy = _policy()
+    _policy()
     stored = dict(result)
     source_route = str(stored.get("final_route") or "").strip()
     source_reply = str(stored.get("final_reply") or "").strip()
@@ -642,58 +735,16 @@ def apply_owner_policy(
     route = source_route
     reply = source_reply
     template_id: str | None = None
-    reason = "route_not_wb_return"
+    reason = "source_decision_preserved"
     if source_route == "wb_return":
-        if decision["hard_return"]:
-            reason = "independent_hard_return_preserved"
-        else:
-            route = "public_only"
-            if decision["post_use_breakage"]:
-                group = "explicit_impact" if decision["explicit_impact"] else "ordinary"
-                choices = ((policy.get("post_use_breakage_templates") or {}).get(group) or [])
-                reply, index = _stable_choice(choices, feedback_id, rating, group)
-                template_id = f"post_use_breakage_{group}_v{index + 1}"
-                reason = "ordinary_post_use_breakage"
-            else:
-                choices = policy.get("soft_public_templates") or []
-                reply, index = _stable_choice(choices, feedback_id, rating, "soft_public")
-                template_id = f"soft_public_v{index + 1}"
-                reason = "no_independent_hard_return_signal"
+        reason = "independent_hard_return_preserved" if decision["hard_return"] else "source_return_preserved_no_dictionary_veto"
 
     reply, case_note_added = _explain_noframe_gap(content_json, stored.get("pipeline_result") or {}, reply)
-    reply, unfortunately_action = normalize_unfortunately(reply)
-    matched_forbidden = forbidden_public_reply_patterns(reply) if route == "public_only" else []
-    if matched_forbidden:
-        raise OwnerPolicyUnsafePublicReplyError(
-            "WB Autoanswers owner-policy composed an unsafe public reply",
-            evidence={
-                "contract": OWNER_POLICY_CONTRACT,
-                "policy_version": OWNER_POLICY_VERSION,
-                "source_route": source_route,
-                "publication_route": route,
-                "owner_policy_reason": reason,
-                "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
-                "semantic_text_sha256": decision["semantic_text_sha256"],
-                "matched_forbidden_patterns": matched_forbidden,
-            },
-        )
-    if len(re.findall(r"\bк\s+сожалению\b", reply, flags=re.IGNORECASE)) > 1:
-        raise RuntimeError("WB Autoanswers owner-policy duplicated 'к сожалению'")
-
+    # A previously approved sentence is not restyled after validation.
+    unfortunately_action = "preserved_source"
     stored["final_route"] = route
     stored["final_reply"] = reply
-    if route != source_route:
-        stored["case_code"] = None
-        stored["fallback_used"] = False
-        pipeline = dict(stored.get("pipeline_result") or {})
-        pipeline.update(
-            {
-                "route": route,
-                "source_route": source_route,
-                "owner_policy_reason": reason,
-            }
-        )
-        stored["pipeline_result"] = pipeline
+    final_validation = validate_final_owner_policy(result=stored, content_json=content_json)
     stored["server_owner_policy"] = {
         "contract": OWNER_POLICY_CONTRACT,
         "policy_version": OWNER_POLICY_VERSION,
@@ -701,6 +752,9 @@ def apply_owner_policy(
         "source_route": source_route,
         "source_reply_sha256": hashlib.sha256(source_reply.encode("utf-8")).hexdigest(),
         "publication_route": route,
+        "reply_sha256": final_validation["reply_sha256"],
+        "final_validation": final_validation,
+        "reply_changed": source_reply != reply,
         "reason": reason,
         "hard_return_reasons": decision["hard_return_reasons"],
         "post_use_breakage": decision["post_use_breakage"],

@@ -17,6 +17,7 @@ from apps.wb_autoanswers_backlog_recovery_test import FakeSource
 from apps import wb_autoanswers_recovery_apply as adapter
 from apps.production_apply_contract import AmbiguousSubmit
 from packages.application.wb_autoanswers_runtime import AutoanswersRepository, SCHEMA_VERSION, iso_utc
+from packages.application.wb_autoanswers_owner_policy import OwnerPolicyUnsafePublicReplyError
 from packages.application.wb_autoanswers_worker import AutoanswersProcessingWorker
 from packages.application.wb_autoanswers_node_bridge import NodeAutoanswersBridge, NodeBoundaryError
 from packages.contracts.wb_autoanswers import NODE_BOUNDARY_VERSION, PROMPT_BUNDLE_VERSION, EVALUATION_SIGNATURE
@@ -128,7 +129,7 @@ class RecoveryTest(unittest.TestCase):
         live = self.repo.progress_status()["live_backlog"]
         self.assertEqual(live["unresolved"], 4)
         self.assertEqual(live["policy_error"], 2)
-    def generate_exception(self, name, text, *, unsafe=False, high_risk=False):
+    def generate_exception(self, name, text, *, unsafe=False, high_risk=False, legacy=True, legacy_version="owner-policy-2026-08-08-v5"):
         raw = feedback(name, text=text)
         raw["productValuation"] = 5 if unsafe else 1
         self.repo.upsert_feedback(raw, source_stream="unanswered", run_kind="steady")
@@ -142,12 +143,23 @@ class RecoveryTest(unittest.TestCase):
                           "risk_flags": ["possible_injury"] if high_risk else [], "seller_investigation_subject": False,
                           "required_evidence": [] if unsafe else ["result_photo"], "issues": [{"code": issue}],
                           "review_mode": "mixed" if unsafe else "negative", "primary_issue": issue, "media_status": "analyzed", "text_image_consistency": "consistent"}
-        reply = "Рады, что экран остался целым." if unsafe else "Попробуйте приподнять край."
+        reply = "Здравствуйте. Рады, что экран остался целым." if unsafe else "Здравствуйте. Попробуйте приподнять край."
         self.repo.append_node_audit(key, [
             {"type": "role_call", "payload": {"role": "classifier", "output": classification}},
             {"type": "job_complete", "payload": {"outcome": "ready" if unsafe else "fallback", "final_reply": reply}},
         ])
-        self.repo.complete_generation(key, worker_id="ai", result=successful_result(final_reply=reply, fallback_used=not unsafe))
+        if unsafe and legacy:
+            # Historical v5 refusal, with authentic version and source-route
+            # evidence. A newly rejected v6 message must never use this recovery.
+            refusal = OwnerPolicyUnsafePublicReplyError("historical v5 intact-screen refusal", evidence={
+                "policy_version": legacy_version,
+                "source_route": "public_only", "publication_route": "public_only",
+                "matched_forbidden_patterns": [r"экран\s+(?:остался|остался бы)\s+цел"],
+            })
+            with patch("packages.application.wb_autoanswers_runtime.apply_owner_policy", side_effect=refusal):
+                self.repo.complete_generation(key, worker_id="ai", result=successful_result(final_reply=reply))
+        else:
+            self.repo.complete_generation(key, worker_id="ai", result=successful_result(final_reply=reply, fallback_used=not unsafe))
         return key, reply
 
     def test_semantic_recovery_replaces_draft_preserves_spend_and_route(self):
@@ -170,6 +182,30 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(len(detail["publications"]), 1)
                 if expected == "wb_return":
                     self.assertIn("заявку на возврат", detail["generated_reply"])
+
+    def test_current_semantic_refusal_is_not_legacy_recovery_authorization(self):
+        self.enable()
+        key, reply = self.generate_exception("current-refusal", "Уронил телефон. Экран целый.", unsafe=True, legacy=False)
+        self.inventory(["current-refusal"])
+        self.assertNotIn("priority_recovered", self.repo.recover_unanswered_inventory(actor_id="tick"))
+        detail = self.repo.get_feedback("current-refusal")
+        self.assertEqual(detail["ai_jobs"][0]["state"], "terminal_error")
+        self.assertEqual(detail["ai_jobs"][0]["processing_key"], key)
+        self.assertEqual(detail["publications"], [])
+        self.assertIsNone(self.repo.claim_processing_job(worker_id="ai"))
+
+    def test_unknown_or_missing_refusal_version_cannot_authorize_legacy_recovery(self):
+        self.enable()
+        for name, version in (("missing-version", None), ("unknown-version", "owner-policy-future")):
+            with self.subTest(version=version):
+                key, _reply = self.generate_exception(name, "Уронил телефон. Экран целый.", unsafe=True, legacy_version=version)
+                self.inventory([name])
+                self.assertNotIn("priority_recovered", self.repo.recover_unanswered_inventory(actor_id="tick"))
+                detail = self.repo.get_feedback(name)
+                self.assertEqual(detail["ai_jobs"][0]["state"], "terminal_error")
+                self.assertEqual(detail["ai_jobs"][0]["processing_key"], key)
+                self.assertEqual(detail["publications"], [])
+                self.assertIsNone(self.repo.claim_processing_job(worker_id="ai"))
 
     def test_risky_content_or_classifier_cannot_be_replaced_by_neutral_template(self):
         self.enable()
@@ -482,19 +518,22 @@ class AdapterTest(unittest.TestCase):
     def request(self):
         manifest = self.invoke("preview", {"capture_only": True})["scope"]["manifest"]
         return {"manifest": manifest, "approval_reference": "explicit answer-all", "recovery_reference": str(self.backup)}
-    def test_capture_preview_apply_atomic_enqueue_readback_unsafe_audit_never_reapproved(self):
+    def test_capture_preview_apply_readback_preserves_unsafe_review_without_enqueue(self):
         request = self.request()
+        before = self.repo.get_feedback("unsafe")["ai_jobs"][0]
         audited = {"outcome": "ready", "final_reply": "Экран остался цел", "result": successful_result()}
         with patch.object(AutoanswersRepository, "_completed_node_evidence", return_value=audited):
             preview = self.invoke("preview", request)
-            self.assertEqual(preview["scope"]["actions"][0]["action"], "safe_public_recovery")
+            self.assertEqual(preview["scope"]["actions"][0]["action"], "preserve_review")
             self.assertEqual(self.invoke("readback", request)["state"], "not_submitted")
             result = self.invoke("apply", request, expected_prestate=preview["prestate_sha256"], expected_candidate=preview["candidate_sha256"])
             self.assertEqual(result["disposition"], "submitted")
         self.assertEqual(self.invoke("readback", request)["state"], "applied")
         job = self.repo.get_feedback("unsafe")["ai_jobs"][0]
-        self.assertEqual(job["processing_kind"], "safe_public_template")
-        self.assertFalse(job["final_reply"])
+        self.assertEqual(job, before)
+        self.assertEqual(job["state"], "terminal_error")
+        self.assertEqual(self.repo.get_feedback("unsafe")["publications"], [])
+        self.assertIsNone(self.repo.claim_processing_job(worker_id="worker"))
         self.assertEqual(self.invoke("apply", request)["disposition"], "already_applied")
     def test_fingerprint_drift_does_not_claim_or_mutate(self):
         request = self.request()

@@ -12,6 +12,12 @@ const CHAT_CTA = /(?:напиш\w*.{0,45}(?:чат|продавц)|чат.{0,30}
 // Action verbs distinguish a second instruction from nominal status/context.
 const RETURN_ACTION = "(?:оформи(?:те)?|оформить|оформляй(?:те)?|подай(?:те)?|подать|подавай(?:те)?|заполни(?:те)?|заполнить|направь(?:те)?|направить|отправляй(?:те)?|создай(?:те)?|создать|отправь(?:те)?|отправить)(?!\\p{L})";
 const RETURN_CTA = new RegExp(`${RETURN_ACTION}.{0,35}возврат|возврат.{0,25}${RETURN_ACTION}`, "iu");
+// Past action is context, not another instruction. Remove only the tightly
+// bound historical infinitive; any subsequent independent CTA remains visible.
+function hasReturnAction(text) {
+  const historical = /(?:пришлось|удалось|успели|смогли|решили|пытались|вынуждены\s+были)\s+(?:уже\s+)?(?:оформить|подать|направить|отправить)\s+(?:(?:заявку|заявление)\s+на\s+)?возврат|возврат\s+(?:вам\s+)?(?:пришлось|удалось|успели|смогли|решили|пытались)\s+(?:оформить|подать)/giu;
+  return RETURN_CTA.test(text.replace(historical, " "));
+}
 const SUPPORT_CTA = /(?:поддержк\w*.{0,25}(?:wildberries|wb)|(?:wildberries|wb).{0,25}поддержк|раздел\w*.{0,20}поддержк)/iu;
 const EXTRA_PROMISE = /(?:деньги.{0,25}(?:вернут|возвратят|будут\s+возвращены)|(?:мы\s+)?заменим|получите.{0,25}(?:деньги|компенсац|замен)|возврат.{0,25}(?:будет\s+)?одобр|(?:wb|wildberries).{0,25}одобрит)/iu;
 
@@ -25,7 +31,7 @@ export function runDraftGuard(draft, writerRequest) {
   if (EXTRA_PROMISE.test(draft.draft_reply)) errors.push("PROMISE_UNAUTHORIZED");
 
   const hasChatCta = CHAT_CTA.test(draft.draft_reply);
-  const hasReturnCta = RETURN_CTA.test(draft.draft_reply);
+  const hasReturnCta = hasReturnAction(draft.draft_reply);
   const hasSupportCta = SUPPORT_CTA.test(draft.draft_reply);
   if (finalRoute === "public_only" && (hasChatCta || hasReturnCta || hasSupportCta)) errors.push("CTA_MISMATCH");
   if (finalRoute === "seller_chat" && (hasReturnCta || hasSupportCta)) errors.push("MULTIPLE_ROUTES");
@@ -40,6 +46,13 @@ export function runDraftGuard(draft, writerRequest) {
     if ((draft.requested_materials || []).length !== 0) errors.push("SELLER_CHAT_PUBLIC_EVIDENCE_REQUEST");
   }
 
+  const requiredPositive = writerRequest.draft_constraints?.positive_signals_to_reflect
+    || (writerRequest.classification?.positive_signals || []).map(item => item.code);
+  const coveredPositive = draft.covered_positive_codes || [];
+  if (requiredPositive.some(code => !coveredPositive.includes(code))) errors.push("POSITIVE_COVERAGE_MISSING");
+  if (new Set(coveredPositive).size !== coveredPositive.length) errors.push("POSITIVE_COVERAGE_DUPLICATE");
+  // A model's coverage array is necessary but not sufficient: the semantic
+  // validator checks the exact prose. Never repair this by appending praise.
   return [...new Set(errors)];
 }
 

@@ -12,6 +12,9 @@ from unittest.mock import patch
 
 from apps.wb_autoanswers_backlog_recovery import (
     _fingerprint,
+    _archive_original_job,
+    _set_generated_and_enqueue,
+    _classify_action,
     _open,
     RecoveryPacedReadPort,
     apply_plan,
@@ -26,12 +29,15 @@ from packages.application.wb_autoanswers_publication import AutoanswersPublicati
 from packages.adapters.wb_autoanswers import FeedbackPage, WbAutoanswersHttpError
 from packages.application.wb_autoanswers_runtime import (
     DEFAULT_POLICY_VERSION,
+    OWNER_REVIEW_ERRORS,
     PREVIOUS_POLICY_VERSION,
     AutoanswersRepository,
     SCHEMA_VERSION,
     canonical_json,
     content_projection,
     sha256_text,
+    safe_public_template,
+    final_reply_hash,
 )
 
 
@@ -64,10 +70,14 @@ class FakeSource:
 
 
 class BacklogRecoveryTest(unittest.TestCase):
-    def prepare_safe_public_cohort(self, runtime_dir: Path) -> tuple:
+    def prepare_safe_public_cohort(self, runtime_dir: Path, *, historical_template: bool = True) -> tuple:
         clock = MutableClock()
         repo = AutoanswersRepository(runtime_dir=runtime_dir, now_factory=clock, env={})
         repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        # Recreate the historical pre-promotion cohort with its actual policy
+        # identity; today's complete invitation is intentionally auto-promoted.
+        with repo.transaction() as conn:
+            conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswers_settings SET policy_version=? WHERE singleton=1", (PREVIOUS_POLICY_VERSION,))
         detail = feedback("safe-public", text="Очень понравился товар")
         detail["productValuation"] = 5
         repo.upsert_feedback(detail, source_stream="unanswered", run_kind="steady")
@@ -75,8 +85,27 @@ class BacklogRecoveryTest(unittest.TestCase):
         repo.claim_processing_job(worker_id="ai")
         repo.settle_budget(job["processing_key"], actual_cost_usd="0")
         repo.complete_generation(job["processing_key"], result=successful_result(
-            "seller_chat", final_reply="Напишите в чат продавца по коду А1234.", case_code="А1234"
+            "seller_chat", final_reply="Здравствуйте. Напишите в чат продавца по коду А1234.", case_code="А1234",
         ), worker_id="ai")
+        if historical_template:
+            # Seed an actual *past* v4 template recovery. Current recovery must
+            # not recreate this rating-only semantic replacement or approve it.
+            selected = safe_public_template("safe-public", 5)
+            reply = selected["reply"]
+            with repo.transaction() as conn:
+                previous = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (job["processing_key"],)).fetchone()
+                _archive_original_job(conn, previous, reason="seller_chat_safe_public_policy_v4", at=clock())
+                legacy_result = successful_result("public_only", final_reply=reply,
+                    pipeline_result={"route": "public_only", "publication_action": "draft", "recovery_source": "seller_chat_safe_public_transform"},
+                    server_policy_recovery={"contract": "wb_autoanswers_safe_public_policy_v1", "source_route": "seller_chat",
+                        "source_reply_sha256": previous["final_reply_sha256"], "template_id": selected["template_id"],
+                        "template_policy_version": selected["template_policy_version"], "publication_route": "public_only",
+                        "publication_reply_sha256": final_reply_hash(reply), "operator_handoff": False, "model_calls": 0})
+                conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state='approved',final_route='public_only',case_code=NULL,final_reply=?,final_reply_sha256=?,result_json=?,review_reasons_json='[]' WHERE processing_key=?",
+                             (reply, final_reply_hash(reply), canonical_json(legacy_result), job["processing_key"]))
+                adopted = dict(conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (job["processing_key"],)).fetchone())
+                repo._create_publication_job(conn, job=adopted, reply=reply, reply_sha=final_reply_hash(reply),
+                    request_source="automatic", requested_by=None, mode_at_enqueue="auto_all", manual_edit_revision=None, at=clock())
         backup = runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}" / "verified.sqlite3"
         backup.parent.mkdir(parents=True)
         with sqlite3.connect(repo.db_path) as source, sqlite3.connect(backup) as target:
@@ -86,12 +115,119 @@ class BacklogRecoveryTest(unittest.TestCase):
         remote, details = fetch_remote_evidence(source, manifest)
         with _open(runtime_dir, read_only=True) as conn:
             plan = build_plan(conn, runtime_dir=runtime_dir, manifest=manifest, remote=remote)
-        self.assertEqual(plan["target_actions"][0]["action"], "safe_public_transform")
+        self.assertEqual(plan["target_actions"][0]["action"], "rebind_publication" if historical_template else "safe_public_transform")
         with patch("apps.wb_autoanswers_backlog_recovery._now", clock):
             applied = apply_plan(runtime_dir, manifest=manifest, remote=remote, details=details,
                                  expected_fingerprint=plan["plan_fingerprint"], actor="test", approval_reference="approved-exact-cohort")
         self.assertEqual(applied["wb_posts_by_runner"], 0)
         return repo, clock, detail, manifest, source
+
+    def test_legacy_seller_without_context_keeps_original_for_manual_review(self):
+        with TemporaryDirectory() as directory:
+            repo, _clock, _detail, _manifest, _source = self.prepare_safe_public_cohort(Path(directory), historical_template=False)
+            detail = repo.get_feedback("safe-public")
+            job = detail["ai_jobs"][0]
+            self.assertEqual(job["state"], "needs_review")
+            self.assertEqual(job["final_route"], "seller_chat")
+            self.assertEqual(job["final_reply"], "Здравствуйте. Напишите в чат продавца по коду А1234.")
+            self.assertEqual(job["case_code"], "А1234")
+            self.assertTrue(job["hard_gates_passed"])  # retain historical evidence; state gates publication
+            self.assertEqual(json.loads(job["review_reasons_json"]), ["recovered_decision_requires_review"])
+            self.assertEqual(detail["publications"], [])
+            self.assertNotIn("server_owner_policy", json.loads(job["result_json"]))
+            self.assertIsNone(repo.claim_publication_job(worker_id="publisher"))
+            with _open(Path(directory), read_only=True) as conn:
+                original = dict(conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_job_revisions").fetchone())
+                self.assertEqual(original["final_reply"], job["final_reply"])
+                self.assertEqual(original["actual_cost_usd"], job["actual_cost_usd"])
+
+    def test_only_current_verified_clean_pair_can_be_automatically_recovered(self):
+        for changed in (None, "whitespace", "old_version", "hash", "guard", "media", "regeneration", "fallback", "owner_error"):
+            with self.subTest(changed=changed), TemporaryDirectory() as directory:
+                repo = AutoanswersRepository(runtime_dir=Path(directory), env={})
+                repo.update_settings(master_enabled=True, mode="draft_only", actor_id="admin")
+                raw = feedback("verified-recovery", text="Спасибо, всё понравилось")
+                repo.upsert_feedback(raw, source_stream="unanswered", run_kind="steady")
+                job = repo.enqueue_processing("verified-recovery", trigger_source="steady_sync", actor_id="sync")
+                repo.claim_processing_job(worker_id="ai")
+                repo.settle_budget(job["processing_key"], actual_cost_usd="0.01")
+                reply = "Здравствуйте.\nСпасибо  за отзыв." if changed == "whitespace" else "Здравствуйте. Спасибо за отзыв."
+                repo.complete_generation(job["processing_key"], result=successful_result(final_reply=reply), worker_id="ai")
+                with repo.transaction() as conn:
+                    before = dict(conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (job["processing_key"],)).fetchone())
+                    result = json.loads(before["result_json"])
+                    if changed == "old_version": before["policy_version"] = "owner-policy-2026-08-08-v5"
+                    if changed == "hash": result["server_owner_policy"]["reply_sha256"] = "0" * 64
+                    if changed == "guard": result["server_owner_policy"]["final_validation"]["errors"] = ["G004"]
+                    if changed == "media": before["media_uncertain"] = 1
+                    if changed == "regeneration": before["regeneration_required"] = 1
+                    if changed == "fallback": before["fallback_used"] = 1
+                    if changed == "owner_error": before["last_error_code"] = "OWNER_PIPELINE_INVALID"
+                    before["result_json"] = canonical_json(result)
+                    conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET policy_version=?,result_json=?,media_uncertain=?,regeneration_required=?,fallback_used=?,last_error_code=? WHERE processing_key=?",
+                        (before["policy_version"],before["result_json"],before["media_uncertain"],before["regeneration_required"],before["fallback_used"],before["last_error_code"],before["processing_key"]))
+                    feedback_row = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id='verified-recovery'").fetchone()
+                    state = _set_generated_and_enqueue(repo, conn, job=before, feedback=feedback_row,
+                        route=before["final_route"], reply=before["final_reply"], policy_epoch=before["policy_epoch"],
+                        actor="recovery", at=repo._now(), source="existing_valid_generation")
+                stored = repo.get_feedback("verified-recovery")
+                self.assertEqual(state, "approved" if changed in (None, "whitespace") else "needs_review")
+                self.assertEqual(len(stored["publications"]), 1 if changed in (None, "whitespace") else 0)
+                self.assertEqual(stored["generated_reply"], before["final_reply"])
+                for flag in ("media_uncertain", "regeneration_required", "fallback_used"):
+                    self.assertEqual(stored["ai_jobs"][0][flag], before[flag])
+                if changed == "owner_error":
+                    self.assertEqual(stored["ai_jobs"][0]["last_error_code"], before["last_error_code"])
+                self.assertEqual(stored["ai_jobs"][0]["actual_cost_usd"], before["actual_cost_usd"])
+
+    def test_current_review_errors_are_preserved_without_requeue_or_reset(self):
+        codes = sorted(OWNER_REVIEW_ERRORS | {"owner_policy_unsafe_public_reply", "OWNER_FUTURE_REVIEW_ERROR"})
+        for code in codes:
+            with self.subTest(code=code), TemporaryDirectory() as directory:
+                path = Path(directory)
+                clock = MutableClock()
+                repo = AutoanswersRepository(runtime_dir=path, now_factory=clock, env={})
+                repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+                raw = feedback("review-only", text="Нужно разобраться с замечанием")
+                repo.upsert_feedback(raw, source_stream="unanswered", run_kind="steady")
+                job = repo.enqueue_processing("review-only", trigger_source="steady_sync", actor_id="sync")
+                repo.claim_processing_job(worker_id="ai")
+                repo.settle_budget(job["processing_key"], actual_cost_usd="0.03")
+                repo.record_processing_terminal(job["processing_key"], error_code=code, worker_id="ai")
+                with repo.transaction() as conn:
+                    conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state='needs_review',review_reasons_json=?,regeneration_required=1,regeneration_reason='owner_review' WHERE processing_key=?",
+                                 (canonical_json([code]),job["processing_key"]))
+                before = repo.get_feedback("review-only")["ai_jobs"][0]
+                backup = path / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}" / "verified.sqlite3"
+                backup.parent.mkdir(parents=True)
+                with sqlite3.connect(repo.db_path) as source, sqlite3.connect(backup) as target:
+                    source.backup(target)
+                port = FakeSource({"review-only":raw})
+                manifest = capture_t0_manifest(port)
+                remote, details = fetch_remote_evidence(port, manifest)
+                with _open(path,read_only=True) as conn:
+                    plan = build_plan(conn,runtime_dir=path,manifest=manifest,remote=remote)
+                self.assertEqual(plan["target_actions"][0]["action"], "preserve_review")
+                with patch("apps.wb_autoanswers_backlog_recovery._now",clock):
+                    applied = apply_plan(path,manifest=manifest,remote=remote,details=details,expected_fingerprint=plan["plan_fingerprint"],actor="test",approval_reference="bounded-recovery")
+                    replay = apply_plan(path,manifest=manifest,remote=remote,details=details,expected_fingerprint=plan["plan_fingerprint"],actor="test",approval_reference="bounded-recovery")
+                self.assertEqual(applied["wb_posts_by_runner"],0)
+                self.assertTrue(replay["idempotent"])
+                stored = repo.get_feedback("review-only")
+                self.assertEqual(stored["ai_jobs"][0],before)
+                self.assertEqual(stored["publications"],[])
+                self.assertIsNone(repo.claim_processing_job(worker_id="worker"))
+                self.assertIsNone(repo.claim_publication_job(worker_id="publisher"))
+                with _open(path,read_only=True) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM sheet_vitrina_v1_wb_autoanswer_job_revisions").fetchone()[0],0)
+
+    def test_review_errors_take_precedence_over_other_recovery_shortcuts(self):
+        for code in OWNER_REVIEW_ERRORS | {"owner_policy_unsafe_public_reply", "OWNER_FUTURE_REVIEW_ERROR"}:
+            for overlay in ({}, {"final_route":"seller_chat"}, {"final_reply_sha256":"a"*64,"hard_gates_passed":1,"node_contract_valid":1}, {"publication_key":"existing"}):
+                row = {"processing_key":"key","last_error_code":code,**overlay}
+                self.assertEqual(_classify_action(row,answer_present=False,audited_complete=True),"preserve_review")
+        self.assertEqual(_classify_action({"processing_key":"key","last_error_code":"UNKNOWN_ERROR"},answer_present=False,audited_complete=False),"preserve_review")
+        self.assertEqual(_classify_action({"processing_key":"key","last_error_code":"stale_content_version"},answer_present=False,audited_complete=False),"safe_public_recovery")
 
     @staticmethod
     def emulate_legacy_provenance(repo: AutoanswersRepository) -> dict:
@@ -106,7 +242,7 @@ class BacklogRecoveryTest(unittest.TestCase):
             conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET result_json=? WHERE processing_key=?", (canonical_json(result), job["processing_key"]))
         return publication
 
-    def test_safe_public_transform_and_legacy_rebind_publish_exactly_once(self) -> None:
+    def test_historical_template_and_provenance_repair_do_not_create_semantic_approval(self) -> None:
         for legacy in (False, True):
             with self.subTest(legacy=legacy), TemporaryDirectory() as directory:
                 runtime_dir = Path(directory)
@@ -130,7 +266,7 @@ class BacklogRecoveryTest(unittest.TestCase):
                     self.assertIsNone(worker.run_once())
                     self.assertEqual(events, [])
                     blocked = repo.get_feedback("safe-public")["publications"][0]
-                    self.assertEqual(blocked["last_error_code"], "chat_invitation_invalid")
+                    self.assertEqual(blocked["state"], "needs_review")
                     self.assertEqual(blocked["attempts"], 0)
                     remote, details = fetch_remote_evidence(source, manifest)
                     with _open(runtime_dir, read_only=True) as conn:
@@ -153,14 +289,16 @@ class BacklogRecoveryTest(unittest.TestCase):
                 with _open(runtime_dir, read_only=True) as conn:
                     self.assertEqual(dict(conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_job_revisions").fetchone()), revision_before)
                 result = json.loads(job["result_json"])
+                self.assertNotIn("server_owner_policy", result)
                 self.assertNotIn("server_policy_transform", result)
                 self.assertEqual(result["server_policy_recovery"]["publication_reply_sha256"], publication["normalized_reply_sha256"])
                 transport.readbacks = [{**detail, "answer": {"text": publication["exact_reply"]}}]
-                self.assertEqual(worker.run_once()["state"], "publish_pending_readback")
-                self.assertEqual(worker.run_once()["state"], "published")
                 self.assertIsNone(worker.run_once())
-                self.assertEqual(events, ["GET", "POST", "GET"])
-                self.assertEqual(len(transport.write_calls), 1)
+                self.assertEqual(events, [])
+                self.assertEqual(transport.write_calls, [])
+                self.assertEqual(job["state"], "needs_review")
+                self.assertEqual(publication["state"], "needs_review")
+                self.assertEqual(publication["attempts"], 0)
 
     def test_legacy_provenance_repair_rejects_forgery_and_write_evidence(self) -> None:
         for forged in ("template", "source_hash", "case_code", "reply", "revision", "write_marker", "attempts", "lease"):
@@ -680,8 +818,9 @@ class BacklogRecoveryTest(unittest.TestCase):
             self.assertEqual(seller["feedback_id"], "seller")
             repo.settle_budget(seller["processing_key"], actual_cost_usd="0")
             seller_result = successful_result("seller_chat")
-            seller_result["final_reply"] = "Напишите в чат продавца по коду А1234."
+            seller_result["final_reply"] = "Здравствуйте. Напишите в чат продавца по коду А1234."
             seller_result["case_code"] = "А1234"
+            seller_result["pipeline_result"] = {"review_id": "seller", "review_version": "1", "review_mode": "positive", "primary_issue": None, "positive_signals": ["POS_GENERAL"]}
             repo.complete_generation(
                 seller["processing_key"],
                 result=seller_result,
@@ -692,7 +831,7 @@ class BacklogRecoveryTest(unittest.TestCase):
             audited = repo.claim_processing_job(worker_id="worker")
             self.assertEqual(audited["feedback_id"], "audited")
             repo.mark_provider_call_started(audited["processing_key"], worker_id="worker")
-            audited_reply = "Спасибо за отзыв. Ваше замечание учтено."
+            audited_reply = "Здравствуйте. Спасибо за отзыв. Ваше замечание учтено."
             repo.append_node_audit(
                 audited["processing_key"],
                 [
@@ -804,12 +943,15 @@ class BacklogRecoveryTest(unittest.TestCase):
 
             self.assertEqual(repo.settings().policy_version, DEFAULT_POLICY_VERSION)
             seller_stored = repo.get_feedback("seller")
-            self.assertEqual(seller_stored["route"], "public_only")
-            self.assertNotIn("чат продавца", seller_stored["generated_reply"].casefold())
-            self.assertEqual(len(seller_stored["publications"]), 1)
+            self.assertEqual(seller_stored["route"], "seller_chat")
+            self.assertEqual(seller_stored["generated_reply"], seller_result["final_reply"])
+            self.assertEqual(seller_stored["ai_jobs"][0]["state"], "needs_review")
+            self.assertEqual(len(seller_stored["publications"]), 0)
             audited_stored = repo.get_feedback("audited")
             self.assertEqual(audited_stored["generated_reply"], audited_reply)
-            self.assertEqual(len(audited_stored["publications"]), 1)
+            self.assertEqual(len(audited_stored["publications"]), 0)
+            self.assertEqual(audited_stored["ai_jobs"][0]["state"], "needs_review")
+            self.assertIn("recovered_decision_requires_review", json.loads(audited_stored["ai_jobs"][0]["review_reasons_json"]))
             rating_stored = repo.get_feedback("rating-publication")["ai_jobs"][0]
             self.assertEqual(rating_stored["final_route"], "public_only")
             rating_result = json.loads(rating_stored["result_json"])
@@ -908,7 +1050,7 @@ class BacklogRecoveryTest(unittest.TestCase):
                 "audited-atomic", trigger_source="steady_sync", actor_id="sync"
             )
             repo.claim_processing_job(worker_id="worker")
-            reply = "Спасибо за отзыв. Ваше замечание учтено."
+            reply = "Здравствуйте. Спасибо за отзыв. Ваше замечание учтено."
             repo.append_node_audit(
                 job["processing_key"],
                 [
@@ -934,10 +1076,12 @@ class BacklogRecoveryTest(unittest.TestCase):
                 job["processing_key"], actor_id="recovery"
             )
             self.assertIsNotNone(recovered)
-            self.assertEqual(recovered["state"], "approved")
+            self.assertEqual(recovered["state"], "needs_review")
+            self.assertEqual(json.loads(recovered["review_reasons_json"]), ["recovered_decision_requires_review"])
             self.assertEqual(recovered["final_route"], "public_only")
             self.assertEqual(recovered["final_reply"], reply)
-            self.assertEqual(len(repo.get_feedback("audited-atomic")["publications"]), 1)
+            self.assertEqual(len(repo.get_feedback("audited-atomic")["publications"]), 0)
+            self.assertIsNone(repo.claim_publication_job(worker_id="publisher"))
 
 
 if __name__ == "__main__":

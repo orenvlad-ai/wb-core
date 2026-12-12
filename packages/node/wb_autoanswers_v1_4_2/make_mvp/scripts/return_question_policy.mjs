@@ -1,3 +1,4 @@
+import {OWNER_POLICY_MARKER} from "./owner_policy.mjs";
 // Owner-authorized rule; the frozen 1.4.2 bundle remains byte-for-byte unchanged.
 import {allocateCaseCode, assertCaseCode} from "./case_code.mjs";
 import {runDraftGuard} from "./draft_guard.mjs";
@@ -29,7 +30,7 @@ export function applyReturnQuestionPolicy(classification, reviewInput) {
   corrected.primary_issue = "OTHER_SPECIFIC";
   corrected.primary_issue_subtype = null;
   corrected.route = "seller_chat";
-  corrected.route_reason = `Общий вопрос о возврате сначала обсуждается с продавцом [${RETURN_QUESTION_POLICY}]`;
+  corrected.route_reason = `Общий вопрос о возврате сначала обсуждается с продавцом [${RETURN_QUESTION_POLICY}] ${OWNER_POLICY_MARKER} <chat_decision>${JSON.stringify({missing_fact: "Причина обращения за возвратом", outcomes: [{answer: "Товар получен повреждённым или непригоден", route: "wb_return"}, {answer: "Общий вопрос без проблемы с товаром", route: "public_only"}]})}</chat_decision>`;
   corrected.seller_investigation_subject = true;
   corrected.evidence_potential = true;
   corrected.required_evidence = [];

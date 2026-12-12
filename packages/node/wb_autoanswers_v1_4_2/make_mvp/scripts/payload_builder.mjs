@@ -1,3 +1,5 @@
+import {ownerPolicyInstructions} from "./owner_policy.mjs";
+import {REASONING_EFFORT} from "./constants.mjs";
 import {createHash} from "node:crypto";
 import {readFile} from "node:fs/promises";
 import path from "node:path";
@@ -50,12 +52,13 @@ async function roleAssets(role) {
 export async function buildResponsesPayload(role, request, reviewId) {
   const assets = await roleAssets(role);
   const schema = assets.schema;
-  const instructions = assets.instructions + (role === "classifier" ? noframeClassifierInstructions(request.review_input) : "");
+  const instructions = assets.instructions + (role === "classifier" ? noframeClassifierInstructions(request.review_input) : "") + ownerPolicyInstructions(role, request);
   const cachePlan = buildCacheableInput(role, withoutEmbeddedMedia(request));
   const body = {
     model: MODEL_ID,
+    service_tier: "default",
     store: false,
-    reasoning: {effort: "medium"},
+    reasoning: {effort: REASONING_EFFORT},
     safety_identifier: stableSafetyIdentifier(reviewId),
     instructions,
     input: cachePlan.input,
@@ -74,7 +77,7 @@ export async function buildResponsesPayload(role, request, reviewId) {
   if (CACHEABLE_ROLES.has(role)) {
     body.prompt_cache_key = [
       "wb13",
-      "terra",
+      "astra63",
       sha256Hex(MODEL_ID).slice(0, 8),
       role,
       sha256Hex(instructions).slice(0, 8),

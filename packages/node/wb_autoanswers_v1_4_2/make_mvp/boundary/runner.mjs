@@ -6,23 +6,18 @@ import {readFile} from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
-import {runJob} from "../wb_autoanswers_v1_4_2/make_mvp/scripts/orchestrator.mjs";
-import {calculateJobCost, usageRecord} from "../wb_autoanswers_v1_4_2/make_mvp/scripts/cost_accounting.mjs";
-import {MemoryStore} from "../wb_autoanswers_v1_4_2/make_mvp/scripts/memory_store.mjs";
-import {runDraftGuard} from "../wb_autoanswers_v1_4_2/make_mvp/scripts/draft_guard.mjs";
-import {assertContract} from "../wb_autoanswers_v1_4_2/make_mvp/scripts/schema_validation.mjs";
+import {isOwnerDecision, OWNER_POLICY_VERSION} from "../scripts/owner_policy.mjs";
+import {boundedPayload, validStandardUsage} from "./budget.mjs";
+import {calculateJobCost, usageRecord} from "../scripts/cost_accounting.mjs";
+import {MemoryStore} from "../scripts/memory_store.mjs";
+import {runDraftGuard} from "../scripts/draft_guard.mjs";
 import {
-  EVALUATION_SIGNATURE,
+  EVALUATION_SIGNATURE, PRICING, MODEL_ID, REASONING_EFFORT,
   PROMPT_BUNDLE_VERSION
-} from "../wb_autoanswers_v1_4_2/make_mvp/scripts/constants.mjs";
-import {
-  createFixtureRunner,
-  loadScenarios
-} from "../wb_autoanswers_v1_4_2/make_mvp/tests/fixture_runtime.mjs";
-
+} from "../scripts/constants.mjs";
 const BOUNDARY_VERSION = "wb_autoanswers_node_boundary_v1";
 const here = path.dirname(fileURLToPath(import.meta.url));
-const mvpRoot = path.resolve(here, "../wb_autoanswers_v1_4_2/make_mvp");
+const mvpRoot = path.resolve(here, "..");
 
 function fail(code, message) {
   const error = new Error(message);
@@ -69,7 +64,23 @@ async function guardFinal(input) {
     applied_cta: CTA_BY_ROUTE[String(input.route)],
     requested_materials: []
   };
-  await assertContract("draft_reply.schema.json", draft);
+  if (input.composed) {
+    // Automatic replies already passed AJV in runJob. The final text may
+    // differ: check each variable field against the original schema again.
+    // Keep this offline path independent of the paid pipeline's dependencies.
+    const {properties} = JSON.parse(await readFile(path.join(mvpRoot, "frozen_bundle/contracts/draft_reply.schema.json"), "utf8"));
+    if (!properties.route.enum.includes(draft.route)
+        || !properties.applied_cta.enum.includes(draft.applied_cta)
+        || (draft.case_code !== null && typeof draft.case_code !== "string")
+        || !draft.covered_issue_codes.every(code => properties.covered_issue_codes.items.enum.includes(code))
+        || draft.draft_reply.length < properties.draft_reply.minLength
+        || draft.draft_reply.length > properties.draft_reply.maxLength) {
+      return {passed: false, errors: ["FINAL_DRAFT_INVALID"], reply: draft.draft_reply};
+    }
+  } else {
+    const {assertContract} = await import("../scripts/schema_validation.mjs");
+    await assertContract("draft_reply.schema.json", draft);
+  }
   const writerRequest = {
     final_route: String(input.route),
     case_code: input.case_code || null,
@@ -93,7 +104,8 @@ async function verifyFrozenBundle() {
     if (actual !== expected) mismatches.push(relative);
   }
   if (mismatches.length) fail("FROZEN_HASH_MISMATCH", mismatches.join(","));
-  return {artifact_count: Object.keys(manifest.artifacts || {}).length};
+  return {artifact_count: Object.keys(manifest.artifacts || {}).length,
+    execution: {model: MODEL_ID, effort: REASONING_EFFORT, pricing: PRICING.pricing_version, decision: OWNER_POLICY_VERSION}};
 }
 
 function outputText(response) {
@@ -106,19 +118,43 @@ function outputText(response) {
   fail("OPENAI_OUTPUT_MISSING", "Responses API output text missing");
 }
 
-function liveRoleRunner(observedTrace) {
+function liveRoleRunner(observedTrace, reservation) {
+  const deadline = Date.now() + 600000;
+  const signal = max => AbortSignal.timeout(Math.max(1, Math.min(max, deadline - Date.now())));
   const apiKey = String(process.env.OPENAI_API_KEY || "").trim();
   if (!apiKey) fail("OPENAI_API_KEY_MISSING", "OPENAI_API_KEY is not configured");
   const baseUrl = String(process.env.OPENAI_RESPONSES_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/u, "");
+  if (!Number.isFinite(reservation) || reservation <= 0 || reservation > 2) {
+    fail("RESERVATION_REQUIRED", "Valid paid reservation is required");
+  }
   return async ({role, payload}) => {
     const started = Date.now();
+    const bounded = await boundedPayload(payload, observedTrace, reservation, async () => {
+      const {model, instructions, input, text} = payload;
+      const count = await fetch(`${baseUrl}/responses/input_tokens`, {
+        method: "POST",
+        headers: {Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json"},
+        body: JSON.stringify({model, instructions, input, text}),
+        signal: signal(20000)
+      });
+      if (!count.ok) fail(`OPENAI_HTTP_${count.status}`, "Unable to count input tokens");
+      const data = await count.json();
+      if (!Number.isSafeInteger(data.input_tokens) || data.input_tokens <= 0) {
+        fail("INPUT_COUNT_INVALID", "Missing input count");
+      }
+      return data.input_tokens;
+    });
+    if (Date.now() >= deadline) fail("PIPELINE_DEADLINE", "Pipeline deadline reached");
     const response = await fetch(`${baseUrl}/responses`, {
       method: "POST",
       headers: {Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json"},
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(120000)
+      body: JSON.stringify(bounded),
+      signal: signal(240000)
     });
     const body = await response.json().catch(() => null);
+    if ((response.ok || body?.usage) && !validStandardUsage(body)) {
+      fail("OPENAI_RESPONSE_INVALID", "Unverified provider usage or pricing tier");
+    }
     if (body?.usage) {
       observedTrace.push(usageRecord({
         role,
@@ -132,11 +168,16 @@ function liveRoleRunner(observedTrace) {
       if (providerCode === "insufficient_quota") fail("OPENAI_INSUFFICIENT_QUOTA", "Responses API quota is exhausted");
       fail(`OPENAI_HTTP_${response.status}`, `Responses API HTTP ${response.status}`);
     }
+    if (body.status === "incomplete") fail("OPENAI_INCOMPLETE", "Incomplete role output");
+    if (body.status !== "completed" || !body.usage) fail("OPENAI_RESPONSE_INVALID", "Missing completed response or usage");
     let parsed;
     try {
       parsed = JSON.parse(outputText(body));
     } catch (error) {
-      fail("OPENAI_OUTPUT_NOT_JSON", error.message);
+      fail("OPENAI_OUTPUT_NOT_JSON", "Invalid JSON output");
+    }
+    if (role === "classifier" && !isOwnerDecision(parsed)) {
+      fail("OWNER_DECISION_MISSING", "Classification missing current decision version");
     }
     return {
       output: parsed,
@@ -149,6 +190,7 @@ function liveRoleRunner(observedTrace) {
 
 async function fixtureRoleRunner(scenarioId) {
   if (process.env.WB_AUTOANSWERS_TEST_MODE !== "1") fail("FIXTURE_MODE_BLOCKED", "fixture mode is test-only");
+  const {createFixtureRunner, loadScenarios} = await import("../tests/fixture_runtime.mjs");
   const scenarios = await loadScenarios();
   const scenario = scenarios[String(scenarioId || "")];
   if (!scenario) fail("FIXTURE_NOT_FOUND", "unknown fixture scenario");
@@ -160,18 +202,22 @@ async function execute(envelope) {
   const verified = await verifyFrozenBundle();
   if (envelope.operation === "verify") return {verified};
   if (envelope.operation === "guard_final") return {verified, guard: await guardFinal(envelope.guard_input)};
+  const {runJob} = await import("../scripts/orchestrator.mjs");
   const store = new MemoryStore();
   const observedTrace = [];
   const roleRunner = envelope.execution_mode === "fixture"
     ? await fixtureRoleRunner(envelope.fixture_scenario)
-    : liveRoleRunner(observedTrace);
+    : liveRoleRunner(observedTrace, envelope.reservation_usd);
   let result;
   try {
     result = await runJob(envelope.raw_input, {store, roleRunner});
   } catch (error) {
+    // Semantic refusals must not enter legacy generic technical recovery.
+    if (envelope.execution_mode === "live" && !error.code && error.message !== "fetch failed") {
+      error.code = "OWNER_PIPELINE_INVALID";
+    }
     if (observedTrace.length) {
-      const pricingProfile = JSON.parse(await readFile(path.join(mvpRoot, "pricing_profiles/terra.json"), "utf8"));
-      const partial = calculateJobCost(observedTrace, pricingProfile);
+      const partial = calculateJobCost(observedTrace, PRICING);
       error.partialUsage = partial.usage;
       error.partialCostUsd = partial.estimated_cost_usd;
       error.partialRoleCalls = observedTrace.length;

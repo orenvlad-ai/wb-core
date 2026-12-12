@@ -15,7 +15,7 @@ from packages.application.wb_autoanswers_node_bridge import (
     build_frozen_raw_input,
     is_unspecified_missing_kit_input,
 )
-from packages.application.wb_autoanswers_runtime import AutoanswersRepository, AutoanswersRuntimeError
+from packages.application.wb_autoanswers_runtime import OWNER_REVIEW_ERRORS, AutoanswersRepository, AutoanswersRuntimeError
 from packages.contracts.wb_autoanswers import (
     PROCESSING_KIND_INSTALLATION_RETURN,
     PROCESSING_KIND_RATING_ONLY_TEMPLATE,
@@ -105,6 +105,7 @@ class AutoanswersProcessingWorker:
                 raw_input=raw_input,
                 execution_mode=execution_mode,
                 fixture_scenario=fixture_scenario,
+                reservation_usd=claimed.get("role_budget_usd"),
             )
             self.repository.append_node_audit(key, node.get("audit") or [])
             pipeline = node["pipeline"]
@@ -122,6 +123,8 @@ class AutoanswersProcessingWorker:
             if not local_clarification:
                 self.repository.record_provider_success()
             pipeline_result = dict(result)
+            if (node.get("verified") or {}).get("execution"):
+                pipeline_result["execution"] = dict(node["verified"]["execution"])
             if node.get("boundary_adapter"):
                 pipeline_result["server_boundary_adapter"] = dict(
                     node["boundary_adapter"]
@@ -168,6 +171,10 @@ class AutoanswersProcessingWorker:
                     error_code=exc.code,
                     worker_id=self.worker_id,
                 )
+            if exc.code in OWNER_REVIEW_ERRORS:
+                self.repository.record_processing_terminal(key, error_code=exc.code, worker_id=self.worker_id)
+                return {"processing_key": key, "state": "needs_review", "error_code": exc.code,
+                        "model_calls": exc.partial_role_calls, "cost_usd": exc.partial_cost_usd}
             if transient_provider_failure(exc.code):
                 delay = self.repository.record_provider_failure(
                     error_code=exc.code, retry_after_seconds=exc.retry_after_seconds,

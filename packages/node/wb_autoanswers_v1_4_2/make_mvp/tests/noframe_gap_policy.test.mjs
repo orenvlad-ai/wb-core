@@ -3,9 +3,14 @@ import test from "node:test";
 import {runJob} from "../scripts/orchestrator.mjs";
 import {MemoryStore} from "../scripts/memory_store.mjs";
 import {createFixtureRunner, loadScenarios} from "./fixture_runtime.mjs";
-import {noframeGapCandidate, useNoframeGapReply, NOFRAME_GAP_POLICY, NOFRAME_GAP_REPLY} from "../scripts/noframe_gap_policy.mjs";
+import {noframeGapCandidate, noframeSizeComplaint, applyNoframeGapPolicy, useNoframeGapReply, NOFRAME_GAP_POLICY, NOFRAME_GAP_REPLY} from "../scripts/noframe_gap_policy.mjs";
+
+import {buildWriterRequest, readJson} from "../scripts/build_context.mjs";
+import {normalizeTelegramInput} from "../scripts/normalizer.mjs";
+import {OWNER_POLICY_MARKER, ownerPolicyInstructions} from "../scripts/owner_policy.mjs";
 
 const scenarios = await loadScenarios();
+const productContext = await readJson("contracts/product_context.json");
 function scenario(text = "Стекло не по размеру, меньше экрана") {
   const s = structuredClone(scenarios.public_only);
   s.raw = {...s.raw, seller_article: "No Frame Clean iPhone 15 / 16", nm_id: null, text};
@@ -23,7 +28,7 @@ function markedRunner(s, observe = () => {}) {
 
 test("sole gap complaint uses approved public text, one paid classification and stable replay", async () => {
   for (const article of ["No Frame Clean iPhone 15 / 16", "No Frame Matte iPhone 17 Pro", "No Frame Anti-Spy iPhone 14 / 13 / 13Pro"]) {
-    for (const text of ["Стекло меньше экрана", "Стекло не по размеру", "Не доходит до краёв экрана, остаются зазоры"]) {
+    for (const text of ["Стекло меньше экрана", "Стекло не по размеру", "Не доходит до краёв экрана, остаются зазоры", "Узкое какое-то", "Отступ 5 мм, слишком большое расстояние до края"]) {
       const s = scenario(text); s.raw.seller_article = article;
       const store = new MemoryStore();
       const result = await runJob(s.raw, {store, roleRunner: markedRunner(s, ({role, payload}) => {
@@ -59,14 +64,13 @@ test("other products and explicit defects cannot receive the gap template even w
     assert.equal(noframeGapCandidate({...input, product: {...input.product, seller_article: article}}), false);
   }
   for (const field of ["text", "pros", "cons"]) {
-    for (const text of ["Пришло не то стекло", "Вырез камеры не совпадает", "Стекло криво наклеилось", "Есть пузыри", "Треснуло и порезало палец", "Не работает сенсор", "Отступ 5 мм", "Вместо iPhone 15 прислали для iPhone 14"]) {
+    for (const text of ["Пришло не то стекло", "Вырез камеры не совпадает", "Стекло криво наклеилось", "Есть пузыри", "Треснуло и порезало палец", "Не работает сенсор", "Вместо iPhone 15 прислали для iPhone 14"]) {
       const changed = structuredClone(input); changed.review[field] = `${input.review.text}. ${text}`;
       assert.equal(useNoframeGapReply(changed, classification), false, `${field}: ${text}`);
     }
   }
-  for (const patch of [{risk_flags: ["safety"]}, {route: "wb_return"}, {classification_confidence: 0.6},
-    {issues: [{code: "SIZE_FIT"}, {code: "ADHESION"}]}, {route_reason: "General size complaint"},
-    {review_mode: "positive"}, {seller_investigation_subject: true}]) {
+  for (const patch of [{risk_flags: ["safety"]}, {classification_confidence: 0.6},
+    {issues: [{code: "SIZE_FIT"}, {code: "ADHESION"}]}, {review_mode: "positive"}]) {
     const nonExact = {...input, review: {...input.review, text: "Остаются зазоры у краёв экрана"}};
     assert.equal(useNoframeGapReply(nonExact, {...classification, ...patch}), false);
   }
@@ -124,13 +128,68 @@ test("approved real reviews explain cases without invented coverage expectations
   ];
   for (const [text, mode, empathy] of examples) {
     const s = scenario(text); s.classification.review_mode = mode;
+    s.drafts = [NOFRAME_GAP_REPLY];
     const result = await runJob(s.raw, {roleRunner: markedRunner(s)});
-    assert.equal(result.model_calls_this_run, 1);
+    assert.equal(result.model_calls_this_run, mode === "mixed" ? 3 : 1);
     assert.equal(result.result.route, "public_only");
     assert.match(result.result.final_reply, /совместимости с чехлами/);
     assert.match(result.result.final_reply, /бортика/);
     assert.match(result.result.final_reply, /No Frame \(без рамок\)/);
     assert.doesNotMatch(result.result.final_reply, /ожидали|покрытием до самых кра/);
     assert.equal(result.result.final_reply.includes("могло вас расстроить"), empathy);
+  }
+});
+
+
+test("undersize evidence is required and oversized or shifted geometry never gets gap guidance", async () => {
+  for (const text of [
+    "Размер больше экрана, стекло выступает за корпус со всех сторон",
+    "Стекло не по размеру: оно больше экрана",
+    "Слишком большое стекло, заходит за края корпуса",
+    "Размер не подходит к телефону",
+    "Стекло не покрывает края, но вырез камеры смещён",
+    "Маленькое стекло, вырез не совпадает с камерой",
+    "Стекло меньше экрана, установилось с перекосом",
+    "Чехол поддевает края и стекло отходит"
+  ]) {
+    const s = scenario(text);
+    s.classification.route = "wb_return";
+    const input = normalizeTelegramInput(s.raw, productContext);
+    const c = (await createFixtureRunner(s)({role: "classifier", request: {review_input: input}, payload: {}})).output;
+    c.route_reason = `Самостоятельная проблема геометрии или результата ${OWNER_POLICY_MARKER}`;
+    assert.equal(noframeSizeComplaint(input, c), false, text);
+    assert.equal(useNoframeGapReply(input, c), false, text);
+    assert.equal(applyNoframeGapPolicy(c, input), c, text);
+    const writer = await buildWriterRequest(input, c);
+    assert.equal(writer.request.final_route, "wb_return", text);
+    assert.ok(!writer.request.product_facts.some(fact => fact.id === "OWNER_NOFRAME_CASE_GAP"), text);
+    assert.ok(!writer.request.draft_constraints.must_include.some(item => item.includes("бортика чехла")), text);
+  }
+});
+
+test("colloquial small glass and approved bare size complaint remain public", async () => {
+  for (const text of ["Кошмар оно мелкое", "Не по размеру", "С каждой стороны зазор, стекло совсем маленькое"]) {
+    const s = scenario(text);
+    s.classification.route = "wb_return";
+    const result = await runJob(s.raw, {roleRunner: markedRunner(s)});
+    assert.equal(result.result.route, "public_only", text);
+    assert.equal(result.model_calls_this_run, 1, text);
+    assert.equal(result.result.final_reply, NOFRAME_GAP_REPLY, text);
+  }
+});
+
+test("oversized complaint retains return and traverses writer plus validator", async () => {
+  const s = scenario("Размер больше экрана, стекло выступает за корпус со всех сторон");
+  s.classification.route = "wb_return";
+  s.classification.route_reason = `Описан слишком большой размер ${OWNER_POLICY_MARKER}`;
+  s.drafts = ["Здравствуйте. Жаль, что размер стекла не подошёл. Вы можете оформить возврат через Wildberries."];
+  const result = await runJob(s.raw, {roleRunner: createFixtureRunner(s)});
+  assert.equal(result.result.route, "wb_return");
+  assert.equal(result.model_calls_this_run, 3);
+  assert.equal(result.result.final_reply, s.drafts[0]);
+  assert.doesNotMatch(result.result.final_reply, /отступ|бортик/u);
+  for (const role of ["classifier", "writer", "validator", "rewrite"]) {
+    assert.match(ownerPolicyInstructions(role), /Слишком большое стекло/u);
+    assert.match(ownerPolicyInstructions(role), /смещённом или несовпадающем вырезе/u);
   }
 });

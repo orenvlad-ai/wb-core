@@ -25,7 +25,7 @@ test("canonical allocation probes occupied code and reuses reservation",()=>{
  const a=returnQuestionReplacement(p);const b=returnQuestionReplacement({...p,existing:[{idempotency_key:"other",case_code:a.case_code}]});assert.notEqual(a.case_code,b.case_code);
  assert.equal(returnQuestionReplacement({...p,existing:[{idempotency_key:p.processingKey,case_code:b.case_code}]}).case_code,b.case_code);
 });
-function guard(route,text,code=null){return runDraftGuard({route,case_code:code,applied_cta:route,draft_reply:text,requested_materials:[]},{final_route:route,case_code:code});}
+function guard(route,text,code=null){return runDraftGuard({route,case_code:code,applied_cta:route === "public_only" ? "none" : route,draft_reply:text,requested_materials:[]},{final_route:route,case_code:code});}
 test("noun context passes but real dual CTA rejects",()=>{
  for(const text of ["Здравствуйте. Оформление возврата регулируется Wildberries. Обратитесь в поддержку Wildberries.","Здравствуйте. Статус заявки на возврат проверяется в поддержке Wildberries."])assert.deepEqual(guard("wb_support",text),[]);
  for(const action of ["Оформите возврат","Оформить возврат можно в покупках","Подайте заявку на возврат","Возврат оформляйте через WB","Заполните заявку на возврат","Направьте заявку на возврат","Отправляйте заявку на возврат","Заявку на возврат подавайте через WB"])assert.ok(guard("wb_support",`Здравствуйте. ${action}. Обратитесь в поддержку Wildberries.`).length);
@@ -34,4 +34,15 @@ test("noun context passes but real dual CTA rejects",()=>{
 test("promise, public media, extra CTA and missing/doubled code still fail",()=>{
  for(const extra of [" Мы вернём деньги."," Пришлите фото."," Обратитесь в поддержку Wildberries."," Код А1234."])assert.ok(guard("seller_chat",`Здравствуйте. Напишите в чат с продавцом по коду А1234.${extra}`,"А1234").length);
  assert.ok(guard("seller_chat","Здравствуйте. Напишите в чат с продавцом.","А1234").includes("CASE_CODE_INVALID"));
+});
+test("historical return is not a fresh CTA, while a subsequent instruction remains blocked", () => {
+  for (const history of [
+    "Сожалеем, что вы получили другой вариант стекла и пришлось оформить возврат. Спасибо, что рассказали об этом.",
+    "Понимаем, что вам пришлось подать заявку на возврат.",
+    "Жаль, что возврат пришлось оформить.",
+    "Рады, что вам удалось оформить возврат."
+  ]) assert.deepEqual(guard("public_only", `Здравствуйте. ${history}`), [], history);
+  for (const next of ["Оформите возврат.", "Оформить возврат можно через Wildberries.", "Вам придётся оформить возврат.", "Теперь оформите повторный возврат."])
+    assert.ok(guard("public_only", `Здравствуйте. Жаль, что вам пришлось оформить возврат. ${next}`).includes("CTA_MISMATCH"), next);
+  assert.ok(guard("wb_return", "Здравствуйте. Жаль, что пришлось оформить возврат.").includes("CTA_MISMATCH"));
 });
