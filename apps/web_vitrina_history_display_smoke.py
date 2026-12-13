@@ -177,6 +177,9 @@ def main():
                         badge = page.locator("[data-table-summary-line]").bounding_box()
                         picker = page.locator("[data-history-toggle]").bounding_box()
                         assert badge["x"] + badge["width"] < picker["x"], (width, badge, picker)
+                        assert page.locator("[data-history-label]").evaluate(
+                            "el => el.scrollWidth <= el.clientWidth"
+                        ), (width, "calendar range clipped", picker)
                         assert abs((badge["y"] + badge["height"]/2) - (picker["y"] + picker["height"]/2)) <= 2
                     if width >= 760:
                         controls = [page.locator(selector).bounding_box() for selector in (
