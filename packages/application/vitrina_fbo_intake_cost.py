@@ -1,4 +1,4 @@
-"""Display-only valuation of initial WB stock during a uniquely identified FBO intake."""
+"""Display-only valuation of initial WB stock from verified FBO dispatches."""
 
 from contextlib import nullcontext
 from dataclasses import replace
@@ -14,6 +14,7 @@ from packages.application.ready_publication import readonly
 TOTAL = "TOTAL|total_" + COST
 FIRST_DAY = "2026-12-09"
 PROOF = "vitrina_initial_fbo_intake_v1"
+RECHECK = "vitrina_fbo_recheck_dispatches"
 BALANCES = "sheet_vitrina_v1_warehouse_functional_balances"
 
 
@@ -57,7 +58,7 @@ def capture_list_receipt(conn):
         "AND last_seen_complete_snapshot_at=? AND lifecycle_state='active_seen' ORDER BY supply_id",
         (observation, run["started_at"], run["started_at"]))]
     return {"observation_id": observation, "started_at": run["started_at"],
-            "completed_at": run["completed_at"], "active_supply_ids": ids} if ids else None
+            "completed_at": run["completed_at"], "active_supply_ids": ids}
 
 
 def _closed_other_goods(raw, record, goods):
@@ -88,21 +89,105 @@ def _fresh_goods(raw, latest_sync, snapshot_at):
     return listed <= enriched <= captured and captured - listed <= timedelta(hours=3)
 
 
-def intake_witness(nm_id, capture, frozen_costs):
-    """Freeze display evidence from the same capture as the WB balance, including fully unloaded lots."""
-    from packages.application.warehouse_stocks import _normalized_wb_record, _validated_wb_goods
+# The pre-upgrade physical rows did not carry intake evidence. These five
+# digests bind the reconciled Dec 11–13 WB source AND the entire same-version
+# transit slice, including both independent dispatches on the last day.
+REVIEWED_PHYSICAL_ROWS = frozenset({
+    "sha256:f3d3af1d771d3cdbbe89f41d7170a5fbbef82cc31897ce3cb291c9ba0921df57",
+    "sha256:861ad4d07102cf59e2fc813ca6c1e4c558b426b1af9176e9bc1ffac3fb0a3daa",
+    "sha256:befb07ef1166b61662b9a8d2af1ad71a025ba7dccec67216f683cb18a2621403",
+    "sha256:158b8c8efbb90bb9a878e004f00d8181033a08a31bbdc5f775f8a3614bdc4c44",
+    "sha256:d773fbc5ac316ef20d4d97c6cac6ab233c8f96d401577a9c5f9f3e33c12511ce",
+})
+INTAKE_REASONS = {"initial_wb_fbo_source_unresolved", "initial_physical_wb_cost_unproved"}
+
+
+def _reviewed_lots(version, nm, record, lines):
+    if (record.get("missing_cost_reason") == "initial_wb_fbo_source_unresolved"
+            and len(lines) == 1 and fingerprint([version, nm, lines[0]]) in REVIEWED_TRANSIT_ROWS):
+        return lines
+    if fingerprint([version, nm, record, lines]) in REVIEWED_PHYSICAL_ROWS:
+        return lines
+    return []
+
+
+def _lots(proof):
+    # Accept the original single-lot shape and the new complete set.
+    return proof.get("lots", [proof]) if proof else []
+
+
+def _previous_lots(nm, capture, previous, transit):
+    records = previous.get("source_records", [])
+    if len(records) != 1 or records[0].get("missing_cost_reason") not in INTAKE_REASONS:
+        return {}
+    record = records[0]
+    lots = (_lots(record[PROOF]) if PROOF in record else
+            _reviewed_lots(capture.get("base_active_version_id"), nm, record, transit.get("source_records", [])))
+    if record.get(PROOF) is None and RECHECK in record:
+        lots = record[RECHECK]
+    return {lot["supply_id"]: lot for lot in lots}
+
+
+def _confirmed_lot(nm, lot, prior, posted, events):
+    """A closing intake must continue a known dispatch and reconcile with actual warehouse receipts."""
+    sid = lot["supply_id"]
+    if not prior or prior.get("status_id") not in (4, 5):
+        return False
+    key = (f"{sid}:{nm}", nm)
+    quantity = posted.get(key, {}).get("quantity", Decimal(0))
+    for event in events:
+        if (event.get("event_type") == "wb_final_acceptance"
+                and (event["source_id"], event["nm_id"]) == key):
+            quantity += Decimal(event["quantity"])
+    return quantity == Decimal(lot["accepted_quantity"])
+
+
+def _dispatch_price(line, replayed):
+    """Require the verified ledger line, retaining price digits lost in the capital/quantity ratio."""
+    from packages.application.warehouse_functional import _ff_ledger_line_cost_snapshot
+    snapshot = _ff_ledger_line_cost_snapshot(line)
+    if not snapshot or snapshot["unit_cost_rub"] != replayed:
+        return None
+    raw = line.get("raw") or json.loads(line["raw_json"])
+    price = Decimal(str(raw["cost_snapshot"]["unit_cost_rub"]))
+    return price if price.is_finite() and price > 0 else None
+
+
+def intake_provenance(nm_id, capture, frozen_costs, *, previous, transit, posted, events):
+    """Keep a previously observed dispatch constraint through a failed refresh, never a display price."""
+    witness = intake_witness(nm_id, capture, frozen_costs, previous=previous, transit=transit,
+                             posted=posted, events=events)
+    result = {PROOF: witness}
+    if witness is None and previous:
+        try:
+            prior = _previous_lots(nm_id, capture, previous, transit or {})
+            if prior:
+                result[RECHECK] = list(prior.values())
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    return result
+
+
+def intake_witness(nm_id, capture, frozen_costs, *, previous=None, transit=None, posted=None, events=()):
+    """Capture the full initial intake set, never a selection by best-fit quantity."""
+    from packages.application.warehouse_stocks import _is_doprinato, _normalized_wb_record, _validated_wb_goods
     from packages.application.warehouse_functional import _supply_revision
-    witness = None
+    lots = {}
     try:
         latest_sync = capture["watermarks"]["wb_supplies"]["max"]
         fetched = capture["wb_snapshot"]["fetched_at"]
         receipt = capture.get("vitrina_fbo_list_receipt")
         if (not receipt or latest_sync != receipt["started_at"]
                 or not datetime.fromisoformat(latest_sync) <= datetime.fromisoformat(receipt["completed_at"])
-                <= datetime.fromisoformat(fetched)):
+                <= datetime.fromisoformat(fetched)
+                or datetime.fromisoformat(fetched) - datetime.fromisoformat(latest_sync) > timedelta(hours=3)):
             return None
         active = set(receipt["active_supply_ids"])
         if not active.issubset({str(row.get("supply_id") or "") for row in capture["wb_supplies"]}):
+            return None
+        prior = _previous_lots(nm_id, capture, previous or {}, transit or {})
+        # A new delivery cannot retroactively price an existing unknown opening.
+        if previous is not None and not prior:
             return None
         for raw in capture["wb_supplies"]:
             record = _normalized_wb_record(raw)
@@ -120,6 +205,8 @@ def intake_witness(nm_id, capture, frozen_costs):
                     return None
             if not lines:
                 continue
+            if _is_doprinato(record) or int(raw["status_id"]) != status:
+                return None
             counts = [(Decimal(str(g["accepted_quantity"])), Decimal(str(g["quantity"]))) for g in lines]
             if any(not a.is_finite() or not p.is_finite() or a != int(a) or p != int(p)
                    or not 0 <= a <= p for a, p in counts):
@@ -128,45 +215,66 @@ def intake_witness(nm_id, capture, frozen_costs):
             if not accepted:
                 continue
             supply = str(record.get("wb_supply_id") or "")
-            if not supply or witness or status != 4:
-                return None
-            if str(record["supply_id"]) != supply:
+            if (not supply or supply in lots or status not in (4, 5)
+                    or str(record["supply_id"]) != supply):
                 return None
             wac = frozen_costs.get((supply, nm_id))
             if wac is None or not wac.is_finite() or wac <= 0:
                 return None
-            witness = {"supply_id": supply, "status_id": status, "accepted_quantity": str(accepted),
-                       "packed_quantity": str(sum(p for _, p in counts)), "ff_wac_at_ledger_debit_rub": str(wac),
-                       "source_revision": _supply_revision(raw), "observed_at": raw["last_enriched_at"],
-                       "list_observation_id": receipt["observation_id"]}
-        if witness:
+            lot = {"supply_id": supply, "status_id": status, "accepted_quantity": str(accepted),
+                   "packed_quantity": str(sum(p for _, p in counts)), "ff_wac_at_ledger_debit_rub": str(wac),
+                   "source_revision": _supply_revision(raw), "observed_at": raw["last_enriched_at"],
+                   "list_observation_id": receipt["observation_id"]}
+            old = prior.get(supply)
+            if status == 5:
+                if supply in active or not _confirmed_lot(nm_id, lot, old, posted or {}, events):
+                    return None
+                # A sealed manifest can stop refreshing once it leaves the active slice.
+                if not _fresh_goods(raw, latest_sync, fetched) and not (
+                        old["status_id"] == 5 and old["source_revision"] == lot["source_revision"]
+                        and old["observed_at"] == lot["observed_at"]):
+                    return None
+                lot["closed_dispatch_verified"] = True
+            elif old and old["status_id"] == 5:
+                return None
             relevant_ops = {op["operation_id"]: op for op in capture["ff_operations"]
                             if op.get("source_type") in ("wb_supply", "wb_supply_targeted_reconciliation")
-                            and str(op.get("source_object_id")) == witness["supply_id"]}
+                            and str(op.get("source_object_id")) == supply}
             lines = [line for line in capture["ff_lines"] if line["operation_id"] in relevant_ops
                      and int(line["nm_id"]) == nm_id and Decimal(str(line["quantity_delta"])) != 0]
-            if (len(lines) != 1 or -Decimal(str(lines[0]["quantity_delta"])) != Decimal(witness["packed_quantity"])
+            if (len(lines) != 1 or -Decimal(str(lines[0]["quantity_delta"])) != Decimal(lot["packed_quantity"])
                     or datetime.fromisoformat(relevant_ops[lines[0]["operation_id"]]["created_at"])
                     > datetime.fromisoformat(fetched)):
                 return None
-            witness["dispatch_operation_id"] = lines[0]["operation_id"]
-    except (KeyError, TypeError, ValueError, InvalidOperation):
+            lot["dispatch_operation_id"] = lines[0]["operation_id"]
+            price = _dispatch_price(lines[0], wac)
+            if price is None:
+                return None
+            lot["dispatch_unit_price_rub"] = str(price)
+            if old:
+                same_cost = (Decimal(old["dispatch_unit_price_rub"]) == price if "dispatch_unit_price_rub" in old
+                             else Decimal(old["ff_wac_at_ledger_debit_rub"]) == wac)
+                if (not same_cost or Decimal(old["packed_quantity"]) != Decimal(lot["packed_quantity"])
+                        or old.get("dispatch_operation_id", lot["dispatch_operation_id"]) != lot["dispatch_operation_id"]):
+                    return None
+            lots[supply] = lot
+        if not lots or not prior.keys() <= lots.keys():
+            return None
+        ordered = [lots[sid] for sid in sorted(lots)]
+        return ordered[0] if len(ordered) == 1 else {"lots": ordered}
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidOperation):
         return None
-    return witness
 
 
-def _legacy_witness(conn, version, nm):
+def _legacy_lots(conn, version, nm, record):
     balance = conn.execute(f"SELECT provenance_json FROM {BALANCES} "
                            "WHERE version_id=? AND warehouse_key='ff_to_wb' AND nm_id=?", (version, nm)).fetchone()
     if not balance:
-        return None
-    lines = json.loads(balance[0]).get("source_records", [])
-    if len(lines) == 1 and fingerprint([version, nm, lines[0]]) in REVIEWED_TRANSIT_ROWS:
-        return lines[0]
-    return None
+        return []
+    return _reviewed_lots(version, nm, record, json.loads(balance[0]).get("source_records", []))
 
 
-def _witness(conn, version, nm, wb, day):
+def _witness(conn, version, nm, wb, day, issues):
     source = wb["source"]
     if (wb.get("reason") != "wb_cost_coverage_incomplete" or source.get("version_id") != version
             or source.get("snapshot_date") != day or not wb.get("quantity")):
@@ -181,22 +289,48 @@ def _witness(conn, version, nm, wb, day):
     if len(records) != 1:
         return None
     record = records[0]
-    if (record.get("missing_cost_reason") != "initial_wb_fbo_source_unresolved"
+    if (record.get("missing_cost_reason") not in INTAKE_REASONS
             or record.get("snapshot_id") != source.get("source_snapshot_id")
             or record.get("fetched_at") != source.get("fetched_at") or record.get("snapshot_date") != day):
         return None
-    witness = record[PROOF] if PROOF in record else _legacy_witness(conn, version, nm)
-    if not witness or not witness.get("ff_wac_at_ledger_debit_rub"):
+    native = PROOF in record
+    lots = _lots(record[PROOF]) if native else _legacy_lots(conn, version, nm, record)
+    if not lots:
         return None
-    cost = Decimal(witness["ff_wac_at_ledger_debit_rub"])
-    if (not cost.is_finite() or cost <= 0 or witness.get("status_id") != 4
-            or not witness.get("supply_id") or not witness.get("source_revision")
-            or not 0 < wb["quantity"] <= Decimal(witness["accepted_quantity"]) <= Decimal(witness["packed_quantity"])):
+    costs, revisions, operations = set(), {}, set()
+    accepted = Decimal(0)
+    for lot in lots:
+        sid = lot["supply_id"]
+        status = lot["status_id"]
+        price = Decimal(lot.get("dispatch_unit_price_rub", lot["ff_wac_at_ledger_debit_rub"]))
+        count, packed = Decimal(lot["accepted_quantity"]), Decimal(lot["packed_quantity"])
+        if (not sid or sid in revisions or not lot["source_revision"]
+                or not price.is_finite() or price <= 0
+                or status not in (4, 5) or (status == 5 and lot.get("closed_dispatch_verified") is not True)
+                or not count.is_finite() or not packed.is_finite()
+                or not 0 < count <= packed or count != int(count) or packed != int(packed)):
+            return None
+        if native:
+            if (len(lots) > 1 or status == 5) and "dispatch_unit_price_rub" not in lot:
+                return None
+            operation = lot.get("dispatch_operation_id")
+            if not operation or operation in operations:
+                return None
+            operations.add(operation)
+        accepted += count
+        costs.add(price)
+        revisions[sid] = lot["source_revision"]
+    if len(costs) != 1:
+        issues[str(nm)] = "разные цены отгрузки с ФФ по поставкам " + ", ".join(sorted(revisions))
         return None
-    return cost, witness["supply_id"], witness["source_revision"]
+    if not 0 < wb["quantity"] <= accepted:
+        issues[str(nm)] = f"в приёмке подтверждено {accepted} шт. при остатке WB {wb['quantity']} шт."
+        return None
+    return costs.pop(), revisions
 
 
-def estimate_cells(conn, shared, wb, day):
+def estimate_cells(conn, shared, wb, day, *, issues=None):
+    issues = {} if issues is None else issues
     if (shared.get("business_date") != day or wb.get("business_date") != day or shared.get("reason")
             or not wb.get("authority_complete") or not wb.get("version_id")
             or shared["source"].get("wb_source_digest") != wb.get("source_digest")
@@ -205,7 +339,7 @@ def estimate_cells(conn, shared, wb, day):
     official = {str(row["nm_id"]): row for row in wb["rows"]}
     if set(official) != set(shared["rows"]):
         return {}
-    result, supplies = {}, set()
+    result, supplies = {}, {}
     complete = True
     with localcontext() as ctx:
         ctx.prec = 50
@@ -220,14 +354,16 @@ def estimate_cells(conn, shared, wb, day):
             parts = {c["component"]: c for c in row["components"]}
             if (row["reason"] != "wb_cost_coverage_incomplete" or parts.keys() != {"WB","FF_FBS","FF_FBO"}
                     or any(parts[k]["status"] != "resolved" for k in ("FF_FBS","FF_FBO"))):
+                issues[nm] = "не подтверждена стоимость остатка на WB или ФФ"
                 complete = False
                 continue
             stock = official[nm]
-            proof = _witness(conn, wb["version_id"], int(nm), stock, day)
+            proof = _witness(conn, wb["version_id"], int(nm), stock, day, issues)
             if proof is None:
+                issues.setdefault(nm, "нет подтверждённой связи остатка WB с отгрузкой с ФФ")
                 complete = False
                 continue
-            cost, supply, revision = proof
+            cost, revisions = proof
             qty = Decimal(stock["quantity"])
             capital = qty * cost
             for k in ("FF_FBS","FF_FBO"):
@@ -235,10 +371,13 @@ def estimate_cells(conn, shared, wb, day):
                 capital += Decimal(parts[k]["capital_rub"])
             total_qty += qty
             total_capital += capital
-            result[f"SKU:{nm}|{COST}"] = (capital / qty, {supply: revision})
-            supplies.add((supply, revision))
+            result[f"SKU:{nm}|{COST}"] = (capital / qty, revisions)
+            if any(sid in supplies and supplies[sid] != rev for sid, rev in revisions.items()):
+                issues[nm] = "не совпадают версии одной поставки"
+                complete = False
+            supplies.update(revisions)
         if result and complete:
-            result[TOTAL] = (total_capital / total_qty, dict(sorted(supplies)))
+            result[TOTAL] = (total_capital / total_qty, dict(sorted(supplies.items())))
     return result
 
 
@@ -303,17 +442,26 @@ def apply_rows(rows, *, runtime, metadata, dates):
                         or display["quality"] != binding["quality"] or display["quality"] == "unavailable"
                         or display["shared_cost_version"] != shared["version_id"] or display.get("pending_documents")):
                     continue
-                projected = estimate_cells(conn, shared, wb, day)
-            except (KeyError, ValueError, TypeError, InvalidOperation, zlib.error):
+                issues = {}
+                projected = estimate_cells(conn, shared, wb, day, issues=issues)
+            except (AttributeError, KeyError, ValueError, TypeError, InvalidOperation, zlib.error):
                 # This optional estimate cannot authorize a value with incomplete operands.
                 continue
+            messages = {f"SKU:{nm}|{COST}": f"Артикул {nm} — {why}." for nm, why in sorted(issues.items())}
+            if messages:
+                messages[TOTAL] = " ".join(messages.values())
+            for key in (eligible & messages.keys()) - projected.keys():
+                row = changed.get(key, targets[key])
+                cell = {**row.presentation_by_date[day], "reason": messages[key]}
+                changed[key] = replace(row, presentation_by_date={**row.presentation_by_date, day: cell})
             for key in eligible & projected.keys():
                 value, receipts = projected[key]
                 row = changed.get(key, targets[key])
-                label = "Предварительно, по поставке № " + ", ".join(sorted(receipts))
+                prefix = "по поставке" if len(receipts) == 1 else "по поставкам"
+                label = f"Предварительно, {prefix} № " + ", ".join(sorted(receipts))
                 cell = {**row.presentation_by_date[day], "source": PROOF, "state": "unconfirmed",
                         "tone": "warning", "quality_label": label, "management_value": str(value),
-                        "reason": label + ". Стоимость отгрузки с ФФ до завершения приёмки WB.",
+                        "reason": label + ". Стоимость отгрузки с ФФ до подтверждения себестоимости WB.",
                         "source_provenance": {"source": PROOF, "book_version": binding["book_version"],
                                               "warehouse_version": wb["version_id"], "supply_revisions": receipts}}
                 changed[key] = replace(row, values_by_date={**row.values_by_date, day: float(value)},

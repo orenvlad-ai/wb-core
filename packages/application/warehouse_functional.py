@@ -7067,9 +7067,15 @@ class WarehouseFunctionalBlock:
                     else:
                         quality = "wb_cost_unavailable"
                         provenance["missing_cost_reason"] = str(bridge["reason"])
-                        if bridge["reason"] == "initial_wb_fbo_source_unresolved":
-                            from packages.application.vitrina_fbo_intake_cost import PROOF, intake_witness
-                            provenance[PROOF] = intake_witness(nm_id, capture, ff_outbound_wac_by_supply_nm)
+                        from packages.application.vitrina_fbo_intake_cost import INTAKE_REASONS, intake_provenance
+                        if fbo_source_present and bridge["reason"] in INTAKE_REASONS:
+                            transit = previous.get((STAGE_FF_TO_WB, nm_id))
+                            provenance.update(intake_provenance(
+                                nm_id, capture, ff_outbound_wac_by_supply_nm,
+                                previous=previous_line.provenance if previous_line else None,
+                                transit=transit.provenance if transit else None,
+                                posted=accepted_event_totals, events=new_events,
+                            ))
             _add_bucket(
                 buckets,
                 stage=STAGE_WB,
