@@ -168,12 +168,17 @@ def main():
                 assert all(geometry["textLeft"] >= clip["left"] and geometry["textRight"] <= clip["right"]
                            for clip in geometry["clips"]), geometry
 
-            for width in (1280, 1600, 1440, 960, 760, 390):
+            for width in (1280, 1600, 1440, 960, 760, 390, 325, 320):
                 page.set_viewport_size({"width": width, "height": 720})
                 for font in ("", "Arial, sans-serif", "monospace"):
                     page.locator(".table-heading-row").evaluate("(node,font) => node.style.fontFamily=font", font)
                     assert_badge_visible()
-                    if width >= 960:
+                    if not font:
+                        badge = page.locator("[data-table-summary-line]").bounding_box()
+                        picker = page.locator("[data-history-toggle]").bounding_box()
+                        assert badge["x"] + badge["width"] < picker["x"], (width, badge, picker)
+                        assert abs((badge["y"] + badge["height"]/2) - (picker["y"] + picker["height"]/2)) <= 2
+                    if width >= 760:
                         controls = [page.locator(selector).bounding_box() for selector in (
                             "[data-table-object-label]", "[data-table-summary-line]", "[data-history-toggle]",
                             "[data-filters-toggle]", "[data-metrics-settings-open]",

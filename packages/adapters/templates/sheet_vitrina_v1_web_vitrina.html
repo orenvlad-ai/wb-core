@@ -5893,7 +5893,11 @@
       .table-heading-row.is-history .table-heading-left,
       .table-heading-row.is-history .table-heading-right { width: auto; }
     }
-    @media (max-height: 720px) {
+    @media (max-width: 359px) {
+      .table-snapshot-summary { margin-inline-end: 2px; }
+      .table-summary-line { padding-inline: 3px; }
+    }
+    @media (max-height: 720px), (max-width: 480px) and (max-height: 820px) {
       .is-history .history-popover { padding: 8px; }
       .is-history .history-day, .is-history .history-day-empty { min-height: 24px; }
       .is-history .history-preset-list { grid-template-columns: repeat(5, minmax(0, 1fr)); }
