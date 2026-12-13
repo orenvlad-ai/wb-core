@@ -6107,6 +6107,7 @@
       let wbFinanceDailyLoading = false;
       let wbFinancePeriodActive = "weekly";
       let partnerReportLoaded = false;
+      let partnerReportLoading = false;
       let partnerReportOptions = null;
       let partnerReportPreview = null;
       let partnerReportAbortController = null;
@@ -6231,6 +6232,12 @@
       document.querySelector('[data-supply-mode-panel="fulfillment"] .subsection-strip').hidden = standaloneSupplyView;
       const initializedTabs = new Set();
       let calculationInputsLoaded = false;
+      let factoryStatusRequested = false;
+      function ensureFactoryStatus() {
+        if (factoryStatusRequested || config.independent_supplier_read) return;
+        factoryStatusRequested = true;
+        void loadFactoryStatus();
+      }
       let planBaselineRequested = false;
       const configuredInitialTab = normalizePersistedSectionName(config.initial_tab, VALID_TABS, DEFAULT_ACTIVE_TAB);
       let activeJobId = null;
@@ -7203,13 +7210,17 @@
         document.getElementById("shared-stock-title").closest("section").hidden = activeSectionName === "registry";
         if (!config.independent_supplier_read && activeSectionName !== "registry" && !calculationInputsLoaded) {
           calculationInputsLoaded = true;
-          loadFactoryStatus();
+          // The regional response already carries the shared FF dataset.
+          // Factory history and the 1C check are only needed by their panels.
           syncFbsHistoryModeControls();
           loadRegionalStatus();
           loadWbSupplyOverlayOptions({silent: true});
           void loadWbWarehouseExclusionSettings()
             .catch(error => setWbWarehouseExclusionMessage("Не удалось прочитать сохранённую настройку: " + error.message, "error"))
             .finally(() => loadWbWarehouseExclusionOptions());
+        }
+        if (activeSectionName === "factory" || (activeSectionName !== "registry" && stockFfSource === "onec_ff_stock")) {
+          ensureFactoryStatus();
         }
         if (!config.independent_supplier_read && activeSectionName === "registry" && !supplyCalculationRegistryLoaded) {
           loadSupplyCalculationRegistry();
@@ -7296,7 +7307,9 @@
             return;
           }
           if (payload && payload.type === "sheet_vitrina_v1_supplier_shipments_changed") {
-            loadFactoryStatus();
+            factoryStatusRequested = false;
+            const factoryPanel = document.querySelector('[data-supply-section-panel="factory"]');
+            if (factoryPanel && !factoryPanel.closest("[hidden]")) ensureFactoryStatus();
             shipmentRegistryInitialized = false;
             if (shipmentRegistryPanel && !shipmentRegistryPanel.hidden) {
               loadShipmentRegistry();
@@ -14979,6 +14992,7 @@
           const payload = await fetchFactoryStatusPayload();
           renderFactoryStatus(payload);
         } catch (error) {
+          factoryStatusRequested = false;
           setFactoryMessage(
             "Не удалось прочитать состояние расчёта поставок: " + (error instanceof Error ? error.message : String(error)),
             "error"
@@ -15028,6 +15042,8 @@
           }
           renderRegionalStatus(payload, options || {});
         } catch (error) {
+          // Keep the shared stock card usable even if the regional read fails.
+          if (!options && calculationInputsLoaded) ensureFactoryStatus();
           setRegionalMessage(
             "Не удалось прочитать состояние расчёта по округам: " + (error instanceof Error ? error.message : String(error)),
             "error"
@@ -15189,7 +15205,8 @@
       }
 
       async function loadPartnerReportOptions() {
-        if (!config.partner_report_options_path) return;
+        if (!config.partner_report_options_path || partnerReportLoading) return;
+        partnerReportLoading = true;
         partnerReportStatus.textContent = "Загружаем карточки и недели...";
         partnerReportStatus.className = "section-message";
         try {
@@ -15223,6 +15240,8 @@
           partnerReportControls.hidden = true;
           partnerReportStatus.textContent = "Партнёрский отчёт пока недоступен: " + (error instanceof Error ? error.message : String(error));
           partnerReportStatus.className = "section-message error";
+        } finally {
+          partnerReportLoading = false;
         }
       }
 
@@ -16624,6 +16643,7 @@
         input.addEventListener("change", () => {
           if (input.checked) {
             setStockFfSource(input.value);
+            if (stockFfSource === "onec_ff_stock") ensureFactoryStatus();
           }
         });
       });

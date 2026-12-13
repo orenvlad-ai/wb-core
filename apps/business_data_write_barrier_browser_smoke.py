@@ -459,6 +459,81 @@ def _assert_embedded_visual_ownership_preserves_write_guards(browser: Browser) -
             context.close()
 
 
+
+def _assert_hidden_embedded_polling_stays_fail_closed(browser: Browser) -> None:
+    child = _fixture_html([{'kind': 'success', 'delay_ms': 120, 'payload': _status(active=False)}],
+        poll_interval_ms=40, request_timeout_ms=500, max_backoff_ms=80)
+    # Two embedding levels: changes on an outer shell tab must reach the leaf.
+    shell = '<section id="tab" hidden><iframe src="/middle"></iframe></section>'
+    middle = '<iframe src="/child"></iframe>'
+    context = browser.new_context()
+    context.route('http://hidden.test/shell', lambda route: route.fulfill(body=shell, content_type='text/html'))
+    context.route('http://hidden.test/middle', lambda route: route.fulfill(body=middle, content_type='text/html'))
+    context.route('http://hidden.test/child', lambda route: route.fulfill(body=child, content_type='text/html'))
+    page = context.new_page()
+    try:
+        page.goto('http://hidden.test/shell')
+        page.wait_for_function("document.querySelector('iframe').contentWindow.frames.length === 1")
+        leaf = next(frame for frame in page.frames if frame.url.endswith('/child'))
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest !== undefined')
+        assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().frameSuspended')
+        assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked')
+        page.wait_for_timeout(180)
+        assert leaf.evaluate('window.__barrierFetch.calls') == 0
+        page.evaluate("document.getElementById('tab').hidden=false")
+        leaf.wait_for_function('window.__barrierFetch.calls === 1')
+        assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked')
+        leaf.locator('#barrierOnly').dispatch_event('click')
+        assert leaf.evaluate('window.__barrierClickCount') == 0
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked === false')
+        assert leaf.locator('#nativeDisabled').is_disabled()
+        # Start an old inactive response, then hide before it returns. A request
+        # implementation ignoring abort still cannot commit that old status.
+        leaf.evaluate("window.fetch = (_url, options) => { window.__barrierFetch.calls++; return new Promise(resolve => setTimeout(() => resolve({ok:true,json:async()=>window.__inactive}),120)); }; void 0")
+        leaf.evaluate('(payload)=>window.__inactive=payload', _status(active=False))
+        leaf.evaluate('void window.__wbCoreMaintenanceBarrierTest.refresh()')
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest.snapshot().inFlight')
+        page.evaluate("document.getElementById('tab').style.display='none'")
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest.snapshot().frameSuspended')
+        leaf.evaluate("window.fetch=async()=>{window.__barrierFetch.calls++;return {ok:true,json:async()=>({active:false})}}; void 0")
+        page.evaluate("document.getElementById('tab').style.display=''")
+        leaf.wait_for_function('!window.__wbCoreMaintenanceBarrierTest.snapshot().frameSuspended')
+        page.wait_for_timeout(160)
+        assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked')
+        page.evaluate("document.getElementById('tab').style.display='none'")
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest.snapshot().frameSuspended')
+        calls = leaf.evaluate('window.__barrierFetch.calls')
+        page.wait_for_timeout(180)
+        assert leaf.evaluate('window.__barrierFetch.calls') == calls
+        # Neither malformed status nor network failure releases a resumed frame.
+        leaf.evaluate("window.fetch=async()=>{window.__barrierFetch.calls++;return {ok:true,json:async()=>({active:false})}}; void 0")
+        page.evaluate("document.getElementById('tab').style.display=''")
+        leaf.wait_for_function(f'window.__barrierFetch.calls > {calls}')
+        page.wait_for_timeout(30)
+        assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked')
+        leaf.evaluate("window.fetch=async()=>{throw new Error('fixture offline')}; void 0")
+        leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.refresh()')
+        assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked')
+        # Server-confirmed active state remains guarded; only a new valid
+        # inactive response may release controls after resuming.
+        for active in (True, False):
+            leaf.evaluate('(payload)=>{window.fetch=async()=>({ok:true,json:async()=>payload});}', _status(active=active))
+            leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.refresh()')
+            leaf.wait_for_function(f'window.__wbCoreMaintenanceBarrierTest.snapshot().confirmed === {str(active).lower()}')
+            assert leaf.evaluate('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked') is active
+        assert leaf.locator('#nativeDisabled').is_disabled()
+        # Visibility:hidden (without a size change) is also observed.
+        page.evaluate("document.getElementById('tab').style.visibility='hidden'")
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest.snapshot().frameSuspended')
+        calls = leaf.evaluate('window.__barrierFetch.calls')
+        page.wait_for_timeout(150)
+        assert leaf.evaluate('window.__barrierFetch.calls') == calls
+        page.evaluate("document.getElementById('tab').style.visibility='visible'")
+        leaf.wait_for_function('window.__wbCoreMaintenanceBarrierTest.snapshot().blocked === false')
+    finally:
+        context.close()
+
+
 def main() -> int:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -471,6 +546,7 @@ def main() -> int:
             _assert_stale_response_cannot_overwrite_newer_confirmation(browser)
             _assert_timeout_single_flight_and_hidden_tab_no_storm(browser)
             _assert_embedded_visual_ownership_preserves_write_guards(browser)
+            _assert_hidden_embedded_polling_stays_fail_closed(browser)
         finally:
             browser.close()
     print("business_data_write_barrier_browser_smoke: OK")

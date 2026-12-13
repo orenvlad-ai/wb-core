@@ -58,6 +58,8 @@ STATUS_HEADER = [
     "note",
 ]
 UNAVAILABLE_STALE_VALUE_METRIC_KEY = "promo_participation"
+EXPECTED_MAIN_TABS = ["Витрина", "Поставки", "Остатки", "Отчёты", "Покупатели", "Управление SKU"]
+EXPECTED_SHELL_ACTIONS = ["Финансы", "Журнал операций", "Инструкции", "Настройки", "Выйти"]
 WB_CONTOUR_METRIC_LABEL = "Склад WB: весь контур, шт"
 CURRENT_WB_STOCK_METRIC_KEY = "inventory_wb_total_qty_v1"
 LEGACY_STOCK_METRIC_KEYS = tuple(
@@ -688,7 +690,7 @@ def run_browser_checks(
                     forbiddenSortVisible: headerText.includes('Сортировка'),
                     forbiddenScopeVisible: headerText.includes('Scope'),
                     forbiddenSummaryVisible: labels.includes('Итог') || /\\b\\d+\\s+из\\s+\\d+\\s+строк\\b/.test(headerText),
-                    logoutText: logoutLink ? (logoutLink.textContent || '').trim() : '',
+                    logoutText: logoutLink ? (logoutLink.getAttribute('aria-label') || logoutLink.textContent || '').trim() : '',
                     logoutHref: logoutLink ? (logoutLink.getAttribute('href') || '') : '',
                     logoutInTablist: !!(logoutLink && tablist && tablist.contains(logoutLink)),
                     logoutLooksLikeTab: !!(logoutLink && (logoutLink.getAttribute('class') || '').includes('unified-tab-button')),
@@ -697,7 +699,7 @@ def run_browser_checks(
                   };
                 }"""
             )
-            expected_toolbar_labels = {"Диапазон", "Секции", "Группа", "SKU-метрики"}
+            expected_toolbar_labels = {"Диапазон"}
             forbidden_toolbar_labels = {"Поиск", "Столбцы", "Сброс"}
             missing_toolbar_labels = expected_toolbar_labels.difference(set(table_toolbar["labels"]))
             if (
@@ -981,17 +983,20 @@ def _check_operator_link(page: object, base_url: str) -> dict[str, str]:
     page.goto(base_url + DEFAULT_SHEET_OPERATOR_UI_PATH, wait_until="domcontentloaded")
     page.wait_for_selector("[data-unified-tab-button='vitrina']", timeout=5000)
     page.wait_for_selector("[data-table-shell]:not(.is-hidden)", timeout=20000)
-    tabs = page.locator(".unified-tab-strip [data-unified-tab-button]").evaluate_all(
+    tabs = page.locator(".unified-tab-strip [data-unified-tab-button]:visible").evaluate_all(
         "nodes => nodes.map(node => ({id: node.getAttribute('data-unified-tab-button') || '', text: (node.textContent || '').trim(), active: node.classList.contains('is-active')}))"
     )
     tab_texts = [item["text"] for item in tabs]
-    if tab_texts != ["Витрина", "Поставки", "Остатки", "Отчёты", "Отзывы", "Чаты и возвраты", "Реклама", "Цены", "Управление SKU", "Исследования"]:
+    if tab_texts != EXPECTED_MAIN_TABS:
         raise AssertionError(f"operator route must expose the unified top tabs, got {tabs}")
     shell_actions = page.locator(".shell-actions").evaluate(
-        "node => Array.from(node.querySelectorAll('button, a')).map(item => (item.textContent || '').trim())"
+        "node => Array.from(node.children).filter(item => item.matches('button, a') && item.getClientRects().length).map(item => (item.getAttribute('aria-label') || item.textContent || '').trim())"
     )
-    if shell_actions != ["Инструкции", "Настройки", "Выйти"]:
+    if shell_actions != EXPECTED_SHELL_ACTIONS:
         raise AssertionError(f"operator route must expose instructions and settings next to logout, got {shell_actions}")
+    cleaner_label = page.locator('[data-ads-section="keyword-cleaner"]').text_content().strip()
+    if cleaner_label != "Чистка ключей":
+        raise AssertionError(f"keyword cleaning must keep its approved label without a trailing dot, got {cleaner_label!r}")
     active_tabs = [item["id"] for item in tabs if item["active"]]
     if active_tabs != ["vitrina"]:
         raise AssertionError(f"operator route must default to the vitrina tab, got {tabs}")
@@ -1046,13 +1051,13 @@ def _check_operator_link(page: object, base_url: str) -> dict[str, str]:
         }"""
     )
     if operator_columns != {
-        "visible": True,
+        "visible": False,
         "insideRail": True,
-        "summary": "Столбцы",
+        "summary": "",
         "controlIds": ["metric_label", "section", "dates"],
     }:
-        raise AssertionError(f"operator compatibility route must expose the shared bounded Columns control, got {operator_columns}")
-    page.locator("[data-filters-toggle]").click()
+        raise AssertionError(f"retired Columns control must remain hidden while preserving its stored preference metadata, got {operator_columns}")
+    page.locator("[data-filters-close]").click()
     return {
         "route": DEFAULT_SHEET_OPERATOR_UI_PATH,
         "tabs": ", ".join(tab_texts),
@@ -1077,7 +1082,7 @@ def _check_filter_rail_and_sku_metric_filter(page: object) -> dict[str, object]:
           };
           const header = document.querySelector('[data-table-header]');
           const toggle = document.querySelector('[data-filters-toggle]');
-          const loadStatus = document.querySelector('[data-table-load-status]');
+          const loadStatus = document.querySelector('[data-load-warning]');
           const progress = document.querySelector('[data-global-progress]');
           const loadButton = document.querySelector('[data-load-refresh-button]');
           const rail = document.querySelector('[data-filters-rail]');
@@ -1410,7 +1415,7 @@ def _check_filter_rail_and_sku_metric_filter(page: object) -> dict[str, object]:
     ):
         raise AssertionError(f"SKU metric reset must restore full table, got {reset}")
 
-    page.locator("[data-filters-toggle]").click()
+    page.locator("[data-filters-close]").click()
     page.wait_for_function("() => !!document.querySelector('[data-filters-rail]').hidden", timeout=5000)
     return {
         "button": "Фильтры",
@@ -1597,7 +1602,7 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
         or initial["ariaModal"] != "true"
         or initial["tableCount"] != 1
         or initial["tableScope"] != "unified"
-        or initial["headers"] != ["Метрика", "Группа", "Отображение"]
+        or initial["headers"] != ["Метрика", "Группа", "Отображение", "Группы×", "SKU×"]
         or initial["selectionButton"] != "Выбрать"
         or initial["bulkOptions"] != ["Отображение", "Показано", "Свернуто", "Скрыто"]
         or not initial["bulkDisabled"]
@@ -1625,14 +1630,14 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
         or not total_only_rows
         or not sku_only_rows
         or any(not row["totalKey"] or not row["skuKey"] or row["badge"] for row in common_rows)
-        or any(row["badge"] != "Итого" or row["badgeAria"] != "Доступна только в строке Итого" for row in total_only_rows)
+        or any(row["badge"] != "Итого" or row["badgeAria"] != "Доступна для итогов" for row in total_only_rows)
         or any(row["badge"] != "SKU" or row["badgeAria"] != "Доступна только для SKU" for row in sku_only_rows)
     ):
         raise AssertionError(
             "common rows must merge without badges while scope-only rows keep accessible badges, "
             f"common={common_rows}, total_only={total_only_rows}, sku_only={sku_only_rows}"
         )
-    if "общих" not in initial["summary"] or "только Итого" not in initial["summary"] or "только SKU" not in initial["summary"]:
+    if "общих" not in initial["summary"] or "только для итогов" not in initial["summary"] or "только SKU" not in initial["summary"]:
         raise AssertionError(f"modal summary must explain the dynamic logical catalog, got {initial['summary']!r}")
 
     pairing_safety = page.evaluate(
@@ -1762,15 +1767,30 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
     ):
         raise AssertionError(f"transient unified multi-select mismatch, got {selection}")
     page.locator("[data-metric-bulk-display]").select_option("hidden")
+    if _visible_metric_key_counts(page) != initial_counts:
+        raise AssertionError("unsaved bulk metric draft must not change the table")
+    page.locator("[data-metrics-settings-save]").click()
     page.wait_for_timeout(200)
     hidden_counts = _visible_metric_key_counts(page)
     for row in (first_common, second_common):
         if hidden_counts.get(str(row["totalKey"]), 0) or hidden_counts.get(str(row["skuKey"]), 0):
-            raise AssertionError(f"bulk status must apply to both TOTAL/SKU variants, row={row}, counts={hidden_counts}")
-    page.locator("[data-metric-bulk-display]").select_option("shown")
-    page.wait_for_timeout(150)
+            raise AssertionError(f"saved bulk status must apply to both TOTAL/SKU variants, row={row}, counts={hidden_counts}")
+    trigger.click()
+    page.locator("[data-metric-list-filter]").select_option("all")
     page.locator("[data-metric-selection-toggle]").click()
-    page.wait_for_timeout(80)
+    for logical_id in (first_id, second_id):
+        page.locator(f'[data-metric-selection-checkbox][data-metric-config-key="{_css_attr(logical_id)}"]').check()
+    page.locator("[data-metric-bulk-display]").select_option("shown")
+    if _visible_metric_key_counts(page) != hidden_counts:
+        raise AssertionError("unsaved restore draft must not change the hidden table metrics")
+    page.locator("[data-metrics-settings-save]").click()
+    page.wait_for_timeout(150)
+    restored_counts = _visible_metric_key_counts(page)
+    for row in (first_common, second_common):
+        if not all(restored_counts.get(str(row[key]),0)>0 for key in ("totalKey","skuKey")):
+            raise AssertionError(f"saving the restored bulk status must restore both projections, got {restored_counts}")
+    trigger.click()
+    page.wait_for_selector("[data-metrics-presentation]:not([hidden])", timeout=5000)
 
     before_order = page.evaluate(
         "() => Array.from(document.querySelectorAll('[data-metric-config-row]:not(.is-header)')).map((row) => row.getAttribute('data-logical-metric-id') || '')"
@@ -1794,6 +1814,9 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
     page.locator(
         f'[data-metric-config-row="{_css_attr(first_id)}"] [data-metric-display-select]'
     ).select_option("collapsed")
+    if _visible_metric_key_counts(page) != restored_counts:
+        raise AssertionError("unsaved DnD/status draft must not change the rendered table")
+    page.locator("[data-metrics-settings-save]").click()
     page.wait_for_timeout(700)
     persisted = page.evaluate(
         """async (logicalId) => {
@@ -1817,6 +1840,8 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
     ):
         raise AssertionError(f"unified presentation must persist server-side as v5, got {persisted}")
 
+    trigger.click()
+    page.wait_for_selector("[data-metrics-presentation]:not([hidden])", timeout=5000)
     body_scroll_before = page.evaluate(
         """() => {
           const body = document.querySelector('[data-metrics-presentation-body]');
@@ -1835,6 +1860,7 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
             f"modal scroll must survive transient rerender, before={body_scroll_before}, after={body_scroll_after}"
         )
 
+    page.locator(f'[data-metric-config-row="{_css_attr(first_id)}"] [data-metric-display-select]').select_option("shown")
     page.keyboard.press("Escape")
     trigger_focused = page.evaluate(
         "() => document.activeElement === document.querySelector('[data-metrics-settings-open]')"
@@ -1923,6 +1949,11 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
     if not narrow["inside"] or not narrow["bodyScrollable"]:
         raise AssertionError(f"metric settings modal must fit a narrow viewport with internal scroll, got {narrow}")
     page.set_viewport_size({"width": 1280, "height": 720})
+    def accept_reset(dialog: object) -> None:
+        if dialog.type != "confirm" or "после сохранения" not in dialog.message:
+            raise AssertionError(f"metric reset must require its explicit save confirmation, got {dialog.message!r}")
+        dialog.accept()
+    page.once("dialog", accept_reset)
     page.locator("[data-metrics-settings-reset]").click()
     page.wait_for_timeout(700)
     reset = page.evaluate(
@@ -1937,13 +1968,14 @@ def _check_metric_presentation_controls(page: object) -> dict[str, object]:
     )
     if reset["status"] != "shown" or reset["order"] != before_order:
         raise AssertionError(f"reset must restore catalog defaults, got {reset}")
-    page.locator("[data-metrics-settings-close]").last.click()
+    page.locator("[data-metrics-settings-save]").click()
+    page.wait_for_timeout(700)
     return {
         "logical_metric_count": len(rows),
         "common_count": len(common_rows),
         "total_only_count": len(total_only_rows),
         "sku_only_count": len(sku_only_rows),
-        "server_persistence_v4": True,
+        "server_persistence_v5": True,
         "shared_status": True,
         "shared_order": True,
         "shared_collapsed_anchor": True,
@@ -1986,23 +2018,18 @@ def _dispatch_html5_drag_after(page: object, *, source_selector: str, target_sel
 
 
 def _set_metric_display_status(page: object, *, scope_id: str, metric_key: str, status: str) -> None:
-    changed = page.evaluate(
-        """({scopeId, metricKey, status}) => {
-          const attribute = scopeId === 'total' ? 'data-total-metric-key' : 'data-sku-metric-key';
-          const row = Array.from(document.querySelectorAll('[data-metric-config-row]:not(.is-header)'))
-            .find((candidate) => (candidate.getAttribute(attribute) || '') === metricKey);
-          const select = row ? row.querySelector('[data-metric-display-select]') : null;
-          if (!select) {
-            return false;
-          }
-          select.value = status;
-          select.dispatchEvent(new Event('change', {bubbles: true}));
-          return true;
-        }""",
-        {"scopeId": scope_id, "metricKey": metric_key, "status": status},
-    )
-    if not changed:
-        raise AssertionError(f"missing display selector for {scope_id!r}/{metric_key!r}")
+    modal = page.locator("[data-metrics-presentation]")
+    if modal.get_attribute("hidden") is not None:
+        page.locator("[data-metrics-settings-open]").click()
+    attribute = "data-total-metric-key" if scope_id == "total" else "data-sku-metric-key"
+    selector = f'[data-metric-config-row][{attribute}="{_css_attr(metric_key)}"] [data-metric-display-select]'
+    if page.locator(selector).count() == 0:
+        page.locator("[data-metric-list-filter]").select_option("all")
+    if page.locator(selector).count() != 1:
+        raise AssertionError(f"missing unique display selector for {scope_id!r}/{metric_key!r}")
+    page.locator(selector).select_option(status)
+    page.locator("[data-metrics-settings-save]").click()
+    page.wait_for_function("() => document.querySelector('[data-metrics-presentation]').hidden", timeout=5000)
 
 
 def _appears_after(order: list[str], source: str, target: str) -> bool:
@@ -2162,17 +2189,22 @@ def _check_horizontal_overscroll_guard(page: object) -> dict[str, object]:
 
 
 def _check_column_visibility_controls(page: object) -> dict[str, object]:
-    def open_manager() -> None:
-        rail = page.locator("[data-filters-rail]")
-        if rail.get_attribute("hidden") is not None:
-            page.locator("[data-filters-toggle]").click()
+    def assert_retired_editor() -> None:
         manager = page.locator("[data-column-manager]")
-        if not manager.evaluate("node => !!node.open"):
-            manager.locator("summary").click()
-        page.wait_for_function(
-            "() => !!document.querySelector('[data-column-manager][open] [data-column-visibility-controls]')",
-            timeout=5000,
-        )
+        if not manager.is_hidden() or manager.locator("summary").count():
+            raise AssertionError("retired column editor must not create a hidden user entry path")
+
+    def restore_section_preference(visible: bool) -> None:
+        key = page.evaluate("() => Object.keys(localStorage).find(key => key.endsWith(':section-column-visibility:v1'))")
+        if not key:
+            raise AssertionError("native table must retain its browser preference namespace")
+        page.evaluate("({key,visible}) => localStorage.setItem(key,JSON.stringify({section_visible:visible}))", {"key":key,"visible":visible})
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_selector("[data-table-shell]:not(.is-hidden)", timeout=20000)
+        disclosure = page.locator('[data-metric-anchor-toggle][data-metric-anchor-scope="total"][data-metric-anchor-key="total_own_total_product_capital_rub"]')
+        if disclosure.get_attribute("aria-expanded") != "true":
+            disclosure.click()
+        page.wait_for_selector('tr.metric-child-row td[data-metric-key="total_own_avg_product_cost_rub"]', timeout=5000)
 
     def measure_metric_rows() -> dict[str, object]:
         return page.evaluate(
@@ -2312,7 +2344,7 @@ def _check_column_visibility_controls(page: object) -> dict[str, object]:
     default_rows = measure_metric_rows()
     assert_uniform_metric_rows(default_rows, "Раздел on")
     default_disclosure_count = page.locator("[data-metric-anchor-toggle]").count()
-    open_manager()
+    assert_retired_editor()
     menu_state = page.evaluate(
         """() => {
           const manager = document.querySelector('[data-column-manager]');
@@ -2348,8 +2380,8 @@ def _check_column_visibility_controls(page: object) -> dict[str, object]:
     if (
         menu_state["managerCount"] != 1
         or not menu_state["insideFiltersRail"]
-        or not menu_state["open"]
-        or menu_state["summary"] != "Столбцы"
+        or menu_state["open"]
+        or menu_state["summary"] != ""
         or normalized_controls != expected_controls
         or any(not item["aria"] for item in menu_state["controls"])
         or menu_state["resetCount"] != 0
@@ -2362,8 +2394,8 @@ def _check_column_visibility_controls(page: object) -> dict[str, object]:
     page.keyboard.press("Escape")
     if page.locator("[data-column-manager]").evaluate("node => !!node.open"):
         raise AssertionError("column menu must close on Escape")
-    open_manager()
-    page.locator('[data-column-visibility-id="section"]').uncheck()
+    assert_retired_editor()
+    restore_section_preference(False)
     page.wait_for_function(
         """() => document.querySelectorAll('[data-table-head] [data-col-id="section"]').length === 0
           && document.querySelector('[data-table-shell]').getAttribute('data-section-column-visible') === 'false'""",
@@ -2444,11 +2476,11 @@ def _check_column_visibility_controls(page: object) -> dict[str, object]:
     )
     if page.locator('[data-table-head] [data-col-id="section"]').count() != 0:
         raise AssertionError("hidden Section must remain hidden after reload")
-    open_manager()
+    assert_retired_editor()
     section_control = page.locator('[data-column-visibility-id="section"]')
     if section_control.is_checked():
         raise AssertionError("column menu must restore the persisted unchecked Section state")
-    section_control.check()
+    restore_section_preference(True)
     page.wait_for_function(
         """() => document.querySelectorAll('[data-table-head] [data-col-id="section"]').length === 1
           && document.querySelector('[data-table-shell]').getAttribute('data-section-column-visible') === 'true'""",
@@ -2657,7 +2689,8 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
           const snapshotSummary = header ? header.querySelector('[data-table-snapshot-summary]') : null;
           const summary = header ? header.querySelector('[data-table-summary-line]') : null;
           const updated = summary ? summary.querySelector('[data-table-summary-updated]') : null;
-          const loadStatus = header ? header.querySelector('[data-table-load-status]') : null;
+          const loadStatus = document.querySelector('[data-table-load-status]');
+          const loadWarning = header ? header.querySelector('[data-load-warning]') : null;
           const objectLabel = header ? header.querySelector('[data-table-object-label]') : null;
           const progress = header ? header.querySelector('[data-global-progress]') : null;
           const loadButton = header ? header.querySelector('[data-load-refresh-button]') : null;
@@ -2676,8 +2709,8 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
           const historyButton = header ? header.querySelector('[data-history-toggle]') : null;
           const historyLabel = header ? header.querySelector('[data-history-label]') : null;
           const historyIcon = header ? header.querySelector('.history-control-icon') : null;
-          const sectionSelect = header ? header.querySelector('[data-filter-control="section"]') : null;
-          const groupSelect = header ? header.querySelector('[data-filter-control="group"]') : null;
+          const sectionSelect = document.querySelector('[data-filters-rail] [data-filter-control="section"]');
+          const groupSelect = document.querySelector('[data-filters-rail] [data-filter-control="group"]');
           const measureText = (node, value) => {
             if (!node) {
               return 0;
@@ -2762,7 +2795,7 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
             object_label_hidden: objectLabel ? !!objectLabel.hidden : null,
             title_table_count: Array.from(document.querySelectorAll('h1,h2,h3')).filter((node) => (node.textContent || '').trim() === 'Таблица').length,
             heading_line_order_ok: !!(objectLabel && summary &&
-              ((objectLabel.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)),
+              ((summary.compareDocumentPosition(objectLabel) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)),
             seller_badge_count: header ? header.querySelectorAll('[data-seller-top-session]').length : 0,
             visible_filter_labels: visibleFilterLabels,
             load_status_text: loadStatus ? (loadStatus.getAttribute('data-load-status-text') || '') : '',
@@ -2771,6 +2804,10 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
             load_status_dot_count: loadStatus ? loadStatus.querySelectorAll('.table-load-status-dot').length : 0,
             load_status_width: loadStatus ? Math.round(statusRect.width) : 0,
             load_status_hidden: loadStatus ? !!loadStatus.hidden : null,
+            diagnostic_status_outside_header: !!loadStatus && !!loadStatus.closest('[data-activity-block]') && !header.contains(loadStatus),
+            load_warning_role: loadWarning ? loadWarning.getAttribute('role') : '',
+            load_warning_text: loadWarning ? loadWarning.textContent.trim() : '',
+            load_warning_hidden: !loadWarning || loadWarning.hidden,
             load_button_text: loadButton ? ((loadButton.textContent || '').trim()) : '',
             load_button_right_aligned: !!loadButton && buttonRect.left > headerRect.left + headerRect.width / 2,
             load_status_inline_left_of_button: !!loadStatus && !loadStatus.hidden && statusRect.right <= buttonRect.left + 2 && Math.abs(((statusRect.top + statusRect.bottom) / 2) - ((buttonRect.top + buttonRect.bottom) / 2)) <= 8,
@@ -2819,7 +2856,7 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
         or payload["source_text"] != ""
         or payload["load_button_text"] != "Загрузить"
         or not payload["load_button_right_aligned"]
-        or not payload["load_status_inline_left_of_button"]
+        or not payload["diagnostic_status_outside_header"]
         or payload["load_status_hidden"]
         or int(payload["freshness_badge_count"]) != 0
         or payload["object_label_hidden"]
@@ -2837,6 +2874,10 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
         raise AssertionError(f"table header summary must expose only the short updated timestamp, got {payload}")
     if int(payload["asia_yekaterinburg_in_summary"]) != 0 or payload["seconds_in_summary"]:
         raise AssertionError(f"compact header timestamps must omit visible timezone and seconds, got {payload}")
+    severe_status = payload["load_status_text"] in {"ошибка", "предупреждение"}
+    if (payload["load_warning_role"] != "status" or payload["load_warning_hidden"] == severe_status
+            or payload["load_warning_text"] != ("Загрузка: " + payload["load_status_text"] if severe_status else "")):
+        raise AssertionError(f"header must show actionable load warnings; full status remains in diagnostics, got {payload}")
     if payload["load_status_visible_text"] or int(payload["load_status_dot_count"]) != 1 or int(payload["load_status_width"]) > 32:
         raise AssertionError(f"load status must render as compact icon/lamp without visible text, got {payload}")
     if not str(payload["load_status_title"]).startswith("Загрузка: "):
@@ -2977,8 +3018,8 @@ def _check_operator_screen_layout(page: object) -> dict[str, object]:
           const headers = headNodes.map(node => (node.textContent || '').trim());
           const headerIds = headNodes.map(node => node.getAttribute('data-col-id') || '');
           return {
-            unified_tabs: Array.from(document.querySelectorAll('.unified-tab-strip [data-unified-tab-button]')).map(node => (node.textContent || '').trim()),
-            shell_actions: Array.from(document.querySelectorAll('.shell-actions button, .shell-actions a')).map(node => (node.textContent || '').trim()),
+            unified_tabs: Array.from(document.querySelectorAll('.unified-tab-strip [data-unified-tab-button]')).filter(node => node.getClientRects().length).map(node => (node.textContent || '').trim()),
+            shell_actions: Array.from(document.querySelector('.shell-actions').children).filter(node => node.matches('button, a') && node.getClientRects().length).map(node => (node.getAttribute('aria-label') || node.textContent || '').trim()),
             active_unified_tab: ((document.querySelector('[data-unified-tab-button].is-active') || {}).textContent || '').trim(),
             update_tab_count: Array.from(document.querySelectorAll('[data-unified-tab-button]')).filter(node => (node.textContent || '').trim() === 'Обновление данных').length,
             retry_button_count: document.querySelectorAll('[data-retry-button]').length,
@@ -2998,6 +3039,9 @@ def _check_operator_screen_layout(page: object) -> dict[str, object]:
             load_button_bg: loadButtonStyles ? loadButtonStyles.backgroundColor : '',
             load_button_border: loadButtonStyles ? loadButtonStyles.borderTopColor : '',
             load_button_is_dark: loadButtonStyles ? isDark(loadButtonStyles.backgroundColor) : false,
+            load_button_filled_highlight: !!loadButtonStyles &&
+              ['rgb(185, 165, 255)', 'rgb(201, 186, 255)'].includes(loadButtonStyles.backgroundColor) &&
+              loadButtonStyles.borderTopColor === 'rgb(185, 165, 255)' && loadButtonStyles.color === 'rgb(23, 20, 38)',
             load_button_has_accent_border: loadButtonStyles ? hasAccentBorder(loadButtonStyles.borderTopColor) : false,
             save_button_classes: saveButtons.map(node => node.getAttribute('class') || ''),
             headers,
@@ -3015,9 +3059,9 @@ def _check_operator_screen_layout(page: object) -> dict[str, object]:
           };
         }"""
     )
-    if payload["unified_tabs"] != ["Витрина", "Поставки", "Остатки", "Отчёты", "Отзывы", "Чаты и возвраты", "Реклама", "Цены", "Управление SKU", "Исследования"]:
+    if payload["unified_tabs"] != EXPECTED_MAIN_TABS:
         raise AssertionError(f"web-vitrina must expose the unified top tabs, got {payload}")
-    if payload["shell_actions"] != ["Инструкции", "Настройки", "Выйти"]:
+    if payload["shell_actions"] != EXPECTED_SHELL_ACTIONS:
         raise AssertionError(f"web-vitrina must expose Instructions and Settings next to logout, got {payload}")
     if payload["active_unified_tab"] != "Витрина" or payload["update_tab_count"] != 0:
         raise AssertionError(f"web-vitrina must default to Vitrina and omit update-data tab, got {payload}")
@@ -3039,8 +3083,8 @@ def _check_operator_screen_layout(page: object) -> dict[str, object]:
         raise AssertionError(f"source/header controls must live in the table header, got {payload}")
     if payload["load_button_text"] != "Загрузить" or "primary" not in payload["load_button_class"]:
         raise AssertionError(f"load button must be the single primary action, got {payload}")
-    if not payload["load_button_is_dark"] or not payload["load_button_has_accent_border"]:
-        raise AssertionError(f"load+refresh button must use dark accent-outline styling, got {payload}")
+    if not payload["load_button_filled_highlight"]:
+        raise AssertionError(f"load+refresh button must use the shared filled primary highlight and readable ink, got {payload}")
     if not payload["save_button_classes"] or any(
         "primary" in class_name or "secondary" not in class_name for class_name in payload["save_button_classes"]
     ):
@@ -3067,8 +3111,11 @@ def _check_operator_screen_layout(page: object) -> dict[str, object]:
         raise AssertionError(f"metric settings must be a top-level modal, not an inline Vitrina block, got {payload}")
     if order_values["oldToolbar"] != -1:
         raise AssertionError(f"old separate filter toolbar must be absent, got {payload}")
-    if order_values["history"] != order_values["table"] or order_values["filters"] != order_values["table"]:
-        raise AssertionError(f"history and filters must share the compact table header, got {payload}")
+    if order_values["history"] != order_values["table"] or order_values["filters"] != -1:
+        raise AssertionError(f"history must stay in the compact header; filters belong to their own modal, got {payload}")
+    filters_modal = page.locator('[data-filters-rail] [role="dialog"][aria-modal="true"]')
+    if filters_modal.count() != 1 or filters_modal.locator('[data-filter-controls]').count() != 1:
+        raise AssertionError("Vitrina filters must remain available in one accessible modal dialog")
     return payload
 
 
@@ -3093,6 +3140,52 @@ def _check_unified_tab_navigation(page: object) -> dict[str, object]:
         timeout=5000,
     )
     reports_dark_layout = _check_embedded_operator_dark_layout(page, "reports")
+    research_unavailable = _check_retired_research_access(page)
+    page.locator('[data-unified-tab-button="vitrina"]').click()
+    page.wait_for_function(
+        """() => {
+          const panel = document.querySelector('[data-unified-tab-panel="vitrina"]');
+          const active = document.querySelector('[data-unified-tab-button].is-active');
+          return !!panel && !panel.hidden && active && (active.textContent || '').trim() === 'Витрина';
+        }""",
+        timeout=5000,
+    )
+    diagnostics_reopened = _check_activity_collapsible_block(page)
+    page.wait_for_selector("[data-loading-metrics-toggle]:visible", timeout=20000)
+    return {
+        "factory_order_embed": True,
+        "reports_embed": True,
+        "diagnostics_reopened": diagnostics_reopened,
+        "factory_order_dark_layout": factory_dark_layout,
+        "reports_dark_layout": reports_dark_layout,
+        "research_unavailable": research_unavailable,
+        "restored_default_tab": True,
+    }
+
+
+def _check_retired_research_access(page: object) -> dict[str, object]:
+    control = page.locator('[data-unified-tab-button="research"]')
+    if not control.is_hidden() or not control.is_disabled():
+        raise AssertionError("retired Research must be hidden and disabled in the shell")
+    requests: list[str] = []
+    direct = page.context.new_page()
+    direct.on("request", lambda request: requests.append(request.url) if "/research" in request.url else None)
+    try:
+        direct.goto(page.url.split("?")[0] + "?tab=research", wait_until="domcontentloaded")
+        direct.wait_for_selector('[data-unified-tab-panel="vitrina"]:visible [data-table-shell]:not(.is-hidden)', timeout=20000)
+        if not direct.locator('[data-unified-tab-panel="research"]').is_hidden():
+            raise AssertionError("retired Research must remain inaccessible by its old direct URL")
+        if direct.locator('[data-unified-tab-button="vitrina"]').get_attribute("aria-selected") != "true":
+            raise AssertionError("retired Research direct URL must fall back to the accessible Vitrina")
+        if requests:
+            raise AssertionError(f"retired Research must not start source reads, got {requests}")
+        return {"hidden": True, "disabled": True, "direct_url_blocked": True, "research_requests": requests}
+    finally:
+        direct.close()
+
+
+def _check_legacy_research_workflow(page: object) -> dict[str, object]:
+    """Retained pre-retirement scenario; never enables a hidden UI path."""
     page.locator('[data-unified-tab-button="research"]').click()
     page.wait_for_function(
         """() => {
@@ -3302,28 +3395,8 @@ def _check_unified_tab_navigation(page: object) -> dict[str, object]:
         or "₽" not in " ".join(promotions_grid["firstRow"])
     ):
         raise AssertionError(f"research promotions table mismatch, got {promotions_grid}")
-    page.locator('[data-unified-tab-button="vitrina"]').click()
-    page.wait_for_function(
-        """() => {
-          const panel = document.querySelector('[data-unified-tab-panel="vitrina"]');
-          const active = document.querySelector('[data-unified-tab-button].is-active');
-          return !!panel && !panel.hidden && active && (active.textContent || '').trim() === 'Витрина';
-        }""",
-        timeout=5000,
-    )
-    return {
-        "factory_order_embed": True,
-        "reports_embed": True,
-        "factory_order_dark_layout": factory_dark_layout,
-        "reports_dark_layout": reports_dark_layout,
-        "research_tab": True,
-        "research_calculate_table": page.locator("[data-research-result-table] tbody tr").count(),
-        "research_promo_filter": research_flow,
-        "research_range_controls": range_controls,
-        "research_result_grid": result_grid,
-        "research_promotions_grid": promotions_grid,
-        "restored_default_tab": True,
-    }
+    return {"research_promo_filter": research_flow, "research_range_controls": range_controls,
+            "research_result_grid": result_grid, "research_promotions_grid": promotions_grid}
 
 
 def _check_auto_schedule_block(page: object) -> dict[str, object]:
@@ -3602,9 +3675,13 @@ def _check_embedded_operator_dark_layout(page: object, embedded_tab: str) -> dic
     frame = page.frame_locator(f'[data-operator-embed-frame="{embedded_tab}"]')
     frame.locator("body").wait_for(timeout=10000)
     if embedded_tab == "factory-order":
-        frame.locator('[data-supply-section-button="factory"]').wait_for(timeout=10000)
+        frame.locator('[data-supply-mode-button="calculations"]').wait_for(timeout=10000)
+        frame.locator('[data-supply-mode-button="calculations"]').click()
+        frame.locator('[data-supply-section-button="fbs-fulfillment"]').wait_for(timeout=10000)
     elif embedded_tab == "reports":
-        frame.locator('[data-report-section-button="daily"]').wait_for(timeout=10000)
+        frame.locator('[data-report-section-button="wb-finance"]').wait_for(timeout=10000)
+        frame.locator('[data-report-section-button="plan"]').click()
+        frame.locator('[data-report-section-panel="plan"]').wait_for(timeout=10000)
     else:
         raise AssertionError(f"unsupported embedded operator tab {embedded_tab!r}")
     frame.locator("body").evaluate(
@@ -3612,9 +3689,17 @@ def _check_embedded_operator_dark_layout(page: object, embedded_tab: str) -> dic
           const deadline = performance.now() + 1000;
           const waitForSemanticStyle = () => {
             const panel = document.querySelector(`[data-tab-panel="${embeddedTab}"]`);
-            const primary = panel ? panel.querySelector('.primary-button') : null;
+            const primary = panel ? Array.from(panel.querySelectorAll('.primary-button')).find(node => node.getClientRects().length) : null;
             const border = primary ? getComputedStyle(primary).borderTopColor : '';
-            if (/139\\D+92\\D+246/.test(border)) {
+            const active = panel ? panel.querySelector('.subsection-button.is-active') : null;
+            const activeReady = !!active && getComputedStyle(active).backgroundColor === 'rgb(44, 40, 64)' &&
+              getComputedStyle(active).borderTopColor === 'rgb(87, 76, 125)';
+            const primaryStyle = primary ? getComputedStyle(primary) : null;
+            const primaryReady = (embeddedTab === 'reports' && !primary) ||
+              (primaryStyle && (primary.disabled
+                ? border === 'rgba(58, 65, 77, 0.7)' && primaryStyle.backgroundColor === 'rgba(31, 34, 42, 0.58)' && primaryStyle.cursor === 'not-allowed'
+                : border === 'rgb(185, 165, 255)' && ['rgb(185, 165, 255)', 'rgb(201, 186, 255)'].includes(primaryStyle.backgroundColor) && primaryStyle.color === 'rgb(23, 20, 38)'));
+            if (activeReady && primaryReady) {
               resolve();
               return;
             }
@@ -3628,8 +3713,7 @@ def _check_embedded_operator_dark_layout(page: object, embedded_tab: str) -> dic
         })""",
         embedded_tab,
     )
-    payload = frame.locator("body").evaluate(
-        """(body, embeddedTab) => {
+    style_probe = """(body, embeddedTab) => {
           const numbers = value => (value.match(/\\d+(?:\\.\\d+)?/g) || []).map(Number);
           const isDark = value => {
             const rgb = numbers(value);
@@ -3638,14 +3722,15 @@ def _check_embedded_operator_dark_layout(page: object, embedded_tab: str) -> dic
           const root = document.documentElement;
           const rootStyles = getComputedStyle(root);
           const activePanel = document.querySelector(`[data-tab-panel="${embeddedTab}"]`);
-          const block = activePanel ? activePanel.querySelector(".block") : null;
-          const control = activePanel ? activePanel.querySelector("input:not([type='checkbox']), select, .stock-selector-summary") : null;
+          const visible = selector => activePanel ? Array.from(activePanel.querySelectorAll(selector)).find(node => node.getClientRects().length) : null;
+          const block = visible(".block");
+          const control = visible("input:not([type='checkbox']), select, .stock-selector-summary");
           const subsectionStrip = activePanel ? activePanel.querySelector(".subsection-strip") : null;
           const activeSubsection = activePanel ? activePanel.querySelector(".subsection-button.is-active") : null;
-          const primary = activePanel ? activePanel.querySelector(".primary-button") : null;
-          const secondary = activePanel ? activePanel.querySelector(".secondary-button") : null;
-          const card = activePanel ? activePanel.querySelector(".dataset-card, .report-card, .plan-report-card") : null;
-          const tableSurface = activePanel ? activePanel.querySelector(".district-table-wrap, .plan-report-table-wrap, .log-viewport") : null;
+          const primary = visible(".primary-button");
+          const secondary = visible(".secondary-button");
+          const card = visible(".dataset-card, .report-card, .plan-report-card, .report-panel .block");
+          const tableSurface = visible(".district-table-wrap, .plan-report-table-wrap, .log-viewport");
           const primaryRgb = primary ? numbers(getComputedStyle(primary).backgroundColor) : [];
           const primaryBorderRgb = primary ? numbers(getComputedStyle(primary).borderTopColor) : [];
           const activeSubsectionRgb = activeSubsection ? numbers(getComputedStyle(activeSubsection).backgroundColor) : [];
@@ -3673,24 +3758,39 @@ def _check_embedded_operator_dark_layout(page: object, embedded_tab: str) -> dic
             blockIsDark: block ? isDark(getComputedStyle(block).backgroundColor) : false,
             cardIsDark: card ? isDark(getComputedStyle(card).backgroundColor) : false,
             controlIsDark: control ? isDark(getComputedStyle(control).backgroundColor) : false,
+            primaryDisabled: !!(primary && primary.disabled),
+            primaryDisabledStyle: !!primary && primary.disabled && getComputedStyle(primary).backgroundColor === 'rgba(31, 34, 42, 0.58)' &&
+              getComputedStyle(primary).borderTopColor === 'rgba(58, 65, 77, 0.7)' && getComputedStyle(primary).cursor === 'not-allowed',
+            primaryFilledHighlight: !!primary && ['rgb(185, 165, 255)', 'rgb(201, 186, 255)'].includes(getComputedStyle(primary).backgroundColor) &&
+              getComputedStyle(primary).borderTopColor === 'rgb(185, 165, 255)' && getComputedStyle(primary).color === 'rgb(23, 20, 38)',
             primaryIsDark: primaryRgb.length >= 3 && primaryRgb[0] < 45 && primaryRgb[1] < 50 && primaryRgb[2] < 60,
             primaryHasAccentBorder: primaryBorderRgb.length >= 3 && primaryBorderRgb[0] === 139 && primaryBorderRgb[1] === 92 && primaryBorderRgb[2] === 246,
             primaryLooksGreen: primaryRgb.length >= 3 && primaryRgb[1] > primaryRgb[0] && primaryRgb[1] > primaryRgb[2],
-            activeSubsectionUsesAccent: activeSubsectionRgb.length >= 3 && activeSubsectionRgb[0] === 139 && activeSubsectionRgb[1] === 92 && activeSubsectionRgb[2] === 246,
+            activeSubsectionUsesAccent: activeSubsectionRgb.length >= 3 && activeSubsectionRgb[0] === 44 && activeSubsectionRgb[1] === 40 && activeSubsectionRgb[2] === 64 &&
+              !!activeSubsection && getComputedStyle(activeSubsection).borderTopColor === 'rgb(87, 76, 125)' ,
             equalActionButtonHeights: buttonHeights.length === 0 || Math.max(...buttonHeights) - Math.min(...buttonHeights) <= 2,
             buttonHeights,
             staleVitrina2: body.textContent.includes("Витрина 2"),
           };
-        }""",
-        embedded_tab,
-    )
+        }"""
+    # Native status can change a button's disabled state during initial mount.
+    # Capture the state and its settled colors together rather than checking a
+    # previous frame against a later transition.
+    for attempt in range(50):
+        payload = frame.locator("body").evaluate(style_probe, embedded_tab)
+        primary_ready = (payload["primaryDisabledStyle"] if payload["primaryDisabled"]
+                         else payload["primaryFilledHighlight"])
+        if embedded_tab != "factory-order" or primary_ready:
+            break
+        page.wait_for_timeout(20)
     for key in ("blockIsDark", "controlIsDark", "equalActionButtonHeights"):
         if not payload.get(key):
             raise AssertionError(f"{embedded_tab} embedded operator dark invariant failed for {key}: {payload}")
     if embedded_tab == "factory-order" and (
-        not payload.get("primaryIsDark") or not payload.get("primaryHasAccentBorder")
+        not payload.get("primaryDisabledStyle")
+        if payload.get("primaryDisabled") else not payload.get("primaryFilledHighlight")
     ):
-        raise AssertionError(f"factory-order primary action must use dark accent-outline styling, got {payload}")
+        raise AssertionError(f"factory-order primary action must keep the shared enabled/disabled semantic styling, got {payload}")
     if embedded_tab == "reports" and not payload.get("cardIsDark"):
         raise AssertionError(f"reports cards must render dark, got {payload}")
     if embedded_tab == "reports" and not payload.get("activeSubsectionUsesAccent"):
@@ -3705,7 +3805,7 @@ def _check_embedded_operator_dark_layout(page: object, embedded_tab: str) -> dic
 
 
 def _check_activity_collapsible_block(page: object) -> dict[str, object]:
-    page.wait_for_selector("[data-activity-block]", timeout=10000)
+    page.wait_for_selector("[data-activity-block]", state="attached", timeout=10000)
     collapsed = page.evaluate(
         """() => {
           const panel = document.querySelector('[data-activity-block]');
@@ -3716,6 +3816,7 @@ def _check_activity_collapsible_block(page: object) -> dict[str, object]:
           const summaryText = summary ? (summary.textContent || '').trim() : '';
           return {
             open: !!(panel && panel.open),
+            hidden: !!(panel && panel.hidden) && panel.getClientRects().length === 0,
             titleOnly: summaryText === 'Действия и состояния',
             disclosureVisible: !!(disclosure && disclosure.getBoundingClientRect().width > 0),
             bodyVisible: !!(body && bodyRect.width > 1 && bodyRect.height > 1),
@@ -3726,13 +3827,14 @@ def _check_activity_collapsible_block(page: object) -> dict[str, object]:
     )
     if (
         collapsed["open"]
+        or not collapsed["hidden"]
         or not collapsed["titleOnly"]
-        or not collapsed["disclosureVisible"]
+        or collapsed["disclosureVisible"]
         or collapsed["bodyVisible"]
         or collapsed["technicalInHeader"]
     ):
-        raise AssertionError(f"activity block must be collapsed by default with title-only shared header, got {collapsed}")
-    page.locator("[data-activity-summary]").click()
+        raise AssertionError(f"activity block must be hidden by default, got {collapsed}")
+    page.goto(page.url.split("?")[0] + "?tab=vitrina&diagnostics=1", wait_until="domcontentloaded")
     page.wait_for_function(
         "() => !!(document.querySelector('[data-activity-block]') || {}).open",
         timeout=5000,
@@ -3751,6 +3853,8 @@ def _check_activity_collapsible_block(page: object) -> dict[str, object]:
     )
     if not opened["open"] or not opened["bodyVisible"] or opened["sourceStatusButton"] not in {"Загрузить", "Загрузка…"}:
         raise AssertionError(f"activity block body must open without losing existing content, got {opened}")
+    page.wait_for_selector("[data-table-shell]:not(.is-hidden)", timeout=20000)
+    page.wait_for_selector("[data-table-summary-updated]", timeout=20000)
     return {"collapsed": collapsed, "opened": opened}
 
 

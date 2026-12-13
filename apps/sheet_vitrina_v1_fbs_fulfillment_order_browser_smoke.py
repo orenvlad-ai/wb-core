@@ -161,6 +161,9 @@ def main() -> int:
                 held_calculations = []
                 calculation_payloads = []
                 fbs_requests = []
+                factory_reads = []
+                page.on("request", lambda r: factory_reads.append(r.url)
+                        if urlparse(r.url).path.endswith("/factory-order/status") else None)
                 page.on("request", lambda request: fbs_requests.append(request.url) if "/fbs-fulfillment-order/" in request.url else None)
                 hold_next_calculation = {"enabled": False}
                 def intercept_calculation(route):
@@ -197,7 +200,7 @@ def main() -> int:
                 )
                 page.goto(
                     f"http://127.0.0.1:{port}{DEFAULT_SHEET_OPERATOR_UI_PATH}"
-                    "?embedded_tab=factory-order",
+                    "?embedded_tab=factory-order&supply_mode=calculations",
                     wait_until="domcontentloaded",
                 )
 
@@ -230,6 +233,7 @@ def main() -> int:
 
                 facility = page.locator("#fbsTargetFacility")
                 expect(facility.locator("option")).to_have_count(3, timeout=15000)
+                assert not factory_reads, "FBS must not load hidden factory calculations"
                 expect(facility).to_have_value(MOSCOW_ID)
                 expect(page.locator("#fbsFulfillmentCalculateButton")).to_be_enabled()
                 expect(page.locator("#fbsReadinessPhysical")).not_to_have_text("-")

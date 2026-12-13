@@ -154,6 +154,42 @@ async function historySnapshotFetch(scope,period,edition,offset,limit,id){
         subprocess.run(['node',str(path)],check=True)
 
 
+def check_parallel_blocks():
+    source=TEMPLATE.read_text()
+    helpers=source[source.index('    function historyBlockGroups()'):source.index('    function renderHistoryBlockFilters()')]
+    loader=source[source.index('    async function loadSelectedHistoryBlocks('):source.index('    function renderSelectedHistoryBlocks()')]
+    current=source[source.index('    function historyBlockIsCurrent('):source.index('    async function fetchHistoryBlock(')]
+    script=r'''const assert=require('node:assert/strict');
+const state={requestSequence:7}; const HISTORY_CLIENT_BYTES=1000;
+const groups=['a','b','c'].map(id=>({group_id:id,sku_rows:1,total_available:true}));
+const h={requestId:7,viewId:3,summary:{history_snapshot:{reporting_groups:groups}},blocks:new Map()};
+const historySnapshotState=h; let active=0,peak=0,started=[],pending=[],size=20;
+async function fetchHistoryBlock(scope,id,requestId,viewId,budget,reserve){
+ active++;peak=Math.max(peak,active);started.push(id);
+ try{await new Promise(resolve=>pending.push(resolve));reserve(size);return {rows:[],bytes:size};}
+ finally{active--;}
+}
+''' + helpers + current + loader + r'''
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+const selection={total:false,totals:[],skus:['a','b','c']};
+(async()=>{
+ let run=loadSelectedHistoryBlocks(selection,7,3);
+ await tick();assert.deepEqual(started,['a','b']);assert.equal(active,2);
+ pending.shift()();await tick();assert.deepEqual(started,['a','b','c']);assert.equal(peak,2);
+ while(pending.length)pending.shift()();assert(await run);assert.equal(h.loadedBytes,60);
+ h.blocks=new Map();const before=h.blocks;size=600;started=[];
+ run=loadSelectedHistoryBlocks(selection,7,3);const outcome=run.then(()=>null,e=>e);
+ await tick();while(pending.length)pending.shift()();await tick();while(pending.length)pending.shift()();
+ assert.match(String(await outcome),/Слишком большой объём/);assert.equal(h.blocks,before);
+ assert.equal(peak,2);assert.equal(active,0);
+ console.log(JSON.stringify({status:'pass',parallel_blocks:2,shared_budget:true,atomic_failed_selection:true}));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+    with tempfile.TemporaryDirectory(prefix='history-parallel-') as directory:
+        path=Path(directory)/'parallel.cjs';path.write_text(script)
+        subprocess.run(['node',str(path)],check=True)
+
+
 def serve():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlsplit, parse_qs
@@ -319,4 +355,5 @@ def check_browser_complete_groups(base, expected, transport):
 if __name__=='__main__':
     check_selection()
     check_complete_sku_pages()
+    check_parallel_blocks()
     if '--serve' in sys.argv or '--browser' in sys.argv:serve()

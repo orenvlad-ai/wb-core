@@ -106,10 +106,11 @@ def validate_vector(vector: dict) -> None:
 class HistoryStore:
     def __init__(self, root: Path, *, max_days: int = 366, max_rows: int = 512,
                  max_reply_bytes: int = 8 * 1024 * 1024,
-                 max_store_bytes: int = 2 * 1024**3):
+                 max_store_bytes: int = 2 * 1024**3, read_cache=None):
         self.root = Path(root)
         self.max_days, self.max_rows = max_days, max_rows
         self.max_reply_bytes, self.max_store_bytes = max_reply_bytes, max_store_bytes
+        self._read_cache = read_cache
 
     @contextmanager
     def _writer(self):
@@ -641,6 +642,23 @@ class HistoryStore:
         conn.execute("PRAGMA query_only=ON")
         return conn
 
+    def read_catalog(self, catalog_id: str) -> dict:
+        """Validated immutable catalog; caching is opt-in for the HTTP reader."""
+        path = self.root / "catalogs" / (catalog_id + ".json")
+        def load():
+            value = _read(path)
+            if digest(value) != catalog_id:
+                raise HistoryUnavailable("history_catalog_corrupt")
+            return value
+        return self._read_cache.load(path, load) if self._read_cache is not None else load()
+
+    def _read_day_metadata(self, object_id: str) -> dict:
+        path = self.root / "objects" / (object_id + ".sqlite3")
+        def load():
+            with closing(self._open_day(path)) as conn:
+                return json.loads(conn.execute("SELECT payload FROM metadata").fetchone()[0])
+        return self._read_cache.load(path, load) if self._read_cache is not None else load()
+
     def read(self, *, date_from: str, date_to: str, scope: str = "summary",
              row_ids: list[str] | None = None, group_id: str | None = None,
              offset: int = 0, limit: int = 128, edition_id: str | None = None,
@@ -660,9 +678,7 @@ class HistoryStore:
         if missing_days and not (business_today is not None and last_saved_day
                 and all(last_saved_day < day <= business_today for day in missing_days)):
             raise HistoryUnavailable("history_date_unavailable")
-        catalog = _read(self.root / "catalogs" / (edition["catalog"] + ".json"))
-        if digest(catalog) != edition["catalog"]:
-            raise HistoryUnavailable("history_catalog_corrupt")
+        catalog = self.read_catalog(edition["catalog"])
         def check_deadline():
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 raise HistoryUnavailable("history_read_deadline")
@@ -674,10 +690,7 @@ class HistoryStore:
         def day_catalog(day):
             catalog_id = day_catalogs[day]
             if catalog_id not in catalogs:
-                value = _read(self.root / "catalogs" / (catalog_id + ".json"))
-                if digest(value) != catalog_id:
-                    raise HistoryUnavailable("history_catalog_corrupt")
-                catalogs[catalog_id] = value
+                catalogs[catalog_id] = self.read_catalog(catalog_id)
             return catalogs[catalog_id]
         # One connection at a time; metadata is bounded by the shared catalog.
         for day in days:
@@ -685,8 +698,7 @@ class HistoryStore:
             if day in missing_days:
                 availability[day] = False
                 continue
-            with closing(self._open_day(self.root / "objects" / (edition["days"][day] + ".sqlite3"))) as conn:
-                meta = json.loads(conn.execute("SELECT payload FROM metadata").fetchone()[0])
+            meta = self._read_day_metadata(edition["days"][day])
             if meta["date"] != day or meta["context_epoch"] != day_catalog(day)["context_epoch"]:
                 raise HistoryUnavailable("history_day_context_mismatch")
             if not set(meta["members"]) <= set(day_catalog(day)["rows"]):
@@ -717,12 +729,13 @@ class HistoryStore:
             selected = [rid for rid in selected if catalog["rows"][rid]["group_id"] == group_id]
         total = len(selected)
         selected = selected[offset:offset + limit]
-        rows = {rid: {**catalog["rows"][rid], "row_order": order_by_id[rid],
+        rows = {rid: {**(deepcopy(catalog["rows"][rid]) if self._read_cache is not None
+                        else catalog["rows"][rid]), "row_order": order_by_id[rid],
                       "cells": {}} for rid in selected}
         for rid in selected:
             dated = {day: provenance[rid] for day, provenance in source_provenance_by_day.items() if rid in provenance}
             if dated:
-                rows[rid]["source_provenance_by_date"] = dated
+                rows[rid]["source_provenance_by_date"] = deepcopy(dated) if self._read_cache is not None else dated
         response_bytes = len(_json(rows))
         for day in days:
             check_deadline()

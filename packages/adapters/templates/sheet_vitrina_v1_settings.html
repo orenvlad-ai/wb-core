@@ -658,7 +658,7 @@
           </div>
           <button id="reloadSourcesSessionsButton" type="button">Обновить статус</button>
         </div>
-        <p id="sourcesSessionsMessage" class="message">Читаем кешированный server-side status...</p>
+        <p id="sourcesSessionsMessage" class="message">Загружаем последние сведения…</p>
         <div class="sources-grid">
           <article id="sellerSourceCard" class="source-card" data-source-card="seller">
             <div class="source-card-header"><div><h3>Seller Portal</h3><p class="source-card-copy">Вход в кабинет продавца Wildberries.</p></div><span id="sellerSourceBadge" class="pill warning">Неизвестно</span></div>
@@ -1113,7 +1113,7 @@
         }
         if (requested === "diagnostics") showFbsFreshness();
         if (requested === "sources-sessions") {
-          loadSourcesSessions({refreshStale: true});
+          loadSourcesSessions({refreshStale: false});
         }
         if (requested === "warehouses") {
           settingsTabButtons.forEach(button => {
@@ -1524,7 +1524,7 @@
           ["Сборщики", (publicSource.collectors || []).join(", ")]
         ]);
         document.getElementById("publicSourceError").textContent = publicProbe.reason || publicOutcome.reason || "";
-        sourcesSessionsMessage.textContent = "Показан кешированный server-side status. Live-проверки запускаются только по TTL или кнопке.";
+        sourcesSessionsMessage.textContent = "Показаны последние сведения. «Обновить статус» проверит устаревшие источники. Для отдельной проверки нажмите «Проверить» в карточке.";
         sourcesSessionsMessage.className = "message success";
 
         if (sellerAuth.running) scheduleRecoveryPoll("seller");
@@ -1534,7 +1534,7 @@
       async function loadSourcesSessions(options) {
         if (!sourcesSessionsPath) return null;
         const requestedBuyerRevision = buyerSourceRevision;
-        sourcesSessionsMessage.textContent = "Читаем кешированный server-side status...";
+        sourcesSessionsMessage.textContent = "Загружаем последние сведения…";
         sourcesSessionsMessage.className = "message";
         try {
           const payload = await fetchJson(sourcesSessionsPath, {headers: {Accept: "application/json"}});
@@ -4489,7 +4489,7 @@
         loadVitrinaSchedules();
         loadCleanerDaily();
       });
-      reloadSourcesSessionsButton.addEventListener("click", () => loadSourcesSessions({refreshStale: false}));
+      reloadSourcesSessionsButton.addEventListener("click", () => loadSourcesSessions({refreshStale: true}));
       reloadWarehousesButton.addEventListener("click", loadWarehouses);
       createWarehouseButton.addEventListener("click", createWarehouse);
       editWarehouseDraftButton.addEventListener("click", () => {

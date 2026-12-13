@@ -84,7 +84,24 @@ def main() -> int:
             now_factory=lambda: NOW,
             timestamp_factory=lambda: NOW_TEXT,
         )
-        status = block.build_status()
+        active_ids = [
+            str(row["shipment_id"]) for row in runtime.list_supplier_shipments()
+            if row["order_status"] in {ORDER_STATUS_PRODUCTION, ORDER_STATUS_IN_TRANSIT}
+        ]
+        assert active_ids
+        with patch.object(runtime, "list_supplier_shipments", wraps=runtime.list_supplier_shipments) as headers, \
+             patch.object(runtime, "load_supplier_shipment", wraps=runtime.load_supplier_shipment) as details:
+            status = block.build_status()
+        headers.assert_called_once_with()
+        assert sorted(call.args[0] for call in details.call_args_list) == sorted(active_ids)
+        for facility in status.facilities:
+            inbound = block._remaining_inbound(
+                selected_facility_id=facility["facility_id"],
+                active_skus=block._load_active_skus(),
+                inbound_scope="selected_facility", facilities=list(status.facilities),
+            )
+            assert facility["remaining_active_inbound_qty"] == inbound["total_quantity"]
+            assert facility["remaining_active_inbound_shipment_count"] == inbound["included_shipment_count"]
         assert [item["nm_id"] for item in status.sku_catalog] == active_nm_ids
         assert all(item["name"] and item["category"] for item in status.sku_catalog)
         assert status.defaults["excluded_nm_ids"] == []

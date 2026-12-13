@@ -179,7 +179,7 @@ def _assert_group_controls_survive_empty_loading_rows() -> None:
             if session_check_hits["count"] != 0:
                 raise AssertionError(f"page open must not trigger session-check for indicator, got {session_check_hits}")
             print("web_vitrina_seller_session_badge_removed: ok")
-            page.locator("[data-activity-block] > summary").click()
+            page.goto(page.url.split("?")[0] + "?tab=vitrina&diagnostics=1", wait_until="domcontentloaded")
             page.wait_for_function(
                 """() => {
                   const empty = document.querySelector('[data-loading-table-empty]');
@@ -216,8 +216,7 @@ def _assert_group_action_launch_error() -> None:
             context.route("**/v1/sheet-vitrina-v1/web-vitrina/group-refresh", fail_group_refresh)
             page = context.new_page()
             page.goto(base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH, wait_until="domcontentloaded")
-            page.wait_for_selector("[data-activity-block]", timeout=20000)
-            page.locator("[data-activity-block] > summary").click()
+            page.goto(page.url.split("?")[0] + "?tab=vitrina&diagnostics=1", wait_until="domcontentloaded")
             page.wait_for_selector("[data-refresh-source-group]", timeout=20000)
             group_button = page.locator("[data-refresh-source-group='wb_api']").first
             page.locator("[data-refresh-source-group-date='wb_api']").fill("2026-04-13")
@@ -447,7 +446,7 @@ def _assert_seller_session_indicator_readonly_and_manual_actions() -> None:
                     f"got session={session_check_hits} recovery={recovery_hits}"
                 )
             print(f"web_vitrina_seller_session_indicator_expired_style: ok -> {expired_indicator}")
-            page.locator("[data-activity-block] > summary").click()
+            page.goto(page.url.split("?")[0] + "?tab=vitrina&diagnostics=1", wait_until="domcontentloaded")
             page.wait_for_selector("[data-session-check]", timeout=10000)
             controls_payload = page.evaluate(
                 """() => ({

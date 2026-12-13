@@ -363,6 +363,7 @@ def main() -> None:
             entrypoint=entrypoint,
             snapshot_pilot_store=finished_store,
             history_snapshot_store=history_store,
+            isolate_web_reads=True,
             finished_snapshots_default=os.environ.get("WEB_VITRINA_FINISHED_SNAPSHOT_DEFAULT", "0") == "1",
         )
         stock_monitor = start_stock_monitor_contour(server)

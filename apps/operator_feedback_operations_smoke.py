@@ -80,7 +80,12 @@ class ProjectionTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as folder:
             runtime=Path(folder);db=self.primary(runtime);scope=self.scope(runtime)
-            self.assertEqual(journal.journal(db,allowed_domains={'feedback_reply','buyer_support','feedback_complaint'},feedback_scope=scope)['total'],0)
+            listing=journal.journal(db,allowed_domains={'feedback_reply','buyer_support','feedback_complaint'},feedback_scope=scope)
+            self.assertEqual(listing['total'],0)
+            # A missing pilot store cannot prove that no retained commands ever
+            # existed. Keep its warning while returning the readable sources.
+            self.assertEqual(listing['status'],'partial')
+            self.assertIn('buyer_support',listing['unavailable_domains'])
             self.assertFalse(scope.autoanswers_db.exists());self.assertFalse(scope.buyer_db.exists())
             # Denied sources are not touched even if unreadable/malformed.
             directory=runtime/'feedbacks_complaints_submit_jobs';directory.mkdir();(directory/'jobs.json').write_text('invalid')

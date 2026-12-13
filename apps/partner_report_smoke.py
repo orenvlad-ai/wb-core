@@ -402,11 +402,11 @@ def _assert_active_shared_preview_read_path() -> None:
         if hashlib.sha256(block.db_path.read_bytes()).hexdigest() != before_xlsx:
             raise AssertionError("preview XLSX changed the operational SQLite file")
         if (
-            xlsx_load_calls != 1
+            xlsx_load_calls > 1
             or xlsx_snapshot_calls != 1
             or evidence["source_digest"] != preview["source_digest"]
         ):
-            raise AssertionError("preview XLSX did not use one correct active-book snapshot")
+            raise AssertionError("preview XLSX did not reuse or load one correct active-book snapshot")
         if body[:2] != b"PK":
             raise AssertionError("read-only preview XLSX is not a workbook")
         _assert_read_only_statements(xlsx_statements)

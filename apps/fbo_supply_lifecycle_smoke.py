@@ -295,6 +295,21 @@ class LifecycleTests(unittest.TestCase):
             conn.execute('UPDATE sheet_vitrina_v1_wb_supplies SET normalized_row_json=?,raw_list_json=? WHERE supply_id=\'4\'',(json.dumps(normalized),json.dumps(dict(createDate='2026-11-10T00:00:00Z'))))
         self.assertEqual(self.service.reconcile('4')['status'],'missing_source')
 
+    def test_notification_scope_matches_full_walk_without_evaluating_baseline(self):
+        for key in range(30, 50):
+            self.seed(str(key), [(101, 1)], 5)
+        self.cutover()
+        self.seed("51", [(101, 1)], 3)
+        with self.service._connect(readonly=True) as conn:
+            before = [r[0] for r in conn.execute(f"SELECT cache_key FROM {core.CURRENT} ORDER BY cache_key")]
+            before.extend(r[0] for r in conn.execute(f"SELECT cache_key FROM {core.SUPPLIES} WHERE status_id IN (3,4,5,6)") if r[0] not in before)
+        with patch.object(core, "_notification_refs", return_value=before):
+            expected = self.service.notifications()
+        with patch.object(core, "evaluate_owned", wraps=core.evaluate_owned) as evaluate:
+            self.assertEqual(self.service.notifications(), expected)
+            self.assertEqual(evaluate.call_count, 3)
+        self.assertEqual(set(r['supply_id'] for r in expected['items']), {"1", "2", "51"})
+
     def test_first_import_after_cutover_does_not_hide_shipping_permitted_work(self):
         self.cutover()
         # Source existed before activation but was not in the last imported

@@ -398,6 +398,34 @@ def _replace_reservation(conn, state, desired, now):
     state['legacy_reserved_qty']=sum(desired.values())
 
 
+def _notification_refs(conn):
+    """Skip only proven pre-cutover history. Never omit an admitted supply.
+
+    Resolve collisions through the ordinary strict reader. The identities,
+    baseline and subsequent lifecycle checks belong to one read transaction.
+    """
+    current = [row[0] for row in conn.execute(f'SELECT cache_key FROM {CURRENT} ORDER BY cache_key')]
+    admitted = set(current)
+    rows = conn.execute(f'SELECT supply_id,cache_key,wb_supply_id,status_id FROM {SUPPLIES}').fetchall()
+    baseline = {row[0] for row in conn.execute(f'SELECT supply_id FROM {BASELINE}')} if BASELINE in _tables(conn) else set()
+    aliases = {}
+    for sid, cache, wb, _ in rows:
+        for alias in (sid, cache, wb):
+            if alias:
+                aliases.setdefault(str(alias), set()).add(sid)
+    refs = list(current)
+    # _scope rejects baseline.supply_id unless _prior exists. If cache_key
+    # is missing the normal reader may recover it from JSON, so keep that row.
+    for sid, cache, _, status in rows:
+        ref = cache or sid
+        if status not in (3, 4, 5, 6) or ref in admitted:
+            continue
+        if cache and sid in baseline and aliases.get(str(ref)) == {sid}:
+            continue
+        refs.append(ref)
+    return refs
+
+
 class FboSupplyLifecycle:
     def __init__(self, *, db_path: Path, timestamp_factory=None, runtime=None):
         self.db_path=Path(db_path)
@@ -425,11 +453,10 @@ class FboSupplyLifecycle:
 
     def notifications(self):
         with self._connect(True) as conn:
+            conn.execute("BEGIN")
             if CURRENT not in _tables(conn) or not feature_enabled(conn):
                 return dict(status='disabled',notifications=[],items=[])
-            refs=[r[0] for r in conn.execute(f'SELECT cache_key FROM {CURRENT} ORDER BY cache_key')]
-            # Newly admitted sources can produce a notice before the next writer tick.
-            refs += [r[0] for r in conn.execute(f"SELECT COALESCE(NULLIF(cache_key,''),supply_id) FROM {SUPPLIES} WHERE status_id IN (3,4,5,6)") if r[0] not in refs]
+            refs = _notification_refs(conn)
             notices=[]
             for ref in refs:
                 state=evaluate_owned(conn,_record(conn,ref))

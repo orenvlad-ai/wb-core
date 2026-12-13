@@ -139,8 +139,17 @@ def main() -> None:
             response = page.goto(f"http://127.0.0.1:{port}/operator", wait_until="networkidle")
             if response is None or response.status != 200:
                 raise AssertionError("operator document did not load")
+            option_requests = []
+            def hold_options(route):
+                option_requests.append(route)
+            page.route("**" + DEFAULT_PARTNER_REPORT_OPTIONS_PATH, hold_options)
+            with page.expect_request("**" + DEFAULT_PARTNER_REPORT_OPTIONS_PATH):
+                page.locator('[data-report-section-button="partner"]').click()
             page.locator('[data-report-section-button="partner"]').click()
+            option_requests[0].continue_()
             page.locator("#partnerReportControls").wait_for(state="visible")
+            assert len(option_requests) == 1, "repeat activation duplicated the pending report"
+            page.unroute("**" + DEFAULT_PARTNER_REPORT_OPTIONS_PATH, hold_options)
             if any(
                 page.locator(selector).input_value()
                 for selector in (
@@ -162,8 +171,9 @@ def main() -> None:
                 page.locator(selector).fill(value)
             page.locator("#partnerReportSaveSettings").click()
             page.wait_for_function("document.getElementById('partnerReportStatus').innerText.includes('Настройки сохранены')")
-            page.locator('#operatorSourceReceipt .ff-operation-check').wait_for()
-            page.locator('#operatorSourceReceipt').get_by_role('button',name='Закрыть',exact=True).click()
+            page.locator('#operatorSourceReceipt .ff-operation-check').wait_for(state='attached')
+            assert not page.locator('#operatorSourceReceiptDialog').is_visible()
+            assert 'Изменение сохранено.' in page.locator('#operatorSourceReceipt').inner_text()
 
             page.locator("#partnerReportGenerate").click()
             loading = page.locator("#partnerReportStatus").inner_text()

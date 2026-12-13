@@ -1,6 +1,7 @@
 """Merge independently pinned, permission-filtered history sources at read time."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from heapq import merge
 from itertools import islice
 import sqlite3
@@ -19,8 +20,11 @@ class HistoryUnavailable(ValueError):
 READ_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError)
 
 
+@lru_cache(maxsize=8192)
 def order_time(value):
     # Sources use both Z and UTC offsets and different fractional precisions.
+    # Only this pure conversion is cached, never receipts, scopes or source
+    # inventories: every request still reads its current native snapshot.
     moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
@@ -55,6 +59,27 @@ class SqlHistory:
         ).fetchone()
         return self.project(self.conn, row) if row is not None else None
 
+    def get_many(self, identities):
+        # Computed native IDs (for example 'feedback-reply:' || processing_key)
+        # cannot use the native primary key for an individual lookup. Scan the
+        # scoped source once for the selected page, not once per operation. All
+        # rows still come from this source's original pinned read transaction.
+        if not identities:
+            return {}
+        placeholders = ','.join('?' for _ in identities)
+        rows = self.conn.execute(
+            f"SELECT {self.columns} FROM {self.table} "
+            f"WHERE {self.key} IN ({placeholders}) AND ({self.where})",
+            (*identities, *self.params),
+        )
+        result = {}
+        for row in rows:
+            identity = row[self.key]
+            if identity in result:
+                raise ValueError('duplicate operation in native history')
+            result[identity] = self.project(self.conn, row)
+        return result
+
 
 class FileHistory:
     def __init__(self, items):
@@ -71,6 +96,9 @@ class FileHistory:
 
     def get(self, identity):
         return self.items.get(identity)
+
+    def get_many(self, identities):
+        return {identity: self.get(identity) for identity in identities}
 
 
 class JournalSources:
@@ -133,17 +161,21 @@ class JournalSources:
                 streams.append(keys(source, domains, start, min(count, offset + limit)))
             try:
                 ordered = merge(*streams, key=lambda row: row[:2], reverse=True)
-                selected = islice(ordered, offset - skipped, offset - skipped + limit)
-                items = []
+                selected = list(islice(ordered, offset - skipped, offset - skipped + limit))
+                page_keys = {}
                 for _, identity, source in selected:
+                    page_keys.setdefault(source, []).append(identity)
+                hydrated = {}
+                for source, identities in page_keys.items():
                     domains = next(d for d, s, _ in active if s is source)
                     try:
-                        item = source.get(identity)
-                        if item is None:
+                        batch = source.get_many(identities)
+                        if any(batch.get(identity) is None for identity in identities):
                             raise HistoryUnavailable(domains)
-                        items.append(item)
+                        hydrated[source] = batch
                     except READ_ERRORS as exc:
                         raise HistoryUnavailable(domains) from exc
+                items = [hydrated[source][identity] for _, identity, source in selected]
                 return items, total
             except HistoryUnavailable as exc:
                 self.unavailable.update(exc.domains)
