@@ -40,7 +40,7 @@ def run():
 
 
 def close_acceptance(page,operation_id,writes):
-    """A restored receipt is modal too; dismiss the exact saved operation."""
+    """Only an explicit result may be visible, without a modal."""
     page.wait_for_load_state('networkidle')
     before=list(writes)
     assert page.locator('dialog.ff-operation-popup[open]').count() == 0
@@ -51,6 +51,12 @@ def close_acceptance(page,operation_id,writes):
     expect(dialog).to_be_hidden()
     expect(page.locator('#nomenclatureAcceptance')).to_be_hidden()
     assert writes==before  # Dismissal never repeats the accepted source write.
+
+
+def assert_quiet_restore(page):
+    page.wait_for_load_state("networkidle")
+    expect(page.locator('#nomenclatureAcceptance')).to_be_hidden()
+    expect(page.locator('dialog.ff-operation-popup[open]')).to_have_count(0)
 
 
 def scenario(browser,base,entry):
@@ -101,12 +107,27 @@ def scenario(browser,base,entry):
     identity=writes[0]
     assert page.locator('#nomenclatureAcceptance [data-state="processing"]').count()==1
     close_acceptance(page,identity,writes)
-    page.reload();page.wait_for_selector('#nomenclatureAcceptance .ff-operation-receipt')
-    assert writes==[identity] and reads[-1]==identity
+    before_reads=len(reads)
+    page.reload()
+    assert_quiet_restore(page)
+    assert writes==[identity] and identity in reads[before_reads:]
     stored=page.evaluate("Object.entries(localStorage).filter(([key])=>key.startsWith('wbc.nomenclature.operations.'))")
     assert len(stored)==1 and json.loads(stored[0][1])==[identity]
     assert '0.00001' not in stored[0][1] and 'Synthetic' not in stored[0][1]
+    # An explicit link opens the requested record once. Returning to Settings
+    # still checks it, without resurrecting the dismissed card or resubmitting.
+    page.goto(base+DEFAULT_SETTINGS_UI_PATH+'?embedded=1&operation_id='+identity)
     close_acceptance(page,identity,writes)
+    page.evaluate("""() => {
+      window.seenReadbacks=[];
+      document.addEventListener('wbc:nomenclature-receipt', e=>window.seenReadbacks.push(e.detail.operation_id));
+      window.dispatchEvent(new Event('focus'));
+    }""")
+    page.wait_for_function('id=>window.seenReadbacks.includes(id)',arg=identity)
+    assert_quiet_restore(page)
+    assert writes==[identity]
+    page.goto(base+DEFAULT_SETTINGS_UI_PATH+'?embedded=1')
+    assert_quiet_restore(page)
     # Foreign receipt with right ID may not produce green; exact read only.
     control['lose']=False;control['foreign']=True
     page.locator("#nomenclatureRows [data-card-item]").first.click()
@@ -201,7 +222,7 @@ def scenario(browser,base,entry):
     assert late_unknown==2
     before=list(reads)
     page.evaluate("localStorage.setItem('wbc.nomenclature.operations.other_actor',JSON.stringify(['opsku_ffffffffffffffffffffffffffffffff']))")
-    page.reload();page.wait_for_selector('#nomenclatureAcceptance .ff-operation-receipt')
+    page.reload();assert_quiet_restore(page)
     page.wait_for_function("document.querySelector('#nomenclatureMessage').textContent.indexOf('Читаем')<0")
     assert 'opsku_ffffffffffffffffffffffffffffffff' not in reads[len(before):]
     page.wait_for_load_state("networkidle")
@@ -300,8 +321,8 @@ def two_tabs_scenario(browser,base,entry):
     b.wait_for_load_state('networkidle');rejected=writes[-1]
     assert len(writes)==3 and stored(b)==[first,second]
     assert len(entry.runtime.list_nomenclature_items())==baseline+2
-    loaded(b);b.wait_for_selector('#nomenclatureAcceptance .ff-operation-receipt')
-    close_acceptance(b,second,writes)
+    before_reads=len(reads);loaded(b);assert_quiet_restore(b)
+    assert {first,second} <= set(reads[before_reads:]) and len(writes)==3
     b.locator('[data-card-item="'+current['item_id']+'"]').click()
     row=b.locator("#skuCardBody tr")
     row.locator('[data-field="purchase_price_yuan"]').fill('2');row.locator('[data-save-item]').click()
@@ -359,7 +380,7 @@ def two_tabs_scenario(browser,base,entry):
       return wire;
     }""",entry.handle_nomenclature_operation_request(third,actor='local_operator')['operation'])
     assert multipart=={'revision':{'row':'BEFORE'},'file':'clicked.xlsx','bytes':'clicked bytes','intent':'CLICKED','header':'CLICKED'},multipart
-    before_reads=len(reads);loaded(b);b.wait_for_selector('#nomenclatureAcceptance .ff-operation-receipt');b.wait_for_load_state('networkidle')
+    before_reads=len(reads);loaded(b);assert_quiet_restore(b)
     assert stored(b)==[first,second,third] and {first,second,third}<=set(reads[before_reads:]) and len(writes)==5
     assert not errors,errors
     print(json.dumps({'two_tabs_native':{'source_POSTs_while_A_unknown':1,'retained_accepted_IDs_after_close_reload':3,'total_source_POSTs':len(writes),'accepted_new_rows':2,'received_negative_retries':True},

@@ -37,9 +37,13 @@
       }
       return navigator.locks.request(lockKey, {mode:"exclusive"}, callback);
     }
-    function show(receipt) {
-      container.hidden = false;
+    function show(receipt, present = true) {
       document.dispatchEvent(new CustomEvent("wbc:nomenclature-receipt", {detail:receipt}));
+      // Background readback still updates WB sync and the durable registry.
+      // Only refresh a receipt the operator is already looking at.
+      if (!present && (container.hidden ||
+          container.querySelector("[data-ff-operation-receipt]")?.dataset.ffOperationReceipt !== receipt.operation_id)) return;
+      container.hidden = false;
       OperatorAcceptance.renderReceipt(container, receipt, {onClose: () => {container.hidden = true;}});
     }
     function showUnknown(id) {
@@ -47,15 +51,15 @@
       OperatorAcceptance.renderState(container, null);
       const button = document.createElement("button");
       button.type = "button"; button.textContent = "Проверить сохранение";
-      button.addEventListener("click", () => restore());
+      button.addEventListener("click", () => restore({checkUnknown:true}));
       container.appendChild(button);
     }
-    async function readReceipt(id,capturedGeneration) {
+    async function readReceipt(id,capturedGeneration,present = true) {
       const knownBeforeRead=known.get(id);
       const read = await OperatorAcceptance.readSameOperation({operation_id:id, domain:"nomenclature"},
         () => send(config.nomenclature_operations_path + id, {headers:{Accept:"application/json"}}));
       if (read.status === "accepted") {
-        unknown.delete(id); known.set(id, read.operation); if (capturedGeneration===generation) show(read.operation);
+        unknown.delete(id); known.set(id, read.operation); if (capturedGeneration===generation) show(read.operation,present);
         return read.operation;
       }
       // A GET started before the successful POST readback may return an older
@@ -93,7 +97,7 @@
         // acquiring the lock, then recover unknown identities by GET only.
         refreshIds();
         const capturedGeneration=++generation;
-        for (const id of [...unknown]) await readReceipt(id,capturedGeneration);
+        for (const id of [...unknown]) await readReceipt(id,capturedGeneration,false);
         if (unknown.size) {showUnknown(unknown.values().next().value); throw new Error("Результат предыдущей операции пока неизвестен. Проверьте её сохранение.");}
         let content=opts.body;
         if (isForm) {
@@ -145,15 +149,20 @@
         previous.set(key,payload); return payload;
       });} finally {busy=false;}
     }
-    async function restore() {
+    let openedLink = null;
+    async function restore({checkUnknown = false} = {}) {
       try {
         refreshIds();
         const capturedGeneration=++generation;
+        const link = new URL(location.href).searchParams.get("operation_id");
+        const target = checkUnknown ? ids.filter(id => unknown.has(id)).pop() : (link !== openedLink ? link : null);
         for (const id of [...ids]) {
-          await readReceipt(id,capturedGeneration);
+          const receipt = await readReceipt(id,capturedGeneration,id === target);
           if (capturedGeneration!==generation) return;
+          if (receipt && id === target && id === link) openedLink = id;
         }
         if (unknown.size) showUnknown(unknown.values().next().value);
+        else if (!busy && container.querySelector('[data-state="unknown"]')) container.hidden = true;
       } catch (_) {showUnknown(null);}
     }
     function restoreOnReturn() {
