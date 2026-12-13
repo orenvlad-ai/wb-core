@@ -54,7 +54,10 @@ class HistoryReadCache:
 class HttpHistoryReadCache:
     """Day metadata must not evict the much larger shared catalog each page."""
     def __init__(self):
-        self.catalogs = HistoryReadCache(max_bytes=96 * 1024 * 1024, max_entries=2)
+        # A single 14-day page can use both the edition catalog and an older
+        # day catalog. Each can exceed 64 MiB decoded. Give each of the two
+        # slots its former single-catalog allowance, still bounded in total.
+        self.catalogs = HistoryReadCache(max_bytes=2 * 96 * 1024 * 1024, max_entries=2)
         self.days = HistoryReadCache(max_bytes=32 * 1024 * 1024)
 
     def load(self, path, loader):

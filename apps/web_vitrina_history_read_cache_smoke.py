@@ -17,7 +17,38 @@ from apps.web_vitrina_history_store_smoke import expect_error
 from packages.application.web_vitrina_history_compiler import digest
 from packages.application.web_vitrina_history_store import HistoryStore, HistoryUnavailable, _json
 from packages.application.web_vitrina_history_http_read import read_history_page
-from packages.application.web_vitrina_history_read_cache import HistoryReadCache
+from packages.application.web_vitrina_history_read_cache import HistoryReadCache, HttpHistoryReadCache
+
+
+def check_mixed_catalog_window(root):
+    """Simulate the decoded sizes of two catalogs without allocating 132 MiB."""
+    cache = HttpHistoryReadCache()
+    files = [root / 'catalogs' / f'test-{n}.json' for n in range(3)]
+    for n, path in enumerate(files):
+        path.write_text(str(n))
+    calls = []
+
+    def read(path):
+        def decode():
+            calls.append(path)
+            return int(path.read_text())
+        return cache.load(path, decode)
+
+    # The cache includes a 25% allowance on top of the deep size.
+    with patch('packages.application.web_vitrina_history_read_cache._retained_size',
+               return_value=53 * 1024 * 1024):
+        for _ in range(3):
+            assert [read(files[i]) for i in (0, 1, 0)] == [0, 1, 0]
+        assert calls == files[:2]
+        assert read(files[2]) == 2
+        assert read(files[0]) == 0
+        assert read(files[1]) == 1
+        assert calls == [*files, files[1]]
+        assert len(cache.catalogs._entries) == 2
+        assert cache.catalogs.retained_bytes <= cache.catalogs.max_bytes <= 192 * 1024 * 1024
+        assert not cache.days._entries
+    for path in files:
+        path.unlink()
 
 
 def publish(store, catalog, days, change=None):
@@ -36,6 +67,7 @@ def main():
         catalog=fixture()
         days=["2026-04-18", "2026-04-19", "2026-04-20"]
         original=publish(writer,catalog,days)["edition_id"]
+        check_mixed_catalog_window(root)
         cache=HistoryReadCache()
         cached=HistoryStore(root,read_cache=cache)
         args=dict(date_from=days[0],date_to=days[-1],edition_id=original)
