@@ -122,6 +122,31 @@ class IntakeTransitionTests(TestCase):
         c["wb_supplies"].pop(0)
         self.assertIsNone(intake.intake_witness(21, c, COSTS, previous=prior(closed), posted=posted))
 
+    def test_closing_both_in_one_refresh_or_newest_first(self):
+        for simultaneous in (True, False):
+            with self.subTest(simultaneous=simultaneous):
+                c = two_deliveries()
+                opened = intake.intake_witness(21, c, COSTS)
+                active = c["vitrina_fbo_list_receipt"]["active_supply_ids"]
+                first = {"source_id": "12:21", "event_type": "wb_final_acceptance", "nm_id": 21, "quantity": "5"}
+                second = {**first, "source_id": "13:21", "quantity": "8"}
+                c["wb_supplies"][1]["status_id"] = 5
+                active.remove("13")
+                posted, events = {}, [second]
+                if not simultaneous:
+                    opened = intake.intake_witness(21, c, COSTS, previous=prior(opened), events=events)
+                    self.assertEqual(project(opened, 9, {})[intake.TOTAL][0], 110)
+                    posted = {("13:21", 21): {"quantity": Decimal(8)}}
+                    events = []
+                c["wb_supplies"][0]["status_id"] = 5
+                active.remove("12")
+                inputs = dict(previous=prior(opened), posted=posted)
+                self.assertIsNone(intake.intake_witness(21, c, COSTS, **inputs, events=events))
+                closed = intake.intake_witness(21, c, COSTS, **inputs, events=[*events, first])
+                total, receipts = project(closed, 9, {})[intake.TOTAL]
+                self.assertEqual((total, set(receipts)), (110, {"12", "13"}))
+                self.assertFalse(project(closed, 14, {}))
+
     def test_no_repricing_or_takeover_of_unidentified_stock(self):
         c = footprint()
         opened = intake.intake_witness(21, c, COSTS)
