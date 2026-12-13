@@ -5588,21 +5588,21 @@ class WarehouseFunctionalBlock:
             ).fetchone()[0])
             rows = [dict(row) for row in conn.execute(
                 """
-                SELECT document.document_id,document.version_id,document.warehouse_key,
-                       document.document_type,document.occurred_at,document.source_id,
-                       document.source_fingerprint,document.quantity,document.capital_rub,
-                       document.created_at,COUNT(line.line_id) AS sku_count
-                FROM sheet_vitrina_v1_warehouse_functional_documents document
-                LEFT JOIN sheet_vitrina_v1_warehouse_functional_document_lines line
-                  ON line.document_id=document.document_id
-                 AND line.version_id=document.version_id
-                WHERE document.warehouse_key=?
-                GROUP BY document.document_id,document.version_id,document.warehouse_key,
-                         document.document_type,document.occurred_at,document.source_id,
-                         document.source_fingerprint,document.quantity,document.capital_rub,
-                         document.created_at
+                SELECT document.*,
+                       (SELECT COUNT(line.line_id)
+                        FROM sheet_vitrina_v1_warehouse_functional_document_lines line
+                        WHERE line.document_id=document.document_id
+                          AND line.version_id=document.version_id) AS sku_count
+                FROM (
+                    SELECT document_id,version_id,warehouse_key,document_type,
+                           occurred_at,source_id,source_fingerprint,quantity,
+                           capital_rub,created_at
+                    FROM sheet_vitrina_v1_warehouse_functional_documents
+                    WHERE warehouse_key=?
+                    ORDER BY occurred_at DESC,created_at DESC,document_id
+                    LIMIT ? OFFSET ?
+                ) document
                 ORDER BY document.occurred_at DESC,document.created_at DESC,document.document_id
-                LIMIT ? OFFSET ?
                 """,
                 (warehouse_key, normalized_limit, offset),
             ).fetchall()]

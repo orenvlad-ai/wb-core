@@ -267,7 +267,7 @@ def restore_revision_cost_estimates(rows, *, plan, book, day, business_date, bun
     return result
 
 
-def approved_reporting_snapshot(exact, conn, *, report_read=False):
+def approved_reporting_snapshot(exact, conn):
     """Read only applied Vitrina estimates, and revalidate their closed source."""
     if exact is None:
         return None
@@ -280,11 +280,7 @@ def approved_reporting_snapshot(exact, conn, *, report_read=False):
     state = conn.execute('SELECT bundle_version FROM registry_upload_current_state WHERE slot=1').fetchone()
     if state is None or not exact._days:
         return exact
-    if report_read:
-        from packages.application.report_cost_presentations import load_report_cost_presentations
-        cells = load_report_cost_presentations(conn, bundle_version=state[0])
-    else:
-        cells = load_presentations(conn, bundle_version=state[0], dates=None, cost_only=True)
+    cells = load_presentations(conn, bundle_version=state[0], dates=None, cost_only=True)
     approved = {}
     for key, by_date in cells.items():
         check_deadline()

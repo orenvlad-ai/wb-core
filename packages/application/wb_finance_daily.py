@@ -150,11 +150,11 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             self._shared_cost_snapshot = load_report_cost_book(self.runtime_dir)
             self._shared_cost_base = self._shared_cost_snapshot
             if self._shared_cost_snapshot is not None:
-                from packages.application.vitrina_last_known_cost import approved_reporting_snapshot
+                from packages.application.report_cost_presentations import approved_snapshot_for_report
                 from packages.application.report_read_sources import connect_report_operational
                 with closing(connect_report_operational(self.store_registry,
                         operation="finance_approved_cost_estimates")) as estimates:
-                    self._shared_cost_snapshot = approved_reporting_snapshot(self._shared_cost_snapshot, estimates, report_read=True)
+                    self._shared_cost_snapshot = approved_snapshot_for_report(self._shared_cost_snapshot, estimates)
         else:
             self._pin_active_cost()
         manifest = self.store_registry.load()

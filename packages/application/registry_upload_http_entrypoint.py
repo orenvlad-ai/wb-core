@@ -7445,8 +7445,11 @@ class RegistryUploadHttpEntrypoint:
         return functional if functional.get("status") == "ready" else self.warehouse_stocks_block.overview()
 
     def _http_fbs_inventory_snapshot(self):
-        reader = getattr(self.web_vitrina_block, "fbs_inventory_snapshot_for_http", None)
-        return reader() if callable(reader) else getattr(self.web_vitrina_block, "fbs_inventory_snapshot", None)
+        block = self.web_vitrina_block
+        if type(block) is not SheetVitrinaV1WebVitrinaBlock or block._fbs_inventory_snapshot is not None:
+            return getattr(block, "fbs_inventory_snapshot", None)
+        from packages.application.fbs_inventory_http_read import HTTP_INVENTORY_READ_CACHE
+        return HTTP_INVENTORY_READ_CACHE.load(block.runtime.runtime_dir, now=block.now_factory())
 
     def handle_warehouse_detail_request(self, warehouse_key: str) -> dict[str, Any]:
         candidate = self._http_fbs_inventory_snapshot() if warehouse_key == "ff" else None
@@ -8084,7 +8087,7 @@ class RegistryUploadHttpEntrypoint:
         return WarehouseRecoveryRegistry(
             runtime_dir=self.runtime.runtime_dir,
             db_path=self.runtime.db_path,
-        ).public_status()
+        ).checked_public_status()
 
     @_heavy_http_method
     def handle_warehouse_manual_sync_request(self) -> dict[str, Any]:

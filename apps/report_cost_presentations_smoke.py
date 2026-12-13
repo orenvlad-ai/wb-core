@@ -224,7 +224,7 @@ class ReportCostPresentationTests(unittest.TestCase):
             for invalid_from in (None, DAY):
                 object.__setattr__(exact, 'invalid_from_date', invalid_from)
                 with closing(self.connect()) as conn:
-                    actual = approved_reporting_snapshot(exact, conn, report_read=True)
+                    actual = cached.approved_snapshot_for_report(exact, conn)
                     expected = approved_reporting_snapshot(exact, conn)
                 self.assertEqual(actual.metadata(), expected.metadata())
                 self.assertEqual(actual.resolve(nm_id='1', operation_date=date.fromisoformat(DAY)),

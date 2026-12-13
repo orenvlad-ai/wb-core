@@ -336,15 +336,16 @@ def _run_warehouse_ui_flow(
             not warehouse_sync_post_requests,
             "opening update tab must not start a warehouse mutation",
         )
-        recovery_payload = _protected_json_get(
-            context,
-            normalized_base_url + "/v1/sheet-vitrina-v1/warehouses/recovery",
-            label="Warehouse recovery policy API",
-        )
+        with page.expect_response(lambda response: response.url.split("?", 1)[0].endswith(
+                "/v1/sheet-vitrina-v1/warehouses/recovery") and response.request.method == "GET",
+                timeout=60_000) as recovery_response:
+            page.locator("[data-warehouse-recovery-refresh]").click()
+        _assert(recovery_response.value.status == 200, "Warehouse recovery policy API")
+        recovery_payload = recovery_response.value.json()
         page.wait_for_function(
             """() => {
                 const node = document.querySelector("[data-warehouse-recovery-status]");
-                return node && !["Загрузка…", "Status недоступен"].includes(node.textContent.trim());
+                return node && ["Policy ready", "Требуется внимание", "Нужно проверить заново"].includes(node.textContent.trim());
             }""",
             timeout=60_000,
         )
@@ -416,10 +417,14 @@ def _run_warehouse_ui_flow(
             "[data-warehouse-recovery-operations]"
         ).inner_text().strip()
         _assert(
-            recovery_status_text in {"Policy ready", "Требуется внимание"}
+            recovery_status_text in {"Policy ready", "Требуется внимание", "Нужно проверить заново"}
             and bool(recovery_table_text),
             "recovery lifecycle renders visibly",
         )
+        if recovery_status_text == "Нужно проверить заново":
+            _assert(page.locator("[data-warehouse-recovery-status]").get_attribute("data-tone") == "warning"
+                and "Статус пересчёта изменился" in page.locator("[data-warehouse-recovery-freshness]").inner_text(),
+                "a changed sync status cannot leave a green recovery indication")
         pre_policy_legacy_count = int(
             recovery_orphans.get("pre_policy_legacy_count") or 0
         )

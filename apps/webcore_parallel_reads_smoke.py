@@ -30,16 +30,19 @@ def main():
         weekly = http.DEFAULT_SHEET_WB_FINANCE_REPORT_PATH
         lock = server.request_lock
         serial = lock("POST", journal)
-        for target in [journal, notices, weekly, http.DEFAULT_SHEET_WEB_VITRINA_READ_PATH+"?history_snapshot=1",
+        recovery = http.DEFAULT_WAREHOUSES_RECOVERY_PATH
+        for target in [journal, notices, weekly, recovery, http.DEFAULT_SHEET_WEB_VITRINA_READ_PATH+"?history_snapshot=1",
                        "/v1/business-data-cycle/dispatch", "/unknown"]:
             for method in ["POST", "DELETE", "PUT", "PATCH"]:
                 assert lock(method, target) is serial
         assert lock("GET", "/v1/business-data-cycle/dispatch") is serial
         assert lock("GET", journal+"/detail") is serial
         assert lock("GET", journal+"?page=2") is lock("GET", journal)
+        assert lock("GET", recovery) is lock("GET", recovery + "?view=full")
+        assert lock("GET", recovery + "/other") is serial
         assert lock("GET", weekly) is lock("GET", http.DEFAULT_SHEET_WB_FINANCE_DAILY_PATH)
-        assert len({serial, lock("GET", journal), lock("GET", notices), lock("GET", weekly),
-                    lock("GET", http.DEFAULT_SHEET_WEB_VITRINA_READ_PATH+"?history_snapshot=1")}) == 5
+        assert len({serial, lock("GET", recovery), lock("GET", journal), lock("GET", notices), lock("GET", weekly),
+                    lock("GET", http.DEFAULT_SHEET_WEB_VITRINA_READ_PATH+"?history_snapshot=1")}) == 6
         start, release, duplicated = Event(), Event(), Event()
         values = {"rows": ["проверка"] * 4000}
 
@@ -79,6 +82,24 @@ def main():
                     release.set()
                 assert first.result() == ("gzip", values)
                 assert second.result() == (None, values)
+                assert duplicated.is_set()
+            # Full checksum scans can take a minute on production backups.
+            # Ordinary page loads must still run, and scans must not overlap.
+            start.clear()
+            release.clear()
+            duplicated.clear()
+            entry.handle_warehouse_recovery_status_request = slow_report
+            with patch.object(http, "_web_auth_config", return_value={"configured": True, "enabled": False}), ThreadPoolExecutor(3) as pool:
+                first = pool.submit(query, recovery)
+                try:
+                    assert start.wait(5)
+                    second = pool.submit(query, recovery)
+                    with urlopen(base+"/sheet-vitrina-v1/operations", timeout=3) as response:
+                        assert response.status == 200 and "Журнал операций" in response.read().decode()
+                    assert not duplicated.is_set() and not first.done()
+                finally:
+                    release.set()
+                assert first.result()[1] == second.result()[1] == values
                 assert duplicated.is_set()
             entry.handle_warehouse_detail_request = lambda key: {**values, "warehouse": key}
             with patch.object(http, "_web_auth_config", return_value={"configured": True, "enabled": False}):

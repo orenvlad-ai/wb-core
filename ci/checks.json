@@ -1003,8 +1003,12 @@
       "pip": ["openpyxl==3.1.5"]
     },
     "warehouse_http_read_speed": {
-      "patterns": ["packages/application/fbs_inventory_http_read.py", "packages/application/fbs_accounting_runtime.py", "packages/application/sheet_vitrina_v1_web_vitrina.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "apps/fbs_inventory_http_read_smoke.py", "apps/warehouse_render_speed_smoke.py"],
-      "commands": [["python3", "apps/fbs_inventory_http_read_smoke.py"], ["python3", "apps/warehouse_render_speed_smoke.py"]],
+      "patterns": ["packages/application/fbs_inventory_http_read.py", "packages/application/fbs_accounting_runtime.py", "packages/application/sheet_vitrina_v1_web_vitrina.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "apps/fbs_inventory_http_read_smoke.py", "apps/warehouse_render_speed_smoke.py",
+        "packages/application/ff_warehouse_documents.py", "packages/application/warehouse_functional.py",
+        "packages/application/warehouse_recovery_policy.py", "apps/warehouse_documents_read_speed_smoke.py",
+        "apps/warehouse_update_lazy_recovery_browser_smoke.py"],
+      "commands": [["python3", "apps/fbs_inventory_http_read_smoke.py"], ["python3", "apps/warehouse_render_speed_smoke.py"],
+        ["python3", "apps/warehouse_documents_read_speed_smoke.py"], ["python3", "apps/warehouse_update_lazy_recovery_browser_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "fbs_accounting_sources": {
@@ -1571,11 +1575,16 @@
       "patterns": [
         "packages/application/wb_fbs_observer.py",
         "packages/application/wb_fbs_orders.py",
+        "apps/wb_fbs_orders_read_speed_smoke.py",
         "apps/wb_fbs_shadow.py",
         "apps/wb_fbs_observer*.py",
         "artifacts/registry_upload_http_entrypoint/systemd/wb-core-fbs-shadow-collector.*"
       ],
       "commands": [
+        [
+          "python3",
+          "apps/wb_fbs_orders_read_speed_smoke.py"
+        ],
         [
           "python3",
           "apps/wb_fbs_observer_smoke.py"

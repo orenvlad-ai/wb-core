@@ -96,6 +96,7 @@ from packages.application.wb_supplies import WbSuppliesBlockError
 from packages.application.partner_report import PartnerReportError
 from packages.application.warehouse_stocks import WarehouseOpeningSnapshotError
 from packages.application.warehouse_functional import WarehouseFunctionalError
+from packages.application.warehouse_recovery_policy import RecoveryStatusChanged
 from packages.application.ff_inventory_reconciliation import FfInventoryReconciliationError
 from packages.application.ff_overhead_allocation import FfOverheadAllocationError
 from packages.application.ff_pool_surfaces import (
@@ -5465,6 +5466,9 @@ def _build_handler(
                     return
                 try:
                     payload = entrypoint.handle_warehouse_recovery_status_request()
+                except RecoveryStatusChanged as exc:
+                    _write_json_response(self, HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
                         self,
@@ -7440,6 +7444,9 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         self._reads = {
             "/v1/sheet-vitrina-v1/operations": threading.Lock(),
             DEFAULT_FBO_NOTIFICATIONS_PATH: threading.Lock(),
+            # Manual SHA verification uses a request-local, read-only registry.
+            # Bound it to one scan without making ordinary pages wait for disk I/O.
+            DEFAULT_WAREHOUSES_RECOVERY_PATH: threading.Lock(),
             DEFAULT_SHEET_WB_FINANCE_REPORT_PATH: finance,
             DEFAULT_SHEET_WB_FINANCE_DAILY_PATH: finance,
             DEFAULT_PARTNER_REPORT_OPTIONS_PATH: finance,

@@ -172,6 +172,23 @@ class HttpReadTests(unittest.TestCase):
              patch.object(accounting, 'load_detached', side_effect=AssertionError('escaped pinned window')):
             self.assertIsNone(cache.load_allocation_inputs(self.root, now=self.now))
 
+    def test_http_uses_native_cache_only_without_explicit_pin(self):
+        from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock
+        from packages.application.fbs_inventory_http_read import HTTP_INVENTORY_READ_CACHE
+        api = RegistryUploadHttpEntrypoint.__new__(RegistryUploadHttpEntrypoint)
+        block = api.web_vitrina_block = SheetVitrinaV1WebVitrinaBlock.__new__(SheetVitrinaV1WebVitrinaBlock)
+        block.runtime = SimpleNamespace(runtime_dir=self.root)
+        block.now_factory = lambda: self.now
+        block.fbs_inventory_snapshot = None
+        pin = object()
+        with patch.object(HTTP_INVENTORY_READ_CACHE, "load", return_value="cached") as load:
+            self.assertEqual(api._http_fbs_inventory_snapshot(), "cached")
+            block.fbs_inventory_snapshot = pin
+            self.assertIs(api._http_fbs_inventory_snapshot(), pin)
+            api.web_vitrina_block = SimpleNamespace(fbs_inventory_snapshot=pin)
+            self.assertIs(api._http_fbs_inventory_snapshot(), pin)
+            load.assert_called_once_with(self.root, now=self.now)
+
     def test_other_warehouses_do_not_load_fbs_book(self):
         class NoFbs:
             @property

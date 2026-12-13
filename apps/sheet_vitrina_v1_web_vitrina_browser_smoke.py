@@ -2795,7 +2795,7 @@ def _check_table_header_layout(page: object) -> dict[str, object]:
             object_label_hidden: objectLabel ? !!objectLabel.hidden : null,
             title_table_count: Array.from(document.querySelectorAll('h1,h2,h3')).filter((node) => (node.textContent || '').trim() === 'Таблица').length,
             heading_line_order_ok: !!(objectLabel && summary &&
-              ((summary.compareDocumentPosition(objectLabel) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)),
+              ((objectLabel.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)),
             seller_badge_count: header ? header.querySelectorAll('[data-seller-top-session]').length : 0,
             visible_filter_labels: visibleFilterLabels,
             load_status_text: loadStatus ? (loadStatus.getAttribute('data-load-status-text') || '') : '',

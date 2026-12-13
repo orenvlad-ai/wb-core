@@ -225,12 +225,6 @@ class SheetVitrinaV1WebVitrinaBlock:
         from packages.application.fbs_accounting_runtime import load_inventory
         return load_inventory(self.runtime.runtime_dir, now=self.now_factory())
 
-    def fbs_inventory_snapshot_for_http(self):
-        if self._fbs_inventory_snapshot is not None:
-            return self._fbs_inventory_snapshot
-        from packages.application.fbs_inventory_http_read import HTTP_INVENTORY_READ_CACHE
-        return HTTP_INVENTORY_READ_CACHE.load(self.runtime.runtime_dir, now=self.now_factory())
-
     @fbs_inventory_snapshot.setter
     def fbs_inventory_snapshot(self, value):
         self._fbs_inventory_snapshot = value

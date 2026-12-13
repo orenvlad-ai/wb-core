@@ -3643,8 +3643,8 @@ class WbFinanceWeeklyBlock:
             shared = load_report_cost_book(self.runtime_dir)
             self._shared_cost_base = shared
             if shared is not None:
-                from packages.application.vitrina_last_known_cost import approved_reporting_snapshot
-                shared = approved_reporting_snapshot(shared, conn, report_read=True)
+                from packages.application.report_cost_presentations import approved_snapshot_for_report
+                shared = approved_snapshot_for_report(shared, conn)
             self._shared_cost_snapshot = shared
             rows = conn.execute(
                 """SELECT s.week_start,s.week_end,a.metrics_json,a.report_ids_json,a.report_types_json,

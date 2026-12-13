@@ -119,3 +119,36 @@ _presentations = ReportCostPresentations()
 
 def load_report_cost_presentations(conn, *, bundle_version):
     return _presentations.load(conn, bundle_version=bundle_version)
+
+
+def approved_snapshot_for_report(exact, conn):
+    """HTTP equivalent of approved_reporting_snapshot, with cached raw inputs only.
+
+    The formula owner retains the approval predicate and overlay semantics.
+    Its code and the history worker's pinned formula epoch stay unchanged.
+    """
+    from packages.application.vitrina_last_known_cost import (
+        ApprovedEstimateCostSnapshot, COST, _approved_cost_cell,
+    )
+    if exact is None:
+        return None
+    check_deadline()
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'registry_upload_current_state', 'sheet_vitrina_v1_ready_snapshots'} <= tables:
+        return exact
+    state = conn.execute('SELECT bundle_version FROM registry_upload_current_state WHERE slot=1').fetchone()
+    if state is None or not exact._days:
+        return exact
+    cells = load_report_cost_presentations(conn, bundle_version=state[0])
+    approved = {}
+    for key, by_date in cells.items():
+        check_deadline()
+        if not key.startswith('SKU:') or not key.endswith('|' + COST):
+            continue
+        nm = key[4:].split('|')[0]
+        for day, cell in by_date.items():
+            check_deadline()
+            if _approved_cost_cell(exact._days, nm=nm, day=day, cell=cell,
+                                   invalid_from=getattr(exact, 'invalid_from_date', None)):
+                approved.setdefault(nm, {})[day] = cell
+    return ApprovedEstimateCostSnapshot(exact, approved) if approved else exact
