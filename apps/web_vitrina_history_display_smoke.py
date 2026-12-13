@@ -143,7 +143,10 @@ def main():
                 cell = page.locator('[data-table-body] td[data-row-id="' + row["row_id"] + '"][data-col-id="date:2026-04-20"]')
                 assert cell.inner_text() == expected, (row["row_id"], cell.inner_text(), expected)
             assert page.locator("[data-table-summary-updated-at]").get_attribute("data-table-summary-updated-at") == saved.isoformat()
-            assert "21:20" in page.locator("[data-table-summary-line]").inner_text()
+            stamp = page.locator("[data-table-summary-updated]")
+            assert stamp.inner_text() == "19.04.2026"
+            assert stamp.get_attribute("title") == "Снимок сохранён: 19.04.2026, 21:20"
+            assert stamp.get_attribute("aria-label") == stamp.get_attribute("title")
             def assert_badge_visible():
                 geometry = page.locator("[data-table-summary-updated]").evaluate("""node => {
                     const r=node.getBoundingClientRect(), range=document.createRange();
@@ -165,11 +168,28 @@ def main():
                 assert all(geometry["textLeft"] >= clip["left"] and geometry["textRight"] <= clip["right"]
                            for clip in geometry["clips"]), geometry
 
-            for width in (1280, 1600, 1440, 960):
+            for width in (1280, 1600, 1440, 960, 760, 390, 325, 320):
                 page.set_viewport_size({"width": width, "height": 720})
                 for font in ("", "Arial, sans-serif", "monospace"):
                     page.locator(".table-heading-row").evaluate("(node,font) => node.style.fontFamily=font", font)
                     assert_badge_visible()
+                    if not font:
+                        badge = page.locator("[data-table-summary-line]").bounding_box()
+                        picker = page.locator("[data-history-toggle]").bounding_box()
+                        assert badge["x"] + badge["width"] < picker["x"], (width, badge, picker)
+                        assert page.locator("[data-history-label]").evaluate(
+                            "el => el.scrollWidth <= el.clientWidth"
+                        ), (width, "calendar range clipped", picker)
+                        assert abs((badge["y"] + badge["height"]/2) - (picker["y"] + picker["height"]/2)) <= 2
+                    if width >= 760:
+                        controls = [page.locator(selector).bounding_box() for selector in (
+                            "[data-table-object-label]", "[data-table-summary-line]", "[data-history-toggle]",
+                            "[data-filters-toggle]", "[data-metrics-settings-open]",
+                        )]
+                        centers = [box["y"] + box["height"] / 2 for box in controls]
+                        assert max(centers) - min(centers) <= 2, (width, font, controls)
+                        assert all(a["x"] + a["width"] < b["x"] for a, b in zip(controls, controls[1:])), controls
+                        assert controls[2]["x"] - controls[1]["x"] - controls[1]["width"] <= 14, controls
             page.set_viewport_size({"width": 1280, "height": 720})
             page.locator(".table-heading-row").evaluate("node => node.style.fontFamily=''")
             assert page.locator('[data-table-head] th[data-col-id="section"]').count() == 0

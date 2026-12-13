@@ -3626,8 +3626,26 @@ class WbFinanceWeeklyBlock:
         }
 
     def build_payload(self) -> dict[str, Any]:
-        self.ensure_schema()
-        with self._connect() as conn:
+        from packages.application.report_read_sources import report_connection, load_report_cost_book
+
+        if self.shared_cost_is_candidate:
+            self.ensure_schema()  # Preserve candidate read-only admission.
+        with report_connection(
+            self.store_registry,
+            required_tables={"wb_finance_weekly_sync", "wb_finance_weekly_aggregates",
+                             "wb_finance_weekly_cost_coverage", "wb_finance_weekly_reconciliation",
+                             "wb_finance_weekly_spp"},
+            required_columns={"wb_finance_weekly_cost_coverage":
+                              {"quality_json", "cost_state_hash", "coverage_json"}},
+            bootstrap=self.ensure_schema,
+            operation="wb_finance_weekly_report_read",
+        ) as conn:
+            shared = load_report_cost_book(self.runtime_dir)
+            self._shared_cost_base = shared
+            if shared is not None:
+                from packages.application.report_cost_presentations import approved_snapshot_for_report
+                shared = approved_snapshot_for_report(shared, conn)
+            self._shared_cost_snapshot = shared
             rows = conn.execute(
                 """SELECT s.week_start,s.week_end,a.metrics_json,a.report_ids_json,a.report_types_json,
                 a.unknown_reasons_json,a.classifier_version,s.status,s.first_loaded_at,s.last_synced_at,
@@ -3696,7 +3714,7 @@ class WbFinanceWeeklyBlock:
         return {
             "status": "ok",
             "contract_version": "wb_finance_weekly_v1",
-            "shared_cost": self.shared_cost_snapshot.metadata() if self.shared_cost_snapshot is not None else None,
+            "shared_cost": shared.metadata() if shared is not None else None,
             "weeks": weeks,
             "week_count": len(weeks),
             "classifier_version": CLASSIFIER_VERSION,

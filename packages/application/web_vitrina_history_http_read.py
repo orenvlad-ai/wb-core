@@ -7,8 +7,7 @@ import json
 
 from packages.business_time import current_business_date_iso
 from packages.application.web_vitrina_compact_table import CELL_DEFAULTS, CELL_FIELDS
-from packages.application.web_vitrina_history_compiler import digest
-from packages.application.web_vitrina_history_store import HistoryUnavailable, _read, _json
+from packages.application.web_vitrina_history_store import HistoryUnavailable, _json
 from packages.application.web_vitrina_view_model import _FORMATTER_LIBRARY
 from packages.application.web_vitrina_page_composition import (
     WEB_VITRINA_PAGE_STATE_NAMESPACE, _build_metric_options, _count_metric_rows,
@@ -37,9 +36,7 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         edition_id=edition_id, offset=offset, limit=limit, group_id=group_id,
         deadline_monotonic=deadline, business_today=today)
     edition = store.edition(page["edition_id"])
-    catalog = _read(store.root / "catalogs" / (edition["catalog"] + ".json"))
-    if digest(catalog) != edition["catalog"]:
-        raise HistoryUnavailable("history_catalog_corrupt")
+    catalog = store.read_catalog(edition["catalog"])
     if any(key not in catalog for key in ("presentation", "date_column_template", "row_order_cell_template")):
         raise HistoryUnavailable("history_presentation_unavailable")
     # Keep the selected columns and their membership intact. Only rating rows

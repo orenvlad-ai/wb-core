@@ -115,7 +115,10 @@ def _browser_flow(base: str, full: dict[tuple[str, str], dict]) -> None:
         for start, end in PERIODS:
             page.goto(_url(base, start, end, pilot=True), wait_until="domcontentloaded")
             page.wait_for_function("!document.querySelector('[data-snapshot-pilot-toolbar]').hidden", timeout=20000)
-            assert "снимок сохранён:" in page.locator("[data-table-summary-line]").inner_text().lower()
+            stamp = page.locator("[data-table-summary-updated]")
+            assert stamp.inner_text() == stamp.evaluate("el => new Date(el.dateTime).toLocaleDateString('ru-RU')")
+            assert stamp.get_attribute("title").startswith("Снимок сохранён: " + stamp.inner_text())
+            assert stamp.get_attribute("aria-label") == stamp.get_attribute("title")
             assert page.locator("[data-table-summary-updated-at]").get_attribute(
                 "data-table-summary-updated-at"
             )

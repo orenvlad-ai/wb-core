@@ -53,6 +53,10 @@ class RecoveryPolicyError(RuntimeError):
     """Fail-closed policy or lifecycle violation."""
 
 
+class RecoveryStatusChanged(RecoveryPolicyError):
+    """Registry metadata changed during an operator's full integrity check."""
+
+
 class RecoveryTier(str, Enum):
     T0 = "T0"
     T1 = "T1"
@@ -3363,6 +3367,37 @@ class WarehouseRecoveryRegistry:
             "lock_path": str(lock_path),
             "lock_exists": True,
         }
+
+    def _status_revision(self) -> bytes:
+        """Read a short, consistent snapshot of status inputs, excluding undo bodies."""
+        digest = hashlib.sha256()
+        if not self.db_path.is_file():
+            return digest.digest()
+        with _connect_readonly(self.db_path) as conn:
+            conn.execute("BEGIN")
+            for suffix in ("operations", "artifacts", "capacity_reservations", "supersessions", "undo_rows"):
+                table = "sheet_vitrina_v1_recovery_" + suffix
+                if not _table_exists(conn, table):
+                    continue
+                digest.update(table.encode())
+                # The scanner uses undo rows only to find IDs without an owner.
+                # Never load the historical before/after images here.
+                query = (
+                    f"SELECT DISTINCT operation_id FROM {_quoted(table)} ORDER BY operation_id"
+                    if suffix == "undo_rows"
+                    else f"SELECT * FROM {_quoted(table)} ORDER BY 1"
+                )
+                for row in conn.execute(query):
+                    digest.update(json.dumps(tuple(row), ensure_ascii=False).encode())
+        return digest.digest()
+
+    def checked_public_status(self) -> dict[str, Any]:
+        """Reject a mixed revision without holding a read transaction during SHA scans."""
+        before = self._status_revision()
+        status = self.public_status()
+        if before != self._status_revision():
+            raise RecoveryStatusChanged("Реестр изменился во время проверки. Повторите проверку.")
+        return status
 
     def public_status(self, *, limit: int = 50) -> dict[str, Any]:
         schema_initialized = False

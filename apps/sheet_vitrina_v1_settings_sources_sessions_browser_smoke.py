@@ -90,7 +90,9 @@ class _SettingsServer(AbstractContextManager):
     def _payload(self, method: str, path: str) -> dict[str, object]:
         now = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         if path == DEFAULT_SOURCES_SESSIONS_PATH:
-            payload = _sources_payload(now)
+            payload = _sources_payload(
+                "2025-01-01T00:00:00Z" if self.calls[(method, path)] == 1 else now
+            )
             if self.seller_health_warning:
                 payload["seller_portal"]["authorization"].update({
                     "health_persistence_status": "probe_history",
@@ -245,6 +247,14 @@ def main() -> None:
             panel = page.locator('[data-settings-group-panel="sources-sessions"]')
             if panel.is_hidden() or page.locator('[data-settings-group-button="sources-sessions"]').get_attribute("aria-selected") != "true":
                 raise AssertionError("#sources-sessions must select the centralized group before localStorage")
+            if any(server.calls.get(route, 0) for route in (
+                ("GET", DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH),
+                ("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH),
+                ("POST", DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH),
+            )):
+                raise AssertionError("Opening settings must not start outside checks")
+            if "Обновить статус" not in panel.locator("#sourcesSessionsMessage").inner_text():
+                raise AssertionError("Settings must explain how to refresh cached statuses")
             if panel.locator("[data-source-card]").count() != 3:
                 raise AssertionError("centralized settings must render three separate source contours")
             public_card = panel.locator('[data-source-card="public"]')

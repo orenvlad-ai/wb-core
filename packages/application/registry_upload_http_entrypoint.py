@@ -1493,13 +1493,16 @@ class RegistryUploadHttpEntrypoint:
         )
 
     def handle_wb_finance_weekly_request(self) -> dict[str, Any]:
-        return self.wb_finance_weekly_block.build_payload()
+        from packages.application.report_read_sources import request_reader
+        return request_reader(self.wb_finance_weekly_block).build_payload()
 
     def handle_wb_finance_daily_request(self) -> dict[str, Any]:
-        return self.wb_finance_daily_block.build_daily_payload()
+        from packages.application.report_read_sources import request_reader
+        return request_reader(self.wb_finance_daily_block).build_daily_payload(report_read=True)
 
     def handle_partner_report_options_request(self) -> dict[str, Any]:
-        return self.partner_report_block.options()
+        from packages.application.report_read_sources import request_reader
+        return request_reader(self.partner_report_block).options()
 
     def handle_partner_report_settings_save_request(
         self, payload: Mapping[str, Any], *, actor: str, operation_id: str | None = None
@@ -1820,15 +1823,22 @@ class RegistryUploadHttpEntrypoint:
             )
         return self.autoanswers_lifecycle
 
-    def _autoanswers_lifecycle_readback(self) -> dict[str, Any]:
+    def _autoanswers_lifecycle_readback(self, *, _status_observation=None) -> dict[str, Any]:
         suspended, master = self._autoanswers_master_suspension(
             require_confirmed=False
         )
         try:
+            controller = self._autoanswers_lifecycle_controller()
+            status_kwargs: dict[str, Any] = {"suspended_by_master": suspended}
+            if _status_observation is not None:
+                from packages.application.wb_autoanswers_lifecycle import AutoanswersLifecycle
+                # Injected/foreign controllers retain their existing status API
+                # and source ownership. Only this native owner's HTTP read may
+                # reuse observations from the identical repository instance.
+                if type(controller) is AutoanswersLifecycle and controller.repository is self.autoanswers_repository:
+                    status_kwargs["_observation"] = _status_observation
             readback = dict(
-                self._autoanswers_lifecycle_controller().status(
-                    suspended_by_master=suspended
-                )
+                controller.status(**status_kwargs)
             )
         except Exception as exc:
             return {
@@ -1860,7 +1870,7 @@ class RegistryUploadHttpEntrypoint:
 
     def handle_sheet_feedbacks_autoanswers_settings_request(self) -> dict[str, Any]:
         settings = self.autoanswers_repository.settings()
-        return {
+        result = {
             "contract_name": "sheet_vitrina_v1_feedback_autoanswers_settings",
             "contract_version": AUTOANSWERS_CONTRACT_VERSION,
             "settings": asdict(settings),
@@ -1870,8 +1880,15 @@ class RegistryUploadHttpEntrypoint:
             "selector_state": settings.mode if settings.master_enabled else "off",
             "runtime": self.autoanswers_repository.operational_status(),
             "reconciliation": self.autoanswers_repository.reconciliation_status(),
-            "lifecycle": self._autoanswers_lifecycle_readback(),
         }
+        from packages.application.wb_autoanswers_lifecycle import AutoanswersStatusObservation
+        result["lifecycle"] = self._autoanswers_lifecycle_readback(
+            _status_observation=AutoanswersStatusObservation(
+                settings=settings, operational=result["runtime"], budget=result["budget"],
+                reconciliation=result["reconciliation"],
+            )
+        )
+        return result
 
     def handle_sheet_feedbacks_autoanswers_settings_update_request(
         self, payload: Mapping[str, Any], *, actor_id: str
@@ -7427,8 +7444,15 @@ class RegistryUploadHttpEntrypoint:
         functional = self.warehouse_functional_block.overview()
         return functional if functional.get("status") == "ready" else self.warehouse_stocks_block.overview()
 
+    def _http_fbs_inventory_snapshot(self):
+        block = self.web_vitrina_block
+        if type(block) is not SheetVitrinaV1WebVitrinaBlock or block._fbs_inventory_snapshot is not None:
+            return getattr(block, "fbs_inventory_snapshot", None)
+        from packages.application.fbs_inventory_http_read import HTTP_INVENTORY_READ_CACHE
+        return HTTP_INVENTORY_READ_CACHE.load(block.runtime.runtime_dir, now=block.now_factory())
+
     def handle_warehouse_detail_request(self, warehouse_key: str) -> dict[str, Any]:
-        candidate = getattr(self.web_vitrina_block, "fbs_inventory_snapshot", None)
+        candidate = self._http_fbs_inventory_snapshot() if warehouse_key == "ff" else None
         if warehouse_key == "ff" and candidate is not None:
             return self.warehouse_functional_block.compact_warehouse_detail(
                 "ff", fbs_inventory_snapshot=candidate,
@@ -7449,7 +7473,7 @@ class RegistryUploadHttpEntrypoint:
         return self.stock_monitor_jobs.request_refresh(payload.get('period_days', 14))
 
     def handle_inventory_planning_request(self) -> dict[str, Any]:
-        candidate = getattr(self.web_vitrina_block, "fbs_inventory_snapshot", None)
+        candidate = self._http_fbs_inventory_snapshot()
         if candidate is not None:
             return self.inventory_planning.current_official_snapshot(fbs_inventory_snapshot=candidate)
         return self.inventory_planning.current_official_snapshot()
@@ -8063,7 +8087,7 @@ class RegistryUploadHttpEntrypoint:
         return WarehouseRecoveryRegistry(
             runtime_dir=self.runtime.runtime_dir,
             db_path=self.runtime.db_path,
-        ).public_status()
+        ).checked_public_status()
 
     @_heavy_http_method
     def handle_warehouse_manual_sync_request(self) -> dict[str, Any]:

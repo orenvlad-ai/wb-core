@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import re
 import socketserver
+import threading
 import sys
 import time
 from typing import Any, Mapping, Sequence
@@ -95,6 +96,7 @@ from packages.application.wb_supplies import WbSuppliesBlockError
 from packages.application.partner_report import PartnerReportError
 from packages.application.warehouse_stocks import WarehouseOpeningSnapshotError
 from packages.application.warehouse_functional import WarehouseFunctionalError
+from packages.application.warehouse_recovery_policy import RecoveryStatusChanged
 from packages.application.ff_inventory_reconciliation import FfInventoryReconciliationError
 from packages.application.ff_overhead_allocation import FfOverheadAllocationError
 from packages.application.ff_pool_surfaces import (
@@ -662,6 +664,7 @@ def build_registry_upload_http_server(
     snapshot_pilot_store: Path | None = None,
     finished_snapshots_default: bool = False,
     history_snapshot_store: Path | None = None,
+    isolate_web_reads: bool = False,
 ) -> HTTPServer:
     runtime_entrypoint = entrypoint or RegistryUploadHttpEntrypoint(runtime_dir=config.runtime_dir)
     handler_cls = _build_handler(
@@ -679,7 +682,8 @@ def build_registry_upload_http_server(
         finished_snapshots_default=finished_snapshots_default,
         history_snapshot_store=history_snapshot_store,
     )
-    return RegistryUploadHttpServer((config.host, config.port), handler_cls)
+    server_type = DashboardHttpServer if isolate_web_reads else RegistryUploadHttpServer
+    return server_type((config.host, config.port), handler_cls)
 
 
 def _sheet_vitrina_control_read_context(entrypoint: RegistryUploadHttpEntrypoint):
@@ -711,6 +715,17 @@ def _build_handler(
         runtime_entrypoint = entrypoint
         _window_v3_service = None
 
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            if isinstance(self.server, DashboardHttpServer):
+                # Select from the fully parsed request, before auth or domain
+                # access. Only the exact reads below may overlap another lane.
+                lock = self.server.request_lock(self.command, self.path)
+                lock.acquire()
+                self._dashboard_lock = lock
+            return True
+
         def handle_one_request(self) -> None:
             self._web_auth_request_active = False
             self.__dict__.pop("_web_request_user", None)
@@ -722,10 +737,15 @@ def _build_handler(
                 self.close_connection = True
                 _write_json_response(self, HTTPStatus.SERVICE_UNAVAILABLE, {"error": exc})
             finally:
-                admission = getattr(self, "_maintenance_admission", None)
-                if admission is not None:
-                    self._maintenance_admission = None
-                    admission.__exit__(None, None, None)
+                try:
+                    admission = getattr(self, "_maintenance_admission", None)
+                    if admission is not None:
+                        self._maintenance_admission = None
+                        admission.__exit__(None, None, None)
+                finally:
+                    lock = self.__dict__.pop("_dashboard_lock", None)
+                    if lock is not None:
+                        lock.release()
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib_parse.urlparse(self.path)
@@ -4914,7 +4934,9 @@ def _build_handler(
 
             if parsed.path == DEFAULT_SHEET_WB_FINANCE_REPORT_PATH:
                 try:
-                    payload = entrypoint.handle_wb_finance_weekly_request()
+                    from packages.application.report_read_sources import isolated_financial_read
+                    with isolated_financial_read(self):
+                        payload = entrypoint.handle_wb_finance_weekly_request()
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
                         self,
@@ -4926,7 +4948,9 @@ def _build_handler(
                 return
             if parsed.path == DEFAULT_SHEET_WB_FINANCE_DAILY_PATH:
                 try:
-                    payload = entrypoint.handle_wb_finance_daily_request()
+                    from packages.application.report_read_sources import isolated_financial_read
+                    with isolated_financial_read(self):
+                        payload = entrypoint.handle_wb_finance_daily_request()
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
                         self, HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -4938,7 +4962,9 @@ def _build_handler(
 
             if parsed.path == DEFAULT_PARTNER_REPORT_OPTIONS_PATH:
                 try:
-                    payload = entrypoint.handle_partner_report_options_request()
+                    from packages.application.report_read_sources import isolated_financial_read
+                    with isolated_financial_read(self):
+                        payload = entrypoint.handle_partner_report_options_request()
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
                         self,
@@ -5440,6 +5466,9 @@ def _build_handler(
                     return
                 try:
                     payload = entrypoint.handle_warehouse_recovery_status_request()
+                except RecoveryStatusChanged as exc:
+                    _write_json_response(self, HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
                         self,
@@ -7184,6 +7213,7 @@ def _handle_web_vitrina_history_snapshot_request(handler, query_string, store):
         return
     from packages.application.web_vitrina_history_store import HistoryStore, HistoryUnavailable
     from packages.application.web_vitrina_history_http_read import read_history_page
+    from packages.application.web_vitrina_history_read_cache import HTTP_HISTORY_READ_CACHE
     try:
         if len(query_string.encode("utf-8")) > 4096:
             raise ValueError("history_invalid_query")
@@ -7197,7 +7227,7 @@ def _handle_web_vitrina_history_snapshot_request(handler, query_string, store):
             raise ValueError("history_invalid_query")
         if query.get("scope") in {"sku", "group"} and not query.get("edition_id"):
             raise ValueError("history_edition_required")
-        payload = read_history_page(HistoryStore(store), date_from=query.get("date_from", ""),
+        payload = read_history_page(HistoryStore(store, read_cache=HTTP_HISTORY_READ_CACHE), date_from=query.get("date_from", ""),
             date_to=query.get("date_to", ""), scope=query.get("scope", "summary"),
             edition_id=query.get("edition_id"), offset=int(query.get("offset", "0")),
             limit=int(query.get("limit", "64")), group_id=query.get("group_id") or None)
@@ -7392,6 +7422,66 @@ class RegistryUploadHttpServer(HTTPServer):
                 self.RequestHandlerClass._window_v3_service = None
         finally:
             super().server_close()
+
+
+class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer):
+    """Bounded overlap of independent WebCore reads on the main listener.
+
+    Mutations, maintenance, jobs, startup/legacy and unknown paths keep one
+    serial lane. No second listener, worker process or duplicate wakeup.
+    ThreadingMixIn joins all accepted handlers before closing shared services.
+    """
+    request_queue_size = 64
+    max_connections = 16
+    daemon_threads = False
+    block_on_close = True
+
+    def __init__(self, *args, **kwargs):
+        self._available = threading.BoundedSemaphore(self.max_connections)
+        self._serial = threading.Lock()
+        self._history = threading.Lock()
+        finance = threading.Lock()
+        self._reads = {
+            "/v1/sheet-vitrina-v1/operations": threading.Lock(),
+            DEFAULT_FBO_NOTIFICATIONS_PATH: threading.Lock(),
+            # Manual SHA verification uses a request-local, read-only registry.
+            # Bound it to one scan without making ordinary pages wait for disk I/O.
+            DEFAULT_WAREHOUSES_RECOVERY_PATH: threading.Lock(),
+            DEFAULT_SHEET_WB_FINANCE_REPORT_PATH: finance,
+            DEFAULT_SHEET_WB_FINANCE_DAILY_PATH: finance,
+            DEFAULT_PARTNER_REPORT_OPTIONS_PATH: finance,
+        }
+        super().__init__(*args, **kwargs)
+
+    def request_lock(self, method, target):
+        if method != "GET":
+            return self._serial
+        parsed = urllib_parse.urlparse(target)
+        if parsed.path == DEFAULT_SHEET_WEB_VITRINA_READ_PATH and "history_snapshot" in urllib_parse.parse_qs(
+            parsed.query, keep_blank_values=True
+        ):
+            return self._history
+        return self._reads.get(parsed.path, self._serial)
+
+    def process_request(self, request, client_address):
+        self._available.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._available.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._available.release()
+
+    def server_close(self):
+        # Drain before RegistryUploadHttpServer closes window and wakeup
+        # services (ThreadingMixIn normally joins after super().server_close).
+        self._threads.join()
+        super().server_close()
 
 
 def _bind_policy_request_identity(handler,body):
@@ -9054,6 +9144,23 @@ def _write_json_response(
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
     handler.send_response(status.value)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
+    # Compress large data reads only. Do not change mutations, downloads,
+    # auth/session replies, signed receipts or custom transport writers.
+    if (len(body) >= 16 * 1024 and status == HTTPStatus.OK
+            and getattr(handler, "command", None) == "GET"
+            and not any(k.lower() in {"content-encoding", "vary", "content-length"} for k in (extra_headers or {}))
+            and urllib_parse.urlparse(handler.path).path in {
+                DEFAULT_SHEET_FEEDBACKS_LOCAL_PATH, DEFAULT_WB_SUPPLIES_PATH,
+                DEFAULT_WB_REGIONAL_STATUS_PATH, DEFAULT_SHEET_WB_FINANCE_REPORT_PATH,
+                DEFAULT_SHEET_WB_FINANCE_DAILY_PATH, DEFAULT_SHEET_PLAN_REPORT_PATH,
+                DEFAULT_PARTNER_REPORT_OPTIONS_PATH, DEFAULT_INVENTORY_PLANNING_PATH,
+                DEFAULT_WAREHOUSES_PATH, "/v1/sheet-vitrina-v1/operations",
+                *(DEFAULT_WAREHOUSES_PREFIX + suffix for suffix in ("production", "china_to_ff", "ff", "ff_to_wb", "wb", "wb_acceptance_discrepancy")),
+            }):
+        handler.send_header("Vary", "Accept-Encoding")
+        if _web_vitrina_client_accepts_gzip(handler.headers.get("Accept-Encoding", "")):
+            body = gzip.compress(body, compresslevel=3, mtime=0)
+            handler.send_header("Content-Encoding", "gzip")
     if status == HTTPStatus.SERVICE_UNAVAILABLE and isinstance(payload, Mapping):
         if str(payload.get("code") or "") == "sqlite_write_busy":
             handler.send_header("Retry-After", "2")
@@ -9286,6 +9393,11 @@ def _inject_business_data_write_barrier_ui(
   let controller = null;
   let alive = true;
   const ancestorListeners = [];
+  let frameSuspended = false;
+  let frameNeedsConfirmation = false;
+  let frameGeneration = 0;
+  const frameObservers = [];
+  const frameOwners = [];
   // Visual ownership is independent of local write protection. A same-origin
   // injected ancestor must prove it is actually displaying its connected bar.
   const showing = () => alive && blocked && banner.isConnected && !banner.hidden
@@ -9367,7 +9479,8 @@ def _inject_business_data_write_barrier_ui(
     if (!status || sequence < lastCommittedSequence) return false;
     lastCommittedSequence = sequence;
     confirmedStatus = status;
-    blocked = status.active;
+    frameNeedsConfirmation = frameSuspended;
+    blocked = status.active || frameNeedsConfirmation;
     if (blocked) {{
       banner.dataset.tone = status.tone;
       banner.textContent = status.message || (
@@ -9386,6 +9499,8 @@ def _inject_business_data_write_barrier_ui(
 
   const schedule = (delayMs) => {{
     if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+    if (!alive || frameSuspended) return;
     const delay = document.hidden ? hiddenPollIntervalMs : delayMs;
     timer = window.setTimeout(() => {{
       timer = null;
@@ -9394,13 +9509,15 @@ def _inject_business_data_write_barrier_ui(
   }};
 
   const refresh = async () => {{
-    if (inFlight) return false;
+    updateFrameVisibility();
+    if (!alive || frameSuspended || inFlight) return false;
     if (document.hidden) {{
       schedule(hiddenPollIntervalMs);
       return false;
     }}
     inFlight = true;
     const sequence = ++requestSequence;
+    const generation = frameGeneration;
     const requestController = new AbortController();
     controller = requestController;
     const timeout = window.setTimeout(
@@ -9418,7 +9535,7 @@ def _inject_business_data_write_barrier_ui(
       if (!response.ok) throw new Error("maintenance status unavailable");
       const status = normalize(await response.json());
       if (!status) throw new Error("invalid maintenance status response");
-      committed = commit(status, sequence);
+      if (generation === frameGeneration && !frameSuspended && alive) committed = commit(status, sequence);
       if (committed) consecutiveFailures = 0;
     }} catch (_) {{
       consecutiveFailures = Math.min(consecutiveFailures + 1, 3);
@@ -9429,9 +9546,73 @@ def _inject_business_data_write_barrier_ui(
       const retryDelay = committed
         ? pollIntervalMs
         : Math.min(maxBackoffMs, pollIntervalMs * (2 ** consecutiveFailures));
-      schedule(retryDelay);
+      schedule(generation !== frameGeneration && frameNeedsConfirmation ? 0 : retryDelay);
     }}
     return committed;
+  }};
+
+  // CSS-hidden embedded pages do not get visibilitychange. Only suspend
+  // when a same-origin embedding chain proves it is hidden; inaccessible
+  // parents retain the ordinary polling and server-authoritative guards.
+  const hiddenEmbedding = () => {{
+    let child = window;
+    while (child !== child.parent) {{
+      try {{
+        const frame = child.frameElement;
+        if (!frame) return false;
+        const owner = child.parent;
+        const style = owner.getComputedStyle(frame);
+        if (!frame.getClientRects().length || ["hidden", "collapse"].includes(style.visibility)) return true;
+        child = owner;
+      }} catch (_) {{ return false; }}
+    }}
+    return false;
+  }};
+  const updateFrameVisibility = () => {{
+    const hidden = hiddenEmbedding();
+    if (hidden === frameSuspended) return;
+    frameSuspended = hidden;
+    frameGeneration += 1;
+    // A formerly inactive status is stale after suspension. Errors and old
+    // in-flight replies cannot reopen writes on the newly visible frame.
+    frameNeedsConfirmation = true;
+    blocked = true;
+    banner.dataset.tone = "warning";
+    banner.textContent = confirmedStatus && confirmedStatus.active
+      ? confirmedStatus.message : "Проверяем состояние защиты. Изменения временно заблокированы.";
+    syncControls();
+    syncVisual();
+    if (timer !== null) {{ window.clearTimeout(timer); timer = null; }}
+    if (controller !== null) controller.abort();
+    if (!hidden && alive) schedule(0);
+  }};
+  const disconnectFrameVisibility = () => {{
+    frameObservers.forEach((observer) => observer.disconnect());
+    frameObservers.length = 0;
+    frameOwners.forEach((owner) => owner.removeEventListener("resize", updateFrameVisibility));
+    frameOwners.length = 0;
+  }};
+  const connectFrameVisibility = () => {{
+    disconnectFrameVisibility();
+    let child = window;
+    while (child !== child.parent) {{
+      try {{
+        const frame = child.frameElement;
+        if (!frame) break;
+        const owner = child.parent;
+        const mutation = new MutationObserver(updateFrameVisibility);
+        for (let node = frame; node; node = node.parentElement) {{
+          mutation.observe(node, {{attributes: true, attributeFilter: ["hidden", "class", "style"]}});
+        }}
+        const resize = new ResizeObserver(updateFrameVisibility);
+        resize.observe(frame);
+        frameObservers.push(mutation, resize);
+        owner.addEventListener("resize", updateFrameVisibility);
+        frameOwners.push(owner);
+        child = owner;
+      }} catch (_) {{ break; }}
+    }}
+    updateFrameVisibility();
   }};
 
   const blockInteraction = (event) => {{
@@ -9477,6 +9658,7 @@ def _inject_business_data_write_barrier_ui(
     ancestorListeners.forEach((owner) => owner.removeEventListener("wb-core-maintenance-visual", syncVisual));
     ancestorListeners.length = 0;
     bannerResize.disconnect();
+    disconnectFrameVisibility();
     if (timer !== null) window.clearTimeout(timer);
     if (controller !== null) controller.abort();
     observer.disconnect();
@@ -9485,6 +9667,7 @@ def _inject_business_data_write_barrier_ui(
     if (!event.persisted) return;
     alive = true;
     connectAncestors();
+    connectFrameVisibility();
     bannerResize.observe(banner);
     observer.observe(document.body, {{childList: true, subtree: true}});
     syncVisual();
@@ -9504,11 +9687,14 @@ def _inject_business_data_write_barrier_ui(
         inFlight,
         requestSequence,
         lastCommittedSequence,
-        consecutiveFailures
+        consecutiveFailures,
+        frameSuspended,
+        frameNeedsConfirmation
       }})
     }};
   }}
 
+  connectFrameVisibility();
   refresh();
 }})();
 </script>

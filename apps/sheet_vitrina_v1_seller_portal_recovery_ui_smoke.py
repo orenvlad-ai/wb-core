@@ -39,7 +39,7 @@ def main() -> None:
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 page.goto(fixture.base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH, wait_until="domcontentloaded")
-                page.locator("[data-activity-block] > summary").click()
+                page.goto(page.url.split("?")[0] + "?tab=vitrina&diagnostics=1", wait_until="domcontentloaded")
                 payload = page.evaluate(
                     """() => ({
                       top: document.querySelectorAll('[data-seller-top-session]').length,
@@ -65,7 +65,7 @@ def _legacy_recovery_ui_smoke() -> None:
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 page.goto(fixture.base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH, wait_until="domcontentloaded")
-                page.locator("[data-activity-block] > summary").click()
+                page.goto(page.url.split("?")[0] + "?tab=vitrina&diagnostics=1", wait_until="domcontentloaded")
                 page.wait_for_selector("[data-session-install]", timeout=10000)
                 controls_payload = page.evaluate(
                     """() => ({

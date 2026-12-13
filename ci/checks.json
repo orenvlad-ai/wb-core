@@ -310,7 +310,7 @@
     },
     "fbo_notifications_ui": {
       "patterns": ["packages/adapters/templates/sheet_vitrina_v1_fbo_notifications.js", "packages/adapters/templates/sheet_vitrina_v1_fbo_notification_target.js", "packages/adapters/templates/sheet_vitrina_v1_operator.html", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/adapters/registry_upload_http_entrypoint.py"],
-      "commands": [["python3", "apps/fbo_notifications_ui_http_smoke.py"], ["python3", "apps/fbo_notifications_domain_integration_smoke.py"]],
+      "commands": [["python3", "apps/fbo_notifications_ui_http_smoke.py"], ["python3", "apps/fbo_notifications_domain_integration_smoke.py"], ["python3", "apps/webcore_parallel_reads_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "fbo_supply_lifecycle": {
@@ -976,6 +976,7 @@
         ["python3", "apps/fbs_quantity_publication_smoke.py"],
         ["python3", "apps/fbs_current_snapshot_policy_smoke.py"],
         ["python3", "apps/fbs_fulfillment_official_source_smoke.py"],
+        ["python3", "apps/fbs_fulfillment_order_supply_smoke.py"],
         ["python3", "apps/fbs_accounting_runtime_smoke.py"],
         ["python3", "apps/wb_fbs_warehouse_registry_smoke.py"],
         ["python3", "apps/web_vitrina_official_fbs_smoke.py"],
@@ -1000,6 +1001,15 @@
         ["python3", "apps/fbs_accounting_apply_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
+    },
+    "warehouse_http_read_speed": {
+      "patterns": ["packages/application/fbs_inventory_http_read.py", "packages/application/fbs_accounting_runtime.py", "packages/application/sheet_vitrina_v1_web_vitrina.py", "packages/application/registry_upload_http_entrypoint.py", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "apps/fbs_inventory_http_read_smoke.py", "apps/warehouse_render_speed_smoke.py",
+        "packages/application/ff_warehouse_documents.py", "packages/application/warehouse_functional.py",
+        "packages/application/warehouse_recovery_policy.py", "apps/warehouse_documents_read_speed_smoke.py",
+        "apps/warehouse_update_lazy_recovery_browser_smoke.py"],
+      "commands": [["python3", "apps/fbs_inventory_http_read_smoke.py"], ["python3", "apps/warehouse_render_speed_smoke.py"],
+        ["python3", "apps/warehouse_documents_read_speed_smoke.py"], ["python3", "apps/warehouse_update_lazy_recovery_browser_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "fbs_accounting_sources": {
       "patterns": [
@@ -1565,11 +1575,16 @@
       "patterns": [
         "packages/application/wb_fbs_observer.py",
         "packages/application/wb_fbs_orders.py",
+        "apps/wb_fbs_orders_read_speed_smoke.py",
         "apps/wb_fbs_shadow.py",
         "apps/wb_fbs_observer*.py",
         "artifacts/registry_upload_http_entrypoint/systemd/wb-core-fbs-shadow-collector.*"
       ],
       "commands": [
+        [
+          "python3",
+          "apps/wb_fbs_orders_read_speed_smoke.py"
+        ],
         [
           "python3",
           "apps/wb_fbs_observer_smoke.py"
@@ -1637,6 +1652,8 @@
       ],
       "commands": [
         ["python3", "apps/wb_autoanswers_store_rollback_smoke.py"],
+        ["python3", "apps/wb_autoanswers_list_performance_smoke.py"],
+        ["python3", "apps/wb_autoanswers_settings_read_smoke.py"],
         ["python3", "apps/sheet_vitrina_v1_feedbacks_complaints_smoke.py"],
         ["python3", "-m", "apps.wb_autoanswers_publication_test"]
       ],
@@ -1646,6 +1663,7 @@
       "patterns": [
         "apps/*finance*.py",
         "packages/**/*finance*.py",
+        "packages/application/report_read_sources.py",
         "packages/**/*cost*.py"
       ],
       "exclude_patterns": [
@@ -1654,7 +1672,9 @@
         "packages/**/finance_liquidity/**"
       ],
       "commands": [
-        ["python3", "apps/wb_finance_weekly_smoke.py"]
+        ["python3", "apps/wb_finance_weekly_smoke.py"],
+        ["python3", "apps/report_read_sources_smoke.py"],
+        ["python3", "apps/report_cost_presentations_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5", "xlrd==2.0.1"]
     },
@@ -1804,7 +1824,10 @@
       "commands": [
         ["python3", "apps/sheet_vitrina_v1_web_vitrina_contract_smoke.py"],
         ["python3", "apps/web_vitrina_snapshot_pilot_smoke.py"],
-        ["python3", "apps/web_vitrina_finished_snapshot_smoke.py"]
+        ["python3", "apps/web_vitrina_finished_snapshot_smoke.py"],
+        ["python3", "apps/web_vitrina_history_read_cache_smoke.py"],
+        ["python3", "apps/web_vitrina_group_blocks_browser_smoke.py"],
+        ["python3", "apps/web_vitrina_history_diagnostics_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
@@ -2253,6 +2276,7 @@
           "python3",
           "apps/operator_feedback_operations_smoke.py"
         ],
+        ["python3", "apps/operator_journal_performance_smoke.py"],
         [
           "python3",
           "apps/operator_complaint_capacity_smoke.py"

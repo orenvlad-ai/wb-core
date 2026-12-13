@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from types import SimpleNamespace
 
 
@@ -19,6 +20,7 @@ from packages.application.registry_upload_http_entrypoint import (  # noqa: E402
     RegistryUploadHttpEntrypoint,
 )
 from packages.application.warehouse_recovery_policy import (  # noqa: E402
+    RecoveryStatusChanged,
     WarehouseRecoveryRegistry,
 )
 from apps.warehouse_stocks_production_ui_flow import (  # noqa: E402
@@ -121,6 +123,31 @@ def main() -> int:
                 }
             ],
         )
+        # The operator GET must not combine old rollback flags and a newer
+        # artifact scan when a separate writer mutates the registry mid-read.
+        race_path = runtime_dir / "race.sqlite3"
+        with sqlite3.connect(db_path) as source, sqlite3.connect(race_path) as copy:
+            source.backup(copy)
+        writer = WarehouseRecoveryRegistry(runtime_dir=runtime_dir, db_path=race_path, operational_reserve_bytes=0)
+        reader_registry = WarehouseRecoveryRegistry(runtime_dir=runtime_dir, db_path=race_path, operational_reserve_bytes=0)
+        original_scan = WarehouseRecoveryRegistry.scan_orphans
+
+        def scan_after_quarantine(reader):
+            writer.quarantine(failed["operation_id"], "concurrent status change")
+            return original_scan(reader)
+
+        with patch.object(WarehouseRecoveryRegistry, "scan_orphans", scan_after_quarantine):
+            try:
+                reader_registry.checked_public_status()
+            except RecoveryStatusChanged:
+                pass
+            else:
+                raise AssertionError("mixed registry revision returned a status")
+        stable = reader_registry.checked_public_status()
+        assert stable["status"] == "attention_required"
+        assert any(op["lifecycle"] == "quarantined" and not op["rollback"]["available"]
+                   for op in stable["operations"] if op["operation_id"] == failed["operation_id"])
+
         registry.fail_recoverable(
             failed["operation_id"],
             error="fixture capacity/readback failure",

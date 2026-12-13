@@ -144,8 +144,19 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             )
             operational.commit()
 
-    def _connect_daily_read(self):
-        self._pin_active_cost()
+    def _connect_daily_read(self, *, report_read: bool = False):
+        if report_read and not self.shared_cost_is_candidate:
+            from packages.application.report_read_sources import load_report_cost_book
+            self._shared_cost_snapshot = load_report_cost_book(self.runtime_dir)
+            self._shared_cost_base = self._shared_cost_snapshot
+            if self._shared_cost_snapshot is not None:
+                from packages.application.report_cost_presentations import approved_snapshot_for_report
+                from packages.application.report_read_sources import connect_report_operational
+                with closing(connect_report_operational(self.store_registry,
+                        operation="finance_approved_cost_estimates")) as estimates:
+                    self._shared_cost_snapshot = approved_snapshot_for_report(self._shared_cost_snapshot, estimates)
+        else:
+            self._pin_active_cost()
         manifest = self.store_registry.load()
         conn = self.store_registry.connect(
             "operational", mode="ro", operation="wb_finance_daily_projection_read",
@@ -611,10 +622,11 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         return {'status': 'failed' if failed else 'ok', 'repaired': repaired,
                 'days': payload['days'], 'generated_at': payload['generated_at']}
 
-    def build_daily_payload(self) -> dict[str, Any]:
+    def build_daily_payload(self, *, report_read: bool = False) -> dict[str, Any]:
         """Light read-only payload; never fetch or recalculate on HTTP GET."""
 
-        with closing(self._connect_daily_read()) as reader:
+        with closing(self._connect_daily_read(report_read=True) if report_read
+                     else self._connect_daily_read()) as reader:
             reader.execute("BEGIN")
             pointer_table = self._raw_pointer_table(reader)
             first_displayed = closed_daily_dates(self.now_factory())[0].isoformat()

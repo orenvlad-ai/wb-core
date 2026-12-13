@@ -30,6 +30,34 @@ class OverheadViewTests(unittest.TestCase):
         with patch.object(display, "load", return_value=(self.book,"version")):
             return display.OverheadAccountingView(Path('/not-written'),Path('/not-read'),now=self.now)
 
+    def test_bounded_http_allocation_inputs_preserve_posted_validation(self):
+        from packages.application.fbs_inventory_http_read import _posted_allocation_inputs
+        initial = deepcopy(self.book)
+        with patch('packages.application.fbs_inventory_http_read.deepcopy', side_effect=AssertionError('copied over budget')):
+            self.assertIsNone(_posted_allocation_inputs(self.book, 1))
+        for variant in ('valid', 'pending', 'duplicate', 'fingerprint', 'money', 'scope', 'pool', 'incomplete', 'publication_error', 'absorbed'):
+            self.book = deepcopy(initial)
+            period = self.book['state']['periods'][self.day]
+            allocation = period['document_valuation']['allocations'][0]
+            if variant == 'pending': period['applied_documents'].pop('fee1')
+            if variant == 'duplicate': period['document_valuation']['allocations'].append(deepcopy(allocation))
+            if variant == 'fingerprint': allocation['document_fingerprint'] = 'wrong'
+            if variant == 'money': allocation['total_kopecks'] = 1
+            if variant == 'scope': allocation['amounts_kopecks'] = {'B:FBS:1': 100000}
+            if variant == 'pool': allocation['pool_amounts_kopecks'] = {'FBS': 1}
+            if variant == 'incomplete': period['quality'] = 'incomplete'
+            if variant == 'publication_error': self.book['publication_error'] = {'reason': 'test'}
+            if variant == 'absorbed': self.book['state']['baseline']['absorbed_documents']['fee1'] = 'test'
+            before = deepcopy(self.book)
+            projected = _posted_allocation_inputs(self.book, 4 * 1024 * 1024)
+            self.assertIsNotNone(projected, variant)
+            compact = display.OverheadAccountingView(Path('/not-written'), Path('/not-read'), now=self.now,
+                bound_book=(projected[0], 'version'))
+            for day, document_id in ((self.day, 'fee1'), (self.day, 'unknown'), ('2026-09-07', 'fee1')):
+                self.assertEqual(compact.resolve(self.summary, day=day, document_id=document_id),
+                    self.view().resolve(self.summary, day=day, document_id=document_id), variant)
+            self.assertEqual(self.book, before)
+
     def test_three_actual_expenses_use_applied_new_weights_and_conserve(self):
         before=deepcopy(self.book)
         view=self.view()

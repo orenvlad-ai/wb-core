@@ -324,8 +324,17 @@ class PartnerReportBlock:
             conn.commit()
 
     def options(self) -> dict[str, Any]:
-        self.ensure_schema()
-        with self._connect() as conn:
+        from packages.application.report_read_sources import report_connection
+
+        if self.finance.shared_cost_is_candidate:
+            self.ensure_schema()  # Preserve candidate read-only admission.
+        with report_connection(
+            self.store_registry,
+            required_tables={"partner_report_settings_current", "partner_report_settings_versions",
+                             "wb_finance_weekly_sync"},
+            bootstrap=self.ensure_schema,
+            operation="partner_report_options_read",
+        ) as conn:
             items = self._nomenclature_items(conn)
             settings_rows = conn.execute(
                 """SELECT current.nm_id,versions.settings_version_id,
@@ -3503,10 +3512,10 @@ class PartnerReportBlock:
                 yield conn
             return
 
-        from packages.application.fbs_accounting_runtime import load_shared
+        from packages.application.report_read_sources import load_report_cost_book
 
         shared_started = time.perf_counter()
-        shared = load_shared(self.runtime_dir)
+        shared = load_report_cost_book(self.runtime_dir)
         if phase_timings_ms is not None:
             phase_timings_ms["shared_cost_load"] = self._elapsed_ms(shared_started)
         previous_shared = self.finance._shared_cost_snapshot  # noqa: SLF001

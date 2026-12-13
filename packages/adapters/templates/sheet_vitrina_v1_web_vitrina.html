@@ -1272,6 +1272,7 @@
       }
     }
 
+    .activity-panel[hidden] { display: none !important; }
     .activity-panel {
       margin: 0 0 8px;
       border: 1px solid var(--border);
@@ -5887,7 +5888,26 @@
     }
 
     .table-heading-row, .table-heading-row.is-history { grid-template-columns: minmax(130px, 1fr) auto; }
-    .table-heading-left { flex-direction: column; align-items: flex-start; gap: 5px; }
+    .table-snapshot-summary { margin-inline-end: 4px; font-variant-numeric: tabular-nums; }
+    @media (min-width: 651px) and (max-width: 900px) {
+      .table-heading-row.is-history .table-heading-left,
+      .table-heading-row.is-history .table-heading-right { width: auto; }
+    }
+    @media (max-width: 359px) {
+      .table-snapshot-summary { margin-inline-end: 2px; }
+      .table-summary-line { padding-inline: 3px; }
+      .table-heading-right .table-header-controls { flex: 1 1 150px; max-width: 222px; }
+      .table-header-controls .history-compact-control { padding-inline: 5px; gap: 4px; }
+    }
+    @media (max-height: 720px), (max-width: 480px) and (max-height: 820px) {
+      .is-history .history-popover { padding: 8px; }
+      .is-history .history-day, .is-history .history-day-empty { min-height: 24px; }
+      .is-history .history-preset-list { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+      .is-history .history-popover .history-preset-button { min-height: 30px; padding: 3px 1px; font-size: 11px; }
+      .is-history .history-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .is-history .history-actions .button { flex-basis: auto; }
+      .is-history .history-popover .filters-footer { gap: 3px; margin-top: 5px; }
+    }
     .block-filters-modal { width: min(620px, 100%); box-sizing: border-box; max-height: calc(100dvh - 32px); display: flex; flex-direction: column; min-height: 0; }
     .block-filters-body { overflow-y: auto; min-height: 0; padding: 12px 16px; }
     .block-filters-modal .table-filters-rail-inner { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -5983,12 +6003,12 @@
         <div class="table-header-main">
           <div class="table-heading-row">
             <div class="table-heading-left">
-              <div class="table-snapshot-summary" data-table-snapshot-summary hidden>
-                <p class="table-summary-line" data-table-summary-line hidden></p>
-              </div>
               <span class="table-object-indicator" data-table-object-label hidden>Итого</span>
             </div>
             <div class="table-heading-right" data-table-heading-right>
+              <div class="table-snapshot-summary" data-table-snapshot-summary hidden>
+                <p class="table-summary-line" data-table-summary-line hidden></p>
+              </div>
               <div class="table-header-controls" data-table-header-controls>
                 <div class="toolbar-field toolbar-field-range">
                   <span class="filter-label">Диапазон</span>
@@ -6088,7 +6108,7 @@
 
     <section class="summary-grid" data-summary-grid></section>
 
-    <details class="activity-panel" data-activity-block>
+    <details class="activity-panel" data-activity-block hidden>
       <summary class="activity-summary" data-activity-summary>
         <span class="activity-disclosure" aria-hidden="true"></span>
         <span class="activity-summary-title" role="heading" aria-level="2">Действия и состояния</span>
@@ -6441,10 +6461,12 @@
           <div class="warehouse-head">
             <div>
               <h2 class="warehouse-section-title" id="warehouse-recovery-title">Recovery policy</h2>
-              <p class="warehouse-meta">Единый журнал T0/T1/T2/T3: объём, lifecycle, writer/timer, orphan и rollback.</p>
+              <p class="warehouse-meta">Единый журнал T0/T1/T2/T3: объём, lifecycle, writer/timer, orphan и rollback. Диагностика загружается по кнопке отдельно от статуса пересчёта.</p>
             </div>
-            <span class="warehouse-status" data-tone="neutral" data-warehouse-recovery-status>Загрузка…</span>
+            <span class="warehouse-status" data-tone="neutral" data-warehouse-recovery-status>Не загружено</span>
+            <button class="warehouse-action" type="button" data-warehouse-recovery-refresh>Проверить восстановление</button>
           </div>
+          <p class="warehouse-meta" data-warehouse-recovery-freshness>Диагностика ещё не проверена. Для пересчёта используются отдельные статусы выше.</p>
           <div class="warehouse-summary">
             <div class="warehouse-summary-item"><span class="warehouse-summary-label">Capacity</span><span class="warehouse-summary-value" data-warehouse-recovery-capacity>—</span></div>
             <div class="warehouse-summary-item"><span class="warehouse-summary-label">Retention / 30 дней</span><span class="warehouse-summary-value" data-warehouse-recovery-retention>—</span></div>
@@ -6795,7 +6817,7 @@
     <section class="unified-tab-panel" data-unified-tab-panel="ads" hidden>
       <nav class="kc-subtabs" aria-label="Разделы рекламы">
         <button class="button secondary" type="button" data-ads-section="bids" aria-pressed="true">Рекламные ставки</button>
-        <button class="button secondary" type="button" data-ads-section="keyword-cleaner" aria-pressed="false">Чистка ключей <span data-kc-indicator hidden aria-label="Требуется внимание">●</span></button>
+        <button class="button secondary" type="button" data-ads-section="keyword-cleaner" aria-pressed="false">Чистка ключей</button>
         <button class="button secondary" type="button" data-ads-section="bidder" aria-pressed="false">Bidder</button>
       </nav>
       <!-- BIDDER_PANEL -->
@@ -7553,6 +7575,8 @@
     const warehouseUpdateLogNode = document.querySelector("[data-warehouse-update-log]");
     const warehouseUpdateTechnicalNode = document.querySelector("[data-warehouse-update-technical]");
     const warehouseRecoveryStatusNode = document.querySelector("[data-warehouse-recovery-status]");
+    const warehouseRecoveryRefreshButton = document.querySelector("[data-warehouse-recovery-refresh]");
+    const warehouseRecoveryFreshnessNode = document.querySelector("[data-warehouse-recovery-freshness]");
     const warehouseRecoveryCapacityNode = document.querySelector("[data-warehouse-recovery-capacity]");
     const warehouseRecoveryRetentionNode = document.querySelector("[data-warehouse-recovery-retention]");
     const warehouseRecoveryWriterNode = document.querySelector("[data-warehouse-recovery-writer]");
@@ -8262,6 +8286,17 @@
         updatePollStartedAt: 0,
         updateRequestKey: "",
         updatePollTimer: null,
+        updateStatusPromise: null,
+        updateStatusQuery: "",
+        updateStatusEpoch: 0,
+        updateSourceEpoch: 0,
+        updateSubmitting: false,
+        recoveryPromise: null,
+        recoveryLoaded: false,
+        recoveryFailed: false,
+        recoverySourceRevision: 0,
+        recoveryCheckedRevision: null,
+        recoverySyncKey: "",
         incidentPolicy: null,
         incidentDraft: null,
         incidentOptions: [],
@@ -9092,6 +9127,7 @@
       if (event.target.closest("[data-fbs-order-detail-close]")) fbsOrderDetail.hidden = true;
     });
     if (warehouseUpdateStartButton) warehouseUpdateStartButton.addEventListener("click", startWarehouseCurrentSync);
+    if (warehouseRecoveryRefreshButton) warehouseRecoveryRefreshButton.addEventListener("click", loadWarehouseRecoveryStatus);
     if (warehouseDocumentsNode) {
       warehouseDocumentsNode.addEventListener("click", function(event) {
         const more = event.target.closest("[data-warehouse-documents-more]");
@@ -9142,6 +9178,9 @@
       readWarehouseDocumentFilters();
       clearWarehouseDocumentPageCache(state.warehouses.activeKey);
       loadWarehouseDocuments(state.warehouses.activeKey, 1);
+    });
+    [warehouseBalancesNode, warehouseUnmatchedNode].forEach(function(node) {
+      if (node) node.addEventListener("toggle", revealWarehouseInlineEvidence, true);
     });
     if (warehouseBalancesNode) {
       warehouseBalancesNode.addEventListener("toggle", function(event) {
@@ -10382,6 +10421,8 @@
       if (activeTab === DEFAULT_UNIFIED_TAB) {
         ensureVitrinaRuntimeActive(wasVitrinaActive);
       } else if (wasVitrinaActive) {
+        activityPanelNode.open = false;
+        activityPanelNode.hidden = true;
         pauseBusinessProjectionMonitoring();
         if (state.windowV3.viewportController) state.windowV3.viewportController.abort();
         state.windowV3.visibleKey = "";
@@ -10495,7 +10536,6 @@
       if (wbIncidentPolicyCard) wbIncidentPolicyCard.hidden = key !== "wb";
       if (updateSelected) {
         loadWarehouseCurrentSyncStatus();
-        loadWarehouseRecoveryStatus();
         return key;
       }
       stopWarehouseCurrentSyncPolling();
@@ -10531,7 +10571,8 @@
         const response = await fetch(basePath + "/" + encodeURIComponent(key), {headers: headers});
         if (response.status === 304 && cached.payload) {
           if (sequence === state.warehouses.requestSequence && key === state.warehouses.activeKey) {
-            renderWarehousePayload(cached.payload);
+            // Background revalidation already rendered this exact payload.
+            if (!background) renderWarehousePayload(cached.payload);
             if (warehouseDocumentsDrawer && warehouseDocumentsDrawer.open) loadWarehouseDocuments(key, 1);
           }
           return;
@@ -11414,22 +11455,26 @@
       if (warehouseDocumentsNode) warehouseDocumentsNode.innerHTML = body;
     }
 
+    const warehouseNumberFormatter = new Intl.NumberFormat("ru-RU", {maximumFractionDigits: 3});
+    const warehouseMoneyFormatter = new Intl.NumberFormat("ru-RU", {style: "currency", currency: "RUB", maximumFractionDigits: 2});
+    const warehouseDateFormatter = new Intl.DateTimeFormat("ru-RU", {dateStyle: "medium", timeStyle: "medium"});
+
     function warehouseNumber(value) {
       const number = Number(value);
-      return Number.isFinite(number) ? new Intl.NumberFormat("ru-RU", {maximumFractionDigits: 3}).format(number) : "—";
+      return Number.isFinite(number) ? warehouseNumberFormatter.format(number) : "—";
     }
 
     function warehouseMoney(value) {
       if (value === null || value === undefined || value === "") return "—";
       const number = Number(value);
-      return Number.isFinite(number) ? new Intl.NumberFormat("ru-RU", {style: "currency", currency: "RUB", maximumFractionDigits: 2}).format(number) : "—";
+      return Number.isFinite(number) ? warehouseMoneyFormatter.format(number) : "—";
     }
 
     function warehouseDate(value) {
       const raw = String(value || "");
       const parsed = new Date(raw);
       return raw && !Number.isNaN(parsed.getTime())
-        ? new Intl.DateTimeFormat("ru-RU", {dateStyle: "medium", timeStyle: "medium"}).format(parsed)
+        ? warehouseDateFormatter.format(parsed)
         : (raw || "—");
     }
 
@@ -11466,16 +11511,34 @@
       return '<details class="warehouse-source-details"><summary>' + escapeHtml(label || "Показать") + '</summary>' + readable + technical + '</details>';
     }
 
+    function warehouseInlineEvidence(summary, label, rawValue) {
+      const entries = state.warehouses.inlineEvidence || (state.warehouses.inlineEvidence = []);
+      const index = entries.push({summary: summary, label: label, rawValue: rawValue}) - 1;
+      return '<details class="warehouse-source-details" data-warehouse-inline-evidence="' + index + '"><summary>' + escapeHtml(label || "Показать") + '</summary></details>';
+    }
+
+    function revealWarehouseInlineEvidence(event) {
+      const details = event.target;
+      if (!details || !details.matches("[data-warehouse-inline-evidence]") || !details.open || details.getAttribute("data-detail-loaded") === "1") return;
+      const entry = (state.warehouses.inlineEvidence || [])[Number(details.getAttribute("data-warehouse-inline-evidence"))];
+      if (!entry) return;
+      details.setAttribute("data-detail-loaded", "1");
+      const container = document.createElement("div");
+      container.innerHTML = warehouseEvidenceDetails(entry.summary, entry.label, entry.rawValue);
+      details.innerHTML = container.firstElementChild.innerHTML;
+    }
+
     function warehouseLazyBalanceEvidence(line) {
       if (!line || line.provenance_available === false) return "—";
-      if (line.human_evidence) return warehouseEvidenceDetails(line.human_evidence, "Раскрыть основание", line.provenance);
+      if (line.human_evidence) return warehouseInlineEvidence(line.human_evidence, "Раскрыть основание", line.provenance);
       const key = String(line.warehouse_key || "") + ":" + String(line.nm_id || "");
       const cached = state.warehouses.balanceDetails[key];
-      if (cached) return warehouseEvidenceDetails(cached.human_evidence, "Раскрыть основание", cached.provenance);
+      if (cached) return warehouseInlineEvidence(cached.human_evidence, "Раскрыть основание", cached.provenance);
       return '<details class="warehouse-source-details" data-warehouse-balance-evidence="' + escapeHtml(key) + '"><summary>Раскрыть основание</summary><p class="warehouse-empty">Детали загрузятся при раскрытии.</p></details>';
     }
 
     function renderWarehousePayload(payload) {
+      state.warehouses.inlineEvidence = [];
       const warehouse = (payload && payload.warehouse) || {};
       const balances = Array.isArray(payload && payload.balances) ? payload.balances : [];
       const documents = Array.isArray(payload && payload.documents) ? payload.documents : [];
@@ -11573,7 +11636,7 @@
       if (warehouseUnmatchedCard) warehouseUnmatchedCard.hidden = String(warehouse.warehouse_key || "") !== "wb_acceptance_discrepancy";
       if (warehouseUnmatchedNode) {
         warehouseUnmatchedNode.innerHTML = unmatched.length ? unmatched.map(function(item) {
-          return '<tr><td>' + escapeHtml(item.source_id || "—") + '</td><td>' + escapeHtml(warehouseDate(item.business_date)) + '</td><td>' + escapeHtml(String(item.nm_id || "")) + '</td><td>' + escapeHtml(warehouseNumber(item.quantity)) + '</td><td>' + escapeHtml(warehouseNumber(item.matched_quantity)) + '</td><td>' + escapeHtml(item.reason || "—") + '</td><td>' + warehouseEvidenceDetails(item.human_evidence, "Основание", item.provenance) + '</td></tr>';
+          return '<tr><td>' + escapeHtml(item.source_id || "—") + '</td><td>' + escapeHtml(warehouseDate(item.business_date)) + '</td><td>' + escapeHtml(String(item.nm_id || "")) + '</td><td>' + escapeHtml(warehouseNumber(item.quantity)) + '</td><td>' + escapeHtml(warehouseNumber(item.matched_quantity)) + '</td><td>' + escapeHtml(item.reason || "—") + '</td><td>' + warehouseInlineEvidence(item.human_evidence, "Основание", item.provenance) + '</td></tr>';
         }).join("") : '<tr><td colspan="7"><p class="warehouse-empty">Неразнесённых доприёмок нет.</p></td></tr>';
       }
     }
@@ -11605,6 +11668,15 @@
       const automatic = durable.automatic_updates || {};
       const manual = durable.manual_updates || {};
       const activeVersion = durable.active_version || {};
+      const recoverySyncKey = JSON.stringify([status, payload && payload.run_id,
+        payload && payload.functional_version_id, payload && payload.last_attempt_at,
+        payload && payload.last_success_at, payload && payload.can_start_new,
+        payload && payload.request_accepted, automatic, manual, activeVersion, durable.phases]);
+      if (recoverySyncKey !== state.warehouses.recoverySyncKey) {
+        state.warehouses.recoverySyncKey = recoverySyncKey;
+        state.warehouses.recoverySourceRevision += 1;
+        updateWarehouseRecoveryFreshness();
+      }
       state.warehouses.updateRunId = String((payload && payload.run_id) || state.warehouses.updateRunId || "");
       if (payload && (payload.can_start_new === true || payload.request_accepted === false)) {
         localStorage.removeItem(warehouseCurrentSyncStorageKey());
@@ -11681,6 +11753,18 @@
     function warehouseRecoverySignedBytes(value) {
       const bytes = Number(value || 0);
       return (bytes < 0 ? "−" : "") + warehouseRecoveryBytes(Math.abs(bytes));
+    }
+
+    function updateWarehouseRecoveryFreshness() {
+      if (!state.warehouses.recoveryLoaded || state.warehouses.recoveryPromise || state.warehouses.recoveryFailed) return;
+      const stale = state.warehouses.recoveryCheckedRevision !== state.warehouses.recoverySourceRevision;
+      if (stale && warehouseRecoveryStatusNode) {
+        warehouseRecoveryStatusNode.textContent = "Нужно проверить заново";
+        warehouseRecoveryStatusNode.setAttribute("data-tone", "warning");
+      }
+      if (warehouseRecoveryFreshnessNode) warehouseRecoveryFreshnessNode.textContent = stale
+        ? "Статус пересчёта изменился. Показана предыдущая диагностика; нажмите «Проверить восстановление»."
+        : "Показан результат последней явной проверки. После изменения статуса пересчёта диагностику нужно проверить заново.";
     }
 
     function renderWarehouseRecoveryStatus(payload) {
@@ -11762,14 +11846,35 @@
       }
     }
 
-    async function loadWarehouseRecoveryStatus() {
+    function loadWarehouseRecoveryStatus() {
+      if (state.warehouses.recoveryPromise) return state.warehouses.recoveryPromise;
       const basePath = String(WEB_VITRINA_CONFIG.warehouses_path || "/v1/sheet-vitrina-v1/warehouses").replace(/\/$/, "");
-      try {
+      const revision = state.warehouses.recoverySourceRevision;
+      state.warehouses.recoveryFailed = false;
+      if (warehouseRecoveryRefreshButton) warehouseRecoveryRefreshButton.disabled = true;
+      if (warehouseRecoveryStatusNode) {
+        warehouseRecoveryStatusNode.textContent = "Загрузка…";
+        warehouseRecoveryStatusNode.setAttribute("data-tone", "neutral");
+      }
+      const request = Promise.resolve().then(async function() { try {
         const response = await fetch(basePath + "/recovery", {headers: {Accept: "application/json"}});
-        const payload = await response.json().catch(function() { return {}; });
-        if (!response.ok) throw new Error(String(payload.error || ("HTTP " + response.status)));
+        const payload = await response.json();
+        if (!response.ok) throw new Error(String((payload && payload.error) || ("HTTP " + response.status)));
+        if (!payload || payload.contract_name !== "warehouse_recovery_policy_v1" ||
+            !["ready", "attention_required", "not_initialized"].includes(payload.status) ||
+            !Array.isArray(payload.operations) || !payload.operations.every(item => item && item.operation_id && item.lifecycle) ||
+            !Number.isFinite(payload.capacity?.available_after_reservations_bytes) ||
+            !Number.isFinite(payload.retention?.retained_t2_count) || !Number.isFinite(payload.retention?.retained_t2_bytes) ||
+            !Number.isFinite(payload.retention.policy?.t2_max_count) || !Number.isFinite(payload.retention.policy?.t2_max_bytes) ||
+            !Number.isFinite(payload.retention.projection?.thirty_day_headroom_bytes) ||
+            !Number.isFinite(payload.orphan_scanner?.orphan_count) || !payload.writer?.state || !payload.timer?.state) {
+          throw new Error("Некорректный ответ проверки восстановления.");
+        }
         renderWarehouseRecoveryStatus(payload);
+        state.warehouses.recoveryLoaded = true;
+        state.warehouses.recoveryCheckedRevision = revision;
       } catch (error) {
+        state.warehouses.recoveryFailed = true;
         if (warehouseRecoveryStatusNode) {
           warehouseRecoveryStatusNode.textContent = "Status недоступен";
           warehouseRecoveryStatusNode.setAttribute("data-tone", "error");
@@ -11777,7 +11882,14 @@
         if (warehouseRecoveryNextNode) {
           warehouseRecoveryNextNode.textContent = String(error && error.message ? error.message : error);
         }
-      }
+        if (warehouseRecoveryFreshnessNode) warehouseRecoveryFreshnessNode.textContent = "Полная проверка не выполнена. Повторите её кнопкой; прежние данные не подтверждают текущее состояние.";
+      } finally {
+        state.warehouses.recoveryPromise = null;
+        if (warehouseRecoveryRefreshButton) warehouseRecoveryRefreshButton.disabled = false;
+        updateWarehouseRecoveryFreshness();
+      } });
+      state.warehouses.recoveryPromise = request;
+      return request;
     }
 
     function warehouseCurrentSyncStorageKey() {
@@ -11794,23 +11906,49 @@
 
     function warehouseCurrentSyncUnresolved(message) {
       stopWarehouseCurrentSyncPolling();
+      state.warehouses.recoverySourceRevision += 1;
+      updateWarehouseRecoveryFreshness();
       if (warehouseUpdateStatusNode) warehouseUpdateStatusNode.textContent = message + " Проверьте эту же заявку позже; повторная отправка заблокирована.";
       setWarehouseActionState(warehouseUpdateStartButton, "error", "Требуется проверка заявки");
       if (warehouseUpdateStartButton) warehouseUpdateStartButton.disabled = true;
     }
 
     async function loadWarehouseCurrentSyncStatus(runId) {
+      if (state.warehouses.updateSubmitting) return;
       const basePath = String(WEB_VITRINA_CONFIG.warehouses_path || "/v1/sheet-vitrina-v1/warehouses").replace(/\/$/, "");
       try {
         restoreWarehouseCurrentSyncRequest();
         const exactId = runId || state.warehouses.updateRunId;
         const query = exactId ? "?run_id=" + encodeURIComponent(exactId) :
           state.warehouses.updateRequestKey ? "?request_key=" + encodeURIComponent(state.warehouses.updateRequestKey) : "";
-        const response = await fetch(basePath + "/sync/status" + query, {headers: {Accept: "application/json"}, signal: AbortSignal.timeout(15000)});
-        const payload = await response.json();
-        if (!response.ok) throw new Error(String(payload.error || ("HTTP " + response.status)));
-        renderWarehouseCurrentSyncStatus(payload);
-        loadWarehouseRecoveryStatus();
+        if (state.warehouses.updateStatusPromise) {
+          const pending = state.warehouses.updateStatusPromise;
+          if (state.warehouses.updateStatusQuery === query &&
+              state.warehouses.updateStatusEpoch === state.warehouses.updateSourceEpoch) return pending;
+          // A newly accepted exact run must still be read, after the older
+          // status request. Navigation and polling share an identical read.
+          await pending;
+          return loadWarehouseCurrentSyncStatus(runId);
+        }
+        stopWarehouseCurrentSyncPolling();
+        state.warehouses.updateStatusQuery = query;
+        const epoch = state.warehouses.updateSourceEpoch;
+        state.warehouses.updateStatusEpoch = epoch;
+        const request = Promise.resolve().then(async function() {
+          try {
+            const response = await fetch(basePath + "/sync/status" + query, {headers: {Accept: "application/json"}, signal: AbortSignal.timeout(15000)});
+            const payload = await response.json();
+            if (!response.ok) throw new Error(String(payload.error || ("HTTP " + response.status)));
+            if (epoch === state.warehouses.updateSourceEpoch && !state.warehouses.updateSubmitting) renderWarehouseCurrentSyncStatus(payload);
+          } catch (error) {
+            if (epoch === state.warehouses.updateSourceEpoch && !state.warehouses.updateSubmitting) warehouseCurrentSyncUnresolved("Состояние не подтверждено: " + String(error && error.message ? error.message : error));
+          } finally {
+            state.warehouses.updateStatusPromise = null;
+            state.warehouses.updateStatusQuery = "";
+          }
+        });
+        state.warehouses.updateStatusPromise = request;
+        return request;
       } catch (error) {
         warehouseCurrentSyncUnresolved("Состояние не подтверждено: " + String(error && error.message ? error.message : error));
       }
@@ -11827,11 +11965,16 @@
           return;
         }
         state.warehouses.updateRequestKey = crypto.randomUUID();
+        state.warehouses.recoverySourceRevision += 1;
+        updateWarehouseRecoveryFreshness();
         state.warehouses.updateRunId = "";
         state.warehouses.updatePollCount = 0;
         state.warehouses.updatePollStartedAt = 0;
         // Storage must succeed before POST; an ambiguous response is GET-only.
         localStorage.setItem(warehouseCurrentSyncStorageKey(), JSON.stringify({request_key: state.warehouses.updateRequestKey, run_id: ""}));
+        state.warehouses.updateSourceEpoch += 1;
+        state.warehouses.updateSubmitting = true;
+        stopWarehouseCurrentSyncPolling();
         const response = await fetch(basePath + "/sync", {
           method: "POST",
           headers: {Accept: "application/json", "Content-Type": "application/json"},
@@ -11839,10 +11982,12 @@
           signal: AbortSignal.timeout(15000)
         });
         const payload = await response.json();
+        state.warehouses.updateSubmitting = false;
         if (!response.ok) throw new Error(String(payload.error || ("HTTP " + response.status)));
         renderWarehouseCurrentSyncStatus(payload);
         if (payload.request_accepted === null) await loadWarehouseCurrentSyncStatus(state.warehouses.updateRunId);
       } catch (error) {
+        state.warehouses.updateSubmitting = false;
         warehouseCurrentSyncUnresolved("Ответ на заявку не подтверждён");
         if (state.warehouses.updateRequestKey) await loadWarehouseCurrentSyncStatus(state.warehouses.updateRunId);
       }
@@ -11886,6 +12031,13 @@
       activateUnifiedTab("journal", {persist: false});
     }
 
+    // A gateway failure can finish a frame navigation with a static error
+    // document. On the next explicit open retry the page, never a mutation.
+    function gatewayErrorFrame(frame) {
+      try {
+        return /^(502|503|504)\b/.test(frame.contentDocument?.title || "");
+      } catch (_) { return false; }
+    }
     function ensureJournalEmbed() {
       const params = new URLSearchParams(location.search);
       const url = new URL("/sheet-vitrina-v1/operations", location.origin);
@@ -11893,7 +12045,7 @@
       for (const key of ["domain", "operation_id", "operation_domain", "journal_search", "journal_page"]) {
         if (params.has(key)) url.searchParams.set(key, params.get(key));
       }
-      if (journalFrame.getAttribute("src") !== url.href) journalFrame.src = url.href;
+      if (journalFrame.getAttribute("src") !== url.href || gatewayErrorFrame(journalFrame)) journalFrame.src = url.href;
     }
 
     window.addEventListener("popstate", function() {
@@ -11956,7 +12108,7 @@
       const frame = operatorEmbedFrames.find(function(candidate) {
         return candidate.getAttribute("data-operator-embed-frame") === tabName;
       });
-      if (!frame || frame.getAttribute("src")) {
+      if (!frame || (frame.getAttribute("src") && !gatewayErrorFrame(frame))) {
         return;
       }
       const route = new URLSearchParams(location.search).get("supply_mode");
@@ -12355,6 +12507,7 @@
       }
       if (payload.type === "wbc_diagnostics" && canOpenWorkspace("vitrina")) {
         activateUnifiedTab("vitrina");
+        activityPanelNode.hidden = false;
         activityPanelNode.open = true;
         activityPanelNode.scrollIntoView({block: "start"});
         return;
@@ -13960,11 +14113,15 @@
       return String(WEB_VITRINA_CONFIG.user_config_path || "");
     }
 
-    async function ensureMetricPresentationUserConfigLoaded() {
+    function ensureMetricPresentationUserConfigLoaded() {
       const serverConfig = state.metricPresentation.serverConfig;
-      if (serverConfig.loaded || serverConfig.loading) {
-        return;
-      }
+      if (serverConfig.loaded) return Promise.resolve();
+      if (!serverConfig.loadPromise) serverConfig.loadPromise = loadMetricPresentationUserConfig();
+      return serverConfig.loadPromise;
+    }
+
+    async function loadMetricPresentationUserConfig() {
+      const serverConfig = state.metricPresentation.serverConfig;
       const path = metricPresentationUserConfigPath();
       if (!path) {
         serverConfig.loaded = true;
@@ -15785,10 +15942,18 @@
       if (pageRefreshCard) {
         const updatedText = formatSummaryCardValue(pageRefreshCard, {suppressTimezone: true, noSeconds: true});
         if (updatedText) {
+          const isSnapshot = snapshotPilotEnabled();
+          const timestamp = new Date(pageRefreshCard.updated_at);
+          const title = (isSnapshot ? "Снимок сохранён: " : "Обновлено: ") + updatedText;
+          const caption = isSnapshot
+            ? (Number.isNaN(timestamp.getTime()) ? updatedText : timestamp.toLocaleDateString("ru-RU"))
+            : "обн: " + updatedText;
           parts.push(
-            '<span class="table-summary-token" data-table-summary-updated' +
-              (pageRefreshCard.updated_at ? ' data-table-summary-updated-at="' + escapeHtml(pageRefreshCard.updated_at) + '"' : "") +
-              '>' + (snapshotPilotEnabled() ? 'снимок сохранён: ' : 'обн: ') + escapeHtml(updatedText) + '</span>'
+            '<time class="table-summary-token" data-table-summary-updated' +
+              ' data-table-summary-updated-at="' + escapeHtml(pageRefreshCard.updated_at) + '"' +
+              ' datetime="' + escapeHtml(pageRefreshCard.updated_at) + '"' +
+              ' title="' + escapeHtml(title) + '" aria-label="' + escapeHtml(title) + '">' +
+              escapeHtml(caption) + '</time>'
           );
         }
       }
@@ -19916,7 +20081,6 @@
       if (!state.feedbacks.initialized) {
         applyFeedbacksDefaultRange({allowStored: true});
         state.feedbacks.initialized = true;
-        loadFeedbacksPrompt();
         loadServerFeedbacks();
         loadAutoanswersSettings();
       }
@@ -19927,7 +20091,7 @@
       const normalized = value === "server-reviews" ? "server-reviews" : (value === "prompt" ? "prompt" : (value === "complaints" ? "complaints" : (value === "automation" ? "automation" : "reviews")));
       state.feedbacks.activeSubsection = normalized;
       syncFeedbacksSubsections();
-      if (normalized === "prompt" && !state.feedbacks.promptLoaded && !state.feedbacks.promptLoading) {
+      if (["prompt", "reviews"].includes(normalized) && !state.feedbacks.promptLoaded && !state.feedbacks.promptLoading) {
         loadFeedbacksPrompt();
       }
       if (normalized === "complaints" && !state.feedbacks.complaints.loaded && !state.feedbacks.complaints.loading) {
@@ -20076,7 +20240,7 @@
       }
       if (feedbacksAiAnalyzeButton) {
         const queueCount = feedbacksAiQueueCandidateRows().length;
-        feedbacksAiAnalyzeButton.disabled = state.feedbacks.loading || (!state.feedbacks.analyzing && (!state.feedbacks.loaded || !queueCount)) || (state.feedbacks.analyzing && state.feedbacks.aiStopRequested);
+        feedbacksAiAnalyzeButton.disabled = state.feedbacks.promptLoading || state.feedbacks.loading || (!state.feedbacks.analyzing && (!state.feedbacks.loaded || !queueCount)) || (state.feedbacks.analyzing && state.feedbacks.aiStopRequested);
         feedbacksAiAnalyzeButton.textContent = state.feedbacks.analyzing
           ? (state.feedbacks.aiStopRequested ? "Остановка…" : "Остановить AI-разбор")
           : ("AI-разбор отзывов" + (queueCount ? " (" + queueCount + ")" : ""));
@@ -20974,6 +21138,14 @@
         state.feedbacks.error = "В текущем фильтре " + queueRows.length + " отзывов без AI-разбора; максимум очереди " + FEEDBACKS_AI_MAX_QUEUE_ROWS + ". Сузьте фильтр.";
         renderFeedbacksPanel();
         return;
+      }
+      if (state.feedbacks.promptLoading) return;
+      if (!state.feedbacks.promptLoaded) {
+        await loadFeedbacksPrompt();
+        // A failed read is not an absent prompt. Recheck the active selection
+        // and candidates before starting any work after an asynchronous retry.
+        if (!state.feedbacks.promptLoaded || state.feedbacks.activeSubsection !== "reviews") return;
+        return analyzeFeedbacksWithAi();
       }
       if (state.feedbacks.promptStatus !== "ready" || !String(state.feedbacks.savedPrompt || "").trim()) {
         state.feedbacks.error = "Сначала сохраните промпт разбора";
@@ -23586,7 +23758,27 @@
       renderLoadingTable(loadingTableBlock());
     }
 
+    function historySourceStatusSurface(payload) {
+      const marker = payload.history_snapshot;
+      const absent = "Статусы отдельных загрузчиков и журнал запуска не сохранены в готовой истории. Их текущее состояние здесь неизвестно.";
+      return {
+        log_block: {title: "Сохранённая история", status_label: "Срез доступен", tone: "neutral",
+          detail: marker.saved_at || "", preview_lines: ["Период: " + marker.date_from + " — " + marker.date_to,
+            "Редакция: " + marker.edition_id, absent]},
+        loading_table: {title: "Состояние сохранённой истории", source_status_state: "loaded",
+          subtitle: absent, updated_at: marker.saved_at || "", groups: [],
+          columns: [{id: "source", label: "Данные"}, {id: "today_status", label: "Состояние"},
+            {id: "today_reason", label: "Подробности"}],
+          rows: [{source_key: "history_snapshot", source_label: "Сохранённый срез",
+            today: {label: "Доступен", tone: "neutral"},
+            today_reason: String((payload.historical_access || {}).status_text || "Качество и полнота указаны в ячейках.")},
+            {source_key: "source_collectors", source_label: "Загрузчики источников",
+              today: {label: "Нет данных", tone: "neutral"}, today_reason: absent}]}
+      };
+    }
+
     function ensureSourceStatusDetailsLoaded() {
+      if (!state.composition || !activityPanelNode || !activityPanelNode.open) return;
       if (state.sourceStatus.loaded || state.sourceStatus.loading) {
         return;
       }
@@ -23595,6 +23787,9 @@
 
     async function loadSourceStatusDetails(options) {
       const normalizedOptions = options || {};
+      const historyMarker = historySnapshotEnabled() ? (state.composition || {}).history_snapshot : null;
+      if (historySnapshotEnabled() && (!historyMarker || historySnapshotState.busy)) return;
+      const compositionRequestId = state.requestSequence;
       if (state.sourceStatus.loading) {
         return;
       }
@@ -23616,24 +23811,25 @@
         syncSourceStatusLoadButton("loading");
       }
       try {
-        const response = await fetch(
-          buildSourceStatusDetailsUrl().toString(),
-          {
-            method: "GET",
-            headers: {"Accept": "application/json"}
-          }
-        );
-        const payload = await readJsonResponse(response, "non-json response from source status details route");
-        if (requestId !== state.sourceStatus.requestSequence) {
-          return;
+        let payload;
+        if (historyMarker) {
+          // Existing derived-only catalog route: no native source evaluation,
+          // new query permissions, or table-cell loading for diagnostics.
+          payload = await historySnapshotFetch("catalog", historyMarker, historyMarker.edition_id, 0, 128, "");
+          payload.activity_surface = historySourceStatusSurface(payload);
+        } else {
+          const response = await fetch(buildSourceStatusDetailsUrl().toString(), {
+            method: "GET", headers: {"Accept": "application/json"}
+          });
+          payload = await readJsonResponse(response, "non-json response from source status details route");
+          if (!response.ok) throw new Error((payload && payload.error) ? payload.error : "source status details route returned " + response.status);
         }
-        if (!response.ok) {
-          throw new Error((payload && payload.error) ? payload.error : "source status details route returned " + response.status);
-        }
+        if (requestId !== state.sourceStatus.requestSequence || compositionRequestId !== state.requestSequence) return;
         if (!payload || payload.composition_name !== "web_vitrina_page_composition") {
           throw new Error("unexpected source status details payload");
         }
         const activitySurface = payload.activity_surface || {};
+        if (historyMarker && historySnapshotState.summary) historySnapshotState.summary.activity_surface = activitySurface;
         const loadingTable = activitySurface.loading_table || {};
         if (!Array.isArray(loadingTable.rows) || !loadingTable.rows.length) {
           const returnedState = normalizeSourceStatusState(loadingTable.source_status_state);
@@ -24860,7 +25056,7 @@
     function historyBlockIsCurrent(requestId, viewId) {
       return requestId === state.requestSequence && requestId === historySnapshotState.requestId && viewId === historySnapshotState.viewId;
     }
-    async function fetchHistoryBlock(scope, id, requestId, viewId, byteBudget) {
+    async function fetchHistoryBlock(scope, id, requestId, viewId, byteBudget, reserveBytes) {
       const h = historySnapshotState, marker = h.summary.history_snapshot;
       let offset=0, limit=512, rows=[], bytes=0, total=null, next=null, pages=0, decodeMs=0;
       const metrics = {};
@@ -24879,6 +25075,7 @@
             || (next === null && offset + page.table_surface.rows.length !== total)) {
           throw new Error("Блок истории получен не полностью. Обновите витрину.");
         }
+        if (reserveBytes) reserveBytes(page.historyReplyBytes);
         bytes+=page.historyReplyBytes;
         if (bytes>budget) throw new Error("Слишком большой объём: выберите меньше SKU-групп или короче период. Выбор не применён.");
         page.table_surface.rows.forEach(function(row) {
@@ -24906,14 +25103,36 @@
         if (selection.skus.includes(g.group_id)) requests.push(["sku",g.group_id]);
       });
       let bytes=h.summary.historyReplyBytes || 0;
+      const missing=[];
       for (const item of requests) {
-        const key=historyBlockKey(item[0],item[1]);
-        const block=h.blocks.get(key) || await fetchHistoryBlock(item[0],item[1],requestId,viewId,HISTORY_CLIENT_BYTES-bytes);
-        if (!block || !historyBlockIsCurrent(requestId,viewId)) return false;
-        bytes+=block.bytes;
-        if (bytes>HISTORY_CLIENT_BYTES) throw new Error("Слишком большой объём: выберите меньше SKU-групп или короче период. Выбор не применён.");
-        candidate.set(key,block);
+        const key=historyBlockKey(item[0],item[1]), cached=h.blocks.get(key);
+        if (cached) { candidate.set(key,cached); bytes+=cached.bytes; }
+        else missing.push(item);
       }
+      const budgetError=function() { return new Error("Слишком большой объём: выберите меньше SKU-групп или короче период. Выбор не применён."); };
+      if (bytes>HISTORY_CLIENT_BYTES) throw budgetError();
+      let reservedBytes=bytes, cursor=0, failure=null;
+      const reserveBytes=function(count) {
+        if (failure) throw failure;
+        if (reservedBytes+count>HISTORY_CLIENT_BYTES) throw budgetError();
+        reservedBytes+=count;
+      };
+      // Independent blocks share one edition and one byte budget. Keep at most
+      // two in flight; pages inside each block retain their sequential proof.
+      const worker=async function() {
+        while (!failure && cursor<missing.length && historyBlockIsCurrent(requestId,viewId)) {
+          const item=missing[cursor++], key=historyBlockKey(item[0],item[1]);
+          try {
+            const block=await fetchHistoryBlock(item[0],item[1],requestId,viewId,HISTORY_CLIENT_BYTES-bytes,reserveBytes);
+            if (!block || !historyBlockIsCurrent(requestId,viewId)) return;
+            bytes+=block.bytes;
+            if (bytes>HISTORY_CLIENT_BYTES) throw budgetError();
+            candidate.set(key,block);
+          } catch(error) { failure=failure || error; }
+        }
+      };
+      await Promise.all(Array.from({length:Math.min(2,missing.length)},worker));
+      if (failure) throw failure;
       if (!historyBlockIsCurrent(requestId,viewId)) return false;
       // Reuse complete deselected blocks while the same edition fits the budget.
       h.blocks.forEach(function(block,key) {
@@ -24926,7 +25145,7 @@
     }
     function renderSelectedHistoryBlocks() {
       const h=historySnapshotState;
-      renderPage(historySnapshotMerged(),{tableFreshness:"fresh",deferSourceStatusAutoLoad:true,preserveExistingMetricPresentation:true});
+      renderPage(historySnapshotMerged(),{tableFreshness:"fresh",preserveExistingMetricPresentation:true});
       historySnapshotControls();
       if (!h.selection.total && !h.selection.totals.length && !h.selection.skus.length) {
         setStateBox("warning","Выберите блоки","Откройте фильтры и включите итоги или SKU нужных групп.");
@@ -24954,16 +25173,20 @@
       const period=historySnapshotPeriod(), h=historySnapshotState;
       const viewId=++h.viewId;
       h.busy=true; h.error=""; h.progress=""; h.requestId=requestId;
+      state.sourceStatus.requestSequence += 1;
+      state.sourceStatus.loading = false;
+      state.sourceStatus.loaded = false;
+      const presentationReady=ensureMetricPresentationUserConfigLoaded();
       const result=await historySnapshotPage("catalog",period,"",0,128,"");
       if (!historyBlockIsCurrent(requestId,viewId)) return;
       h.summary=result.payload; h.edition=result.payload.history_snapshot.edition_id; h.blocks=new Map();
       h.selection=historyBlockSelectionFromStorage(h.summary); h.draft=null;
       if (!await loadSelectedHistoryBlocks(h.selection,requestId,viewId)) return;
-      await ensureMetricPresentationUserConfigLoaded();
+      await presentationReady;
       if (!historyBlockIsCurrent(requestId,viewId)) return;
       resetFilterState(h.summary);
       const renderStart=window.performance.now();
-      renderPage(historySnapshotMerged(),{tableFreshness:"fresh",deferSourceStatusAutoLoad:true});
+      renderPage(historySnapshotMerged(),{tableFreshness:"fresh"});
       markFreshTableDisplayed(h.summary); h.busy=false; historySnapshotControls();
       const renderEnd=window.performance.now();
       const paintMs=await measureDoubleAnimationFrame(renderEnd);
@@ -26475,7 +26698,7 @@
         state.prices.loading = false;
         renderPricesTable();
         if (state.prices.activeSubtab === "spp-test") {
-          ensureSppTestReady({refreshBuyerSession: true});
+          if (!pricesPanelNode.closest("[hidden]")) ensureSppTestReady({refreshBuyerSession: false});
         }
       }
     }
@@ -26556,18 +26779,35 @@
       renderSppTestSelector();
       renderSppTestPriceFields();
       renderSppTest();
-      if ((!state.prices.sppTest.buyerSessionLoaded || (options && options.refreshBuyerSession))
-          && !state.prices.sppTest.buyerSessionLoading) {
-        loadWbBuyerSession();
+      if (sppOpening) return;
+      // Read local rows before the external check. Preflight remains mandatory.
+      const check = !state.prices.sppTest.buyerSessionLoaded || (options && options.refreshBuyerSession);
+      if (check) {
+        state.prices.sppTest.buyerSession = null;
+        renderWbBuyerSession();
+        renderSppTest();
       }
-      loadSppTestStatus({silent: true});
-      if (!state.prices.sppTest.historyLoaded) loadSppHistory({reset: true});
+      sppOpening = Promise.all([
+        loadSppTestStatus({silent: true}),
+        state.prices.sppTest.historyLoaded ? null : loadSppHistory({reset: true})
+      ]).then(() => {
+        if (check && state.prices.activeSubtab === "spp-test" && !pricesPanelNode.closest("[hidden]")) {
+          return loadWbBuyerSession();
+        }
+      }).finally(() => { sppOpening = null; });
     }
 
-    async function loadWbBuyerSession() {
-      if (!WEB_VITRINA_CONFIG.wb_buyer_session_check_path || state.prices.sppTest.buyerSessionLoading) {
-        return state.prices.sppTest.buyerSession;
+    let sppOpening = null;
+    let buyerRead = null;
+    function loadWbBuyerSession() {
+      if (!buyerRead) {
+        buyerRead = readWbBuyerSession().finally(() => { buyerRead = null; });
       }
+      return buyerRead;
+    }
+
+    async function readWbBuyerSession() {
+      if (!WEB_VITRINA_CONFIG.wb_buyer_session_check_path) return state.prices.sppTest.buyerSession;
       state.prices.sppTest.buyerSessionLoading = true;
       state.prices.sppTest.buyerSessionError = "";
       state.prices.sppTest.buyerSessionNote = "";
@@ -26804,7 +27044,8 @@
       state.prices.sppTest.statusLoading = true;
       try {
         const previous=state.prices.sppTest.job||{};
-        if(!state.prices.sppTest.operatorScope){
+        const needScope = !state.prices.sppTest.operatorScope;
+        if(needScope){
           const response=await fetch(WEB_VITRINA_CONFIG.prices_spp_test_status_path,{credentials:"same-origin"});
           const payload=await readJsonResponse(response,"non-json SPP status response");
           if(!response.ok)throw new Error(payload.error||"Статус задания недоступен.");
@@ -26819,7 +27060,7 @@
         const record=sppRequestRecord();
         state.prices.sppTest.pending=!!record;
         if(record)await readSppRequest(record);
-        else {
+        else if(!needScope) {
           const response=await fetch(WEB_VITRINA_CONFIG.prices_spp_test_status_path,{credentials:"same-origin"});
           const payload=await readJsonResponse(response,"non-json SPP status response");
           if(!response.ok)throw new Error(payload.error||"Статус задания недоступен.");
@@ -29466,6 +29707,7 @@
       activateUnifiedTab(initialWorkspace, {persist: false});
     }
     if (initialWorkspace === "vitrina" && initialQuery.get("diagnostics") === "1") {
+      activityPanelNode.hidden = false;
       activityPanelNode.open = true;
       activityPanelNode.scrollIntoView({block: "start"});
     }

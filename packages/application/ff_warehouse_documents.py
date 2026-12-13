@@ -101,8 +101,10 @@ class FfWarehouseDocumentView:
         if len(normalized_search) > 120:
             raise FfWarehouseDocumentsError("document search is limited to 120 characters")
         with _connect(self.db_path) as conn:
-            documents = _project_documents(conn)
-        hidden_technical_count = sum(1 for item in documents if item["technical"])
+            documents = _project_documents(conn, include_functional_technical=include_technical)
+            hidden_technical_count = sum(1 for item in documents if item["technical"])
+            if not include_technical:
+                hidden_technical_count += _hidden_functional_documents_count(conn)
         filtered = [
             item
             for item in documents
@@ -212,7 +214,23 @@ class FfWarehouseDocumentView:
         )
 
 
-def _project_documents(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def _hidden_functional_documents_count(conn: sqlite3.Connection) -> int:
+    # These rows are always hidden from the business list. Count their headers
+    # without joining historical SKU lines. An incomplete source schema must
+    # behave exactly like the full projection, which requires both tables.
+    if not {
+        "sheet_vitrina_v1_warehouse_functional_documents",
+        "sheet_vitrina_v1_warehouse_functional_document_lines",
+    }.issubset(_tables(conn)):
+        return 0
+    return int(conn.execute(
+        "SELECT COUNT(*) FROM sheet_vitrina_v1_warehouse_functional_documents WHERE warehouse_key='ff'"
+    ).fetchone()[0])
+
+
+def _project_documents(
+    conn: sqlite3.Connection, *, include_functional_technical: bool = True
+) -> list[dict[str, Any]]:
     tables = _tables(conn)
     documents: list[dict[str, Any]] = []
     ledger_opening_exists = False
@@ -381,7 +399,7 @@ def _project_documents(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 )
             )
 
-    if {
+    if include_functional_technical and {
         "sheet_vitrina_v1_warehouse_functional_documents",
         "sheet_vitrina_v1_warehouse_functional_document_lines",
     }.issubset(tables):

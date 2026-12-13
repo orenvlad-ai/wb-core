@@ -84,7 +84,35 @@ def main() -> int:
             now_factory=lambda: NOW,
             timestamp_factory=lambda: NOW_TEXT,
         )
-        status = block.build_status()
+        active_ids = [
+            str(row["shipment_id"]) for row in runtime.list_supplier_shipments()
+            if row["order_status"] in {ORDER_STATUS_PRODUCTION, ORDER_STATUS_IN_TRANSIT}
+        ]
+        assert active_ids
+        with patch.object(runtime, "list_supplier_shipments", wraps=runtime.list_supplier_shipments) as headers, \
+             patch.object(runtime, "load_supplier_shipment", wraps=runtime.load_supplier_shipment) as details:
+            status = block.build_status()
+        headers.assert_called_once_with()
+        from packages.application.web_vitrina_window_read_context import WindowReadContextError
+        with patch.object(block, "_load_active_skus", return_value=block._load_active_skus()), \
+             patch.object(runtime.store_registry, "resolve", return_value=runtime.db_path.with_name("new-generation.sqlite3")), \
+             patch.object(runtime, "list_supplier_shipments") as stale_headers:
+            try:
+                block.build_status()
+            except WindowReadContextError as exc:
+                assert "different operational generation" in str(exc)
+            else:
+                raise AssertionError("Changed supplier generation must interrupt the old stock read")
+            stale_headers.assert_not_called()
+        assert sorted(call.args[0] for call in details.call_args_list) == sorted(active_ids)
+        for facility in status.facilities:
+            inbound = block._remaining_inbound(
+                selected_facility_id=facility["facility_id"],
+                active_skus=block._load_active_skus(),
+                inbound_scope="selected_facility", facilities=list(status.facilities),
+            )
+            assert facility["remaining_active_inbound_qty"] == inbound["total_quantity"]
+            assert facility["remaining_active_inbound_shipment_count"] == inbound["included_shipment_count"]
         assert [item["nm_id"] for item in status.sku_catalog] == active_nm_ids
         assert all(item["name"] and item["category"] for item in status.sku_catalog)
         assert status.defaults["excluded_nm_ids"] == []

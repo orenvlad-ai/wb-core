@@ -820,7 +820,7 @@ class WbFbsOrdersCollector:
             if not schema["available"]:
                 return _with_etag(self._schema_absent(schema["missing_tables"]))
             lifecycle_available = _lifecycle_available(conn)
-            current_cte = _current_cte(lifecycle_available=lifecycle_available)
+            current_cte = _current_cte(lifecycle_available=lifecycle_available, latest_only=True)
             base_where, base_params = _current_filters(
                 search=search_value,
                 nm_id=nm_value,
@@ -957,8 +957,8 @@ class WbFbsOrdersCollector:
             ).fetchall()
             lifecycle_available = _lifecycle_available(conn)
             current_order = conn.execute(
-                _current_cte(lifecycle_available=lifecycle_available)
-                + " SELECT * FROM current_order WHERE order_id=? LIMIT 1",
+                _current_cte(lifecycle_available=lifecycle_available, single_order=True)
+                + " SELECT * FROM current_order WHERE order_id=?1 LIMIT 1",
                 (order_value,),
             ).fetchone()
             lifecycle_rows = (
@@ -1590,7 +1590,25 @@ def _upsert_state(
     )
 
 
-def _current_cte(*, lifecycle_available: bool) -> str:
+def _current_cte(*, lifecycle_available: bool, latest_only: bool = False, single_order: bool = False) -> str:
+    def current_source(table: str, alias: str, sequence: str, rank: str) -> str:
+        if single_order:
+            # Share the detail query's one bound order ID across all three sources.
+            return f"""SELECT {alias}.*,1 AS {rank} FROM {table} {alias}
+                       WHERE order_id=?1 ORDER BY {sequence} DESC LIMIT 1"""
+        if latest_only:
+            # Sequence is a unique INTEGER PRIMARY KEY. First select each
+            # order's latest key, then hydrate just those rows, rather than
+            # carrying every historical observation through a window sort.
+            return f"""SELECT {alias}.*,1 AS {rank}
+                FROM {table} {alias}
+                JOIN (SELECT MAX({sequence}) AS latest_sequence FROM {table}
+                      GROUP BY order_id) latest
+                  ON {alias}.{sequence}=latest.latest_sequence"""
+        return f"""SELECT {alias}.*,
+                   ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY {sequence} DESC) AS {rank}
+                   FROM {table} {alias}"""
+
     lifecycle_ctes = ""
     lifecycle_joins = ""
     lifecycle_columns = """
@@ -1603,6 +1621,7 @@ def _current_cte(*, lifecycle_available: bool) -> str:
     lifecycle_reconciliation_category = ""
     lifecycle_state_category = ""
     lifecycle_reason = "COALESCE(evidence.outcome,'status_only')"
+    lifecycle_pending_expr = "NULL"
     lifecycle_debit_expr = "NULL"
     lifecycle_wac_expr = "'0'"
     if lifecycle_available:
@@ -1669,19 +1688,14 @@ def _current_cte(*, lifecycle_available: bool) -> str:
             "identity_pending.reason_detail_code,event.event_type,lifecycle.state,"
             "evidence.outcome,'status_only')"
         )
+        lifecycle_pending_expr = "identity_pending.reason_detail_code"
         lifecycle_debit_expr = "lifecycle.debit_event_id"
         lifecycle_wac_expr = "lifecycle.frozen_wac_rub"
     return f"""WITH ranked AS (
-        SELECT observation.*,
-               ROW_NUMBER() OVER(
-                   PARTITION BY order_id ORDER BY observation_sequence DESC
-               ) AS current_rank
-        FROM {OBSERVATIONS_TABLE} AS observation
+        {current_source(OBSERVATIONS_TABLE, 'observation', 'observation_sequence', 'current_rank')}
     ), base_order AS (SELECT * FROM ranked WHERE current_rank=1),
     evidence_ranked AS (
-        SELECT evidence.*,
-               ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY evidence_sequence DESC) AS evidence_rank
-        FROM {IDENTITY_EVIDENCE_TABLE} evidence
+        {current_source(IDENTITY_EVIDENCE_TABLE, 'evidence', 'evidence_sequence', 'evidence_rank')}
     ), evidence AS (SELECT * FROM evidence_ranked WHERE evidence_rank=1),
     warehouse_candidates AS (
         SELECT seller_warehouse_id,COUNT(DISTINCT facility_id) AS candidate_count,
@@ -1698,9 +1712,7 @@ def _current_cte(*, lifecycle_available: bool) -> str:
         GROUP BY source_nm_id,source_chrt_id,source_barcode,source_sku
     ),
     transition_ranked AS (
-        SELECT transition.*,
-               ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY transition_sequence DESC) AS transition_rank
-        FROM {STATUS_TRANSITIONS_TABLE} transition
+        {current_source(STATUS_TRANSITIONS_TABLE, 'transition', 'transition_sequence', 'transition_rank')}
     ), transition AS (SELECT * FROM transition_ranked WHERE transition_rank=1)
     {lifecycle_ctes}, current_order AS (
       SELECT base.*,
@@ -1767,7 +1779,7 @@ def _current_cte(*, lifecycle_available: bool) -> str:
         CASE
             WHEN warehouse_candidates.candidate_count IS NULL
               OR warehouse_candidates.candidate_count<>1 THEN 'facility_mapping_missing_or_ambiguous'
-            WHEN identity_pending.reason_detail_code='order_sku_unmapped'
+            WHEN {lifecycle_pending_expr}='order_sku_unmapped'
               THEN 'sku_mapping_missing_or_ambiguous'
             WHEN identity_candidates.candidate_count IS NULL
               OR identity_candidates.candidate_count<>1 THEN 'sku_mapping_missing_or_ambiguous'

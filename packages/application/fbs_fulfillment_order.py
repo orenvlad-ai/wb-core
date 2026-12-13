@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -97,12 +98,28 @@ class FbsFulfillmentOrderBlock:
             now=self.now_factory(), planning_max_age_seconds=72 * 3600,
         )
         facilities = self._facility_readiness(planning, active_skus)
+        # One short supplier snapshot per status, shared by all facilities.
+        # Close it before reading demand history. A calculation still consults
+        # its own current inputs and never reuses a previous status.
+        shipments = ()
+        if facilities:
+            from packages.application.web_vitrina_window_read_context import (
+                active_window_read_context, window_read_context,
+            )
+            # Keep the generation authority used by the normal supplier
+            # readers. If a manifest switched since the stock read, refuse to
+            # combine those facilities with shipments from another generation.
+            registry = getattr(self.runtime, "store_registry", None)
+            with (window_read_context(self.runtime.db_path, store_registry=registry)
+                  if active_window_read_context() is None else nullcontext()):
+                shipments = tuple(self._active_inbound())
         for facility in facilities:
             inbound = self._remaining_inbound(
                 selected_facility_id=str(facility["facility_id"]),
                 active_skus=active_skus,
                 inbound_scope=INBOUND_SCOPE_SELECTED_FACILITY,
                 facilities=planning.get("facilities", []),
+                shipments=shipments,
             )
             facility["remaining_active_inbound_qty"] = inbound["total_quantity"]
             facility["remaining_active_inbound_shipment_count"] = inbound[
@@ -417,6 +434,13 @@ class FbsFulfillmentOrderBlock:
             )
         return facilities
 
+    def _active_inbound(self):
+        for shipment in self.runtime.list_supplier_shipments():
+            status = str(shipment.get("order_status") or "")
+            if status in {ORDER_STATUS_PRODUCTION, ORDER_STATUS_IN_TRANSIT}:
+                detail = self.runtime.load_supplier_shipment(str(shipment.get("shipment_id") or ""))
+                yield shipment, status, detail
+
     def _remaining_inbound(
         self,
         *,
@@ -424,6 +448,7 @@ class FbsFulfillmentOrderBlock:
         active_skus: list[tuple[int, str]],
         inbound_scope: str,
         facilities: list[dict[str, Any]],
+        shipments=None,
     ) -> dict[str, Any]:
         active_nm_ids = {nm_id for nm_id, _ in active_skus}
         totals: dict[int, float] = {}
@@ -434,18 +459,12 @@ class FbsFulfillmentOrderBlock:
         explicit_other_count = 0
         unassigned_quantity = 0.0
         explicit_other_quantity = 0.0
-        for shipment in self.runtime.list_supplier_shipments():
-            status = str(shipment.get("order_status") or "")
-            if status not in {ORDER_STATUS_PRODUCTION, ORDER_STATUS_IN_TRANSIT}:
-                continue
+        for shipment, status, detail in (self._active_inbound() if shipments is None else shipments):
             explicit_target = str(shipment.get("target_facility_id") or "").strip()
             if not explicit_target:
                 unassigned_count += 1
             elif explicit_target != selected_facility_id:
                 explicit_other_count += 1
-            detail = self.runtime.load_supplier_shipment(
-                str(shipment.get("shipment_id") or "")
-            )
             if not detail:
                 continue
             shipment_qty = 0.0

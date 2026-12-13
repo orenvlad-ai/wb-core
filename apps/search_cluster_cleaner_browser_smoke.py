@@ -892,7 +892,7 @@ def run(output:Path):
                 if mode=='empty':expect(page.locator('[data-kc-reviews]')).to_contain_text('Все вопросы разобраны');check('empty_review_state')
                 if mode=='failed':check('missing_counts_are_not_zero',page.locator('[data-kc-checked]').inner_text()=='—')
                 if mode=='unresolved':
-                    expect(page.locator('[data-kc-reviews]')).to_contain_text('Все вопросы разобраны');expect(page.locator('[data-kc-indicator]')).to_be_visible();check('unresolved_remains_when_reviews_empty')
+                    expect(page.locator('[data-kc-reviews]')).to_contain_text('Все вопросы разобраны');expect(page.locator('[data-kc-indicator]')).to_have_count(0);check('unresolved_status_inside_cleaner_only')
                     expect(page.locator('[data-kc-enabled]')).to_have_count(0);check('manual_mode_does_not_offer_scheduler_toggle')
                 if mode=='rejected':
                     expect(page.locator('[data-kc-alerts]')).to_contain_text('Не выполнено: WB не принял изменение списка исключений. Ключей: 1.')

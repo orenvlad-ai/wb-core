@@ -7,6 +7,7 @@ module owns only runtime reconciliation and its durable readback/error state.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
@@ -21,6 +22,7 @@ from packages.application.wb_autoanswers_runtime import (
     iso_utc,
     parse_timestamp,
 )
+from packages.contracts.wb_autoanswers import AutoanswersSettings
 
 
 LIFECYCLE_CONTRACT = "wb_autoanswers_lifecycle_v1"
@@ -40,6 +42,16 @@ BLOCKING_STOP_REASONS = frozenset(
         "worker_error",
     }
 )
+
+
+@dataclass(frozen=True)
+class AutoanswersStatusObservation:
+    """Already evaluated inputs for one read-only HTTP response, never a gate."""
+
+    settings: AutoanswersSettings
+    operational: Mapping[str, Any]
+    budget: Mapping[str, Any]
+    reconciliation: Mapping[str, Any] | None
 
 
 class SystemdPort(Protocol):
@@ -234,9 +246,10 @@ class AutoanswersLifecycle:
             ),
         }
 
-    def status(self, *, suspended_by_master: bool) -> dict[str, Any]:
+    def status(self, *, suspended_by_master: bool,
+               _observation: AutoanswersStatusObservation | None = None) -> dict[str, Any]:
         now = self._now()
-        settings = self.repository.settings()
+        settings = self.repository.settings() if _observation is None else _observation.settings
         desired_mode = settings.mode if settings.master_enabled else "off"
         persisted = _load_json(self.state_path)
         components = self._read_components(
@@ -264,9 +277,10 @@ class AutoanswersLifecycle:
             )
             == "success"
         )
-        operational = self.repository.operational_status()
-        budget = self.repository.budget_status()
-        reconciliation = self.repository.reconciliation_status() or {}
+        operational = self.repository.operational_status() if _observation is None else _observation.operational
+        budget = self.repository.budget_status() if _observation is None else _observation.budget
+        reconciliation = (self.repository.reconciliation_status() if _observation is None
+                          else _observation.reconciliation) or {}
         progress = dict(operational.get("progress") or {})
         transition_run_id = str(
             reconciliation.get("transition_run_id")
