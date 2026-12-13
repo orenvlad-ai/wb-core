@@ -10,7 +10,10 @@
           window.location.replace(target.pathname + target.search);
           return;
         }
-        activateTab("factory-order"); activateSupplyMode("wildberries");
+        // A notification opens a particular WB card only in this window.
+        // Keep the user's preferred supply view for subsequent visits.
+        activateTab("factory-order", { persist: false });
+        activateSupplyMode("wildberries", { persist: false });
         await openWbSupplyDetail(String(supplyId));
         const target = document.getElementById("wbSupplyFfOriginPanel");
         if (target) { target.scrollIntoView({block: "center"}); if (wbSupplyFfOriginSelect) wbSupplyFfOriginSelect.focus(); }
