@@ -29,13 +29,14 @@ def database_image(path):
     finally:conn.close()
 
 
-def close_accepted(page,operation_id):
-    popup=page.locator('dialog.ff-operation-popup[open]')
+def close_accepted(page,operation_id,container='#cnySourceReceipt'):
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    popup=page.locator(container)
     expect(popup.locator('[data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',operation_id)
     expect(popup.locator('.ff-operation-check')).to_be_visible(timeout=10000)
     expect(popup).to_contain_text('Документ сохранён.')
     popup.get_by_role('button',name='Закрыть',exact=True).click()
-    expect(popup).to_have_count(0)
+    expect(popup).to_be_hidden()
 
 
 def main():
@@ -54,7 +55,7 @@ def main():
                     route.fulfill(status=reply.status,content_type='application/json',body=json.dumps(result))
                 context.route('**/cny-account/opening-balance',lose)
                 context.route('**/cny-account?request_id=*',read)
-                page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order');page.locator('[data-supply-mode-button="cny-account"]').click()
+                page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order&workspace=cny-account')
                 assert page.evaluate('typeof CnySourceAcceptance')=='object'
                 def create():
                     page.evaluate('''() => {const box=document.createElement('div');box.id='cnyTest';document.body.appendChild(box);
@@ -70,18 +71,18 @@ def main():
                 assert len(writes)==1
                 stored=page.evaluate('Object.entries(localStorage).find(([k])=>k.startsWith("wbc_cny_source_pending_v1:"))[1]')
                 assert '2000' not in stored and 'rub_value' not in stored
-                page.close();foreign=False;page=context.new_page();page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order')
+                page.close();foreign=False;page=context.new_page();page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order&workspace=cny-account')
                 known=request(base,http.DEFAULT_CNY_ACCOUNT_PATH+'?request_id='+writes[0])[1]
                 assert known['domain']==cny.DOMAIN
                 close_accepted(page,known['acceptance']['operation_id'])
                 expect(page.locator('#cnySourceReceipt')).to_be_hidden()
-                page.locator('[data-supply-mode-button="cny-account"]').click()
+                expect(page.locator('[data-supply-mode-panel="cny-account"]')).to_be_visible()
                 assert len(writes)==1
                 create();refusal=submit('bad');assert refusal.get('error') and not page.evaluate('testLocked')
                 assert request(base,http.DEFAULT_CNY_ACCOUNT_PATH+'?request_id='+writes[-1])[1]['status']=='rejected'
                 corrected=submit(amount='250');assert corrected['acceptance']['durable_saved'] and writes[-1]!=writes[-2]
                 assert len(writes)==3 and len(rt.list_cny_documents())==1
-                close_accepted(page,corrected['acceptance']['operation_id'])
+                close_accepted(page,corrected['acceptance']['operation_id'],'#cnyTest')
                 page.goto(base+corrected['acceptance']['detail_path'])
                 close_accepted(page,corrected['acceptance']['operation_id'])
                 expect(page.locator('#cnySourceReceipt')).to_be_hidden()
@@ -95,7 +96,7 @@ def main():
                         {filename:file.name,file_sha256:sha,payment_date:''},'POST',file);
                 }''')
                 assert uploaded['acceptance']['domain']==cny.DOMAIN and len(rt.list_cny_documents())==2
-                close_accepted(page,uploaded['acceptance']['operation_id'])
+                close_accepted(page,uploaded['acceptance']['operation_id'],'#cnyTest')
                 from packages.application.business_data_write_barrier import acquire_barrier
                 acquire_barrier(rt.runtime_dir,window_id='cny-smoke-maintenance',window_kind='snapshot',plan_fingerprint='sha256:'+'a'*64,
                     approval_reference='synthetic-fixture',actor='fixture',reason='synthetic maintenance regression')
@@ -109,8 +110,8 @@ def main():
                 context.route('**/cny-account/opening-balance',lose_blocked)
                 uncertain=submit(amount='350');assert uncertain.get('error') and page.evaluate('testLocked')
                 expect(page.locator('#cnyTest')).to_contain_text('Проверяем сохранение')
-                count=len(writes);page.close();page=context.new_page();page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order')
-                page.locator('[data-supply-mode-button="cny-account"]').click()
+                count=len(writes);page.close();page=context.new_page();page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order&workspace=cny-account')
+                expect(page.locator('[data-supply-mode-panel="cny-account"]')).to_be_visible()
                 expect(page.locator('#cnySourceReceipt')).to_contain_text('Проверяем сохранение')
                 expect(page.locator('#cnyOpeningSaveButton')).to_be_disabled()
                 assert len(writes)==count, ('unexpected resend', count, len(writes))
@@ -133,8 +134,8 @@ def check_invoice_distribution():
                 browser = pw.chromium.launch()
                 page = browser.new_page()
                 page.set_default_timeout(15000)
-                page.goto(base + http.DEFAULT_SHEET_OPERATOR_UI_PATH + "?embedded_tab=factory-order")
-                page.locator('[data-supply-mode-button="cny-account"]').click()
+                page.goto(base + http.DEFAULT_SHEET_OPERATOR_UI_PATH + "?embedded_tab=factory-order&workspace=cny-account")
+                expect(page.locator('[data-supply-mode-panel="cny-account"]')).to_be_visible()
                 with page.expect_file_chooser() as picker:
                     page.get_by_role("button", name="Загрузить PDF", exact=True).click()
                 picker.value.set_files({"name": "payment.pdf", "mimeType": "application/pdf", "buffer": FILE})

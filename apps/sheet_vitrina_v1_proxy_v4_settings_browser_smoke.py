@@ -280,10 +280,15 @@ def main() -> None:
             page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
             page.wait_for_function("() => document.querySelector('#proxyV4TaxRate')?.value === '6'")
             panel = page.locator('[data-settings-group-panel="user-directory"]')
+            assert panel.locator('[data-formula-panel="v3"]').is_hidden()
+            panel.locator('[data-formula="v3"]').click()
+            assert 'Прибыль и маржинальность · V3' in panel.inner_text()
+            panel.locator('[data-formula="v4"]').click()
+            panel.locator('[data-wb-reference] summary').click()
+            panel.locator('[data-formula-panel="v4"] summary').click()
             text = panel.inner_text()
             for token in (
-                "Proxy прибыль и маржинальность · V3",
-                "Proxy прибыль и маржинальность · V4",
+                "Прибыль и маржинальность · V4",
                 "Агентское вознаграждение WB",
                 "2026-07-20 — 2026-07-26",
                 "Действует последняя подтверждённая immutable V4 version.",

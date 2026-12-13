@@ -12,11 +12,12 @@ from packages.application import operator_trade_documents as receipts
 
 
 def close_accepted(page,operation_id):
-    dialog=page.get_by_role('dialog',name='Принято',exact=True)
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    dialog=page.locator('#tradeSourceReceipt')
     expect(dialog.locator('[data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',operation_id)
     expect(dialog.locator('.ff-operation-check')).to_be_visible()
     dialog.get_by_role('button',name='Закрыть',exact=True).click()
-    expect(dialog).to_have_count(0)
+    expect(dialog).to_be_hidden()
 
 
 def check_selected_upload_intent():

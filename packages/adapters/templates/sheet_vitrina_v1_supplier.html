@@ -1670,12 +1670,16 @@
               return;
             }
             document.title = "Реестр заказов";
-            supplierPageTitle.textContent = "Реестр заказов";
+            if (isEmbeddedOperator) {
+              document.title = "Реестр поставок";
+              document.body.classList.add("embedded-supplier");
+            }
+            supplierPageTitle.textContent = document.title;
             addShipmentButton.textContent = "Добавить заказ";
             logoutLink.textContent = "Выйти";
             saveShipmentButton.textContent = "Сохранить";
             closeShipmentButton.textContent = "Закрыть";
-            document.querySelector("section.block[aria-label]")?.setAttribute("aria-label", "Реестр заказов");
+            document.querySelector("section.block[aria-label]")?.setAttribute("aria-label", document.title);
             setStaticText("label[for='shipmentDateInput']", "Плановая дата отгрузки");
             setStaticText("label[for='targetFacilityInput']", "Целевой фулфилмент");
             setStaticText("label[for='actualShipmentDateInput']", "Фактическая дата отгрузки");

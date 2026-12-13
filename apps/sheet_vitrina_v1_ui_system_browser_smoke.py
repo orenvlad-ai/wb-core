@@ -325,6 +325,75 @@ def _assert_warehouse_hierarchy(page: Page, base_url: str) -> dict[str, object]:
     return result
 
 
+def _check_workspace(page: Page, base_url: str) -> None:
+    from playwright.sync_api import expect
+
+    errors = []
+    requests = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda request: requests.append(request.url))
+    operation = {"domain": "ff_pool_document", "operation_id": "same-id", "state": "completed",
+                 "accepted_at": "2026-10-01T00:00:00Z", "title_ru": "Складской документ", "durable_saved": True}
+
+    def history(route):
+        payload = {"contract_name": "operator_operations_v1", "items": [operation], "total": 1,
+                   "available_domains": [{"domain": "ff_pool_document", "label_ru": "Документы склада"}]}
+        if urlparse(route.request.url).path.endswith("/same-id"):
+            payload = {"operation": operation}
+        route.fulfill(json=payload)
+
+    page.route("**/v1/sheet-vitrina-v1/operations**", history)
+    home = base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH
+    page.goto(home, wait_until="domcontentloaded")
+    expect(page.locator(".unified-tab-strip [data-unified-tab-button]:visible")).to_have_text(
+        ["Витрина", "Поставки", "Остатки", "Отчёты", "Покупатели", "Управление SKU"])
+    for title in ["Финансы", "Журнал операций", "Инструкции", "Настройки", "Выйти", "Уведомления"]:
+        expect(page.locator('.shell-actions [aria-label="' + title + '"]')).to_be_visible()
+    for selector in ["[data-health-indicator]", "[data-table-load-status]", "[data-open-fbs-orders]",
+                     '[data-sku-management-subtab="inventory-balance"]', '[data-unified-tab-button="research"]']:
+        assert page.locator(selector + ":visible").count() == 0, selector
+    page.locator('[data-unified-tab-button="feedbacks"]').click()
+    expect(page.locator('[data-unified-tab-button="buyer-support"]')).to_be_visible()
+    page.locator('[data-operator-journal-link]').click()
+    journal = page.frame_locator("[data-journal-frame]")
+    journal.get_by_role("button", name="Подробнее").click()
+    page.wait_for_function("new URLSearchParams(location.search).get('operation_domain') === 'ff_pool_document'")
+    expect(journal.locator("#journal-domain")).to_have_value("all")
+    page.go_back()
+    expect(page.locator('[data-unified-tab-panel="feedbacks"]')).to_be_visible()
+    page.go_forward()
+    page.reload(wait_until="domcontentloaded")
+    expect(journal.locator("#journal-detail .ff-operation-check")).to_be_visible()
+    assert any("/operations/same-id?domain=ff_pool_document" in u for u in requests)
+    expect(page.locator(".shell-header")).to_be_visible()
+    page.locator('[data-unified-tab-button="reports"]').click()
+    reports = page.frame_locator('[data-operator-embed-frame="reports"]')
+    expect(reports.locator("#financePeriods button:visible")).to_have_text(["Ежедневный", "Еженедельный", "Партнёрский"])
+    expect(reports.locator('[data-report-section-button="daily"]')).to_be_hidden()
+    page.locator('[data-unified-tab-button="factory-order"]').click()
+    supplies = page.frame_locator('[data-operator-embed-frame="factory-order"]')
+    expect(supplies.locator("[data-supply-navigation] button:visible")).to_have_text(["Реестр поставок", "На WB", "Расчёты"])
+    supplies.locator('[data-supply-mode-button="wildberries"]').click()
+    page.reload(wait_until="domcontentloaded")
+    expect(supplies.locator('[data-supply-mode-button="wildberries"]')).to_have_attribute("aria-selected", "true")
+    page.goto(home + "?tab=factory-order&supply_mode=shipment-registry", wait_until="domcontentloaded")
+    expect(supplies.locator('[data-supply-mode-button="supplier"]')).to_have_attribute("aria-selected", "true")
+    page.locator('[data-unified-tab-button="settings"]').click()
+    settings = page.frame_locator("[data-settings-embed-frame]")
+    expect(settings.locator('[data-settings-group-button="warehouses"]')).to_have_count(1)
+    settings.locator("[data-system-group]").click()
+    settings.locator('[data-settings-group-button="diagnostics"]').click()
+    expect(settings.locator("[data-fbs-freshness]")).to_be_visible()
+    expect(settings.locator('[data-settings-group-button="warehouses"]')).to_be_hidden()
+    page.locator('[data-unified-tab-button="warehouses"]').click()
+    page.locator('[data-warehouse-key="ff"]').click()
+    page.locator("[data-ff-pool-open]").click()
+    page.locator('[data-ff-pool-tab="journal"]').click()
+    expect(journal.locator("#journal-domain")).to_have_value("ff_pool_document")
+    expect(page.locator("[data-ff-pool-modal]")).to_be_hidden()
+    assert not errors, errors
+
+
 def main() -> None:
     with LocalWebVitrinaFixtureServer(with_ready_snapshot=True) as base_url, _StaticSurfaceServer() as static:
         with sync_playwright() as playwright:
@@ -364,6 +433,7 @@ def main() -> None:
             hierarchy_context.route("**/v1/**", _route_api)
             hierarchy_page = hierarchy_context.new_page()
             hierarchy = _assert_warehouse_hierarchy(hierarchy_page, base_url)
+            _check_workspace(hierarchy_context.new_page(), base_url)
             hierarchy_context.close()
             browser.close()
     print(

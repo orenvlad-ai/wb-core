@@ -78,7 +78,8 @@ def run(snapshot_path,evidence):
                     response=page.request.get(base+DEFAULT_NOMENCLATURE_PATH+'?visibility=all');assert response.ok,response.text();return response.json()
                 def item():return next(row for row in read()['items'] if row['item_id']==item_id)
                 def close_receipt():
-                    popup=page.locator('dialog.ff-operation-popup[open]');expect(popup).to_be_visible()
+                    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                    popup=page.locator('#nomenclatureAcceptance');expect(popup).to_be_visible()
                     popup.get_by_role('button',name='Закрыть',exact=True).click()
                 def set_date(day):page.locator('#nomenclatureDate').fill(day);page.locator('#nomenclatureDate').dispatch_event('change')
                 def filtered_target():page.locator('#nomenclatureVisibility').select_option('all');page.locator('#nomenclatureFilter').fill(str(target['nm_id']))

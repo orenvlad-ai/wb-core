@@ -12,11 +12,12 @@ READ='/v1/sheet-vitrina-v1/settings/policy-operations/'
 
 def close_verified_policy_receipt(page,identity):
     """Acknowledge only the recovered same-operation receipt before proceeding."""
-    popup=page.locator('dialog.ff-operation-popup[open]')
-    expect(popup.locator('#policyAcceptance [data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',identity)
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    popup=page.locator('#policyAcceptance')
+    expect(popup.locator('[data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',identity)
     expect(popup.locator('.ff-operation-check')).to_be_visible()
     popup.get_by_role('button',name='Закрыть',exact=True).click()
-    expect(popup).to_have_count(0)
+    expect(popup).to_be_hidden()
 
 def main():
     with sync_playwright() as pw:
@@ -53,8 +54,11 @@ def main():
         assert page.locator('#saveProxyV4TaxButton').is_disabled();assert 'native' not in page.locator('#policyAcceptance').inner_text()
         assert page.locator('#proxyV4HistoryRows').inner_text().find('operator_tax')==-1
         first_id=posts[0][1]['_operator_request_id'];assert page.locator('#policyAcceptance .ff-operation-link').get_attribute('href')=='/sheet-vitrina-v1/operations?operation_id='+first_id;assert page.evaluate("JSON.parse(localStorage.getItem('wbc.policy.operations.actor-A.proxy_v4_tax'))")==[first_id]
-        page.locator('#policyAcceptance button').filter(has_text='Закрыть').click();page.reload();page.wait_for_selector('#policyAcceptance .ff-operation-check');assert len(posts)==1
-        close_verified_policy_receipt(page,first_id)
+        page.locator('#policyAcceptance button').filter(has_text='Закрыть').click()
+        with page.expect_response(lambda r: first_id in r.url and r.request.method == 'GET'):
+            page.reload()
+        assert len(posts)==1
+        assert not page.locator('dialog.ff-operation-popup[open], #policyAcceptance:visible').count()
         # Foreign explicit domain in POST and GET cannot paint green or permit a new POST.
         context.clear_cookies();page.evaluate('localStorage.clear()');mode.update(lose=False,foreign=True)
         page.goto(BASE+'/settings#user-directory');page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")

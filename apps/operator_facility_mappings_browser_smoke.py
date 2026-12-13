@@ -11,12 +11,14 @@ from packages.adapters import registry_upload_http_entrypoint as http
 
 def open_modal(page,base,*,recovered_operation_id=None):
     page.goto(base+http.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=warehouses&warehouse=ff')
-    if recovered_operation_id is not None:close_accepted(page,recovered_operation_id)
+    assert page.locator("dialog.ff-operation-popup[open]").count() == 0
     page.locator('[data-unified-tab-button="warehouses"]').click()
     page.locator('[data-warehouse-key="ff"]').click()
     page.locator('[data-open-warehouse-costs]').click()
     page.locator('[data-ff-pool-open]').click()
     expect(page.locator('[data-ff-pool-modal]')).to_be_visible()
+    if recovered_operation_id is not None:
+        close_accepted(page,recovered_operation_id)
 
 
 def edit(page,name):
@@ -26,14 +28,14 @@ def edit(page,name):
 
 
 def close_accepted(page,operation_id,*,keyboard=False):
-    dialog=page.locator('dialog.ff-operation-popup[open]')
-    expect(dialog).to_have_attribute('aria-label','Принято')
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    dialog=page.locator('[data-ff-facility-acceptance]')
     expect(dialog.locator('[data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',operation_id)
     expect(dialog.locator('.ff-operation-check')).to_be_visible()
     close=dialog.get_by_role('button',name='Закрыть',exact=True)
     if keyboard:close.focus();page.keyboard.press('Enter')
     else:close.click()
-    expect(dialog).to_have_count(0)
+    expect(dialog).to_be_hidden()
 
 
 def held_preview_snapshot():
@@ -160,6 +162,7 @@ def main():
                 assert native.drain_facility_activations()['active']==1
                 receipt.locator('.ff-operation-link').click();expect(receipt).to_contain_text('Склад активирован.')
                 assert len(writes)==2
+                close_accepted(page, writes[-1]['acceptance']['operation_id'])
                 expect(receipt).to_be_hidden();expect(page.locator('dialog.ff-operation-popup')).to_have_count(0)
                 # Exact source metadata change, lost reply and same-ID after closure.
                 form=edit(page,hostile);form.get_by_label('Название').fill('Browser renamed');previous=writes[-1]['acceptance']['operation_id'];form.get_by_role('button',name='Сохранить',exact=True).click()

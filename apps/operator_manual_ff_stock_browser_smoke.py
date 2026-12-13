@@ -24,9 +24,7 @@ def main():
             browser=pw.chromium.launch();context=browser.new_context();page=context.new_page();posts=[];errors=[];final=[]
             context.on('request',lambda req:posts.append(req.url) if req.method=='POST' else None)
             page.on('pageerror',lambda error:errors.append(str(error)))
-            page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order')
-            page.locator('[data-supply-mode-button="fulfillment"]').click()
-            page.locator('[data-ff-section-button="operations"]').click()
+            page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order&workspace=operations&ff_section=operations')
             with page.expect_popup() as opened:page.locator('#ffStockWriteoffButton').click()
             modern=opened.value;modern.on('pageerror',lambda error:errors.append(str(error)))
             modal=modern.locator('[data-ff-pool-modal]');expect(modal).to_be_visible()
@@ -74,11 +72,9 @@ def main():
             # The production embedded entry uses the same guarded draft-only bridge.
             embedded_context=browser.new_context();root_page=embedded_context.new_page();embedded_posts=[]
             embedded_context.on('request',lambda req:embedded_posts.append(req.url) if req.method=='POST' else None)
-            root_page.goto(base+http.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=factory-order')
-            root_page.locator('[data-unified-tab-button="factory-order"]').click()
-            frame=root_page.frame_locator('[data-operator-embed-frame="factory-order"]')
-            frame.locator('[data-supply-mode-button="fulfillment"]').click()
-            frame.locator('[data-ff-section-button="operations"]').click()
+            root_page.goto(base+http.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=warehouses&warehouse=ff')
+            root_page.locator('[data-ff-view="operations"]').click()
+            frame=root_page.frame_locator('[data-operator-embed-frame="operations"]')
             frame.locator('#ffStockReceiptButton').click()
             expect(root_page.locator('[data-ff-manual-draft]')).to_contain_text('Приход.')
             expect(root_page.locator('[data-ff-pool-action-kind]')).to_have_value('')

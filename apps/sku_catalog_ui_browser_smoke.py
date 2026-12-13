@@ -67,20 +67,23 @@ def run():
                 editor.locator('[data-group-field="label"]').fill('UI synthetic')
                 editor.locator('[data-save-sku-group]').click()
                 expect(page.locator('#skuGroupsMessage')).to_have_text('Группа сохранена.')
-                page.locator('dialog.ff-operation-popup[open]').get_by_role('button',name='Закрыть',exact=True).click()
+                assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                page.locator('#nomenclatureAcceptance').get_by_role('button',name='Закрыть',exact=True).click()
                 summary=page.locator('#skuGroupRows tr[data-group-key="ui_synthetic"]')
                 summary.locator('[data-edit-group]').click()
                 editor.locator('[data-group-field="visible_on_site"]').uncheck()
                 editor.locator('[data-save-sku-group]').click()
                 expect(summary).to_contain_text('Скрыта')
                 expect(summary).to_contain_text('Доступна')
-                page.locator('dialog.ff-operation-popup[open]').get_by_role('button',name='Закрыть',exact=True).click()
+                assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                page.locator('#nomenclatureAcceptance').get_by_role('button',name='Закрыть',exact=True).click()
                 summary.locator('[data-edit-group]').click()
                 page.once('dialog',lambda dialog:dialog.accept())
                 editor.locator('[data-disable-sku-group]').click()
                 expect(summary).to_have_count(0)
                 assert runtime.load_sku_group('ui_synthetic')['is_deleted']
-                page.locator('dialog.ff-operation-popup[open]').get_by_role('button',name='Закрыть',exact=True).click()
+                assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                page.locator('#nomenclatureAcceptance').get_by_role('button',name='Закрыть',exact=True).click()
                 page.locator('#skuChildGroups').press('ArrowLeft');expect(page.locator('#nomenclaturePanel')).to_be_visible()
                 page.evaluate("document.dispatchEvent(new CustomEvent('wbc:nomenclature-receipt',{detail:{kind:'wb_sync',state:'completed',processing_receipt:{external:{native_result:{sources:{cards:{status:'ok',observed_at:'2026-12-04T10:00:00Z'},wb:{status:'unavailable',observed_at:'2026-12-03T08:00:00Z',error:'Источники временно недоступны'},fbs:{status:'ok',observed_at:'2026-12-04T10:01:00Z'}}}}}}}))")
                 expect(page.locator('[data-sync-source="wb"]')).to_contain_text('недоступны · 2026-12-03T08:00:00Z')

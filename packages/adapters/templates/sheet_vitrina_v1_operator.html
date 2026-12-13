@@ -4087,21 +4087,19 @@
 
       <section class="operator-panel" data-tab-panel="reports" hidden>
         <a class="eyebrow eyebrow-link" href="__SHEET_VITRINA_V1_WEB_VITRINA_URL__" target="_blank" rel="noreferrer">sheet_vitrina_v1</a>
-        <p class="section-lead">
-          Reports tab остаётся полностью server-driven: daily-report читает два последних closed business day, а stock-report
-          по умолчанию читает последний persisted ready snapshot не новее requested default closed day, а «Выполнение плана» считает
-          факт только из accepted closed-day snapshots <code>fin_buyout_rub</code> + <code>ads_sum</code>.
-        </p>
-
         <div class="subsection-strip" role="tablist" aria-label="Внутренние разделы отчётов">
-          <button class="subsection-button is-active" type="button" data-report-section-button="daily" aria-selected="true">Ежедневные отчёты</button>
-          <button class="subsection-button" type="button" data-report-section-button="wb-finance" aria-selected="false">Финотчёт ВБ</button>
-          <button class="subsection-button" type="button" data-report-section-button="partner" aria-selected="false">Партнёрский отчёт</button>
-          <button class="subsection-button" type="button" data-report-section-button="stock" aria-selected="false">Отчёт по остаткам</button>
+          <button class="subsection-button is-active" type="button" data-report-section-button="wb-finance" aria-selected="true">Финотчёты ВБ</button>
           <button class="subsection-button" type="button" data-report-section-button="plan" aria-selected="false">Выполнение плана</button>
+          <button hidden class="subsection-button" type="button" data-report-section-button="daily" aria-selected="false">Ежедневные отчёты</button>
+          <button hidden class="subsection-button" type="button" data-report-section-button="stock" aria-selected="false">Отчёт по остаткам</button>
+        </div>
+        <div class="subsection-strip" role="tablist" id="financePeriods" aria-label="Виды финансовых отчётов ВБ">
+          <button id="wbFinanceDailyTab" class="subsection-button" type="button" aria-selected="false">Ежедневный</button>
+          <button id="wbFinanceWeeklyTab" class="subsection-button is-active" type="button" aria-selected="true">Еженедельный</button>
+          <button class="subsection-button" type="button" data-report-section-button="partner" aria-selected="false">Партнёрский</button>
         </div>
 
-        <section class="report-panel" data-report-section-panel="daily">
+        <section class="report-panel" data-report-section-panel="daily" hidden>
           <div class="grid">
             <section class="block">
               <h2 class="block-title">Ежедневные отчёты</h2>
@@ -4153,20 +4151,16 @@
         <section class="report-panel" data-report-section-panel="wb-finance" hidden>
           <div class="grid">
             <section class="block">
-              <h2 class="block-title">Финотчёт ВБ</h2>
-              <div class="subsection-strip" role="tablist" aria-label="Период финансового отчёта WB">
-                <button id="wbFinanceWeeklyTab" class="subsection-button is-active" type="button" aria-selected="true">Еженедельный</button>
-                <button id="wbFinanceDailyTab" class="subsection-button" type="button" aria-selected="false">Ежедневный</button>
-              </div>
               <div id="wbFinanceWeeklyPanel">
               <p id="wbFinanceReportPeriod" class="report-period">Еженедельные отчёты Wildberries с начала 2026 года.</p>
               <p class="field-note">Официальный Finance API WB и единая каноническая «Себестоимость наша»: FBS использует exact facility/order handoff WAC, FBO/WB — canonical daily WB WAC.</p>
               <p id="wbFinanceReportStatus" class="section-message">Читаем финансовые отчёты...</p>
-              <section class="report-card">
+              <p id="wbFinanceWarning" class="section-message warning" hidden></p>
+              <details class="workspace-more">
+                <summary>Диагностика финансовых отчётов</summary>
                 <h3>Хранилища Finance</h3>
-                <p class="field-note">Текущие generation, outbox cursor/lag, shadow mismatches, capacity и готовность rollback. Этот статус ничего не переключает.</p>
                 <div id="wbFinanceStorageHealth" class="report-notes"></div>
-              </section>
+              </details>
               <div id="wbFinanceReportContent" hidden>
                 <div id="wbFinanceReportTableWrap" class="wb-finance-table-wrap"></div>
               </div>
@@ -4430,22 +4424,13 @@
 
       <section class="operator-panel" data-tab-panel="factory-order" hidden>
         <a class="eyebrow eyebrow-link" href="__SHEET_VITRINA_V1_WEB_VITRINA_URL__" target="_blank" rel="noreferrer">sheet_vitrina_v1</a>
-        <p class="section-lead">
-          Внутри раздела «Поставки» текущие supply calculation blocks остаются в «Расчёты», WB/FBW registry живёт
-          в «Wildberries», услуги и остатки ФФ ведутся в «ФФ», матрица поставок доступна в «Реестр поставок»,
-          а реестр заказов поставщика доступен в «От поставщика».
-        </p>
-
-        <div class="subsection-strip" role="tablist" aria-label="Внутренние разделы поставок">
-          <button class="subsection-button is-active" type="button" data-supply-mode-button="calculations" aria-selected="true">Расчёты</button>
-          <button class="subsection-button" type="button" data-supply-mode-button="wildberries" aria-selected="false">Wildberries</button>
-          <button class="subsection-button" type="button" data-supply-mode-button="fulfillment" aria-selected="false">ФФ</button>
-          <button class="subsection-button" type="button" data-supply-mode-button="shipment-registry" aria-selected="false">Реестр поставок</button>
-          <button class="subsection-button" type="button" data-supply-mode-button="cny-account" aria-selected="false">Счёт CNY</button>
-          <button class="subsection-button" type="button" data-supply-mode-button="supplier" aria-selected="false">От поставщика</button>
+        <div class="subsection-strip" data-supply-navigation role="tablist" aria-label="Внутренние разделы поставок">
+          <button class="subsection-button is-active" type="button" data-supply-mode-button="supplier" aria-selected="true">Реестр поставок</button>
+          <button class="subsection-button" type="button" data-supply-mode-button="wildberries" aria-selected="false">На WB</button>
+          <button class="subsection-button" type="button" data-supply-mode-button="calculations" aria-selected="false">Расчёты</button>
         </div>
 
-        <section class="supply-mode-panel" data-supply-mode-panel="calculations">
+        <section class="supply-mode-panel" data-supply-mode-panel="calculations" hidden>
         <section class="block" aria-labelledby="shared-stock-title" style="margin-top: 28px;">
           <div class="block-header">
             <h2 id="shared-stock-title" class="block-title">Общий вход для двух расчётов</h2>
@@ -4534,7 +4519,7 @@
                   <h3 id="wbSupplyOverlayTitle">Учесть WB-поставки</h3>
                   <div class="district-selector-actions">
                     <button id="wbSupplyOverlayRefreshButton" class="district-selector-button" type="button">Обновить список</button>
-                    <button id="wbSupplyOverlaySelectEligibleButton" class="district-selector-button" type="button">Выбрать eligible</button>
+                    <button id="wbSupplyOverlaySelectEligibleButton" class="district-selector-button" type="button">Выбрать подходящие</button>
                     <button id="wbSupplyOverlayClearButton" class="district-selector-button" type="button">Сброс</button>
                   </div>
                 </div>
@@ -4555,9 +4540,11 @@
 
         <div class="subsection-strip" role="tablist" aria-label="Внутренние разделы расчёта поставок">
           <button class="subsection-button is-active" type="button" data-supply-section-button="fbs-fulfillment" aria-selected="true">Заказ на фулфилмент (FBS)</button>
-          <button class="subsection-button" type="button" data-supply-section-button="factory" aria-selected="false">Заказ на фабрике · старый WB-сценарий</button>
           <button class="subsection-button" type="button" data-supply-section-button="regional" aria-selected="false">Поставка на Wildberries</button>
-          <button class="subsection-button" type="button" data-supply-section-button="registry" aria-selected="false">Реестр расчётов</button>
+          <button class="subsection-button" type="button" data-supply-section-button="registry" aria-selected="false">История расчётов</button>
+          <details class="workspace-more"><summary>Ещё</summary>
+            <button class="subsection-button" type="button" data-supply-section-button="factory" aria-selected="false">Заказ на фабрике · старый WB-сценарий</button>
+          </details>
         </div>
 
         <section class="supply-panel" data-supply-section-panel="fbs-fulfillment">
@@ -4749,7 +4736,7 @@
                   <input type="radio" name="factoryInboundSource" value="supplier_registry">
                   <span>
                     <strong>Реестр поставщика</strong>
-                    <span>Использовать matched product lines из «От поставщика»; дата приёмки = дата отгрузки + 30 дней.</span>
+                    <span>Использовать matched product lines из реестра поставок; дата приёмки = дата отгрузки + 30 дней.</span>
                   </span>
                 </label>
               </div>
@@ -5203,7 +5190,7 @@
         </section>
 
         <section class="supply-mode-panel" data-supply-mode-panel="supplier" hidden>
-          <iframe id="supplierShipmentsFrame" class="supplier-shipments-frame" title="От поставщика"></iframe>
+          <iframe id="supplierShipmentsFrame" class="supplier-shipments-frame" title="Реестр поставок"></iframe>
         </section>
 
         <section class="supply-mode-panel" data-supply-mode-panel="cny-account" hidden>
@@ -5252,7 +5239,7 @@
                 <label for="cnyOpeningRubInput">Opening RUB value</label>
                 <input id="cnyOpeningRubInput" type="number" min="0" step="0.01" inputmode="decimal">
               </div>
-              <button id="cnyOpeningSaveButton" class="action-button secondary-button" type="button">Сохранить opening</button>
+              <button id="cnyOpeningSaveButton" class="action-button secondary-button" type="button">Сохранить начальный остаток</button>
             </div>
             <p id="cnyAccountMessage" class="section-message"></p>
             <div id="cnySourceReceipt" hidden></div>
@@ -5289,7 +5276,7 @@
                 </table>
               </div>
             </section>
-            <h3 class="block-title" style="margin-top: 18px;">Ledger operations</h3>
+            <h3 class="block-title" style="margin-top: 18px;">Операции по счёту</h3>
             <div class="cny-account-table-wrap">
               <table class="cny-account-table" aria-label="CNY ledger operations">
                 <thead>
@@ -5317,8 +5304,7 @@
         <section class="supply-mode-panel" data-supply-mode-panel="fulfillment" hidden>
           <div class="subsection-strip" role="tablist" aria-label="Разделы ФФ">
             <button class="subsection-button is-active" type="button" data-ff-section-button="services" aria-selected="true">Услуги ФФ</button>
-            <button class="subsection-button" type="button" data-ff-section-button="stocks" aria-selected="false">Остатки ФФ ↗</button>
-            <button class="subsection-button" type="button" data-ff-section-button="operations" aria-selected="false">Операции остатков ФФ</button>
+            <button class="subsection-button" type="button" data-ff-section-button="operations" aria-selected="false">Движения</button>
           </div>
           <section class="block fulfillment-services-block ff-section-panel" data-ff-section-panel="services" aria-labelledby="fulfillmentServicesTitle">
             <div class="wb-supplies-header">
@@ -5374,7 +5360,7 @@
           <section class="block ff-section-panel" data-ff-section-panel="operations" aria-labelledby="ffStockTitle" hidden>
             <div class="wb-supplies-header">
               <div>
-                <h2 id="ffStockTitle" class="wb-supplies-title">Операции остатков ФФ</h2>
+                <h2 id="ffStockTitle" class="wb-supplies-title">Движения</h2>
                 <p class="wb-supplies-lead">Оприходования, списания и журнал канонического FF ledger. Текущий остаток показан в разделе «Остатки → Склады и себестоимость».</p>
               </div>
               <div class="block-actions">
@@ -5497,10 +5483,13 @@
               </div>
               <div class="block-actions">
                 <button id="wbSuppliesRefreshButton" class="action-button primary-button" type="button">Обновить поставки</button>
-                <button id="wbSuppliesBackfillButton" class="action-button" type="button" title="Одноразовая полная синхронизация всех доступных поставок WB. Может выполняться долго.">Загрузить всю историю</button>
+
               </div>
             </div>
 
+            <details class="workspace-more">
+              <summary>Дополнительно</summary>
+                <button id="wbSuppliesBackfillButton" class="action-button" type="button" title="Одноразовая полная синхронизация всех доступных поставок WB. Может выполняться долго.">Загрузить всю историю</button>
             <section class="block" aria-labelledby="wbSuppliesTransitHealthTitle">
               <div class="block-header">
                 <h3 id="wbSuppliesTransitHealthTitle" class="block-title">Транзитная стоимость</h3>
@@ -5516,8 +5505,9 @@
                 <span class="wb-supplies-chip">Collector: неизвестно</span>
                 <span class="wb-supplies-chip">Coverage: —</span>
               </div>
-              <p id="wbSuppliesTransitError" class="wb-supplies-message"></p>
             </section>
+            </details>
+            <p id="wbSuppliesTransitError" class="wb-supplies-message"></p>
 
             <div class="wb-supplies-filters" aria-label="Фильтры поставок Wildberries">
               <div class="field">
@@ -6106,8 +6096,8 @@
       const OPERATOR_UI_STORAGE_KEY = "wb-core:sheet-vitrina-v1:operator-ui-state:v1";
       const OPERATOR_UI_STORAGE_VERSION = 1;
       const DEFAULT_ACTIVE_TAB = "vitrina";
-      const DEFAULT_REPORT_SECTION = "daily";
-      const DEFAULT_SUPPLY_MODE = "calculations";
+      const DEFAULT_REPORT_SECTION = "wb-finance";
+      const DEFAULT_SUPPLY_MODE = "supplier";
       const DEFAULT_SUPPLY_SECTION = "fbs-fulfillment";
       const VALID_TABS = new Set(["vitrina", "factory-order", "reports"]);
       const VALID_REPORT_SECTIONS = new Set(["daily", "wb-finance", "partner", "stock", "plan"]);
@@ -6233,10 +6223,15 @@
       const operatorQuery = new URLSearchParams(window.location.search);
       const stockReportEmbedMode = isEmbeddedMode && operatorQuery.get("stock_report_embed") === "1";
       if (stockReportEmbedMode) document.body.classList.add("stock-report-only");
-      if (isEmbeddedMode && !stockReportEmbedMode) {
-        const legacyStockButton = reportSectionButtons.find((button) => button.dataset.reportSectionButton === "stock");
-        if (legacyStockButton) legacyStockButton.hidden = true;
-      }
+      const requestedOperation = operatorQuery.get("operation_id") || "";
+      const cnyOperationId = /^supplier_financial_(?:batch_)?[a-f0-9]{32}$/.test(requestedOperation) ? requestedOperation : "";
+      const workspace = cnyOperationId ? "cny-account" : isEmbeddedMode ? operatorQuery.get("workspace") : "";
+      const standaloneSupplyView = ["operations", "services", "cny-account"].includes(workspace);
+      document.querySelector("[data-supply-navigation]").hidden = standaloneSupplyView;
+      document.querySelector('[data-supply-mode-panel="fulfillment"] .subsection-strip').hidden = standaloneSupplyView;
+      const initializedTabs = new Set();
+      let calculationInputsLoaded = false;
+      let planBaselineRequested = false;
       const configuredInitialTab = normalizePersistedSectionName(config.initial_tab, VALID_TABS, DEFAULT_ACTIVE_TAB);
       let activeJobId = null;
       let completedJob = null;
@@ -6270,7 +6265,7 @@
       let persistedOperatorUiState = readPersistedOperatorUiState();
       let factoryInboundSource = normalizeFactoryInboundSource(persistedOperatorUiState.factory_inbound_source);
       let stockFfSource = normalizeStockFfSource(persistedOperatorUiState.stock_ff_source);
-      let activeFfSection = normalizePersistedSectionName(persistedOperatorUiState.ff_section, VALID_FF_SECTIONS, DEFAULT_FF_SECTION);
+      let activeFfSection = normalizePersistedSectionName(["operations", "services"].includes(workspace) ? workspace : operatorQuery.get("ff_section") || persistedOperatorUiState.ff_section, VALID_FF_SECTIONS, DEFAULT_FF_SECTION);
       let regionalIncludedDistrictKeys = sanitizeRegionalDistrictKeys(
         persistedOperatorUiState.wb_regional_included_district_keys,
         { fallbackToAll: true }
@@ -6322,6 +6317,25 @@
       let fulfillmentServicesLoading = false;
       let fulfillmentServicesUploading = false;
       let fulfillmentServicesPayload = null;
+      let requestedUploads = workspace === "services" ? operatorQuery.getAll("ff_upload") : [];
+      function revealServiceUploads() {
+        if (!requestedUploads.length || !fulfillmentServicesPayload) return;
+        let first;
+        for (const cell of fulfillmentUploadsBody.querySelectorAll("[data-fulfillment-upload-id]")) {
+          const match = requestedUploads.includes(cell.dataset.fulfillmentUploadId);
+          const row = cell.closest("tr");
+          row.classList.toggle("linked-upload", match);
+          if (!first && match) first = row;
+        }
+        requestedUploads = [];
+        if (first) requestAnimationFrame(() => first.scrollIntoView({block: "center"}));
+        else setFulfillmentServicesMessage("Связанный документ отсутствует в списке загрузок.", "warning");
+      }
+      if (workspace === "services") window.addEventListener("message", event => {
+        if (event.origin !== location.origin || event.source !== window.parent || event.data?.type !== "wbc_reveal_uploads") return;
+        requestedUploads = event.data.ids;
+        if (Array.isArray(requestedUploads)) revealServiceUploads();
+      });
       const fulfillmentAcceptance = document.getElementById("fulfillmentAcceptance");
       const fulfillmentRecoveryKey = "fulfillment-operation-v1:" + String(config.user_config_key || "local_operator");
       let fulfillmentPending = null;
@@ -7069,6 +7083,20 @@
         if (!options || options.persist !== false) {
           writePersistedOperatorUiState({ active_tab: activeTabName });
         }
+        if (!initializedTabs.has(activeTabName)) {
+          initializedTabs.add(activeTabName);
+          if (activeTabName === "reports") {
+            const saved = operatorQuery.get("report_section") || persistedOperatorUiState.report_section || DEFAULT_REPORT_SECTION;
+            activateReportSection(stockReportEmbedMode ? "stock" : ["partner", "plan"].includes(saved) ? saved : DEFAULT_REPORT_SECTION, {persist: false});
+          } else if (activeTabName === "factory-order") {
+            const saved = operatorQuery.get("supply_mode") || persistedOperatorUiState.supply_mode;
+            const start = ["wildberries", "calculations", "supplier"].includes(saved) ? saved : DEFAULT_SUPPLY_MODE;
+            const view = standaloneSupplyView ? (workspace === "cny-account" ? workspace : "fulfillment") : start;
+            activateSupplyMode(view, {persist: false});
+          } else if (!config.independent_supplier_read) {
+            loadStatus();
+          }
+        }
         scheduleEmbeddedHeightPost();
         return activeTabName;
       }
@@ -7094,10 +7122,19 @@
         if (activeModeName === "supplier" && supplierShipmentsFrame && !supplierShipmentsFrame.src) {
           const supplierUrl = new URL(config.supplier_ui_path || "/sheet-vitrina-v1/supplier", window.location.origin);
           supplierUrl.searchParams.set("embedded", "operator");
+          if (supplierUrl.pathname === "/sheet-vitrina-v1/supplier-view") {
+            supplierShipmentsFrame.addEventListener("load", function checkSupplierPage() {
+              const page = supplierShipmentsFrame.contentDocument;
+              if (!page || !page.querySelector('form[action*="login"] input[type="password"]')) return;
+              supplierShipmentsFrame.removeEventListener("load", checkSupplierPage);
+              supplierShipmentsFrame.src = "/sheet-vitrina-v1/supplier?embedded=operator";
+            });
+          }
           supplierShipmentsFrame.src = supplierUrl.pathname + supplierUrl.search;
         }
         if (activeModeName === "calculations") {
-          loadFactoryStatus();
+          const current = document.querySelector('[data-supply-section-button][aria-selected="true"]');
+          activateSupplySection(calculationInputsLoaded && current ? current.dataset.supplySectionButton : persistedOperatorUiState.supply_section || DEFAULT_SUPPLY_SECTION, {persist: false});
         }
         if (activeModeName === "wildberries") {
           ensureWbSuppliesLoaded();
@@ -7163,6 +7200,17 @@
         supplySectionPanels.forEach((panel) => {
           panel.hidden = panel.dataset.supplySectionPanel !== activeSectionName;
         });
+        document.getElementById("shared-stock-title").closest("section").hidden = activeSectionName === "registry";
+        if (!config.independent_supplier_read && activeSectionName !== "registry" && !calculationInputsLoaded) {
+          calculationInputsLoaded = true;
+          loadFactoryStatus();
+          syncFbsHistoryModeControls();
+          loadRegionalStatus();
+          loadWbSupplyOverlayOptions({silent: true});
+          void loadWbWarehouseExclusionSettings()
+            .catch(error => setWbWarehouseExclusionMessage("Не удалось прочитать сохранённую настройку: " + error.message, "error"))
+            .finally(() => loadWbWarehouseExclusionOptions());
+        }
         if (!config.independent_supplier_read && activeSectionName === "registry" && !supplyCalculationRegistryLoaded) {
           loadSupplyCalculationRegistry();
         }
@@ -7179,8 +7227,11 @@
       function activateReportSection(sectionName, options) {
         const activeSectionName = normalizePersistedSectionName(sectionName, VALID_REPORT_SECTIONS, DEFAULT_REPORT_SECTION);
         closeOperatorFloatingControls();
+        const partner = activeSectionName === "partner";
+        document.getElementById("financePeriods").hidden = !partner && activeSectionName !== "wb-finance";
         reportSectionButtons.forEach((button) => {
-          const selected = button.dataset.reportSectionButton === activeSectionName;
+          const selected = button.dataset.reportSectionButton === activeSectionName ||
+            (partner && button.dataset.reportSectionButton === "wb-finance");
           button.classList.toggle("is-active", selected);
           button.setAttribute("aria-selected", selected ? "true" : "false");
         });
@@ -7190,8 +7241,17 @@
         if (!options || options.persist !== false) {
           writePersistedOperatorUiState({ report_section: activeSectionName });
         }
-        if (!config.independent_supplier_read && activeSectionName === "wb-finance" && !wbFinanceReportLoaded) {
-          loadWbFinanceReport();
+        if (activeSectionName === "plan" && !planBaselineRequested) {
+          planBaselineRequested = true;
+          loadPlanReportBaselineStatus();
+        }
+        if (activeSectionName === "wb-finance") {
+          activateWbFinancePeriod(wbFinancePeriodActive);
+        } else if (partner) {
+          for (const button of [wbFinanceDailyTab, wbFinanceWeeklyTab]) {
+            button.classList.remove("is-active");
+            button.setAttribute("aria-selected", "false");
+          }
         }
         if (!config.independent_supplier_read && activeSectionName === "partner" && !partnerReportLoaded) {
           loadPartnerReportOptions();
@@ -7441,8 +7501,12 @@
       reportSectionButtons.forEach((button) => {
         button.addEventListener("click", () => activateReportSection(button.dataset.reportSectionButton));
       });
-      wbFinanceWeeklyTab.addEventListener("click", () => activateWbFinancePeriod("weekly"));
-      wbFinanceDailyTab.addEventListener("click", () => activateWbFinancePeriod("daily"));
+      function selectFinancePeriod(period) {
+        wbFinancePeriodActive = period;
+        activateReportSection("wb-finance");
+      }
+      wbFinanceWeeklyTab.addEventListener("click", () => selectFinancePeriod("weekly"));
+      wbFinanceDailyTab.addEventListener("click", () => selectFinancePeriod("daily"));
 
       if (partnerReportNmId) {
         partnerReportNmId.addEventListener("change", applyPartnerSavedSettings);
@@ -11651,7 +11715,7 @@
         }
         if (cnyOpeningSaveButton) {
           cnyOpeningSaveButton.disabled = cnyAccountLoading || cnyAccountOpeningSaving || deleteBusy;
-          cnyOpeningSaveButton.textContent = cnyAccountOpeningSaving ? "Сохраняем..." : "Сохранить opening";
+          cnyOpeningSaveButton.textContent = cnyAccountOpeningSaving ? "Сохраняем..." : "Сохранить начальный остаток";
         }
         if (cnyConversionsBody) {
           cnyConversionsBody.querySelectorAll("[data-cny-delete-document]").forEach((button) => {
@@ -12069,6 +12133,20 @@
         return text;
       }
 
+      // WB costs and service uploads may now be open in separate panes.
+      function refreshServiceAmounts() {
+        if (workspace === "services" && window.parent !== window) {
+          window.parent.postMessage({type: "wbc_services_updated"}, location.origin);
+        }
+        if (wbSuppliesInitialized) return loadWbSupplies({skipInitialSync:true, preserveMessage:true});
+      }
+      window.addEventListener("message", event => {
+        if (event.origin === location.origin && event.source === window.parent &&
+            event.data?.type === "wbc_services_updated" && !standaloneSupplyView && wbSuppliesInitialized) {
+          loadWbSupplies({skipInitialSync:true, preserveMessage:true});
+        }
+      });
+
       function setFulfillmentServicesMessage(message, tone) {
         if (!fulfillmentServicesMessage) {
           return;
@@ -12121,6 +12199,7 @@
           let detailPayload = options && options.detail ? options.detail : null;
           fulfillmentServicesPayload = { list: listPayload, detail: detailPayload };
           renderFulfillmentServices(fulfillmentServicesPayload);
+          revealServiceUploads();
         } catch (error) {
           renderFulfillmentServices({ list: { uploads: [] }, detail: null });
           setFulfillmentServicesMessage(
@@ -12191,7 +12270,11 @@
             fulfillmentAcceptance.hidden = false;
             window.OperatorAcceptance.renderReceipt(fulfillmentAcceptance, checked.operation, {
               onClose:function(){fulfillmentAcceptance.hidden=true;},
-              onJournal:function(operation){window.top.location.assign("/sheet-vitrina-v1/operations?operation_id="+encodeURIComponent(operation.operation_id));}
+              onJournal:function(operation) {
+                const params = {domain: "fulfillment_services", operation_id: operation.operation_id};
+                if (window.parent !== window) window.parent.postMessage({type: "wbc_open_journal", ...params}, location.origin);
+                else location.assign("/sheet-vitrina-v1/vitrina?tab=journal&" + new URLSearchParams(params));
+              }
             });
             if (checked.operation.processing_not_applicable === true) {
               const stage = fulfillmentAcceptance.querySelector(".ff-operation-status");
@@ -12242,7 +12325,7 @@
           } catch (_) {} // One mutation only; all uncertainty resolves by GET.
           if (fulfillmentFileInput) fulfillmentFileInput.value="";
           await recoverFulfillmentOperation();
-          if (!fulfillmentPending && wbSuppliesInitialized) await loadWbSupplies({skipInitialSync:true,preserveMessage:true});
+          if (!fulfillmentPending) await refreshServiceAmounts();
         } catch (error) {
           if (fulfillmentPending) showFulfillmentUnknown();
           else setFulfillmentServicesMessage(error instanceof Error ? error.message : String(error),"error");
@@ -12543,7 +12626,7 @@
             }
           } catch (_) {}
           await recoverFulfillmentOperation();
-          if (!fulfillmentPending && wbSuppliesInitialized) await loadWbSupplies({skipInitialSync:true,preserveMessage:true});
+          if (!fulfillmentPending) await refreshServiceAmounts();
         } finally {
           fulfillmentDeletingUploadId="";
           renderFulfillmentServices(fulfillmentServicesPayload || {list:{uploads:[]},detail:null});
@@ -13798,8 +13881,15 @@
           const fulfillmentStorageSub = fulfillmentStorageValue !== null && fulfillmentStorageValue !== undefined && Number(fulfillmentStorageValue) > 0
             ? "<span class=\"wb-supplies-sub\">в т.ч. хранение: " + escapeHtml(row.fulfillment_storage_per_unit_display || "₽/шт —") + "</span>"
             : "";
+          const uploadIds = Array.isArray(row.fulfillment_upload_ids) ? row.fulfillment_upload_ids.filter(Boolean) : [];
+          const documentQuery = new URLSearchParams({tab: "warehouses", warehouse: "ff", ff_section: "services"});
+          uploadIds.forEach(id => documentQuery.append("ff_upload", id));
+          const amount = escapeHtml(formatWbRub(fulfillmentValue));
+          const linkedAmount = uploadIds.length
+            ? '<a data-linked-uploads class="dataset-file-link" title="Открыть документы услуг ФФ" target="_top" href="/sheet-vitrina-v1/vitrina?' + escapeHtml(documentQuery.toString()) + '">' + amount + '</a>'
+            : amount;
           const fulfillmentCell = fulfillmentValue !== null && fulfillmentValue !== undefined
-            ? "<span class=\"wb-supplies-main\">" + escapeHtml(formatWbRub(fulfillmentValue)) + "</span><span class=\"wb-supplies-sub\">" + escapeHtml(row.fulfillment_per_unit_display || "₽/шт —") + "</span>" + fulfillmentStorageSub
+            ? "<span class=\"wb-supplies-main\">" + linkedAmount + "</span><span class=\"wb-supplies-sub\">" + escapeHtml(row.fulfillment_per_unit_display || "₽/шт —") + "</span>" + fulfillmentStorageSub
             : lateFees ? "" : "<span class=\"wb-supplies-main\">—</span>";
           const warehouseFact = row.warehouse_fact_line
             ? "<span class=\"wb-supplies-sub\">" + escapeHtml(row.warehouse_fact_line) + "</span>"
@@ -15531,6 +15621,9 @@
           if (bytes >= 1024 ** 2) return (bytes / (1024 ** 2)).toFixed(1).replace(".", ",") + " МБ";
           return new Intl.NumberFormat("ru-RU").format(bytes) + " Б";
         };
+        const warning = document.getElementById("wbFinanceWarning");
+        warning.hidden = !(lag || tailLag || mismatches || deadLetters || state === "unknown");
+        warning.textContent = warning.hidden ? "" : "Проверьте полноту данных в диагностике финансовых отчётов.";
         wbFinanceStorageHealth.innerHTML =
           "<p class=\"section-message " + tone + "\">" +
           escapeHtml("Состояние: " + state + "; canonical: " + canonical + (health.implicit_manifest ? "; implicit monolith" : "") + ".") +
@@ -16063,7 +16156,7 @@
         sourceReceiptBox.replaceChildren(note,close);close.focus();
       }
       function showSourceReceipt(receipt) {
-        if (!sourceReceiptDialog.open) sourceReceiptDialog.showModal();
+        window.OperatorAcceptance.openReceiptDialog(sourceReceiptDialog, receipt);
         window.OperatorAcceptance.renderReceipt(sourceReceiptBox,receipt,{onClose:()=>sourceReceiptDialog.close()});
       }
       async function readSourceOperation(ref) {
@@ -16457,22 +16550,20 @@
         shipmentRegistryBody.addEventListener("change", handleShipmentRegistryExpensesChange);
       }
       updateShipmentRegistryCompareState();
-      cnySourceAcceptance = window.CnySourceAcceptance.create({
-        scope: config.user_config_key, path: config.cny_account_path, operationPath: config.supplier_shipments_path,
-        container: document.getElementById("cnySourceReceipt"),
-        onLock: locked => {cnySourceLocked = locked; updateCnyAccountBusyState();},
-        onError: error => setCnyAccountMessage(error.message || String(error), "warning"),
-        onRecovered: async () => {
-          setCnyAccountMessage("", ""); await loadCnyAccount({preserveMessage: true, preserveDataOnError: true});
-          const frameSource = supplierShipmentsFrame && supplierShipmentsFrame.getAttribute("src");
-          if (frameSource) supplierShipmentsFrame.setAttribute("src", frameSource);
-        }
-      });
-      cnySourceAcceptance.recover().catch(error => setCnyAccountMessage(error.message || String(error), "warning"));
-      const cnyOperationId = new URLSearchParams(location.search).get("operation_id");
-      if (cnyOperationId && /^supplier_financial_(?:batch_)?[a-f0-9]{32}$/.test(cnyOperationId)) {
-        activateSupplyMode("cny-account");
-        cnySourceAcceptance.showOperation(cnyOperationId).catch(error => setCnyAccountMessage(error.message || String(error), "warning"));
+      if ((!isEmbeddedMode || workspace === "cny-account") && !config.independent_supplier_read) {
+        cnySourceAcceptance = window.CnySourceAcceptance.create({
+          scope: config.user_config_key, path: config.cny_account_path, operationPath: config.supplier_shipments_path,
+          container: document.getElementById("cnySourceReceipt"),
+          onLock: locked => {cnySourceLocked = locked; updateCnyAccountBusyState();},
+          onError: error => setCnyAccountMessage(error.message || String(error), "warning"),
+          onRecovered: async () => {
+            setCnyAccountMessage("", ""); await loadCnyAccount({preserveMessage: true, preserveDataOnError: true});
+            const frameSource = supplierShipmentsFrame && supplierShipmentsFrame.getAttribute("src");
+            if (frameSource) supplierShipmentsFrame.setAttribute("src", frameSource);
+          }
+        });
+        const read = cnyOperationId ? cnySourceAcceptance.showOperation(cnyOperationId) : cnySourceAcceptance.recover();
+        read.catch(error => setCnyAccountMessage(error.message || String(error), "warning"));
       }
       updateCnyAccountBusyState();
       if (cnyAccountUploadButton && cnyAccountFileInput) {
@@ -16803,6 +16894,15 @@
       });
       if (wbSuppliesTableBody) {
         wbSuppliesTableBody.addEventListener("click", (event) => {
+          const services = event.target.closest("[data-linked-uploads]");
+          if (services) {
+            if (window.parent !== window && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+              event.preventDefault();
+              const ids = new URL(services.href).searchParams.getAll("ff_upload");
+              window.parent.postMessage({type: "wbc_workspace_route", mode: "fulfillment", section: "services", ids}, location.origin);
+            }
+            return;
+          }
           if (event.target.closest(".wb-late-fee")) return;
           const row = event.target.closest("[data-wb-supply-id]");
           if (!row) {
@@ -16899,6 +16999,28 @@
       if (window.parent !== window && !config.independent_supplier_read) {
         window.parent.postMessage({type: "wbc_notification_supply_ready", can_open_notification_supply: true}, window.location.origin);
       }
+      if (!standaloneSupplyView && !stockReportEmbedMode) {
+        const mode = operatorQuery.get("supply_mode");
+        const report = operatorQuery.get("report_section");
+        const target = new URL("/sheet-vitrina-v1/vitrina", location.origin);
+        if (mode === "cny-account") {
+          target.searchParams.set("tab", "finance");
+          target.searchParams.set("finance_view", "cny");
+        } else if (mode === "fulfillment") {
+          target.searchParams.set("tab", "warehouses");
+          target.searchParams.set("warehouse", "ff");
+          target.searchParams.set("ff_section", operatorQuery.get("ff_section") || "services");
+        } else if (report === "stock") {
+          target.searchParams.set("tab", "warehouses");
+          target.searchParams.set("warehouse_section", "stock-monitor");
+        }
+        if (target.search) {
+          if (window.parent !== window) {
+            window.parent.postMessage({type: "wbc_workspace_route", mode, report, section: operatorQuery.get("ff_section")}, location.origin);
+          } else location.replace(target.href);
+          return;
+        }
+      }
       const notificationSupplyId = String(operatorQuery.get("notification_supply_id") || "");
       if (notificationSupplyId) window.setTimeout(() => openNotificationSupply(notificationSupplyId), 0);
       setupOperatorFloatingControlListeners();
@@ -16922,25 +17044,7 @@
       renderWbSuppliesStatusOptions([]);
       renderWbSupplyOverlayOptions(null);
       activateTab(
-        isEmbeddedMode ? configuredInitialTab : (persistedOperatorUiState.active_tab || DEFAULT_ACTIVE_TAB),
-        { persist: !isEmbeddedMode }
-      );
-      activateReportSection(
-        stockReportEmbedMode
-          ? "stock"
-          : (
-              isEmbeddedMode && (operatorQuery.get("report_section") || persistedOperatorUiState.report_section) === "stock"
-                ? DEFAULT_REPORT_SECTION
-                : (operatorQuery.get("report_section") || persistedOperatorUiState.report_section || DEFAULT_REPORT_SECTION)
-            ),
-        { persist: !isEmbeddedMode }
-      );
-      activateSupplyMode(
-        config.independent_supplier_read ? "supplier" : (operatorQuery.get("supply_mode") || persistedOperatorUiState.supply_mode || DEFAULT_SUPPLY_MODE),
-        { persist: !isEmbeddedMode }
-      );
-      activateSupplySection(
-        persistedOperatorUiState.supply_section || DEFAULT_SUPPLY_SECTION,
+        standaloneSupplyView ? "factory-order" : isEmbeddedMode ? configuredInitialTab : (persistedOperatorUiState.active_tab || DEFAULT_ACTIVE_TAB),
         { persist: !isEmbeddedMode }
       );
           setupEmbeddedHeightObserver();
@@ -16950,24 +17054,6 @@
       renderStockReportSkuSelector();
       renderStockReportColumnSelector();
       renderStockReportIdle();
-      if (!config.independent_supplier_read) {
-      loadStatus();
-      loadDailyReport();
-      loadPlanReportBaselineStatus();
-      loadFactoryStatus();
-      syncFbsHistoryModeControls();
-      loadRegionalStatus();
-      loadWbSupplyOverlayOptions({ silent: true });
-      void loadWbWarehouseExclusionSettings()
-        .catch((error) => {
-          setWbWarehouseExclusionMessage(
-            "Не удалось прочитать сохранённую настройку: " +
-              (error instanceof Error ? error.message : String(error)),
-            "error"
-          );
-        })
-        .finally(() => loadWbWarehouseExclusionOptions());
-      }
     })();
   </script>
 </body>

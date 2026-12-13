@@ -235,7 +235,7 @@ class BalanceTests(unittest.TestCase):
             context.route(base+'/**',routes)
             with patch.object(block,'_start_apply_worker_if_needed') as worker:
                 page.goto(base+web.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=sku-management')
-                page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True);page.wait_for_timeout(300)
+                page.evaluate("activateSkuManagementSubtab('inventory-balance')");page.wait_for_timeout(300)
                 page.evaluate('calc=>{state.inventoryBalance.operatorScope="synthetic-confirmed-operands";state.inventoryBalance.loaded=true;state.inventoryBalance.loadRequestToken++;installInventoryBalanceCalculation(calc);state.inventoryBalance.selectedNmIds.add(calc.rows[0].nm_id);state.inventoryBalance.explicitSelectionNmIds.add(calc.rows[0].nm_id);renderInventoryBalance();openInventoryBalanceConfirmation("live");}',calc)
                 preview=page.evaluate('()=>inventoryBalanceConfirmBodyNode.textContent')
                 armed[0]=True;page.locator('[data-inventory-balance-confirm-start]').click()

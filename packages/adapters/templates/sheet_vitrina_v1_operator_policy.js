@@ -42,21 +42,26 @@
     }
     function show(receipt){container.hidden=false;OperatorAcceptance.renderReceipt(container,receipt,{onClose:()=>{container.hidden=true;}});}
     function showUnknown(){container.hidden=false;OperatorAcceptance.renderState(container,null);const button=document.createElement('button');button.type='button';button.textContent='Проверить сохранение';button.addEventListener('click',restore);container.appendChild(button);}
-    async function read(id,kind,captured){
+    async function read(id,kind,captured,present=true){
       const before=known.get(id);
       const result=await OperatorAcceptance.readSameOperation({operation_id:id,domain:kind},async()=>{
         const response=await fetch(config.policy_operations_path+kind+'/'+id,{headers:{Accept:'application/json'}});
         if(!response.ok)return null;return response.json();
       });
-      if(result.status==='accepted'){known.set(id,result.operation);unknown.delete(id);if(captured===generation)show(result.operation);return result.operation;}
+      if(result.status==='accepted'){known.set(id,result.operation);unknown.delete(id);if(captured===generation && present)show(result.operation);return result.operation;}
       if(known.has(id)&&known.get(id)!==before)return known.get(id);
       unknown.add(id);if(captured===generation)showUnknown();return null;
     }
-    async function restore(){
+    async function restore({background = false} = {}){
       try{
         refresh();const captured=++generation;
-        for(const [id,kind] of refs){await read(id,kind,captured);if(captured!==generation)return;}
+        const linked = new URLSearchParams(location.search).get("policy_operation_id");
+        for(const [id,kind] of refs){
+          await read(id,kind,captured,!background || linked===id);
+          if(captured!==generation)return;
+        }
         if(unknown.size)showUnknown();
+        else if(background && !linked && container.querySelector('[data-state="unknown"]')) container.hidden=true;
       }catch(_){showUnknown();}
     }
     async function submit(kind,url,payload){
@@ -85,7 +90,7 @@
         });
       }finally{busy=false;}
     }
-    function onReturn(){restore();}
+    function onReturn(){restore({background:true});}
     window.addEventListener('storage',event=>{if(event.key===null||DOMAINS.some(kind=>event.key===key(kind)))onReturn();});
     window.addEventListener('pageshow',onReturn);window.addEventListener('focus',onReturn);
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')onReturn();});

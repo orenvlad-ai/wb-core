@@ -11,6 +11,47 @@
     cancelled: "Отменено"
   });
   const unaccepted = new Set(["draft", "preview", "staged", "parsed", "validation"]);
+  // Pause automatic confirmations across the shell and native forms. Receipt
+  // validation, pending-operation recovery and explicit journal details stay live.
+  const receiptPopupsEnabled = false;
+  function receiptWarning(receipt) {
+    if (!acceptedOperation(receipt)) return "";
+    const uncertain = receipt.state === "needs_attention" ||
+      (Array.isArray(receipt.children) && receipt.children.some(child => ["ambiguous", "failed", "rejected"].includes(child?.outcome)));
+    return uncertain ? text(receipt.reason_ru) || "Результат операции требует проверки. Откройте журнал операций." : "";
+  }
+
+  function openReceiptDialog(dialog, receipt) {
+    if (!receiptPopupsEnabled && acceptedOperation(receipt)) {
+      if (dialog.open) dialog.close();
+      const reason = receiptWarning(receipt);
+      const editor = Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"]'))
+        .find(node => node !== dialog && node.getClientRects().length);
+      const source = {
+        "operator-ai-settings-receipt": "[data-autoanswers-error]",
+        "operator-analysis-settings-receipt": "[data-feedbacks-prompt-status]",
+        "operator-complaint-schedule-receipt": "[data-feedbacks-auto-error]",
+        "operator-complaint-run-receipt": "[data-feedbacks-auto-error]"
+      }[dialog.id];
+      const owner = source && document.querySelector(source);
+      const target = editor || document.querySelector("[data-unified-tab-panel]:not([hidden])")
+        || document.querySelector("main") || document.body;
+      const key = dialog.id || "operator-receipt";
+      const existing = Array.from(document.querySelectorAll("[data-operation-warning]"))
+        .find(node => node.dataset.operationWarning === key);
+      if (existing) existing.remove();
+      if (reason) {
+        const note = make("p", "section-message warning", reason);
+        note.dataset.operationWarning = key;
+        note.setAttribute("role", "alert");
+        if (owner && !editor) owner.after(note);
+        else target.prepend(note);
+      }
+      return;
+    }
+    if (!dialog.open) dialog.showModal();
+  }
+
   const popups = new WeakMap();
   const dismissedOperations = new WeakMap();
   let lastTrigger = null;
@@ -264,6 +305,19 @@
     const link = make(callback || path ? "a" : "span", "ff-operation-link", "Журнал операций");
     if (callback || path) {
       link.href = path || "#";
+      if (!callback && path.split("?")[0] === "/sheet-vitrina-v1/operations") {
+        link.addEventListener("click", event => {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+          const shell = window.top;
+          try {
+            if (!shell || !shell.document.querySelector("[data-operator-journal-link]")) return;
+          } catch (_) { return; }
+          event.preventDefault();
+          const params = new URL(path, location.origin).searchParams;
+          shell.postMessage({type: "wbc_open_journal", domain: params.get("domain") || receipt.domain,
+            operation_id: params.get("operation_id") || receipt.operation_id}, location.origin);
+        });
+      }
       if (callback) link.addEventListener("click", function (event) {
         event.preventDefault();
         callback(receipt, event);
@@ -286,7 +340,7 @@
     const refresh = current && current.operationId === receipt.operation_id && options.mode !== "inline";
     const focusState = refresh ? current.focus() : null;
     if (!refresh) dismissPopup(container, false);
-    const modal = Boolean(refresh) || options.mode !== "inline" && !container.closest("dialog");
+    const modal = receiptPopupsEnabled && (Boolean(refresh) || options.mode !== "inline" && !container.closest("dialog"));
     const section = make("section", "ff-operation-receipt");
     section.dataset.ffOperationReceipt = receipt.operation_id;
     section.setAttribute("role", "status");
@@ -335,7 +389,7 @@
     if (refresh) current.refresh(receipt, options, focusState);
     else if (modal && dismissedOperations.get(container)?.has(receipt.operation_id)) container.hidden = true;
     else if (modal) { container.hidden = false; receiptPopup(container, section, receipt, options); }
-    else if (!section.closest("[hidden]") && section.getClientRects().length) section.focus({preventScroll: true});
+    else if (options.mode === "inline" && !section.closest("[hidden]") && section.getClientRects().length) section.focus({preventScroll: true});
     return section;
   }
 
@@ -497,7 +551,7 @@
     let dialog=document.getElementById('operator-feedback-receipt');
     if(!dialog){dialog=make('dialog','');dialog.id='operator-feedback-receipt';document.body.appendChild(dialog);}
     renderReceipt(dialog,result && result.acceptance || result,{onClose:()=>dialog.close()});
-    if(!dialog.open && typeof dialog.showModal==='function')dialog.showModal();
+    openReceiptDialog(dialog, result && result.acceptance || result);
     // Unknown receipts still need a close control, but never a submit action.
     if(!acceptedOperation(result && result.acceptance || result)){
       const close=make('button','button','Закрыть');close.type='button';close.onclick=()=>dialog.close();dialog.appendChild(close);
@@ -509,5 +563,5 @@
     if(dialog && dialog.open)showFeedbackReceipt(result);
   }
 
-  window.OperatorAcceptance = Object.freeze({acceptedOperation, renderReceipt, renderState, stateNode, readSameOperation, journalLink, readExternalNative, onceExternal, externalHttpError,readFeedbackNative,withFeedbackLock,onceFeedback,showFeedbackReceipt,refreshFeedbackReceipt});
+  window.OperatorAcceptance = Object.freeze({acceptedOperation, openReceiptDialog, receiptWarning, renderReceipt, renderState, stateNode, readSameOperation, journalLink, readExternalNative, onceExternal, externalHttpError,readFeedbackNative,withFeedbackLock,onceFeedback,showFeedbackReceipt,refreshFeedbackReceipt});
 }());

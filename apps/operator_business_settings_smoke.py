@@ -136,7 +136,7 @@ class SettingsTests(unittest.TestCase):
                     self.assertEqual(recovered['revision'],settings['revision']+1)
                     self.assertEqual(page.locator('#operator-business-settings-receipt [data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt'),identity)
                     self.assertEqual(page.locator('#operator-business-settings-receipt .ff-operation-status').inner_text(),'Сохранено')
-                    page.locator('#operator-business-settings-receipt').get_by_role('button',name='Закрыть').click()
+                    self.assertFalse(page.locator('#operator-business-settings-receipt').is_visible())
                     self.assertEqual(len(posts),1 if config=='sku_management' else 2)
                     lost_reads['value']=True
                 self.assertEqual(len(posts),2);self.assertGreaterEqual(len(reads),4);self.assertFalse(errors,errors)
@@ -281,7 +281,7 @@ class SettingsTests(unittest.TestCase):
                 # A true native stale-CAS negative drops only its own fence.
                 rejected=page.evaluate(call,args);self.assertIn('error',rejected);self.assertEqual(len(posts),2)
                 self.assertIsNone(page.evaluate('key=>localStorage.getItem(key)',key))
-                page.locator('#operator-business-settings-receipt').get_by_role('button',name='Закрыть').click()
+                self.assertFalse(page.locator('#operator-business-settings-receipt').is_visible())
                 holder=context.new_page();holder.goto(base+web.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=settings')
                 holder.evaluate('key=>{window.lockHeld=false;window.hold=navigator.locks.request(key,()=>new Promise(resolve=>{window.release=resolve;window.lockHeld=true;}));}',key)
                 holder.wait_for_function('lockHeld')

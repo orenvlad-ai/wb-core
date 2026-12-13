@@ -45,7 +45,8 @@ def main():
         expect(page.locator('[data-kc-batch-start]')).to_be_enabled()
         page.locator('[data-kc-batch-start]').click()
         expect(page.locator('[data-kc-batch-stage]')).to_be_visible()
-        popup = page.get_by_role('dialog', name='Принято', exact=True)
+        assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+        popup = page.locator('[data-kc-operation-receipt]:has([data-ff-operation-receipt])')
         expect(popup).to_be_visible()
         assert len(commands) == 1 and commands[0].url.endswith('/keyword-cleaner/manual-batches')
         batch_request_id = commands[0].post_data_json['request_id']

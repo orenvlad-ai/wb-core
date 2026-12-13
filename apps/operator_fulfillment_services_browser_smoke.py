@@ -19,9 +19,7 @@ from packages.application.fulfillment_services import UPLOADS_TABLE
 
 
 def open_form(page,base):
-    page.goto(base+DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order',wait_until='domcontentloaded')
-    page.get_by_role('button',name='ФФ',exact=True).click()
-    page.get_by_role('button',name='Услуги ФФ',exact=True).click()
+    page.goto(base+DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=factory-order&workspace=services&ff_section=services',wait_until='domcontentloaded')
     expect(page.locator('#fulfillmentServicesTitle')).to_be_visible()
 
 
@@ -156,8 +154,10 @@ def main():
                 expect(link).to_be_visible();assert not link.get_attribute('href').startswith(('javascript:','//'))
                 accepted_id=page.locator('#fulfillmentAcceptance [data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt')
                 link.click()
-                expect(page.get_by_role('heading',name='Журнал операций',exact=True)).to_be_visible()
-                expect(page.locator('#journal-detail [data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',accepted_id)
+                journal = page.frame_locator('[data-journal-frame]')
+                expect(page.locator('.shell-header')).to_be_visible()
+                expect(journal.get_by_role('heading',name='Журнал операций',exact=True)).to_be_visible()
+                expect(journal.locator('#journal-detail [data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',accepted_id)
                 assert mutations==['upload','delete']
                 open_form(page,base)
                 with receipt.readonly(rt.db_path) as conn:
@@ -173,11 +173,12 @@ def main():
                 request_id=parse_qs(urlsplit(recoveries[-1][1]).query)['request_id'][0]
                 status,accepted=request(base,UPLOADS+'?request_id='+request_id)
                 assert status==200 and accepted['status']=='accepted'
-                dialog=page.get_by_role('dialog',name='Принято',exact=True)
+                assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                dialog=page.locator('#fulfillmentAcceptance')
                 expect(dialog.locator('[data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',accepted['acceptance']['operation_id'])
                 expect(dialog.locator('.ff-operation-check')).to_be_visible()
                 dialog.get_by_role('button',name='Закрыть',exact=True).click()
-                expect(dialog).to_have_count(0)
+                expect(dialog).to_be_hidden()
                 choose_workbook(page, {'name':'diagnostic.xlsx','mimeType':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','buffer':_build_workbook([_valid_row('missing')])})
                 expect(page.locator('#fulfillmentServicesMessage')).to_contain_text('Документ не принят.',timeout=10000)
                 expect(page.locator('#fulfillmentAcceptance')).to_be_hidden()

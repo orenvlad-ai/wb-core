@@ -88,7 +88,8 @@ def main():
                         file=build_single_sheet_workbook_bytes('План',[BASELINE_TEMPLATE_HEADERS,['2026-01',amount,10]])
                         page.locator('#planReportBaselineFileInput').set_input_files({'name':f'baseline-{amount}.xlsx','mimeType':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','buffer':file})
                     upload_file(100)
-                    page.locator('#operatorSourceReceipt .ff-operation-receipt').wait_for()
+                    page.locator('#operatorSourceReceipt .ff-operation-receipt').wait_for(state='attached')
+                    assert not page.locator('#operatorSourceReceiptDialog').is_visible()
                     assert page.locator('#operatorSourceReceipt').inner_text().count('Принято')==1
                     assert 'Изменение сохранено.' in page.locator('#operatorSourceReceipt').inner_text()
                     assert len(posts)==1
@@ -96,7 +97,6 @@ def main():
                     if artifacts:
                         Path(artifacts).mkdir(parents=True,exist_ok=True)
                         page.screenshot(path=str(Path(artifacts)/'report-source-accepted.png'))
-                    page.locator('#operatorSourceReceipt').get_by_role('button',name='Закрыть',exact=True).click()
                     # Explicit validation refusal plus a lost verification read
                     # survives reload and does not strand the corrected upload.
                     controls['lose_read']=True
@@ -111,9 +111,9 @@ def main():
                     assert page.locator('#operatorSourceReceipt .ff-operation-check').count()==0
                     page.locator('#operatorSourceReceipt').get_by_role('button',name='Закрыть',exact=True).click()
                     upload_file(150)
-                    page.locator('#operatorSourceReceipt .ff-operation-receipt').wait_for()
+                    page.locator('#operatorSourceReceipt .ff-operation-receipt').wait_for(state='attached')
+                    assert not page.locator('#operatorSourceReceiptDialog').is_visible()
                     assert len(posts)==3 and len(set(posts))==3
-                    page.locator('#operatorSourceReceipt').get_by_role('button',name='Закрыть',exact=True).click()
                     controls.update(lose_post=True,lose_read=True,hold_post=True)
                     upload_file(200)
                     page.wait_for_function("document.querySelector('#planReportBaselineFileInput').disabled")
@@ -137,10 +137,13 @@ def main():
                     controls['wrong_domain']=False
                     page.close();page=context.new_page()  # Identity also survives closing its originating tab.
                     page.goto(base+http.DEFAULT_SHEET_OPERATOR_UI_PATH+'?embedded_tab=reports')
-                    page.locator('#operatorSourceReceipt .ff-operation-receipt').wait_for()
+                    page.locator('#operatorSourceReceipt .ff-operation-receipt').wait_for(state='attached')
+                    assert not page.locator('#operatorSourceReceiptDialog').is_visible()
                     assert len(posts)==4
                     assert page.locator('#operatorSourceReceipt [data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt')==posts[-1]
-                    page.locator('#operatorSourceReceipt').get_by_role('link',name='Журнал операций').click()
+                    link = page.locator('#operatorSourceReceipt a.ff-operation-link').get_attribute('href')
+                    assert link and '/operations?' in link
+                    page.goto(page.url.split('/sheet-vitrina-v1/')[0] + link)
                     page.get_by_role('heading',name='Журнал операций',exact=True).wait_for()
                     page.locator('#journal-detail .ff-operation-receipt').wait_for()
                     page.wait_for_function("document.getElementById('journal-message').textContent==='Всего операций: 3'")
@@ -159,9 +162,20 @@ def main():
                     assert listed['total']==1 and listed['items'][0]['operation_id']=='ors_hidden'
                     assert context.request.get(base+api+'/'+posts[0]).status==404
                     user['allowed_sections']=[]
-                    assert context.request.get(base+api+'?domain=all').status==403
-                    user['role']='supplier';user['allowed_sections']=['supply','reports']
-                    assert context.request.get(base+api).status==403
+                    # Other native sources may still grant journal access. Neither
+                    # role may list or open a report without its own report grant.
+                    for role in ('operator', 'supplier'):
+                        user['role'] = role
+                        if role == 'supplier':
+                            user['allowed_sections'] = ['supply', 'reports']
+                        response = context.request.get(base+api+'?domain=all')
+                        assert response.status == 200 and response.json()['total'] == 0
+                        assert not response.json()['items']
+                        assert context.request.get(base+api+'/'+posts[0]).status == 404
+                        assert context.request.get(base+api+'/'+hidden['operation_id']).status == 404
+                    page.goto(base+'/sheet-vitrina-v1/operations')
+                    page.locator('#journal-domain').wait_for()
+                    assert page.url.endswith('/operations')
                     with closing(sqlite3.connect(runtime.db_path)) as conn:
                         assert conn.execute(f'SELECT count(*) FROM {TABLE}').fetchone()[0]==4
                     context.close();browser.close()

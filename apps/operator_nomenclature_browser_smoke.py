@@ -43,11 +43,12 @@ def close_acceptance(page,operation_id,writes):
     """A restored receipt is modal too; dismiss the exact saved operation."""
     page.wait_for_load_state('networkidle')
     before=list(writes)
-    dialog=page.locator('dialog.ff-operation-popup[open]')
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    dialog=page.locator('#nomenclatureAcceptance')
     expect(dialog).to_be_visible()
-    expect(dialog.locator('#nomenclatureAcceptance [data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',operation_id)
+    expect(dialog.locator('[data-ff-operation-receipt]')).to_have_attribute('data-ff-operation-receipt',operation_id)
     dialog.get_by_role('button',name='Закрыть',exact=True).click()
-    expect(dialog).to_have_count(0)
+    expect(dialog).to_be_hidden()
     expect(page.locator('#nomenclatureAcceptance')).to_be_hidden()
     assert writes==before  # Dismissal never repeats the accepted source write.
 
