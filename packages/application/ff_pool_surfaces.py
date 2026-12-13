@@ -758,8 +758,13 @@ class FfPoolSurface:
             for row in rows
         ]
         if any(item["overhead"] for item in documents):
-            view = self._overhead_accounting_view()
-            from packages.application.fbs_overhead_presentation import apply_summary
+            # Only this posted list may reuse the bounded, hash-verified inputs.
+            # Detail, preview and writers keep their ordinary full-book reader.
+            from packages.application.fbs_inventory_http_read import HTTP_INVENTORY_READ_CACHE
+            from packages.application.fbs_overhead_presentation import OverheadAccountingView, apply_summary
+            now = datetime.fromisoformat(self._now().replace("Z", "+00:00"))
+            inputs = HTTP_INVENTORY_READ_CACHE.load_allocation_inputs(self.runtime_dir, now=now)
+            view = OverheadAccountingView(self.runtime_dir, self.db_path, now=now, bound_book=inputs)
             for item in documents:
                 if item["overhead"]:
                     item["overhead"] = apply_summary(item["overhead"], view.resolve(

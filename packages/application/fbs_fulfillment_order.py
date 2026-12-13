@@ -106,7 +106,11 @@ class FbsFulfillmentOrderBlock:
             from packages.application.web_vitrina_window_read_context import (
                 active_window_read_context, window_read_context,
             )
-            with (window_read_context(self.runtime.db_path)
+            # Keep the generation authority used by the normal supplier
+            # readers. If a manifest switched since the stock read, refuse to
+            # combine those facilities with shipments from another generation.
+            registry = getattr(self.runtime, "store_registry", None)
+            with (window_read_context(self.runtime.db_path, store_registry=registry)
                   if active_window_read_context() is None else nullcontext()):
                 shipments = tuple(self._active_inbound())
         for facility in facilities:

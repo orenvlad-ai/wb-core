@@ -93,6 +93,17 @@ def main() -> int:
              patch.object(runtime, "load_supplier_shipment", wraps=runtime.load_supplier_shipment) as details:
             status = block.build_status()
         headers.assert_called_once_with()
+        from packages.application.web_vitrina_window_read_context import WindowReadContextError
+        with patch.object(block, "_load_active_skus", return_value=block._load_active_skus()), \
+             patch.object(runtime.store_registry, "resolve", return_value=runtime.db_path.with_name("new-generation.sqlite3")), \
+             patch.object(runtime, "list_supplier_shipments") as stale_headers:
+            try:
+                block.build_status()
+            except WindowReadContextError as exc:
+                assert "different operational generation" in str(exc)
+            else:
+                raise AssertionError("Changed supplier generation must interrupt the old stock read")
+            stale_headers.assert_not_called()
         assert sorted(call.args[0] for call in details.call_args_list) == sorted(active_ids)
         for facility in status.facilities:
             inbound = block._remaining_inbound(

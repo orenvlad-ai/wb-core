@@ -75,6 +75,7 @@ class HttpReadTests(unittest.TestCase):
             book['http_fixture_revision'] = journal
             version = accounting.save(self.root, book, expected=version, operation_id='on-' + journal)
             self.assertEqual(cache.load(self.root, now=self.now).payload(), accounting.load_inventory(self.root, now=self.now).payload())
+            self.assertEqual(cache.load_allocation_inputs(self.root, now=self.now)[1], version)
 
     def test_same_revision_blob_tampering_fails_closed(self):
         self.opening()
@@ -127,6 +128,49 @@ class HttpReadTests(unittest.TestCase):
         self.assertEqual(value.payload(), accounting.load_inventory(self.root, now=self.now).payload())
         self.assertIsNotNone(cache._key)
         self.assertEqual(cache.load(self.root, now=self.now).payload(), accounting.load_inventory(self.root, now=self.now).payload())
+
+    def test_allocation_projection_budget_and_revision_identity(self):
+        book, version = self.opening()
+        cache = self.cache()
+        with patch.object(accounting, 'unpack', wraps=accounting.unpack) as unpack:
+            cache.load(self.root, now=self.now)
+            inputs = cache.load_allocation_inputs(self.root, now=self.now)
+            self.assertEqual(unpack.call_count, 1)
+        self.assertEqual(inputs[1], version)
+        self.assertNotIn('presentations', inputs[0])
+        self.assertNotIn('observed_documents', inputs[0]['state'])
+        inputs[0]['active'] = False
+        self.assertTrue(cache.load_allocation_inputs(self.root, now=self.now)[0]['active'])
+        tiny = self.cache(allocation_max_bytes=1)
+        with patch.object(accounting, 'unpack', wraps=accounting.unpack) as unpack:
+            fallback = tiny.load_allocation_inputs(self.root, now=self.now)
+            self.assertEqual(unpack.call_count, 1)
+        self.assertEqual(fallback, (book, version))
+        self.assertIsNone(tiny.load_allocation_inputs(self.root, now=self.now))
+        self.assertIsNone(tiny._allocation_inputs)
+        self.assertIsNotNone(tiny._book)
+        book['publication_error'] = {'reason': 'changed'}
+        version = accounting.save(self.root, book, expected=version, operation_id='allocation-error')
+        inputs = cache.load_allocation_inputs(self.root, now=self.now)
+        self.assertEqual(inputs[1], version)
+        self.assertEqual(inputs[0]['publication_error'], book['publication_error'])
+        book['state']['periods'][self.day]['document_valuation'] = None
+        version = accounting.save(self.root, book, expected=version, operation_id='allocation-unknown-shape')
+        with patch.object(accounting, 'unpack', wraps=accounting.unpack) as unpack:
+            self.assertEqual(cache.load_allocation_inputs(self.root, now=self.now), (book, version))
+            self.assertEqual(unpack.call_count, 1)
+        self.assertIsNone(cache._allocation_inputs)
+        with closing(sqlite3.connect(accounting.path(self.root))) as conn, conn:
+            conn.execute("UPDATE accounting_blobs SET payload=x'0000' WHERE digest=(SELECT digest FROM accounting_blobs LIMIT 1)")
+        with self.assertRaises((ValueError, zlib.error)):
+            cache.load_allocation_inputs(self.root, now=self.now)
+        self.assertIsNone(cache._allocation_inputs)
+
+    def test_allocation_projection_respects_pinned_window(self):
+        cache = self.cache()
+        with patch('packages.application.web_vitrina_window_read_context.active_window_read_context', return_value=object()), \
+             patch.object(accounting, 'load_detached', side_effect=AssertionError('escaped pinned window')):
+            self.assertIsNone(cache.load_allocation_inputs(self.root, now=self.now))
 
     def test_other_warehouses_do_not_load_fbs_book(self):
         class NoFbs:
