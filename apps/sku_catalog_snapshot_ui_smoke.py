@@ -183,7 +183,10 @@ def run(snapshot_path,evidence):
                 expect(page.locator('#nomenclatureMessage')).to_contain_text('source_version_changed')
                 assert item()['tags']==['правка второго редактора']
                 # Refresh the native source, then save the intended tags and re-read actual storage.
-                page.reload();page.wait_for_function("document.documentElement.dataset.settingsReady==='true'");page.wait_for_load_state("networkidle");close_receipt();filtered_target()
+                page.reload();page.wait_for_function("document.documentElement.dataset.settingsReady==='true'");page.wait_for_load_state("networkidle")
+                expect(page.locator('#nomenclatureAcceptance')).to_be_hidden()
+                expect(page.locator('dialog.ff-operation-popup[open]')).to_have_count(0)
+                filtered_target()
                 page.locator('#nomenclatureRows [data-card-item]').click()
                 page.locator('#skuCardBody [data-field="tags_text"]').fill('ручная, с запятой\nвторая метка')
                 page.locator('#skuCardBody [data-save-item]').click();expect(page.locator('#nomenclatureMessage')).to_have_text('Справочник сохранён.');close_receipt()
