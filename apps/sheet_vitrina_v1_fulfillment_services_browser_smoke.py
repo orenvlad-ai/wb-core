@@ -75,14 +75,12 @@ def main() -> None:
                 browser = _launch_chromium(playwright)
                 page = browser.new_page(viewport={"width": 1440, "height": 1000}, accept_downloads=True)
                 page.goto(f"{base_url}{DEFAULT_SHEET_WEB_VITRINA_UI_PATH}", wait_until="domcontentloaded")
-                page.locator("[data-unified-tab-button='factory-order']").click()
-                operator_frame = page.frame_locator("iframe[title='Поставки']")
-                ff_tab = operator_frame.get_by_role("button", name="ФФ", exact=True)
-                expect(ff_tab).to_be_visible(timeout=10000)
+                ff_tab = page.locator('[data-unified-tab-button="warehouses"]')
                 ff_tab.click()
-                fulfillment_tab = operator_frame.get_by_role("button", name="Услуги ФФ", exact=True)
-                expect(fulfillment_tab).to_be_visible(timeout=10000)
-                fulfillment_tab.click()
+                page.locator('[data-warehouse-key="ff"]').click()
+                page.locator('[data-ff-view="services"]').click()
+                services_frame = page.frame_locator('[data-operator-embed-frame="services"]')
+                operator_frame = services_frame
                 expect(operator_frame.locator("#fulfillmentServicesTitle")).to_contain_text("Услуги ФФ")
                 expect(operator_frame.locator(".fulfillment-services-block")).to_contain_text("Загруженные документы")
                 if operator_frame.locator("#fulfillmentLatestBlock").count() != 0:
@@ -144,8 +142,11 @@ def main() -> None:
                     if pdf_status != 200 or expected not in pdf_text:
                         raise AssertionError(f"PDF validation text missing {expected!r}: {pdf_text!r}")
 
-                page.get_by_role("dialog", name="Принято").get_by_role("button", name="Закрыть", exact=True).click()
-                operator_frame.get_by_role("button", name="Wildberries", exact=True).click()
+                assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                operator_frame.locator('#fulfillmentAcceptance').get_by_role("button", name="Закрыть", exact=True).click()
+                page.locator("[data-unified-tab-button='factory-order']").click()
+                operator_frame = page.frame_locator("iframe[title='Поставки']")
+                operator_frame.get_by_role("button", name="На WB", exact=True).click()
                 expect(operator_frame.locator("#wbSuppliesTitle")).to_contain_text("Все поставки", timeout=10000)
                 operator_frame.locator("#wbSuppliesSizeFilterSelect").select_option("all")
                 fixture_supply_id = str(fixture_xlsx_info["ordinary_supply_ids"][0])
@@ -174,7 +175,9 @@ def main() -> None:
                 if "Seller Portal" in fixture_row_text:
                     raise AssertionError(f"transit cell must show per-unit instead of Seller Portal source label: {fixture_row_text}")
 
-                ff_tab.click()
+                operator_frame.locator("#wbSuppliesTableBody tr", has_text=fixture_supply_id).locator("[data-linked-uploads]").click()
+                operator_frame = services_frame
+                expect(operator_frame.locator("#fulfillmentUploadsBody tr.linked-upload").first).to_be_visible()
                 operator_frame.locator("#fulfillmentUploadsBody [data-fulfillment-delete]").first.click()
                 expect(operator_frame.locator("#fulfillmentUploadsBody")).to_contain_text(
                     "Удалить документ? Данные услуг ФФ по связанным WB-поставкам будут удалены из системы.",
@@ -196,8 +199,11 @@ def main() -> None:
                 )
                 if pdf_after_delete_status != 404:
                     raise AssertionError(f"deleted upload PDF must be unavailable, got HTTP {pdf_after_delete_status}")
-                page.get_by_role("dialog", name="Принято").get_by_role("button", name="Закрыть", exact=True).click()
-                operator_frame.get_by_role("button", name="Wildberries", exact=True).click()
+                assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+                operator_frame.locator('#fulfillmentAcceptance').get_by_role("button", name="Закрыть", exact=True).click()
+                page.locator("[data-unified-tab-button='factory-order']").click()
+                operator_frame = page.frame_locator("iframe[title='Поставки']")
+                operator_frame.get_by_role("button", name="На WB", exact=True).click()
                 operator_frame.locator("#wbSuppliesSizeFilterSelect").select_option("all")
                 operator_frame.locator("#wbSuppliesSearchInput").fill(fixture_supply_id)
                 expect(operator_frame.locator("#wbSuppliesTableBody")).to_contain_text(fixture_supply_id, timeout=10000)
@@ -212,6 +218,7 @@ def main() -> None:
                     raise AssertionError(f"deleted upload must disappear from WB API overlay, got {fixture_wb_after_status} {fixture_wb_after_payload}")
 
                 ff_tab.click()
+                operator_frame = services_frame
                 unmatched_xlsx_path = Path(tmp) / "fulfillment-unmatched.xlsx"
                 _fill_downloaded_template(template_path, unmatched_xlsx_path, [_valid_row("9999")])
                 operator_frame.locator("#fulfillmentFileInput").set_input_files(str(unmatched_xlsx_path))

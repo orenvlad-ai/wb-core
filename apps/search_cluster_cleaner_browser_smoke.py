@@ -28,7 +28,8 @@ def browser_login(page,f,username='owner'):
 def dismiss_acceptance(page):
     # Accepted commands open a modal receipt; continue through its real close
     # control, as an operator does, before interacting with the underlying UI.
-    popup=page.get_by_role('dialog',name='Принято',exact=True)
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    popup=page.locator('[data-kc-operation-receipt]:has([data-ff-operation-receipt])')
     expect(popup).to_be_visible()
     popup.get_by_role('button',name='Закрыть',exact=True).click()
     expect(popup).to_be_hidden()
@@ -117,7 +118,8 @@ def profile_command_browser(browser, fixture):
     source = form.locator('[data-kc-profile-source]')
     models = form.locator('[data-kc-profile-models]')
     activate = form.get_by_role('button', name='Активировать версию').first
-    popup = page.get_by_role('dialog', name='Принято', exact=True)
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    popup = page.locator('[data-kc-operation-receipt]:has([data-ff-operation-receipt])')
     pending, lookups, posts = [], [], []
     page.on('request', lambda request: posts.append(request.url)
             if request.method == 'POST' and PREFIX in request.url else None)

@@ -87,6 +87,9 @@ def main() -> None:
             if path.split("?", 1)[0] == "/page":
                 route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
                 return
+            if path == "/v1/sheet-vitrina-v1/sku-management/change-registry":
+                route.fulfill(status=200, content_type="application/json", body='{"status":"ready","items":[]}')
+                return
             if path == "/v1/sheet-vitrina-v1/sku-management":
                 route.fulfill(
                     status=200,
@@ -224,7 +227,7 @@ def main() -> None:
         # Native settings fences require secure-context Web Locks. All requests
         # remain intercepted fixtures; loopback provides browser lock support.
         page.goto("http://127.0.0.1:18791/page")
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.locator("[data-inventory-balance-body]").wait_for()
         page.wait_for_timeout(500)
         status_text = page.locator("[data-inventory-balance-status]").inner_text()
@@ -627,7 +630,7 @@ def main() -> None:
         assert page.locator("[data-inventory-balance-calculate]").is_enabled()
         completed_gets = latest_get_count[0]
         page.reload()
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.locator("[data-inventory-balance-body]").wait_for()
         page.wait_for_function(
             "document.querySelector('[data-inventory-balance-body]').textContent.includes('Newest Deficit SKU')"
@@ -635,13 +638,13 @@ def main() -> None:
         assert latest_get_count[0] > completed_gets
         before_reopen = latest_get_count[0]
         live_available[0] = False
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.wait_for_timeout(100)
         assert latest_get_count[0] > before_reopen
         assert "live WB недоступен" in page.locator("[data-inventory-balance-status]").inner_text()
         assert "Live-применение WB сейчас недоступно" in page.locator("[data-inventory-balance-apply-reason]").inner_text()
         live_available[0] = True
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.wait_for_timeout(100)
 
         page.locator("[data-inventory-balance-settings]").evaluate("node => { node.open = true; }")
@@ -653,8 +656,8 @@ def main() -> None:
         page.locator("[data-inventory-balance-preset]").select_option("actionable")
         saved_columns = page.evaluate("JSON.stringify({visible:state.inventoryBalance.table.visible_columns,order:state.inventoryBalance.table.column_order,widths:state.inventoryBalance.table.column_widths})")
         page.locator("[data-inventory-balance-settings-save]").click()
-        page.wait_for_selector("#operator-business-settings-receipt[open]")
-        page.locator("#operator-business-settings-receipt").get_by_role("button",name="Закрыть").click()
+        page.wait_for_selector("#operator-business-settings-receipt [data-ff-operation-receipt]", state="attached")
+        assert not page.locator("#operator-business-settings-receipt").is_visible()
         page.wait_for_timeout(50)
         assert page.evaluate("JSON.stringify({visible:state.inventoryBalance.table.visible_columns,order:state.inventoryBalance.table.column_order,widths:state.inventoryBalance.table.column_widths})") == saved_columns
 
@@ -782,7 +785,7 @@ def main() -> None:
         assert "Принято. Проверяем изменения WB" in page.locator("[data-inventory-balance-confirm-title]").inner_text()
         assert "Принято. Проверяем изменения WB" in page.locator("[data-inventory-balance-progress-summary]").inner_text()
         page.reload()
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         assert page.locator("[data-inventory-balance-confirm]").is_hidden()
         page.locator("[data-inventory-balance-progress-open]").click()
         assert page.locator("[data-inventory-balance-confirm]").is_visible()
@@ -803,7 +806,7 @@ def main() -> None:
 
         latest_job[0] = _job("completed_with_errors", 3)
         page.reload()
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.wait_for_function(
             "document.querySelector('[data-inventory-balance-progress-summary]').textContent.includes('Изменения применены частично')"
         )
@@ -829,7 +832,7 @@ def main() -> None:
         zero_job["items"][2].update({"state": "skipped", "phase": "Не отправлено", "error": "Контрольное изменение не прошло проверку"})
         latest_job[0] = zero_job
         page.reload()
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.wait_for_function(
             "document.querySelector('[data-inventory-balance-progress-summary]').textContent.includes('Ничего не применено')"
         )
@@ -847,7 +850,7 @@ def main() -> None:
 
         latest_job[0] = _job("stalled", 1)
         page.reload()
-        page.locator('[data-sku-management-subtab="inventory-balance"]').click(force=True)
+        page.evaluate("activateSkuManagementSubtab('inventory-balance')")
         page.wait_for_function(
             "document.querySelector('[data-inventory-balance-progress-summary]').textContent.includes('Процесс приостановлен')"
         )
@@ -978,10 +981,10 @@ def _run_sort_regressions(page) -> None:
 
 def _run_navigation_permissions(browser) -> None:
     for sections, expected in [
-        (["sku_management"], ["inventory-balance", "change-registry"]),
+        (["sku_management"], ["change-registry"]),
         (["ads"], ["ads"]), (["prices"], ["prices"]),
         (["prices", "ads"], ["prices", "ads"]),
-        (["sku_management", "prices", "ads"], ["inventory-balance", "prices", "ads", "change-registry"]),
+        (["sku_management", "prices", "ads"], ["prices", "ads", "change-registry"]),
     ]:
         html = _render_sheet_vitrina_web_vitrina_ui(
             read_path="/v1/sheet-vitrina-v1/web-vitrina", operator_path="/sheet-vitrina-v1/operator",
@@ -1004,6 +1007,9 @@ def _run_navigation_permissions(browser) -> None:
         assert page.locator('[data-sku-management-subtab="general"]').count() == 0
         visible = page.locator('[data-sku-management-subtab]:visible').evaluate_all("nodes => nodes.map(node=>node.dataset.skuManagementSubtab)")
         assert visible == expected, (sections, visible)
+        assert not any("inventory-balance" in path for path in calls), calls
+        page.goto("http://navigation.test/page?tab=sku-management&sku_tab=inventory-balance")
+        assert not any("inventory-balance" in path for path in calls), calls
         assert page.evaluate("state.inventoryBalance.activeSubtab") == expected[0]
         for name in expected:
             page.locator(f'[data-sku-management-subtab="{name}"]').click()
@@ -1054,6 +1060,9 @@ def _run_terminal_result_regressions(browser, html: str) -> None:
             route.fulfill(
                 status=200, content_type="text/html; charset=utf-8", body=html
             )
+            return
+        if path == "/v1/sheet-vitrina-v1/sku-management/change-registry":
+            route.fulfill(status=200, content_type="application/json", body='{"status":"ready","items":[]}')
             return
         if path == "/v1/sheet-vitrina-v1/sku-management":
             route.fulfill(
@@ -1133,6 +1142,8 @@ def _run_terminal_result_regressions(browser, html: str) -> None:
 
     page.route("**/*", route_handler)
     page.goto("http://balance-regression.test/page")
+    # The balance calculator has no menu entry. Keep exercising the retained recovery logic.
+    page.evaluate("activateSkuManagementSubtab('inventory-balance')")
     page.evaluate(
         """
         () => {
@@ -1172,9 +1183,7 @@ def _run_terminal_result_regressions(browser, html: str) -> None:
 
     page.evaluate("window.__holdBalanceLatest = true")
     page.locator("[data-inventory-balance-calculate]").click()
-    page.locator('[data-sku-management-subtab="inventory-balance"]').click(
-        force=True
-    )
+    page.evaluate("activateSkuManagementSubtab('inventory-balance')")
     page.wait_for_function("typeof window.__resolveHeldLatest === 'function'")
     page.wait_for_timeout(2500)
     assert "Terminal Result SKU" in page.locator(

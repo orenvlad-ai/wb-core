@@ -60,13 +60,14 @@ def _submit(page: object) -> None:
 
 
 def _close_accepted_receipt(page: object) -> None:
-    """Acknowledge the real latest native command before using background UI."""
-    dialog = page.locator('dialog.ff-operation-popup[open]')
+    """Check the latest native command without a blocking dialog."""
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    dialog = page.locator('[data-cash-operator-receipt]')
     expect(dialog.locator('[data-ff-operation-receipt]')).to_have_attribute(
         'data-ff-operation-receipt', page._finance_receipt_identity)
     expect(dialog.locator('.ff-operation-check')).to_be_visible()
     dialog.get_by_role('button', name='Закрыть', exact=True).click()
-    expect(dialog).to_have_count(0)
+    expect(dialog).to_be_hidden()
 
 
 def _open(page: object, action: str) -> None:

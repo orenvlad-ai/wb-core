@@ -18,12 +18,12 @@ def open_settings(page,base):
 
 def source_receipt(page):
     # Recovery from a hidden Settings tab mirrors its confirmation into a
-    # top-layer dialog. Keep source identity and visible confirmation distinct.
     return page.locator('#warehousesGroupPanel #warehouseSourceReceipt')
 
 
-def accepted_popup(page,receipt):
-    popup=page.get_by_role('dialog',name='Принято',exact=True)
+def accepted_inline(page,receipt):
+    assert page.locator('dialog.ff-operation-popup[open]').count() == 0
+    popup=receipt
     expect(popup).to_be_visible()
     expect(popup.locator('.ff-operation-check')).to_be_visible()
     operation=receipt.locator('[data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt')
@@ -68,7 +68,7 @@ def main():
                 page.close();foreign=False;page=ctx.new_page();page.goto(base+http.DEFAULT_SETTINGS_UI_PATH+'?embedded=1')
                 expect(page.locator('#warehousesGroupPanel')).to_be_visible()
                 receipt=source_receipt(page)
-                accepted_popup(page,receipt).get_by_role('button',name='Закрыть',exact=True).click()
+                accepted_inline(page,receipt).get_by_role('button',name='Закрыть',exact=True).click()
                 assert len(writes)==1 and page.evaluate('window.bad') is None
                 fid=writes[0]['acceptance']['source_ref']['entity_id']
                 card=page.locator('[data-facility-id="'+fid+'"]');expect(card).to_contain_text('Неактивен')
@@ -77,20 +77,20 @@ def main():
                 assert not entry.ff_pool_surface.facility_detail(fid)['facility']['active']
                 drain=DenseFbsService(db_path=rt.db_path,runtime_dir=rt.runtime_dir,timestamp_factory=lambda:NOW)
                 assert drain.drain_facility_activations()['active']==1
-                accepted_popup(page,receipt).locator('.ff-operation-actions .ff-operation-link').click();expect(receipt).to_contain_text('Склад активирован.')
+                accepted_inline(page,receipt).locator('.ff-operation-actions .ff-operation-link').click();expect(receipt).to_contain_text('Склад активирован.')
                 assert len(writes)==2
                 page.locator('#reloadWarehousesButton').click();expect(card.get_by_role('button',name='Деактивировать',exact=True)).to_be_enabled()
                 previous=receipt.locator('[data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt')
                 card.locator('[data-warehouse-name]').fill('Settings renamed');card.get_by_role('button',name='Сохранить имя',exact=True).click()
                 expect(receipt.locator('[data-ff-operation-receipt]')).not_to_have_attribute('data-ff-operation-receipt',previous)
                 expect(card.locator('[data-warehouse-name]')).to_have_value('Settings renamed');assert len(writes)==3
-                accepted_popup(page,receipt).get_by_role('button',name='Закрыть',exact=True).click()
+                accepted_inline(page,receipt).get_by_role('button',name='Закрыть',exact=True).click()
                 previous=receipt.locator('[data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt')
                 expect(card.get_by_role('button',name='Деактивировать',exact=True)).to_be_enabled()
                 card.get_by_role('button',name='Деактивировать',exact=True).click()
                 expect(receipt.locator('[data-ff-operation-receipt]')).not_to_have_attribute('data-ff-operation-receipt',previous)
                 expect(card.get_by_role('button',name='Активировать',exact=True)).to_be_enabled();assert len(writes)==4
-                accepted_popup(page,receipt).get_by_role('button',name='Закрыть',exact=True).click()
+                accepted_inline(page,receipt).get_by_role('button',name='Закрыть',exact=True).click()
                 assert not entry.ff_pool_surface.facility_detail(fid)['facility']['active']
                 # Current whole-source metadata drift blocks before source mutation.
                 current=entry.ff_pool_surface.facility_detail(fid)['facility']

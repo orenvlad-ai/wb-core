@@ -199,7 +199,46 @@ def checks(page) -> None:
     assert page.locator("#second [data-ff-operation-receipt]").get_attribute("data-ff-operation-receipt") == "second-native"
 
 
+def quiet_checks(page) -> None:
+    page.evaluate("""() => {
+      const trigger = document.createElement('button');
+      trigger.id = 'save';
+      document.body.append(trigger);
+      trigger.focus();
+      for (const state of ['accepted', 'processing', 'completed', 'delayed', 'needs_attention', 'cancelled']) {
+        const value = {...receipt, state};
+        OperatorAcceptance.renderReceipt(document.querySelector('#first'), value);
+        OperatorAcceptance.showFeedbackReceipt({acceptance: value});
+        if (document.querySelector('dialog[open]') || document.activeElement !== trigger)
+          throw Error('Automatic receipt interrupted the operator: ' + state);
+      }
+      const editor = document.createElement('dialog');
+      document.body.append(editor);
+      editor.showModal();
+      OperatorAcceptance.showFeedbackReceipt({...receipt, state:'needs_attention', reason_ru:'Проверить исходное задание'});
+      if (!editor.open || editor.querySelector('[role=alert]')?.innerText !== 'Проверить исходное задание')
+        throw Error('A failed operation must keep its reason in the current editor');
+      editor.close();
+      const status = document.createElement('p');
+      status.dataset.feedbacksAutoError = '';
+      const run = document.createElement('dialog');
+      run.id = 'operator-complaint-run-receipt';
+      document.body.append(status, run);
+      OperatorAcceptance.openReceiptDialog(run, {...receipt, state:'needs_attention', reason_ru:'Проверьте отчёт'});
+      if (run.open || status.nextElementSibling.innerText !== 'Проверьте отчёт')
+        throw Error('The warning must be visible next to the action without any modal');
+      OperatorAcceptance.openReceiptDialog(run, {...receipt, state:'completed'});
+      if (run.open || status.nextElementSibling !== run) throw Error('Stale warning after resolution');
+      OperatorAcceptance.showFeedbackReceipt(null);
+    }""")
+    assert page.locator('#operator-feedback-receipt[open] [data-state=unknown]').is_visible()
+    page.evaluate("OperatorAcceptance.showFeedbackReceipt({acceptance: receipt})")
+    assert page.locator("dialog[open], .ff-operation-popup").count() == 0
+
+
 def modal_checks(browser) -> None:
+    # Retain coverage for the dormant implementation in an isolated synthetic page.
+    enabled_fixture = ASSET.read_text().replace("const receiptPopupsEnabled = false;", "const receiptPopupsEnabled = true;")
     page = browser.new_page(viewport={"width": 1000, "height": 800})
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -211,7 +250,7 @@ def modal_checks(browser) -> None:
     page.add_style_tag(path=str(ROOT / "packages/adapters/templates/sheet_vitrina_v1_ui_system.css"))
     child = page.frame(url="http://operator.test/supplier")
     assert child is not None
-    child.add_script_tag(path=str(ASSET))
+    child.add_script_tag(content=enabled_fixture)
     child.evaluate("""() => {window.saved={durable_saved:true,operation_id:'modal-native',accepted_at:'2026-10-10T10:00:00Z',state:'accepted',title_ru:'Document',journal_path:'/journal'};
       window.modalClosed=[];window.journals=[];window.show=value=>OperatorAcceptance.renderReceipt(document.getElementById('receipt'),value,{onClose:r=>modalClosed.push(r.operation_id),onJournal:r=>journals.push(r.operation_id)});
       document.getElementById('confirm').onclick=()=>{document.getElementById('confirm').disabled=true;show(saved);document.getElementById('confirm').disabled=false;};
@@ -281,7 +320,7 @@ def modal_checks(browser) -> None:
     expect(dialog).to_have_count(0)
     # Existing native modal remains its owner; the common renderer never nests
     # a second dialog or steals its caller's .showModal()/.close() lifecycle.
-    page.add_script_tag(path=str(ASSET))
+    page.add_script_tag(content=enabled_fixture)
     page.evaluate("""() => {const d=document.createElement('dialog');d.id='native';document.body.append(d);OperatorAcceptance.renderReceipt(d,{durable_saved:true,operation_id:'native-dialog',accepted_at:'now',state:'accepted'},{onClose:()=>d.close()});d.showModal();}""")
     assert page.locator('dialog[open]').count()==1 and page.locator('.ff-operation-popup').count()==0
     page.locator('#native').get_by_role('button',name='Закрыть').click()
@@ -290,7 +329,7 @@ def modal_checks(browser) -> None:
     # must acknowledge the exact operation without opening/moving that owner.
     for hidden_style in ('hidden', 'style="display:none"'):
         page.set_content('<button id="next">Next</button><div id="owner" '+hidden_style+'><div id="receipt"></div></div>')
-        page.add_script_tag(path=str(ASSET))
+        page.add_script_tag(content=enabled_fixture)
         page.evaluate("""() => {window.hiddenOwnerCloses=[];window.saved={durable_saved:true,operation_id:'hidden-native',accepted_at:'now',state:'accepted'};
           window.show=value=>OperatorAcceptance.renderReceipt(document.getElementById('receipt'),value,{onClose:r=>hiddenOwnerCloses.push(r.operation_id)});show(saved);}""")
         dialog=page.get_by_role('dialog',name='Принято',exact=True)
@@ -314,7 +353,7 @@ def modal_checks(browser) -> None:
     page.set_content('<div class="shell-actions">'+actions+'</div>')
     link=page.locator('[data-operator-journal-link]')
     expect(link).to_be_visible()
-    assert link.inner_text()=='Журнал операций' and link.get_attribute('href')=='/sheet-vitrina-v1/operations'
+    assert link.get_attribute('aria-label')=='Журнал операций' and link.get_attribute('href')=='/sheet-vitrina-v1/vitrina?tab=journal'
     assert page.locator('.ff-operation-check').count()==0
     page.close()
 
@@ -333,6 +372,7 @@ def main() -> None:
             page.goto("http://operator.test/forms")
             page.add_script_tag(path=str(ASSET))
             checks(page)
+            quiet_checks(page)
             modal_checks(browser)
             assert not errors, errors
             assert requests == [("GET", "http://operator.test/forms")], requests

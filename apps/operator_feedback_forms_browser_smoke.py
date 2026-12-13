@@ -101,7 +101,9 @@ def main():
                 page.evaluate('async()=>submitSelectedFeedbackComplaints()')
                 assert len(threads)==1 and len(posts)==3
                 assert page.locator('#operator-feedback-receipt .ff-operation-status').inner_text()=='Требует внимания'
+                assert not page.locator('#operator-feedback-receipt').is_visible()
                 assert page.evaluate('state.feedbacks.submitJob.submittedCount')==1
+                assert page.evaluate('Boolean(state.feedbacks.submitJob.error)')
                 page.evaluate("()=>{state.feedbacks.selectedFeedbackIds=new Set(['one','two']);}")
                 page.evaluate('async()=>submitSelectedFeedbackComplaints()')
                 assert len(posts)==3 and len(threads)==1

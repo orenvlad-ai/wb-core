@@ -201,6 +201,8 @@
       } else {
         note = action === 'refresh' ? 'История и состояние заявки обновлены из WB. Проверьте их перед подготовкой ответа.' : action === 'propose' ? (payload.status === 'ready' ? 'Предложение готово. Проверьте его перед подтверждением.' : 'Контекст изменился. Черновик недоступен для отправки.') : 'Команда обработана. Фактическое состояние показано ниже.';
       }
+      const warning = global.OperatorAcceptance?.receiptWarning?.(payload.acceptance);
+      if (warning) note = warning;
       if (payload.status !== 'generation_unknown' && payload.state !== 'request_result_unknown') savePending(null);
     } catch (_) { note = 'Ответ сервера не получен. Проверьте результат той же команды.'; }
     finally {
@@ -226,6 +228,8 @@
       } else if (payload && (payload.operation_id || payload.draft_id || (receipt.action === 'refresh' && payload.context_version && Array.isArray(payload.messages))) && payload.state !== 'pending') {
         savePending(null); note = 'Результат команды найден. Проверьте состояние обращения.';
       }
+      const warning = global.OperatorAcceptance?.receiptWarning?.(payload?.acceptance);
+      if (warning) note = warning;
     } catch (_) {}
     finally {
       await reloadCurrent(receipt.selection); setBusy(false); showPending();

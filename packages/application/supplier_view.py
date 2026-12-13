@@ -32,7 +32,8 @@ class ViewRuntime(db.RegistryUploadDbBackedRuntime):
     def __init__(self, runtime_dir: Path):
         # Do not register a writable operational connection or initialize stores.
         self.runtime_dir = Path(runtime_dir)
-        self.db_path = StoreRegistry(self.runtime_dir).resolve("operational")
+        self.store_registry = StoreRegistry(self.runtime_dir)
+        self.db_path = self.store_registry.resolve("operational")
         self.shipment_id = ""
         self.costs = {}
         self.details = {}

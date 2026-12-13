@@ -204,6 +204,8 @@ def main() -> None:
             context = browser.new_context(viewport={"width": 1440, "height": 900})
             page = context.new_page()
             page.goto(base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH, wait_until="domcontentloaded")
+            assert not page.locator('[data-activity-block]').evaluate('(node) => node.open')
+            page.locator('[data-activity-summary]').click()
             page.wait_for_selector('[data-health-indicator][data-health-state="observing"]', timeout=20000)
             if _indicator_states(page) != {
                 "yesterday_closed": "observing",
@@ -249,6 +251,7 @@ def main() -> None:
             _save_observation(runtime, observation_id="health-browser-candidate", phase="candidate", observed_at="2026-04-21T01:30:00Z", payload=incomplete)
             _save_observation(runtime, observation_id="health-browser-confirmation", phase="confirmation", observed_at="2026-04-21T02:30:00Z", payload=incomplete)
             page.reload(wait_until="domcontentloaded")
+            page.locator("[data-activity-summary]").click()
             page.wait_for_selector('[data-health-indicator="yesterday_closed"][data-health-state="incomplete"]')
             states = _indicator_states(page)
             if states != {"yesterday_closed": "incomplete", "today_current": "observing", "bot_health": "ok"}:
@@ -264,6 +267,7 @@ def main() -> None:
             bot_failure = _payload(yesterday_state="ok", bot_state="error")
             _save_observation(runtime, observation_id="health-browser-bot-failure", phase="recovery", observed_at="2026-04-21T02:40:00Z", payload=bot_failure)
             page.reload(wait_until="domcontentloaded")
+            page.locator("[data-activity-summary]").click()
             page.wait_for_selector('[data-health-indicator="bot_health"][data-health-state="error"]')
             states = _indicator_states(page)
             if states["yesterday_closed"] != "ok" or states["bot_health"] != "error":
@@ -272,6 +276,7 @@ def main() -> None:
             recoverable = _payload(yesterday_state="incomplete", recovery="supported")
             _save_observation(runtime, observation_id="health-browser-recoverable", phase="recovery", observed_at="2026-04-21T02:50:00Z", payload=recoverable)
             page.reload(wait_until="domcontentloaded")
+            page.locator("[data-activity-summary]").click()
             page.wait_for_selector('[data-health-indicator="yesterday_closed"][data-health-state="incomplete"]')
             health_read = page.request.get(base_url + "/v1/sheet-vitrina-v1/web-vitrina/health").json()
             current_action = health_read["recovery_preview"]["actions"][0]

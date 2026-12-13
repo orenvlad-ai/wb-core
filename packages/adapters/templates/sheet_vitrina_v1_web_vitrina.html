@@ -5937,13 +5937,12 @@
 <body>
   <main class="page" data-web-vitrina-page="web_vitrina_page_composition">
     <header class="shell-header">
-      <nav class="unified-tab-strip" role="tablist" aria-label="Разделы sheet_vitrina_v1">
+      <nav class="unified-tab-strip" role="tablist" aria-label="Разделы WebCore">
         <button class="unified-tab-button is-active" type="button" data-unified-tab-button="vitrina" role="tab" aria-selected="true">Витрина</button>
         <button class="unified-tab-button" type="button" data-unified-tab-button="factory-order" role="tab" aria-selected="false">Поставки</button>
         <button class="unified-tab-button" type="button" data-unified-tab-button="warehouses" role="tab" aria-selected="false">Остатки</button>
         <button class="unified-tab-button" type="button" data-unified-tab-button="reports" role="tab" aria-selected="false">Отчёты</button>
-        <button class="unified-tab-button" type="button" data-unified-tab-button="feedbacks" role="tab" aria-selected="false">Отзывы</button>
-        <button class="unified-tab-button" type="button" data-unified-tab-button="buyer-support" role="tab" aria-selected="false">Чаты и возвраты</button>
+        <button class="unified-tab-button" type="button" data-unified-tab-button="feedbacks" role="tab" aria-selected="false">Покупатели</button>
         <button class="unified-tab-button" type="button" data-unified-tab-button="ads" role="tab" aria-selected="false">Реклама</button>
         <button class="unified-tab-button" type="button" data-unified-tab-button="prices" role="tab" aria-selected="false">Цены</button>
         <button class="unified-tab-button" type="button" data-unified-tab-button="sku-management" role="tab" aria-selected="false">Управление SKU</button>
@@ -5951,7 +5950,7 @@
       </nav>
       <div class="shell-actions">
         __SHEET_VITRINA_V1_FINANCE_NAVIGATION_LINK__
-        <a class="shell-logout-link" href="/sheet-vitrina-v1/operations" data-operator-journal-link>Журнал операций</a>
+        <a class="shell-logout-link" href="/sheet-vitrina-v1/vitrina?tab=journal" data-operator-journal-link aria-label="Журнал операций">Журнал операций</a>
         <button class="shell-logout-link" type="button" data-unified-tab-button="instructions" hidden disabled aria-selected="false" aria-disabled="true">Инструкции</button>
         <button class="shell-logout-link" type="button" data-unified-tab-button="settings" hidden disabled aria-selected="false" aria-disabled="true">Настройки</button>
         <a class="shell-logout-link" data-logout-link href="/logout">Выйти</a>
@@ -5970,6 +5969,13 @@
       </div>
     </header>
 
+    <nav class="subsection-strip workspace-tabs" data-customer-nav aria-label="Покупатели" hidden>
+      <button type="button" class="subsection-button" data-customer-tab="feedbacks">Отзывы</button>
+      <button type="button" class="subsection-button" data-unified-tab-button="buyer-support" aria-selected="false">Чаты и возвраты</button>
+    </nav>
+    <section class="unified-tab-panel operator-embed-panel" data-unified-tab-panel="journal" hidden>
+      <iframe class="operator-embed-frame settings-embed-frame" title="Журнал операций" data-journal-frame></iframe>
+    </section>
     <section class="unified-tab-panel" data-unified-tab-panel="vitrina">
 
     <section class="panel">
@@ -6036,12 +6042,7 @@
               <span class="table-load-action-cluster">
                 <button class="button secondary table-filters-toggle" type="button" data-filters-toggle aria-label="Открыть фильтры витрины" aria-expanded="false" aria-haspopup="dialog" aria-controls="table-filters-rail">Фильтры</button>
                 <button class="button secondary metrics-settings-button" type="button" data-metrics-settings-open aria-label="Настроить метрики" aria-haspopup="dialog" aria-controls="metrics-presentation-dialog">Метрики</button>
-                <div class="vitrina-health-cluster" data-health-cluster role="group" aria-label="Здоровье витрины">
-                  <button class="vitrina-health-indicator tone-neutral" type="button" data-health-indicator="yesterday_closed" aria-haspopup="dialog" aria-controls="vitrina-health-dialog" aria-label="Вчера: наблюдаем"><span class="vitrina-health-indicator-dot" aria-hidden="true"></span><span>Вчера</span></button>
-                  <button class="vitrina-health-indicator tone-neutral" type="button" data-health-indicator="today_current" aria-haspopup="dialog" aria-controls="vitrina-health-dialog" aria-label="Сегодня: наблюдаем"><span class="vitrina-health-indicator-dot" aria-hidden="true"></span><span>Сегодня</span></button>
-                  <button class="vitrina-health-indicator tone-neutral" type="button" data-health-indicator="bot_health" aria-haspopup="dialog" aria-controls="vitrina-health-dialog" aria-label="BOT: наблюдаем"><span class="vitrina-health-indicator-dot" aria-hidden="true"></span><span>BOT</span></button>
-                </div>
-                <p class="table-load-status tone-neutral" data-table-load-status data-load-status-text="нет данных" title="Загрузка: нет данных" aria-label="Загрузка: нет данных" hidden><span class="table-load-status-dot" aria-hidden="true"></span></p>
+                <span data-load-warning role="status" hidden></span>
                 <div class="top-progress" data-global-progress hidden>
                   <span class="top-progress-pulse" aria-hidden="true"></span>
                   <span class="top-progress-label" data-global-progress-label>Загрузка…</span>
@@ -6093,6 +6094,15 @@
         <span class="activity-summary-title" role="heading" aria-level="2">Действия и состояния</span>
       </summary>
       <div class="activity-panel-body">
+        <div class="workspace-health">
+          <div class="vitrina-health-cluster" data-health-cluster role="group" aria-label="Здоровье витрины">
+            <button class="vitrina-health-indicator tone-neutral" type="button" data-health-indicator="yesterday_closed" aria-haspopup="dialog" aria-controls="vitrina-health-dialog" aria-label="Вчера: наблюдаем"><span class="vitrina-health-indicator-dot" aria-hidden="true"></span><span>Вчера</span></button>
+            <button class="vitrina-health-indicator tone-neutral" type="button" data-health-indicator="today_current" aria-haspopup="dialog" aria-controls="vitrina-health-dialog" aria-label="Сегодня: наблюдаем"><span class="vitrina-health-indicator-dot" aria-hidden="true"></span><span>Сегодня</span></button>
+            <button class="vitrina-health-indicator tone-neutral" type="button" data-health-indicator="bot_health" aria-haspopup="dialog" aria-controls="vitrina-health-dialog" aria-label="BOT: наблюдаем"><span class="vitrina-health-indicator-dot" aria-hidden="true"></span><span>BOT</span></button>
+          </div>
+          <p class="table-load-status tone-neutral" data-table-load-status data-load-status-text="нет данных" title="Загрузка: нет данных" aria-label="Загрузка: нет данных" hidden><span class="table-load-status-dot" aria-hidden="true"></span></p>
+          <span data-health-readback role="status"></span>
+        </div>
       <div class="activity-layout">
         <section class="activity-card">
           <div class="activity-card-header">
@@ -6139,8 +6149,8 @@
     <section class="unified-tab-panel warehouse-panel" data-unified-tab-panel="warehouses" data-warehouses-panel hidden>
       <nav class="warehouse-switcher warehouse-section-switcher" aria-label="Разделы остатков">
         <button class="warehouse-switch is-active" type="button" data-open-warehouse-costs>Склады и себестоимость</button>
-        <button class="warehouse-switch" type="button" data-open-fbs-orders>FBS-заказы</button>
-        <button class="warehouse-switch" type="button" data-open-stock-report>Отчёт об остатках</button>
+        <button class="warehouse-switch" type="button" data-open-fbs-orders hidden>FBS-заказы</button>
+        <button class="warehouse-switch" type="button" data-open-stock-report hidden>Отчёт об остатках</button>
         <button class="warehouse-switch" type="button" data-open-stock-monitor>Мониторинг</button>
       </nav>
       {{STOCK_MONITOR_PANEL}}
@@ -6164,7 +6174,7 @@
       <nav class="warehouse-switcher warehouse-detail-switcher" aria-label="Склады" data-warehouse-switcher>
         <button class="warehouse-switch" type="button" data-warehouse-key="production">На производстве</button>
         <button class="warehouse-switch" type="button" data-warehouse-key="china_to_ff">В пути: Китай → FF</button>
-        <button class="warehouse-switch" type="button" data-warehouse-key="ff">Склад FF</button>
+        <button class="warehouse-switch" type="button" data-warehouse-key="ff">Склад ФФ</button>
         <button class="warehouse-switch" type="button" data-warehouse-key="ff_to_wb">В пути: FF → WB</button>
         <button class="warehouse-switch" type="button" data-warehouse-key="wb">Склад WB</button>
         <button class="warehouse-switch" type="button" data-warehouse-key="wb_acceptance_discrepancy">Расхождения приёмки WB</button>
@@ -6240,16 +6250,17 @@
       </section>
 
       <section class="warehouse-card" data-warehouse-ff-actions hidden>
-        <h2 class="warehouse-section-title">Документы склада FF</h2>
+        <h2 class="warehouse-section-title">Склад ФФ</h2>
         <p class="warehouse-meta">Открытие страницы ничего не проводит: сначала проверка, затем отдельное явное подтверждение.</p>
         <div class="ff-pool-launcher">
-          <div class="ff-pool-launcher-copy">
-            <strong>Документы фулфилмента</strong>
-            <span data-ff-pool-launcher-status>Склады и сегменты FBS/FBO загружаются только по запросу.</span>
-          </div>
-          <button class="button secondary" type="button" data-ff-operations-open>Журнал операций</button>
-          <button class="button primary" type="button" data-ff-pool-open>Открыть</button>
+          <button class="button primary" type="button" data-ff-pool-open>Документы</button>
+          <button class="button secondary" type="button" data-ff-view="operations" aria-expanded="false">Движения</button>
+          <button class="button secondary" type="button" data-ff-view="services" aria-expanded="false">Услуги ФФ</button>
+          <button class="button secondary" type="button" data-ff-operations-open>Операции склада</button>
+          <span class="warehouse-meta" data-ff-pool-launcher-status>Склады и сегменты FBS/FBO загружаются только по запросу.</span>
         </div>
+        <iframe class="operator-embed-frame" data-operator-embed-frame="operations" title="Движения" scrolling="no" hidden></iframe>
+        <iframe class="operator-embed-frame" data-operator-embed-frame="services" title="Услуги ФФ" scrolling="no" hidden></iframe>
         <details class="ff-pool-legacy">
           <summary>Прежние агрегатные операции FF</summary>
         <div class="warehouse-ff-actions">
@@ -6285,14 +6296,14 @@
             <button class="button secondary ff-pool-tab" type="button" role="tab" aria-selected="false" data-ff-pool-tab="documents">Документы</button>
             <button class="button secondary ff-pool-tab" type="button" role="tab" aria-selected="false" data-ff-pool-tab="create">Новое действие</button>
             <button class="button secondary ff-pool-tab" type="button" role="tab" aria-selected="false" data-ff-pool-tab="workflow">Статус запроса</button>
-            <button class="button secondary ff-pool-tab" type="button" role="tab" aria-selected="false" data-ff-pool-tab="journal">Журнал операций</button>
+            <button class="button secondary ff-pool-tab" type="button" role="tab" aria-selected="false" data-ff-pool-tab="journal">Операции склада</button>
           </nav>
           <div class="ff-pool-pane" data-ff-pool-pane="facilities">
             <div class="ff-pool-toolbar">
               <label class="grow">Поиск<input class="input" type="search" data-ff-pool-facility-search placeholder="Название или код"></label>
               <label>Статус<select class="input" data-ff-pool-facility-active><option value="all">Все</option><option value="active">Активные</option><option value="inactive">Неактивные</option></select></label>
               <button class="button secondary" type="button" data-ff-pool-facility-refresh>Показать</button>
-              <button class="button primary" type="button" data-ff-pool-facility-new>Новый склад</button>
+              <button class="button primary" type="button" data-ff-pool-facility-new disabled>Новый склад</button>
             </div>
             <div class="ff-pool-list" data-ff-pool-facilities><p class="warehouse-empty">Откройте раздел, чтобы загрузить склады.</p></div>
             <div class="ff-pool-details" data-ff-pool-facility-detail hidden></div>
@@ -6463,8 +6474,8 @@
       <section class="warehouse-card fbs-orders-view" data-fbs-orders-view hidden aria-labelledby="fbs-orders-title">
         <div class="warehouse-head">
           <div>
-            <h1 class="warehouse-title" id="fbs-orders-title">FBS-заказы</h1>
-            <p class="warehouse-meta">Только чтение локального append-only кэша: статусы, reservation и lifecycle evidence без PII и без записей в WB.</p>
+            <h1 class="warehouse-title" id="fbs-orders-title">Архив статусов FBS</h1>
+            <p class="warehouse-meta">Даты и статусы относятся к архивному сборщику. Время последнего запуска текущего сбора доступно в диагностике системы.</p>
           </div>
           <div class="fbs-status-stack">
             <span class="warehouse-status" data-tone="neutral" data-fbs-orders-status>Сборщик: не загружено</span>
@@ -7264,6 +7275,11 @@
       <iframe class="operator-embed-frame settings-embed-frame" title="Настройки" data-settings-embed-frame scrolling="auto"></iframe>
     </section>
     <section class="unified-tab-panel operator-embed-panel" data-unified-tab-panel="finance" hidden>
+      <nav class="subsection-strip workspace-tabs" data-finance-nav aria-label="Финансы" hidden>
+        <button type="button" class="subsection-button" data-finance-view="cash" hidden>Счета и кассы</button>
+        <button type="button" class="subsection-button" data-finance-view="cny" hidden>Счёт CNY</button>
+      </nav>
+      <iframe class="operator-embed-frame" data-operator-embed-frame="cny-account" title="Счёт CNY" scrolling="no" hidden></iframe>
       <iframe class="operator-embed-frame settings-embed-frame" title="Финансы" data-finance-embed-frame scrolling="auto"></iframe>
     </section>
     <section class="unified-tab-panel operator-embed-panel" data-unified-tab-panel="instructions" hidden>
@@ -7470,6 +7486,17 @@
 
   <script>
     const WEB_VITRINA_CONFIG = __SHEET_VITRINA_V1_WEB_VITRINA_CONFIG_JSON__;
+    // CNY belongs to supply. The cash frame always requires its own explicit grant.
+    const shellActions = document.querySelector(".shell-actions");
+    const journalLinkNode = shellActions.querySelector("[data-operator-journal-link]");
+    if ((WEB_VITRINA_CONFIG.allowed_tabs || []).includes("factory-order") && !shellActions.querySelector("[data-unified-tab-button=finance]")) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "shell-logout-link";
+      button.dataset.unifiedTabButton = "finance";
+      button.textContent = "Финансы";
+      shellActions.prepend(button);
+    }
     const unifiedTabButtons = Array.from(document.querySelectorAll("[data-unified-tab-button]"));
     const unifiedTabPanels = Array.from(document.querySelectorAll("[data-unified-tab-panel]"));
     const operatorEmbedFrames = Array.from(document.querySelectorAll("[data-operator-embed-frame]"));
@@ -7572,7 +7599,7 @@
     const incidentAcceptance=document.createElement('div');incidentAcceptance.hidden=true;
     if(wbIncidentResult)wbIncidentResult.after(incidentAcceptance);
     const incidentOperator=OperatorPolicy.create(WEB_VITRINA_CONFIG,incidentAcceptance,['wb_incident_policy']);
-    incidentOperator.restore();
+    incidentOperator.restore({background:true});
     const summaryGridNode = document.querySelector("[data-summary-grid]");
     const pageMetaNode = document.querySelector("[data-page-meta]");
     const globalProgressNode = document.querySelector("[data-global-progress]");
@@ -8124,6 +8151,11 @@
     if (!ALLOWED_UNIFIED_TABS.size) {
       ALLOWED_UNIFIED_TABS.add(DEFAULT_UNIFIED_TAB);
     }
+    const canOpenCash = ALLOWED_UNIFIED_TABS.has(FINANCE_UNIFIED_TAB);
+    const hasSupplyAccess = ALLOWED_UNIFIED_TABS.has("factory-order");
+    const journalFrame = document.querySelector("[data-journal-frame]");
+    const customerNav = document.querySelector("[data-customer-nav]");
+    const financeNav = document.querySelector("[data-finance-nav]");
     const FLOATING_DETAILS_SELECTOR = "details[data-column-manager], details[data-research-picker], details[data-feedbacks-complaints-column-manager], details[data-prices-column-manager]";
     const SELLER_RECOVERY_ACTIVE_STATUSES = new Set([
       "starting",
@@ -8672,7 +8704,7 @@
       },
       inventoryBalance: {
         operatorScope: "",
-        activeSubtab: "inventory-balance",
+        activeSubtab: "",
         loading: false,
         calculating: false,
         saving: false,
@@ -8882,6 +8914,14 @@
       activityPanelNode.addEventListener("toggle", function() {
         if (activityPanelNode.open) {
           ensureSourceStatusDetailsLoaded();
+          const status = activityPanelNode.querySelector("[data-health-readback]");
+          status.textContent = "Проверяем состояние…";
+          refreshHealthSurface().then(function(surface) {
+            if (!surface || !surface.contract) throw new Error("health_unavailable");
+            status.textContent = "Получено в " + new Date().toLocaleTimeString("ru-RU");
+          }).catch(function() {
+            status.textContent = "Не удалось обновить состояние. Последние сведения могут быть неполными.";
+          });
         }
       });
     }
@@ -8956,6 +8996,40 @@
       shiftHistoryVisibleMonth(1);
     });
 
+    const shellIcons = {
+      finance: "M12 2v20 M17 6H9a3.5 3.5 0 0 0 0 7h6a3.5 3.5 0 0 1 0 7H6",
+      journal: "M8 5H5v16h14V5h-3 M9 3h6v4H9z M9 12h6 M9 16h6",
+      instructions: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 11v6 M12 7h.01",
+      settings: "M10 2h4l.6 2.8 2.1.9 2.5-1.4 2.1 3.6-2 2v4.2l2 2-2.1 3.6-2.5-1.4-2.1.9L14 22h-4l-.6-2.8-2.1-.9-2.5 1.4-2.1-3.6 2-2V9.9l-2-2 2.1-3.6 2.5 1.4 2.1-.9z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",
+      exit: "M10 4H4v16h6 M9 12h12 M16 7l5 5-5 5"
+    };
+    shellActions.querySelectorAll(".shell-logout-link").forEach(function(control) {
+      const name = control.dataset.unifiedTabButton || (control === journalLinkNode ? "journal" : "exit");
+      control.setAttribute("aria-label", control.textContent.trim());
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      const path = document.createElementNS(svg.namespaceURI, "path");
+      path.setAttribute("d", shellIcons[name]);
+      svg.appendChild(path);
+      control.replaceChildren(svg);
+    });
+    journalLinkNode.addEventListener("click", function(event) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      openShellJournal();
+    });
+    customerNav.querySelector("[data-customer-tab]").addEventListener("click", function() {
+      activateUnifiedTab(FEEDBACKS_UNIFIED_TAB);
+    });
+    financeNav.querySelectorAll("[data-finance-view]").forEach(function(button) {
+      button.addEventListener("click", function() { selectFinanceView(button.dataset.financeView); });
+    });
+    document.querySelectorAll("[data-ff-view]").forEach(function(button) {
+      button.addEventListener("click", function() {
+        selectFfView(button.getAttribute("aria-expanded") === "true" ? "" : button.dataset.ffView);
+      });
+    });
     unifiedTabButtons.forEach(function(button) {
       button.addEventListener("click", function() {
         activateUnifiedTab(button.getAttribute("data-unified-tab-button") || DEFAULT_UNIFIED_TAB);
@@ -9865,37 +9939,29 @@
       return /^\d{4}-\d{2}-\d{2}$/.test(normalized) ? normalized : "";
     }
 
+    function canOpenWorkspace(name) {
+      if (name === "journal") return true;
+      if (name === FINANCE_UNIFIED_TAB) return canOpenCash || hasSupplyAccess;
+      if (name === SKU_MANAGEMENT_UNIFIED_TAB) return skuWorkspaceAvailable();
+      return name !== RESEARCH_UNIFIED_TAB && ALLOWED_UNIFIED_TABS.has(name);
+    }
+
     function normalizeUnifiedTab(value) {
       const normalized = String(value || "").trim();
-      if(normalized===SKU_MANAGEMENT_UNIFIED_TAB&&skuWorkspaceAvailable())return normalized;
-      return VALID_UNIFIED_TABS.has(normalized) && ALLOWED_UNIFIED_TABS.has(normalized)
-        ? normalized
-        : defaultAllowedUnifiedTab();
+      return canOpenWorkspace(normalized) ? normalized : defaultAllowedUnifiedTab();
     }
 
     function defaultAllowedUnifiedTab() {
       const configured = String(WEB_VITRINA_CONFIG.initial_tab || "").trim();
-      if (VALID_UNIFIED_TABS.has(configured) && ALLOWED_UNIFIED_TABS.has(configured)) {
-        return configured;
-      }
-      return ALLOWED_UNIFIED_TABS.has(DEFAULT_UNIFIED_TAB)
-        ? DEFAULT_UNIFIED_TAB
-        : Array.from(ALLOWED_UNIFIED_TABS)[0];
+      if (canOpenWorkspace(configured)) return configured;
+      return Array.from(ALLOWED_UNIFIED_TABS).find(canOpenWorkspace) || "journal";
     }
 
     function initialUnifiedTab() {
       const params = new URLSearchParams(window.location.search);
-      const rawQueryTab = String(params.get("tab") || "").trim();
-      if (rawQueryTab && VALID_UNIFIED_TABS.has(rawQueryTab) && (ALLOWED_UNIFIED_TABS.has(rawQueryTab) || (rawQueryTab === "sku-management" && skuWorkspaceAvailable()))) {
-        return normalizeUnifiedTab(rawQueryTab);
-      }
-      const rawHashTab = String(window.location.hash || "").replace(/^#/, "").trim();
-      if (rawHashTab && VALID_UNIFIED_TABS.has(rawHashTab) && (ALLOWED_UNIFIED_TABS.has(rawHashTab) || (rawHashTab === "sku-management" && skuWorkspaceAvailable()))) {
-        return normalizeUnifiedTab(rawHashTab);
-      }
-      if (WEB_VITRINA_CONFIG.initial_tab_is_route_explicit === true) {
-        return defaultAllowedUnifiedTab();
-      }
+      const tab = params.get("tab") || window.location.hash.slice(1);
+      if (tab) return normalizeUnifiedTab(tab);
+      if (WEB_VITRINA_CONFIG.initial_tab_is_route_explicit === true) return defaultAllowedUnifiedTab();
       return normalizeUnifiedTab(readPersistedUnifiedTab() || defaultAllowedUnifiedTab());
     }
 
@@ -10212,14 +10278,14 @@
     function applyUnifiedTabAccess() {
       unifiedTabButtons.forEach(function(button) {
         const tabName = String(button.getAttribute("data-unified-tab-button") || "");
-        const allowed = tabName===SKU_MANAGEMENT_UNIFIED_TAB?skuWorkspaceAvailable():![ADS_UNIFIED_TAB,PRICES_UNIFIED_TAB].includes(tabName)&&ALLOWED_UNIFIED_TABS.has(tabName);
+        const allowed = ![ADS_UNIFIED_TAB, PRICES_UNIFIED_TAB].includes(tabName) && canOpenWorkspace(tabName);
         button.hidden = !allowed;
         button.disabled = !allowed;
         button.setAttribute("aria-disabled", allowed ? "false" : "true");
       });
       unifiedTabPanels.forEach(function(panel) {
         const tabName = String(panel.getAttribute("data-unified-tab-panel") || "");
-        if (!ALLOWED_UNIFIED_TABS.has(tabName)) {
+        if (!canOpenWorkspace(tabName)) {
           panel.hidden = true;
         }
       });
@@ -10231,19 +10297,34 @@
       const wasVitrinaActive = isVitrinaTabActive();
       closeAllFloatingControls();
       unifiedTabButtons.forEach(function(button) {
-        const selected = button.getAttribute("data-unified-tab-button") === activeTab;
+        const name = button.getAttribute("data-unified-tab-button");
+        const selected = name === activeTab || (name === FEEDBACKS_UNIFIED_TAB && activeTab === "buyer-support");
         button.classList.toggle("is-active", selected);
         button.setAttribute("aria-selected", selected ? "true" : "false");
       });
       unifiedTabPanels.forEach(function(panel) {
         panel.hidden = panel.getAttribute("data-unified-tab-panel") !== activeTab;
       });
+      customerNav.hidden = ![FEEDBACKS_UNIFIED_TAB, "buyer-support"].includes(activeTab);
+      customerNav.querySelector("[data-customer-tab]").setAttribute("aria-selected", String(activeTab === FEEDBACKS_UNIFIED_TAB));
+      journalLinkNode.classList.toggle("is-active", activeTab === "journal");
+      if (activeTab === "journal") ensureJournalEmbed();
       if (EMBEDDED_UNIFIED_TABS.has(activeTab)) {
         ensureOperatorEmbed(activeTab);
       }
       if (activeTab === WAREHOUSES_UNIFIED_TAB) {
-        activateWarehouse(state.warehouses.activeKey || warehouseInitialKey(), {persist: false});
-        loadInventoryPlanning(false);
+        const params = new URLSearchParams(location.search);
+        const section = params.get("warehouse_section");
+        if (section === "stock-report" || section === "stock-monitor") {
+          activateWarehouseSubsection("stock-monitor");
+        } else if (section === "fbs-orders") {
+          activateWarehouseSubsection("fbs-orders");
+        } else {
+          if (fbsOrdersView && !fbsOrdersView.hidden) activateWarehouseSubsection("costs");
+          activateWarehouse(state.warehouses.activeKey || warehouseInitialKey(), {persist: false});
+          loadInventoryPlanning(false);
+          if (state.warehouses.activeKey === "ff" && params.has("ff_section")) selectFfView(params.get("ff_section"), false);
+        }
       }
       if (activeTab === RESEARCH_UNIFIED_TAB) {
         ensureResearchOptionsLoaded();
@@ -10261,20 +10342,31 @@
         ensurePricesLoaded();
       }
       if (activeTab === SKU_MANAGEMENT_UNIFIED_TAB) {
-        const nested=[ADS_UNIFIED_TAB,PRICES_UNIFIED_TAB].includes(requestedTab)?requestedTab:options&&options.persist===false?new URL(window.location.href).searchParams.get("sku_tab"):"inventory-balance";
-        activateSkuManagementSubtab(nested);
+        const nested = [ADS_UNIFIED_TAB, PRICES_UNIFIED_TAB].includes(requestedTab)
+          ? requestedTab : new URL(location.href).searchParams.get("sku_tab");
+        activateSkuManagementSubtab(nested === "inventory-balance" ? null : nested);
       }
       if (activeTab === SETTINGS_UNIFIED_TAB) {
         ensureSettingsEmbed();
       }
       if (activeTab === FINANCE_UNIFIED_TAB) {
-        ensureFinanceEmbed();
+        selectFinanceView(new URLSearchParams(location.search).get("finance_view"), false);
       }
       if (activeTab === INSTRUCTIONS_UNIFIED_TAB) {
         ensureInstructionsEmbed();
       }
       if (!options || options.persist !== false) {
         const url = new URL(window.location.href);
+        if (activeTab !== "journal") {
+          ["domain", "operation_domain", "journal_page", "journal_search"].forEach(key => url.searchParams.delete(key));
+          if (activeTab !== "finance" || !/^supplier_financial_(?:batch_)?[a-f0-9]{32}$/.test(url.searchParams.get("operation_id"))) url.searchParams.delete("operation_id");
+          if (activeTab !== "factory-order") url.searchParams.delete("supply_mode");
+        }
+        if (activeTab !== "warehouses") {
+          url.searchParams.delete("warehouse_section");
+          url.searchParams.delete("ff_section");
+          url.searchParams.delete("ff_upload");
+        }
         if (activeTab === defaultAllowedUnifiedTab()) {
           url.searchParams.delete("tab");
           if (url.hash === "#vitrina") {
@@ -10380,6 +10472,7 @@
     function activateWarehouse(warehouseKey, options) {
       const key = normalizeWarehouseKey(warehouseKey);
       state.warehouses.activeKey = key;
+      if (warehouseFfActions) warehouseFfActions.hidden = key !== "ff";
       if (warehouseSwitcherNode) {
         warehouseSwitcherNode.querySelectorAll("[data-warehouse-key]").forEach(function(button) {
           const selected = button.getAttribute("data-warehouse-key") === key;
@@ -10391,6 +10484,8 @@
         const url = new URL(window.location.href);
         url.searchParams.set("tab", WAREHOUSES_UNIFIED_TAB);
         url.searchParams.set("warehouse", key);
+        url.searchParams.delete("warehouse_section");
+        if (key !== "ff") { url.searchParams.delete("ff_section"); url.searchParams.delete("ff_upload"); }
         url.hash = "";
         window.history.replaceState({}, "", url.toString());
       }
@@ -11387,7 +11482,6 @@
       const unmatched = Array.isArray(payload && payload.unmatched_doprinato) ? payload.unmatched_doprinato : [];
       const initialized = String((payload && payload.status) || "") === "ready";
       const isFf = String(warehouse.warehouse_key || "") === "ff";
-      if (warehouseFfActions) warehouseFfActions.hidden = !isFf;
       if (warehouseDocumentFilters) warehouseDocumentFilters.hidden = !isFf;
       if (isFf) {
         const today = warehouseBusinessDateToday();
@@ -11774,6 +11868,90 @@
         '<td><details class="warehouse-source-details" data-warehouse-document-detail="' + escapeHtml(documentRow.document_id || "") + '"><summary>Открыть</summary><div data-warehouse-document-detail-body><p class="warehouse-empty">Строки и основания загрузятся при раскрытии.</p></div></details></td></tr>';
     }
 
+    function openShellJournal(params = new URLSearchParams()) {
+      const url = new URL(location.href);
+      const alreadyOpen = !journalFrame.closest("[data-unified-tab-panel]").hidden;
+      url.hash = "";
+      url.searchParams.set("tab", "journal");
+      for (const key of ["domain", "operation_id", "operation_domain", "journal_search", "journal_page"]) {
+        if (params.has(key)) url.searchParams.set(key, params.get(key));
+        else url.searchParams.delete(key);
+      }
+      if (alreadyOpen) history.replaceState({}, "", url);
+      else {
+        const active = unifiedTabPanels.find(panel => !panel.hidden);
+        history.replaceState({...(history.state || {}), beforeJournal: active?.dataset.unifiedTabPanel}, "", location.href);
+        history.pushState({}, "", url);
+      }
+      activateUnifiedTab("journal", {persist: false});
+    }
+
+    function ensureJournalEmbed() {
+      const params = new URLSearchParams(location.search);
+      const url = new URL("/sheet-vitrina-v1/operations", location.origin);
+      url.searchParams.set("embedded", "1");
+      for (const key of ["domain", "operation_id", "operation_domain", "journal_search", "journal_page"]) {
+        if (params.has(key)) url.searchParams.set(key, params.get(key));
+      }
+      if (journalFrame.getAttribute("src") !== url.href) journalFrame.src = url.href;
+    }
+
+    window.addEventListener("popstate", function() {
+      const tab = new URLSearchParams(location.search).get("tab");
+      if (tab === "journal" || !journalFrame.closest("[data-unified-tab-panel]").hidden) {
+        activateUnifiedTab(tab || history.state?.beforeJournal || defaultAllowedUnifiedTab(), {persist: false});
+      }
+    });
+
+    function selectFinanceView(requested, persist = true) {
+      const cny = hasSupplyAccess && (requested === "cny" || !canOpenCash);
+      financeNav.hidden = !(canOpenCash && hasSupplyAccess);
+      financeNav.querySelectorAll("[data-finance-view]").forEach(function(button) {
+        const currency = button.dataset.financeView === "cny";
+        button.hidden = currency ? !hasSupplyAccess : !canOpenCash;
+        button.setAttribute("aria-selected", String(currency === cny));
+      });
+      financeEmbedFrame.hidden = cny || !canOpenCash;
+      document.querySelector('[data-operator-embed-frame="cny-account"]').hidden = !cny;
+      if (cny) ensureOperatorEmbed("cny-account");
+      else if (canOpenCash) ensureFinanceEmbed();
+      if (persist) {
+        const url = new URL(location.href);
+        url.searchParams.set("finance_view", cny ? "cny" : "cash");
+        history.replaceState({}, "", url);
+      }
+    }
+
+    function selectFfView(view, persist = true) {
+      if (!hasSupplyAccess || !["", "operations", "services"].includes(view)) return;
+      document.querySelectorAll("[data-ff-view]").forEach(function(button) {
+        const selected = button.dataset.ffView === view;
+        button.setAttribute("aria-expanded", String(selected));
+        button.classList.toggle("is-active", selected);
+        document.querySelector('[data-operator-embed-frame="' + button.dataset.ffView + '"]').hidden = !selected;
+      });
+      if (view) ensureOperatorEmbed(view);
+      if (persist) {
+        const url = new URL(location.href);
+        url.searchParams.set("warehouse", "ff");
+        if (view !== "services") url.searchParams.delete("ff_upload");
+        if (view) url.searchParams.set("ff_section", view);
+        else url.searchParams.delete("ff_section");
+        history.replaceState({}, "", url);
+      }
+    }
+
+    // An unavailable independent read service must not strand the operator in a nested login.
+    // The normal HTML route performs its own access checks under the same WebCore account.
+    function useStandardSupplyRoute(frame, target) {
+      frame.addEventListener("load", function checkSupplyPage() {
+        const page = frame.contentDocument;
+        if (!page || !page.querySelector('form[action*="login"] input[type="password"]')) return;
+        frame.removeEventListener("load", checkSupplyPage);
+        frame.src = target;
+      });
+    }
+
     function ensureOperatorEmbed(tabName) {
       const frame = operatorEmbedFrames.find(function(candidate) {
         return candidate.getAttribute("data-operator-embed-frame") === tabName;
@@ -11781,8 +11959,37 @@
       if (!frame || frame.getAttribute("src")) {
         return;
       }
-      const url = new URL(tabName === "factory-order" && WEB_VITRINA_CONFIG.supplier_view_path ? WEB_VITRINA_CONFIG.supplier_view_path : WEB_VITRINA_CONFIG.operator_path, window.location.origin);
-      url.searchParams.set("embedded_tab", tabName);
+      const route = new URLSearchParams(location.search).get("supply_mode");
+      const start = route === "shipment-registry" ? "supplier" : route;
+      const legacy = tabName === "factory-order" && ["calculations", "wildberries"].includes(start);
+      const useSupplier = tabName === "factory-order" && !legacy && WEB_VITRINA_CONFIG.supplier_view_path;
+      const url = new URL(useSupplier || WEB_VITRINA_CONFIG.operator_path, window.location.origin);
+      if (useSupplier) {
+        const regular = new URL(WEB_VITRINA_CONFIG.operator_path, location.origin);
+        regular.searchParams.set("embedded_tab", "factory-order");
+        if (start === "supplier") regular.searchParams.set("supply_mode", start);
+        useStandardSupplyRoute(frame, regular.href);
+      }
+      if (legacy) url.searchParams.set("supply_mode", start);
+      if (tabName === "factory-order" && start === "supplier") url.searchParams.set("supply_mode", start);
+      if (tabName === "reports") {
+        const section = new URLSearchParams(location.search).get("report_section");
+        if (section) url.searchParams.set("report_section", section === "daily" ? "wb-finance" : section);
+      }
+      const detached = ["cny-account", "operations", "services"].includes(tabName);
+      url.searchParams.set("embedded_tab", detached ? "factory-order" : tabName);
+      if (detached) {
+        url.searchParams.set("workspace", tabName);
+        if (tabName === "services") {
+          new URLSearchParams(location.search).getAll("ff_upload").forEach(id => url.searchParams.append("ff_upload", id));
+        }
+        url.searchParams.set("supply_mode", tabName === "cny-account" ? "cny-account" : "fulfillment");
+        if (tabName !== "cny-account") url.searchParams.set("ff_section", tabName);
+        else {
+          const operation = new URLSearchParams(location.search).get("operation_id") || "";
+          if (/^supplier_financial_(?:batch_)?[a-f0-9]{32}$/.test(operation)) url.searchParams.set("operation_id", operation);
+        }
+      }
       frame.setAttribute("src", url.toString());
     }
 
@@ -12019,6 +12226,12 @@
 
     function activateWarehouseSubsection(sectionName) {
       const selected = String(sectionName || "");
+      if (selected === "costs" || selected === "stock-monitor") {
+        const url = new URL(location.href);
+        if (selected === "costs") url.searchParams.delete("warehouse_section");
+        else url.searchParams.set("warehouse_section", "stock-monitor");
+        history.replaceState({}, "", url);
+      }
       const stockReport = selected === "stock-report";
       const fbsOrders = selected === "fbs-orders";
       const stockMonitor = selected === "stock-monitor";
@@ -12051,6 +12264,8 @@
         return;
       }
       const url = new URL(WEB_VITRINA_CONFIG.settings_path || "/sheet-vitrina-v1/settings", window.location.origin);
+      url.searchParams.set("wbc_diagnostics", canOpenWorkspace("vitrina") ? "1" : "0");
+      url.searchParams.set("wbc_fbs_archive", canOpenWorkspace("warehouses") ? "1" : "0");
       url.searchParams.set("embedded", "1");
       settingsEmbedFrame.setAttribute("src", url.toString());
     }
@@ -12089,6 +12304,66 @@
         return;
       }
       const payload = event.data || {};
+      if (payload.type === "wbc_services_updated" &&
+          event.source === document.querySelector('[data-operator-embed-frame="services"]').contentWindow) {
+        const supplies = document.querySelector('[data-operator-embed-frame="factory-order"]');
+        if (supplies.getAttribute("src")) supplies.contentWindow.postMessage({type: "wbc_services_updated"}, location.origin);
+        return;
+      }
+      if (payload.type === "wbc_workspace_route") {
+        if (!operatorEmbedFrames.some(frame => frame.contentWindow === event.source)) return;
+        if (payload.mode === "cny-account" && hasSupplyAccess) {
+          selectFinanceView("cny");
+          activateUnifiedTab("finance");
+        } else if (payload.mode === "fulfillment" && hasSupplyAccess) {
+          activateUnifiedTab("warehouses");
+          activateWarehouseSubsection("costs");
+          activateWarehouse("ff");
+          const uploads = payload.section === "services" && Array.isArray(payload.ids) ? payload.ids : [];
+          const frame = document.querySelector('[data-operator-embed-frame="services"]');
+          if (uploads.length) {
+            const url = new URL(location.href);
+            url.searchParams.delete("ff_upload");
+            uploads.forEach(id => url.searchParams.append("ff_upload", id));
+            history.replaceState({}, "", url);
+          }
+          selectFfView(payload.section || "services");
+          if (uploads.length && frame.contentWindow) {
+            frame.scrollIntoView({block: "start"});
+            frame.contentWindow.postMessage({type: "wbc_reveal_uploads", ids: uploads}, location.origin);
+          }
+        } else if (payload.report === "stock" && canOpenWorkspace("warehouses")) {
+          activateUnifiedTab("warehouses");
+          activateWarehouseSubsection("stock-monitor");
+        }
+        return;
+      }
+      if (payload.type === "wbc_journal_position" && event.source === journalFrame.contentWindow) {
+        if (journalFrame.closest("[data-unified-tab-panel]").hidden) return;
+        const url = new URL(location.href);
+        for (const key of ["domain", "operation_id", "operation_domain", "journal_search", "journal_page"]) {
+          const value = payload.filters && payload.filters[key];
+          if (value) url.searchParams.set(key, String(value));
+          else url.searchParams.delete(key);
+        }
+        history.replaceState({}, "", url);
+        return;
+      }
+      if (payload.type === "wbc_open_journal") {
+        openShellJournal(new URLSearchParams({domain: String(payload.domain || "all"), operation_id: String(payload.operation_id || "")}));
+        return;
+      }
+      if (payload.type === "wbc_diagnostics" && canOpenWorkspace("vitrina")) {
+        activateUnifiedTab("vitrina");
+        activityPanelNode.open = true;
+        activityPanelNode.scrollIntoView({block: "start"});
+        return;
+      }
+      if (payload.type === "wbc_fbs_archive" && canOpenWorkspace("warehouses")) {
+        activateUnifiedTab("warehouses");
+        activateWarehouseSubsection("fbs-orders");
+        return;
+      }
       if (payload && payload.type === "sheet_vitrina_v1_open_warehouses") {
         activateUnifiedTab(WAREHOUSES_UNIFIED_TAB);
         activateWarehouseSubsection("costs");
@@ -12109,10 +12384,7 @@
         }
         return;
       }
-      const tabName = normalizeUnifiedTab(payload.tab);
-      const frame = operatorEmbedFrames.find(function(candidate) {
-        return candidate.contentWindow === event.source || candidate.getAttribute("data-operator-embed-frame") === tabName;
-      });
+      const frame = operatorEmbedFrames.find(candidate => candidate.contentWindow === event.source);
       const height = Math.max(320, Math.min(5000, Number(payload.height) || 0));
       if (frame && height) {
         frame.style.height = height + "px";
@@ -15491,6 +15763,9 @@
       const normalizedTone = normalizeTone(statusTone || "neutral");
       const label = "Загрузка: " + normalizedText;
       tableLoadStatusNode.hidden = !!(globalProgressNode && !globalProgressNode.hidden);
+      const warning = document.querySelector("[data-load-warning]");
+      warning.hidden = !["warning", "error", "danger"].includes(normalizedTone);
+      warning.textContent = warning.hidden ? "" : label;
       tableLoadStatusNode.className = "table-load-status tone-" + normalizedTone;
       tableLoadStatusNode.setAttribute("title", label);
       tableLoadStatusNode.setAttribute("aria-label", label);
@@ -18592,6 +18867,8 @@
       const commandKey=await hash(JSON.stringify({path,body,expected,user:actorScope,settings_revision:settingsRevision}));
       const result=await OperatorAcceptance.onceFeedback('feedback_reply',nativeId,commandKey,submit,expected);
       OperatorAcceptance.showFeedbackReceipt(result);
+      const warning = OperatorAcceptance.receiptWarning(result.acceptance);
+      if (warning) throw new Error(warning);
       if(result.status==='unknown' || result.not_accepted)throw new Error('Подтверждение пока не получено. Проверяется та же команда; повторной отправки не будет.');
       return result;
     }
@@ -18622,7 +18899,7 @@
       if(!dialog){dialog=document.createElement("dialog");dialog.id="operator-ai-settings-receipt";document.body.appendChild(dialog);}
       OperatorAcceptance.renderReceipt(dialog,receipt,{onClose:()=>dialog.close()});
       if(!OperatorAcceptance.acceptedOperation(receipt)){const close=document.createElement("button");close.textContent="Закрыть";close.onclick=()=>dialog.close();dialog.appendChild(close);}
-      if(!dialog.open)dialog.showModal();
+      OperatorAcceptance.openReceiptDialog(dialog, receipt);
     }
 
     async function readAiSettingsReceipt(record) {
@@ -20555,7 +20832,7 @@
       if(!dialog){dialog=document.createElement("dialog");dialog.id="operator-analysis-settings-receipt";document.body.appendChild(dialog);}
       OperatorAcceptance.renderReceipt(dialog,receipt,{onClose:()=>dialog.close()});
       if(!OperatorAcceptance.acceptedOperation(receipt)){const close=document.createElement("button");close.textContent="Закрыть";close.onclick=()=>dialog.close();dialog.appendChild(close);}
-      if(!dialog.open)dialog.showModal();
+      OperatorAcceptance.openReceiptDialog(dialog, receipt);
     }
 
     async function readAnalysisSettingsReceipt(record) {
@@ -21044,6 +21321,7 @@
 	          });
 	        });
 	        OperatorAcceptance.showFeedbackReceipt(payload);
+	        const receiptWarning = OperatorAcceptance.receiptWarning(payload.acceptance);
 	        if(payload.not_accepted)throw new Error(payload.error || 'Другое задание ещё выполняется. Новое задание не принято.');
 	        if(payload.status==='unknown')throw new Error('Ответ сервера не получен. Проверяется та же команда; повторной отправки не будет.');
 	        if(payload.status==='native_readback'){
@@ -21066,6 +21344,11 @@
 	        state.feedbacks.submitJob.running = false;
 	        state.feedbacks.selectedFeedbackIds = new Set();
 	        await loadFeedbacksComplaints();
+	        const warning = finalPayload?.acceptance ? OperatorAcceptance.receiptWarning(finalPayload.acceptance) : receiptWarning;
+	        if (warning) {
+	          state.feedbacks.submitJob.error = warning;
+	          state.feedbacks.error = warning;
+	        }
 	      } catch (error) {
 	        state.feedbacks.submitJob.running = false;
 	        state.feedbacks.submitJob.status = "error";
@@ -21433,7 +21716,7 @@
       if(!dialog){dialog=document.createElement("dialog");dialog.id="operator-complaint-schedule-receipt";document.body.appendChild(dialog);}
       OperatorAcceptance.renderReceipt(dialog,receipt,{onClose:()=>dialog.close()});
       if(!OperatorAcceptance.acceptedOperation(receipt)){const close=document.createElement("button");close.textContent="Закрыть";close.onclick=()=>dialog.close();dialog.appendChild(close);}
-      if(!dialog.open)dialog.showModal();
+      OperatorAcceptance.openReceiptDialog(dialog, receipt);
     }
 
     async function readComplaintScheduleReceipt(record) {
@@ -21539,7 +21822,7 @@
       if(receipt)OperatorAcceptance.renderReceipt(dialog,receipt,{onClose:()=>dialog.close()});
       else{const text=document.createElement("p");text.textContent="Результат запуска пока не подтверждён. Проверяется тот же запрос; повторная отправка не выполняется.";dialog.appendChild(text);
         const close=document.createElement("button");close.textContent="Закрыть";close.onclick=()=>dialog.close();dialog.appendChild(close);}
-      if(!dialog.open)dialog.showModal();
+      OperatorAcceptance.openReceiptDialog(dialog, receipt);
     }
     async function readComplaintRunReceipt(record) {
       const response=await fetch(WEB_VITRINA_CONFIG.feedbacks_auto_complaints_run_path+"?operation_id="+encodeURIComponent(record.identity),{headers:{Accept:"application/json"},cache:"no-store"});
@@ -28080,10 +28363,10 @@
     function skuSubtabAllowed(name){return name==="prices"?ALLOWED_UNIFIED_TABS.has(PRICES_UNIFIED_TAB):name==="ads"?ALLOWED_UNIFIED_TABS.has(ADS_UNIFIED_TAB):["inventory-balance","change-registry"].includes(name)&&ALLOWED_UNIFIED_TABS.has(SKU_MANAGEMENT_UNIFIED_TAB);}
     function initializeSkuWorkspace(){
       for(const name of ["prices","ads"]){const panel=document.querySelector('[data-unified-tab-panel="'+name+'"]');if(panel){panel.removeAttribute("data-unified-tab-panel");panel.setAttribute("data-sku-management-subpanel",name);skuManagementPanelNode.appendChild(panel);skuManagementSubpanels.push(panel);}}
-      skuManagementSubtabButtons.forEach(button=>{const allowed=skuSubtabAllowed(button.getAttribute("data-sku-management-subtab"));button.hidden=!allowed;button.disabled=!allowed;});
+      skuManagementSubtabButtons.forEach(button=>{const name=button.dataset.skuManagementSubtab;const allowed=name!=="inventory-balance"&&skuSubtabAllowed(name);button.hidden=!allowed;button.disabled=!allowed;});
     }
     function activateSkuManagementSubtab(name) {
-      const normalized=skuSubtabAllowed(name)?name:["inventory-balance","prices","ads","change-registry"].find(skuSubtabAllowed);
+      const normalized=skuSubtabAllowed(name)?name:["prices","ads","change-registry"].find(skuSubtabAllowed);
       if(!normalized)return;
       state.inventoryBalance.activeSubtab=normalized;
       skuManagementSubtabButtons.forEach(function(button){const active=button.getAttribute("data-sku-management-subtab")===normalized;button.classList.toggle("is-active",active);button.setAttribute("aria-selected",active?"true":"false");});
@@ -28199,7 +28482,8 @@
       let dialog=document.getElementById("operator-business-settings-receipt");
       if(!dialog){dialog=document.createElement("dialog");dialog.id="operator-business-settings-receipt";document.body.appendChild(dialog);}
       OperatorAcceptance.renderReceipt(dialog,result.acceptance,{onClose:function(){dialog.close();}});
-      if(!dialog.open)dialog.showModal();return result;
+      OperatorAcceptance.openReceiptDialog(dialog, result.acceptance);
+      return result;
       });
     }
 
@@ -29167,7 +29451,24 @@
 
     initializeSkuWorkspace();
     applyUnifiedTabAccess();
-    activateUnifiedTab(initialUnifiedTab(), {persist: false});
+    const initialQuery = new URLSearchParams(location.search);
+    const routedSupply = initialQuery.get("supply_mode");
+    const initialWorkspace = initialUnifiedTab();
+    if (initialWorkspace === "factory-order" && (routedSupply === "cny-account" ||
+        /^supplier_financial_(?:batch_)?[a-f0-9]{32}$/.test(initialQuery.get("operation_id") || ""))) {
+      selectFinanceView("cny");
+      activateUnifiedTab("finance");
+    } else if (initialWorkspace === "factory-order" && routedSupply === "fulfillment") {
+      activateUnifiedTab("warehouses");
+      activateWarehouse("ff");
+      selectFfView(initialQuery.get("ff_section") || "services");
+    } else {
+      activateUnifiedTab(initialWorkspace, {persist: false});
+    }
+    if (initialWorkspace === "vitrina" && initialQuery.get("diagnostics") === "1") {
+      activityPanelNode.open = true;
+      activityPanelNode.scrollIntoView({block: "start"});
+    }
     purgeObsoleteHistoryStorage();
     vitrinaRuntimeReady = true;
     ensureVitrinaRuntimeActive(false);
@@ -29326,7 +29627,7 @@
         setAlert(nodes.featureState, enabled ? "Действия включены. Каждый документ сначала проходит проверку." : "Режим чтения: создание и проведение выключены. Список и история доступны без изменений данных.", enabled ? "success" : "neutral");
         launcherStatus.textContent = enabled ? "Склады, FBS/FBO и документы доступны." : "Режим чтения: бизнес-операции выключены.";
         nodes.preview.disabled = !enabled;
-        modal.querySelector("[data-ff-pool-facility-new]").disabled = !enabled;
+        modal.querySelector("[data-ff-pool-facility-new]").disabled = !enabled || facilityEditorBusy;
         clear(nodes.kind);
         (state.capabilities.document_actions || []).forEach(function (item) {
           if (!actions[item.document_kind]) return;
@@ -29428,23 +29729,6 @@
         edit.disabled = !(state.capabilities.feature || {}).writer_effective;
         edit.addEventListener("click", function () { showFacilityEditor(payload.facility); });
         nodes.facilityDetail.appendChild(edit);
-        const orders = make("button", "button secondary", "FBS-заказы этого склада");
-        orders.type = "button";
-        orders.addEventListener("click", function () {
-          if (fbsOrdersFacility) {
-            if (!Array.from(fbsOrdersFacility.options).some(function(option) { return option.value === payload.facility.facility_id; })) {
-              const option = document.createElement("option");
-              option.value = payload.facility.facility_id;
-              option.textContent = payload.facility.name || payload.facility.code;
-              fbsOrdersFacility.appendChild(option);
-            }
-            fbsOrdersFacility.value = payload.facility.facility_id;
-          }
-          closeModal();
-          activateWarehouseSubsection("fbs-orders");
-          loadFbsOrders(1);
-        });
-        nodes.facilityDetail.appendChild(orders);
       } catch (error) { setAlert(nodes.facilityDetail, error.message, "error"); }
     }
     async function loadPoolDetail(id, pool) {
@@ -30184,14 +30468,16 @@
       });
     }
     openButton.addEventListener("click", function () { openModal(""); });
-    const linkedOperation = new URLSearchParams(window.location.search).get("operation_id");
+    const linkedOperation = initialWorkspace === "warehouses" ? initialQuery.get("operation_id") : "";
     if (linkedOperation && /^ff_directory_[a-f0-9]{32}$/.test(linkedOperation)) openModal().then(function(){activateTab("facilities");return facilityAcceptance.showOperation(linkedOperation);}).catch(facilityAcceptanceError);
     else if (linkedOperation && /^[A-Za-z0-9:_-]{1,160}$/.test(linkedOperation)) openModal().then(function(){activateTab("journal");showOperationDetail(linkedOperation);});
     function facilityAcceptanceError(error){if(!facilityAcceptance.isPending())setAlert(facilityReceipt,error.message,"error");}
     facilityAcceptance.recover().catch(facilityAcceptanceError);
     document.querySelectorAll("[data-ff-pool-open-overhead]").forEach(function(button){ button.addEventListener("click", function(){ openModal("pool_overhead"); }); });
     function closeModal(){state.workflowGeneration += 1;modal.hidden=true;document.body.style.overflow="";if(state.opener&&state.opener.focus)state.opener.focus();}
-    document.querySelector("[data-ff-operations-open]").addEventListener("click", async function () { await openModal(""); activateTab("journal"); });
+    document.querySelector("[data-ff-operations-open]").addEventListener("click", function () {
+      openShellJournal(new URLSearchParams({domain: "ff_pool_document"}));
+    });
     modal.querySelector("[data-ff-operations-refresh]").addEventListener("click", function () { loadOperations(); if (nodes.journalDetail.querySelector("[data-operation-id]")) showOperationDetail(nodes.journalDetail.querySelector("[data-operation-id]").dataset.operationId); });
     closeButton.addEventListener("click",closeModal); modal.addEventListener("click",function(event){if(event.target===modal)closeModal();});
     document.addEventListener("keydown", function (event) {
@@ -30205,7 +30491,16 @@
         else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
       }
     });
-    nodes.tabs.forEach(function(tab){tab.addEventListener("click",function(){activateTab(tab.dataset.ffPoolTab);});});
+    nodes.tabs.forEach(function(tab) {
+      tab.addEventListener("click", function() {
+        if (tab.dataset.ffPoolTab === "journal") {
+          closeModal();
+          openShellJournal(new URLSearchParams({domain: "ff_pool_document"}));
+          return;
+        }
+        activateTab(tab.dataset.ffPoolTab);
+      });
+    });
     modal.querySelector("[data-ff-pool-facility-refresh]").addEventListener("click",loadFacilities);
     modal.querySelector("[data-ff-pool-wb-warehouse-refresh]").addEventListener("click",loadWbWarehouses);
     modal.querySelector("[data-ff-pool-facility-new]").addEventListener("click",function(){showFacilityEditor(null);});

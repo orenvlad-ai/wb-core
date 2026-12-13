@@ -302,21 +302,32 @@
 
       <nav class="settings-group-tabs" aria-label="Группы настроек">
         <button class="settings-tab-button is-active" type="button" data-settings-group-button="directories" aria-controls="directoriesGroupPanel" aria-selected="true">Справочники</button>
-        <button class="settings-tab-button" type="button" data-settings-group-button="user-directory" aria-controls="userDirectoryGroupPanel" aria-selected="false">Расчётные параметры</button>
-        <button class="settings-tab-button" type="button" data-settings-group-button="auto-updates" aria-controls="autoUpdatesGroupPanel" aria-selected="false">Автообновления</button>
-        <button class="settings-tab-button" type="button" data-settings-group-button="sources-sessions" aria-controls="sourcesSessionsGroupPanel" aria-selected="false">Источники и сессии</button>
-        <button class="settings-tab-button" type="button" data-settings-group-button="warehouses" aria-controls="warehousesGroupPanel" aria-selected="false">Склады</button>
+        <button class="settings-tab-button" type="button" data-settings-group-button="user-directory" aria-controls="userDirectoryGroupPanel" aria-selected="false">Расчёты</button>
+        <button class="settings-tab-button" type="button" data-system-group aria-controls="systemTabs" aria-selected="false">Система</button>
         <button class="settings-tab-button" type="button" data-settings-group-button="users" aria-controls="usersGroupPanel" aria-selected="false">Пользователи</button>
       </nav>
 
-      <section id="directoriesGroupPanel" class="settings-group-panel" data-settings-group-panel="directories">
-        <nav class="settings-tabs" aria-label="Подразделы справочников">
+        <nav id="directoryTabs" class="settings-tabs" aria-label="Подразделы справочников">
           <button class="settings-tab-button is-active" type="button" data-settings-tab-button="nomenclature" aria-controls="nomenclaturePanel" aria-selected="true">Номенклатура</button>
-
+          <button class="settings-tab-button" type="button" data-settings-group-button="warehouses" aria-controls="warehousesGroupPanel" aria-selected="false">Склады</button>
           <button class="settings-tab-button" type="button" data-settings-tab-button="contracts" aria-controls="contractsPanel" aria-selected="false">Договоры</button>
           <button class="settings-tab-button" type="button" data-settings-tab-button="invoices" aria-controls="invoicesPanel" aria-selected="false">Инвойсы</button>
         </nav>
-
+      <nav id="systemTabs" class="settings-tabs" aria-label="Система" hidden>
+        <button class="settings-tab-button" type="button" data-settings-group-button="auto-updates" aria-controls="autoUpdatesGroupPanel" aria-selected="false">Автообновления</button>
+        <button class="settings-tab-button" type="button" data-settings-group-button="sources-sessions" aria-controls="sourcesSessionsGroupPanel" aria-selected="false">Источники и сессии</button>
+        <button class="settings-tab-button" type="button" data-settings-group-button="diagnostics" aria-controls="diagnosticsGroupPanel" aria-selected="false">Диагностика</button>
+      </nav>
+      <section class="block settings-group-panel" id="diagnosticsGroupPanel" data-settings-group-panel="diagnostics" hidden>
+        <h2>Диагностика</h2>
+        <div class="toolbar">
+          <a class="button-link" href="/sheet-vitrina-v1/vitrina?tab=vitrina&amp;diagnostics=1" data-settings-jump="wbc_diagnostics" target="_top">Диагностика витрины</a>
+          <a class="button-link" href="/sheet-vitrina-v1/vitrina?tab=warehouses&amp;warehouse_section=fbs-orders" data-settings-jump="wbc_fbs_archive" target="_top">Архив статусов FBS</a>
+        </div>
+        <p class="warehouse-meta" data-fbs-freshness role="status" hidden></p>
+        <p class="warehouse-meta" data-fbs-archive-note>В архиве указаны даты старого сборщика. Текущие остатки доступны в разделе «Склад ФФ».</p>
+      </section>
+      <section id="directoriesGroupPanel" class="settings-group-panel" data-settings-group-panel="directories">
         <nav id="skuChildTabs" class="settings-tabs" role="tablist" aria-label="Номенклатура">
           <button id="skuChildItems" class="settings-tab-button is-active" type="button" role="tab" aria-controls="nomenclaturePanel" aria-selected="true" data-sku-tab="nomenclature">SKU</button>
           <button id="skuChildGroups" class="settings-tab-button" type="button" role="tab" aria-controls="skuGroupsPanel" aria-selected="false" data-sku-tab="sku-groups">Группы SKU</button>
@@ -328,7 +339,7 @@
             <h2 id="nomenclatureTitle">Номенклатура</h2>
           </div>
           <div class="toolbar">
-            <input id="nomenclatureFilter" class="wide" placeholder="Поиск по match key / nmId / номенклатуре / модели">
+            <input id="nomenclatureFilter" type="search" class="wide" placeholder="Поиск по SKU или модели" aria-label="Поиск по артикулу, номенклатуре или модели">
             <select id="nomenclatureVisibility" title="Видимость SKU">
               <option value="all">Все SKU</option>
               <option value="pending">К распределению</option>
@@ -341,7 +352,7 @@
             <select id="nomenclatureGroupFilter" aria-label="Группа SKU"><option value="">Все группы</option></select>
             <label>На дату <input id="nomenclatureDate" type="date" aria-label="Дата ассортимента"></label>
             <details id="nomenclatureColumnPicker" class="column-picker">
-              <summary>Колонки</summary>
+              <summary>Столбцы</summary>
               <div class="picker-body" id="nomenclatureColumnOptions"></div>
             </details>
             <button id="retryCatalogRead" type="button" hidden>Перечитать справочник</button>
@@ -514,7 +525,24 @@
           <p>Версионные параметры формул. Изменение не затрагивает физические склады.</p>
           <button id="reloadCalculationParametersButton" type="button">Обновить</button>
         </div>
-        <h2 style="margin-top: 18px;">Proxy прибыль и маржинальность · V3</h2>
+        <nav class="settings-tabs" aria-label="Версия расчёта">
+          <button class="settings-tab-button is-active" type="button" data-formula="v4" aria-selected="true">V4</button>
+          <button class="settings-tab-button" type="button" data-formula="v3" aria-selected="false">V3</button>
+        </nav>
+        <details class="workspace-more" data-wb-reference>
+          <summary>Справочная информация по WB за три закрытые недели</summary>
+        <p id="calculationReferenceStatus" class="message">Проверяем полный календарный набор недель...</p>
+        <div id="calculationBuyoutReference" class="calculation-buyout-reference" role="status">
+          <div>
+            <strong id="calculationBuyoutReferenceLabel">Расчётный выкуп (подтверждённый)</strong>
+            <div id="calculationBuyoutReferenceMeta" class="calculation-reference-meta">Только подтверждённые данные возрастом не менее 6 дней.</div>
+          </div>
+          <div id="calculationBuyoutReferenceValue" class="calculation-total">—</div>
+        </div>
+        <div class="table-wrap"><table class="calculation-table"><thead id="calculationReferenceHead"></thead><tbody id="calculationReferenceRows"><tr><td>Данные загружаются...</td></tr></tbody></table></div>
+        </details>
+        <div data-formula-panel="v3" hidden>
+        <h2>Прибыль и маржинальность · V3</h2>
         <div id="calculationParametersForm" class="calculation-grid">
           <label class="field"><span>Коэффициент выкупа, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="buyout_rate"></label>
           <label class="field"><span>Налог, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="tax_rate"></label>
@@ -532,23 +560,16 @@
         <p id="calculationParametersMessage" class="message">Читаем расчётные параметры...</p>
         <pre id="calculationParametersDiff" class="calculation-diff"></pre>
         <div class="toolbar" style="margin-top: 10px;">
-          <button id="previewCalculationParametersButton" type="button">Показать diff</button>
+          <button id="previewCalculationParametersButton" type="button">Что изменится</button>
           <button id="saveCalculationParametersButton" class="primary" type="button" disabled>Сохранить новую версию</button>
         </div>
-        <h2 style="margin-top: 22px;">Справочная информация по WB — три закрытые недели</h2>
-        <p id="calculationReferenceStatus" class="message">Проверяем полный календарный набор недель...</p>
-        <div id="calculationBuyoutReference" class="calculation-buyout-reference" role="status">
-          <div>
-            <strong id="calculationBuyoutReferenceLabel">Расчётный выкуп (подтверждённый)</strong>
-            <div id="calculationBuyoutReferenceMeta" class="calculation-reference-meta">Только подтверждённые данные возрастом не менее 6 дней.</div>
-          </div>
-          <div id="calculationBuyoutReferenceValue" class="calculation-total">—</div>
-        </div>
-        <div class="table-wrap"><table class="calculation-table"><thead id="calculationReferenceHead"></thead><tbody id="calculationReferenceRows"><tr><td>Данные загружаются...</td></tr></tbody></table></div>
-        <h2 style="margin-top: 22px;">История версий V3</h2>
+        <details class="workspace-more"><summary>История версий V3</summary>
         <div class="table-wrap"><table class="calculation-table"><thead><tr><th>Версия</th><th>Effective date</th><th>Выкуп</th><th>Расходы</th><th>Остаётся</th><th>Автор</th><th>Создано</th></tr></thead><tbody id="calculationHistoryRows"><tr><td colspan="7">История загружается...</td></tr></tbody></table></div>
 
-        <h2 style="margin-top: 30px;">Proxy прибыль и маржинальность · V4</h2>
+        </details>
+        </div>
+        <div data-formula-panel="v4">
+        <h2>Прибыль и маржинальность · V4</h2>
         <p class="calculation-reference-meta">Фиксированная граница публикации: 2026-08-01. Формула использует ровно одну последнюю подтверждённую Monday–Sunday неделю, одновременно READY COMPLETE для Buyout и Finance. Combined 1–3 READY weeks в справочной таблице выше — только аналитическая информация и не является input формулы. Автоматические ставки заморожены в immutable version; вручную меняется только налог.</p>
         <div id="proxyV4ParametersForm" class="calculation-grid">
           <label class="field"><span>Расчётный выкуп (подтверждённый), %</span><input type="number" readonly data-proxy-v4-rate="buyout_rate"></label>
@@ -567,11 +588,13 @@
         <p id="proxyV4ParametersMessage" class="message">Читаем V4 параметры...</p>
         <pre id="proxyV4ParametersDiff" class="calculation-diff"></pre>
         <div class="toolbar" style="margin-top: 10px;">
-          <button id="previewProxyV4TaxButton" type="button" disabled>Показать diff налога</button>
-          <button id="saveProxyV4TaxButton" class="primary" type="button" disabled>Сохранить новую V4 version</button>
+          <button id="previewProxyV4TaxButton" type="button" disabled>Что изменится в налоге</button>
+          <button id="saveProxyV4TaxButton" class="primary" type="button" disabled>Сохранить версию V4</button>
         </div>
-        <h2 style="margin-top: 22px;">История версий V4</h2>
+        <details class="workspace-more"><summary>История версий V4</summary>
         <div class="table-wrap"><table class="calculation-table"><thead><tr><th>Версия</th><th>Effective from</th><th>Source weeks</th><th>Выкуп</th><th>Налог</th><th>Расходы</th><th>Статус</th><th>Создано</th></tr></thead><tbody id="proxyV4HistoryRows"><tr><td colspan="8">История загружается...</td></tr></tbody></table></div>
+        </details>
+        </div>
       </section>
 
       <section id="warehousesGroupPanel" class="block settings-group-panel" data-settings-group-panel="warehouses" aria-labelledby="warehousesTitle" hidden>
@@ -928,7 +951,7 @@
       let editingContractId = "";
       let users = [];
       const policyOperator=OperatorPolicy.create(config,document.getElementById('policyAcceptance'),['legacy_proxy','proxy_v4_tax']);
-      policyOperator.restore();
+      policyOperator.restore({background:true});
       let calculationPreviewFingerprint = "";
       let proxyV4PreviewFingerprint = "";
       let autoUpdatesState = null;
@@ -1032,11 +1055,31 @@
         usersMessage.className = "message" + (tone ? " " + tone : "");
       }
 
+      const systemGroup = document.querySelector("[data-system-group]");
+      const systemTabs = document.getElementById("systemTabs");
+      const directoryTabs = document.getElementById("directoryTabs");
+      systemGroup.addEventListener("click", () => activateSettingsGroup("auto-updates"));
+      const settingsQuery = new URLSearchParams(location.search);
+      document.querySelectorAll("[data-settings-jump]").forEach(link => {
+        if (window.parent === window) return;
+        link.hidden = settingsQuery.get(link.dataset.settingsJump) === "0";
+        link.addEventListener("click", event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          window.parent.postMessage({type: link.dataset.settingsJump}, location.origin);
+        });
+      });
       function activateSettingsGroup(groupName, options) {
-        const allowed = ["user-directory", "auto-updates", "sources-sessions", "warehouses"].includes(groupName) || (groupName === "users" && canManageUsers);
+        const allowed = ["user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses"].includes(groupName) || (groupName === "users" && canManageUsers);
         const requested = allowed ? groupName : "directories";
+        const system = ["auto-updates", "sources-sessions", "diagnostics"].includes(requested);
+        systemGroup.classList.toggle("is-active", system);
+        systemGroup.setAttribute("aria-selected", String(system));
+        systemTabs.hidden = !system;
+        directoryTabs.hidden = !["directories", "warehouses"].includes(requested);
         settingsGroupButtons.forEach((button) => {
-          const isActive = button.dataset.settingsGroupButton === requested;
+          const isActive = button.dataset.settingsGroupButton === requested ||
+            (requested === "warehouses" && button.dataset.settingsGroupButton === "directories");
           button.classList.toggle("is-active", isActive);
           button.setAttribute("aria-selected", isActive ? "true" : "false");
         });
@@ -1051,6 +1094,8 @@
           }
         }
         if (requested === "directories") {
+          const current = settingsPanels.find(panel => !panel.hidden);
+          activateSettingsTab(current && current.dataset.settingsPanel, {persist: false});
           loadItems();
           loadDocuments();
         }
@@ -1066,17 +1111,22 @@
           loadVitrinaSchedules();
           loadCleanerDaily();
         }
+        if (requested === "diagnostics") showFbsFreshness();
         if (requested === "sources-sessions") {
           loadSourcesSessions({refreshStale: true});
         }
         if (requested === "warehouses") {
+          settingsTabButtons.forEach(button => {
+            button.classList.remove("is-active");
+            button.setAttribute("aria-selected", "false");
+          });
           loadWarehouses();
         }
       }
 
       function restoreSettingsGroup() {
         const requestedByHash = String(window.location.hash || "").replace(/^#/, "");
-        if (["users", "user-directory", "auto-updates", "sources-sessions", "warehouses"].includes(requestedByHash)) {
+        if (["users", "user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses"].includes(requestedByHash)) {
           activateSettingsGroup(requestedByHash, { persist: false });
           return;
         }
@@ -1086,7 +1136,7 @@
         } catch (error) {
           saved = "";
         }
-        activateSettingsGroup(["users", "user-directory", "auto-updates", "sources-sessions", "warehouses"].includes(saved) ? saved : "directories", { persist: false });
+        activateSettingsGroup(["users", "user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses"].includes(saved) ? saved : "directories", { persist: false });
       }
 
       function activateSettingsTab(tabName, options) {
@@ -3952,6 +4002,24 @@
         }
       }
 
+      async function showFbsFreshness() {
+        const node = document.querySelector("[data-fbs-freshness]");
+        const allowed = !document.querySelector('[data-settings-jump="wbc_fbs_archive"]').hidden;
+        document.querySelector("[data-fbs-archive-note]").hidden = !allowed;
+        node.hidden = !allowed;
+        if (!allowed) return;
+        node.textContent = "Проверяем состояние сбора FBS…";
+        try {
+          const payload = await readAutoUpdatesStatus();
+          const process = (payload.processes || []).find(entry => entry.process_key === "fbs_shadow");
+          node.textContent = process?.last_success ? "Последний успешный запуск сбора FBS · " + process.last_success
+            : process?.last_run ? "Последний запуск сбора FBS · " + process.last_run + ". Успешное завершение не подтверждено."
+            : "Нет сведений о последнем запуске сбора FBS.";
+        } catch (_) {
+          node.textContent = "Не удалось проверить время запуска сбора FBS.";
+        }
+      }
+
       async function readAutoUpdatesStatus() {
         return fetchJson(autoUpdatesPath, {headers: {Accept: "application/json"}});
       }
@@ -4391,7 +4459,10 @@
       reloadContractsButton.addEventListener("click", loadDocuments);
       reloadInvoicesButton.addEventListener("click", loadDocuments);
       settingsTabButtons.forEach((button) => {
-        button.addEventListener("click", () => activateSettingsTab(button.dataset.settingsTabButton || "nomenclature"));
+        button.addEventListener("click", () => {
+          if (document.getElementById("directoriesGroupPanel").hidden) activateSettingsGroup("directories");
+          activateSettingsTab(button.dataset.settingsTabButton || "nomenclature");
+        });
       });
       settingsGroupButtons.forEach((button) => {
         if (button.dataset.settingsGroupButton === "users" && !canManageUsers) {
@@ -4498,8 +4569,19 @@
         vitrinaLink.href = config.vitrina_path;
       }
       renderColumnOptions();
-      restoreSettingsGroup();
+      document.querySelectorAll("[data-formula]").forEach(button => {
+        button.addEventListener("click", () => {
+          document.querySelectorAll("[data-formula-panel]").forEach(panel => {
+            panel.hidden = panel.dataset.formulaPanel !== button.dataset.formula;
+          });
+          document.querySelectorAll("[data-formula]").forEach(tab => {
+            tab.classList.toggle("is-active", tab === button);
+            tab.setAttribute("aria-selected", String(tab === button));
+          });
+        });
+      });
       restoreSettingsTab();
+      restoreSettingsGroup();
       document.documentElement.dataset.settingsReady = "true";
     })();
   </script>
