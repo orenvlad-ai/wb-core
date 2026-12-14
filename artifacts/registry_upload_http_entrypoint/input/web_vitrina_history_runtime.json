@@ -2,10 +2,10 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:504ba66858eeed1ca5632abb6fceed663e1fc8bc97d16d3d2bbcc4d25879fa19",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:8e3fddec88bc8d8e5619cd1b283137ebbb52e00e323a5e221c5254d8fccb83fd",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "eeb1459cccea4237263a13a3489d8ec5b9060833409bca00ac1cba227a156944",
-    "packages/application/sheet_vitrina_v1_web_vitrina.py": "a79fe6a0cad5a717e1a770ce7307d9ff28eaaf6fbe5593b4af1595e831972ace",
+    "packages/application/sheet_vitrina_v1_web_vitrina.py": "4526f26b55f7a6b72aebe57fc6a44362b4586902aea1096d98afba0d372e0318",
     "packages/application/sheet_vitrina_v1_inventory_planning.py": "379b513e50bc13c4c4bc616e9c17a6b7d37ec5253bc08c303964fcc6d5ec1701",
     "packages/application/management_inventory_history.py": "8fd19d91d31f8682da44cf7c87f38a5faf22d1c5430b7a81fb946ec01bd6cbd2",
     "packages/application/inventory_planning_read_model.py": "ac20c696878d0b726be074f873f7084463cef3352761f92e553789b44b9619ca",
@@ -53,7 +53,7 @@
     "packages/application/web_vitrina_history_live_adapter.py": "b873d9eb422b686c42f2a40df3a744985e0043dc8dfa9d46affeac99244dedd5",
     "packages/application/web_vitrina_dated_source_quality.py": "efd9d2d3a295b30429bba28910f11aa800aa1b39e4ceb54cf033ba61f0bee2ee",
     "packages/application/web_vitrina_history_frozen_adapter.py": "1c9536a1b0ec0466efc6cfb2204c0a2872c719dd90fa1c7ad2be17d3e1f025db",
-    "packages/application/web_vitrina_source_history_repair.py": "e6ec6d85ce6c26e8384df0d8d7077018fbb304a17142d94e9aa9e286810914b7",
+    "packages/application/web_vitrina_source_history_repair.py": "b2b7770c9f4ab1395d11c816a12dab6c98a369eb5c23db964c1039df38811307",
     "packages/application/web_source_snapshot_block.py": "19e1c6e36bbea1705988ff68d2e93991ee8814fd5916c4fbb8bc8f595adc405b",
     "packages/application/web_vitrina_observed_source_totals.py": "4c993708a8211508959f3612dc1fe09f6dc01b0efbfc6bb1fb28804a1d153d3e",
     "packages/application/rating_star_history.py": "a1543ea0fe4971840f724eab70ab100fa5a71f302c2bc54dfebfc00b7f65b84c",
@@ -64,7 +64,8 @@
     "packages/application/wb_buyer_authenticated_observations.py": "767c2fc67b5bd8f15c617d75b8a5f87b89198e20ecb01a41f66c019927431690",
     "packages/application/sheet_vitrina_v1_authenticated_buyer.py": "7f202e3ead5217e617da442633d23b301e35ce4b0cbc72a340a0f746550f3508",
     "packages/application/wb_buyer_projection_history.py": "e7ea511e232cb20f323743d75412be004ad754ccef3c8d22734397629f759cb4",
-    "packages/application/vitrina_fbo_intake_cost.py": "70a2ab92e5941236f5ecd52ca52c176d1847c17d83fa2049511140915816473c"
+    "packages/application/vitrina_fbo_intake_cost.py": "70a2ab92e5941236f5ecd52ca52c176d1847c17d83fa2049511140915816473c",
+    "packages/application/web_vitrina_weighted_position.py": "560c3cd8df96fe5968a2be644380b60c4946c1024c75583924709857c66495e1"
   },
   "group_migration_root": "/mnt/wb-core-extra100/web-vitrina-history-groups-candidate",
   "repair_code_hashes": {

@@ -200,7 +200,9 @@ def serve():
         from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
         from apps.web_vitrina_snapshot_pilot_smoke import _build
         fixture=LocalWebVitrinaFixtureServer(with_ready_snapshot=True,ready_days=3)
-        with fixture:
+        from unittest.mock import patch
+        from apps.web_vitrina_weighted_position_smoke import search_plan
+        with patch('apps.sheet_vitrina_v1_web_vitrina_browser_smoke._build_plan', search_plan), fixture:
             table=deepcopy(_build(fixture,'2026-04-19','2026-04-20',compact=True)['table_surface'])
         indices = {c['id']:i for i,c in enumerate(table['columns'])}
         def set_value(row, key, value):
@@ -306,6 +308,13 @@ def check_browser_complete_groups(base, expected, transport):
             if group not in expected:continue
             wanted.append('GROUP:'+group.removeprefix('group:'));wanted.extend(dict.fromkeys(r.split('|')[0] for r in expected[group]))
         assert scopes==wanted, {'actual':scopes,'expected':wanted}
+        positions = page.locator('[data-table-body] td[data-metric-key="weighted_search_position"][data-col-id="metric_label"] .metric-label-text')
+        assert positions.count() == 4 and positions.first.inner_text() == 'Средневзвешенная позиция в поиске'
+        assert 'заказы карточки' in positions.first.get_attribute('title')
+        assert '12,17' in page.locator('[data-table-body] td[data-metric-key="weighted_search_position"][data-col-id^="date:"]').first.inner_text()
+        for scope in ['TOTAL', 'GROUP:clean', 'GROUP:matte', 'GROUP:no_frame_clean']:
+            keys = page.locator(f'[data-table-body] tr[data-row-scope-key="{scope}"] td[data-col-id="metric_label"]').evaluate_all('a=>a.map(t=>t.dataset.metricKey)')
+            assert keys.index('weighted_search_position') == keys.index('avg_position_avg')+1
         ctr_caption=page.locator('[data-table-body] td[data-metric-key="ctr"][data-col-id="metric_label"] .metric-label-text').first
         assert ctr_caption.inner_text()=='Открытия / показы выдачи, %'
         assert 'может превышать 100%' in ctr_caption.get_attribute('title')

@@ -983,6 +983,8 @@ def _catalog_finalize_rows(
     config = block.runtime.load_current_state().config_v2
     if catalog_read_mode() == 'unified':
         config = reporting_config(block.runtime.db_path, config)[0]
+    from packages.application.web_vitrina_weighted_position import include_weighted_positions
+    rows = include_weighted_positions(rows, dates=[], config=config)
     rows = include_card_rating_rows(rows, config=config, dates=[], metrics=metrics)
     rows = filter_visible_rows(block.runtime.db_path, rows)
     rows = _apply_funnel_operator_presentation(rows, date_columns=[])

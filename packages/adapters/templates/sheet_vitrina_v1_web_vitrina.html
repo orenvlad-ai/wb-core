@@ -12744,6 +12744,8 @@
 
     function webVitrinaMetricExplanation(metricKey) {
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
+      if (metricKey === "avg_position_avg") return "Каждая карточка с позицией за день имеет одинаковый вес. Число в скобках показывает, у скольких SKU нет полных данных.";
+      if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. В скобках указано число SKU с неполными данными. Карточки с нулём заказов не влияют на результат.";
       if (["avg_addToCartConversion","avg_cartToOrderConversion"].includes(metricKey)) return "Среднее значение по SKU с доступными данными.";
       if (metricKey === AUTH_DISCOUNT_SKU_KEY || metricKey === AUTH_DISCOUNT_TOTAL_KEY) return AUTH_DISCOUNT_EXPLANATION;
       return "";
@@ -14612,6 +14614,16 @@
           const left = preservedById.get(a), right = preservedById.get(b);
           return (left ? left.rank : Infinity) - (right ? right.rank : Infinity) || 0;
         });
+      }
+      // Insert a newly available total next to the original mean, keeping manual moves intact.
+      const positionId = model.logicalIdByScopedKey.get(scopedMetricLookupKey("total", "avg_position_avg"));
+      const weightedKey = scopedMetricLookupKey("total", "weighted_search_position");
+      const weightedId = model.logicalIdByScopedKey.get(weightedKey);
+      if (positionId && weightedId && !previousPresentation.has(weightedKey)
+          && (forceDefault || !(persistedPresentation.order || []).includes(weightedId))) {
+        const order = state.metricPresentation.unifiedOrder.filter(id => id !== weightedId);
+        order.splice(order.indexOf(positionId) + 1, 0, weightedId);
+        state.metricPresentation.unifiedOrder = order;
       }
       pruneExpandedMetricPresentationAnchors();
       persistMetricPresentation({skipServer: true});
@@ -18604,6 +18616,9 @@
         const numberValue = toComparableNumber(cell.value);
         if (numberValue === null) {
           return String(cell.display_text || cell.value);
+        }
+        if (cellValue(row, "metric_key") === "weighted_search_position") {
+          return formatNumber(numberValue, 2, false);
         }
         if (cell.formatter_id === "rating" && cellValue(row, "metric_key") === "avg_card_rating") {
           return formatNumber(numberValue, 5, false);

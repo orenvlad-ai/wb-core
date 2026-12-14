@@ -44,6 +44,10 @@ def _cell(day, metric, value, missing, *, undefined):
         'reason': reason, 'quality_reason': reason,
         'quality_state': 'undefined' if undefined else 'missing' if absent else 'partial' if missing else 'exact',
         'completeness_state': 'partial' if missing else 'complete', 'missing_sku_count': len(missing)}
+    return _wire_cell(day, metric, value, presentation)
+
+
+def _wire_cell(day, metric, value, presentation):
     native = asdict(_build_cell(SimpleNamespace(id='date:'+day, value_type='decimal'),
         {'format': 'percent' if metric in PERCENT else 'number',
          'values_by_date': {day: value}, 'presentation_by_date': {day: presentation}}))
@@ -114,6 +118,26 @@ def project_day(day, catalog, unit, observations, ids, operation_id, *, presenta
                     continue  # No new GROUP identities or membership are invented.
                 patch[rid] = _cell(day, metric, values[metric], missing,
                     undefined=metric in undefined)
+            if source == 'web_source_snapshot':
+                # A search-only correction changes positions, never daily order weights.
+                from packages.application.web_vitrina_weighted_position import WEIGHTED, position_for_day
+                rid = scope + '|' + WEIGHTED
+                if rid in cells:
+                    def operand(nm, key):
+                        row_id = f'SKU:{nm}|{key}'
+                        cell = patch.get(row_id) if key == 'position_avg' else cells.get(row_id)
+                        if not cell:
+                            return None, {}
+                        info = {'state': cell[5], 'quality_state': cell[8], 'completeness_state': cell[11]}
+                        # Even offsetting discrepancies can leave the same weighted mean.
+                        # Only positions with positive order weight reach this branch.
+                        if metadata_only and key == 'position_avg':
+                            raw = cells[row_id][0]
+                            if raw != cell[0] and not (raw in ('', None) and cell[0] in ('', None)):
+                                info['completeness_state'] = 'unknown_scope'
+                        return cell[0], info
+                    value, info = position_for_day(day, scope_ids, operand)
+                    patch[rid] = _wire_cell(day, WEIGHTED, value, info)
     # HistoryStore/read_history_page serves assets from edition.catalog. Dated
     # catalogs bind row membership/context but may lack an asset already in the
     # unchanged serving union (e.g. an old day had no numeric percent cells).
