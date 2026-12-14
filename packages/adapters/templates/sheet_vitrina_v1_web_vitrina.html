@@ -12744,8 +12744,8 @@
 
     function webVitrinaMetricExplanation(metricKey) {
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
-      if (metricKey === "avg_position_avg") return "Каждая карточка с позицией за день имеет одинаковый вес. Число в скобках показывает, у скольких SKU нет полных данных.";
-      if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. В скобках указано число SKU с неполными данными. Карточки с нулём заказов не влияют на результат.";
+      if (metricKey === "avg_position_avg") return "У всех карточек с известной позицией за день одинаковый вес.";
+      if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. Карточки с нулём заказов не влияют на результат.";
       if (["avg_addToCartConversion","avg_cartToOrderConversion"].includes(metricKey)) return "Среднее значение по SKU с доступными данными.";
       if (metricKey === AUTH_DISCOUNT_SKU_KEY || metricKey === AUTH_DISCOUNT_TOTAL_KEY) return AUTH_DISCOUNT_EXPLANATION;
       return "";
@@ -18632,7 +18632,7 @@
         if (numberValue === null) {
           return String(cell.display_text || cell.value);
         }
-        if (cellValue(row, "metric_key") === "weighted_search_position") {
+        if (["avg_position_avg", "weighted_search_position"].includes(cellValue(row, "metric_key"))) {
           return formatNumber(numberValue, 2, false);
         }
         if (cell.formatter_id === "rating" && cellValue(row, "metric_key") === "avg_card_rating") {
