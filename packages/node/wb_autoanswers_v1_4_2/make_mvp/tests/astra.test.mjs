@@ -16,14 +16,14 @@ const usage = {input_tokens: 1000, input_tokens_details: {cached_tokens: 600, ca
   output_tokens: 200, output_tokens_details: {reasoning_tokens: 50}, total_tokens: 1200};
 const response = {usage, status: "completed", service_tier: "default"};
 
-test("server roles pin Astra xhigh, current policy, standard tier, no storage", async () => {
+test("server roles pin Astra high, current policy, standard tier, no storage", async () => {
   const fixture = (await loadScenarios()).public_only;
   for (const role of ["classifier", "writer", "validator", "rewrite"]) {
     const input = normalizeTelegramInput(fixture.raw, await readJson("contracts/product_context.json"));
     const request = role === "classifier" ? await buildClassifierRequest(input) : {review_input: input};
     const body = await buildResponsesPayload(role, request, "scope");
     assert.equal(body.model, "gpt-6.3-astra");
-    assert.equal(body.reasoning.effort, "xhigh");
+    assert.equal(body.reasoning.effort, "high");
     assert.equal(body.service_tier, "default");
     assert.equal(body.store, false);
     assert.ok(body.instructions.includes(OWNER_POLICY_MARKER));
@@ -103,11 +103,11 @@ test("unknown usage after a paid role and truncated output keep partial spend", 
   }
 });
 
-test("unreasoned invitation is a semantic failure, never a technical fallback", async () => {
+test("unreasoned classifier chat is corrected before writer; malformed writer still fails", async () => {
   const result = await simulated((_, item) => ({...item, output_text: JSON.stringify({
     ...JSON.parse(item.output_text), route: "seller_chat", seller_investigation_subject: true, evidence_potential: true
   })}));
   assert.equal(result.error.code, "OWNER_PIPELINE_INVALID");
-  assert.equal(result.error.partial_cost_usd, 0.01164);
-  assert.equal(result.requests.length, 1);
+  assert.equal(result.error.partial_cost_usd, 0.02328);
+  assert.equal(result.requests.length, 2);
 });

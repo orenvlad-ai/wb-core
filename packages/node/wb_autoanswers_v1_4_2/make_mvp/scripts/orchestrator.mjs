@@ -11,7 +11,7 @@ import {allocateCaseCode, assertCaseCode} from "./case_code.mjs";
 import {MAX_REWRITES, MODEL_ID, PRICING, PROMPT_BUNDLE_VERSION} from "./constants.mjs";
 import {calculateJobCost, usageRecord} from "./cost_accounting.mjs";
 import {runDraftGuard} from "./draft_guard.mjs";
-import {applyReturnQuestionPolicy, RETURN_QUESTION_POLICY} from "./return_question_policy.mjs";
+import {applyReturnQuestionPolicy, returnQuestionReplacement, RETURN_QUESTION_POLICY} from "./return_question_policy.mjs";
 import {isUnspecifiedMissingKit, missingKitReplacement, MISSING_KIT_POLICY} from "./missing_kit_policy.mjs";
 import {useNoframeGapReply, applyNoframeGapPolicy, NOFRAME_GAP_POLICY, noframeGapReply} from "./noframe_gap_policy.mjs";
 import {selectApprovedFallback} from "./fallback.mjs";
@@ -240,15 +240,12 @@ export async function runJob(rawInput, dependencies = {}) {
       const replacement = missingKitReplacement({review: rawInput, media: rawInput.media,
         processingKey: idempotencyKey, existing: await store.listCaseCodes()});
       const caseCode = replacement.case_code;
-      await store.reserveCaseCode({case_code: caseCode, idempotency_key: idempotencyKey,
-        review_id: reviewInput.review.review_id, review_version: reviewInput.review.review_version,
-        prompt_bundle_version: PROMPT_BUNDLE_VERSION, active: true, created_at: nowDate(now).toISOString()});
       for (const next of ["classified", "guarded", "drafted", "validated", "ready"]) {
         await transition(next, {policy_version: MISSING_KIT_POLICY, model_calls: 0});
       }
       const result = replyResult({reviewInput, classification: {review_mode: "negative",
         primary_issue: "MISSING_PARTS", primary_issue_subtype: null, positive_signals: [],
-        route: "seller_chat", route_reason: `Уточнить у продавца недостающий предмет [${MISSING_KIT_POLICY}]`},
+        route: "public_only", route_reason: `Условный публичный совет о возврате WB [${MISSING_KIT_POLICY}]`},
         caseCode, drafts: [{draft_reply: replacement.final_reply}], validations: ["pass"],
         finalDraft: {draft_reply: replacement.final_reply, requested_materials: []}, outcome: "ready", modelCallCount: 0});
       await assertContract("pipeline_result.schema.json", result);
@@ -257,7 +254,7 @@ export async function runJob(rawInput, dependencies = {}) {
         policy_version: MISSING_KIT_POLICY, final_reply: replacement.final_reply, case_code: caseCode, model_calls: 0}, nowDate(now)));
       await store.appendAudit(idempotencyKey, auditEvent("job_complete", {
         outcome: "ready", fallback_id: null, model_call_count: 0, cost, final_reply: replacement.final_reply, final_reply_sha256: createHash("sha256").update(replacement.final_reply).digest("hex")}, nowDate(now)));
-      await store.rememberReply({idempotency_key: idempotencyKey, route: "seller_chat",
+      await store.rememberReply({idempotency_key: idempotencyKey, route: "public_only",
         primary_issue: "MISSING_PARTS", reply: replacement.final_reply, created_at: nowDate(now).toISOString()});
       job.result = result;
       job.outcome = "ready";
@@ -293,34 +290,38 @@ export async function runJob(rawInput, dependencies = {}) {
 
     // Explicit owner policy for a sole expected gap complaint. Do not run the
     // frozen general SIZE_FIT escalation on this narrowly qualified decision.
-    if (useNoframeGapReply(reviewInput, rawClassification)) {
-      const gapReply = noframeGapReply(reviewInput);
-      const draft = {route: "public_only", case_code: null, draft_reply: gapReply,
+    const question = applyReturnQuestionPolicy(rawClassification, reviewInput);
+    const generic = question !== rawClassification;
+    if (generic || useNoframeGapReply(reviewInput, rawClassification)) {
+      const rule = generic ? RETURN_QUESTION_POLICY : NOFRAME_GAP_POLICY;
+      const localReply = generic ? returnQuestionReplacement({review:reviewInput.review, media:reviewInput.media}).final_reply
+        : noframeGapReply(reviewInput);
+      const draft = {route: "public_only", case_code: null, draft_reply: localReply,
         applied_cta: "none", requested_materials: []};
       const errors = runDraftGuard(draft, {final_route: "public_only", case_code: null});
-      if (errors.length) throw new Error(`NOFRAME_GAP_GUARD:${errors.join("|")}`);
+      if (errors.length) throw new Error(`POLICY_TEMPLATE_GUARD:${errors.join("|")}`);
       for (const next of ["guarded", "drafted", "validated", "ready"]) {
-        await transition(next, {policy_version: NOFRAME_GAP_POLICY});
+        await transition(next, {policy_version: rule});
       }
-      const classification = applyNoframeGapPolicy(rawClassification, reviewInput);
+      const classification = generic ? question : applyNoframeGapPolicy(rawClassification, reviewInput);
       const result = replyResult({reviewInput, classification, caseCode: null,
         drafts: [draft], validations: ["pass"], finalDraft: draft, outcome: "ready", modelCallCount});
       await assertContract("pipeline_result.schema.json", result);
       const cost = calculateJobCost(trace, pricingProfile);
-      await store.appendAudit(idempotencyKey, auditEvent("noframe_gap_explanation", {
-        policy_version: NOFRAME_GAP_POLICY, classification: rawClassification,
-        final_reply: gapReply, final_reply_sha256: createHash("sha256").update(gapReply).digest("hex")}, nowDate(now)));
+      await store.appendAudit(idempotencyKey, auditEvent(generic ? "generic_return_explanation" : "noframe_gap_explanation", {
+        policy_version: rule, classification: rawClassification,
+        final_reply: localReply, final_reply_sha256: createHash("sha256").update(localReply).digest("hex")}, nowDate(now)));
       await store.appendAudit(idempotencyKey, auditEvent("job_complete", {
         outcome: "ready", fallback_id: null, model_call_count: modelCallCount, cost,
-        final_reply: gapReply}, nowDate(now)));
+        final_reply: localReply}, nowDate(now)));
       await store.rememberReply({idempotency_key: idempotencyKey, route: "public_only",
-        primary_issue: "SIZE_FIT", reply: gapReply, created_at: nowDate(now).toISOString()});
+        primary_issue: classification.primary_issue, reply: localReply, created_at: nowDate(now).toISOString()});
       job.result = result;
       job.outcome = "ready";
-      job.manager_message = gapReply;
+      job.manager_message = localReply;
       await persist();
       if (deliverToManager) {
-        await deliverToManager({text: gapReply, publication_action: "reply", idempotency_key: idempotencyKey});
+        await deliverToManager({text: localReply, publication_action: "reply", idempotency_key: idempotencyKey});
         await transition("delivered_to_telegram");
       }
       return {idempotency_key: idempotencyKey, idempotent_reuse: false,
@@ -329,16 +330,11 @@ export async function runJob(rawInput, dependencies = {}) {
         estimated_cost_usd: cost.estimated_cost_usd, fallback_id: null};
     }
 
-    const gapClassification = applyNoframeGapPolicy(rawClassification, reviewInput);
-    const ownerClassification = applyReturnQuestionPolicy(gapClassification, reviewInput);
+    const ownerClassification = applyNoframeGapPolicy(rawClassification, reviewInput);
     const builtWriter = await buildWriterRequest(reviewInput, ownerClassification);
-    if (ownerClassification !== gapClassification) {
-      builtWriter.request.draft_constraints.must_include.push("Напишите, пожалуйста, в чат с продавцом — мы постараемся разобраться в вашей ситуации. Указать единственный выделенный case code.");
-      builtWriter.guard_events.push({guard_id: RETURN_QUESTION_POLICY, from: rawClassification.route, to: "seller_chat", reason: ownerClassification.route_reason});
-    }
     const classification = builtWriter.request.classification;
     await assertRoleOutput("classifier", classification);
-    const invariantErrors = assertGuardInvariants(classification);
+    const invariantErrors = assertGuardInvariants(classification, reviewInput);
     if (invariantErrors.length > 0) throw new Error(`ROUTE_GUARD_INVARIANT:${invariantErrors.join("|")}`);
     await store.appendAudit(idempotencyKey, auditEvent("route_guard", {
       policy_version: isOwnerDecision(classification) ? OWNER_POLICY_VERSION : PROMPT_BUNDLE_VERSION,
@@ -400,7 +396,14 @@ export async function runJob(rawInput, dependencies = {}) {
     let outcome = "ready";
     let fallbackId = null;
     if (effectiveValidation.status !== "pass" || guardErrors.length > 0) {
-      const fallback = selectApprovedFallback(fallbackLibrary, classification, classification.route, caseCode);
+      const fallback = classification.route === "seller_chat" && !(classification.positive_signals || []).length
+        ? {fallback_id: "owner_receipt_glass_chat_v2", draft: {
+          schema_version: "1.0.0", review_id: classification.review_id, review_version: classification.review_version,
+          route: "seller_chat", case_code: caseCode,
+          draft_reply: `Здравствуйте. Сожалеем, что стекло пришло разбитым. Напишите, пожалуйста, в чат с продавцом. Код обращения: ${caseCode}.`,
+          applied_cta: "seller_chat", requested_materials: [],
+          covered_issue_codes: (classification.issues || []).map(item => item.code), covered_positive_codes: [], used_fact_ids: []}}
+        : selectApprovedFallback(fallbackLibrary, classification, classification.route, caseCode);
       fallbackId = fallback.fallback_id;
       finalDraft = fallback.draft;
       await assertRoleOutput("writer", finalDraft);

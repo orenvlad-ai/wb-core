@@ -303,7 +303,7 @@ class NodeAutoanswersBridge:
             "reservation_usd": reservation_usd,
         }
         if is_unspecified_missing_kit_input(raw_input):
-            payload["local_policy"] = "unspecified-missing-kit-2026-10-23-v1"
+            payload["local_policy"] = "unspecified-missing-kit-2026-12-14-v2"
         if fixture_scenario:
             payload["fixture_scenario"] = fixture_scenario
         if payload.get("local_policy"):
@@ -330,8 +330,9 @@ class NodeAutoanswersBridge:
         reply: str,
         primary_issue: str | None,
         composed: bool = False,
+        review_text: str = "",
     ) -> dict[str, Any]:
-        """Run the untouched frozen deterministic final guard for an exact manual edit."""
+        """Validate the exact manual edit or composed reply without invoking the model."""
 
         data = self._invoke(
             {
@@ -345,6 +346,7 @@ class NodeAutoanswersBridge:
                     "reply": str(reply),
                     "primary_issue": primary_issue,
                     "composed": composed,
+                    **({"review_text": review_text} if composed else {}),
                 },
             }
         )

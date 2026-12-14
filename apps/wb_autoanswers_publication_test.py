@@ -80,10 +80,11 @@ class PublicationTest(unittest.TestCase):
         return row
 
     def manual_reviewed(self, feedback_id: str = "manual", *, route: str = "public_only") -> dict:
-        self.transport.current_details[feedback_id] = feedback(feedback_id)
+        detail = feedback(feedback_id, text="Пришло разбитое стекло") if route == "seller_chat" else feedback(feedback_id)
+        self.transport.current_details[feedback_id] = detail
         self.env["WB_CORE_WEB_AUTH_USERNAME"] = "reviewer"
         self.repo.update_settings(master_enabled=True, mode="manual", actor_id="admin")
-        self.repo.upsert_feedback(feedback(feedback_id), source_stream="unanswered", run_kind="steady")
+        self.repo.upsert_feedback(detail, source_stream="unanswered", run_kind="steady")
         job = self.repo.enqueue_manual_processing(feedback_id, content_version=1, actor_id="reviewer")
         self.repo.claim_processing_job(worker_id="ai")
         result = successful_result(route)
@@ -653,6 +654,35 @@ class PublicationTest(unittest.TestCase):
             "needs_review",
         )
 
+    def test_legacy_chat_approval_and_manual_edit_cannot_bypass_receipt_evidence(self) -> None:
+        reviewed = self.manual_reviewed("manual-no-receipt")
+        changed = self.repo.save_manual_reply_review(
+            reviewed["processing_key"], reply="Здравствуйте. Напишите нам в чат.",
+            guard_passed=True, guard_errors=[], actor_id="reviewer",
+        )
+        with self.assertRaisesRegex(AutoanswersRuntimeError, "current policy"):
+            self.repo.approve_for_publication(changed["processing_key"], actor_id="reviewer", confirmed=True,
+                                             expected_reply_sha256=changed["manual_reply_sha256"])
+        self.assertEqual(self.repo.get_feedback("manual-no-receipt")["publications"], [])
+        with self.assertRaisesRegex(AutoanswersRuntimeError, "current policy"):
+            self.repo._validate_reviewed_reply(
+                {"final_route":"seller_chat", "case_code":"А1234"},
+                {"content_json": '{"text":"Треснуло на второй день"}'},
+                "Здравствуйте. Напишите в чат продавца по коду А1234.",
+            )
+
+    def test_original_ai_revision_is_required_before_review_approval(self):
+        job = self.manual_reviewed("old-revision")
+        original = json.loads(job["result_json"])
+        original["server_owner_policy"]["final_validation"].pop("decision_revision")
+        with self.repo.transaction() as conn:
+            conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET result_json=? WHERE processing_key=?",
+                         (json.dumps(original), job["processing_key"]))
+        with self.assertRaisesRegex(AutoanswersRuntimeError, "current policy"):
+            self.repo.approve_for_publication(job["processing_key"], actor_id="reviewer", confirmed=True,
+                                             expected_reply_sha256=job["manual_reply_sha256"])
+        self.assertEqual(self.repo.get_feedback("old-revision")["publications"], [])
+
     def test_manual_seller_chat_requires_review_and_exact_single_case_code(self) -> None:
         reviewed = self.manual_reviewed("manual-chat", route="seller_chat")
         publication = self.repo.approve_for_publication(
@@ -703,7 +733,7 @@ class PublicationTest(unittest.TestCase):
 
     def test_seller_chat_invitation_is_preserved_for_publication_without_operator(self) -> None:
         self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
-        outcome = self.repo.upsert_feedback(feedback("chat"), source_stream="unanswered", run_kind="steady")
+        outcome = self.repo.upsert_feedback(feedback("chat", text="Пришло разбитое стекло"), source_stream="unanswered", run_kind="steady")
         job = self.repo.enqueue_processing("chat", trigger_source="steady_sync", actor_id="sync")
         self.repo.claim_processing_job(worker_id="ai")
         result = successful_result("seller_chat")
@@ -723,7 +753,7 @@ class PublicationTest(unittest.TestCase):
 
     def test_tampered_chat_metadata_blocks_prewrite(self) -> None:
         self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
-        self.repo.upsert_feedback(feedback("chat-tamper"), source_stream="unanswered", run_kind="steady")
+        self.repo.upsert_feedback(feedback("chat-tamper", text="Пришло разбитое стекло"), source_stream="unanswered", run_kind="steady")
         job = self.repo.enqueue_processing("chat-tamper", trigger_source="automatic", actor_id="sync")
         self.repo.claim_processing_job(worker_id="ai")
         self.repo.complete_generation(job["processing_key"], result=successful_result(
@@ -740,7 +770,7 @@ class PublicationTest(unittest.TestCase):
 
     def test_reconcile_does_not_readopt_tampered_public_chat_invitation(self) -> None:
         self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
-        self.repo.upsert_feedback(feedback("chat-reconcile"), source_stream="unanswered", run_kind="steady")
+        self.repo.upsert_feedback(feedback("chat-reconcile", text="Пришло разбитое стекло"), source_stream="unanswered", run_kind="steady")
         job = self.repo.enqueue_processing("chat-reconcile", trigger_source="automatic", actor_id="sync")
         self.repo.claim_processing_job(worker_id="ai")
         self.repo.complete_generation(job["processing_key"], result=successful_result(

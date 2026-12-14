@@ -9,6 +9,11 @@ import {compileAllSchemas} from "../scripts/schema_validation.mjs";
 import {createFixtureRunner, loadScenarios, mvpRoot} from "./fixture_runtime.mjs";
 
 const scenarios = await loadScenarios();
+// Exercise today's sole chat admission while leaving immutable legacy fixtures intact.
+for (const key of ["seller_chat", "rewrite_then_pass", "fallback_after_two"]) {
+  scenarios[key].raw.text = "Стекло пришло разбитое";
+}
+
 
 test("all bundled runtime schemas compile", async () => {
   const ids = await compileAllSchemas();
@@ -102,7 +107,7 @@ test("two failed rewrites use only the approved same-route fallback", async () =
   assert.equal(result.model_calls_this_run, 7);
   assert.equal(runner.calls.filter((role) => role === "rewrite").length, 2);
   assert.equal(result.result.outcome, "fallback");
-  assert.equal(result.fallback_id, scenario.expected_fallback_id);
+  assert.equal(result.fallback_id, "owner_receipt_glass_chat_v2");
   assert.equal(result.result.route, "seller_chat");
   assert.equal((result.result.final_reply.match(new RegExp(result.result.case_code, "gu")) || []).length, 1);
   assert.doesNotMatch(result.result.final_reply, /фото|видео|скриншот|этикетк|доказательств/iu);

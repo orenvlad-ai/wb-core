@@ -33,8 +33,8 @@ test("new semantic decisions are not reclassified by the old phrase dictionary",
     ["SPONTANEOUS_BREAKAGE", "Прослужило неделю и треснуло", "public_only"],
     ["SPONTANEOUS_BREAKAGE", "Достал телефон из кармана, на стекле трещина", "public_only"],
     ["SPONTANEOUS_BREAKAGE", "Наклеила, ходила с ним три дня, потом треснуло", "public_only"],
-    ["SPONTANEOUS_BREAKAGE", "Треснувшее на пол экрана пришло", "wb_return"],
-    ["SPONTANEOUS_BREAKAGE", "Стекло пришло лопнутое", "wb_return"],
+    ["SPONTANEOUS_BREAKAGE", "Треснувшее на пол экрана пришло", "seller_chat"],
+    ["SPONTANEOUS_BREAKAGE", "Стекло пришло лопнутое", "seller_chat"],
     ["MISSING_PARTS", "Пустая коробка пришла", "wb_return"],
     ["PRIVACY", "От антишпиона одно название", "public_only"],
     ["PRIVACY", "С первого использования экран полностью виден сбоку, затемнения вообще нет", "wb_return"],
@@ -60,18 +60,13 @@ test("independent device and injury risk wins even over a post-use public decisi
   conflict.issues.push({code: "WB_REFUND_STATUS", evidence: evidence("Деньги не пришли")});
   assert.throws(() => applyRouteGuards(conflict), /OWNER_POLICY_CONFLICT/);
 });
-test("chat needs a missing fact and two different possible actions", () => {
-  const base = classification("MISSING_PARTS", "Неполный комплект", "seller_chat");
-  assert.ok(assertGuardInvariants(base).includes("OWNER_CHAT_DECISION_REQUIRED"));
-  const decision = {missing_fact: "Какого предмета не хватило?", outcomes: [
-    {answer: "Отсутствовало само стекло", route: "wb_return"},
-    {answer: "Отсутствовала салфетка, стекло есть", route: "public_only"}]};
-  const valid = {...base, route_reason: `${base.route_reason} <chat_decision>${JSON.stringify(decision)}</chat_decision>`};
-  assert.deepEqual(chatDecision(valid), decision);
-  assert.equal(guarded(valid).route, "seller_chat");
-  decision.outcomes[1].route = "wb_return";
-  assert.ok(assertGuardInvariants({...valid, route_reason: `${base.route_reason} <chat_decision>${JSON.stringify(decision)}</chat_decision>`}).includes("OWNER_CHAT_DECISION_REQUIRED"));
-  assert.ok(assertGuardInvariants({...valid, seller_investigation_subject: false}).some(error => error.startsWith("G002")));
+test("chat requires receipt damage rather than an arbitrary two-outcome decision", () => {
+ const base=classification("MISSING_PARTS","Неполный комплект","seller_chat");
+ assert.ok(assertGuardInvariants(base).includes("OWNER_CHAT_DECISION_REQUIRED"));
+ assert.equal(chatDecision(base),null); assert.equal(guarded(base).route,"public_only");
+ const receipt=classification("DELIVERY_DAMAGE","Стекло пришло разбитое","seller_chat");
+ assert.equal(chatDecision(receipt).basis,"protective_glass_broken_on_receipt");
+ assert.equal(guarded(receipt).route,"seller_chat");
 });
 test("positive action and conflicting media fail closed before generation", () => {
   assert.ok(assertGuardInvariants(classification("INSTALL_MECHANISM", "В итоге доволен", "wb_return", {review_mode: "positive"})).includes("OWNER_POSITIVE_ACTION_CONFLICT"));
@@ -127,12 +122,13 @@ test("missing praise is rejected instead of appending another thank-you", () => 
   const library = {approval_status: "approved", fallbacks: [{id: "partial", owner_approval_status: "approved_owner_decision", route: "public_only", review_mode: "mixed", issue_codes: ["SIZE_FIT"], positive_signal_codes: ["POS_QUALITY"], reply: "Здравствуйте. Спасибо за оценку качества."}]};
   assert.throws(() => selectApprovedFallback(library, c, "public_only", null), /NO_APPROVED_FALLBACK/);
 });
-test("all role instructions contain stage, resolution, bounded chat and final-prose rules", () => {
-  for (const role of ["classifier", "writer", "validator", "rewrite"]) {
-    const instructions = ownerPolicyInstructions(role);
-    assert.ok(instructions.includes(OWNER_POLICY_MARKER));
-    for (const fragment of ["пользования", "отсутствия затемнения", "вручную", "выброшено", "No Frame", "Статус", "причин вообще"]) assert.ok(instructions.includes(fragment), `${role}: ${fragment}`);
-  }
-  assert.ok(ownerPolicyInstructions("classifier").includes("<chat_decision>"));
-  assert.ok(ownerPolicyInstructions("validator").includes("точный окончательный текст"));
+test("role instructions are static and enforce the receipt-only contract", () => {
+ for(const role of ["classifier","writer","validator","rewrite"]) {
+  const instructions=ownerPolicyInstructions(role);
+  assert.ok(instructions.includes(OWNER_POLICY_MARKER));
+  assert.ok(instructions.includes("Единственное основание seller_chat"));
+  assert.ok(instructions.includes("не выясняй момент"));
+ }
+ assert.ok(ownerPolicyInstructions("validator").includes("точный окончательный текст"));
+ assert.equal(ownerPolicyInstructions("unknown"),"");
 });

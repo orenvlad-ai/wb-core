@@ -26,6 +26,29 @@ class OwnerPolicyFinalTest(unittest.TestCase):
             result={"final_route": route, "final_reply": reply, "pipeline_result": pipeline or {}},
         )
 
+    def test_chat_requires_broken_glass_on_receipt_and_no_stage_question(self):
+        invitation = {"final_route": "seller_chat", "case_code": "А1234",
+                      "final_reply": "Здравствуйте. Напишите в чат продавца по коду А1234."}
+        for text in ("Пришло разбитое", "Через день открыл коробку, внутри уже разбитое стекло"):
+            self.assertEqual(validate_final_owner_policy(result=invitation, content_json={"cons": text})["errors"], [])
+        for content in ({"text": "Треснуло через день"}, {"pros": "Пришло быстро", "cons": "Разбитое"},
+                        {"text": "Треснуло"}, {"tags": ["Пришло разбитое"]}, {"text": "Разбилась рамка"}):
+            with self.subTest(content=content), self.assertRaises(OwnerPolicyUnsafePublicReplyError) as error:
+                validate_final_owner_policy(result=invitation, content_json=content)
+            self.assertIn("RECEIPT_DAMAGE_REQUIRED", error.exception.evidence["errors"])
+        with self.assertRaises(OwnerPolicyUnsafePublicReplyError) as error:
+            validate_final_owner_policy(result={**invitation, "final_reply": invitation["final_reply"] +
+                " Уточните, когда появилась трещина."}, content_json={"text": "Стекло пришло разбитым"})
+        self.assertIn("CHAT_STAGE_QUESTION", error.exception.evidence["errors"])
+
+    def test_other_routes_cannot_smuggle_customer_chat(self):
+        for phrase in ("Напишите нам.", "Обратитесь в чат.", "Свяжитесь с продавцом.", "Можно связаться с продавцом.", "Код обращения А1234."):
+            with self.subTest(phrase=phrase), self.assertRaises(OwnerPolicyUnsafePublicReplyError):
+                self.apply("Пошла трещина на следующий день", "Здравствуйте. " + phrase)
+        with self.assertRaises(OwnerPolicyUnsafePublicReplyError):
+            validate_final_owner_policy(result={"final_route":"public_only", "case_code":"А1234", "final_reply":PUBLIC},
+                                        content_json={"text":"Хороший товар"})
+
     def test_dictionary_silence_does_not_replace_return_or_praise(self):
         reply = "Здравствуйте. Спасибо, что отметили простую установку. Оформите заявку на возврат через Wildberries."
         for text in ("Стекло пришло лопнутое", "треснувшее на пол экрана пришло", "пустая коробка пришла", "Снял стекло и увидел, что испортился сам дисплей"):
@@ -103,6 +126,9 @@ class OwnerPolicyFinalTest(unittest.TestCase):
         with self.assertRaises(OwnerPolicyUnsafePublicReplyError) as error:
             self.apply("Отзыв", RETURN, "wb_return", {"route": "public_only", "route_reason": "Факт [wb-owner-policy-2026-12-12-v1]"})
         self.assertIn("OWNER_DECISION_ROUTE_MISMATCH", error.exception.evidence["errors"])
+        with self.assertRaises(OwnerPolicyUnsafePublicReplyError) as error:
+            self.apply("Треснуло через день", RETURN, "wb_return", {"route":"wb_return", "route_reason":"[wb-owner-policy-2026-12-12-v1]"})
+        self.assertIn("OWNER_DECISION_SUPERSEDED", error.exception.evidence["errors"])
 
 
 if __name__ == "__main__":

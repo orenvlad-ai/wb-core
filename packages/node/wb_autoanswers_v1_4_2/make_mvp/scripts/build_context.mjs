@@ -12,7 +12,7 @@ export {buildClassifierRequest, buildRewriteRequest, buildValidatorRequest, read
 // a second route selection internally, so it cannot be used for this operation.
 export async function buildWriterRequest(reviewInput, rawClassification) {
   const contexts = await loadStaticContexts();
-  const guard = applyRouteGuards(rawClassification);
+  const guard = applyRouteGuards(rawClassification, reviewInput);
   const classification = guard.classification;
   const finalRoute = classification.route;
   const codes = new Set((classification.issues || []).map(item => item.code));

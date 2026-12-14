@@ -65,6 +65,9 @@ from packages.contracts.wb_autoanswers import (
     publication_key,
     validate_mode,
 )
+from packages.application.wb_autoanswers_simple_positive import (
+    CONTRACT as SIMPLE_POSITIVE_CONTRACT, select_template as select_simple_positive_template,
+)
 from packages.application.sqlite_contention import connect_sqlite
 from packages.application.wb_autoanswers_failures import (
     provider_backoff, provider_cost_uncertain, recoverable_technical_failure,
@@ -75,9 +78,11 @@ from packages.application.root_storage_policy import (
     storage_destination_root,
 )
 from packages.application.wb_autoanswers_owner_policy import (
+    OWNER_DECISION_REVISION,
     OWNER_POLICY_VERSION,
     OwnerPolicyUnsafePublicReplyError,
     apply_owner_policy,
+    validate_final_owner_policy,
     classify_return_guard,
 )
 from packages.application.wb_autoanswers_chat_public import (
@@ -4749,6 +4754,14 @@ class AutoanswersRepository:
                 ),
             )
 
+    @staticmethod
+    def _simple_positive_template(conn: sqlite3.Connection, feedback: Mapping[str, Any]) -> dict[str, Any] | None:
+        media = conn.execute(
+            "SELECT 1 FROM sheet_vitrina_v1_wb_feedback_media WHERE feedback_id=? AND content_version=? LIMIT 1",
+            (feedback["feedback_id"], feedback["content_version"]),
+        ).fetchone()
+        return select_simple_positive_template(feedback=feedback, canonical_media_present=media is not None)
+
     def enqueue_processing(
         self,
         feedback_id: str,
@@ -4824,6 +4837,9 @@ class AutoanswersRepository:
                     if str(feedback["content_classification"]) == CONTENT_CLASS_RATING_ONLY
                     else PROCESSING_KIND_FROZEN_AI
                 )
+                positive = self._simple_positive_template(conn, feedback)
+                if positive is not None:
+                    processing_kind = PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE
                 conn.execute(
                     """
                     INSERT INTO sheet_vitrina_v1_wb_autoanswer_jobs(
@@ -4854,6 +4870,9 @@ class AutoanswersRepository:
                         iso_utc(now),
                     ),
                 )
+                if positive is not None:
+                    conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET result_json=? WHERE processing_key=?",
+                                 (canonical_json({"pipeline_result": {"server_policy_contract": SIMPLE_POSITIVE_CONTRACT}}), key))
                 self._audit(
                     conn,
                     aggregate_type="processing_job",
@@ -6672,6 +6691,54 @@ class AutoanswersRepository:
                     (STATE_NEEDS_REVIEW, iso_utc(now), row["processing_key"]),
                 )
                 return None
+            # Last free choice for never-started automatic jobs materialized by
+            # older releases/backlog recovery. Never reinterpret a paid or unknown attempt.
+            if (
+                str(row["processing_kind"]) == PROCESSING_KIND_FROZEN_AI
+                and str(row["state"]) == STATE_QUEUED
+                and settings.mode != MODE_MANUAL
+                and str(row["trigger_source"]) != "manual_generate"
+                and not row["manual_started"] and not row["manual_reply"]
+                and not row["manual_edit_revision"]
+                and int(row["attempts"]) == 0 and not row["started_at"]
+                and not row["lease_owner"] and not row["lease_until"]
+                and not row["final_reply"] and not row["final_route"]
+                and str(row["result_json"] or "") in {"", "{}"}
+                and not row["media_uncertain"] and not row["regeneration_required"]
+                and _money(row["actual_cost_usd"]) == 0
+                and row["content_version_hash"] == feedback["content_version_hash"]
+                and row["policy_version"] == settings.policy_version == DEFAULT_POLICY_VERSION
+                and (positive := self._simple_positive_template(conn, feedback)) is not None
+                and not conn.execute(
+                    "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_budget_reservations WHERE processing_key=?",
+                    (row["processing_key"],),
+                ).fetchone()
+                and not conn.execute(
+                    "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_cost_events WHERE processing_key=? UNION ALL "
+                    "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_failed_cost_events WHERE processing_key=?",
+                    (row["processing_key"], row["processing_key"]),
+                ).fetchone()
+                and not conn.execute(
+                    "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_audit_events WHERE aggregate_id=? "
+                    "AND event_type IN ('processing_claimed','provider_call_boundary_entered','frozen_node_event') LIMIT 1",
+                    (row["processing_key"],),
+                ).fetchone()
+            ):
+                conn.execute(
+                    "UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET processing_kind=?,result_json=? WHERE processing_key=?",
+                    (PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE,
+                     canonical_json({"pipeline_result": {"server_policy_contract": SIMPLE_POSITIVE_CONTRACT}}),
+                     row["processing_key"]),
+                )
+                self._audit(
+                    conn, aggregate_type="processing_job", aggregate_id=str(row["processing_key"]),
+                    event_type="simple_positive_selected_before_reservation", actor_type="deterministic_policy",
+                    actor_id=DEFAULT_POLICY_VERSION, at=now,
+                    details={"previous_processing_kind": PROCESSING_KIND_FROZEN_AI,
+                             "signature": positive["signature"], "model_calls": 0, "reservation_created": False},
+                )
+                row = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?",
+                                   (row["processing_key"],)).fetchone()
             if str(row["processing_kind"] or PROCESSING_KIND_FROZEN_AI) == PROCESSING_KIND_FROZEN_AI:
                 budget_stop = self._reserve_budget(
                     conn,
@@ -7176,6 +7243,9 @@ class AutoanswersRepository:
                         continue
                     key = processing_key(str(row["feedback_id"]), int(row["content_version"]))
                     kind = PROCESSING_KIND_RATING_ONLY_TEMPLATE if row["content_classification"] == CONTENT_CLASS_RATING_ONLY else PROCESSING_KIND_FROZEN_AI
+                    positive = self._simple_positive_template(conn, row)
+                    if positive is not None:
+                        kind = PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE
                     conn.execute(
                         """INSERT OR IGNORE INTO sheet_vitrina_v1_wb_autoanswer_jobs(
                            processing_key,feedback_id,content_version,content_version_hash,state,trigger_source,
@@ -7186,6 +7256,9 @@ class AutoanswersRepository:
                          PROMPT_BUNDLE_VERSION, EVALUATION_SIGNATURE, settings.policy_version, settings.enable_epoch,
                          settings.policy_epoch, kind, run_id, iso_utc(now), iso_utc(now), iso_utc(now)),
                     )
+                    if positive is not None:
+                        conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET result_json=? WHERE processing_key=?",
+                                     (canonical_json({"pipeline_result": {"server_policy_contract": SIMPLE_POSITIVE_CONTRACT}}), key))
                     result["admitted"] += 1
                     event = "inventory_unanswered_admitted"
                 conn.execute("UPDATE sheet_vitrina_v1_wb_feedbacks SET auto_eligible_epoch=? WHERE feedback_id=?", (settings.enable_epoch, row["feedback_id"]))
@@ -7811,6 +7884,8 @@ class AutoanswersRepository:
                 if job is not None
                 else None
             )
+            positive_marker = bool(job and _mapping(_mapping(json.loads(str(job["result_json"] or "{}"))).get("pipeline_result")).get("server_policy_contract") == SIMPLE_POSITIVE_CONTRACT)
+            positive = self._simple_positive_template(conn, feedback) if positive_marker and feedback is not None else None
         if job is None or str(job["state"]) != STATE_PROCESSING:
             raise AutoanswersRuntimeError(
                 "safe-public job is not claimed",
@@ -7832,7 +7907,12 @@ class AutoanswersRepository:
                 "safe-public input is stale",
                 code="stale_content_version",
             )
-        if recovery_kind == PROCESSING_KIND_INSTALLATION_RETURN:
+        if positive_marker and positive is None:
+            raise AutoanswersRuntimeError("simple positive evidence changed", code="stale_content_version")
+        if positive_marker:
+            selected = positive
+            contract = SIMPLE_POSITIVE_CONTRACT
+        elif recovery_kind == PROCESSING_KIND_INSTALLATION_RETURN:
             if classify_return_guard(feedback["content_json"])["hard_return_reasons"] != ["failed_installation_remedy"]:
                 raise AutoanswersRuntimeError("installation evidence changed", code="stale_content_version")
             examples = Path(__file__).resolve().parents[1] / "node/wb_autoanswers_v1_4_2/make_mvp/frozen_bundle/contracts/approved_examples.json"
@@ -7854,6 +7934,7 @@ class AutoanswersRepository:
                     "publication_action": "draft",
                     "deterministic": True,
                     "server_policy_contract": contract,
+                    **({"simple_positive_signature": positive["signature"]} if positive_marker else {}),
                     "model_calls": 0,
                 },
                 "usage": {},
@@ -8489,6 +8570,7 @@ class AutoanswersRepository:
                     details={
                         "source_route": before_policy_route,
                         "source_reply_sha256": before_policy_reply_sha,
+                        "decision_revision": owner_evidence.get("decision_revision"),
                         "publication_route": route,
                         "reply_changed": before_policy_reply_sha != final_reply_hash(reply),
                         "reason": owner_evidence.get("reason"),
@@ -8938,6 +9020,36 @@ class AutoanswersRepository:
             ).fetchone()
         return dict(stored)
 
+    @staticmethod
+    def _validate_reviewed_reply(job: Mapping[str, Any], feedback: Mapping[str, Any], reply: str) -> None:
+        """Old approvals cannot grandfather a superseded seller-chat invitation."""
+        route = str(job["final_route"] or "")
+        if route == ROUTE_RATING_ONLY_TEMPLATE:
+            return
+        # A manual edit can change prose, but does not authorize carrying an
+        # obsolete decision, case code or unverified route into a new write.
+        source = dict(job)
+        try:
+            result = _mapping(json.loads(str(source.get("result_json") or "{}")))
+            proof = _mapping(result.get("server_owner_policy"))
+            validated = _mapping(proof.get("final_validation"))
+            if source.get("processing_kind") == PROCESSING_KIND_FROZEN_AI and not (
+                proof.get("decision_revision") == validated.get("decision_revision") == OWNER_DECISION_REVISION
+                and proof.get("policy_version") == validated.get("policy_version") == DEFAULT_POLICY_VERSION
+                and validated.get("publication_route") == route and validated.get("errors") == []
+                and result.get("final_route") == route and result.get("case_code") == job["case_code"]
+                and result.get("final_reply") == source.get("final_reply")
+                and validated.get("reply_sha256") == sha256_text(str(source.get("final_reply") or ""))
+            ):
+                raise AutoanswersRuntimeError("reviewed reply requires current policy", code="owner_final_validation_invalid")
+            validate_final_owner_policy(
+                result={**result, "final_route": route, "case_code": job["case_code"], "final_reply": reply},
+                content_json=feedback["content_json"],
+            )
+        except (OwnerPolicyUnsafePublicReplyError, TypeError, ValueError) as exc:
+            raise AutoanswersRuntimeError("reviewed reply conflicts with current policy",
+                                          code="owner_final_validation_invalid") from exc
+
     def approve_for_publication(
         self,
         processing_key_value: str,
@@ -8991,6 +9103,7 @@ class AutoanswersRepository:
                     raise AutoanswersRuntimeError("reviewed reply hash changed", code="manual_reply_hash_mismatch")
             if not reply or final_reply_hash(reply) != reply_sha:
                 raise AutoanswersRuntimeError("reviewed reply hash is invalid", code="publication_reply_hash_mismatch")
+            self._validate_reviewed_reply(job, feedback, reply)
             previous = str(job["state"])
             assert_transition(previous, STATE_APPROVED)
             conn.execute(
@@ -9419,12 +9532,40 @@ class AutoanswersRepository:
                 "rating-only processing route is invalid",
                 code="rating_only_route_mismatch",
             )
+        try:
+            stored_result = _mapping(json.loads(str(processing["result_json"] or "{}")))
+        except (TypeError, ValueError) as exc:
+            raise AutoanswersRuntimeError("invalid stored result", code="owner_final_validation_invalid") from exc
+        positive_pipeline = _mapping(stored_result.get("pipeline_result"))
+        request_source = str(publication["request_source"] or "automatic")
+        positive_selection_audit = conn.execute(
+            "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_audit_events WHERE aggregate_id=? "
+            "AND (event_type='simple_positive_selected_before_reservation' OR "
+            "(event_type='safe_public_template_completed' AND "
+            "json_extract(details_json,'$.template_id') GLOB 'simple_positive_*')) LIMIT 1",
+            (processing["processing_key"],),
+        ).fetchone()
+        if (request_source != "manual" and
+                (positive_selection_audit is not None or
+                 str(positive_pipeline.get("template_id") or "").startswith("simple_positive_") or
+                 positive_pipeline.get("server_policy_contract") == SIMPLE_POSITIVE_CONTRACT or
+                 "simple_positive_signature" in positive_pipeline)):
+            selected = self._simple_positive_template(conn, feedback)
+            if not (
+                selected is not None
+                and str(processing["processing_kind"]) == PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE
+                and str(processing["final_route"]) == selected["route"]
+                and str(publication["exact_reply"]) == processing["final_reply"] == stored_result.get("final_reply") == selected["reply"]
+                and positive_pipeline.get("server_policy_contract") == SIMPLE_POSITIVE_CONTRACT
+                and positive_pipeline.get("simple_positive_signature") == selected["signature"]
+                and positive_pipeline.get("template_id") == selected["template_id"]
+            ):
+                raise AutoanswersRuntimeError("simple positive final validation failed", code="simple_positive_validation_invalid")
         settings = conn.execute(
             "SELECT policy_epoch,policy_version FROM sheet_vitrina_v1_wb_autoanswers_settings WHERE singleton=1"
         ).fetchone()
         if settings is None or int(publication["policy_epoch"] or 0) != int(settings["policy_epoch"]):
             raise AutoanswersRuntimeError("publication policy epoch is stale", code="policy_epoch_stale")
-        request_source = str(publication["request_source"] or "automatic")
         if request_source in {"manual", "review_approval"}:
             actor_id = str(publication["requested_by"] or "")
             if not self._actor_has_ai_review_permission(conn, actor_id):
@@ -9432,6 +9573,7 @@ class AutoanswersRepository:
                     "publication requester no longer has feedbacks.ai_review",
                     code="review_permission_revoked",
                 )
+            self._validate_reviewed_reply(processing, feedback, str(publication["exact_reply"] or ""))
         if request_source == "manual":
             settings = conn.execute(
                 "SELECT master_enabled, mode FROM sheet_vitrina_v1_wb_autoanswers_settings WHERE singleton=1"
@@ -9457,12 +9599,6 @@ class AutoanswersRepository:
                     code="seller_chat_materials_prohibited",
                 )
         if request_source == "automatic":
-            try:
-                stored_result = json.loads(str(processing["result_json"] or "{}"))
-            except (TypeError, ValueError):
-                stored_result = {}
-            if not isinstance(stored_result, dict):
-                stored_result = {}
             code = str(processing["case_code"] or "")
             if has_chat_public_evidence(stored_result, code, str(publication["exact_reply"] or "")) and not validate_promoted_chat_invitation(
                 result=stored_result,
@@ -9481,6 +9617,7 @@ class AutoanswersRepository:
                     settings["policy_version"] == DEFAULT_POLICY_VERSION
                     and verification.get("policy_version") == DEFAULT_POLICY_VERSION
                     and validation.get("policy_version") == DEFAULT_POLICY_VERSION
+                    and validation.get("decision_revision") == verification.get("decision_revision") == OWNER_DECISION_REVISION
                     and validation.get("errors") == []
                     and validation.get("reply_sha256") == verification.get("reply_sha256") == sha256_text(exact)
                     and exact == processing["final_reply"] == stored_result.get("final_reply")
@@ -10610,6 +10747,9 @@ class AutoanswersRepository:
                     if str(feedback["content_classification"]) == CONTENT_CLASS_RATING_ONLY
                     else PROCESSING_KIND_FROZEN_AI
                 )
+                positive = self._simple_positive_template(conn, feedback)
+                if positive is not None:
+                    processing_kind = PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO sheet_vitrina_v1_wb_autoanswer_jobs(
@@ -10639,6 +10779,9 @@ class AutoanswersRepository:
                         iso_utc(now),
                     ),
                 )
+                if positive is not None:
+                    conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET result_json=? WHERE processing_key=?",
+                                 (canonical_json({"pipeline_result": {"server_policy_contract": SIMPLE_POSITIVE_CONTRACT}}), key))
                 outcome = "generation_queued"
             elif int(job["policy_epoch"] or 0) == policy_epoch:
                 return acknowledge("already_reconciled", feedback)

@@ -2,14 +2,15 @@ import {
   applyRouteGuards as applyLegacyRouteGuards,
   assertGuardInvariants as assertLegacyGuardInvariants
 } from "../frozen_bundle/tools/route_guard.mjs";
+import {applyReceiptChatPolicy} from "./receipt_chat_policy.mjs";
 import {chatDecision, isOwnerDecision, OWNER_POLICY_VERSION, OWNER_POLICY_MARKER} from "./owner_policy.mjs";
 
 // Historical callers without an owner-policy decision retain their frozen
 // behavior. Runtime decisions made under the new rules must not pass through a
 // second lexical classifier: absent dictionary matches are not contrary facts.
-export function applyRouteGuards(classification) {
-  if (!isOwnerDecision(classification)) return applyLegacyRouteGuards(classification);
-  const guarded = structuredClone(classification);
+export function applyRouteGuards(classification, reviewInput) {
+  if (!reviewInput && !isOwnerDecision(classification)) return applyLegacyRouteGuards(classification);
+  const guarded = applyReceiptChatPolicy(classification, reviewInput);
   const codes = new Set([guarded.primary_issue, ...(guarded.issues || []).map(item => item.code)]);
   const events = [];
   guarded.required_evidence = (guarded.required_evidence || []).filter(item =>
@@ -35,7 +36,7 @@ export function applyRouteGuards(classification) {
   return {classification: guarded, events};
 }
 
-export function assertGuardInvariants(classification) {
+export function assertGuardInvariants(classification, reviewInput) {
   if (!isOwnerDecision(classification)) return assertLegacyGuardInvariants(classification);
   const codes = new Set([classification.primary_issue, ...(classification.issues || []).map(item => item.code)]);
   const errors = [];
@@ -50,10 +51,9 @@ export function assertGuardInvariants(classification) {
   if (classification.route === "seller_chat") {
     if (!(classification.seller_investigation_subject && classification.evidence_potential))
       errors.push("G002: seller_chat без предмета и потенциала доказательств");
-    if (!chatDecision(classification)) errors.push("OWNER_CHAT_DECISION_REQUIRED");
+    if (!chatDecision(classification, reviewInput)) errors.push("OWNER_CHAT_DECISION_REQUIRED");
   }
-  if (classification.primary_issue_subtype === "seller_support_no_response" && classification.route !== "seller_chat")
-    errors.push("G016: оставшееся без ответа обращение не направлено в seller_chat");
+
   errors.push(...assertLegacyGuardInvariants(classification).filter(error => error.startsWith("G018:")));
   if (classification.primary_issue_subtype === "delivery_delay" && classification.route !== "public_only")
     errors.push("G014: завершившаяся задержка не оставлена public_only");

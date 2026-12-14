@@ -2178,7 +2178,7 @@ class RuntimeTest(unittest.TestCase):
                     repo = AutoanswersRepository(runtime_dir=Path(directory), now_factory=clock, env={})
                     repo.update_settings(master_enabled=True, mode=mode, actor_id="admin")
                     outcome = repo.upsert_feedback(
-                        feedback(f"{mode}-{route}"), source_stream="unanswered", run_kind="steady"
+                        feedback(f"{mode}-{route}", text="Пришло разбитое стекло" if route == "seller_chat" else "Хороший товар"), source_stream="unanswered", run_kind="steady"
                     )
                     job = repo.enqueue_processing(
                         outcome["feedback_id"], trigger_source="automatic", actor_id="sync"
@@ -2204,7 +2204,7 @@ class RuntimeTest(unittest.TestCase):
             with self.subTest(reply=reply), TemporaryDirectory() as directory:
                 repo = AutoanswersRepository(runtime_dir=Path(directory), now_factory=MutableClock(), env={})
                 repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
-                repo.upsert_feedback(feedback("invalid-chat"), source_stream="unanswered", run_kind="steady")
+                repo.upsert_feedback(feedback("invalid-chat", text="Стекло пришло разбитым"), source_stream="unanswered", run_kind="steady")
                 job = repo.enqueue_processing("invalid-chat", trigger_source="automatic", actor_id="sync")
                 repo.claim_processing_job(worker_id="worker")
                 result = successful_result("seller_chat", final_reply=reply, case_code=code)

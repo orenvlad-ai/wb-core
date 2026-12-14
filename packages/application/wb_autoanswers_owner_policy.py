@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 
 OWNER_POLICY_VERSION = "owner-policy-2026-12-12-v6"
+OWNER_DECISION_REVISION = "wb-owner-policy-2026-12-14-v2"
 OWNER_POLICY_CONTRACT = "wb_autoanswers_owner_policy_v1"
 OWNER_POLICY_PATH = (
     Path(__file__).resolve().parents[1]
@@ -42,6 +43,7 @@ def _policy() -> dict[str, Any]:
     if (
         value.get("contract") != OWNER_POLICY_CONTRACT
         or value.get("policy_version") != OWNER_POLICY_VERSION
+        or value.get("decision_revision") != OWNER_DECISION_REVISION
         or value.get("source_bundle_version") != "1.4.2"
         or value.get("route") != "public_only"
         or value.get("openai_calls") != 0
@@ -70,7 +72,7 @@ def _has_stem(tokens: Sequence[str], stems: Sequence[Any]) -> bool:
     return any(token.startswith(normalized) for token in tokens) if normalized else False
 
 
-def _content_text(content_json: Any) -> str:
+def _content_text(content_json: Any, *, include_tags: bool = True) -> str:
     if isinstance(content_json, Mapping):
         content = dict(content_json)
     else:
@@ -81,7 +83,7 @@ def _content_text(content_json: Any) -> str:
     if not isinstance(content, Mapping):
         return ""
     surfaces: list[str] = [str(content.get(key) or "") for key in ("text", "pros", "cons")]
-    tags = content.get("tags")
+    tags = content.get("tags") if include_tags else None
     if isinstance(tags, list):
         surfaces.extend(str(item or "") for item in tags)
     elif tags:
@@ -672,6 +674,7 @@ def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any)
             reply=reply,
             primary_issue=pipeline.get("primary_issue"),
             composed=True,
+            review_text=_content_text(content_json, include_tags=False),
         )
     errors = list(guard["errors"])
     if not guard["passed"] and not errors:
@@ -690,7 +693,10 @@ def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any)
         errors.append("POSITIVE_ACK_MISSING")
     # The immutable pipeline route may be historical; it is not a second
     # decision. Only the versioned pre-writing decision can contradict a route.
-    if "[wb-owner-policy-2026-12-12-v1]" in str(pipeline.get("route_reason") or ""):
+    reason = str(pipeline.get("route_reason") or "")
+    if "[wb-owner-policy-2026-12-12-v1]" in reason:
+        errors.append("OWNER_DECISION_SUPERSEDED")
+    if f"[{OWNER_DECISION_REVISION}]" in reason or "[wb-owner-policy-2026-12-12-v1]" in reason:
         if pipeline.get("route") != route:
             errors.append("OWNER_DECISION_ROUTE_MISMATCH")
     if route == "wb_return" and pipeline.get("review_mode") == "positive" and not pipeline.get("primary_issue"):
@@ -701,6 +707,7 @@ def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any)
     evidence = {
         "contract": OWNER_POLICY_CONTRACT,
         "policy_version": OWNER_POLICY_VERSION,
+        "decision_revision": OWNER_DECISION_REVISION,
         "source_route": route,
         "publication_route": route,
         "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
@@ -748,6 +755,7 @@ def apply_owner_policy(
     stored["server_owner_policy"] = {
         "contract": OWNER_POLICY_CONTRACT,
         "policy_version": OWNER_POLICY_VERSION,
+        "decision_revision": OWNER_DECISION_REVISION,
         "source_bundle_version": "1.4.2",
         "source_route": source_route,
         "source_reply_sha256": hashlib.sha256(source_reply.encode("utf-8")).hexdigest(),

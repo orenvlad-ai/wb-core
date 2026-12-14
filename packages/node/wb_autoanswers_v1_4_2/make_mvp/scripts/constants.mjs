@@ -1,7 +1,7 @@
 export const PROMPT_BUNDLE_VERSION = "1.4.2";
 export const DOCTRINE_VERSION = "1.0";
 export const MODEL_ID = "gpt-6.3-astra";
-export const REASONING_EFFORT = "xhigh";
+export const REASONING_EFFORT = "high";
 // Standard short context, explicit 30 minute write. Reasoning is part of output.
 // https://developers.openai.com/api/docs/pricing (2026-12-12)
 export const PRICING = Object.freeze({

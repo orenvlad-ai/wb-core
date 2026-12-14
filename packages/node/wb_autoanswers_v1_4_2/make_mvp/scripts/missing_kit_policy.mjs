@@ -1,8 +1,7 @@
 // Owner-approved clarification for tag-only complaints, outside frozen 1.4.2.
-import {allocateCaseCode, assertCaseCode} from "./case_code.mjs";
 import {runDraftGuard} from "./draft_guard.mjs";
 
-export const MISSING_KIT_POLICY = "unspecified-missing-kit-2026-10-23-v1";
+export const MISSING_KIT_POLICY = "unspecified-missing-kit-2026-12-14-v2";
 const ALLOWED_TAGS = new Set(["неполный комплект", "брак", "плохое качество"]);
 
 export function isUnspecifiedMissingKit(review, media = {}) {
@@ -18,15 +17,13 @@ export function isUnspecifiedMissingKit(review, media = {}) {
 
 export function missingKitReplacement({review, media = {}, processingKey, existing = []}) {
   if (!isUnspecifiedMissingKit(review, media)) throw new Error("MISSING_KIT_POLICY_NOT_APPLICABLE");
-  const code = allocateCaseCode({finalRoute: "seller_chat", reviewId: review.review_id,
-    reviewVersion: review.review_version, idempotencyKey: processingKey, existing});
-  assertCaseCode("seller_chat", code);
-  const reply = `Здравствуйте. Сожалеем, что покупка вас разочаровала. Напишите, пожалуйста, в чат с продавцом и уточните, чего не хватило в комплекте — постараемся разобраться. Код обращения: ${code}.`;
-  const draft = {route: "seller_chat", case_code: code, draft_reply: reply,
-    applied_cta: "seller_chat", requested_materials: []};
-  const errors = runDraftGuard(draft, {final_route: "seller_chat", case_code: code});
+  const code = null;
+  const reply = "Здравствуйте. Сожалеем, что комплект оказался неполным. Если из-за отсутствующих принадлежностей наклеить стекло не удается, можно оформить заявку на возврат через Wildberries.";
+  const draft = {route: "public_only", case_code: code, draft_reply: reply,
+    applied_cta: "none", requested_materials: []};
+  const errors = runDraftGuard(draft, {final_route: "public_only", case_code: code});
   if (errors.length) throw new Error(`MISSING_KIT_GUARD:${errors.join("|")}`);
-  return {policy_version: MISSING_KIT_POLICY, final_route: "seller_chat", case_code: code,
+  return {policy_version: MISSING_KIT_POLICY, final_route: "public_only", case_code: code,
     final_reply: reply, hard_gates_passed: true, node_contract_valid: true,
     fallback_used: false, media_uncertain: false};
 }

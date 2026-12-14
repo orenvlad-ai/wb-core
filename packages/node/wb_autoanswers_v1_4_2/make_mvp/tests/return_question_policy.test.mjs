@@ -8,10 +8,11 @@ import {createFixtureRunner, loadScenarios} from "./fixture_runtime.mjs";
 const scenarios = await loadScenarios();
 for (const text of ["Как можно оформить возврат?", "Можно ли оформить возврат?", "Здравствуйте, как вернуть деньги?", "Хочу вернуть товар. Подскажите, как?", "Подскажите, пожалуйста, как мне оформить возврат товара?", "Возврат как оформить?", "Как сделать возврат?", "Хочу оформить заявку на возврат", "Как мне вернуть деньги?"]) test(`generic ${text}`, async () => {
  const s = structuredClone(scenarios.wb_support); s.raw.text=text; s.raw.review_id="generic-return";
- s.drafts=["Здравствуйте. Напишите, пожалуйста, в чат с продавцом — мы постараемся разобраться в вашей ситуации. Код обращения: {{case_code}}."];
+ s.drafts=["Здравствуйте. Порядок оформления возврата доступен в разделе покупок Wildberries."];
  const store=new MemoryStore(); const r=await runJob(s.raw,{roleRunner:createFixtureRunner(s),store});
- assert.equal(r.result.route,"seller_chat"); assert.equal(r.result.outcome,"ready"); assert.match(r.result.route_reason,new RegExp(RETURN_QUESTION_POLICY));
- assert.match(r.result.case_code,/^[А-ЯЁ][0-9]{4}$/u); assert.equal(r.result.final_reply.split(r.result.case_code).length,2); assert.equal((await store.listCaseCodes()).length,1);
+ assert.equal(r.result.route,"public_only"); assert.equal(r.result.outcome,"ready"); assert.ok(r.result.route_reason);
+ assert.equal(r.model_calls_this_run,1); assert.match(r.result.final_reply,/в разделе покупок/u);
+ assert.equal(r.result.case_code,null); assert.equal((await store.listCaseCodes()).length,0);
 });
 test("whole content preserves factual status, defects, and media",async()=>{
  for(const field of ["text","pros","cons"]) for(const fact of ["Возврат одобрен, деньги не пришли","Пришло разбитое стекло","Пришла другая модель"]){const r={text:"Как вернуть деньги?",pros:"",cons:""};r[field]+=` ${fact}`;assert.equal(isGenericReturnQuestion(r),false);}
@@ -20,9 +21,9 @@ test("whole content preserves factual status, defects, and media",async()=>{
  for(const name of ["wb_support","wb_return"]){const s=structuredClone(scenarios[name]);s.raw.text=`Как вернуть деньги? ${s.raw.text}`;const r=await runJob(s.raw,{roleRunner:createFixtureRunner(s),store:new MemoryStore()});assert.equal(r.result.route,name);}
  const c={issues:[{code:"DEFECT_OUT_OF_BOX"}],risk_flags:[],media_status:"none"};assert.equal(applyReturnQuestionPolicy(c,{review:{text:"Как вернуть деньги?"},media:{}}),c);
 });
-test("canonical allocation probes occupied code and reuses reservation",()=>{
+test("public replacement ignores occupied codes and allocates none",()=>{
  const p={review:{review_id:"synthetic",review_version:"1",text:"Как вернуть деньги?"},processingKey:"synthetic|1|1.4.2"};
- const a=returnQuestionReplacement(p);const b=returnQuestionReplacement({...p,existing:[{idempotency_key:"other",case_code:a.case_code}]});assert.notEqual(a.case_code,b.case_code);
+ const a=returnQuestionReplacement(p);const b=returnQuestionReplacement({...p,existing:[{idempotency_key:"other",case_code:a.case_code}]});assert.equal(a.case_code,null);assert.equal(b.case_code,null);
  assert.equal(returnQuestionReplacement({...p,existing:[{idempotency_key:p.processingKey,case_code:b.case_code}]}).case_code,b.case_code);
 });
 function guard(route,text,code=null){return runDraftGuard({route,case_code:code,applied_cta:route === "public_only" ? "none" : route,draft_reply:text,requested_materials:[]},{final_route:route,case_code:code});}

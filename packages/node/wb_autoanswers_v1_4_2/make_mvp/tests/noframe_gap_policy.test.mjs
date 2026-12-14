@@ -190,6 +190,6 @@ test("oversized complaint retains return and traverses writer plus validator", a
   assert.doesNotMatch(result.result.final_reply, /отступ|бортик/u);
   for (const role of ["classifier", "writer", "validator", "rewrite"]) {
     assert.match(ownerPolicyInstructions(role), /Слишком большое стекло/u);
-    assert.match(ownerPolicyInstructions(role), /смещённом или несовпадающем вырезе/u);
+    assert.match(ownerPolicyInstructions(role), /несовпавший вырез/u);
   }
 });
