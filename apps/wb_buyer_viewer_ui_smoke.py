@@ -109,7 +109,8 @@ class Fixture:
                 threading.Timer(0.5, lambda: setattr(self, "status", "completed")).start()
             if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH:
                 payload = _sources_payload(now)
-                payload["bots"]["buyer"]["access"] = "valid" if self.status in {"completed","not_needed"} else "unknown"
+                confirmed = self.status in {"completed", "not_needed"}
+                payload["bots"]["buyer"].update(access="valid" if confirmed else "login_required", needs_login=not confirmed)
                 payload["wb_buyer"]["authorization"] = self.recovery(now)
                 payload["wb_buyer"]["capability"] = {
                     "status": "observed" if self.price_ok else "price_unavailable" if self.price_checked else "not_checked",
@@ -182,8 +183,9 @@ def main() -> None:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(fixture.base + DEFAULT_SETTINGS_UI_PATH + "#sources-sessions")
         page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
-        page.locator("#buyerDetails summary").click()
-        page.locator('[data-source-recover="buyer"]').click()
+        page.locator("#buyerAction").click()
+        assert not page.locator("#sourceDetails").is_visible()
+        assert not page.locator("#buyerSourceBadge").is_visible()
         page.wait_for_function("() => !document.querySelector('#buyerViewerFrame').hidden")
         frame_url = page.locator("#buyerViewerFrame").get_attribute("src") or ""
         websocket_path = parse_qs(urlsplit(frame_url).query).get("path", [""])[0]
@@ -191,8 +193,12 @@ def main() -> None:
             raise AssertionError(f"noVNC adds the slash itself; path must be relative: {websocket_path}")
         if "Я вошёл" not in page.locator("#buyerViewerStatus").inner_text() or not page.locator("#buyerViewerFinish").is_visible():
             raise AssertionError("manual finish action was not displayed")
-        if page.locator("#buyerSourceBadge").inner_text() != "Вход выполняется" or "999" in page.locator("#buyerSourceHealth").inner_text():
+        if page.locator("#buyerSourceBadge").is_visible() or "999" in page.locator("#buyerSourceHealth").inner_text():
             raise AssertionError("active recovery must hide previously cached green capability")
+        page.locator("#buyerViewerClose").click()
+        page.locator("#buyerAction").click()
+        page.wait_for_function("() => !document.querySelector('#buyerViewerFrame').hidden")
+        assert fixture.start_requests == 1
         if page.locator("#buyerLauncherLink").is_visible():
             raise AssertionError("ZIP launcher must be hidden")
         page.screenshot(path=str(output / "buyer-login-dialog.png"), full_page=True)
@@ -201,9 +207,10 @@ def main() -> None:
         if fixture.viewer_reads < 2:
             raise AssertionError("reconnect must reopen the viewer transport")
         page.locator("#buyerViewerCancel").click()
-        page.wait_for_function("() => document.querySelector('#buyerSourceBadge')?.innerText === 'Вход отменён'")
+        page.wait_for_function("() => !document.querySelector('#buyerViewerDialog').open && document.querySelector('#buyerSourceBadge').hidden")
         if page.locator("#buyerViewerDialog").evaluate("node => node.open"):
             raise AssertionError("cancel must close dialog")
+        page.locator("#buyerSourceCard .wb-info").click()
         # A stale final summary from run A must not close the modal for run B.
         fixture.hold_sources_once = True
         fixture.sources_release.clear()
@@ -224,7 +231,7 @@ def main() -> None:
         if fixture.run_id not in (page.locator("#buyerViewerFrame").get_attribute("src") or ""):
             raise AssertionError("new run did not receive its own viewer")
         page.locator("#buyerViewerCancel").click()
-        page.wait_for_function("() => document.querySelector('#buyerSourceBadge')?.innerText === 'Вход отменён'")
+        page.wait_for_function("() => !document.querySelector('#buyerViewerDialog').open && document.querySelector('#buyerSourceBadge').hidden")
         if fixture.last_stop_run_id != fixture.run_id:
             raise AssertionError("cancel must target run B, not stale run A")
         # Cancel during an in-flight start must wait for the new run identity.
@@ -236,7 +243,7 @@ def main() -> None:
             raise AssertionError("pending start request did not enter")
         page.locator("#buyerViewerCancel").click()
         fixture.start_release.set()
-        page.wait_for_function("() => document.querySelector('#buyerSourceBadge')?.innerText === 'Вход отменён'")
+        page.wait_for_function("() => !document.querySelector('#buyerViewerDialog').open && document.querySelector('#buyerSourceBadge').hidden")
         if fixture.last_stop_run_id != fixture.run_id:
             raise AssertionError("pending cancel used the previous run identity")
         # Ambiguous 504 after the server starts a run: GET readback restores
@@ -248,7 +255,7 @@ def main() -> None:
         if fixture.start_requests != starts_before + 1 or "gateway timeout" in page.locator("#buyerViewerStatus").inner_text():
             raise AssertionError("ambiguous start must use readback, not repeat POST or show raw 504")
         page.locator("#buyerViewerCancel").click()
-        page.wait_for_function("() => document.querySelector('#buyerSourceBadge')?.innerText === 'Вход отменён'")
+        page.wait_for_function("() => !document.querySelector('#buyerViewerDialog').open && document.querySelector('#buyerSourceBadge').hidden")
         # A terminal poll may still be waiting on the slow summary when a new
         # run begins. It must release its poll generation and leave the new
         # iframe alone when that old summary finally returns.
@@ -273,14 +280,14 @@ def main() -> None:
             raise AssertionError("old terminal summary closed the new run dialog")
         fixture.status = "completed"
         fixture.price_ok = False
-        page.wait_for_function("() => document.querySelector('#buyerSourceBadge')?.innerText === 'Вход подтверждён'", timeout=10000)
+        page.wait_for_function("() => !document.querySelector('#buyerSourceBadge').hidden", timeout=10000)
         if "Не проверена" not in page.locator("#buyerSourceHealth").inner_text() or page.locator('[data-source-check="buyer"]').is_disabled():
             raise AssertionError("confirmed login must not imply a price capability")
         page.locator('[data-source-recover="buyer"]').click()
         page.wait_for_function("() => document.querySelector('#buyerViewerDialog').open")
         page.wait_for_function("() => !document.querySelector('#buyerViewerFinish').hidden")
         page.locator("#buyerViewerFinish").click()
-        page.wait_for_function("() => document.querySelector('#buyerSourceBadge')?.innerText === 'Вход подтверждён'", timeout=10000)
+        page.wait_for_function("() => !document.querySelector('#buyerSourceBadge').hidden", timeout=10000)
         if fixture.finish_requests != 1:
             raise AssertionError("one manual finish must send one request")
         fixture.hold_sources_once = True
@@ -295,14 +302,21 @@ def main() -> None:
         page.wait_for_timeout(300)
         if "144 ₽ без WB Кошелька" not in page.locator("#buyerSourceHealth").inner_text():
             raise AssertionError("wallet and nonwallet prices must remain distinct")
-        if page.locator("#buyerSourceBadge").inner_text() != "Вход подтверждён":
+        if page.locator("#buyerSourceBadge").is_hidden():
             raise AssertionError("stale pre-check summary must not revoke saved login")
         fixture.fail_price_once = True
         page.locator('[data-source-check="buyer"]').click()
         page.wait_for_function("() => document.querySelector('#buyerSourceHealth')?.innerText.includes('Цена недоступна')")
-        if page.locator("#buyerSourceBadge").inner_text() != "Вход подтверждён":
+        if page.locator("#buyerSourceBadge").is_hidden():
             raise AssertionError("unavailable price must not revoke saved login")
         page.screenshot(path=str(output / "buyer-ready-card.png"), full_page=True)
+        # Closing the viewer leaves the owned run available in details.
+        page.locator('[data-source-recover="buyer"]').click()
+        page.wait_for_function("() => !document.querySelector('#buyerViewerFrame').hidden")
+        page.locator("#buyerViewerClose").click()
+        page.locator("#buyerStop").click()
+        page.wait_for_function("() => document.querySelector('#buyerStop').hidden")
+        assert fixture.status == "stopped"
         if errors:
             raise AssertionError(f"browser JavaScript errors: {errors}")
         browser.close()

@@ -217,25 +217,54 @@
     .vitrina-schedule-table input[type="checkbox"] { width: 18px; min-height: 18px; }
     .vitrina-schedule-table input[type="time"] { width: 108px; }
     .vitrina-schedule-message { margin: 0; }
-    .sources-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; align-items:start; margin:12px 0; }
-    .source-card [hidden], .source-error:empty, #sourcesSessionsMessage:empty { display:none !important; }
-    .source-card details>summary { cursor:pointer; font-weight:600; font-size:13px; color:var(--accent); }
-    .source-card details[open]>summary { margin-bottom:12px; }
-    .source-card .compact-actions { margin-top:14px; gap:6px; }
-    .source-card .primary { justify-self:start; }
-    .source-card .source-card-copy { margin-top:5px; overflow-wrap:anywhere; }
-    .source-card .source-card-header { flex-wrap:wrap; }
-    #botDay { font-size:13px; color:var(--muted); }
-    .bot-preference { font-size:13px; display:flex; align-items:center; gap:6px; }
+    #sourcesSessionsGroupPanel { background:#111216; color:#f4f4f7; border:1px solid #31323b; border-radius:15px; padding:17px; container-type:inline-size; }
+    #sourcesSessionsTitle { font-size:17px; font-weight:650; letter-spacing:-.02em; margin:0 0 13px; }
+    .sources-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+    .source-card { position:relative; min-width:0; padding:13px 15px 15px; border:1px solid #31323b; border-radius:12px; background:#18191f; }
+    .wb-heading, .wb-last, .wb-dialog-top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:5px 8px; }
+    .wb-info, .wb-login, .wb-close { appearance:none; width:auto; border:0; background:transparent; color:inherit; padding:0; min-height:34px; border-radius:8px; }
+    .wb-info { font-size:15px; font-weight:620; letter-spacing:-.015em; }
+    .wb-info::after { content:""; position:absolute; inset:0; border-radius:12px; }
+    .source-card:has(.wb-info:hover) { border-color:#606373; }
+    .source-card svg { width:15px; height:15px; flex:none; }
+    .wb-info svg, .wb-close { color:#a8abba; }
+    .wb-info:hover svg, .wb-close:hover { color:#f4f4f7; }
+    .wb-login { position:relative; z-index:1; background:#ffda66; color:#392600; font-size:13px; font-weight:600; padding:6px 11px; }
+    .wb-login:hover { background:#ffe38b; }
+    .wb-valid, .wb-error { display:flex; align-items:center; gap:5px; color:#78e0a4; font-size:12.5px; font-weight:500; white-space:nowrap; }
+    .wb-last { margin-top:8px; font-size:12.5px; color:#a8abba; gap:2px 7px; }
+    .wb-last time { white-space:nowrap; font-variant-numeric:tabular-nums; color:#f4f4f7; }
+    .wb-error { margin-top:7px; color:#f6bd69; }
+    #sourceDetails { width:min(480px,calc(100% - 24px)); max-width:calc(100% - 24px); max-height:calc(100dvh - 24px); overflow:auto;
+      margin:auto; padding:14px 18px 18px; border:1px solid #31323b; border-radius:15px; background:#18191f; color:#f4f4f7; box-shadow:0 10px 35px #0005; }
+    #sourceDetails::backdrop { background:rgb(0 0 0 / 55%); }
+    .wb-dialog-top { flex-wrap:nowrap; margin-bottom:10px; }
+    .wb-dialog-top h3 { margin:0; font-size:16px; letter-spacing:-.02em; }
+    .wb-close { width:34px; flex:none; }
+    .source-health { display:grid; grid-template-columns:minmax(120px,.8fr) minmax(0,1.2fr); gap:8px 10px; margin:0; font-size:13px; line-height:1.4; }
+    .source-health dt { color:#a8abba; }
+    .source-health dd { min-width:0; margin:0; overflow-wrap:anywhere; }
+    #sourceDetails .compact-actions { margin-top:14px; gap:6px; }
+    #sourceDetails .compact-actions button { font-size:12px; font-weight:550; min-height:32px; padding:7px 10px; }
+    .source-error:empty, #sourcesSessionsMessage:empty { display:none; }
+    #buyerCoverage:empty { display:none; }
+    #botDay, #buyerCoverage { margin:12px 0; font-size:12.5px; color:#a8abba; line-height:1.45; overflow-wrap:anywhere; }
+    .bot-preference { border-top:1px solid #31323b; padding-top:12px; font-size:13px; display:flex; align-items:center; gap:6px; }
     .bot-preference input { width:auto; min-height:unset; }
-    .source-card { display: grid; gap: 12px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: rgba(16, 19, 27, .48); }
-    .source-card-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-    .source-card-header .pill { flex-shrink: 0; white-space: nowrap; }
-    .source-card h3 { margin: 0; font-size: 17px; }
-    .source-card-copy { color: var(--muted); font-size: 12px; line-height: 1.45; }
-    .source-health { display: grid; grid-template-columns: minmax(120px, .75fr) minmax(0, 1.25fr); gap: 6px 10px; margin: 0; font-size: 12px; }
-    .source-health dt { color: var(--muted); }
-    .source-health dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+    @container (max-width:654px) {
+      .sources-grid { grid-template-columns:minmax(0,1fr); gap:9px; }
+    }
+    @container (max-width:342px) {
+      .source-card { padding:10px 11px 13px; }
+      .wb-heading { row-gap:2px; }
+      .wb-info { font-size:14px; }
+      .wb-login { font-size:12px; padding-inline:9px; }
+      .wb-valid, .wb-last { font-size:12px; }
+    }
+    @media (pointer:coarse) {
+      .wb-info, .wb-login, .wb-close { min-height:44px; }
+      .wb-close { width:44px; }
+    }
     .recovery-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
     .recovery-step { min-width: 0; padding: 7px 5px; border: 1px solid rgba(177, 139, 255, .18); border-radius: 7px; color: var(--muted); font-size: 10px; text-align: center; }
     .recovery-step.is-active { border-color: var(--warning); color: var(--warning); background: rgba(250, 204, 21, .08); }
@@ -257,8 +286,8 @@
       .auto-update-card-header { display: grid; }
       .auto-update-meta { grid-template-columns: 1fr; }
       .vitrina-schedule-toolbar, .vitrina-schedule-actions { display: grid; grid-template-columns: 1fr; }
-      .sources-grid { grid-template-columns: 1fr; }
-      .source-card-header, .source-health { display: grid; grid-template-columns: 1fr; }
+      .source-health { grid-template-columns:1fr; gap:4px; }
+      .source-health dd { margin-bottom:6px; }
       .recovery-steps { grid-template-columns: 1fr; }
     }
 
@@ -661,56 +690,67 @@
       </section>
 
       <section id="sourcesSessionsGroupPanel" class="block settings-group-panel" data-settings-group-panel="sources-sessions" aria-labelledby="sourcesSessionsTitle" hidden>
-        <div class="toolbar" style="justify-content: space-between;">
-          <div>
-            <h2 id="sourcesSessionsTitle">Источники и сессии</h2>
-          </div>
-          <label class="bot-preference"><input type="checkbox" id="botAlertsEnabled" checked>Боты WB в колокольчике</label>
-        </div>
-        <p id="sourcesSessionsMessage" class="message">Загружаем последние сведения…</p>
+        <h2 id="sourcesSessionsTitle">Источники и сессии</h2>
+        <p id="sourcesSessionsMessage" class="message" role="status"></p>
         <div class="sources-grid">
-          <article id="sellerSourceCard" class="source-card" data-source-card="seller" tabindex="-1">
-            <div class="source-card-header"><h3>Продавец</h3><span id="sellerSourceBadge" class="pill warning">Проверяем</span></div>
-            <div><strong id="sellerResult"></strong><div class="source-card-copy">Последние данные · <span id="sellerLast">—</span></div></div>
-            <button type="button" id="sellerAction" class="primary" hidden></button>
-            <details id="sellerDetails">
-              <summary>Подробнее</summary>
-              <dl id="sellerSourceHealth" class="source-health"></dl>
-
-              <div id="sellerRecoverySteps" class="recovery-steps" hidden></div>
-              <div class="compact-actions">
-                <button type="button" data-source-check="seller">Проверить вход</button>
-                <button type="button" data-source-check="transit">Проверить транзит</button>
-                <button type="button" data-source-recover="seller">Войти в WB</button>
-                <button type="button" id="sellerStop" hidden>Остановить вход</button>
-                <button type="button" data-status-reload>Обновить статус</button>
-                <a id="sellerLauncherLink" class="button-link" hidden></a>
+          <article id="sellerSourceCard" class="source-card" data-source-card="seller">
+            <div class="wb-heading">
+              <button type="button" class="wb-info" aria-haspopup="dialog" aria-controls="sourceDetails" aria-label="Продавец, подробнее">Продавец<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 11v5m0-9h.01"/></svg></button>
+              <div aria-live="polite">
+                <span id="sellerSourceBadge" class="wb-valid" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/></svg>Вход подтверждён</span>
+                <button type="button" id="sellerAction" class="wb-login" aria-haspopup="dialog" aria-controls="sellerViewerDialog" hidden>Требуется вход<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
               </div>
-            </details>
-            <p id="sellerSourceError" class="source-error" role="status"></p>
+            </div>
+            <div class="wb-last"><span>Последний успешный сеанс</span><time id="sellerLast">—</time></div>
+            <div id="sellerResult" class="wb-error" role="status" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.27 3.86 1.82 18a2 2 0 0 0 1.72 3h16.92a2 2 0 0 0 1.72-3L13.73 3.86a2 2 0 0 0-3.46 0ZM12 9v4m0 4h.01"/></svg>Сбой получения данных</div>
           </article>
-          <article id="buyerSourceCard" class="source-card" data-source-card="buyer" tabindex="-1">
-            <div class="source-card-header"><h3>Покупатель</h3><span id="buyerSourceBadge" class="pill warning">Проверяем</span></div>
-            <div><strong id="buyerResult"></strong><div class="source-card-copy">Последние данные · <span id="buyerLast">—</span></div></div>
-            <button type="button" id="buyerAction" class="primary" hidden></button>
-            <details id="buyerDetails">
-              <summary>Подробнее</summary>
-              <dl id="buyerSourceHealth" class="source-health"></dl>
-              <p id="buyerCoverage" class="source-card-copy"></p>
-              <div id="buyerRecoverySteps" class="recovery-steps" hidden></div>
-              <div class="compact-actions">
-                <button type="button" data-source-check="access">Проверить вход</button>
-                <button type="button" data-source-check="buyer">Проверить цену</button>
-                <button type="button" data-source-recover="buyer">Войти в WB</button>
-                <button type="button" id="buyerStop" hidden>Остановить вход</button>
-                <button type="button" data-status-reload>Обновить статус</button>
-                <a id="buyerLauncherLink" class="button-link" hidden></a>
+          <article id="buyerSourceCard" class="source-card" data-source-card="buyer">
+            <div class="wb-heading">
+              <button type="button" class="wb-info" aria-haspopup="dialog" aria-controls="sourceDetails" aria-label="Покупатель, подробнее">Покупатель<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 11v5m0-9h.01"/></svg></button>
+              <div aria-live="polite">
+                <span id="buyerSourceBadge" class="wb-valid" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/></svg>Вход подтверждён</span>
+                <button type="button" id="buyerAction" class="wb-login" aria-haspopup="dialog" aria-controls="buyerViewerDialog" hidden>Требуется вход<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
               </div>
-            </details>
-            <p id="buyerSourceError" class="source-error" role="status"></p>
+            </div>
+            <div class="wb-last"><span>Последний успешный сеанс</span><time id="buyerLast">—</time></div>
+            <div id="buyerResult" class="wb-error" role="status" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.27 3.86 1.82 18a2 2 0 0 0 1.72 3h16.92a2 2 0 0 0 1.72-3L13.73 3.86a2 2 0 0 0-3.46 0ZM12 9v4m0 4h.01"/></svg>Сбой получения данных</div>
           </article>
         </div>
-        <p id="botDay"></p>
+        <dialog id="sourceDetails" aria-labelledby="sourceDetailsTitle">
+          <div class="wb-dialog-top">
+            <h3 id="sourceDetailsTitle"></h3>
+            <button class="wb-close" type="button" aria-label="Закрыть подробности" autofocus><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+          </div>
+          <div id="sellerDetails" hidden>
+            <dl id="sellerSourceHealth" class="source-health"></dl>
+            <div id="sellerRecoverySteps" class="recovery-steps" hidden></div>
+            <div class="compact-actions">
+              <button type="button" data-source-check="seller">Проверить вход</button>
+              <button type="button" data-source-check="transit">Проверить транзит</button>
+              <button type="button" data-source-recover="seller">Войти в WB</button>
+              <button type="button" id="sellerStop" hidden>Остановить вход</button>
+              <button type="button" data-status-reload>Обновить статус</button>
+              <a id="sellerLauncherLink" class="button-link" hidden></a>
+            </div>
+            <p id="sellerSourceError" class="source-error" role="status"></p>
+          </div>
+          <div id="buyerDetails" hidden>
+            <dl id="buyerSourceHealth" class="source-health"></dl>
+            <p id="buyerCoverage"></p>
+            <div id="buyerRecoverySteps" class="recovery-steps" hidden></div>
+            <div class="compact-actions">
+              <button type="button" data-source-check="access">Проверить вход</button>
+              <button type="button" data-source-check="buyer">Проверить цену</button>
+              <button type="button" data-source-recover="buyer">Войти в WB</button>
+              <button type="button" id="buyerStop" hidden>Остановить вход</button>
+              <button type="button" data-status-reload>Обновить статус</button>
+              <a id="buyerLauncherLink" class="button-link" hidden></a>
+            </div>
+            <p id="buyerSourceError" class="source-error" role="status"></p>
+          </div>
+          <p id="botDay"></p>
+          <label class="bot-preference"><input type="checkbox" id="botAlertsEnabled" checked>Сообщать в колокольчике, когда нужен вход в WB</label>
+        </dialog>
         <dialog id="sellerViewerDialog" class="buyer-viewer-dialog" aria-labelledby="sellerViewerTitle">
           <div class="toolbar" style="justify-content: space-between;"><div><h2 id="sellerViewerTitle">Вход в Seller Portal</h2><p id="sellerViewerStatus">Открываем серверный браузер…</p></div><div class="compact-actions"><button id="sellerViewerFinish" class="primary" type="button" hidden>Я вошёл</button><button id="sellerViewerReconnect" type="button" hidden>Переподключить экран</button><button id="sellerViewerCancel" class="danger" type="button">Отменить вход</button><button id="sellerViewerClose" type="button">Закрыть окно</button></div></div>
           <iframe id="sellerViewerFrame" title="Страница Seller Portal в серверном браузере" referrerpolicy="same-origin" hidden></iframe>
@@ -1144,7 +1184,7 @@
         if (requested === "sources-sessions") {
           loadSourcesSessions().then(() => {
             const target = new URLSearchParams(location.search).get("bot");
-            if (["buyer","seller"].includes(target)) document.getElementById(target + "SourceCard").focus();
+            if (["buyer","seller"].includes(target)) document.querySelector("#" + target + "SourceCard .wb-info").focus();
           });
         }
         if (requested === "warehouses") {
@@ -1387,10 +1427,28 @@
         )).join("");
       }
 
-      function setSourceBadge(source, label, tone) {
-        const badge = document.getElementById(source + "SourceBadge");
-        badge.textContent = label;
-        badge.className = "pill " + (tone || "warning");
+      const sourceDetails = document.getElementById("sourceDetails");
+      function showSourceDetails(source) {
+        document.getElementById("sourceDetailsTitle").textContent = source === "buyer" ? "Покупатель" : "Продавец";
+        for (const key of ["seller", "buyer"]) document.getElementById(key + "Details").hidden = key !== source;
+        if (!sourceDetails.open) sourceDetails.showModal();
+      }
+      sourceDetails.querySelector(".wb-close").addEventListener("click", () => sourceDetails.close());
+      sourceDetails.addEventListener("click", event => {
+        if (event.target !== sourceDetails) return;
+        const bounds = sourceDetails.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right ||
+            event.clientY < bounds.top || event.clientY > bounds.bottom) sourceDetails.close();
+      });
+      document.querySelectorAll("[data-source-card]").forEach(tile => {
+        const source = tile.dataset.sourceCard;
+        tile.querySelector(".wb-info").addEventListener("click", () => showSourceDetails(source));
+        tile.querySelector(".wb-login").addEventListener("click", () => startRecovery(source));
+      });
+
+      function showAccess(source, confirmed, required) {
+        document.getElementById(source + "SourceBadge").hidden = !confirmed || required;
+        document.getElementById(source + "Action").hidden = !required;
       }
 
       function buyerPriceLabel(capability) {
@@ -1492,8 +1550,6 @@
         }
       }
 
-      const botActions = {login_required:"Войти в WB",two_factor_required:"Подтвердить вход",security_challenge:"Открыть WB",wrong_org:"Выбрать кабинет"};
-      const accessLabels = {valid:"Вход подтверждён",unknown:"Вход не проверен",login_required:"Нужен вход",two_factor_required:"WB просит код",security_challenge:"Проверка WB",wrong_org:"Другой кабинет"};
       const resultLabels = {success:"Данные получены",partial:"Есть пропуски",retained:"Предыдущие данные",failed:"Сбой сбора",waiting:"Ожидаем вход",unknown:"Нет сведений о сборе"};
       const botPreference = "wbc:bot-notifications:" + String(config.user_config_key || "local_operator");
       const toggleBots = document.getElementById("botAlertsEnabled");
@@ -1510,47 +1566,36 @@
         const el = id => document.getElementById(source + id);
         const running = Boolean(auth.running);
         const access = card.access || "unknown";
-        const action = botActions[access];
-        const result = resultLabels[card.result] || resultLabels.unknown;
-        const latest = card.last_success ? botTime(card.last_success) : "Нет подтверждения";
-        const buyer = source === "buyer";
-        const stopped = (auth.run_status || auth.status) === "stopped" && access !== "valid";
-        setSourceBadge(source, running ? "Вход выполняется" : stopped ? "Вход отменён" : accessLabels[access] || accessLabels.unknown,
-                       running || access !== "valid" ? "warning" : "success");
-        el("Result").textContent = card.awaiting_read ? "Ждём данные после входа" : result + (buyer ? botCoverage((card.tasks || [])[0] || {}) : "");
-        el("Last").textContent = latest;
-        const primary = el("Action");
-        primary.textContent = running ? "Продолжить вход" : action || (card.awaiting_read ? "Открыть детали" :
-          access !== "valid" ? "Проверить вход" : card.result === "failed" ? "Разобрать сбой" : card.result === "partial" ? "Показать пропуски" : "");
-        primary.hidden = !primary.textContent;
-        primary.onclick = () => {
-          if (running || action) return startRecovery(source);
-          if (access !== "valid" && !card.awaiting_read) return checkSource(buyer ? "access" : "seller");
-          el("Details").open = true;
-          el("Details").querySelector("summary").focus();
-        };
+        const confirmed = access === "valid" && Boolean(sourceTimestamp(card.checked_at).parsed);
+        const required = Boolean(card.needs_login);
+        showAccess(source, confirmed && !running, required);
+        el("Result").hidden = !card.collection_failed;
+        el("Last").textContent = botTime(card.last_success);
+        el("Last").dateTime = card.last_success || "";
+        const reasons = {closure_retrying:"Ждём повторной попытки", closure_rate_limited:"Лимит WB",
+          rate_limited:"Лимит WB", closure_exhausted:"Попытки исчерпаны", timeout:"Нет ответа WB",
+          session_unavailable:"Проверка входа недоступна"};
         const tasks = (card.tasks || []).map(task => [
-          task.name + " · " + task.date,
-          (resultLabels[task.result] || "Нет сведений") + botCoverage(task)
+          [task.name, String(task.date || "").split("-").reverse().join(".")].filter(Boolean).join(" · "),
+          (reasons[task.reason] || resultLabels[task.result] || "Нет сведений") + botCoverage(task)
           + (task.last_success ? " · " + botTime(task.last_success) : "")
+          + (task.next_retry_at ? " · повтор " + botTime(task.next_retry_at) : "")
           + ((task.missing || []).length ? " · Пропуски по SKU " + task.missing.join(", ") : "")
         ]);
         renderHealthRows(source + "SourceHealth", [
+          ["Источник", source === "seller" ? "Кабинет продавца WB" : "Сайт покупателя WB"],
+          ["Вход", running ? "Вход выполняется" : required ? "Требуется вход" :
+            confirmed ? "Вход подтверждён" : "Нет подтверждения"],
           ["Проверка входа", botTime(card.checked_at) + (card.retried ? " · с повтором" : "")],
-          ["Последний вход", botTime(card.verified_at)], ...tasks, ...extra,
+          ...(!confirmed && card.verified_at ? [["Последнее подтверждение", botTime(card.verified_at)]] : []),
+          ...(tasks.length ? [] : [["Сбор", resultLabels[card.result] || resultLabels.unknown]]),
+          ["Последний успешный сеанс", botTime(card.last_success)],
+          ...tasks, ...extra,
+          ...(card.awaiting_read ? [["После входа", "Ждём рабочие данные"]] : []),
           ...(card.next_retry_at ? [["Следующий сбор", botTime(card.next_retry_at)]] : []),
           ...(card.incident_since ? [["Проблема с", botTime(card.incident_since)]] : [])
         ]);
-        el("RecoverySteps").hidden = !running;
-        el("Stop").hidden = !running || !auth.run_id;
-        el("Stop").onclick = async () => {
-          const active = await currentRun(source, auth.run_id);
-          if (!active) return;
-          if (buyer) { buyerViewerRunId = active.run_id; return cancelBuyerRecovery(); }
-          sellerViewerRunId = active.run_id;
-          return cancelSellerRecovery();
-        };
-        el("Details").querySelectorAll("[data-source-check]").forEach(button => { button.disabled = running; });
+        renderRunControls(source, auth);
         renderRecoverySteps(source, auth);
         if (running) scheduleRecoveryPoll(source);
       }
@@ -1562,12 +1607,16 @@
         const sellerAuth = seller.authorization || {}, buyerAuth = buyer.authorization || {};
         const coverage = (seller.transit_cost || {}).coverage || {};
         const cap = buyer.capability || {};
+        const transitErrors = {route_unavailable:"Маршрут недоступен", response_missing:"Нет ответа WB",
+          search_failed:"Поиск не завершён", invalid_payload:"Ответ WB не распознан",
+          collector_unavailable:"Сборщик недоступен", collector_outcome_unknown:"Результат сбора неизвестен"};
         if (!sellerViewerStarting && !document.getElementById("sellerViewerDialog").open) {
           renderBot("seller", sellerAuth, bots.seller || {}, [
             ["Кабинет", sellerAuth.expected_supplier_label || "—"],
-            ["Транзит", coverage.overall_status === "healthy" ? "Работает" : coverage.last_error || "Требует проверки"],
-            ["Маршрут", coverage.route_status === "valid" ? "Работает" : "Нет подтверждения"],
-            ["Сборщик транзита", coverage.collector_status === "valid" ? "Работает" : "Нет подтверждения"],
+            ["Транзит", coverage.overall_status === "healthy" ? "Работает" : coverage.overall_status === "checking" ?
+              "Идёт проверка" : transitErrors[coverage.last_error_status] || "Требует проверки"],
+            ["Маршрут", coverage.route_status === "available" ? "Работает" : "Нет подтверждения"],
+            ["Сборщик транзита", coverage.collector_status === "healthy" ? "Работает" : "Нет подтверждения"],
             ["Охват транзита", coverage.eligible == null ? "—" : (coverage.confirmed ?? "—") + " из " + coverage.eligible + " · ожидает " + (coverage.pending ?? "—")],
             ["Успех транзита", botTime(coverage.last_success_at)],
             ["Источники", (seller.collectors || []).join(", ")]
@@ -1578,7 +1627,7 @@
           renderBot("buyer", buyerAuth, bots.buyer || {}, [
             ["Контрольная цена", buyerPriceLabel(cap)],
             ["Проверка цены", botTime(cap.price_measured_at || cap.checked_at)],
-            ["Профиль", "Вход и личность владельца проверяются отдельно"]
+            ["Личность владельца", cap.account_confirmed ? "Подтверждена" : "Нет подтверждения"]
           ]);
           document.getElementById("buyerSourceError").textContent = "";
         }
@@ -1610,10 +1659,9 @@
         }
         for (const [label, day] of [["Собрано", bots.received], ["В витрине", bots.coverage]]) {
           if (!day?.population) continue;
-          details.push(label + " по списку для замера · " + counts(day));
           const required = day.required;
+          if (day.population !== required?.population) details.push(label + " по списку для замера · " + counts(day));
           if (!required?.population) continue;
-          details.push(label + " по обязательным SKU · " + counts(required));
           for (const key of ["wallet","discount"]) {
             const ids = required[key].missing || [];
             if (ids.length) details.push((key === "wallet" ? "Нет цены" : "Нет СПП") + " по SKU " + ids.join(", ") + (ids.length < required.population - required[key].covered ? " и другие" : ""));
@@ -1627,7 +1675,7 @@
       async function loadSourcesSessions(options) {
         if (!sourcesSessionsPath) return null;
         const requestedBuyerRevision = ++buyerSourceRevision;
-        sourcesSessionsMessage.textContent = "Загружаем последние сведения…";
+        sourcesSessionsMessage.textContent = "";
         sourcesSessionsMessage.className = "message";
         try {
           const payload = await fetchJson(sourcesSessionsPath, {headers: {Accept: "application/json"}});
@@ -1637,7 +1685,14 @@
           renderSourcesSessions(payload);
           return payload;
         } catch (error) {
-          sourcesSessionsMessage.textContent = error.message;
+          if (requestedBuyerRevision !== buyerSourceRevision) return null;
+          for (const source of ["seller", "buyer"]) {
+            document.getElementById(source + "SourceBadge").hidden = true;
+            const required = !document.getElementById(source + "Action").hidden;
+            renderHealthRows(source + "SourceHealth", [["Вход", required ? "Требуется вход" : "Нет подтверждения"]]);
+            document.getElementById(source + "SourceError").textContent = "Не удалось обновить сведения о входе.";
+          }
+          sourcesSessionsMessage.textContent = "Не удалось обновить сведения об источниках.";
           sourcesSessionsMessage.className = "message error";
           return null;
         }
@@ -1672,7 +1727,7 @@
         if (sourceCheckPromises.has(key)) return sourceCheckPromises.get(key);
         const promise = (async () => {
           const errorTarget = document.getElementById(key + "SourceError");
-          if (errorTarget) errorTarget.textContent = "Проверяем точный маршрут...";
+          if (errorTarget) errorTarget.textContent = "Проверяем…";
           try {
             const result = await performSourceCheck(source);
             if (source === "buyer" || source === "access") buyerSourceRevision += 1;
@@ -1682,7 +1737,7 @@
             else if (reason === "cycle_managed") errorTarget.textContent = "Цены собирает плановый цикл. Вне цикла проверка цены недоступна.";
             else if (["heavy_producer_running","buyer_session_automation_busy"].includes(reason)) errorTarget.textContent = "Профиль занят. Дождитесь завершения текущей операции.";
           } catch (error) {
-            if (errorTarget) errorTarget.textContent = error.message || String(error);
+            if (errorTarget) errorTarget.textContent = "Проверка не завершилась. Обновите статус.";
           } finally {
             sourceCheckPromises.delete(key);
           }
@@ -1691,20 +1746,36 @@
         return promise;
       }
 
+      function renderRunControls(source, auth) {
+        const el = id => document.getElementById(source + id);
+        const running = Boolean(auth.running);
+        const buyer = source === "buyer";
+        el("RecoverySteps").hidden = !running;
+        el("Stop").hidden = !running || !auth.run_id;
+        el("Stop").onclick = async () => {
+          const active = await currentRun(source, auth.run_id);
+          if (!active) return;
+          if (buyer) { buyerViewerRunId = active.run_id; return cancelBuyerRecovery(); }
+          sellerViewerRunId = active.run_id;
+          return cancelSellerRecovery();
+        };
+        el("Details").querySelectorAll("[data-source-check]").forEach(button => { button.disabled = running; });
+      }
+
       function renderRun(source, recovery) {
+        renderRunControls(source, recovery);
         if (!sourcesSessionsState) sourcesSessionsState = {};
         const name = source === "buyer" ? "wb_buyer" : "seller_portal";
         const old = sourcesSessionsState[name] || {};
         sourcesSessionsState[name] = {...old, authorization: recovery};
         const status = recovery.run_status || recovery.status;
-        if (recovery.running) {
-          setSourceBadge(source, "Вход выполняется", "warning");
-          if (source === "buyer") renderHealthRows("buyerSourceHealth", [["Контрольная цена", "Вход выполняется"]]);
-        } else if (status === "stopped") setSourceBadge(source, "Вход отменён", "warning");
-        else if (status === "error") setSourceBadge(source, "Вход не проверен", "warning");
-        else if ((source === "buyer" && recovery.login_confirmed && status === "completed")
-                 || (source === "seller" && ["not_needed","completed"].includes(status) && recovery.organization_confirmed)) {
-          setSourceBadge(source, "Вход подтверждён", "success");
+        const confirmed = !recovery.running && (source === "buyer"
+          ? status === "completed" && recovery.login_confirmed
+          : ["not_needed", "completed"].includes(status) && recovery.organization_confirmed);
+        const card = sourcesSessionsState.bots?.[source];
+        showAccess(source, confirmed, !confirmed && Boolean(card?.needs_login));
+        if (source === "buyer" && recovery.running) {
+          renderHealthRows("buyerSourceHealth", [["Вход", "Вход выполняется"]]);
         }
         document.getElementById(source + "SourceError").textContent = recovery.running ? "" :
           (recovery.status === "error" || recovery.run_status === "error" ? "Вход не завершён. Проверьте статус." : "");
@@ -1717,6 +1788,7 @@
           const state = await fetchJson(sourceRoutes[source].status + "?probe=0&run_id=" + encodeURIComponent(runId), {headers:{Accept:"application/json"}});
           if (state.running && state.run_id === runId && (source === "seller" ? state.viewer_owned === true : state.viewer_available === true)) return state;
         } catch (_) {}
+        showSourceDetails(source);
         document.getElementById(source+"SourceError").textContent = "Запуск изменился или открыт другим оператором. Обновите статус.";
         return null;
       }
@@ -1845,7 +1917,6 @@
           buyerViewerCancelRequested = false;
           if (!dialog.open) dialog.showModal();
           document.getElementById("buyerViewerStatus").textContent = "Открываем браузер…";
-          setSourceBadge("buyer", "Открываем вход", "warning");
         }
         try {
           const headers = {Accept: "application/json", "Content-Type": "application/json"};

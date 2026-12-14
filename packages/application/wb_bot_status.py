@@ -18,8 +18,14 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
 SELLER = {"seller_funnel_snapshot": "Воронка", "web_source_snapshot": "Поисковые запросы",
           "promo_by_price": "Акции"}
 LABELS = {"seller": "Продавец", "buyer": "Покупатель"}
-HUMAN = {"login_required": "Войти в WB", "two_factor_required": "Подтвердить вход",
-         "security_challenge": "Открыть WB", "wrong_org": "Выбрать кабинет"}
+HUMAN = frozenset({"login_required", "two_factor_required", "security_challenge", "wrong_org"})
+BUYER_LOGIN_REASONS = HUMAN | {"human_confirmation_required", "buyer_human_login_required",
+    "buyer_two_factor_required", "buyer_security_challenge"}
+BUYER_REASONS = BUYER_LOGIN_REASONS | {"session_unavailable", "context_changed", "operator_busy", "complete",
+    "budget_exhausted", "eligible_roster_unknown", "cycle_slot_expired", "buyer_generation_unconfirmed",
+    "attempt_limit", "human_confirmation_required", "buyer_reader_no_progress", "price_unavailable",
+    "authenticated_price_unavailable", "authenticated_price_probe_failed", "buyer_reader_failed",
+    "timeout", "rate_limited", "unavailable", "buyer_source_failure", "outside_measurement_window", "measurement_deadline"}
 VERIFIED = ContextVar("wb_verified_ready", default=None)
 PROBE = ContextVar("seller_probe", default=None)
 
@@ -33,39 +39,93 @@ def capture_seller(receipt, now):
         PROBE.reset(token)
 
 
+def _decision(access):
+    # Only explicit access evidence can create a bell item. The projection coalesces
+    # subsequent steps with the open incident, irrespective of the collection result.
+    return "login_required" if access in HUMAN else "no_login_request"
+
+
 def seller_evidence(access, *, retry=False):
     context = PROBE.get()
     if context is None:
         return
     receipt, now = context
     row = receipt.setdefault("wb_bots", {}).setdefault("seller", {})
-    row.update(access=access, checked_at=now().isoformat())
+    at = now().isoformat()
+    row.update(access=access, checked_at=at, notification_policy=_decision(access))
+    checks = row.setdefault("checks", [])
+    checks.append(dict(at=at, result=access, retry_scheduled=retry))
+    del checks[:-8]
     if retry:
         row["retried"] = True
 
 
 def buyer_evidence(result):
-    reason = result.get("reason", "")
+    reason = result.get("reason") or ""
     step = (result.get("operator_attention") or {}).get("reason") or reason
-    observed = result.get("observed_nm_ids") or []
-    expected = result.get("expected_nm_ids") or []
-    missing = sorted(set(expected) - set(observed))
+    day = result.get("business_date", "")
+    expected = set(result.get("expected_nm_ids") or [])
+    reported = set(result.get("observed_nm_ids") or []) & expected
     verified = result.get("session_checked_at") or ""
-    items = [r for r in result.get("item_states", []) if r["nm_id"] in observed]
-    last = max((r.get("last_observation_at") or "" for r in items), default="")
+    rows = result.get("item_states") or []
+    started = _time(result.get("started_at"))
+    finished = _time(result.get("finished_at"))
+
+    def current(value):
+        instant = _time(value)
+        return instant > 0 and started <= instant and (not finished or instant <= finished)
+
+    if not current(verified):
+        verified = ""
+    items = [r for r in rows if r["nm_id"] in reported and r.get("state") == "observed"
+             and r.get("run_id") and current(r.get("last_observation_at"))
+             and business_date_from_timestamp(r["last_observation_at"]) == day]
+    observed = {r["nm_id"] for r in items}
+    missing = expected - observed
+    last = max((r["last_observation_at"] for r in items), key=_time, default="")
     access = (step if step in HUMAN else "unknown" if reason in {"session_unavailable", "context_changed"}
-              else "valid" if verified or last else "unknown")
-    status = ("waiting" if reason == "operator_busy" else "unknown" if not expected
-              else "success" if not missing else "partial" if observed else "failed")
-    return dict(access=access, checked_at=(verified or last) if access == "valid" else result.get("finished_at", ""),
-                verified_at=verified, retried=bool(result.get("session_probe_failures")), result=status,
-                tasks=[dict(source="buyer", name="Цены", date=result.get("business_date", ""), result=status,
+              else "valid" if _time(verified) or last else "unknown")
+    # A later login request can stop the remaining queue. It cannot erase a
+    # failed card attempt already recorded for another SKU in the same batch.
+    failed_cards = [r for r in rows if r.get("nm_id") in missing and current(r.get("attempted_at"))
+                    and r.get("reason") not in BUYER_LOGIN_REASONS]
+    failure = max(failed_cards, key=lambda r: _time(r["attempted_at"]), default={})
+    unavailable = result.get("status") == "unavailable"
+    waiting = not failed_cards and (reason == "operator_busy" or step in HUMAN)
+    status = ("waiting" if waiting and not observed else "failed" if unavailable
+              else "unknown" if not expected else "success" if not missing else "partial" if observed else "failed")
+    if unavailable and reason.startswith("buyer_source_"):
+        reason = "buyer_source_failure"
+    failures = result.get("session_probe_failures") or 0
+    checked = max((verified, last), key=_time) if access == "valid" else result.get("finished_at", "")
+    return dict(access=access, checked_at=checked,
+                verified_at=verified, retried=bool(failures), probe_failures=failures, result=status,
+                notification_policy=_decision(access),
+                tasks=[dict(source="buyer", name="Цены", date=day, result=status,
                             covered=len(observed) if expected else None, expected=len(expected) or None,
-                            missing=missing[:25], last_success=last, reason=reason[:80])],
+                            attempt_count=max(int(unavailable), len(result.get("run_ids") or [])),
+                            attempted_at=failure.get("attempted_at") or result.get("finished_at", ""),
+                            failed_count=len(failed_cards),
+                            failure_reason=(failure["reason"] if failure.get("reason") in BUYER_REASONS
+                                            else "unknown" if failure else ""),
+                            missing=sorted(missing)[:25], last_success=last, reason=reason if reason in BUYER_REASONS else "unknown")],
                 next_retry_at=result.get("next_retry_at", ""), last_success=last)
 
 
+def retry_metadata(note):
+    """Copy only counters and validated times. Never store the free-form WB response."""
+    fields = {}
+    for key, value in re.findall(r"(?:^|;)\s*(attempt_count|last_attempt_at|next_retry_at)=([^;]+)", note or ""):
+        if key == "attempt_count":
+            if re.fullmatch(r"[0-9]{1,6}", value):
+                fields[key] = int(value)
+        elif _time(value):
+            fields[key] = datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
+    return fields
+
+
 def seller_results(slots):
+    from packages.application.sheet_vitrina_v1_cycle import CAPTURE_UNAVAILABLE_KINDS
     rows = []
     for slot in slots:
         source = slot["source_key"]
@@ -73,19 +133,25 @@ def seller_results(slots):
             continue
         origin = slot.get("origin")
         accepted = slot["policy"] in {"accepted_complete", "accepted_partial"}
-        fresh = accepted and origin == "upstream_fetch"
+        fresh = accepted and origin == "upstream_fetch" and slot.get("covered_count") != 0 and _time(slot.get("read_at"))
+        kind = slot.get("latest_attempt_kind") or slot.get("kind")
         state = ("partial" if slot["policy"] == "accepted_partial" else "success") if fresh else (
             "retained" if accepted or slot["policy"] == "accepted_retained" else "failed")
         rows.append(dict(source=source, name=SELLER[source], date=slot["date"], result=state,
                          role=slot["temporal_slot"], covered=slot.get("covered_count") if fresh else None,
                          expected=slot.get("requested_count"), missing=slot.get("missing_ids", []),
-                         reason=slot.get("error_code") or slot.get("latest_attempt_kind", ""),
+                         reason=kind if kind in CAPTURE_UNAVAILABLE_KINDS or kind == "success" else "unknown",
+                         notification_policy="collection_only",
+                         attempt_count=slot.get("attempt_count", int(origin == "upstream_fetch")),
+                         attempted_at=slot.get("last_attempt_at") or slot.get("read_at") or "",
+                         next_retry_at=slot.get("next_retry_at", ""),
                          last_success=slot.get("read_at", "") if fresh else ""))
     fresh = [r for r in rows if r["last_success"]]
-    state = ("success" if rows and all(r["result"] == "success" for r in rows) else
-             "partial" if fresh else "failed" if any(r["result"] == "failed" for r in rows)
+    failed = any(r["result"] in {"failed", "partial"} or
+                 (r["result"] == "retained" and r["reason"] in CAPTURE_UNAVAILABLE_KINDS) for r in rows)
+    state = ("partial" if fresh and failed else "failed" if failed else "success" if fresh
              else "retained" if rows else "unknown")
-    return dict(result=state, tasks=rows, last_success=max((r["last_success"] for r in fresh), default=""))
+    return dict(result=state, tasks=rows, last_success=max((r["last_success"] for r in fresh), key=_time, default=""))
 
 
 @contextmanager
@@ -123,7 +189,8 @@ def save_access(runtime, key, access, checked):
     """One immutable, non-sensitive fact per explicit manual check (never on a status GET)."""
     if not getattr(runtime, "runtime_dir", None) or not _time(checked):
         return
-    data = dict(manual=True, slot=checked, cycle="", bots={key: {"access": access, "checked_at": checked}})
+    data = dict(manual=True, slot=checked, cycle="", bots={
+        key: {"access": access, "checked_at": checked, "notification_policy": _decision(access)}})
     identity = sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     return _save(runtime, "check-" + identity + ".json", data)
 
@@ -417,10 +484,12 @@ def manual_evidence(key, source):
     return "unknown", ""
 
 
-def _incident(key, kind, since, title, detail):
-    fingerprint = sha256(f"{key}:{kind}:{since}".encode()).hexdigest()[:16]
-    return {"id": "wb-bot-" + fingerprint, "bot": key, "type": "wb_bot", "title": title,
-            "detail": detail, "reason_revision": sha256((kind + detail).encode()).hexdigest()[:16]}
+def _login_alert(key, since):
+    # The bell uses both id and revision in its read marker. Phone and code
+    # requests are steps of the same login, not different revisions.
+    fingerprint = sha256(f"{key}:access:{since}".encode()).hexdigest()[:16]
+    return {"id": "wb-bot-" + fingerprint, "bot": key, "type": "wb_bot",
+            "title": LABELS[key] + " WB", "detail": "Требуется вход", "reason_revision": "login"}
 
 
 def project(history, *, seller=None, buyer=None, now=None, schedule=None):
@@ -438,12 +507,10 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
               "coverage": daily_coverage(cycles, day), "schedule": schedule}
     current = next((h for h in reversed(cycles) if h.get("day") == day and h.get("bots", {}).get("buyer")), {})
     result["evidence_errors"] = current.get("evidence_errors", [])
-    if schedule.get("missed"):
-        result["alerts"].append(_incident("shared", "missed", schedule.get("missed_anchor", schedule["slot"]), "Боты WB", "Пропущен плановый запуск"))
     for key, manual in (("seller", seller or {}), ("buyer", buyer or {})):
         card = dict(access="unknown", result="unknown", tasks=[], checked_at="", last_success="", verified_at="")
         incident = ""
-        failures = {}
+        awaiting_read = False
         successes = {}
         proofs = []
         for event in history:
@@ -460,54 +527,62 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
             if not row:
                 continue
             card["cycle"] = event["cycle"]
-            if _time(row.get("last_success")) > _time(card["last_success"]):
-                card["last_success"] = row["last_success"]
+            read_at = row.get("last_success")
+            if _time(read_at) < _time(event["slot"]):
+                read_at = ""
+            if _time(read_at) > _time(card["last_success"]):
+                card["last_success"] = read_at
             if row.get("result"):
                 card.update(result=row["result"], tasks=row.get("tasks", []), retried=row.get("retried", False),
                             next_retry_at=row.get("next_retry_at", ""))
                 if row["result"] == "success":
-                    card["last_full"] = row.get("last_success", "")
+                    card["last_full"] = read_at
                 for task in card["tasks"]:
                     identity = (task["source"], task.get("role", ""))
-                    if task["result"] == "failed":
-                        failures.setdefault(identity, event["slot"])
                     success = task.get("last_success")
-                    if _time(success) > _time(successes.get(identity)):
+                    if _time(success) >= _time(event["slot"]) and _time(success) > _time(successes.get(identity)):
                         successes[identity] = success
-                        if _time(success) >= _time(failures.get(identity)):
-                            failures.pop(identity, None)
-            # A protected read can close an access incident. A manual login alone cannot.
-            if _time(row.get("last_success")) and (key == "buyer" or row.get("access") == "valid"):
-                proofs.append((row["last_success"], "read"))
+            # Track successful work separately from explicit login confirmation.
+            if _time(read_at) and (key == "buyer" or row.get("access") == "valid"):
+                proofs.append((read_at, "read"))
         card["tasks"] = [{**task, "last_success": successes.get((task["source"], task.get("role", "")), "")}
                          for task in card["tasks"]]
-        for checked, state in sorted(proofs, key=lambda item: _time(item[0])):
+        # An old verified_at may accompany a later failed check. On equal
+        # timestamps, explicit human evidence wins over that earlier proof.
+        for checked, state in sorted(proofs, key=lambda item: (_time(item[0]), item[1] in HUMAN)):
             if state == "read":
-                if _time(checked) > _time(incident):
-                    incident = ""
+                incident = ""
+                awaiting_read = False
+                if card["access"] in HUMAN:
+                    card.update(access="valid", checked_at=checked, verified_at=checked)
                 continue
             card.update(access=state, checked_at=checked)
             if state in HUMAN:
                 incident = incident or checked
+                awaiting_read = False
             elif state == "valid":
                 card["verified_at"] = checked
-        if (card["access"] == "valid" and now and _time(now) - _time(card["checked_at"]) > 3 * 3600):
+                if incident:
+                    # The operator no longer needs to act. A later explicit
+                    # request must get a new read marker even before a new price.
+                    incident = ""
+                    awaiting_read = True
+        if card["access"] == "valid" and now and not 0 <= _time(now) - _time(card["checked_at"]) <= 3 * 3600:
             card["access"] = "unknown"
         if manual.get("running"):
             card["running"] = True
         if incident:
             card["incident_since"] = incident
-            if card["access"] not in HUMAN:
-                card["awaiting_read"] = True
-            detail = HUMAN.get(card["access"], "Ждём рабочие данные после проверки входа")
-            result["alerts"].append(_incident(key, "access", incident, LABELS[key] + " WB", detail))
-        else:
-            for identity, since in failures.items():
-                name = SELLER.get(identity[0], "Цены")
-                if identity[1] == "yesterday_closed":
-                    name += " за вчера"
-                detail = "Не удалось получить данные" if card["access"] == "valid" else "Нет данных, причина уточняется"
-                result["alerts"].append(_incident(key, "/".join(identity), since, LABELS[key] + " · " + name, detail))
+        if awaiting_read:
+            card["awaiting_read"] = True
+        card["needs_login"] = bool(incident)
+        # A blocked login alone is not a failed reading. Preserve unrelated
+        # failures even if a subsequent manual check asks for login.
+        card["collection_failed"] = card["result"] in {"failed", "partial"} and any(
+            task.get("failed_count") or task.get("reason") not in BUYER_LOGIN_REASONS
+            for task in card["tasks"] or [{}])
+        if card["needs_login"]:
+            result["alerts"].append(_login_alert(key, incident))
         result[key] = card
     repaired_at = {}
     for event in history:
@@ -524,7 +599,4 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
     if gaps:
         result["publication_gap_since"] = next(iter(gaps.values()))
         result["publication_gap_days"] = list(gaps)
-    for target, since in gaps.items():
-        result["alerts"].append(_incident("shared", "publication", since, "Витрина WB",
-                                          "Публикация за " + str(target) + " не подтверждена"))
     return result

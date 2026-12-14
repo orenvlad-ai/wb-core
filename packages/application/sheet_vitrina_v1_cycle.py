@@ -643,6 +643,9 @@ def _buyer_source_input(entrypoint, receipt):
                   'auth_run_reference': '', 'profile_reference': ''}
     cutoff = entrypoint.now_factory()
     require_cycle_business_date(date, cutoff)
+    if result.get('status') == 'unavailable':
+        result.setdefault('business_date', date)
+        result.setdefault('finished_at', cutoff.isoformat())
     scope = buyer_projection_scope(publication_key=receipt['cycle_id'], business_date=date,
         cutoff_at=cutoff.isoformat(), slot_started_at=slot if scheduled_day or in_slot else '', stage_result=result)
     return scope, result

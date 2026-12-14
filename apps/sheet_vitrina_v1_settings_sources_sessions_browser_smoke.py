@@ -237,12 +237,13 @@ def main() -> None:
             if response is None or response.status != 200:
                 raise AssertionError("settings page did not return HTTP 200")
             page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
-            page.wait_for_function("() => document.querySelector('#sellerSourceBadge')?.innerText === 'Вход подтверждён'")
+            page.wait_for_function("() => !document.querySelector('#sellerSourceBadge').hidden")
             panel = page.locator('[data-settings-group-panel="sources-sessions"]')
             assert panel.is_visible() and panel.locator("[data-source-card]").count() == 2
-            assert not panel.locator("[data-source-card] button:visible").count()
+            assert panel.locator(".wb-info:visible").count() == 2
+            assert not panel.locator(".wb-login:visible").count()
             assert not any("spp-proxy" in path for _, path in server.calls)
-            page.locator("#sellerDetails summary").click()
+            page.locator("#sellerSourceCard .wb-info").click()
             assert "7 из 7" in page.locator("#sellerSourceHealth").inner_text()
             with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_SOURCES_SESSIONS_PATH):
                 page.locator("#sellerDetails [data-status-reload]").click()
@@ -256,7 +257,8 @@ def main() -> None:
             with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH):
                 page.locator('[data-source-check="transit"]').click()
             assert server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH)) == 1
-            page.locator("#buyerDetails summary").click()
+            page.keyboard.press("Escape")
+            page.locator("#buyerSourceCard .wb-info").click()
             with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_WB_BUYER_SESSION_CHECK_PATH):
                 page.locator('[data-source-check="buyer"]').click()
             page.wait_for_function("() => document.querySelector('#buyerSourceHealth').textContent.includes('139 ₽')")
@@ -265,7 +267,8 @@ def main() -> None:
             assert not server.calls.get(("POST", DEFAULT_WB_BUYER_RECOVERY_START_PATH))
             assert not server.calls.get(("POST", DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH))
 
-            for width in (760, 560):
+            page.locator("#sourceDetails .wb-close").click()
+            for width in (760, 560, 360):
                 page.set_viewport_size({"width": width, "height": 900})
                 page.wait_for_timeout(100)
                 geometry = page.evaluate(

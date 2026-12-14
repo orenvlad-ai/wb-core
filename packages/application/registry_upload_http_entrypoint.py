@@ -4450,6 +4450,11 @@ class RegistryUploadHttpEntrypoint:
         if alerts_only:
             return {"notifications": bots["alerts"]}
         transit = self.wb_supplies_block.get_transit_cost_enrichment_status({})
+        # The settings panel needs counters and classified statuses only. Run
+        # records and collector exceptions can contain private upstream data.
+        coverage = (transit or {}).get("coverage") or {}
+        fields = ("auth_status", "route_status", "collector_status", "freshness_status", "overall_status",
+                  "eligible", "confirmed", "pending", "last_success_at", "last_attempt_at", "last_error_status")
         return {
             "contract_name": "sheet_vitrina_v1_sources_sessions_v1",
             "bots": bots,
@@ -4462,7 +4467,7 @@ class RegistryUploadHttpEntrypoint:
                     "Поставки WB: транзитная стоимость",
                     "Отзывы: Seller Portal",
                 ],
-                "transit_cost": transit,
+                "transit_cost": {"coverage": {k: coverage[k] for k in fields if k in coverage}},
             },
             "wb_buyer": {
                 "authorization": buyer,

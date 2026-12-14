@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import sys
@@ -71,7 +72,11 @@ def _check_cached_status_composition() -> None:
     class Supplies:
         def get_transit_cost_enrichment_status(self, _params):
             return {
+                "run": {"last_error": "private_fixture_value"},
                 "coverage": {
+                    "last_error": "private_fixture_value",
+                    "active_run": {"details": "private_fixture_value"},
+                    "last_error_status": "response_missing",
                     "auth_status": "valid",
                     "route_status": "available",
                     "collector_status": "healthy",
@@ -99,6 +104,8 @@ def _check_cached_status_composition() -> None:
         seller_launcher_download_path="/seller.zip",
         buyer_launcher_download_path="/buyer.zip",
     )
+    assert "private_fixture_value" not in json.dumps(payload)
+    assert payload["seller_portal"]["transit_cost"]["coverage"]["last_error_status"] == "response_missing"
     if seller_probes != [False] or buyer_probes != [False]:
         raise AssertionError("initial centralized read must use cached statuses without live probes")
     if (

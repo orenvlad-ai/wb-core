@@ -323,8 +323,9 @@ class SheetVitrinaCycleSources:
                 payload_present=payload is not None, payload_kind=payload_kind, invalid_payload_reason=invalid,
                 outcome_digest=digest(canonical(_plain_jsonable(payload))), error_code=error_code))
             if status.source_key in {"seller_funnel_snapshot", "web_source_snapshot", "promo_by_price"}:
+                from packages.application.wb_bot_status import retry_metadata
                 detail = details.get((status.source_key, status.temporal_slot, status.column_date), {})
-                slots[-1].update(origin=detail.get("origin"), read_at=detail.get("finished_at"),
+                slots[-1].update(**retry_metadata(status.note), origin=detail.get("origin"), read_at=detail.get("finished_at"),
                                  missing_ids=list(status.missing_nm_ids)[:25])
         for item in collected.effects['collection_diagnostics']['source_slots']:
             if item.get('origin') == 'not_supported' and (item['source_key'], item['slot_kind'], item['requested_date']) not in captured:
