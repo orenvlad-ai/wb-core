@@ -48,6 +48,9 @@ class Campaigns(Source):
         self.search = {t.key for t in targets}
         self.changes = set()
 
+    def count_statuses(self, deadline):
+        return {t.advert_id:t.status for t in self.targets}
+
     def search_only(self, target):
         return target.key in self.search
 
@@ -241,7 +244,9 @@ class Tests(unittest.TestCase):
 
     def test_loopback_discovery_to_daily_receipt(self):
         # Real scheduler, HTTP parser, split stores, Stage E and queues, isolated WB.
-        for case in ['omitted', 'confirmed', 'prepare_ready', 'write_ready', 'lost_write_answer', 'recovered', 'uncertain']:
+        for case in ['omitted', 'confirmed', 'prepare_ready', 'write_ready', 'lost_write_answer', 'recovered', 'uncertain',
+                     'manual', 'manual_revoke', 'manual_lost_write_answer']:
+            manual = case.startswith('manual')
             omitted = case == 'omitted'
             with self.subTest(case=case), scenario((NEW,)) as (app, daily, src, auth, cards):
                 fake = FakeWB()
@@ -268,13 +273,23 @@ class Tests(unittest.TestCase):
                                          fixture=True, clock=clock, monotonic=clock.monotonic,
                                          limiter=AccountLimiter(monotonic=clock.monotonic, sleep=clock.advance))
                     daily.source_factory = lambda: wb
-                    parent = BatchCleanerCoordinator(app, generation=GENERATION, source_factory=lambda: wb)
+                    parent = BatchCleanerCoordinator(app, generation=GENERATION, source_factory=lambda: wb,
+                                                     preparation=daily.prepare_manual)
                     child = ManualCleanerCoordinator(app, daily.onboarding.adapter)
                     original_cleaner = stage_e.KeywordCleaner
                     with patch.object(CleanerWbSource, 'from_env', return_value=wb), \
+                         patch.object(CleanerAuthority, 'require_actor', autospec=True), \
                          patch.object(stage_e, 'KeywordCleaner', side_effect=lambda *a, **k: original_cleaner(*a, clock=clock, **k)):
-                        result = daily.tick()
-                        self.assertEqual(result.get('selected_count'), 1, (result, summary(app)))
+                        if manual:
+                            web = CleanerWeb(app, generation=GENERATION)
+                            web.service_owner = True
+                            auth.configure_daily(app, GENERATION, actor='admin', expected_revision=2,
+                                                 include_manual=True, expires_at=time.time()+3600)
+                            result = web.start_manual_batch(dict(request_id='manual-loopback-001',selected_categories=['active'],
+                                targets=[dict(advert_id=NEW.advert_id,nm_id=NEW.nm_id)]), OWNER)
+                        else:
+                            result = daily.tick()
+                        self.assertEqual(result.get('selected_count'), 1, result)
                         for _ in range(60):
                             if parent.pending_batches(): parent.tick()
                             if child.pending_jobs():
@@ -282,9 +297,9 @@ class Tests(unittest.TestCase):
                                 if case in {'recovered', 'uncertain'} and current['stage'] == 'write_ready':
                                     self._recover_before_dispatch(app, auth, parent, child, current, clock, fake, case == 'uncertain')
                                     break
-                                if current['stage'] == case:
+                                if current['stage'] == case or case == 'manual_revoke' and current['stage'] == 'write_ready':
                                     auth.revoke(NEW.key, actor='admin', expected_revision=auth._read(auth.path)['revision'])
-                                if case == 'lost_write_answer' and current['stage'] == 'write_ready':
+                                if case.endswith('lost_write_answer') and current['stage'] == 'write_ready':
                                     # A response lost after acceptance must never release this child as unsent.
                                     submit = child.adapter.apply
                                     def disconnect(*args, **kwargs):
@@ -296,8 +311,12 @@ class Tests(unittest.TestCase):
                                         child.tick()
                                 else:
                                     child.tick()
-                            saved = daily.reconcile_finished()
-                            if saved: break
+                            if manual:
+                                saved = app.manual_batch_snapshot(result['batch_id'], OWNER)
+                                if saved['state'] in ('complete', 'partial', 'failed'): break
+                            else:
+                                saved = daily.reconcile_finished()
+                                if saved: break
                         else:
                             with app.store.read() as db:
                                 latest = db.execute("SELECT kind,facts FROM cleaner_events ORDER BY sequence DESC LIMIT 4")
@@ -307,6 +326,14 @@ class Tests(unittest.TestCase):
                     if case in {'recovered', 'uncertain'}:
                         continue
                     self.assertEqual(len([p for _,p,_ in fake.calls if 'fullstats?' in p and 'ids=21' in p]), 1)
+                    if manual:
+                        self.assertEqual(saved['onboarding']['managed'], [NEW.key])
+                        revoked = case == 'manual_revoke'
+                        self.assertEqual(len(fake.writes), 0 if revoked else 1, saved)
+                        self.assertEqual(saved['state'], 'partial' if revoked else 'complete', saved)
+                        if revoked:
+                            self.assertEqual(saved['item_updates']['0']['error_code'], 'daily_permission_lost')
+                        continue
                     self.assertEqual(summary(app)['awaiting_minus'], [NEW.key] if omitted else [])
                     accepted = case in {'confirmed', 'lost_write_answer'}
                     self.assertEqual(len(fake.writes), int(accepted), history(app, OWNER)['items'][0])

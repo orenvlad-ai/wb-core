@@ -40,6 +40,7 @@ class CleanerWeb:
         self._catalog_loading=False
         self._catalog_at=0.0
         self._batch_catalog_targets=batch_catalog_targets
+        self._batch_search_keys=frozenset()
         self._batch_catalog_unknown=False
         self._batch_catalog_error=None
         self._batch_catalog_loading=False
@@ -210,26 +211,59 @@ class CleanerWeb:
         projection=self.batch_eligibility(principal,refresh=refresh)
         items=[dict(advert_id=row['advert_id'],nm_id=row['nm_id'],campaign_name=row['campaign_name'],
                     product_title=row['product_title'],profile_ready=row['profile_ready'],
-                    held_reason=row['reason'],eligible=row['eligible'],status=row['status'])
+                    held_reason=row['reason'],eligible=row['eligible'],can_prepare=row.get('can_prepare',False),status=row['status'])
                for row in projection['items']]
         return dict(items=items,error=projection['error'],loading=projection['loading'])
 
-    def _restrict_manual_selection(self, rows):
-        """Daily-only authorization must not create a permanently waiting manual job."""
-        store = self.require_service().store
+    def _needs_catalog(self, identities):
+        """A known exact manual grant does not depend on unrelated WB details."""
+        store=self.require_service().store
         if not store.separated:
-            return
+            return False
+        from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+        auth=CleanerAuthority(store.admission_dir or stage_e_config_path().parent,store)
+        grants=auth._read(auth.path)['grants'] if auth.path.exists() else {}
+        return any(key not in grants or 'daily_origin' in grants[key]
+                   for key in (f'{a}:{n}' for a,n in identities))
+
+    def _restrict_manual_selection(self, rows, principal, search_keys):
+        """Only project candidates. No profile or permission is published by a GET."""
+        cleaner = self.require_service()
+        store = cleaner.store
+        if not store.separated:
+            return None
+        from collections import Counter
         from packages.application.search_cluster_cleaner_authority import CleanerAuthority
         auth = CleanerAuthority(store.admission_dir or stage_e_config_path().parent, store)
         if not auth.path.exists():
-            return
+            return None
         permissions = auth._read(auth.path)
+        policy = None
+        if not principal.site_owner:
+            try:
+                policy = auth.manual_policy(permissions, cleaner, self.generation, principal.username.strip().casefold())
+            except CleanerError:
+                pass
+        sizes = Counter(r['advert_id'] for r in rows if r['status']=='active')
         for row in rows:
             key = f"{row['advert_id']}:{row['nm_id']}"
             grant = permissions['grants'].get(key)
-            if row['eligible'] and (grant and 'daily_origin' in grant
-                                    or not grant and 'daily_onboarding' in permissions):
-                row.update(eligible=False, reason='manual_grant_required')
+            if grant and 'daily_origin' not in grant:
+                if row['eligible'] and (grant.get('revoked') is not False
+                        or grant.get('rules_version') != cleaner.rules_version
+                        or type(grant.get('expires_at')) not in (int,float) or grant['expires_at'] <= auth.clock()):
+                    row.update(eligible=False, reason='dispatch_authority_revoked')
+                continue
+            if not row['eligible'] and row['reason'] != 'profile_required':
+                continue
+            candidate = row['status']=='active' and key in search_keys and sizes[row['advert_id']]==1
+            if (key in permissions.get('daily_excluded', []) or grant and grant.get('revoked') is not False):
+                row.update(eligible=False, reason='dispatch_authority_revoked')
+            elif candidate and policy:
+                row.update(eligible=False, can_prepare=True, reason='preparation_required')
+            elif candidate or row['eligible'] and (grant or 'daily_onboarding' in permissions):
+                row.update(eligible=False, reason='manual_grant_required', onboarding_blocked=candidate)
+        return policy
 
     def start_manual_clean(self, payload: dict, principal: Principal) -> dict:
         cleaner=self.require_mutation(principal)
@@ -239,9 +273,12 @@ class CleanerWeb:
         request_id=payload.get('request_id') if isinstance(payload,dict) else None
         if isinstance(request_id,str):
             with cleaner.store.read() as c:
-                saved=c.execute("SELECT 1 FROM cleaner_requests WHERE account=? AND actor=? AND request_id=? AND route='manual-clean'",
+                saved=c.execute("SELECT route FROM cleaner_requests WHERE account=? AND actor=? AND request_id=?",
                                 (cleaner.key,principal.username.strip().casefold(),request_id)).fetchone()
-            if saved:return cleaner.start_manual_clean(payload,principal)
+            if saved:
+                if saved['route']=='manual-batches':
+                    return cleaner.start_manual_batch(self._single_selection(payload),principal)
+                return cleaner.start_manual_clean(payload,principal)
         self._require_registry_ready()
         state=self.worker_status() if self.worker_status else None
         if state and (state not in {'ready','busy'} or self.worker_alive and not self.worker_alive()
@@ -251,22 +288,28 @@ class CleanerWeb:
         if listed['error'] or listed['loading']:
             raise CleanerError('manual_admission_unavailable','Не удалось проверить допуск ручной чистки',409)
         selected=next((row for row in listed['items'] if row['advert_id']==payload.get('advert_id') and row['nm_id']==payload.get('nm_id')),None)
-        if not selected or not selected['campaign_name'] or not selected['profile_ready'] or selected['held_reason']:
+        if selected and selected.get('can_prepare'):
+            return self.start_manual_batch(self._single_selection(payload),principal)
+        if not selected or not selected.get('eligible') or not selected['campaign_name'] or not selected['profile_ready'] or selected['held_reason']:
             raise CleanerError('manual_target_not_admitted','Эта пара кампании и товара недоступна для ручной чистки',409)
         return cleaner.start_manual_clean(payload,principal)
+
+    @staticmethod
+    def _single_selection(payload):
+        return dict(request_id=payload.get('request_id'),selected_categories=['active'],
+                    targets=[dict(advert_id=payload.get('advert_id'),nm_id=payload.get('nm_id'))])
 
     def _refresh_batch_catalog(self) -> None:
         try:
             from packages.adapters.search_cluster_cleaner_wb import CleanerWbSource
             source=CleanerWbSource.from_env(self.require_service().account)
-            targets,errors,statuses=source.catalog(with_statuses=True)
-            if any(not (error.startswith('adverts_missing:') and error.removeprefix('adverts_missing:').isdigit()
-                        and statuses.get(int(error.removeprefix('adverts_missing:'))) in {7,-1}) for error in errors):
-                raise CleanerError('campaign_catalog_incomplete','Каталог WB вернул неполные данные',409)
-            from packages.application.search_cluster_cleaner_batch_eligibility import eligibility_rows
+            from packages.application.search_cluster_cleaner_batch_eligibility import eligibility_rows, checked_catalog
+            targets,errors=checked_catalog(source)
+            search_keys=frozenset(t.key for t in targets if t.payment_type=='cpm' and source.search_only(t))
             eligibility_rows(self.require_service(),self.generation,targets,fixture_admission=self._fixture_approved_targets)
             with self._catalog_lock:
                 self._batch_catalog_targets=targets
+                self._batch_search_keys=search_keys
                 self._batch_catalog_unknown=bool(errors)
                 self._batch_catalog_error=None
                 self._batch_catalog_at=time.monotonic()
@@ -297,6 +340,7 @@ class CleanerWeb:
                 except MaintenanceAdmissionBlocked:
                     self._batch_catalog_loading=False
             targets=self._batch_catalog_targets
+            search_keys=self._batch_search_keys
             unknown=self._batch_catalog_unknown
             loading=self._batch_catalog_loading
             error=self._batch_catalog_error
@@ -306,18 +350,20 @@ class CleanerWeb:
             return dict(items=[],counts=empty_counts,loading=loading,error=None if loading else error or 'campaign_catalog_unavailable',categories=category_contract())
         try:
             rows=eligibility_rows(self.require_service(),self.generation,targets,fixture_admission=self._fixture_approved_targets)
-            self._restrict_manual_selection(rows)
+            policy=self._restrict_manual_selection(rows,principal,search_keys)
         except CleanerError:
             return dict(items=[],counts=empty_counts,loading=False,error='manual_admission_unavailable',categories=category_contract())
         rows.sort(key=lambda row:({'active':0,'paused':1,'completed':2,'archive':3}.get(row['status'],4),
                                   row['campaign_name'].casefold(),row['advert_id'],row['nm_id']))
         counts=dict(total=len(rows),eligible=sum(row['eligible'] for row in rows),
-                    selectable_active=sum(row['eligible'] and row['status']=='active' for row in rows),
+                    preparing=sum(bool(r.get('can_prepare')) for r in rows),
+                    onboarding_blocked=sum(bool(r.get('onboarding_blocked')) for r in rows),
+                    selectable_active=sum((row['eligible'] or bool(row.get('can_prepare'))) and row['status']=='active' for row in rows),
                     selectable_paused=sum(row['eligible'] and row['status']=='paused' for row in rows),
                     profile_required=sum(row['reason']=='profile_required' for row in rows),
-                    ineligible=sum(not row['eligible'] and row['reason']!='profile_required' for row in rows),
+                    ineligible=sum(not row['eligible'] and not row.get('can_prepare') and row['reason']!='profile_required' for row in rows),
                     unknown=None if unknown else 0)
-        return dict(items=rows,counts=counts,loading=False,error=None,categories=category_contract())
+        return dict(items=rows,counts=counts,loading=False,error=None,onboarding_enabled=bool(policy),categories=category_contract())
 
     def start_manual_batch(self,payload:dict,principal:Principal) -> dict:
         cleaner=self.require_mutation(principal)
@@ -346,21 +392,54 @@ class CleanerWeb:
                 identities.append((row['advert_id'],row['nm_id']))
             if len(identities)!=len(set(identities)):
                 raise CleanerError('batch_selection_duplicate','Пара выбрана повторно',422)
+            all_active=payload.get('all_active',False)
+            if type(all_active) is not bool:
+                raise CleanerError('batch_selection_invalid','Некорректный выбор активных кампаний',422)
+            pauses=payload.get('paused_keys',[])
+            if (not isinstance(pauses,list) or any(not isinstance(k,str) for k in pauses)
+                    or len(pauses)!=len(set(pauses)) or not set(pauses)<={f'{a}:{n}' for a,n in identities}
+                    or (all_active or 'paused_keys' in payload)
+                    and bool(pauses)!=(payload.get('selected_categories')==['active','paused'])):
+                raise CleanerError('batch_selection_invalid','Уточните выбранные кампании на паузе',422)
             ids=sorted({advert_id for advert_id,_ in identities})
             source=CleanerWbSource.from_env(cleaner.account)
-            deadline=source.monotonic()+120
-            statuses=source.count_statuses(deadline)
-            allowed_ids={advert_id for advert_id,status in statuses.items() if status in {9,11}}
-            if not set(ids)<=allowed_ids:
-                raise CleanerError('batch_target_ineligible','Выбранной кампании нет среди действующих или приостановленных WB',409)
-            catalog=[]
-            for offset in range(0,len(ids),50):catalog.extend(source._adverts(ids[offset:offset+50],deadline))
+            search_keys=frozenset()
+            if all_active or self._needs_catalog(identities):
+                from packages.application.search_cluster_cleaner_batch_eligibility import checked_catalog
+                catalog,_=checked_catalog(source)
+                search_keys=frozenset(t.key for t in catalog if t.payment_type=='cpm' and source.search_only(t))
+            else:
+                deadline=source.monotonic()+120
+                statuses=source.count_statuses(deadline)
+                allowed_ids={advert_id for advert_id,status in statuses.items() if status in {9,11}}
+                if not set(ids)<=allowed_ids:
+                    raise CleanerError('batch_target_ineligible','Выбранной кампании нет среди действующих или приостановленных WB',409)
+                catalog=[]
+                for offset in range(0,len(ids),50):catalog.extend(source._adverts(ids[offset:offset+50],deadline))
             snapshot=eligibility_rows(cleaner,self.generation,catalog,fixture_admission=self._fixture_approved_targets)
-            self._restrict_manual_selection(snapshot)
+            policy=self._restrict_manual_selection(snapshot,principal,search_keys)
+            selection=list(targets)
+            chosen=set(identities)
+            if all_active:
+                if not policy:
+                    raise CleanerError('manual_grant_required','Автоподключение выключено. Чистка всех активных не началась',409)
+                # Replace the old view, including campaigns which have since paused.
+                # Only a separately confirmed pause may enlarge the current active set.
+                chosen={(r['advert_id'],r['nm_id']) for r in snapshot
+                        if r['status']=='active' and (r['eligible'] or r.get('can_prepare'))}
+                chosen.update((a,n) for a,n in identities if f'{a}:{n}' in pauses)
+                selection=[dict(advert_id=a,nm_id=n) for a,n in sorted(chosen)]
+            elif 'paused_keys' in payload:
+                if any((r['advert_id'],r['nm_id']) in chosen and (r['status']=='paused') !=
+                       (f"{r['advert_id']}:{r['nm_id']}" in pauses) for r in snapshot):
+                    raise CleanerError('selected_status_changed','Статус выбранной кампании изменился. Проверьте выбор',409)
+            pending=[f"{r['advert_id']}:{r['nm_id']}" for r in snapshot
+                     if (r['advert_id'],r['nm_id']) in chosen and r.get('can_prepare')]
+            preparation=dict(policy_id=policy['policy_id'],targets=pending) if pending else None
         except CleanerError:raise
         except Exception as exc:
             raise CleanerError('campaign_catalog_unavailable','Не удалось проверить текущие кампании WB',409) from exc
-        return cleaner.start_manual_batch(payload,principal,snapshot=snapshot)
+        return cleaner.start_manual_batch(payload,principal,snapshot=snapshot,selection=selection,preparation=preparation)
 
     def reviews(self, principal: Principal, **params) -> dict:
         cleaner = self.require_service()

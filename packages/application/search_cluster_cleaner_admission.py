@@ -397,13 +397,13 @@ class AdmissionSession:
                 raise CleanerError('manual_capability_lost','Ручной допуск не соответствует операции',409)
         if operation in self.state['seals']:raise CleanerError('dispatch_sealed','Допуск уже использован',409)
         if getattr(self.guard.store,'separated',False):
-            from packages.application.search_cluster_cleaner_authority import CleanerAuthority,run_actor
+            from packages.application.search_cluster_cleaner_authority import CleanerAuthority,run_authority
             with self.guard.store.read() as conn:
-                actor=run_actor(conn,self.state['account'],run_id)
-            # Legacy scheduled work also has no actor. Only a daily manual batch
-            # can consume the scoped delegation for an automatically enrolled pair.
+                actor, manual_policy_id=run_authority(conn,self.state['account'],run_id)
+            # Explicit owner batches retain their actor through the last dispatch check.
             lease=CleanerAuthority(self.guard.directory,self.guard.store).permit(
-                self.state, target, actor=actor, daily=self.manual and actor is None)
+                self.state, target, actor=actor, daily=self.manual and actor is None,
+                manual_policy_id=manual_policy_id if self.manual else None)
             lease.__enter__()
             self._authority_leases[operation]=lease
         self.state['seals'][operation]=dict(target=target,digest=candidate_digest)

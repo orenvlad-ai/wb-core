@@ -215,7 +215,7 @@ class CleanerAuthority:
             _atomic(self.path, value)
             return value
 
-    def configure_daily(self, cleaner, generation, *, actor, expected_revision, expires_at, renew_existing=False):
+    def configure_daily(self, cleaner, generation, *, actor, expected_revision, expires_at, renew_existing=False, include_manual=False):
         """Explicit, time-bounded admin delegation. Replacement of rights cancels it."""
         with self._lock():
             rights = self._read(self.path)
@@ -239,7 +239,8 @@ class CleanerAuthority:
                             and grant.get('revoked') is False):
                         grant['expires_at'] = expires_at
             rights['daily_onboarding'] = dict(**scope, enabled=expires_at is not None,
-                                              expires_at=expires_at, actor=actor, policy_id=policy_id)
+                                              expires_at=expires_at, actor=actor, policy_id=policy_id,
+                                              include_manual=include_manual is True and expires_at is not None)
             rights.update(revision=expected_revision + 1, actor=actor, updated_at=now)
             _atomic(self.path, rights)
             return rights
@@ -270,6 +271,13 @@ class CleanerAuthority:
                 or policy.get('rules_digest') != cleaner.rules_digest
                 or not now < policy['expires_at'] <= now + MAX_PERMISSION_LIFETIME):
             raise CleanerError('daily_policy_inactive', 'Нет действующего разрешения на автоподключение', 409)
+        return policy
+
+    def manual_policy(self, rights, cleaner, generation, actor):
+        policy = self.daily_policy(rights, cleaner, generation)
+        if (policy.get('include_manual') is not True or not actor
+                or actor != cleaner.owner_username.strip().casefold()):
+            raise CleanerError('manual_grant_required', 'Автоподключение для ручной чистки выключено', 409)
         return policy
 
     def grant_daily_pair(self, cleaner, generation, target, *, expected, sku, fingerprint, batch_id, recheck):
@@ -337,7 +345,7 @@ class CleanerAuthority:
             return value
 
     @contextmanager
-    def permit(self, admission, target, *, actor=None, daily=False):
+    def permit(self, admission, target, *, actor=None, daily=False, manual_policy_id=None):
         with self._lock():
             # Distinguish an unprovisioned owner from individual revocations.
             # CleanerError is a ValueError, so keep this outside the broad guard.
@@ -390,7 +398,11 @@ class CleanerAuthority:
                 if 'daily_origin' in grant:
                     origin = grant['daily_origin']
                     policy = rights['daily_onboarding']
-                    if (not daily or actor is not None or policy.get('enabled') is not True
+                    manual_allowed = (not daily and actor and manual_policy_id
+                                      and policy.get('include_manual') is True
+                                      and policy.get('policy_id') == manual_policy_id
+                                      and actor == policy.get('owner', '').strip().casefold())
+                    if (not (daily and actor is None or manual_allowed) or policy.get('enabled') is not True
                             or origin['policy_id'] != policy['policy_id']
                             or not now < policy['expires_at'] <= now + MAX_PERMISSION_LIFETIME
                             or policy['rules_version'] != settings['rules_version']
@@ -482,7 +494,39 @@ def revoke_actor_before_role_change(runtime_dir, actor):
         _atomic(authority.path, rights)
 
 
+def manual_batch_policy(conn, account, job):
+    """A manual grant requires the exact owner-selected and prepared child."""
+    from packages.application.search_cluster_cleaner import batch_child_id
+    batch, index = job.get('batch_id'), job.get('batch_index')
+    if (not batch or type(index) is not int or index < 0
+            or job.get('job_id') != batch_child_id(batch, index)):
+        return None
+    row = conn.execute(
+        "SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%' "
+        "AND json_extract(facts,'$.batch_id')=? ORDER BY sequence DESC LIMIT 1",
+        (account, batch)).fetchone()
+    parent = json.loads(row[0]) if row else {}
+    plan = parent.get('preparation') or {}
+    if (not plan or parent.get('daily_occurrence') or parent.get('actor_authority') != 'configured_owner'
+            or parent.get('actor') != job.get('actor') or parent.get('generation') != job.get('generation')
+            or parent.get('account_key') != account or parent.get('state') not in ('queued', 'running', 'retry_wait')
+            or index >= len(parent['items']) or parent.get('current_index') != index
+            or str(index) in parent.get('item_updates', {}) or job.get('actor_authority') != 'configured_owner'
+            or job.get('account_key') != account):
+        return None
+    item = parent['items'][index]
+    key = f"{item['advert_id']}:{item['nm_id']}"
+    if (key in plan['targets'] and key in (parent.get('onboarding') or {}).get('managed', [])
+            and all(item[k] == job[k] for k in ('advert_id', 'nm_id'))):
+        return plan['policy_id']
+    return None
+
+
 def run_actor(conn, account, run_id):
+    return run_authority(conn, account, run_id)[0]
+
+
+def run_authority(conn, account, run_id):
     """Use the original manual initiator; scheduled batches retain service authority."""
     run = conn.execute(
         "SELECT request_id,trigger,apply_group_id FROM cleaner_runs WHERE account=? AND run_id=?",
@@ -505,9 +549,9 @@ def run_actor(conn, account, run_id):
         if initial:
             facts = json.loads(initial["facts"])
             if is_daily_job(conn, account, facts):
-                return None
+                return None, None
             if facts.get("actor"):
-                return facts["actor"]
+                return facts["actor"], manual_batch_policy(conn, account, facts)
     request = (
         conn.execute(
             "SELECT actor FROM cleaner_requests WHERE account=? AND request_id=?",
@@ -517,16 +561,16 @@ def run_actor(conn, account, run_id):
         else None
     )
     if request:
-        return request["actor"]
+        return request["actor"], None
     if run["trigger"] == "continuation" and run["apply_group_id"]:
         original = conn.execute(
             "SELECT run_id FROM cleaner_runs WHERE account=? AND apply_group_id=? AND trigger<>'continuation' ORDER BY created_at LIMIT 1",
             (account, run["apply_group_id"]),
         ).fetchone()
         if original:
-            return run_actor(conn, account, original["run_id"])
+            return run_authority(conn, account, original["run_id"])
     if run["trigger"] == "scheduled":
-        return None
+        return None, None
     raise CleanerError("dispatch_actor_revoked", "Автор команды не подтверждён", 409)
 
 

@@ -1,4 +1,4 @@
-"""Discover new search CPMs at daily admission. No ad or minus writes here."""
+"""Discover new search CPMs before scheduled and owner-selected batches. No ad or minus writes here."""
 
 from collections import Counter
 from contextlib import contextmanager
@@ -102,8 +102,6 @@ def skip_unsubmitted_daily(coordinator, job):
     with app.store.transaction(timeout_ms=30000) as c:
         slot = c.execute("SELECT details FROM cleaner_daily_occurrences WHERE account=? AND batch_id=? "
                          "AND state='batch_queued'", (app.key, batch_id)).fetchone()
-        if not slot or target.key not in json.loads(slot['details']).get('onboarding', {}).get('managed', []):
-            return False
         parent_row = c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%' "
                                "AND json_extract(facts,'$.batch_id')=? ORDER BY sequence DESC LIMIT 1",
                                (app.key, batch_id)).fetchone()
@@ -113,7 +111,14 @@ def skip_unsubmitted_daily(coordinator, job):
         if not parent_row or not child_row:
             return False
         parent, child = json.loads(parent_row[0]), json.loads(child_row[0])
-        if (not parent.get('daily_occurrence') or parent['state'] not in {'queued','running','retry_wait'}
+        if parent.get('daily_occurrence'):
+            if not slot or target.key not in json.loads(slot['details']).get('onboarding', {}).get('managed', []):
+                return False
+        else:
+            from packages.application.search_cluster_cleaner_authority import manual_batch_policy
+            if not manual_batch_policy(c, app.key, child):
+                return False
+        if (parent['state'] not in {'queued','running','retry_wait'}
                 or parent['current_index'] != index or str(index) in parent['item_updates']
                 or not 0 <= index < len(parent['items']) or child.get('stage', 'fetching') != stage
                 or child.get('state', 'queued') not in {'queued','running','waiting'} or child.get('can_recheck')
@@ -146,7 +151,7 @@ def skip_unsubmitted_daily(coordinator, job):
                       (app.clock(), app.key, write or scan))
             app._event(c, 'run_finished', dict(state='stopped', reason='manual_not_submitted'), run_id=write or scan)
         reason = dict(stage='finished', error_code='daily_permission_lost',
-                      error='Утрачен допуск к плановой чистке. Записи по этой паре не было.')
+                      error='Утрачен допуск к чистке. Записи по этой паре не было.')
         app._event(c, 'self_service_finished', dict(child, **reason, state='failed', authority_wait_reason=None),
                    run_id=scan)
         parent['item_updates'][str(index)] = dict(**reason, state='partial', job_id=job['job_id'])
@@ -155,18 +160,33 @@ def skip_unsubmitted_daily(coordinator, job):
         return True
 
 
-class DailyOnboarding:
-    """Runs inside the existing daily worker, never on a manual scan or GET."""
+class CampaignOnboarding:
+    """One worker-only admission path for a schedule or a durable owner selection."""
 
     def __init__(self, adapter):
         self.adapter = adapter
 
-    @staticmethod
-    def _current(scheduler, item):
+    def _current(self, scheduler, item):
         from packages.application.search_cluster_cleaner_daily import policy_ready
         cleaner = scheduler.cleaner
         _require(scheduler._deployment_ready() and scheduler._ready()
                  and policy_ready(cleaner.store.registry.runtime_dir)[0], 'deployment_blocked')
+        if 'manual_plan' in item:
+            auth = CleanerAuthority(self.adapter.admission_dir, cleaner.store)
+            policy = auth.manual_policy(auth._read(auth.path), cleaner, scheduler.generation, item['actor'])
+            _require(policy['policy_id'] == item['manual_plan']['policy_id'], 'manual_grant_required')
+            auth.require_actor(item['actor'])
+            with cleaner.store.read() as conn:
+                event = conn.execute(
+                    "SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%' "
+                    "AND json_extract(facts,'$.batch_id')=? ORDER BY sequence DESC LIMIT 1",
+                    (cleaner.key, item['batch_id'])).fetchone()
+            batch = json.loads(event[0]) if event else {}
+            _require(batch.get('preparation') == item['manual_plan'] and not batch.get('daily_occurrence')
+                     and batch.get('actor_authority') == 'configured_owner' and batch['actor'] == item['actor']
+                     and batch['generation'] == scheduler.generation and batch['account_key'] == cleaner.key
+                     and batch['state'] == 'queued' and batch['stage'] == 'preparing', 'batch_authority_mismatch')
+            return
         with cleaner.store.read() as conn:
             schedule = conn.execute(
                 'SELECT * FROM cleaner_daily_schedules WHERE account=? AND schedule_id=?',
@@ -235,6 +255,8 @@ class DailyOnboarding:
 
     def select(self, scheduler, item, source, active, rows):
         cleaner, generation = scheduler.cleaner, scheduler.generation
+        plan = dict(item).get('manual_plan')
+        selected = set(plan['targets']) if plan else None
         auth = CleanerAuthority(self.adapter.admission_dir, cleaner.store)
         if not auth.path.exists():
             return rows, {}
@@ -248,6 +270,8 @@ class DailyOnboarding:
         by_sku = Counter(t.nm_id for t in active)
         catalog = {}
         for target in active:
+            if selected is not None and target.key not in selected:
+                continue
             row = indexed[target.advert_id, target.nm_id]
             grant = rights['grants'].get(target.key)
             if grant and 'daily_origin' not in grant and row['eligible']:
@@ -258,8 +282,12 @@ class DailyOnboarding:
             try:
                 _require(not target.unsupported_reason and by_campaign[target.advert_id] == 1
                          and source.search_only(target), 'not_single_search')
-                _require(json.loads(item['details']).get('authority') == 'configured_owner', 'schedule_changed')
-                auth.daily_policy(rights, cleaner, generation)
+                if plan:
+                    policy = auth.manual_policy(rights, cleaner, generation, item['actor'])
+                    _require(policy['policy_id'] == plan['policy_id'], 'manual_grant_required')
+                else:
+                    _require(json.loads(item['details']).get('authority') == 'configured_owner', 'schedule_changed')
+                    auth.daily_policy(rights, cleaner, generation)
                 if grant is not None:
                     _require(row['eligible'] and 'daily_origin' in grant, 'permission_conflict')
                     continue
@@ -305,11 +333,14 @@ class DailyOnboarding:
         joined, managed = [], []
         for row in rows:
             key = f"{row['advert_id']}:{row['nm_id']}"
+            if selected is not None and key not in selected:
+                continue
             grant = final['grants'].get(key, {})
             if 'daily_origin' in grant:
                 try:
                     auth.daily_policy(final, cleaner, generation)
-                    with auth.permit(final, key, daily=True):
+                    with auth.permit(final, key, daily=not plan, actor=item['actor'] if plan else None,
+                                     manual_policy_id=plan['policy_id'] if plan else None):
                         pass
                     if row['eligible'] and key not in issues:
                         managed.append(key)
@@ -323,6 +354,12 @@ class DailyOnboarding:
                 issues[key] = 'dispatch_authority_revoked'
             if key in issues:
                 row.update(eligible=False, reason=issues[key])
+        if selected is not None:
+            for key in selected.difference(managed):
+                issues.setdefault(key, 'target_changed')
         waiting = sum(reason == 'waiting_activity' for reason in issues.values())
         return rows, dict(onboarding=dict(connected=len(joined), waiting=waiting, review=len(issues)-waiting,
                                          targets=joined, managed=managed, issues=issues))
+
+
+DailyOnboarding = CampaignOnboarding  # Existing scheduler integrations.
