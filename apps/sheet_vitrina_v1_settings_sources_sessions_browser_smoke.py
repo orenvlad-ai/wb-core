@@ -28,7 +28,6 @@ from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH,
     DEFAULT_SETTINGS_UI_PATH,
     DEFAULT_SOURCES_SESSIONS_PATH,
-    DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH,
     DEFAULT_WB_BUYER_RECOVERY_START_PATH,
     DEFAULT_WB_BUYER_SESSION_CHECK_PATH,
     DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH,
@@ -116,8 +115,6 @@ class _SettingsServer(AbstractContextManager):
                     "capability_checked_at": PRICE_MEASURED_AT,
                     "price": {"wallet_price": 139, "nonwallet_price": 144,
                               "authenticated_buyer_price": None, "measured_at": PRICE_MEASURED_AT}}
-        if path == DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH:
-            return {"status": "available", "authorization_required": False, "checked_at": now}
         if path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH:
             return {"accepted": True, "run_id": "route-check-1", "status": "queued"}
         if path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_STATUS_PATH:
@@ -194,13 +191,10 @@ def _sources_payload(now: str) -> dict[str, object]:
             "capability": {"status": "not_checked", "valid": False, "checked_at": now},
             "collectors": ["Контрольная цена WB Buyer"],
         },
-        "spp_proxy": {
-            "authorization_required": False,
-            "source_mode": "anonymous_public_card",
-            "latest_refresh_at": now,
-            "latest_refresh_outcome": {"status": "success"},
-            "latest_route_probe": {"status": "available", "checked_at": now},
-            "collectors": ["Витрина: SPP Proxy"],
+        "bots": {
+            key: {"access": "valid", "result": "success", "verified_at": LOGIN_CHECKED_AT,
+                  "last_success": PRICE_MEASURED_AT, "checked_at": now}
+            for key in ("buyer", "seller")
         },
     }
 
@@ -243,84 +237,38 @@ def main() -> None:
             if response is None or response.status != 200:
                 raise AssertionError("settings page did not return HTTP 200")
             page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
-            page.wait_for_function("() => document.querySelector('#sellerSourceBadge')?.innerText === 'Сессия активна'")
+            page.wait_for_function("() => !document.querySelector('#sellerSourceBadge').hidden")
             panel = page.locator('[data-settings-group-panel="sources-sessions"]')
-            if panel.is_hidden() or page.locator('[data-settings-group-button="sources-sessions"]').get_attribute("aria-selected") != "true":
-                raise AssertionError("#sources-sessions must select the centralized group before localStorage")
-            if any(server.calls.get(route, 0) for route in (
-                ("GET", DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH),
-                ("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH),
-                ("POST", DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH),
-            )):
-                raise AssertionError("Opening settings must not start outside checks")
-            if "Обновить статус" not in panel.locator("#sourcesSessionsMessage").inner_text():
-                raise AssertionError("Settings must explain how to refresh cached statuses")
-            if panel.locator("[data-source-card]").count() != 3:
-                raise AssertionError("centralized settings must render three separate source contours")
-            public_card = panel.locator('[data-source-card="public"]')
-            if public_card.locator("[data-source-recover]").count() or "Авторизация и login UI не используются" not in public_card.inner_text():
-                raise AssertionError("public WB Card/SPP Proxy must stay anonymous and recovery-free")
-            if "7/7" not in panel.locator("#sellerSourceHealth").inner_text():
-                raise AssertionError("Seller status must expose exact transit coverage")
-
-            with page.expect_response(
-                lambda response: response.request.method == "POST"
-                and urlparse(response.url).path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH
-            ) as transit_probe, page.expect_response(
-                lambda response: response.request.method == "GET"
-                and urlparse(response.url).path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_STATUS_PATH
-            ) as transit_status:
-                page.evaluate("document.querySelector('[data-source-check=\"seller\"]').click(); document.querySelector('[data-source-check=\"seller\"]').click()")
-            if transit_probe.value.status != 200 or transit_probe.value.json() != {
-                "accepted": True, "run_id": "route-check-1", "status": "queued"
-            }:
-                raise AssertionError("Seller check must receive the exact supply/cost probe response")
-            if transit_status.value.status != 200 or transit_status.value.json().get("run", {}).get("status") != "success":
-                raise AssertionError("Seller check must finish the exact supply/cost route probe")
-            page.wait_for_function("() => document.querySelector('#sellerSourceError')?.textContent === ''")
-            if server.calls.get(("GET", DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH), 0) != 1:
-                raise AssertionError("identical Seller checks must be single-flight")
-            if server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH), 0) != 1:
-                raise AssertionError("Seller check must include one exact supply/cost route probe")
-
+            assert panel.is_visible() and panel.locator("[data-source-card]").count() == 2
+            assert panel.locator(".wb-info:visible").count() == 2
+            assert not panel.locator(".wb-login:visible").count()
+            assert not any("spp-proxy" in path for _, path in server.calls)
+            page.locator("#sellerSourceCard .wb-info").click()
+            assert "7 из 7" in page.locator("#sellerSourceHealth").inner_text()
+            with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_SOURCES_SESSIONS_PATH):
+                page.locator("#sellerDetails [data-status-reload]").click()
+            for path in (DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH, DEFAULT_WB_BUYER_SESSION_CHECK_PATH,
+                         DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH):
+                assert not any(route == path for _, route in server.calls)
             server.seller_health_warning = True
             page.locator('[data-source-check="seller"]').click()
-            page.wait_for_function("() => document.querySelector('#sellerSourceBadge')?.innerText.includes('статус не сохранён')")
-            if "Проверка маршрута supply/cost отложена" not in page.locator("#sellerSourceError").inner_text():
-                raise AssertionError("a successful Seller probe with locked cache must show the deferred transit warning")
-            if server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH), 0) != 1:
-                raise AssertionError("locked cache must not launch another transit collector")
+            page.wait_for_function("() => document.querySelector('#sellerSourceError').textContent.includes('кеш')")
+            assert not server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH))
+            with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH):
+                page.locator('[data-source-check="transit"]').click()
+            assert server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH)) == 1
+            page.keyboard.press("Escape")
+            page.locator("#buyerSourceCard .wb-info").click()
+            with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_WB_BUYER_SESSION_CHECK_PATH):
+                page.locator('[data-source-check="buyer"]').click()
+            page.wait_for_function("() => document.querySelector('#buyerSourceHealth').textContent.includes('139 ₽')")
+            assert "144 ₽ без WB Кошелька" in page.locator("#buyerSourceHealth").inner_text()
+            assert not any("spp-proxy" in path for _, path in server.calls)
+            assert not server.calls.get(("POST", DEFAULT_WB_BUYER_RECOVERY_START_PATH))
+            assert not server.calls.get(("POST", DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH))
 
-            if page.locator('[data-source-check="buyer"]').is_disabled():
-                raise AssertionError("Buyer price check must use the isolated durable Chrome source")
-            if server.calls.get(("GET", DEFAULT_WB_BUYER_SESSION_CHECK_PATH), 0):
-                raise AssertionError("Opening Settings must not launch the Buyer price browser")
-            page.locator('[data-source-check="buyer"]').click()
-            page.wait_for_function("() => document.querySelector('#buyerSourceHealth')?.innerText.includes('139 ₽ с WB Кошельком')")
-            if "144 ₽ без WB Кошелька" not in page.locator("#buyerSourceHealth").inner_text():
-                raise AssertionError("Buyer check must preserve separate payment labels")
-            checked_rows = page.locator("#buyerSourceHealth").inner_text()
-            measured_label = page.evaluate("new Date('2026-09-28T12:35:42Z').toLocaleString('ru-RU')")
-            login_label = page.evaluate("new Date('2026-09-28T12:00:00Z').toLocaleString('ru-RU')")
-            if "Вход подтверждён" not in checked_rows or measured_label not in checked_rows or login_label in checked_rows:
-                raise AssertionError("Buyer price must show its own measurement time, not login proof time")
-            summary_calls = server.calls.get(("GET", DEFAULT_SOURCES_SESSIONS_PATH), 0)
-            with page.expect_response(lambda response: urlparse(response.url).path == DEFAULT_SOURCES_SESSIONS_PATH):
-                page.locator("#reloadSourcesSessionsButton").click()
-            page.wait_for_timeout(100)
-            if server.calls.get(("GET", DEFAULT_SOURCES_SESSIONS_PATH), 0) <= summary_calls:
-                raise AssertionError("Explicit summary reload was not requested")
-            reloaded_rows = page.locator("#buyerSourceHealth").inner_text()
-            if "139 ₽ с WB Кошельком" not in reloaded_rows or "144 ₽ без WB Кошелька" not in reloaded_rows or "Вход подтверждён" not in reloaded_rows or measured_label not in reloaded_rows or login_label in reloaded_rows:
-                raise AssertionError("Summary reload lost buyer prices, time, or auth")
-            page.locator('[data-source-check="public"]').click()
-            page.wait_for_function(
-                "() => document.querySelector('#publicSourceError')?.innerText !== 'Проверяем точный маршрут...'"
-            )
-            if server.calls.get(("POST", DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH), 0) != 1:
-                raise AssertionError("public source check must use the anonymous WB Card route")
-
-            for width in (760, 560):
+            page.locator("#sourceDetails .wb-close").click()
+            for width in (760, 560, 360):
                 page.set_viewport_size({"width": width, "height": 900})
                 page.wait_for_timeout(100)
                 geometry = page.evaluate(

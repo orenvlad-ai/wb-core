@@ -17,6 +17,17 @@ HEAD = "2" * 40
 # Independent expected commands: a package path has no automatic apps/ sibling.
 # Keep these assertions when splitting/renaming a selected production boundary.
 BOUNDARIES = {
+    "operator_ff_overhead_smoke": (
+        "packages/application/operator_ff_overhead.py",
+        "packages/application/operator_ff_overhead_completion_state.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/operator_nomenclature.py",
+        "packages/application/registry_upload_db_backed_runtime.py",
+        "packages/application/sku_catalog.py",
+        "packages/application/wb_finance_weekly.py",
+        "packages/application/dependency_proof.py",
+        "packages/application/registry_upload_http_entrypoint.py",
+    ),
     "cycle_read_sqlite_contention_smoke": (
         "packages/application/sqlite_contention.py",
         "packages/application/warehouse_recovery_policy.py",
@@ -297,6 +308,9 @@ def boundary_checks():
             paths=[path], file_exists=lambda _, p: (root / p).is_file())
         verify_plan(plan)
         assert required <= {tuple(c) for c in plan["commands"]}, (path, required, plan)
+        if path in BOUNDARIES["operator_ff_overhead_smoke"]:
+            assert plan["commands"].count(["python3", "apps/operator_ff_overhead_smoke.py"]) == 1
+            assert {"openpyxl==3.1.5", "pypdf==6.4.1", "reportlab==4.4.5"} <= set(plan["pip"]), path
         # A rename must use the old path from the diff even after it is absent
         # from candidate HEAD. Do not mistake this for coverage of later edits
         # to an arbitrary new name: that PR must update its map or sibling.
@@ -619,11 +633,15 @@ def command_dependency_checks():
         check(component, [component_script])
         assert component["groups"] == [], component
 
-    for path in ("apps/warehouse_recovery_policy_http_smoke.py", "packages/application/warehouse_recovery_policy.py"):
+    # Only the browser checks selected by the warehouse group need Chromium.
+    http = build_plan_from_paths(pull_request=35, base=BASE, head=HEAD,
+        paths=["apps/warehouse_recovery_policy_http_smoke.py"], file_exists=lambda _, p: (select_checks.ROOT / p).is_file())
+    assert "playwright==1.58.0" in http["pip"] and install not in http["commands"], http
+    warehouse = ("apps/warehouse_render_speed_smoke.py", "apps/warehouse_update_lazy_recovery_browser_smoke.py")
+    for path in (*warehouse, "packages/application/warehouse_recovery_policy.py"):
         plan = build_plan_from_paths(pull_request=35, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: (select_checks.ROOT / p).is_file())
-        assert "playwright==1.58.0" in plan["pip"], plan
-        assert install not in plan["commands"], plan
+        check(plan, warehouse if path not in warehouse else [path])
 
     combined = build_plan_from_paths(pull_request=32, base=BASE, head=HEAD,
         paths=[future_script, *scripts, "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"],

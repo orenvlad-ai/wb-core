@@ -1003,7 +1003,8 @@ class SourceAndAdmissionTests(unittest.TestCase):
             proof=validate_collection(source_summary,require_full_scope=True)
             self.assertTrue(proof.warnings)
             self.assertEqual(spp.call_count,1)  # yesterday current-only rollover never fetches.
-            self.assertEqual(len(source_summary['slots']),30)
+            self.assertEqual(len(source_summary['slots']),28)
+            self.assertNotIn('spp_proxy', {r['source_key'] for r in source_summary['slots']})
             self.assertNotIn('private provider',str(proof))
             stock_slot=next(slot for slot in source_summary['slots'] if slot['source_key']=='stocks' and slot['temporal_slot']=='yesterday_closed')
             self.assertFalse(stock_slot['accepted']);self.assertTrue(stock_slot['payload_present'])

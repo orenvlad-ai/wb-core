@@ -175,6 +175,31 @@ def main() -> None:
         assert published["status"] == "success", published
         ready = runtime.load_sheet_vitrina_ready_snapshot(as_of_date=AS_OF_DATE)
         rows = _data_rows(ready)
+        from packages.application.wb_bot_status import published_proof
+        from packages.application.sheet_vitrina_v1_authenticated_buyer import published_buyer_rows
+        published = published_buyer_rows(ready, REQUESTED_NM_IDS)
+        assert published[REQUESTED_NM_IDS[0]]["buyer_wallet_price_rub"] == 139, published
+        assert published[REQUESTED_NM_IDS[0]]["effective_nonwallet_discount"] == 0.2, published
+        from packages.application.sku_management import SkuManagementBlock
+        from packages.application.wb_prices_management import WbPricesManagementBlock
+        inputs = dict(runtime=runtime, runtime_dir=runtime.runtime_dir, now_factory=entrypoint.now_factory)
+        prices = WbPricesManagementBlock(**inputs, source=object())
+        skus = SkuManagementBlock(**inputs, prices_block=prices, ads_block=None)
+        def check_readers(reference):
+            expected = published_buyer_rows(reference, REQUESTED_NM_IDS)
+            actual = prices._load_read_side_enrichment(REQUESTED_NM_IDS)
+            assert skus._published_buyer(REQUESTED_NM_IDS) == expected
+            for nm, values in expected.items():
+                for column, key in (("walletPrice", "buyer_wallet_price_rub"),
+                                    ("effectiveDiscount", "effective_nonwallet_discount"),
+                                    ("walletMeasuredAt", "buyer_wallet_price_rub__observed_at"),
+                                    ("discountMeasuredAt", "effective_nonwallet_discount__observed_at")):
+                    assert actual[nm].get(column) == values.get(key, "" if column.endswith("At") else None)
+        check_readers(ready)
+        proof = published_proof(ready, dict(expected_nm_ids=REQUESTED_NM_IDS, eligible_roster_known=True,
+                                profile_reference="fixture-profile", business_date=CURRENT_DATE),
+                                day=CURRENT_DATE, version=ready.snapshot_id)
+        assert set(proof["wallet"]) == set(proof["discount"]) == set(map(str, REQUESTED_NM_IDS)), proof
         sku = REQUESTED_NM_IDS[0]
         assert _today_value(rows[f"SKU:{sku}|buyer_wallet_price_rub"]) == 139.0
         assert _today_value(rows[f"SKU:{sku}|buyer_nonwallet_price_rub"]) == 144.0
@@ -208,6 +233,7 @@ def main() -> None:
         assert reset["semantic_status"] == "error", reset
         final_ready = runtime.load_sheet_vitrina_ready_snapshot(as_of_date=AS_OF_DATE)
         final_rows = _data_rows(final_ready)
+        check_readers(final_ready)
         for nm_id in REQUESTED_NM_IDS:
             for metric_key in (
                 "buyer_wallet_price_rub",

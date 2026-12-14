@@ -256,6 +256,39 @@ class StageSmoke(unittest.TestCase):
         self.assertEqual(self.run_stage(), second)  # Terminal slot does not reopen.
         self.clock.advance(3 * 3600)
         self.assertEqual(self.run_stage()['status'], 'complete')
+    def test_uncertain_recheck_then_success_does_not_pause(self):
+        def read(ids, **kwargs):
+            if self.calls:
+                return self.read(ids)
+            self.calls.append(ids)
+            return [dict(nm_id=nm, measured_at=self.clock.now().isoformat(), reason="buyer_session_probe_failed")
+                    for nm in ids]
+        result = self.run_stage(buyer_read=read)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["session_probe_failures"], 1)
+        self.assertTrue(result["session_checked_at"])
+        self.assertFalse(result["operator_attention"]["required"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_login_stays_paused_until_completed_new_run_same_profile(self):
+        def phone(ids, **kwargs):
+            self.calls.append(ids)
+            return [dict(nm_id=nm, measured_at=self.clock.now().isoformat(), reason="buyer_human_login_required")
+                    for nm in ids]
+        first = self.run_stage(buyer_read=phone)
+        self.assertEqual(first["operator_attention"]["reason"], "login_required")
+        self.assertEqual(len(self.calls), 1)
+        self.clock.advance(10800)
+        with patch("apps.wb_buyer_chrome_price.read_cycle_context", return_value=dict(
+                profile_reference="profile", auth_run_reference="auth2", confirmed_run="")):
+            self.assertTrue(self.run_stage(auth_run_reference=None)["operator_attention"]["required"])
+        self.assertEqual(len(self.calls), 1)
+        self.clock.advance(10800)
+        with patch("apps.wb_buyer_chrome_price.read_cycle_context", return_value=dict(
+                profile_reference="profile", auth_run_reference="auth2", confirmed_run="auth2")):
+            self.assertEqual(self.run_stage(auth_run_reference=None)["status"], "complete")
+        self.assertEqual(len(self.calls), 2)
+
     def test_session_limited_recheck_preserves_queue(self):
         def expired(ids, **kwargs):
             self.calls.append(ids)

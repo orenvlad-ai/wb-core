@@ -447,7 +447,7 @@ class LocalDeriveTests(unittest.TestCase):
                 ensure_closed_day_snapshot=lambda **_: None)
             block = SheetVitrinaV1LivePlanBlock(runtime, now_factory=lambda: now,
                 current_web_source_sync=sync, closed_day_web_source_sync=sync,
-                spp_proxy_block=CountingBlock("spp_proxy"), **counters)
+                **counters)
             phase = ["collect"]
             connect = sqlite3.connect
             local_writes = []

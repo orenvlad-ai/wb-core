@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import sys
@@ -14,7 +15,6 @@ if str(ROOT) not in sys.path:
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_SETTINGS_UI_PATH,
     DEFAULT_SOURCES_SESSIONS_PATH,
-    DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH,
     DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH,
     _render_sheet_vitrina_settings_ui,
 )
@@ -30,11 +30,11 @@ def main() -> None:
         'data-settings-group-panel="sources-sessions"',
         'data-source-card="seller"',
         'data-source-card="buyer"',
-        'data-source-card="public"',
-        "Seller Portal",
-        "WB Buyer",
-        "WB Card / SPP Proxy",
-        "Авторизация и login UI не используются",
+        'data-source-check="access"',
+        'data-source-check="transit"',
+        'id="buyerStop"',
+        'id="sellerStop"',
+        "Продавец", "Покупатель",
         "Проверка",
         "Автовход",
         "Человек",
@@ -42,23 +42,15 @@ def main() -> None:
         "Готово",
         "sourceCheckPromises",
         'String(window.location.hash || "").replace(/^#/, "")',
-        "refreshStale: true",
-        "Math.max(Number(ttlSeconds || 180), 60)",
+        "data-status-reload",
         "window.setTimeout(poll, 2000)",
         DEFAULT_SOURCES_SESSIONS_PATH,
-        DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH,
         DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH,
     )
     missing = [item for item in required if item not in html]
     if missing:
         raise AssertionError(f"centralized sources/session UI contract is incomplete: {missing}")
-    public_match = re.search(
-        r'<article[^>]+data-source-card="public"[\s\S]*?</article>',
-        html,
-    )
-    public_card = public_match.group(0) if public_match else ""
-    if not public_card or "data-source-recover" in public_card or "Launcher" in public_card:
-        raise AssertionError("public WB Card/SPP Proxy must not expose login or recovery UI")
+    assert 'data-source-card="public"' not in html and "spp-proxy/check" not in html
     for source in ("seller", "buyer"):
         if f'data-source-check="{source}"' not in html or f'data-source-recover="{source}"' not in html:
             raise AssertionError(f"{source} must expose centralized exact check and recovery actions")
@@ -80,7 +72,11 @@ def _check_cached_status_composition() -> None:
     class Supplies:
         def get_transit_cost_enrichment_status(self, _params):
             return {
+                "run": {"last_error": "private_fixture_value"},
                 "coverage": {
+                    "last_error": "private_fixture_value",
+                    "active_run": {"details": "private_fixture_value"},
+                    "last_error_status": "response_missing",
                     "auth_status": "valid",
                     "route_status": "available",
                     "collector_status": "healthy",
@@ -108,11 +104,13 @@ def _check_cached_status_composition() -> None:
         seller_launcher_download_path="/seller.zip",
         buyer_launcher_download_path="/buyer.zip",
     )
+    assert "private_fixture_value" not in json.dumps(payload)
+    assert payload["seller_portal"]["transit_cost"]["coverage"]["last_error_status"] == "response_missing"
     if seller_probes != [False] or buyer_probes != [False]:
         raise AssertionError("initial centralized read must use cached statuses without live probes")
     if (
         payload.get("refresh_ttl_seconds") != 180
-        or payload.get("spp_proxy", {}).get("authorization_required") is not False
+        or "spp_proxy" in payload or not payload["bots"]["buyer"]
         or payload.get("wb_buyer", {}).get("capability", {}).get("source_key") != "wb_buyer_spp_capability"
         or payload.get("seller_portal", {}).get("transit_cost", {}).get("coverage", {}).get("confirmed") != 3
     ):

@@ -511,7 +511,6 @@ DEFAULT_PROXY_V4_PARAMETERS_PATH = "/v1/sheet-vitrina-v1/settings/calculation-pa
 DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH = f"{DEFAULT_PROXY_V4_PARAMETERS_PATH}/preview"
 DEFAULT_AUTO_UPDATES_PATH = "/v1/sheet-vitrina-v1/settings/auto-updates"
 DEFAULT_SOURCES_SESSIONS_PATH = "/v1/sheet-vitrina-v1/settings/sources-sessions"
-DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH = f"{DEFAULT_SOURCES_SESSIONS_PATH}/spp-proxy/check"
 DEFAULT_AUTO_UPDATES_MONITORING_PATH = "/v1/sheet-vitrina-v1/auto-updates/status"
 DEFAULT_RUNTIME_DIR = ROOT / ".runtime" / "registry_upload"
 OPERATOR_UI_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "sheet_vitrina_v1_operator.html"
@@ -987,20 +986,6 @@ def _build_handler(
                 _write_json_response(self, HTTPStatus.OK, payload)
                 return
 
-            if parsed.path == DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH:
-                if not _ensure_operator_role(self, parsed.path):
-                    return
-                try:
-                    payload = entrypoint.handle_spp_proxy_source_check_request()
-                except Exception as exc:  # pragma: no cover - bounded fallback
-                    _write_json_response(
-                        self,
-                        HTTPStatus.INTERNAL_SERVER_ERROR,
-                        {"error": f"SPP Proxy source check failed: {exc}"},
-                    )
-                    return
-                _write_json_response(self, HTTPStatus.OK, payload)
-                return
             if parsed.path in {
                 DEFAULT_SHEET_FEEDBACKS_AUTOANSWERS_APPROVE_PATH,
                 DEFAULT_SHEET_FEEDBACKS_AUTOANSWERS_GENERATE_PATH,
@@ -3911,6 +3896,7 @@ def _build_handler(
                     payload = entrypoint.handle_sources_sessions_status_request(
                         seller_launcher_download_path=DEFAULT_SELLER_PORTAL_RECOVERY_LAUNCHER_PATH,
                         buyer_launcher_download_path=DEFAULT_WB_BUYER_RECOVERY_LAUNCHER_PATH,
+                        alerts_only=urllib_parse.parse_qs(parsed.query).get("scope") == ["alerts"],
                     )
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
@@ -4254,7 +4240,12 @@ def _build_handler(
 
             if parsed.path == DEFAULT_WB_BUYER_SESSION_CHECK_PATH:
                 try:
-                    payload = entrypoint.handle_wb_buyer_session_check_request()
+                    if urllib_parse.parse_qs(parsed.query).get("scope") == ["access"]:
+                        if not _ensure_operator_role(self, parsed.path):
+                            return
+                        payload = entrypoint.handle_wb_buyer_access_check_request()
+                    else:
+                        payload = entrypoint.handle_wb_buyer_session_check_request()
                 except Exception:
                     _write_json_response(
                         self,
@@ -11504,7 +11495,6 @@ def _required_section_for_path(path: str) -> str:
         or normalized == DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH
         or normalized == DEFAULT_AUTO_UPDATES_PATH
         or normalized == DEFAULT_SOURCES_SESSIONS_PATH
-        or normalized == DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH
         or normalized == DEFAULT_SHEET_WEB_VITRINA_AUTO_SCHEDULES_PATH
         or normalized == DEFAULT_SHEET_WEB_VITRINA_AUTO_SCHEDULES_RUN_NOW_PATH
     ):
@@ -12215,7 +12205,6 @@ def _render_sheet_vitrina_settings_ui(*, embedded: bool = False, can_manage_user
         "ff_pool_path": DEFAULT_FF_POOL_PATH,
         "ff_pool_facilities_path": DEFAULT_FF_POOL_FACILITIES_PATH,
         "ff_pool_fbs_orders_path": DEFAULT_FF_POOL_FBS_ORDERS_PATH,
-        "spp_proxy_source_check_path": DEFAULT_SPP_PROXY_SOURCE_CHECK_PATH,
         "seller_session_check_path": DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH,
         "seller_recovery_status_path": DEFAULT_SELLER_PORTAL_RECOVERY_STATUS_PATH,
         "seller_recovery_start_path": DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH,
@@ -12524,6 +12513,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
         "performance_path": DEFAULT_SHEET_WEB_VITRINA_PERFORMANCE_PATH,
         "operator_path": operator_path,
         "fbo_notifications_path": DEFAULT_FBO_NOTIFICATIONS_PATH,
+        "wb_bot_notifications_path": DEFAULT_SOURCES_SESSIONS_PATH + "?scope=alerts" if WEB_AUTH_SECTION_SETTINGS in normalized_sections else "",
         "supplier_view_path": "/sheet-vitrina-v1/supply-view" if os.environ.get("SUPPLIER_VIEW_ENABLED") == "1" else "",
         "auto_updates_path": DEFAULT_AUTO_UPDATES_MONITORING_PATH,
         "warehouses_path": DEFAULT_WAREHOUSES_PATH,

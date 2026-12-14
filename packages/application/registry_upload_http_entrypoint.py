@@ -72,7 +72,6 @@ from packages.application.wb_prices_management import WbPricesManagementBlock, W
 from packages.application.wb_spp_tester import WbSppTesterBlock
 from packages.application.wb_buyer_session import WbBuyerChromeAuthController, WbBuyerSessionBlock, WbBuyerSessionRecoveryController
 from packages.adapters.wb_buyer_chrome_price import WbBuyerChromePriceAdapter
-from packages.contracts.spp_proxy_block import SppProxyRequest
 from packages.application.wb_buyer_support import BuyerSupportRepository
 from packages.application.wb_buyer_support_pilot import BuyerSupportPilotService
 from packages.application.wb_autoanswers_runtime import (
@@ -191,7 +190,6 @@ from packages.application.sheet_vitrina_v1_own_product_capital import (
 )
 from packages.application.sheet_vitrina_v1_sku_actions import (
     ADVERTISING_BID_CHANGE_RUB_METRIC_KEY,
-    BUYER_PRICE_RUB_METRIC_KEY,
     SELLER_PRICE_CHANGE_RUB_METRIC_KEY,
     extend_metrics_with_sku_action_metrics,
 )
@@ -512,10 +510,6 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
         "label_ru": "СПП",
         "description_ru": "Скидка постоянного покупателя на выбранную дату.",
     },
-    "spp_proxy": {
-        "label_ru": "СПП без авторизации",
-        "description_ru": "Прокси-оценка public-card SPP по цене продавца и анонимной цене покупателя WB.",
-    },
     AUTHENTICATED_BUYER_SOURCE_KEY: {
         "label_ru": "Цены авторизованного покупателя",
         "description_ru": "Цены текущего авторизованного профиля. СПП с авторизацией рассчитана относительно цены продавца после скидки и цены покупателя без WB Кошелька; это не отдельный компонент скидки WB.",
@@ -604,11 +598,6 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
     "spp": (
         "avg_spp",
         "spp",
-    ),
-    "spp_proxy": (
-        "avg_spp_proxy",
-        "spp_proxy",
-        BUYER_PRICE_RUB_METRIC_KEY,
     ),
     AUTHENTICATED_BUYER_SOURCE_KEY: AUTHENTICATED_BUYER_METRIC_KEYS,
     "sku_action_events": (
@@ -2402,6 +2391,22 @@ class RegistryUploadHttpEntrypoint:
         scope = self._spp_operator_scope(actor=actor, operator_actor=operator_actor)
         return self.spp_tester_block.history(params or {}, operator_scope=scope)
 
+    def handle_wb_buyer_access_check_request(self) -> dict[str, Any]:
+        if not isinstance(self.buyer_session_recovery, WbBuyerChromeAuthController):
+            return self.buyer_price_block.check_session()
+        from apps.wb_buyer_chrome_price import read_access
+        raw = read_access(runtime_dir=self.runtime.runtime_dir)
+        valid = raw.get("authenticated_session_proof") is True and raw.get("status") == "access_confirmed"
+        data = {"session_status": "authenticated_surface" if valid else "probe_error",
+                "reason": raw.get("reason", ""), "probe_attempts": raw.get("probe_attempts", 1)}
+        if data["reason"] not in {"heavy_producer_running", "buyer_session_automation_busy"}:
+            checked = self.activated_at_factory()
+            self.runtime.save_source_health_status("wb_buyer_access", payload=data, checked_at=checked)
+            from packages.application.wb_bot_status import save_access, manual_evidence
+            if save_access(self.runtime, "buyer", *manual_evidence("buyer", {"access": {**data, "checked_at": checked}})) is False:
+                data["health_persistence_warning"] = "Проверка завершена. Историю проверки сохранить не удалось."
+        return data
+
     def handle_wb_buyer_session_check_request(self) -> dict[str, Any]:
         payload = self.buyer_price_block.check_spp_capability()
         # Completion time is comparable with recovery.finished_at, including
@@ -2435,6 +2440,10 @@ class RegistryUploadHttpEntrypoint:
             },
             checked_at=checked_at,
         )
+        from packages.application.wb_bot_status import save_access, manual_evidence
+        if cached.get("reason") not in {"cycle_managed", "heavy_producer_running", "buyer_session_automation_busy"}:
+            if save_access(self.runtime, "buyer", *manual_evidence("buyer", {"capability": cached})) is False:
+                payload = {**payload, "health_persistence_warning": "Проверка завершена. Историю проверки сохранить не удалось."}
         return {**payload, "capability_checked_at": str(cached.get("checked_at") or checked_at)}
 
     def handle_wb_buyer_session_recovery_status_request(
@@ -3547,6 +3556,8 @@ class RegistryUploadHttpEntrypoint:
                 or not row or row[0] != versions['refreshed_at'] or not publication
                 or publication['state'] != 'complete' or publication['after_digest'] != digest(expected.plan_json)):
             raise CycleStageFailure('cycle_ready_receipt_changed')
+        from packages.application.wb_bot_status import confirm_publication
+        confirm_publication(plan)
 
     def _cycle_owned_worker_identity(self, receipt):
         """Live cycle authority, shared by history and the derived-only tail."""
@@ -4259,6 +4270,7 @@ class RegistryUploadHttpEntrypoint:
         except (TypeError, ValueError):
             checked_at = self.activated_at_factory()
         health_payload = {
+                "probe_evidence": str((payload.get("current_storage_probe") or {}).get("reason") or ""),
                 "session_status": str(payload.get("status") or payload.get("session_status") or "unknown"),
                 "session_status_label": str(payload.get("status_label") or payload.get("session_status_label") or ""),
                 "organization_confirmed": bool(payload.get("organization_confirmed")),
@@ -4292,6 +4304,9 @@ class RegistryUploadHttpEntrypoint:
                 **payload, "health_persistence_status": "unconfirmed",
                 "health_persistence_warning": "Проверка входа завершена, но сохранение статуса источника не подтверждено.",
             }
+        from packages.application.wb_bot_status import save_access, manual_evidence
+        if save_access(self.runtime, "seller", *manual_evidence("seller", {**health_payload, "checked_at": checked_at})) is False:
+            payload = {**payload, "health_persistence_warning": "Проверка завершена. Историю проверки сохранить не удалось."}
         return {**payload, "health_persistence_status": "saved"}
 
     def handle_sources_sessions_status_request(
@@ -4299,6 +4314,7 @@ class RegistryUploadHttpEntrypoint:
         *,
         seller_launcher_download_path: str,
         buyer_launcher_download_path: str,
+        alerts_only: bool = False,
     ) -> dict[str, Any]:
         """Return cached server-side source/session truth without live probes."""
 
@@ -4365,7 +4381,6 @@ class RegistryUploadHttpEntrypoint:
             launcher_download_path=buyer_launcher_download_path,
             with_probe=False,
         )
-        public_probe = self.runtime.load_source_health_status("spp_proxy") or {}
         buyer_capability = self.runtime.load_source_health_status(
             "wb_buyer_spp_capability"
         ) or {}
@@ -4426,24 +4441,23 @@ class RegistryUploadHttpEntrypoint:
                 # A price failure or missing delivery/variant context never
                 # revokes the independent saved login proof.
                 buyer_capability = {**buyer_capability, "valid": False, "session_valid": False, "account_confirmed": False}
-        latest_outcome: dict[str, Any] = {}
-        refreshed_at = ""
-        try:
-            refresh_status = self.runtime.load_sheet_vitrina_refresh_status()
-            refreshed_at = str(refresh_status.refreshed_at or "")
-            latest_outcome = next(
-                (
-                    dict(item)
-                    for item in refresh_status.source_outcomes
-                    if str(item.get("source_key") or "") == "spp_proxy"
-                ),
-                {},
-            )
-        except (ValueError, sqlite3.Error):
-            pass
+        from packages.application.wb_bot_status import project, recent, schedule_state
+        access = self.runtime.load_source_health_status("wb_buyer_access") or {}
+        history = recent(self.runtime)
+        now = self.activated_at_factory()
+        bots = project(history, seller=seller, buyer={**buyer, "capability": buyer_capability, "access": access},
+                       now=now, schedule=schedule_state(self.runtime, history, now))
+        if alerts_only:
+            return {"notifications": bots["alerts"]}
         transit = self.wb_supplies_block.get_transit_cost_enrichment_status({})
+        # The settings panel needs counters and classified statuses only. Run
+        # records and collector exceptions can contain private upstream data.
+        coverage = (transit or {}).get("coverage") or {}
+        fields = ("auth_status", "route_status", "collector_status", "freshness_status", "overall_status",
+                  "eligible", "confirmed", "pending", "last_success_at", "last_attempt_at", "last_error_status")
         return {
             "contract_name": "sheet_vitrina_v1_sources_sessions_v1",
+            "bots": bots,
             "generated_at": self.activated_at_factory(),
             "refresh_ttl_seconds": 180,
             "seller_portal": {
@@ -4453,69 +4467,14 @@ class RegistryUploadHttpEntrypoint:
                     "Поставки WB: транзитная стоимость",
                     "Отзывы: Seller Portal",
                 ],
-                "transit_cost": transit,
+                "transit_cost": {"coverage": {k: coverage[k] for k in fields if k in coverage}},
             },
             "wb_buyer": {
                 "authorization": buyer,
                 "capability": buyer_capability,
                 "collectors": ["Контрольная цена WB Buyer"],
             },
-            "spp_proxy": {
-                "authorization_required": False,
-                "source_label": "WB Card/SPP Proxy",
-                "source_mode": "anonymous_public_card",
-                "latest_refresh_at": refreshed_at,
-                "latest_refresh_outcome": latest_outcome,
-                "latest_route_probe": public_probe,
-                "collectors": ["Витрина: SPP Proxy"],
-            },
         }
-
-    def handle_spp_proxy_source_check_request(self) -> dict[str, Any]:
-        from packages.application import sku_catalog
-        if sku_catalog.unified_readers():
-            enabled_nm_ids = [r["nm_id"] for r in sku_catalog.load_sku_rows(self.runtime, "full")]
-        else:
-            enabled_nm_ids = sorted(
-                int(item.nm_id)
-                for item in self.runtime.load_current_state().config_v2
-                if item.enabled and int(item.nm_id) > 0
-            )
-        checked_at = self.activated_at_factory()
-        if not enabled_nm_ids:
-            result = {
-                "status": "unavailable",
-                "status_tone": "warning",
-                "reason": "no_active_sku_for_public_route_probe",
-                "authorization_required": False,
-            }
-        else:
-            nm_id = enabled_nm_ids[0]
-            payload = self.sku_management_block.buyer_price_source.fetch(
-                SppProxyRequest(
-                    snapshot_type="current",
-                    snapshot_date=current_business_date_iso(self.now_factory()),
-                    nm_ids=[nm_id],
-                    price_seller_discounted_by_nm_id={nm_id: 1_000_000},
-                )
-            )
-            diagnostics = dict(payload.get("diagnostics") or {})
-            covered_count = int(diagnostics.get("covered_count") or 0)
-            result = {
-                "status": "available" if covered_count > 0 else "unavailable",
-                "status_tone": "success" if covered_count > 0 else "warning",
-                "reason": "public_card_price_received" if covered_count > 0 else "public_card_price_missing",
-                "authorization_required": False,
-                "nm_id": nm_id,
-                "requested_count": int(diagnostics.get("requested_count") or 1),
-                "covered_count": covered_count,
-                "missing_count": int(diagnostics.get("missing_count") or 0),
-            }
-        return self.runtime.save_source_health_status(
-            "spp_proxy",
-            payload=result,
-            checked_at=checked_at,
-        )
 
     def start_seller_portal_session_check_job(
         self,
@@ -10792,10 +10751,15 @@ def _seller_portal_session_check_status(
         normalized = str(current_probe.get("status") or "").strip()
         if normalized == "seller_portal_session_missing":
             return "session_missing"
-        if normalized == "seller_portal_session_invalid":
+        if normalized == "seller_portal_session_invalid" and current_probe.get("reason") in {
+            "login_redirect", "login_page", "security_challenge", "two_factor_required",
+        }:
             return "session_invalid"
         return "session_probe_error"
     if not organization_confirmed:
+        context = current_probe.get("supplier_context") or {}
+        if not any(context.get(key) for key in ("current_supplier_id", "analytics_supplier_id", "unique_supplier_ids")):
+            return "session_probe_error"
         return "session_valid_wrong_org"
     return "session_valid_canonical"
 
@@ -16367,7 +16331,7 @@ def _collect_activity_source_keys(
     upload_records: Mapping[str, Mapping[str, Any]],
     update_records: Mapping[str, Mapping[str, Any]],
 ) -> list[str]:
-    seen = set(WEB_VITRINA_SOURCE_METRIC_KEYS) | set(upload_records) | set(update_records)
+    seen = (set(WEB_VITRINA_SOURCE_METRIC_KEYS) | set(upload_records) | set(update_records)) - {"spp_proxy"}
     ordered = [source_key for source_key in SOURCE_DIAGNOSTIC_SPECS if source_key in seen]
     extras = sorted(source_key for source_key in seen if source_key not in SOURCE_DIAGNOSTIC_SPECS)
     return ordered + extras

@@ -197,7 +197,7 @@ def _product_target(pipe: auth.ChromePipe, nm_id: int) -> str:
     return ""
 
 
-def _read_in_runner(nm_id: int) -> dict[str, Any]:
+def _read_in_runner(nm_id: int, *, access_only: bool = False) -> dict[str, Any]:
     if os.geteuid() == 0 or not 0 < nm_id < 1_000_000_000_000:
         return _unknown(nm_id, "invalid_nm_id")
     result = _unknown(nm_id)
@@ -218,20 +218,25 @@ def _read_in_runner(nm_id: int) -> dict[str, Any]:
         openbox = auth._spawn(["openbox", "--sm-disable"], "price-openbox.log", env=env)
         chrome, pipe = auth._launch_chrome(runtime.CHROME, env, run_id="buyer-price", generation=1, diagnostic=False)
         deadline = time.monotonic() + 35
+        surface = "unknown"
         while time.monotonic() < deadline:
-            if pipe.visible_surface() == "account":
+            surface = pipe.visible_surface()
+            if surface in {"phone", "sms", "challenge"}:
+                return _session_failure(nm_id, surface)
+            if surface == "account":
                 result.update(session_status="authenticated_surface", authenticated_session_proof=True, session_checked_at=datetime.now(timezone.utc).isoformat())
                 break
             time.sleep(1)
         else:
-            result.update(session_status="login_redirect", reason="buyer_login_required")
-            return result
+            return _session_failure(nm_id, surface)
         targets = pipe.call("Target.getTargets").get("targetInfos") or []
         account = next((target for target in targets[:30] if target.get("type") == "page" and
                         urlparse(str(target.get("url") or "")).hostname == "www.wildberries.ru" and
                         urlparse(str(target.get("url") or "")).path.startswith("/lk")), None)
         if not account:
-            return result
+            return _session_failure(nm_id, "unknown")
+        if access_only:
+            return dict(result, status="access_confirmed", reason="", card_attempted=False)
         session = str(pipe.call("Target.attachToTarget", {"targetId": account["targetId"], "flatten": True}).get("sessionId") or "")
         if not session:
             return result
@@ -289,8 +294,10 @@ def _session_failure(nm_id: int, surface: str) -> dict[str, Any]:
     # Only the existing visible DOM classifier establishes a human challenge.
     # An unknown/loading surface permits a bounded recheck; it is not OTP proof.
     reason = {'sms': 'buyer_two_factor_required', 'challenge': 'buyer_security_challenge',
-              'phone': 'buyer_human_login_required'}.get(surface, 'buyer_login_required')
-    return dict(_unknown(nm_id, reason), session_status='login_redirect',
+              'phone': 'buyer_human_login_required'}.get(surface, 'buyer_session_probe_failed')
+    explicit = surface in {'sms', 'phone', 'challenge'}
+    return dict(_unknown(nm_id, reason), status='price_unavailable' if explicit else 'probe_error',
+                session_status='login_redirect' if explicit else 'probe_error',
                 session_surface=surface, card_attempted=False)
 
 
@@ -402,7 +409,7 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None, budget_se
                         urlparse(str(target.get("url") or "")).hostname == "www.wildberries.ru" and
                         urlparse(str(target.get("url") or "")).path.startswith("/lk")), None)
         if not account:
-            return emit([_unknown(nm_id, "buyer_login_required") for nm_id in nm_ids])
+            return emit([_session_failure(nm_id, "unknown") for nm_id in nm_ids])
         account_target_id = str(account.get("targetId") or "")
         results: list[dict[str, Any]] = []
         consecutive_failures = 0
@@ -426,7 +433,7 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None, budget_se
             if on_result is not None:
                 on_result(row)
             consecutive_failures = 0 if row.get("status") == "observed" else consecutive_failures + 1
-            if row.get("session_status") == "login_redirect" or row.get("status") in {"login_redirect", "security_challenge"}:
+            if row.get("session_status") == "login_redirect" or row.get("reason") == "buyer_session_probe_failed":
                 rest = [_session_failure(item, str(row.get('session_surface') or 'unknown')) for item in nm_ids[position + 1:]]
                 results.extend(rest)
                 if on_result is not None:
@@ -535,7 +542,10 @@ def read_cycle_context(*, runtime_dir: Path, budget_seconds: float) -> dict[str,
     try:
         output, code = run_inherited_reader(runtime_dir, command, budget_seconds=budget_seconds)
         value = json.loads(output) if code == 0 else empty
-        return {key: str(value.get(key) or '')[:100] for key in empty}
+        refs = {key: str(value.get(key) or '')[:100] for key in empty}
+        if value.get("confirmed_run") == refs["auth_run_reference"] and refs["auth_run_reference"]:
+            refs["confirmed_run"] = refs["auth_run_reference"]
+        return refs
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return empty
 
@@ -603,7 +613,7 @@ def _read_cycle_in_runner(nm_ids: list[int], *, budget_seconds: float) -> None:
         with auth._shared_start_lock():
             current_auth = auth.raw_status()
             if current_auth.get('status') == 'awaiting_human':
-                emit_unavailable('buyer_human_login_required')
+                emit_unavailable('buyer_recovery_in_progress')
                 return
             if current_auth.get('running') or legacy.read_recovery_status(legacy.load_recovery_config_from_env(), with_probe=False).get('running'):
                 emit_unavailable('buyer_session_automation_busy')
@@ -672,7 +682,23 @@ def read_price(nm_id: int, *, runtime_dir: Path | None = None) -> dict[str, Any]
         return _unknown(nm_id, "authenticated_price_probe_failed")
 
 
-def _read_price(nm_id: int, *, runtime_dir: Path) -> dict[str, Any]:
+def read_access(*, runtime_dir: Path) -> dict[str, Any]:
+    """Human-initiated account check. Same admission, no product navigation or batch."""
+    root = _collection_runtime(runtime_dir)
+    try:
+        with heavy_admitted(root, operation="buyer-authenticated-collect"):
+            for attempt in range(2):
+                result = _read_price(1, runtime_dir=root, access_only=True)
+                if result.get("reason") != "buyer_session_probe_failed" or attempt:
+                    return dict(result, probe_attempts=1 + attempt)
+                time.sleep(1)
+    except HeavyAdmissionBusy:
+        return _unknown(1, "heavy_producer_running")
+    except (OSError, RuntimeError, ValueError):
+        return _unknown(1, "buyer_session_probe_failed")
+
+
+def _read_price(nm_id: int, *, runtime_dir: Path, access_only: bool = False) -> dict[str, Any]:
     """Synchronous, single-flight call from the existing application contract."""
     if os.geteuid() != 0:
         return _unknown(nm_id, "authenticated_price_probe_failed")
@@ -687,7 +713,7 @@ def _read_price(nm_id: int, *, runtime_dir: Path) -> dict[str, Any]:
             runtime.ensure_runtime()
             user = pwd.getpwnam(runtime.USER)
             command = ["setpriv", "--reuid", str(user.pw_uid), "--regid", str(user.pw_gid), "--clear-groups",
-                       sys.executable, str(Path(__file__).resolve()), "read", "--nm-id", str(nm_id)]
+                       sys.executable, str(Path(__file__).resolve()), "access" if access_only else "read", "--nm-id", str(nm_id)]
             fds = _reader_fds(guard_fd, runtime_dir)
             command.extend(["--runtime-dir", str(runtime_dir.resolve()), "--heavy-fd", str(fds[1]),
                             "--maintenance-fd", str(fds[2])])
@@ -823,7 +849,7 @@ def current_context_references() -> dict[str, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("read", "read-batch", "cycle-read", "cycle-context"))
+    parser.add_argument("command", choices=("read", "access", "read-batch", "cycle-read", "cycle-context"))
     parser.add_argument("--nm-id", type=int)
     parser.add_argument("--nm-ids", default="")
     parser.add_argument("--budget-seconds", type=float, default=300)
@@ -836,13 +862,17 @@ def main() -> None:
     # prove its parent's EX heavy and SH maintenance locks; raw CLI is closed.
     _runner_lock_proof(arguments.heavy_fd, arguments.maintenance_fd, arguments.runtime_dir)
     if arguments.command == 'cycle-context':
-        print(json.dumps(current_context_references()))
+        refs = current_context_references()
+        status = auth.raw_status()
+        if status.get("status") == "completed" and status.get("login_confirmed") is True:
+            refs["confirmed_run"] = status.get("run_id")
+        print(json.dumps(refs))
         return
-    if arguments.command == "read":
+    if arguments.command in {"read", "access"}:
         if arguments.nm_id is None:
             parser.error("--nm-id is required for read")
         try:
-            result: Any = _read_in_runner(arguments.nm_id)
+            result: Any = _read_in_runner(arguments.nm_id, access_only=arguments.command == "access")
         except Exception:
             result = _unknown(arguments.nm_id, "authenticated_price_probe_failed")
     else:

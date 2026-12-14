@@ -1,6 +1,8 @@
 """Dormant same-daemon sequential cycle; receipts are evidence, never a replay queue."""
 from __future__ import annotations
 
+from packages.application import wb_bot_status as bot_status
+
 from packages import procedure_journal as journal_log
 
 from contextlib import closing, nullcontext
@@ -231,6 +233,9 @@ def cycle_summary(receipt):
     quality = ('degraded' if ready.get('status') == 'degraded' else
         'complete' if ready.get('status') == 'complete' else 'unknown')
     return {'schema_version': 1, 'cycle_id': receipt['cycle_id'],
+        **({'wb_bots': receipt['wb_bots']} if receipt.get('wb_bots') else {}),
+        **({'wb_day': receipt['wb_day']} if receipt.get('wb_day') else {}),
+        **({'wb_received': receipt['wb_received']} if receipt.get('wb_received') else {}),
         **({'rollover': dict(receipt['rollover'])} if receipt.get('rollover') else {}),
         **({'fbs_source_failure': dict(receipt['fbs_source_failure'])} if receipt.get('fbs_source_failure') else {}),
         **({'fbs_catalog_refresh': dict(receipt['fbs_catalog_refresh'])} if receipt.get('fbs_catalog_refresh') else {}),
@@ -463,7 +468,7 @@ class CycleReceiptStore:
             identity = process_identity(os.getpid())
             if not identity:
                 raise CycleConflict('cycle_requires_process_identity')
-            receipt = dict(schema_version=1, cycle_id=cycle_id, request_key=request_key,
+            receipt = dict(schema_version=1, wb_status_version=1, cycle_id=cycle_id, request_key=request_key,
                 request_fingerprint=fingerprint, slot_utc=slot_utc,
                 history_config_fingerprint=config.fingerprint(),
                 business_date=current_business_date_iso(now), owner_pid=os.getpid(), process_identity=identity,
@@ -638,6 +643,9 @@ def _buyer_source_input(entrypoint, receipt):
                   'auth_run_reference': '', 'profile_reference': ''}
     cutoff = entrypoint.now_factory()
     require_cycle_business_date(date, cutoff)
+    if result.get('status') == 'unavailable':
+        result.setdefault('business_date', date)
+        result.setdefault('finished_at', cutoff.isoformat())
     scope = buyer_projection_scope(publication_key=receipt['cycle_id'], business_date=date,
         cutoff_at=cutoff.isoformat(), slot_started_at=slot if scheduled_day or in_slot else '', stage_result=result)
     return scope, result
@@ -674,10 +682,15 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
                     warnings.append(dict(source_key=key, date=day, policy='accepted_retained'))
         return StageProof({'closed_receipt_digest': digest(canonical(closed.status())),
             'closed_selected_dates': canonical(tuple(sorted(value['dates'])))}, tuple(warnings))
+    buyer = None
     def sources():
-        nonlocal handle, summary
+        nonlocal handle, summary, buyer
         scope, buyer = _buyer_source_input(entrypoint, receipt)
-        with scope:
+        if buyer and buyer.get('status') != 'saved_input_only':
+            receipt.setdefault('wb_bots', {})['buyer'] = bot_status.buyer_evidence(buyer)
+            bot_status.record_received(entrypoint.runtime, receipt, buyer)
+            store.write(receipt)
+        with scope, bot_status.capture_seller(receipt, entrypoint.now_factory):
             handle = source_adapter.collect_sources(as_of_date=recovery_day or entrypoint._cycle_as_of_date(),
                 log=log, execution_mode='manual_operator' if recovery_day else 'auto_daily')
         # The signed dated manual request changes only the closed date/retry
@@ -687,6 +700,7 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         if summary['business_date'] not in {receipt['business_date'], current_business_date_iso(entrypoint.now_factory())}:
             raise CycleStageFailure('cycle_business_date_changed')
         proof = validate_collection(summary, require_full_scope=True)
+        receipt.setdefault('wb_bots', {}).setdefault('seller', {}).update(bot_status.seller_results(summary['slots']))
         if buyer is None:
             return proof
         warnings = proof.warnings
@@ -714,8 +728,11 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         entrypoint._cycle_validate_predecessors(finance, fbs, receipt['final_versions'])
         plan = source_adapter.derive_collected(handle)
         require_cycle_business_date(receipt['business_date'], entrypoint.now_factory())
-        ready, proof = entrypoint._cycle_publish_ready(plan, **(
-            {'execution_mode': 'manual_operator'} if recovery_day else {}))
+        with bot_status.publication_scope() as verified:
+            ready, proof = entrypoint._cycle_publish_ready(plan, **(
+                {'execution_mode': 'manual_operator'} if recovery_day else {}))
+        if verified and buyer and not recovery_day:
+            bot_status.record_published(entrypoint.runtime, receipt, verified[-1], buyer, ready)
         return proof
     def closed_ready():
         nonlocal backfill_dates
