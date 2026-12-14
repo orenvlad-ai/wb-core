@@ -248,6 +248,20 @@
       "commands": [["python3", "apps/cycle_read_sqlite_contention_smoke.py"]],
       "pip": ["openpyxl==3.1.5"]
     },
+    "overhead_finance_completion": {
+      "patterns": [
+        "packages/application/operator_ff_overhead.py",
+        "packages/application/operator_ff_overhead_completion_state.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/operator_nomenclature.py",
+        "packages/application/registry_upload_db_backed_runtime.py",
+        "packages/application/sku_catalog.py",
+        "packages/application/wb_finance_weekly.py",
+        "packages/application/dependency_proof.py",
+        "packages/application/registry_upload_http_entrypoint.py"
+      ],
+      "commands": [["python3", "apps/operator_ff_overhead_smoke.py"]]
+    },
     "operator_warehouse_contention": {
       "patterns": ["packages/application/operator_warehouse_documents.py", "apps/operator_warehouse_documents_contention_smoke.py"],
       "commands": [["python3", "apps/operator_warehouse_documents_contention_smoke.py"], ["python3", "apps/operator_warehouse_documents_smoke.py"]],
