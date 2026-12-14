@@ -13302,6 +13302,13 @@
       const totalScope = scopes.find(function(scope) { return scope.scopeId === "total"; }) || {metricKeys: []};
       const skuScope = scopes.find(function(scope) { return scope.scopeId === "sku"; }) || {metricKeys: []};
       const totalOrder = (totalScope.metricKeys || []).slice();
+      // A merged history catalog appends new rows at the end. Keep the same
+      // search block in a fresh profile and after "reset to defaults".
+      const weightedIndex = totalOrder.indexOf("weighted_search_position");
+      if (weightedIndex !== -1 && totalOrder.includes("avg_position_avg")) {
+        totalOrder.splice(weightedIndex, 1);
+        totalOrder.splice(totalOrder.indexOf("avg_position_avg") + 1, 0, "weighted_search_position");
+      }
       const skuOrder = (skuScope.metricKeys || []).slice();
       const skuSet = new Set(skuOrder);
       const candidatesByTotal = new Map();
@@ -14227,6 +14234,10 @@
 
     function defaultMetricDisplayStatus(metricKey) {
       const normalized = String(metricKey || "");
+      if (["total_orders_current", "avg_position_avg", "weighted_search_position"].includes(normalized)
+          && state.metricPresentation.logicalIdByScopedKey.has(scopedMetricLookupKey("total", "avg_ctr_current"))) {
+        return "collapsed";
+      }
       if (normalized.replace(/^total_/, "").indexOf(INVENTORY_PLANNING_FACILITY_METRIC_PREFIX) === 0) {
         return "hidden";
       }
@@ -14624,6 +14635,10 @@
         const order = state.metricPresentation.unifiedOrder.filter(id => id !== weightedId);
         order.splice(order.indexOf(positionId) + 1, 0, weightedId);
         state.metricPresentation.unifiedOrder = order;
+        const groupKeys = state.metricPresentation.rowMetricAllowlists.group;
+        if (groupKeys.includes("avg_position_avg") && !groupKeys.includes("weighted_search_position")) {
+          groupKeys.push("weighted_search_position");
+        }
       }
       pruneExpandedMetricPresentationAnchors();
       persistMetricPresentation({skipServer: true});

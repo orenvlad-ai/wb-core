@@ -209,6 +209,18 @@ def serve():
             for cell in row['values']:
                 if cell[0] == indices[key]: cell[1:3] = [value,str(value)]
         totals = [r for r in table['rows'] if r['row_kind']=='total']
+        # Simulate an existing published catalog: only the new metric is appended.
+        mean = next(r for r in totals if r['row_id']=='TOTAL|avg_position_avg')
+        weighted = next(r for r in totals if r['row_id']=='TOTAL|weighted_search_position')
+        totals = [r for r in totals if r is not weighted and r['row_id'] not in
+                  ('TOTAL|avg_ctr_current', 'TOTAL|total_orders_current')]
+        for metric,label in [('avg_ctr_current','CTR в поиске средний'),('total_orders_current','Заказы в поиске всего')]:
+            row = deepcopy(mean)
+            row['row_id'] = 'TOTAL|'+metric
+            set_value(row,'metric_key',metric)
+            set_value(row,'metric_label',label)
+            totals.insert(totals.index(mean),row)
+        totals.append(weighted)
         sku_rows = [r for r in table['rows'] if r['row_kind']=='sku']
         first_sku = sku_rows[0]['row_id'].split('|')[0]
         sku_metrics = [r for r in sku_rows if r['row_id'].split('|')[0] == first_sku]
@@ -309,12 +321,21 @@ def check_browser_complete_groups(base, expected, transport):
             wanted.append('GROUP:'+group.removeprefix('group:'));wanted.extend(dict.fromkeys(r.split('|')[0] for r in expected[group]))
         assert scopes==wanted, {'actual':scopes,'expected':wanted}
         positions = page.locator('[data-table-body] td[data-metric-key="weighted_search_position"][data-col-id="metric_label"] .metric-label-text')
+        toggles = page.locator('[data-table-body] [data-metric-anchor-key="avg_ctr_current"]')
+        assert positions.count()==0 and toggles.count()==4
+        toggles.first.click()
         assert positions.count() == 4 and positions.first.inner_text() == 'Средневзвешенная позиция в поиске'
         assert 'заказы карточки' in positions.first.get_attribute('title')
         assert '12,17' in page.locator('[data-table-body] td[data-metric-key="weighted_search_position"][data-col-id^="date:"]').first.inner_text()
         for scope in ['TOTAL', 'GROUP:clean', 'GROUP:matte', 'GROUP:no_frame_clean']:
             keys = page.locator(f'[data-table-body] tr[data-row-scope-key="{scope}"] td[data-col-id="metric_label"]').evaluate_all('a=>a.map(t=>t.dataset.metricKey)')
-            assert keys.index('weighted_search_position') == keys.index('avg_position_avg')+1
+            start = keys.index('avg_ctr_current')
+            assert keys[start:start+4] == ['avg_ctr_current','total_orders_current','avg_position_avg','weighted_search_position']
+            assert page.locator(f'tr[data-row-scope-key="{scope}"].metric-child-row td[data-metric-key="weighted_search_position"] [data-metric-child-guide]').count()==1
+        toggles.nth(1).click()
+        assert positions.count()==0
+        assert page.locator('[data-table-body] td[data-metric-key="avg_position_avg"]').count()==0
+        assert page.locator('[data-table-body] td[data-metric-key="total_orders_current"]').count()==0
         ctr_caption=page.locator('[data-table-body] td[data-metric-key="ctr"][data-col-id="metric_label"] .metric-label-text').first
         assert ctr_caption.inner_text()=='Открытия / показы выдачи, %'
         assert 'может превышать 100%' in ctr_caption.get_attribute('title')
@@ -353,6 +374,24 @@ def check_browser_complete_groups(base, expected, transport):
             assert [(page['offset'][0],page['limit'][0]) for page in pages[:3]]==[('0','512'),('0','256'),('0','128')],pages
             assert all(page['limit']==['128'] for page in pages[2:]),pages
             assert [page['offset'][0] for page in pages[2:]]==[str(offset) for offset in range(0,len(ids),128)],pages
+        # Saved user layout from before the new total, including an explicit group list.
+        page.evaluate("""() => {
+          const saved = buildMetricPresentationPersistedPayload();
+          const id = key => state.metricPresentation.logicalIdByScopedKey.get(scopedMetricLookupKey('total', key));
+          const newId = id('weighted_search_position');
+          saved.presentation.order = saved.presentation.order.filter(x => x !== newId);
+          delete saved.presentation.display[newId];
+          saved.presentation.manual = true;
+          saved.expanded_anchors = [id('avg_ctr_current')];
+          saved.row_metric_allowlists.group = ['avg_ctr_current', 'total_orders_current', 'avg_position_avg'];
+          Object.assign(state.metricPresentation.serverConfig, {loaded:true, available:true, dirty:false, config:saved});
+          initializeMetricPresentation(state.composition);
+          renderTable();
+        }""")
+        assert positions.count()==4
+        assert page.evaluate("metricCollapsedAnchorMetricKey('total','weighted_search_position','group')")=='avg_ctr_current'
+        toggles.first.click()
+        assert positions.count()==0
         assert not errors,errors
         evidence=os.environ.get('WBC_HISTORY_UI_EVIDENCE_DIR')
         if evidence:page.screenshot(path=str(Path(evidence)/'complete-all-sku-groups-fixture.png'))
