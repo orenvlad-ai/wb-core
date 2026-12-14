@@ -520,6 +520,7 @@
       "patterns": [
         "packages/application/business_data_cycle_dispatch.py",
         "packages/application/business_data_cycle_wakeup.py",
+        "packages/application/cycle_checkpoint_recovery.py",
         "packages/application/business_data_schedule_profile.py",
         "packages/application/registry_upload_http_entrypoint.py",
         "packages/adapters/registry_upload_http_entrypoint.py",

@@ -1,4 +1,4 @@
-"""Release unreachable cycle operands before the owned History child starts."""
+"""Release unreachable cycle operands before warehouse and History work."""
 from __future__ import annotations
 
 import gc

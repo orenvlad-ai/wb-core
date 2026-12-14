@@ -820,6 +820,9 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             require_cycle_business_date(receipt['business_date'], entrypoint.now_factory())
             receipt.update(status='running', current_stage=item['stage'])
             with journal_log.span("cycle_stage", item["stage"]) as observed:
+                if item['stage'] == 'warehouse':
+                    from packages.application.cycle_memory import release_cycle_memory
+                    receipt['warehouse_memory'] = release_cycle_memory()
                 item.update(status='running', started_at=store.timestamp_factory())
                 store.write(receipt)  # Before effects: a crash is uncertain, never pending replay.
                 from packages.application.fbs_accounting_degraded import degraded_accounting_scope
