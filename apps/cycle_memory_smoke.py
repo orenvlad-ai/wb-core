@@ -86,10 +86,11 @@ class CycleMemoryTests(unittest.TestCase):
             self.assertEqual(self.run_owned()['status'], 'complete')
         self.assertEqual(observed, [True])
         persisted = self.fixture.store.read(self.receipt['cycle_id'])
+        self.assertIn('gc_collected', persisted['warehouse_memory'])
         self.assertIn('gc_collected', persisted['history_memory_release'])
         self.assertNotIn('gc_collected', persisted['final_versions'])
 
-    def test_failed_durable_ready_write_does_not_enter_release_or_history(self):
+    def test_failed_durable_ready_write_does_not_enter_history_release_or_history(self):
         original = self.fixture.store.write
         failed = False
         def write(value):
@@ -102,7 +103,9 @@ class CycleMemoryTests(unittest.TestCase):
              patch.object(cycle_memory, 'release_cycle_memory', wraps=cycle_memory.release_cycle_memory) as release:
             with self.assertRaises(OSError):
                 self.run_owned()
-        release.assert_not_called()
+        release.assert_called_once_with()  # only the pre-warehouse collection
+        self.assertIn('warehouse_memory', self.receipt)
+        self.assertNotIn('history_memory_release', self.receipt)
         self.assertNotIn('rolling14', self.entry.events)
 
     def test_rollover_after_ready_creates_fresh_collection(self):

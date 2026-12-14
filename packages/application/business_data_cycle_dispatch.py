@@ -33,6 +33,7 @@ READBACK_TICK = '.business-data-cycle-readback-tick.json'
 LOCK = '.business-data-cycle-dispatch.lock'
 MAXIMUM = 16384
 TERMINAL = {'complete', 'degraded', 'failed', 'interrupted'}
+CHECKPOINT_REQUEST = re.compile(r'auto-t2-([a-f0-9]{32})')
 
 
 def selected(runtime):
@@ -371,6 +372,12 @@ def dispatch(entrypoint, payload):
         return {'status': 'not_accepted', 'accepted': False, 'reason': current['status'], 'dispatch_id': payload['dispatch_id']}
     def admission_guard():
         from packages.application.business_data_cycle_wakeup import policy
+        recovery = CHECKPOINT_REQUEST.fullmatch(value.get('manual_request_id', ''))
+        if recovery:
+            # Recheck under the canonical exclusive admission, before accepting any work.
+            from packages.application.cycle_checkpoint_recovery import eligible
+            if value['schema'] != 2 or not eligible(runtime, recovery[1], entrypoint.now_factory()):
+                return False
         return (_still_current(entrypoint, value)
                 and (manual or policy(runtime, entrypoint.now_factory, expected_slot=value['slot']) is None))
     start_kwargs = {'recovery_as_of_date': value['recovery_as_of_date']} if value['schema'] == 3 else {}
@@ -569,9 +576,11 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
     """Fixed launcher; a maintenance wakeup may bind its one exact debt slot."""
     runtime = Path(runtime).resolve()
     _identity(runtime)
+    recovery = None
     if manual_request_id is not None:
         _manual_key(manual_request_id)
-        if expected_slot is not None:
+        recovery = CHECKPOINT_REQUEST.fullmatch(manual_request_id)
+        if expected_slot is not None and not recovery:
             raise ValueError('manual launch cannot select a scheduled slot')
         if recovery_as_of_date is not None:
             recovery_as_of_date = _canonical_recovery_date(recovery_as_of_date)
@@ -584,6 +593,10 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
     try:
         with _launcher_lock(runtime):
             record = _read_record(runtime)
+            if recovery:
+                if (not record or record['phase'] == 'uncertain'
+                        or _decode(record['dispatch_id'])['cycle_id'] != recovery[1]):
+                    return {'status':'superseded', 'accepted':False, 'source_effects_started':False}
             if record and manual_request_id is not None:
                 recorded = _decode(record['dispatch_id'])
                 if (recorded.get('manual_request_id') == manual_request_id
@@ -628,8 +641,7 @@ def launch(runtime, *, expected_slot=None, manual_request_id=None, recovery_as_o
             identity = prepared['dispatch_id']
             value = _decode(identity)
             if expected_slot is not None and value['slot'] != expected_slot:
-                # The coordinator's clock snapshot may precede a delayed GET.
-                # Never journal or submit a different slot on behalf of old debt.
+                # A delayed GET must not turn recovery into a new calendar tick.
                 return {'status': 'wait_next_slot', 'accepted': False, 'source_effects_started': False,
                         'reason': 'prepared_slot_differs_from_maintenance_debt', 'expected_slot': expected_slot}
             if record and record['dispatch_id'] == identity:

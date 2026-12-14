@@ -888,6 +888,170 @@ print(json.dumps(d.launch(r,manual_request_id='26gn723-after-release')))
         self.assertEqual(calls.count('POST'),1)
 
 
+class CheckpointRecoverySmoke(unittest.TestCase):
+    entry = ManualDispatchSmoke.entry
+    finish = ManualDispatchSmoke.finish
+    transport = ManualDispatchSmoke.transport
+
+    def setUp(self):
+        import sqlite3
+        from contextlib import closing
+        from packages.application import cycle_checkpoint_recovery as recovery
+        from packages.application.warehouse_functional_lock import warehouse_functional_job_lock
+        from packages.application.warehouse_update_journal import WarehouseUpdateJournal
+        from packages.application.warehouse_recovery_policy import WarehouseRecoveryRegistry
+        DispatchSmoke.setUp(self)
+        self.recovery = recovery
+        memory = patch.object(recovery, '_memory_available', return_value=True)
+        self.memory = memory.start()
+        self.addCleanup(memory.stop)
+        self.when = NOW - timedelta(minutes=20)
+        stamp = lambda: self.when.isoformat()
+        self.original = d.prepare(self.root, self.when)['dispatch_id']
+        signed = d._decode(self.original)
+        self.parent = signed['cycle_id']
+        self.store = CycleReceiptStore(self.root, stamp)
+        receipt, lease = self.store.accept(request_key=signed['request_key'], slot_utc=signed['slot'],
+            config=self.config, now=self.when, dispatch_id=self.original)
+        lease.close()
+        scope = dict(base_active_version_id='v1', effective_date=receipt['business_date'])
+        db = recovery.StoreRegistry(self.root).resolve('operational')
+        with closing(sqlite3.connect(db)) as conn:
+            conn.executescript("""
+                CREATE TABLE sheet_vitrina_v1_warehouse_functional_active(slot INTEGER, version_id TEXT);
+                INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,'v1');
+                CREATE TABLE sheet_vitrina_v1_warehouse_functional_versions(version_id TEXT, plan_fingerprint TEXT);
+            """)
+        journal = WarehouseUpdateJournal(db_path=db, runtime_dir=self.root, timestamp_factory=stamp)
+        with warehouse_functional_job_lock(self.root):
+            run = journal.start(trigger_source='cycle', scheduled_for=signed['slot'])
+            journal.phase_started(run, 'official_complete_wb_stocks')
+            journal.phase_finished(run, 'official_complete_wb_stocks', details=dict(scope,
+                kind='hourly_wb_sync', plan_fingerprint='plan', local_source_digest='source'))
+            journal.phase_started(run, 'functional_publication')
+        receipt.update(status='running', current_stage='warehouse', process_identity='dead-owner')
+        for item in receipt['stages']:
+            if item['stage'] == 'warehouse':
+                item.update(status='running', durable_ref=run)
+                break
+            item['status'] = 'complete'
+        self.store.write(receipt)
+        d._write_record(self.root, dict(schema=1, dispatch_id=self.original, phase='accepted', last_status='running'))
+
+        def interrupt(_, point):
+            if point == 'before_checkpoint_write':
+                raise SystemExit('lost during backup')  # skip normal exception cleanup
+
+        registry = WarehouseRecoveryRegistry(runtime_dir=self.root, db_path=db,
+            operational_reserve_bytes=0, clock=lambda: self.when, fault_injector=interrupt)
+        with self.assertRaisesRegex(SystemExit, 'lost during backup'):
+            registry.prepare_t2(mutation_kind='hourly_warehouse_sync', plan_fingerprint='plan', scope=scope,
+                source_digest='source', non_target_digest='stable', source_watermarks={})
+        self.conn = sqlite3.connect(db, isolation_level=None)
+        self.addCleanup(self.conn.close)
+
+    def test_one_fresh_attempt_keeps_original_slot_and_no_recursion(self):
+        entry, calls = self.entry(), []
+        with patch.object(d, '_request', side_effect=self.transport(entry, calls)):
+            self.recovery.recover(self.root, NOW)
+            self.finish(entry)
+            self.recovery.recover(self.root, NOW)
+        self.assertEqual(sum(c[0]=='POST' for c in calls), 1, calls)
+        current = d._read_record(self.root)['dispatch_id']
+        self.assertEqual(d._decode(current)['manual_request_id'], 'auto-t2-' + self.parent)
+        self.assertEqual(d.readback(self.root, current)['status'], 'complete')
+        self.assertEqual(d.readback(self.root, self.original)['status'], 'interrupted')
+        self.assertEqual(entry.events.count('warehouse'), 1)
+        self.assertEqual(entry.events[-1], 'rolling14')
+
+    def test_incomplete_or_stale_proof_and_low_memory_refuse(self):
+        def allowed(now=NOW):
+            return self.recovery.eligible(self.root, self.parent, now)
+        self.assertTrue(allowed())
+        self.assertFalse(allowed(self.when + timedelta(minutes=31)))
+        self.memory.return_value = False
+        self.assertFalse(allowed())
+        self.memory.return_value = True
+        with patch.object(self.recovery, 'barrier_status', return_value={'active': True}):
+            self.assertFalse(allowed())
+        with patch.object(d, '_identity', return_value='d'*40):
+            self.assertFalse(allowed())
+        import sqlite3
+        snapshot = sqlite3.connect(':memory:')
+        self.addCleanup(snapshot.close)
+        self.conn.backup(snapshot)
+        for change in (
+            "UPDATE sheet_vitrina_v1_recovery_operations SET lifecycle_state='mutation_running'",
+            "UPDATE sheet_vitrina_v1_recovery_operations SET checkpoint_digest='verified'",
+            "UPDATE sheet_vitrina_v1_recovery_operations SET source_digest='other'",
+            "UPDATE sheet_vitrina_v1_warehouse_update_phases SET status='failed' WHERE phase_key='functional_publication'",
+            "INSERT INTO sheet_vitrina_v1_warehouse_functional_versions VALUES('v2','plan')",
+            "UPDATE sheet_vitrina_v1_warehouse_functional_active SET version_id='v2'",
+        ):
+            with self.subTest(change=change):
+                self.conn.execute(change)
+                self.assertFalse(allowed())
+                snapshot.backup(self.conn)
+
+    def test_later_tick_requires_exact_skip_and_a_checkpoint_from_that_tick(self):
+        from packages.application import wb_buyer_cycle_stage as buyer
+        later = NOW + timedelta(minutes=1)
+        slot = d.latest_slot(later)
+        with patch.object(buyer, 'load_policy', return_value={'mode':'cycle'}):
+            self.assertFalse(self.recovery.eligible(self.root, self.parent, later))
+            d._remember_occupied_tick(self.root, slot, self.parent)
+            self.assertFalse(self.recovery.eligible(self.root, self.parent, later))
+            self.conn.execute('UPDATE sheet_vitrina_v1_recovery_operations SET created_at=?', (slot,))
+            self.assertTrue(self.recovery.eligible(self.root, self.parent, later))
+            d._remember_occupied_tick(self.root, slot, self.parent, 'previous_cycle_end_unknown_at_tick')
+            self.assertFalse(self.recovery.eligible(self.root, self.parent, later))
+            d._remember_occupied_tick(self.root, slot, 'a'*32)
+            self.assertFalse(self.recovery.eligible(self.root, self.parent, later))
+
+    def test_delayed_prepare_cannot_borrow_next_scheduled_tick(self):
+        entry, calls = self.entry(), []
+        entry.now_factory = lambda: NOW + timedelta(seconds=1)
+        with patch.object(d, '_request', side_effect=self.transport(entry, calls)):
+            self.recovery.recover(self.root, NOW)
+        self.assertTrue(calls)
+        self.assertFalse(any(c[0]=='POST' for c in calls))
+        self.assertEqual(d._read_record(self.root)['dispatch_id'], self.original)
+
+    def test_race_before_admission_and_lost_reply_do_not_resend(self):
+        entry, calls = self.entry(), []
+        request = self.transport(entry, calls)
+        def changed(method, *args, **kwargs):
+            if method == 'POST':
+                self.conn.execute("UPDATE sheet_vitrina_v1_warehouse_functional_active SET version_id='v2'")
+                request(method, *args, **kwargs)
+                raise TimeoutError()
+            return request(method, *args, **kwargs)
+        with patch.object(d, '_request', side_effect=changed):
+            self.recovery.recover(self.root, NOW)
+            self.finish(entry)
+            self.conn.execute("UPDATE sheet_vitrina_v1_warehouse_functional_active SET version_id='v1'")
+            self.recovery.recover(self.root, NOW)
+        self.assertEqual(sum(c[0]=='POST' for c in calls), 1)
+        self.assertEqual(entry.events, [])
+        self.assertEqual(d._read_record(self.root)['phase'], 'uncertain')
+
+    def test_one_delayed_startup_check(self):
+        wakeup = self.recovery.wakeup
+        with patch.object(wakeup.time, 'monotonic', return_value=0) as clock, patch.object(self.recovery, 'recover') as check:
+            service = wakeup.ServiceWakeup(self.root)
+            for clock.return_value in (0, 30, 60, 90):
+                service.tick()
+            self.assertIsNone(service.thread)
+            clock.return_value = 120
+            service.tick()
+            service.thread.join(5)
+            clock.return_value = 180
+            service.tick()
+            service.thread.join(5)
+            self.assertEqual(service.last_error, '')
+            self.assertEqual(check.call_count, 1)
+
+
 class MaintenanceWakeupSmoke(unittest.TestCase):
     SLOT = datetime(2026, 9, 28, 22, tzinfo=timezone.utc)
 

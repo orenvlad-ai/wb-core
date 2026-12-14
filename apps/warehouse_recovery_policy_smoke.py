@@ -107,6 +107,27 @@ class WarehouseRecoveryPolicySmoke(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_wide_snapshot_copy_does_not_buffer_the_whole_batch(self) -> None:
+        import tracemalloc
+        table = "sheet_vitrina_v1_ready_snapshots"
+        size = 128 * 1024
+        with closing(sqlite3.connect(self.runtime.db_path)) as source, source:
+            source.execute(f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, plan_json TEXT)")
+            source.executemany(f"INSERT INTO {table} VALUES(?, ?)", ((i, 'x'*size) for i in range(96)))
+        destination = Path(self.temporary.name) / "wide.sqlite"
+        tracemalloc.start()
+        try:
+            result = self.registry.write_disposable_domain_checkpoint(destination, purpose="wide")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # The table is 12 MiB. Include room for two 1 MiB file hashing buffers.
+        self.assertLess(peak, 6 * 1024 * 1024)
+        self.assertGreater(result['read_bytes'], 96 * size)
+        with closing(sqlite3.connect(destination)) as copy:
+            self.assertEqual(copy.execute(f"SELECT count(*),sum(length(plan_json)) FROM {table}").fetchone(),
+                             (96, 96 * size))
+
     def test_disposable_checkpoint_keeps_one_read_snapshot_during_writes(self) -> None:
         destination = Path(self.temporary.name) / "candidate.sqlite"
         table = "sheet_vitrina_v1_warehouse_functional_versions"

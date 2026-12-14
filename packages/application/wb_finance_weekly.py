@@ -164,6 +164,12 @@ def cost_economic_signature(detail_rows: Iterable[Mapping[str, Any]]) -> tuple[l
     ).hexdigest()
 
 
+def stale_cost_plan_fingerprint(material: Mapping[str, Any]) -> str:
+    """Hash the complete unsigned plan, including any pending SKU revisions."""
+    payload = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def recalculate_cost_derived_metrics(
     metrics: Mapping[str, Any], coverage: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -6188,17 +6194,7 @@ class WbFinanceWeeklyBlock:
         operator_sources=finance_sources(conn)
         if operator_sources:
             plan['operator_nomenclature_sources']=operator_sources
-        plan["fingerprint"] = (
-            "sha256:"
-            + hashlib.sha256(
-                json.dumps(
-                    plan,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
-        )
+        plan["fingerprint"] = stale_cost_plan_fingerprint(plan)
         return plan
 
     @_finance_heavy_method
@@ -6245,13 +6241,8 @@ class WbFinanceWeeklyBlock:
                     * 1000,
                 )
                 if operator_sources:
-                    from packages.application.operator_nomenclature import acknowledge_finance
-                    proof={'status':'already_current','outcome':'derived_no_change',
-                        'consumer':'wb_finance_stale_cost_recalculation_v1',
-                        'fingerprint':expected_fingerprint,'checked_week_count':plan['checked_week_count'],
-                        'source_dependency':plan['source_dependency'],
-                        'catalog_price_policy':'supplier_reference_not_historical_cost',
-                        'non_target_preserved':True,'post_verify_stale_week_count':0}
+                    from packages.application.operator_nomenclature import acknowledge_finance, unchanged_finance_proof
+                    proof = unchanged_finance_proof(plan)
                     ack_authority: list[GenerationManifest] = []
                     with self._connect_proof_writer(storage_authority=ack_authority) as (operator_writer, book_expected):
                         operator_writer.execute('BEGIN IMMEDIATE')

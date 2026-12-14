@@ -275,6 +275,7 @@ class ServiceWakeup:
         self.runtime = Path(runtime)
         self.thread = None
         self.next_check = 0.0
+        self.check_checkpoint_at = time.monotonic() + 120
         self.closed = False
         self.last_error = ''
         self.start_uncertain = False
@@ -289,16 +290,26 @@ class ServiceWakeup:
         self.next_check = time.monotonic() + 30
         try:
             value = load(self.runtime)
-            if value is None or value['phase'] != 'pending':
-                return
+            maintenance = value is not None and value['phase'] == 'pending'
+            if not maintenance:
+                if self.check_checkpoint_at is None or time.monotonic() < self.check_checkpoint_at:
+                    return
+                # One startup check only. The normal timer and maintenance take priority.
+                self.check_checkpoint_at = None
+                if not (self.runtime / 'sheet-vitrina-cycles/latest.json').is_file():
+                    return
         except Exception as exc:
             self.last_error = type(exc).__name__ + ': ' + str(exc)
             return  # Invalid metadata fails closed, without a dispatch thread.
         def run():
             try:
                 from packages.procedure_journal import span
-                with span("worker", "maintenance_cycle_wakeup"):
-                    coordinate(self.runtime, datetime.now(timezone.utc))
+                with span("worker", "maintenance_cycle_wakeup" if maintenance else "checkpoint_recovery"):
+                    if maintenance:
+                        coordinate(self.runtime, datetime.now(timezone.utc))
+                    else:
+                        from packages.application.cycle_checkpoint_recovery import recover
+                        recover(self.runtime, datetime.now(timezone.utc))
                 self.last_error = ''
             except Exception as exc:
                 self.last_error = type(exc).__name__ + ': ' + str(exc)

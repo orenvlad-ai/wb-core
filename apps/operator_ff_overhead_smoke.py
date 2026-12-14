@@ -1018,6 +1018,114 @@ class NativeCompletionTests(unittest.TestCase):
         self.assertEqual(operations.read_acceptance(self.runtime.db_path,self.identity)['state'],'completed')
         self.assertEqual(self.native_terminal(self.identity),('complete','retained'))
 
+    def pending_cost_import(self, number):
+        from packages.application import operator_nomenclature as sku
+        item=dict(item_id=f'unrelated-{number}',nm_id=10000+number,is_active=False,
+                  our_sku=f'unrelated-{number}',created_at=self.stamp(),updated_at=self.stamp())
+        self.runtime.save_nomenclature_item(item)
+        # A later metadata edit inherits the earlier revision's cost demand.
+        for seq,change in enumerate(({'purchase_price_yuan':10},{'comment':'metadata'})):
+            item.update(change)
+            identity=f'opsku_{2*number+seq:032x}'
+            request=sku.request(identity,actor='fixture',action='import',payload=item)
+            self.runtime.save_nomenclature_item(item,operator_request=request)
+        return identity
+
+    def current_week_with_pending_import(self):
+        self.old_tail()
+        with warehouse_functional_job_lock(self.root):
+            self.assertEqual(self.finance.recalculate_stale_cost_weeks()['status'],'applied')
+        return self.pending_cost_import(1)
+
+    def test_native_current_week_and_import_complete_in_one_pass_without_reposting(self):
+        identity=self.current_week_with_pending_import()
+        with patch.object(FfPoolDocumentService,'_post_once_under_writer_lock',side_effect=AssertionError('duplicate posting')):
+            self.assertEqual(self.http_pass()['status'],'success')
+            result=operations.read_acceptance(self.runtime.db_path,self.identity)
+            self.assertEqual(result['state'],'completed')
+            publication=result['processing_receipt']['native_completion']['finance_publication']
+            receipt=publication['receipt']
+            self.assertEqual((receipt['status'],receipt['checked_week_count'],receipt['weeks']),('already_current',1,[]))
+            self.assertEqual(receipt['operator_nomenclature_acks'],[identity])
+            self.assertNotEqual(receipt['fingerprint'],publication['zero_stale_plan_fingerprint'])
+            self.assertEqual(self.http_pass()['status'],'success')
+        self.assertEqual(self.native_terminal(self.identity),('complete','retained'))
+        self.assertEqual(self.business_image(),self.before)
+
+    def test_current_week_requires_exact_ack_set_and_persisted_revision(self):
+        from packages.application import operator_nomenclature as sku
+        from packages.application.dependency_proof import CompletionProofError
+        first=self.current_week_with_pending_import()
+        second=self.pending_cost_import(2)
+        with warehouse_functional_job_lock(self.root):
+            captured,receipt,economics=self.proof_inputs()
+            self.assertEqual(receipt['operator_nomenclature_acks'],[first,second])
+
+            def rejected(candidate,reason='nomenclature_ack'):
+                with self.assertRaises(CompletionProofError) as failed:
+                    self.complete(captured,candidate,economics)
+                diagnostic=failed.exception.diagnostic()
+                self.assertEqual(diagnostic['finance_handoff']['failed_condition'],reason)
+                self.assertEqual(diagnostic['before_vector_digest'],receipt['fingerprint'])
+                self.assertEqual(diagnostic['after_vector_digest'],diagnostic['finance_handoff']['observed_after']['fingerprint'])
+                self.assertNotIn(first,json.dumps(diagnostic))
+                self.assertFalse(diagnostic['business_write_started'])
+                self.assertEqual(diagnostic['processed_count'],0)
+                self.assertEqual(self.native_terminal(self.identity),('posted','mutation_running'))
+
+            for ids in ([],[first],[second,first],[first,first],[first,'foreign'],None):
+                with self.subTest(ids=ids):
+                    rejected(dict(receipt,operator_nomenclature_acks=ids))
+            rejected(dict(receipt,weeks=[{}]),'recalculated_weeks')
+            rejected(dict(receipt,recalculated_week_count=1),'recalculated_weeks')
+            rejected(dict(receipt,checked_week_count=2),'zero_stale_plan')
+            rejected(dict(receipt,non_target_digest_after='foreign'),'zero_stale_plan')
+
+            with sqlite3.connect(self.runtime.db_path) as conn:
+                saved=dict(conn.execute(f"SELECT operation_id,cost_receipt_json FROM {sku.TABLE} WHERE cost_receipt_json!='{{}}'"))
+                def replace(values):
+                    with conn:
+                        conn.executemany(f'UPDATE {sku.TABLE} SET cost_receipt_json=? WHERE operation_id=?',
+                                         [(value,key) for key,value in values.items()])
+                # Without either proof the old post-plan hash equals the pre-plan hash again.
+                replace({first:'{}',second:'{}'})
+                rejected(receipt)
+                replace(saved)
+                for field,value in (('fingerprint','sha256:'+'f'*64),('exact_revision_acked',False),
+                                    ('source_dependency',{}),('sources',[])):
+                    with self.subTest(field=field):
+                        replace({second:json.dumps({**json.loads(saved[second]),field:value})})
+                        rejected(receipt)
+                replace(saved)
+            self.assertEqual(self.business_image(),self.before)
+            self.assertEqual(self.complete(captured,receipt,economics)['processed_count'],1)
+        self.assertEqual(self.native_terminal(self.identity),('complete','retained'))
+        self.assertEqual(self.business_image(),self.before)
+
+    def test_current_week_ack_rejects_catalog_drift_and_new_pending_import(self):
+        from packages.application import operator_nomenclature as sku
+        from packages.application.dependency_proof import CompletionProofError
+        self.current_week_with_pending_import()
+        with warehouse_functional_job_lock(self.root):
+            args=self.proof_inputs()
+            # Display metadata is outside the weekly cost digest, inside the SKU revision.
+            with sqlite3.connect(self.runtime.db_path) as conn:
+                conn.execute(f"UPDATE {sku.CATALOG} SET catalog_settings_json=? WHERE item_id='unrelated-1'",
+                             ('{"display":true}',))
+            with self.assertRaises(CompletionProofError):self.complete(*args)
+            with sqlite3.connect(self.runtime.db_path) as conn:
+                conn.execute(f"UPDATE {sku.CATALOG} SET catalog_settings_json='{{}}' WHERE item_id='unrelated-1'")
+            # Financial inputs changing without any new operator request must also fail.
+            self.runtime.save_nomenclature_item(dict(item_id='extra',nm_id=30000,is_active=False,
+                our_sku='extra',created_at=self.stamp(),updated_at=self.stamp()))
+            with self.assertRaises(CompletionProofError) as caught:self.complete(*args)
+            self.assertEqual(caught.exception.diagnostic()['finance_handoff']['failed_condition'],'zero_stale_plan')
+            self.pending_cost_import(2)
+            with self.assertRaises(CompletionProofError) as caught:self.complete(*args)
+            self.assertEqual(caught.exception.diagnostic()['finance_handoff']['failed_condition'],'nomenclature_ack')
+        self.assertEqual(self.native_terminal(self.identity),('posted','mutation_running'))
+        self.assertEqual(self.business_image(),self.before)
+
     def test_actual_no_applicable_raw_is_distinct_from_zero_stale_week_scope(self):
         self.old_tail(weekly=False)
         with warehouse_functional_job_lock(self.root):

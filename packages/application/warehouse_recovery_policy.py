@@ -1203,18 +1203,11 @@ class WarehouseRecoveryRegistry:
                 )
                 digest.update(header)
                 read_bytes += len(header)
-                cursor = conn.execute(f"SELECT * FROM {_quoted(table)}")
-                while True:
-                    rows = cursor.fetchmany(500)
-                    if not rows:
-                        break
-                    for row in rows:
-                        encoded = _json_bytes(
-                            [_hashable_sqlite_value(value) for value in row]
-                        )
-                        digest.update(encoded)
-                        read_bytes += len(encoded)
-                        row_count += 1
+                for row in conn.execute(f"SELECT * FROM {_quoted(table)}"):
+                    encoded = _checkpoint_row_bytes(row)
+                    digest.update(encoded)
+                    read_bytes += len(encoded)
+                    row_count += 1
         return {
             "digest": "sha256:" + digest.hexdigest(),
             "table_count": len(tables),
@@ -2117,12 +2110,7 @@ class WarehouseRecoveryRegistry:
                             + ",".join(_quoted(column) for column in columns)
                             + f") VALUES({placeholders})"
                         )
-                        cursor = source.execute(f"SELECT * FROM {_quoted(table)}")
-                        while True:
-                            rows = cursor.fetchmany(500)
-                            if not rows:
-                                break
-                            target.executemany(insert, [tuple(row) for row in rows])
+                        target.executemany(insert, source.execute(f"SELECT * FROM {_quoted(table)}"))
                     for row in source.execute(
                         """
                         SELECT type,name,sql FROM sqlite_master
@@ -4065,22 +4053,8 @@ class WarehouseRecoveryRegistry:
             except sqlite3.OperationalError:
                 allocated = 0
                 for name in names:
-                    cursor = conn.execute(f"SELECT * FROM {_quoted(name)}")
-                    while True:
-                        rows = cursor.fetchmany(500)
-                        if not rows:
-                            break
-                        allocated += sum(
-                            len(
-                                _json_bytes(
-                                    [
-                                        _hashable_sqlite_value(value)
-                                        for value in row
-                                    ]
-                                )
-                            )
-                            for row in rows
-                        )
+                    for row in conn.execute(f"SELECT * FROM {_quoted(name)}"):
+                        allocated += len(_checkpoint_row_bytes(row))
                 allocated *= 2
             # The checkpoint adds sqlite_schema plus the recovery metadata
             # table and its primary-key autoindex b-trees.
@@ -4120,6 +4094,15 @@ class WarehouseRecoveryRegistry:
             }
         temporary.unlink(missing_ok=True)
         read_bytes = 0
+
+        def measured_rows(cursor):
+            # A single Ready snapshot can span tens of MiB. Let SQLite consume
+            # one row at a time, keeping the original byte accounting.
+            nonlocal read_bytes
+            for row in cursor:
+                read_bytes += len(_checkpoint_row_bytes(row))
+                yield row
+
         reader = nullcontext(source_connection) if source_connection is not None else _connect_readonly(self.db_path)
         with reader as source, closing(
             sqlite3.connect(temporary)
@@ -4184,22 +4167,7 @@ class WarehouseRecoveryRegistry:
                     + f") VALUES({placeholders})"
                 )
                 cursor = source.execute(f"SELECT * FROM {_quoted(table)}")
-                while True:
-                    rows = cursor.fetchmany(500)
-                    if not rows:
-                        break
-                    read_bytes += sum(
-                        len(
-                            _json_bytes(
-                                [
-                                    _hashable_sqlite_value(value)
-                                    for value in row
-                                ]
-                            )
-                        )
-                        for row in rows
-                    )
-                    target.executemany(insert_sql, [tuple(row) for row in rows])
+                target.executemany(insert_sql, measured_rows(cursor))
             for row in source.execute(
                 """
                 SELECT sql FROM sqlite_master
@@ -4965,6 +4933,10 @@ def _json(value: Any) -> str:
 
 def _json_bytes(value: Any) -> bytes:
     return _json(value).encode("utf-8")
+
+
+def _checkpoint_row_bytes(row: Sequence[Any]) -> bytes:
+    return _json_bytes([_hashable_sqlite_value(value) for value in row])
 
 
 def _hashable_sqlite_value(value: Any) -> Any:
