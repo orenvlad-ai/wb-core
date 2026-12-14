@@ -537,7 +537,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 modal_style = modal.locator(".autoanswers-limits-modal").evaluate(
                     "node => ({background: getComputedStyle(node).backgroundColor, opacity: getComputedStyle(node).opacity})"
                 )
-                self.assertEqual(modal_style["background"], "rgb(23, 25, 31)")
+                # The dialog is an operator-modal-card using --ui-surface (#141519).
+                self.assertEqual(modal_style["background"], "rgb(20, 21, 25)")
                 self.assertEqual(modal_style["opacity"], "1")
 
                 daily_input.fill("6")

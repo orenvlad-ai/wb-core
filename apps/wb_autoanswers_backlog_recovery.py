@@ -64,8 +64,7 @@ from packages.application.wb_autoanswers_runtime import (  # noqa: E402
 )
 
 
-from packages.application.wb_autoanswers_chat_public import promote_chat_invitation
-from packages.application.wb_autoanswers_owner_policy import OWNER_POLICY_CONTRACT, apply_owner_policy
+from packages.application.wb_autoanswers_owner_policy import OWNER_DECISION_REVISION, OWNER_POLICY_CONTRACT, apply_owner_policy
 
 RETURN_QUESTION_REPLACEMENT = "generic_return_question_v1"
 MISSING_KIT_REPLACEMENT = "unspecified_missing_kit_v1"
@@ -602,13 +601,6 @@ def _return_question_replacement(
     )
     if not valid:
         raise RuntimeError("generic return replacement source is not an untouched reviewed fallback")
-    existing = [
-        {"idempotency_key": row["processing_key"], "case_code": row["case_code"], "active": True}
-        for row in conn.execute(
-            """SELECT processing_key,case_code FROM sheet_vitrina_v1_wb_autoanswer_jobs
-            WHERE COALESCE(case_code,'')<>'' ORDER BY processing_key"""
-        ).fetchall()
-    ]
     payload = {
         "review": {
             "review_id": job["feedback_id"], "review_version": str(job["content_version"]),
@@ -617,7 +609,6 @@ def _return_question_replacement(
             "wb_tags": content["tags"],
         },
         "media": {"photos": content["media"], "video": {"present": bool(raw.get("video"))}},
-        "processingKey": job["processing_key"], "existing": existing,
     }
     script = ROOT / "packages/node/wb_autoanswers_v1_4_2/make_mvp/scripts" / script_name
     completed = subprocess.run(
@@ -627,11 +618,11 @@ def _return_question_replacement(
     if completed.returncode:
         raise RuntimeError("generic return replacement deterministic guard rejected: " + completed.stderr[:200])
     replacement = json.loads(completed.stdout)
-    # The exact deterministic scope has already been checked above. Validate
-    # the actual authored action before its public-transport projection.
+    if replacement.get("final_route") != "public_only" or replacement.get("case_code") is not None:
+        raise RuntimeError("public replacement must not invite to chat")
     replacement["usage"] = result.get("usage") or {}
     replacement["pipeline_result"] = {
-        "route": "seller_chat", "primary_issue": "MISSING_PARTS" if replacement_policy == MISSING_KIT_REPLACEMENT else "OTHER_SPECIFIC", "outcome": "ready",
+        "route": "public_only", "primary_issue": "MISSING_PARTS" if replacement_policy == MISSING_KIT_REPLACEMENT else "OTHER_SPECIFIC", "outcome": "ready",
         "publication_action": "reply", "policy_version": replacement["policy_version"],
         "model_call_count": 0,
     }
@@ -639,7 +630,6 @@ def _return_question_replacement(
         feedback_id=str(job["feedback_id"]), rating=int(feedback["rating"] or 0),
         content_json=feedback["content_json"], result=replacement,
     )
-    promoted = promote_chat_invitation(replacement)
     proof = {
         "policy_version": replacement["policy_version"],
         "source_result_sha256": sha256_text(str(job["result_json"])),
@@ -649,7 +639,7 @@ def _return_question_replacement(
         "replacement_reply_sha256": final_reply_hash(replacement["final_reply"]),
         "provider_calls": 0,
     }
-    return promoted, proof
+    return replacement, proof
 
 
 def _apply_return_question_replacement(
@@ -1023,6 +1013,7 @@ def _current_verified_reply(job: Mapping[str, Any], result: Mapping[str, Any], r
         and validation.get("contract") == OWNER_POLICY_CONTRACT
         and validation.get("validator") == "standard_node_guard_final_and_owner_policy"
         and validation.get("policy_version") == DEFAULT_POLICY_VERSION
+        and validation.get("decision_revision") == proof.get("decision_revision") == OWNER_DECISION_REVISION
         and validation.get("publication_route") == route
         and proof.get("reply_sha256") == validation.get("reply_sha256") == sha256_text(reply)
         and result.get("final_reply") == job["final_reply"] == reply

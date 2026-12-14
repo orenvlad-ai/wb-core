@@ -55,7 +55,8 @@ class NodeBridgeTest(unittest.TestCase):
         bridge = NodeAutoanswersBridge(env=environment)
         result = bridge.run(processing_key="local-kit|1|1.4.2",raw_input=raw,execution_mode="live")
         self.assertEqual(result["pipeline"]["model_calls_this_run"], 0)
-        self.assertEqual(result["pipeline"]["result"]["route"], "seller_chat")
+        self.assertEqual(result["pipeline"]["result"]["route"], "public_only")
+        self.assertIsNone(result["pipeline"]["result"]["case_code"])
         with patch("packages.application.wb_autoanswers_node_bridge.is_unspecified_missing_kit_input",return_value=True):
             with self.assertRaises(NodeBoundaryError) as raised:
                 bridge.run(processing_key="local-kit|1|1.4.2",raw_input={**raw,"text":"Пришло разбитое стекло"},execution_mode="live")

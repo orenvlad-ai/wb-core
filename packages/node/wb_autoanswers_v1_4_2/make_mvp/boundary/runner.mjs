@@ -10,6 +10,7 @@ import {isOwnerDecision, OWNER_POLICY_VERSION} from "../scripts/owner_policy.mjs
 import {boundedPayload, validStandardUsage} from "./budget.mjs";
 import {calculateJobCost, usageRecord} from "../scripts/cost_accounting.mjs";
 import {MemoryStore} from "../scripts/memory_store.mjs";
+import {explicitBrokenGlassOnArrival} from "../scripts/receipt_chat_policy.mjs";
 import {runDraftGuard} from "../scripts/draft_guard.mjs";
 import {
   EVALUATION_SIGNATURE, PRICING, MODEL_ID, REASONING_EFFORT,
@@ -89,6 +90,9 @@ async function guardFinal(input) {
     }
   };
   const errors = runDraftGuard(draft, writerRequest);
+  if (input.composed && draft.route === "seller_chat" && !explicitBrokenGlassOnArrival(String(input.review_text || ""))) {
+    errors.push("RECEIPT_DAMAGE_REQUIRED");
+  }
   return {passed: errors.length === 0, errors, reply: draft.draft_reply};
 }
 

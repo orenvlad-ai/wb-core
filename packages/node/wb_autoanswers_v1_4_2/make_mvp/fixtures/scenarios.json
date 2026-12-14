@@ -283,13 +283,13 @@
       ]
     },
     "drafts": [
-      "Здравствуйте. Напишите, пожалуйста, в чат с продавцом — мы постараемся разобраться в вашей ситуации. Код обращения: {{case_code}}."
+      "Здравствуйте. Заявку на возврат можно оформить в разделе покупок Wildberries: выберите товар и укажите причину возврата."
     ],
     "validator_statuses": [
       "pass"
     ],
-    "expected_route": "seller_chat",
-    "expected_calls": 3
+    "expected_route": "public_only",
+    "expected_calls": 1
   },
   "noframe_gap": {
     "raw": {

@@ -4,7 +4,6 @@ import {createHash} from "node:crypto";
 import {readFile} from "node:fs/promises";
 import path from "node:path";
 import {
-  buildCacheableInput,
   schemaForStructuredOutput
 } from "../frozen_bundle/tools/build_context.mjs";
 import {
@@ -13,7 +12,10 @@ import {
   ROLE_OUTPUT_SCHEMA
 } from "./constants.mjs";
 import {bundleRoot} from "./schema_validation.mjs";
-import {noframeClassifierInstructions} from "./noframe_gap_policy.mjs";
+import {noframeGapCandidate, NOFRAME_GAP_POLICY} from "./noframe_gap_policy.mjs";
+import {buildOptimizedInput} from "./request_context.mjs";
+import {currentRoutingText} from "./context_policy_projection.mjs";
+import {roleInstructions} from "./role_instructions.mjs";
 
 const CACHEABLE_ROLES = new Set(["classifier", "writer", "validator"]);
 const MAX_CLASSIFIER_PHOTOS = 8;
@@ -41,10 +43,10 @@ export function stableSafetyIdentifier(reviewId) {
 
 async function roleAssets(role) {
   if (!ROLE_OUTPUT_SCHEMA[role]) throw new Error(`UNKNOWN_ROLE:${role}`);
-  const [instructions, schema] = await Promise.all([
-    readFile(path.join(bundleRoot, "prompts", `${role}.system.md`), "utf8"),
-    readFile(path.join(bundleRoot, "contracts", ROLE_OUTPUT_SCHEMA[role]), "utf8").then(JSON.parse)
-  ]);
+  const schema = JSON.parse(await readFile(path.join(bundleRoot, "contracts", ROLE_OUTPUT_SCHEMA[role]), "utf8"));
+  const instructions = role === "classifier"
+    ? currentRoutingText(await readFile(path.join(bundleRoot, "prompts", "classifier.system.md"), "utf8"))
+    : roleInstructions(role);
   return {instructions, schema};
 }
 
@@ -52,8 +54,9 @@ async function roleAssets(role) {
 export async function buildResponsesPayload(role, request, reviewId) {
   const assets = await roleAssets(role);
   const schema = assets.schema;
-  const instructions = assets.instructions + (role === "classifier" ? noframeClassifierInstructions(request.review_input) : "") + ownerPolicyInstructions(role, request);
-  const cachePlan = buildCacheableInput(role, withoutEmbeddedMedia(request));
+  const instructions = assets.instructions + ownerPolicyInstructions(role)
+    + (role === "classifier" && noframeGapCandidate(request.review_input) ? `\nПрименимый идентификатор объяснения No Frame: [${NOFRAME_GAP_POLICY}].` : "");
+  const cachePlan = await buildOptimizedInput(role, withoutEmbeddedMedia(request));
   const body = {
     model: MODEL_ID,
     service_tier: "default",
@@ -76,7 +79,7 @@ export async function buildResponsesPayload(role, request, reviewId) {
 
   if (CACHEABLE_ROLES.has(role)) {
     body.prompt_cache_key = [
-      "wb13",
+      "wb14",
       "astra63",
       sha256Hex(MODEL_ID).slice(0, 8),
       role,

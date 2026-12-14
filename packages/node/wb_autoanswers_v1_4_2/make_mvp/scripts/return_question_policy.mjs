@@ -1,8 +1,7 @@
 import {OWNER_POLICY_MARKER} from "./owner_policy.mjs";
 // Owner-authorized rule; the frozen 1.4.2 bundle remains byte-for-byte unchanged.
-import {allocateCaseCode, assertCaseCode} from "./case_code.mjs";
 import {runDraftGuard} from "./draft_guard.mjs";
-export const RETURN_QUESTION_POLICY = "generic-return-question-2026-10-08-v1";
+export const RETURN_QUESTION_POLICY = "generic-return-question-2026-12-14-v2";
 
 // A bounded grammar consumes the entire content. No money keyword or substring
 // is evidence of an existing return; extra facts leave the frozen routing intact.
@@ -29,21 +28,20 @@ export function applyReturnQuestionPolicy(classification, reviewInput) {
   corrected.issues = [{code: "OTHER_SPECIFIC", confidence: 1, evidence: [{source_type: "review_text", source_ref: "review.text", excerpt: reviewInput.review.normalized_text, observed_fact: "Общий вопрос о возврате без описанной причины или текущего статуса"}]}];
   corrected.primary_issue = "OTHER_SPECIFIC";
   corrected.primary_issue_subtype = null;
-  corrected.route = "seller_chat";
-  corrected.route_reason = `Общий вопрос о возврате сначала обсуждается с продавцом [${RETURN_QUESTION_POLICY}] ${OWNER_POLICY_MARKER} <chat_decision>${JSON.stringify({missing_fact: "Причина обращения за возвратом", outcomes: [{answer: "Товар получен повреждённым или непригоден", route: "wb_return"}, {answer: "Общий вопрос без проблемы с товаром", route: "public_only"}]})}</chat_decision>`;
-  corrected.seller_investigation_subject = true;
-  corrected.evidence_potential = true;
+  corrected.route = "public_only";
+  corrected.route_reason = `Общий вопрос о возврате: публичный порядок оформления через Wildberries ${OWNER_POLICY_MARKER}`;
+  corrected.seller_investigation_subject = false;
+  corrected.evidence_potential = false;
   corrected.required_evidence = [];
   return corrected;
 }
 
 export function returnQuestionReplacement({review, media = {}, processingKey, existing = []}) {
   if (!isGenericReturnQuestion(review, media)) throw new Error("RETURN_QUESTION_POLICY_NOT_APPLICABLE");
-  const code = allocateCaseCode({finalRoute: "seller_chat", reviewId: review.review_id, reviewVersion: review.review_version, idempotencyKey: processingKey, existing});
-  assertCaseCode("seller_chat", code);
-  const reply = `Здравствуйте. Напишите, пожалуйста, в чат с продавцом — мы постараемся разобраться в вашей ситуации. Код обращения: ${code}.`;
-  const draft = {route: "seller_chat", case_code: code, draft_reply: reply, applied_cta: "seller_chat", requested_materials: []};
-  const errors = runDraftGuard(draft, {final_route: "seller_chat", case_code: code});
+  const code = null;
+  const reply = "Здравствуйте. Заявку на возврат можно оформить в разделе покупок Wildberries: выберите товар и укажите причину возврата.";
+  const draft = {route: "public_only", case_code: code, draft_reply: reply, applied_cta: "none", requested_materials: []};
+  const errors = runDraftGuard(draft, {final_route: "public_only", case_code: code});
   if (errors.length) throw new Error(`RETURN_QUESTION_GUARD:${errors.join("|")}`);
-  return {policy_version: RETURN_QUESTION_POLICY, final_route: "seller_chat", case_code: code, final_reply: reply, hard_gates_passed: true, node_contract_valid: true, fallback_used: false, media_uncertain: false};
+  return {policy_version: RETURN_QUESTION_POLICY, final_route: "public_only", case_code: code, final_reply: reply, hard_gates_passed: true, node_contract_valid: true, fallback_used: false, media_uncertain: false};
 }

@@ -142,7 +142,7 @@ class BacklogRecoveryTest(unittest.TestCase):
                 self.assertEqual(original["actual_cost_usd"], job["actual_cost_usd"])
 
     def test_only_current_verified_clean_pair_can_be_automatically_recovered(self):
-        for changed in (None, "whitespace", "old_version", "hash", "guard", "media", "regeneration", "fallback", "owner_error"):
+        for changed in (None, "whitespace", "old_version", "old_revision", "hash", "guard", "media", "regeneration", "fallback", "owner_error"):
             with self.subTest(changed=changed), TemporaryDirectory() as directory:
                 repo = AutoanswersRepository(runtime_dir=Path(directory), env={})
                 repo.update_settings(master_enabled=True, mode="draft_only", actor_id="admin")
@@ -157,6 +157,7 @@ class BacklogRecoveryTest(unittest.TestCase):
                     before = dict(conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (job["processing_key"],)).fetchone())
                     result = json.loads(before["result_json"])
                     if changed == "old_version": before["policy_version"] = "owner-policy-2026-08-08-v5"
+                    if changed == "old_revision": result["server_owner_policy"]["final_validation"].pop("decision_revision")
                     if changed == "hash": result["server_owner_policy"]["reply_sha256"] = "0" * 64
                     if changed == "guard": result["server_owner_policy"]["final_validation"]["errors"] = ["G004"]
                     if changed == "media": before["media_uncertain"] = 1
@@ -371,9 +372,10 @@ class BacklogRecoveryTest(unittest.TestCase):
                 self.assertEqual(replaced[field],original[field])
             result=json.loads(replaced["result_json"])
             self.assertEqual(result["usage"],json.loads(original["result_json"])["usage"])
-            self.assertIn("server_policy_transform",result)
-            self.assertIn("мы постараемся разобраться",pub["exact_reply"])
-            self.assertEqual(pub["exact_reply"].count(replaced["case_code"]),1)
+            self.assertNotIn("server_policy_transform",result)
+            self.assertIn("в разделе покупок",pub["exact_reply"])
+            self.assertNotIn("чат", pub["exact_reply"])
+            self.assertIsNone(replaced["case_code"])
             with _open(runtime_dir,read_only=True) as conn:
                 revision=dict(conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_job_revisions").fetchone())
                 self.assertEqual(revision["result_json"],original["result_json"])
@@ -420,7 +422,7 @@ class BacklogRecoveryTest(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         apply_plan(runtime_dir,manifest=manifest,remote=remote,details=details,expected_fingerprint=plan["plan_fingerprint"],actor="test",approval_reference="owner-generic-rule",replacement_policy="generic_return_question_v1")
 
-    def test_future_return_question_node_generation_promotes_and_publishes_once(self):
+    def test_future_return_question_node_generation_public_only_publishes_once(self):
         import os
         from packages.application.wb_autoanswers_worker import AutoanswersProcessingWorker
         from packages.application.wb_autoanswers_node_bridge import NodeAutoanswersBridge
@@ -490,8 +492,9 @@ class BacklogRecoveryTest(unittest.TestCase):
                 self.assertEqual(job[field], original[field])
             self.assertEqual(json.loads(job["result_json"])["usage"], json.loads(original["result_json"])["usage"])
             self.assertFalse(job["fallback_used"])
-            self.assertIn("уточните, чего не хватило", publication["exact_reply"])
-            self.assertEqual(publication["exact_reply"].count(job["case_code"]), 1)
+            self.assertIn("Если из-за отсутствующих принадлежностей", publication["exact_reply"])
+            self.assertNotIn("чат", publication["exact_reply"])
+            self.assertIsNone(job["case_code"])
             with _open(runtime_dir,read_only=True) as conn:
                 self.assertEqual(conn.execute("SELECT result_json FROM sheet_vitrina_v1_wb_autoanswer_job_revisions").fetchone()[0], original["result_json"])
             transport = FakeWbTransport(); transport.current_details["generic-return"] = detail

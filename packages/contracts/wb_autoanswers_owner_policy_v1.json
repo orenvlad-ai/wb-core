@@ -1,6 +1,7 @@
 {
   "contract": "wb_autoanswers_owner_policy_v1",
   "policy_version": "owner-policy-2026-12-12-v6",
+  "decision_revision": "wb-owner-policy-2026-12-14-v2",
   "source_bundle_version": "1.4.2",
   "route": "public_only",
   "openai_calls": 0,

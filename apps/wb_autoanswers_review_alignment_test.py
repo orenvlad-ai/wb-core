@@ -16,7 +16,7 @@ class ReviewAlignmentTest(unittest.TestCase):
             ("Само стекло хорошее, но маленькое для 16, очень большой отступ от краёв, пришлось выкинуть",
              "public_only", "Здравствуйте. Жаль, что стекло пришлось выбросить."),
             ("Положили видимо не на тот телефон, гораздо меньше чем должно быть",
-             "seller_chat", "Здравствуйте. Напишите в чат продавца с кодом А1234 для проверки модели."),
+             "public_only", "Здравствуйте. Проверьте обозначение модели на упаковке."),
         ):
             content = {"product": {"supplier_article": "No Frame Matte iPhone 15 / 16"}, "text": text}
             result = {"final_route": route, "final_reply": reply, "case_code": "А1234" if route == "seller_chat" else None}
