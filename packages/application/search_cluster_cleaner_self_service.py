@@ -195,18 +195,20 @@ class ManualCleanerCoordinator:
         if self.cleaner.store.separated and not stage.endswith('_apply_claimed'):
             # Expired/revoked authority leaves the original job and its exact
             # stage queued. Accepted effects always continue readback by ID.
-            from packages.application.search_cluster_cleaner_authority import CleanerAuthority,is_daily_job
+            from packages.application.search_cluster_cleaner_authority import CleanerAuthority,is_daily_job,manual_batch_policy
             from packages.application.search_cluster_cleaner_admission import AdmissionGuard
             directory=self.adapter.admission_dir
             guard=AdmissionGuard(directory,self.cleaner.store)
             with self.cleaner.store.read() as conn:
                 actor=None if is_daily_job(conn,self.cleaner.key,job) else self.owner.username
+                manual_policy_id=manual_batch_policy(conn,self.cleaner.key,job) if actor else None
             try:
                 with CleanerAuthority(directory,self.cleaner.store).permit(
-                        guard._load(),f"{target['advert_id']}:{target['nm_id']}",actor=actor,daily=actor is None):
+                        guard._load(),f"{target['advert_id']}:{target['nm_id']}",actor=actor,daily=actor is None,
+                        manual_policy_id=manual_policy_id):
                     pass
             except CleanerError as exc:
-                if actor is None and exc.code == 'dispatch_authority_revoked':
+                if (actor is None or manual_policy_id) and exc.code == 'dispatch_authority_revoked':
                     from packages.application.search_cluster_cleaner_daily_auto import skip_unsubmitted_daily
                     if skip_unsubmitted_daily(self, job):
                         return

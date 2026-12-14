@@ -127,7 +127,7 @@ def dispatch(handler, parsed, web, *, auth_config, authenticated_user, has_ads, 
             allowed |= {"advert_id", "nm_id"}
             operation = lambda: web.start_manual_clean(payload, principal)
         elif path == "/manual-batches":
-            allowed |= {"selected_categories", "targets"}
+            allowed |= {"selected_categories", "targets", "all_active"}
             operation = lambda: web.start_manual_batch(payload, principal)
         elif match := re.fullmatch(r"/manual-batches/([A-Za-z0-9_.:-]{8,120})/resume", path):
             operation = lambda: cleaner.resume_drift_batch(match[1], payload, principal)

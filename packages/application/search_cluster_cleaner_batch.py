@@ -357,7 +357,8 @@ def _batch_status(cleaner,batch_id,principal,conn,*,prefetch=True):
     except CleanerError:resume=None
     current_index=saved['current_index']
     current=items[current_index] if type(current_index) is int and 0<=current_index<len(items) and saved['state'] not in BATCH_TERMINAL_STATES else None
-    return dict(batch_id=batch_id,state=saved['state'],stage=saved['stage'],
+    return dict(batch_id=batch_id,state=saved['state'],stage=saved['stage'],onboarding=saved['onboarding'],
+                preparing_count=len((saved['preparation'] or {}).get('targets',[])) if saved['stage']=='preparing' else 0,
                 selected_categories=saved['selected_categories'],selected_count=len(items),
                 done_count=sum(item['state'] in done and not item['can_recheck'] and not not_started(item) for item in items),confirmed_count=counts['complete'],
                 completed_count=counts['complete']+counts['no_change'],
@@ -384,7 +385,7 @@ def batch_item_detail(cleaner,batch_id:str,index:int,principal:Principal) -> dic
 
 
 class BatchCleanerCoordinator:
-    def __init__(self,cleaner,*,generation:str,source_factory=None,fixture_admission=None,bootstrap_owner_username:str='',now=time.time,project_result:bool=True):
+    def __init__(self,cleaner,*,generation:str,source_factory=None,fixture_admission=None,bootstrap_owner_username:str='',now=time.time,project_result:bool=True,preparation=None):
         self.cleaner=cleaner
         self.generation=generation
         self.source_factory=source_factory
@@ -392,6 +393,7 @@ class BatchCleanerCoordinator:
         self.bootstrap_owner_username=bootstrap_owner_username.strip().casefold()
         self.now=now
         self.project_result=project_result
+        self.preparation=preparation
         self.owner=Principal(cleaner.owner_username,True,True,True)
 
     def _result(self,batch_id):
@@ -437,7 +439,7 @@ class BatchCleanerCoordinator:
                     for update in batch['item_updates'].values()):return False
         return True
 
-    def _exact_eligibility(self,item:dict) -> dict:
+    def _exact_eligibility(self,item:dict,*,managed=False) -> dict:
         if self.source_factory is None:
             from packages.adapters.search_cluster_cleaner_wb import CleanerWbSource
             source=CleanerWbSource.from_env(self.cleaner.account)
@@ -445,6 +447,8 @@ class BatchCleanerCoordinator:
         targets,missing=source._adverts([item['advert_id']],source.monotonic()+120,strict=False)
         if missing and missing!=['adverts_missing:'+str(item['advert_id'])]:
             raise CleanerError('campaign_catalog_incomplete','WB вернул неполную кампанию',409)
+        if managed and (len(targets)!=1 or targets[0].status!=9 or not source.search_only(targets[0])):
+            raise CleanerError('target_changed','У кампании изменились товар, статус или зона показов',409)
         rows=eligibility_rows(self.cleaner,self.generation,targets,fixture_admission=self.fixture_admission)
         row=next((r for r in rows if r['advert_id']==item['advert_id'] and r['nm_id']==item['nm_id']),None)
         if row is None:raise CleanerError('campaign_sku_missing','Пара больше не найдена в кампании WB',409)
@@ -551,11 +555,48 @@ class BatchCleanerCoordinator:
             first_failed_at=first,terminal=terminal)
         return self._result(batch['batch_id'])
 
+    def _prepare(self,batch):
+        # This transition must finish before any child (including a pre-existing
+        # campaign) can enter the writer. Replays reuse exact published grants.
+        pending=set(batch['preparation']['targets'])
+        try:
+            if self.preparation is None:
+                raise CleanerError('manual_grant_required','Проверка новых кампаний недоступна',409)
+            report=self.preparation(batch,self.owner)
+            issues=report['issues']
+            managed=set(report['managed'])
+            if managed.intersection(issues) or managed.union(issues)!=pending:
+                raise CleanerError('preparation_incomplete','Неполный результат проверки кампаний',409)
+        except Exception as exc:
+            if isinstance(exc,StorageRegistryError) or is_proven_local_contention(exc):
+                raise
+            code=exc.code if isinstance(exc,CleanerError) else 'preparation_failed'
+            message='Не удалось проверить кампании до запуска. Чистка не началась.'
+            self._stop(batch,0,code=code,message=message)
+            return self._result(batch['batch_id'])
+        updates={}
+        reasons={'waiting_activity':'Пока нет показов и расхода',
+                 'statistics_unavailable':'WB не подтвердил статистику товара',
+                 'target_changed':'Изменились товар, статус или зона показов',
+                 'duplicate_sku':'Несколько активных CPM для одного товара',
+                 'not_single_search':'Нужна поисковая CPM с одним товаром',
+                 'dispatch_authority_revoked':'Отозвано разрешение на чистку'}
+        for index,item in enumerate(batch['items']):
+            code=issues.get(f"{item['advert_id']}:{item['nm_id']}")
+            if code:
+                updates[str(index)]=dict(state='skipped',stage='finished',error_code=code,
+                                         error=reasons.get(code,'Кампания не прошла проверку допуска'))
+        self.cleaner.record_manual_batch(batch['batch_id'],state='running',stage='next_target',current_index=0,
+                                         onboarding=report,item_updates=updates)
+        return self._result(batch['batch_id'])
+
     def tick(self) -> dict|None:
         ids=self.pending_batches()
         if not ids:return None
         self.owner=self._actor_for_batch(ids[0])
         batch=self.cleaner.manual_batch_snapshot(ids[0],self.owner)
+        if batch['stage']=='preparing':
+            return self._prepare(batch)
         index=batch['current_index'] if type(batch['current_index']) is int else 0
         # Between children, service an overdue parked pair before dispatching
         # another fresh sibling. Never preempt a child in scan/write/readback.
@@ -718,7 +759,11 @@ class BatchCleanerCoordinator:
                 self.cleaner.record_manual_batch(batch['batch_id'],state='running',stage=child['stage'],current_index=index,error=None,error_code=None)
             return self._result(batch['batch_id'])
         try:
-            row=self._exact_eligibility(item)
+            key=f"{item['advert_id']}:{item['nm_id']}"
+            if key in (batch.get('onboarding') or {}).get('managed',[]):
+                row=self._exact_eligibility(item,managed=True)
+            else:
+                row=self._exact_eligibility(item)
         except CleanerError as exc:
             if is_proven_local_contention(exc):raise
             if exc.code in RETRYABLE_READ_CODES:
