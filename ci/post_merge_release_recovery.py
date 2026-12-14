@@ -522,7 +522,7 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724} and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
                 raise RecoveryError(f'pr{pr}-untrusted-release-marker')
@@ -549,6 +549,9 @@ def installed_completion(release_run_id):
     if release_run_id == 49256332570:
         from ci import pr1724_completion
         return pr1724_completion
+    if release_run_id == 49296549511:
+        from ci import pr1725_completion
+        return pr1725_completion
     return None
 
 
