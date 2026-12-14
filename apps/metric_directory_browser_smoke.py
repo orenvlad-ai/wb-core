@@ -47,6 +47,12 @@ def run():
                 url = route.request.url
                 if not url.startswith(base + "/"):
                     return route.abort()
+                if url == base + http.DEFAULT_SHEET_ADS_SKUS_PATH:
+                    return route.fulfill(json={
+                        "contract_name": "sheet_vitrina_v1_ads_skus",
+                        "rows": [dict(nm_id=123, our_sku="TEST-123", display_name="Clean",
+                                      campaign_count=0, status="no_campaigns")],
+                    })
                 if "/v1/sheet-vitrina-v1/ads/" in url:
                     return route.fulfill(json={"items": []})
                 if role == "admin" and test_alerts is not None and url.endswith("/sources-sessions?scope=alerts"):
@@ -277,6 +283,8 @@ def run():
         table.get_by_text("Показать товары", exact=True).click()
         expect(table.locator("#notification-products")).to_contain_text("123 · Clean")
         expect(table.locator("#notification-products")).to_be_visible()
+        expect(table.locator('[data-ads-open-sku="123"]')).to_contain_text("нет кампаний")
+        expect(table.locator("[data-ads-error]")).to_have_text("")
         shot(table, "08-ads-fixture")
         notifications.states["42000001"] = "reserved"
         notifications.states["42000002"] = "shortage"
