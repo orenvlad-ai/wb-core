@@ -1,4 +1,4 @@
-import {ownerPolicyInstructions} from "./owner_policy.mjs";
+import {OWNER_POLICY_MARKER, ownerPolicyInstructions} from "./owner_policy.mjs";
 import {REASONING_EFFORT} from "./constants.mjs";
 import {createHash} from "node:crypto";
 import {readFile} from "node:fs/promises";
@@ -53,7 +53,12 @@ async function roleAssets(role) {
 /** Builds the same Responses API body shape as the frozen evaluator, without credentials. */
 export async function buildResponsesPayload(role, request, reviewId) {
   const assets = await roleAssets(role);
-  const schema = assets.schema;
+  const schema = schemaForStructuredOutput(assets.schema);
+  if (role === "classifier") {
+    // Provider-only metadata. Keep the frozen classification contract intact.
+    schema.properties.owner_policy_marker = {type: "string", enum: [OWNER_POLICY_MARKER]};
+    schema.required.push("owner_policy_marker");
+  }
   const instructions = assets.instructions + ownerPolicyInstructions(role)
     + (role === "classifier" && noframeGapCandidate(request.review_input) ? `\nПрименимый идентификатор объяснения No Frame: [${NOFRAME_GAP_POLICY}].` : "");
   const cachePlan = await buildOptimizedInput(role, withoutEmbeddedMedia(request));
@@ -72,7 +77,7 @@ export async function buildResponsesPayload(role, request, reviewId) {
         type: "json_schema",
         name: `wb_${role}_v1`,
         strict: true,
-        schema: schemaForStructuredOutput(schema)
+        schema
       }
     }
   };

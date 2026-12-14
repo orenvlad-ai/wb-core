@@ -6,7 +6,7 @@ import {readFile} from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
-import {isOwnerDecision, OWNER_POLICY_VERSION} from "../scripts/owner_policy.mjs";
+import {OWNER_POLICY_MARKER, OWNER_POLICY_VERSION} from "../scripts/owner_policy.mjs";
 import {boundedPayload, validStandardUsage} from "./budget.mjs";
 import {calculateJobCost, usageRecord} from "../scripts/cost_accounting.mjs";
 import {MemoryStore} from "../scripts/memory_store.mjs";
@@ -180,8 +180,15 @@ function liveRoleRunner(observedTrace, reservation) {
     } catch (error) {
       fail("OPENAI_OUTPUT_NOT_JSON", "Invalid JSON output");
     }
-    if (role === "classifier" && !isOwnerDecision(parsed)) {
-      fail("OWNER_DECISION_MISSING", "Classification missing current decision version");
+    if (role === "classifier") {
+      const reason = typeof parsed?.route_reason === "string"
+        ? parsed.route_reason.replaceAll(OWNER_POLICY_MARKER, "").trim() : "";
+      if (parsed?.owner_policy_marker !== OWNER_POLICY_MARKER || !reason || /wb-owner-policy-/iu.test(reason)) {
+        fail("OWNER_DECISION_MISSING", "Classification missing or conflicting with current decision version");
+      }
+      // Project only the verified provider value into the legacy internal shape.
+      parsed.route_reason = `${reason} ${parsed.owner_policy_marker}`;
+      delete parsed.owner_policy_marker;
     }
     return {
       output: parsed,
