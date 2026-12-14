@@ -29,6 +29,10 @@ test("server roles pin Astra high, current policy, standard tier, no storage", a
     assert.ok(body.instructions.includes(OWNER_POLICY_MARKER));
     assert.ok(body.max_output_tokens >= 6144);
     assert.equal(body.text.format.strict, true);
+    const schema = body.text.format.schema;
+    assert.equal(schema.required.includes("owner_policy_marker"), role === "classifier");
+    assert.deepEqual(schema.properties.owner_policy_marker,
+      role === "classifier" ? {type: "string", enum: [OWNER_POLICY_MARKER]} : undefined);
   }
 });
 
@@ -64,7 +68,9 @@ async function simulated(inject) {
     let text = "";
     for await (const chunk of req) text += chunk;
     const index = requests.push(JSON.parse(text)) - 1;
-    const event = inject(index, {...response, output_text: JSON.stringify(outputs[index])});
+    const output = index === 0 ? {...outputs[index],
+      route_reason: "Повторной попытки ещё не было.", owner_policy_marker: OWNER_POLICY_MARKER} : outputs[index];
+    const event = inject(index, {...response, output_text: JSON.stringify(output)});
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify(event));
   });
@@ -88,7 +94,32 @@ test("live boundary sends the selected model and charges only actual standard us
   assert.equal(result.ok, true, JSON.stringify(result.error));
   assert.equal(result.data.pipeline.result.versions.model, "gpt-6.3-astra");
   assert.equal(result.requests.length, 3);
+  assert.ok(result.data.pipeline.result.route_reason.includes(OWNER_POLICY_MARKER));
+  assert.ok(!Object.hasOwn(result.data.pipeline.result, "owner_policy_marker"));
   assert.equal(result.data.pipeline.estimated_cost_usd, 0.03492);
+});
+
+test("an echoed current marker is normalized only with a separate verified field", async () => {
+  const result = await simulated((index, event) => index ? event : {...event,
+    output_text: JSON.stringify({...JSON.parse(event.output_text), route_reason: "Похвала " + OWNER_POLICY_MARKER})});
+  assert.equal(result.ok, true);
+  assert.equal(result.data.pipeline.result.route_reason, "Похвала " + OWNER_POLICY_MARKER);
+});
+
+test("free text cannot replace or conflict with the required classifier version", async () => {
+  for (const patch of [
+    {owner_policy_marker: undefined, route_reason: "Объяснение " + OWNER_POLICY_MARKER},
+    {owner_policy_marker: "[wb-owner-policy-2026-12-12-v1]"},
+    {route_reason: "Объяснение [wb-owner-policy-2026-12-12-v1]"},
+    {route_reason: OWNER_POLICY_MARKER}, {route_reason: "   "}, {route_reason: null}
+  ]) {
+    const result = await simulated((_, event) => ({...event,
+      output_text: JSON.stringify({...JSON.parse(event.output_text), ...patch})}));
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "OWNER_DECISION_MISSING");
+    assert.equal(result.error.partial_cost_usd, 0.01164);
+    assert.equal(result.requests.length, 1);
+  }
 });
 
 test("unknown usage after a paid role and truncated output keep partial spend", async () => {

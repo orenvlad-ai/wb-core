@@ -55,29 +55,38 @@ def main():
                 posts.append((route.request.url,route.request.post_data_json))
                 response=route.fetch();
                 if not 200<=response.status<300:
-                    route.fulfill(response=response);raise AssertionError(response.text())
+                    # Propagate a real rejection to the test, without stranding
+                    # Playwright's route callback during browser shutdown.
+                    errors.append((response.status,response.text()))
+                    route.fulfill(response=response)
+                    return
                 route.abort('failed')
+            def submit(expression, payload):
+                try:
+                    return page.evaluate(expression, payload)
+                finally:
+                    assert not errors,errors
             page.route('**/autoanswers/manual/edit',lost)
             page.route('**/autoanswers/review/approve',lost)
             page.goto(base+web.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=settings')
             page.evaluate('detail=>{state.feedbacks.server.detail=detail;state.feedbacks.server.settingsRevision="fixture";}',f.repo.get_feedback(job['feedback_id']))
-            body=dict(processing_key=job['processing_key'],reply='Спасибо за отзыв о товаре.')
-            result=page.evaluate('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_edit_path,body)',body)
+            body=dict(processing_key=job['processing_key'],reply='Здравствуйте. Спасибо за отзыв о товаре.')
+            result=submit('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_edit_path,body)',body)
             assert result['status']=='native_readback' and result['acceptance']['primary_effect']=='reply_draft_saved',result
             assert page.get_by_text('Ответ ещё не опубликован в WB.',exact=True).count()==1
             assert len(posts)==1 and not f.transport.write_calls
-            repeat=page.evaluate('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_edit_path,body)',body)
+            repeat=submit('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_edit_path,body)',body)
             assert len(posts)==1 and repeat['acceptance']['source_ref']['manual_edit_revision']==2
             mismatch=page.evaluate("async key=>OperatorAcceptance.onceFeedback('feedback_reply',key,'foreign-manual-body',async()=>{throw Error('lost');},{manual_reply_sha256:'foreign'})",job['processing_key'])
             assert mismatch['status']=='unknown' and mismatch['acceptance'] is None,mismatch
             digest=result['acceptance']['source_ref']['manual_reply_sha256']
-            approved=page.evaluate('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path,body)',
+            approved=submit('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path,body)',
                 dict(processing_key=job['processing_key'],confirmed=True,reply_sha256=digest))
             assert approved['acceptance']['state']=='processing' and len(posts)==2
             f.transport.readbacks=[{'answer':{'text':body['reply']}}];f.worker.run_once();f.worker.run_once()
             assert len(f.transport.write_calls)==1
             page.reload();page.evaluate('()=>{state.feedbacks.server.settingsRevision="fixture";}')
-            completed=page.evaluate('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path,body)',
+            completed=submit('async body=>postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path,body)',
                 dict(processing_key=job['processing_key'],confirmed=True,reply_sha256=digest))
             assert len(posts)==2 and completed['acceptance']['external_confirmed'] is True,completed
             # Real selected-complaint form, native queue creation under native lock,
