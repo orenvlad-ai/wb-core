@@ -109,6 +109,7 @@ class Fixture:
                 threading.Timer(0.5, lambda: setattr(self, "status", "completed")).start()
             if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH:
                 payload = _sources_payload(now)
+                payload["bots"]["buyer"]["access"] = "valid" if self.status in {"completed","not_needed"} else "unknown"
                 payload["wb_buyer"]["authorization"] = self.recovery(now)
                 payload["wb_buyer"]["capability"] = {
                     "status": "observed" if self.price_ok else "price_unavailable" if self.price_checked else "not_checked",
@@ -181,6 +182,7 @@ def main() -> None:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(fixture.base + DEFAULT_SETTINGS_UI_PATH + "#sources-sessions")
         page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
+        page.locator("#buyerDetails summary").click()
         page.locator('[data-source-recover="buyer"]').click()
         page.wait_for_function("() => !document.querySelector('#buyerViewerFrame').hidden")
         frame_url = page.locator("#buyerViewerFrame").get_attribute("src") or ""
@@ -205,7 +207,7 @@ def main() -> None:
         # A stale final summary from run A must not close the modal for run B.
         fixture.hold_sources_once = True
         fixture.sources_release.clear()
-        page.locator("#reloadSourcesSessionsButton").click()
+        page.locator("#buyerDetails [data-status-reload]").click()
         if not fixture.sources_entered.wait(timeout=2):
             raise AssertionError("stale summary request did not enter")
         fixture.hold_start_once = True
@@ -284,7 +286,7 @@ def main() -> None:
         fixture.hold_sources_once = True
         fixture.sources_entered.clear()
         fixture.sources_release.clear()
-        page.locator("#reloadSourcesSessionsButton").click()
+        page.locator("#buyerDetails [data-status-reload]").click()
         if not fixture.sources_entered.wait(timeout=3):
             raise AssertionError("pre-check summary did not enter")
         page.locator('[data-source-check="buyer"]').click()

@@ -273,6 +273,8 @@ class SheetVitrinaCycleSources:
                         for slot in live._build_temporal_slots(as_of_date=collected.scope[1], current_date=collected.scope[2])}
             if recorded != expected or len(recorded) != sum(item['source_key'] not in local_keys for item in diagnostics['source_slots']):
                 raise CycleStageFailure('collection_full_scope_incomplete')
+        details = {(d["source_key"], d["slot_kind"], d["requested_date"]): d
+                   for d in diagnostics["source_slots"]}
         slots = []
         for status, payload in collected.slots.values():
             accepted = _is_valid_temporal_candidate(source_key=status.source_key,
@@ -320,6 +322,10 @@ class SheetVitrinaCycleSources:
                 missing_count=len(status.missing_nm_ids), policy=policy,
                 payload_present=payload is not None, payload_kind=payload_kind, invalid_payload_reason=invalid,
                 outcome_digest=digest(canonical(_plain_jsonable(payload))), error_code=error_code))
+            if status.source_key in {"seller_funnel_snapshot", "web_source_snapshot", "promo_by_price"}:
+                detail = details.get((status.source_key, status.temporal_slot, status.column_date), {})
+                slots[-1].update(origin=detail.get("origin"), read_at=detail.get("finished_at"),
+                                 missing_ids=list(status.missing_nm_ids)[:25])
         for item in collected.effects['collection_diagnostics']['source_slots']:
             if item.get('origin') == 'not_supported' and (item['source_key'], item['slot_kind'], item['requested_date']) not in captured:
                 slots.append(dict(source_key=item['source_key'], temporal_slot=item['slot_kind'],

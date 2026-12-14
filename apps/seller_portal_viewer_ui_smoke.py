@@ -77,6 +77,7 @@ class Fixture:
             "request_id": self.request_id,
             "running": self.status in {"starting", "awaiting_login", "validating_session"},
             "run_is_final": self.status in {"completed", "not_needed", "stopped", "error"},
+            "organization_confirmed": self.status in {"not_needed", "completed"},
             "viewer_owned": self.status in {"starting", "awaiting_login", "validating_session"},
             "viewer_available": self.status == "awaiting_login",
             "summary": "Вход проверяется" if self.status == "validating_session" else "",
@@ -153,6 +154,7 @@ class Fixture:
             if path == DEFAULT_SOURCES_SESSIONS_PATH:
                 now = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
                 payload = _sources_payload(now)
+                payload["bots"]["seller"]["access"] = "valid" if self.status in {"completed","not_needed"} else "unknown"
                 payload["seller_portal"]["authorization"] = {
                     **payload["seller_portal"]["authorization"], **self.recovery(),
                     "session_status": "session_valid_canonical" if self.status in {"idle", "not_needed", "completed"} else "session_invalid",
@@ -200,6 +202,7 @@ def main() -> None:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(fixture.base + DEFAULT_SETTINGS_UI_PATH + "#sources-sessions")
         page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
+        page.locator("#sellerDetails summary").click()
         page.locator('[data-source-recover="seller"]').click()
         page.wait_for_function("() => !document.querySelector('#sellerViewerFrame').hidden")
         frame_url = page.locator("#sellerViewerFrame").get_attribute("src") or ""
@@ -216,9 +219,9 @@ def main() -> None:
         assert not page.locator("#sellerViewerDialog").evaluate("node => node.open")
         page.locator('[data-source-recover="seller"]').click()
         page.wait_for_function("() => !document.querySelector('#sellerViewerFrame').hidden")
-        assert fixture.starts == 2 and fixture.run_number == 1, "continue must rejoin existing run"
+        assert fixture.starts == 1 and fixture.run_number == 1, "continue must rejoin existing run"
         page.locator("#sellerViewerFinish").click()
-        page.wait_for_function("() => document.querySelector('#sellerSourceBadge')?.innerText === 'Сессия активна'", timeout=10000)
+        page.wait_for_function("() => document.querySelector('#sellerSourceBadge')?.innerText === 'Вход подтверждён'", timeout=10000)
         assert fixture.finishes == 1
         assert not page.locator("#sellerViewerFrame").is_visible()
         page.screenshot(path=str(output / "seller-login-confirmed.png"), full_page=True)
@@ -235,7 +238,7 @@ def main() -> None:
         fixture.fail_verification_once = True
         page.locator("#sellerViewerFinish").click()
         page.wait_for_timeout(900)
-        assert page.locator("#sellerSourceBadge").inner_text() != "Сессия активна", "failed independent probe cannot mark success"
+        assert page.locator("#sellerSourceBadge").inner_text() != "Вход подтверждён", "failed independent probe cannot mark success"
         page.locator("#sellerViewerCancel").click()
         page.wait_for_function("() => document.querySelector('#sellerSourceBadge')?.innerText === 'Вход отменён'", timeout=10000)
         assert fixture.stops[-1] == fixture.run_id

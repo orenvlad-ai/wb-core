@@ -37,6 +37,7 @@ LEGACY_COST_PROXY_1_ARCHIVED_METRIC_KEYS = (
 
 ARCHIVED_PUBLIC_METRIC_KEYS = frozenset(
     (
+        "buyer_price_rub", "spp_proxy", "avg_spp_proxy",
         *ONEC_STOCKS_ARCHIVED_METRIC_KEYS,
         *OUR_WB_ARCHIVED_METRIC_KEYS,
         *OWN_PRODUCT_CAPITAL_ARCHIVED_METRIC_KEYS,
@@ -46,7 +47,7 @@ ARCHIVED_PUBLIC_METRIC_KEYS = frozenset(
         LEGACY_AVG_SELLER_PRICE_DISCOUNTED_METRIC_KEY,
     )
 )
-ARCHIVED_ONLY_SOURCE_KEYS = frozenset({ONEC_STOCKS_SOURCE_KEY, "cost_price"})
+ARCHIVED_ONLY_SOURCE_KEYS = frozenset({ONEC_STOCKS_SOURCE_KEY, "cost_price", "spp_proxy"})
 
 
 def filter_archived_public_metrics(metrics: Iterable[MetricV2Item]) -> list[MetricV2Item]:

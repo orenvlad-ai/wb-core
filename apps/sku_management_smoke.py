@@ -27,7 +27,7 @@ from packages.application.sku_management import (
     calculate_depletion_forecast,
     choose_target_price_configuration,
     select_nearest_supplier_inbound,
-    _select_observed_buyer_price,
+    _published_wallet,
 )
 from packages.application.wb_prices_management import WbPricesManagementBlock, WbPricesSafetyConfig
 from packages.business_time import current_business_date_iso
@@ -139,15 +139,6 @@ class FakeAds:
         return {"result": "ok"}
 
 
-class FakeBuyer:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def fetch(self, request):
-        self.calls += 1
-        return {"snapshot_date": request.snapshot_date, "data": {"items": [{"nmId": NM_ID, "public_buyer_price": 777.0}]}, "diagnostics": {"fresh": True}}
-
-
 class FakeStocksBlock:
     def __init__(self) -> None:
         self.calls = 0
@@ -227,8 +218,7 @@ def main() -> None:
         ads_source = FakeAds()
         prices = WbPricesManagementBlock(runtime=runtime, runtime_dir=runtime_dir, source=prices_source, now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", safety_config=WbPricesSafetyConfig(True, 300))
         ads = SheetVitrinaV1AdsBlock(runtime=runtime, runtime_dir=runtime_dir, source=ads_source, now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", cache_ttl_seconds=0, safety_config=AdsSafetyConfig(True, 100000, __import__("decimal").Decimal("100"), 100000, 300))
-        buyer_source = FakeBuyer()
-        block = SkuManagementBlock(runtime=runtime, runtime_dir=runtime_dir, prices_block=prices, ads_block=ads, stocks_block=FakeStocksBlock(), sales_history=FakeSalesHistory(), buyer_price_source=buyer_source, now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", sleep=lambda _: None, readback_attempts=2, readback_delay_seconds=0)
+        block = SkuManagementBlock(runtime=runtime, runtime_dir=runtime_dir, prices_block=prices, ads_block=ads, stocks_block=FakeStocksBlock(), sales_history=FakeSalesHistory(), now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", sleep=lambda _: None, readback_attempts=2, readback_delay_seconds=0)
         _settings_and_table(block)
         _quick_detail_narrow_call_graph(block, prices_source, ads_source)
         with patch.object(ads, "_load_campaigns", side_effect=RuntimeError("incomplete campaign catalog")):
@@ -236,11 +226,13 @@ def main() -> None:
             detail = block.build_sku_detail(NM_ID, user_key="operator")["row"]
             for row in [*bulk, detail]:
                 assert row["campaign_count"] is None and row["placement_count"] is None
-        missing_sales = SkuManagementBlock(runtime=runtime, runtime_dir=runtime_dir, prices_block=prices, ads_block=ads, stocks_block=FakeStocksBlock(), sales_history=EmptySalesHistory(), buyer_price_source=FakeBuyer(), now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", sleep=lambda _: None, readback_attempts=2, readback_delay_seconds=0)
+        missing_sales = SkuManagementBlock(runtime=runtime, runtime_dir=runtime_dir, prices_block=prices, ads_block=ads, stocks_block=FakeStocksBlock(), sales_history=EmptySalesHistory(), now_factory=lambda: NOW, timestamp_factory=lambda: "2026-07-13T08:00:00Z", sleep=lambda _: None, readback_attempts=2, readback_delay_seconds=0)
         missing_sales_row = next(item for item in missing_sales.build_table(user_key="operator")["rows"] if item["nm_id"] == NM_ID)
         if missing_sales_row["risk"] != "unknown" or missing_sales_row["daily_demand"] is not None:
             raise AssertionError("absent sales samples must remain unknown rather than optimistic zero demand")
-        _price_write(block, runtime, prices_source, buyer_source)
+        with patch("socket.socket.connect", side_effect=AssertionError("unexpected network read")) as connect:
+            _price_write(block, runtime, prices_source)
+            connect.assert_not_called()
         _bid_write_and_stabilization(block, runtime, ads_source)
         _daily_projection(runtime)
     with TemporaryDirectory(prefix="sku-management-default-gates-") as tmp:
@@ -254,6 +246,9 @@ def main() -> None:
 
 def _metric_date_policy_checks() -> None:
     class MetricRuntime:
+        def load_sheet_vitrina_ready_snapshot(self, **kwargs):
+            raise ValueError("no published wallet measurement")
+
         def load_sheet_vitrina_ready_snapshot_covering_date_any_bundle(self, *, column_date):
             return SimpleNamespace(
                 date_columns=["2026-07-23", "2026-07-24", "2026-07-25"],
@@ -303,8 +298,7 @@ def _metric_date_policy_checks() -> None:
     if cumulative.get("ads_sum") != 321 or cumulative.get("ads_sum__date") != "2026-07-24":
         raise AssertionError("exact D-2 advertising spend must use ads_compact evidence")
     snapshots = block._snapshot_projection([NM_ID])[NM_ID]
-    if snapshots.get("buyer_price_rub") != 777 or snapshots.get("buyer_price_rub__date") != "2026-07-24":
-        raise AssertionError("snapshot metrics must use the latest successful non-empty observation")
+    assert "buyer_wallet_price_rub" not in snapshots, "archived public fallback must not supply wallet prices"
     if snapshots.get("promo_participation") != 1 or snapshots.get("promo_participation__date") != "2026-07-24":
         raise AssertionError("empty refresh attempt must not replace the latest successful promo fact")
 
@@ -422,25 +416,8 @@ def _price_configuration_checks() -> None:
     pair = choose_target_price_configuration(target_seller_price=850, current_price=1000, current_discount=10)
     if pair["price"] * (100 - pair["discount"]) / 100 != 850:
         raise AssertionError(f"target price pair mismatch: {pair}")
-    freshest = _select_observed_buyer_price(
-        event_buyer={"value": 700, "quality": "observed", "freshness": "2026-07-12", "source": "public_wb_card"},
-        metrics={"buyer_price_rub": 777, "buyer_price_rub__date": "2026-07-13"},
-    )
-    if freshest["value"] != 777 or freshest["source"] != "web_vitrina_spp_proxy_projection":
-        raise AssertionError("table buyer price must choose the freshest factual public-card observation")
-    refreshed_same_day = _select_observed_buyer_price(
-        event_buyer={"value": 777, "quality": "observed", "freshness": "2026-07-13", "observed_at": "2026-07-13T09:00:00Z"},
-        metrics={"buyer_price_rub": 776, "buyer_price_rub__date": "2026-07-13"},
-        current_buyer={"value": 778, "quality": "observed", "freshness": "2026-07-13", "observed_at": "2026-07-13T10:00:00Z", "source": "spp_proxy_temporal_snapshot"},
-    )
-    if refreshed_same_day["value"] != 778:
-        raise AssertionError("a later same-day public-card refresh must supersede an older mutation readback")
-    missing = _select_observed_buyer_price(
-        event_buyer={"value": 701, "quality": "estimated", "freshness": "2026-07-14"},
-        metrics={},
-    )
-    if missing["value"] is not None or missing["quality"] != "missing":
-        raise AssertionError("calculated buyer price must never substitute missing public confirmation")
+    assert _published_wallet({"buyer_price_rub": 777})["value"] is None
+    assert _published_wallet({"buyer_wallet_price_rub": 375})["value"] == 375
 
 
 def _supplier_inbound_projection_checks() -> None:
@@ -759,7 +736,7 @@ def _quick_detail_narrow_call_graph(block, prices_source, ads_source) -> None:
         raise AssertionError(row)
 
 
-def _price_write(block, runtime, prices_source, buyer_source) -> None:
+def _price_write(block, runtime, prices_source) -> None:
     prices_source.quarantined = True
     try:
         block.preview_price({"nm_id": NM_ID, "target_seller_price": 850}, actor="operator")
@@ -802,7 +779,7 @@ def _price_write(block, runtime, prices_source, buyer_source) -> None:
     facts = preview["preview"]
     if (
         facts["new"]["discountedPrice"] != 850
-        or facts["current_buyer_price"] != 777
+        or facts["current_buyer_price"] is not None
         or facts["product_name"] != "SKU management fixture"
     ):
         raise AssertionError(facts)
@@ -813,8 +790,6 @@ def _price_write(block, runtime, prices_source, buyer_source) -> None:
     )
     if prices_source.goods_by_nm_calls - commit_price_reads_before != 2:
         raise AssertionError("price commit must use one current-tuple read and one matching readback")
-    if buyer_source.calls:
-        raise AssertionError("optional buyer-price enrichment must not block preview or commit")
     if (
         committed["status"] != "success"
         or committed["confirmed_value"] != 850

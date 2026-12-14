@@ -58,16 +58,16 @@ def main() -> None:
         for key, scope, ref in (("spp_proxy", "SKU", "spp_proxy"),
                                 ("avg_spp_proxy", "TOTAL", "spp_proxy"))
     ])
-    assert [item.label_ru for item in proxy_metrics[:2]] == ["СПП без авторизации"] * 2
+    assert not any("spp_proxy" in item.metric_key for item in visible_authenticated_buyer_metrics(proxy_metrics))
     activity_labels = _build_activity_metric_labels_by_source(
         visible_authenticated_buyer_metrics([*proxy_metrics, *metrics])
     )
     assert "СПП покупателя, %" not in activity_labels[SOURCE_KEY]
     assert "СПП с авторизацией" in activity_labels[SOURCE_KEY]
-    assert "СПП без авторизации" in activity_labels["spp_proxy"]
+    assert "spp_proxy" not in activity_labels
     assert _source_key_for_metric_key("buyer_nonwallet_price_rub") == SOURCE_KEY
     assert _source_key_for_metric_key("spp") == "spp"
-    assert _source_key_for_metric_key("spp_proxy") == "spp_proxy"
+    assert not _source_key_for_metric_key("spp_proxy")
     empty_status = ["wb_buyer_authenticated[today_current]", "empty", "", "", "", "", "", 2, 0, "", "account_context_reset=true"]
     assert _updated_cell_status_for_status_row(empty_status) == "updated"
     assert _updated_cell_status_for_status_row([*empty_status[:10], ""]) == ""
@@ -77,7 +77,7 @@ def main() -> None:
         sku_metric_keys={item.metric_key for item in metrics if item.scope == "SKU"},
     )
     assert {item["metric_key"] for item in options} == set(METRIC_KEYS) - {
-        AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, AUTHENTICATED_SPP_METRIC_KEY,
+        AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, AUTHENTICATED_SPP_METRIC_KEY, "buyer_nonwallet_price_rub",
     }
     # A previously published ready sheet has SKU values but no new TOTAL row.
     # The read model must supply a non-zero-only mean without editing that sheet.

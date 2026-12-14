@@ -77,6 +77,11 @@ def _assert_session_probe_payload_normalization() -> None:
         ),
         (
             "session_invalid",
+            {"current_storage_probe": {"ok": False, "status": "seller_portal_session_invalid", "reason": "login_page"}},
+            "login_page",
+        ),
+        (
+            "session_probe_error",
             {
                 "current_storage_probe": {
                     "ok": False,

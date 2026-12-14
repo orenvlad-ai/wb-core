@@ -169,8 +169,9 @@ def _run_unit_checks() -> None:
         table = block.build_goods_table()
         rows_by_nm = {int(row["nmID"]): row for row in table["rows"]}
         primary_row = rows_by_nm[PRIMARY_NM]
-        if primary_row["sppProxy"] != 0.29 or primary_row["sppProxyLabel"] != "29%":
-            raise AssertionError(f"spp_proxy enrichment mismatch: {primary_row}")
+        if (primary_row["effectiveDiscount"] != 0.286 or primary_row["walletPrice"] != 375
+                or primary_row["discountMeasuredAt"] == primary_row["walletMeasuredAt"]):
+            raise AssertionError(f"Published authenticated buyer mismatch: {primary_row}")
         if (
             primary_row["promoEligibleCount"] != 2.0
             or primary_row["promoCandidateCount"] != 3.0
@@ -182,8 +183,8 @@ def _run_unit_checks() -> None:
             raise AssertionError(f"promo reason must describe denominator: {primary_row}")
         size_row = rows_by_nm[SIZE_PRICE_NM]
         if (
-            size_row["sppProxy"] is not None
-            or size_row["sppProxyLabel"] != "н/д"
+            size_row["effectiveDiscount"] is not None
+            or size_row["walletPrice"] is not None
             or size_row["promoCurrentCount"] is not None
             or size_row["promoCandidateCount"] is not None
             or size_row["promoLabel"] != "н/д"
@@ -296,10 +297,10 @@ def _run_http_smoke(*, write_enabled: bool) -> None:
                 raise AssertionError(f"goods route mismatch: {status} {goods}")
             goods_rows_by_nm = {int(row["nmID"]): row for row in goods.get("rows", [])}
             goods_primary = goods_rows_by_nm[PRIMARY_NM]
-            if goods_primary.get("sppProxyLabel") != "29%" or goods_primary.get("promoLabel") != "2 / 4":
+            if goods_primary.get("effectiveDiscount") != 0.286 or goods_primary.get("promoLabel") != "2 / 4":
                 raise AssertionError(f"goods route must expose spp/promo labels: {goods_primary}")
             goods_size = goods_rows_by_nm[SIZE_PRICE_NM]
-            if goods_size.get("sppProxyLabel") != "н/д" or goods_size.get("promoLabel") != "н/д":
+            if goods_size.get("effectiveDiscount") is not None or goods_size.get("promoLabel") != "н/д":
                 raise AssertionError(f"missing spp/promo values must render as n/d fields: {goods_size}")
             status, preview = _post_json(
                 f"{base_url}{DEFAULT_SHEET_PRICES_PREVIEW_PATH}",
@@ -421,6 +422,15 @@ def _seed_prices_read_side(
         snapshot_id="prices-smoke-read-side-2026-07-07",
         as_of_date=as_of_date,
         date_columns=[as_of_date],
+        metadata={"server_cell_presentation": {
+            f"SKU:{PRIMARY_NM}|{key}": {as_of_date: {
+                "source": "wb_buyer_authenticated", "source_as_of_date": as_of_date,
+                "source_observed_at": ts, "metric_observations": [
+                    {"measured_at": ts, "observation_reference": f"run-{ts}:{PRIMARY_NM}"}
+                ],
+            }} for key, ts in (("buyer_wallet_price_rub", "2026-07-07T06:50:00Z"),
+                               ("effective_nonwallet_discount", "2026-07-07T06:10:00Z"))
+        }},
         temporal_slots=[
             SheetVitrinaV1TemporalSlot(
                 slot_key="current",
@@ -433,18 +443,19 @@ def _seed_prices_read_side(
             SheetVitrinaWriteTarget(
                 sheet_name="DATA_VITRINA",
                 write_start_cell="A1",
-                write_rect="A1:C5",
+                write_rect="A1:C6",
                 clear_range="A:Z",
                 write_mode="overwrite",
                 partial_update_allowed=False,
                 header=["label", "key", as_of_date],
                 rows=[
-                    ["Primary SPP proxy", f"SKU:{PRIMARY_NM}|spp_proxy", "0.286"],
+                    ["Discount", f"SKU:{PRIMARY_NM}|effective_nonwallet_discount", "0.286"],
+                    ["Wallet", f"SKU:{PRIMARY_NM}|buyer_wallet_price_rub", 375],
                     ["Primary promo eligible count", f"SKU:{PRIMARY_NM}|promo_count_by_price", promo_eligible_count],
-                    ["Size SPP proxy missing", f"SKU:{SIZE_PRICE_NM}|spp_proxy", ""],
+                    ["Old public", f"SKU:{SIZE_PRICE_NM}|spp_proxy", 0.6],
                     ["Size promo eligible missing", f"SKU:{SIZE_PRICE_NM}|promo_count_by_price", ""],
                 ],
-                row_count=4,
+                row_count=5,
                 column_count=3,
             ),
             SheetVitrinaWriteTarget(

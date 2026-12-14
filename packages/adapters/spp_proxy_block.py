@@ -1,4 +1,4 @@
-"""Adapter boundary for public WB card buyer-price source used by SPP proxy."""
+"""Offline archive fixtures only. There is no WB Card transport."""
 
 from __future__ import annotations
 
@@ -6,23 +6,11 @@ from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 import json
-import os
 import re
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
-from urllib import error, parse, request as urllib_request
-from zoneinfo import ZoneInfo
+from typing import Any, Mapping, Protocol
 
 from packages.contracts.spp_proxy_block import SppProxyRequest
-
-BUSINESS_TIMEZONE = ZoneInfo("Asia/Yekaterinburg")
-PUBLIC_WB_CARD_BASE_URL_ENV = "WB_PUBLIC_CARD_BASE_URL"
-PUBLIC_WB_CARD_API_BASE_URL_ENV = "WB_PUBLIC_CARD_API_BASE_URL"
-PUBLIC_WB_CARD_DEST_ENV = "WB_PUBLIC_CARD_DEST"
-PUBLIC_WB_CARD_TIMEOUT_ENV = "WB_PUBLIC_CARD_TIMEOUT_SECONDS"
-DEFAULT_PUBLIC_WB_CARD_BASE_URL = "https://www.wildberries.ru"
-DEFAULT_PUBLIC_WB_CARD_API_BASE_URL = "https://card.wb.ru"
-DEFAULT_PUBLIC_WB_CARD_DEST = "-1257786"
 
 
 class SppProxySource(Protocol):
@@ -30,10 +18,6 @@ class SppProxySource(Protocol):
 
     def fetch(self, request: SppProxyRequest) -> Mapping[str, Any]:
         raise NotImplementedError("adapter skeleton only")
-
-
-BusinessDateFactory = Callable[[], str]
-HttpGet = Callable[[str, float], tuple[int, str, Mapping[str, str]]]
 
 
 @dataclass(frozen=True)
@@ -65,197 +49,6 @@ class ArtifactBackedPublicWbCardBuyerPriceSource:
         if scenario == "empty":
             return self._artifacts_root / "public_card" / "empty__template__public-card__fixture.json"
         raise ValueError(f"unsupported scenario: {scenario}")
-
-
-class HttpBackedPublicWbCardBuyerPriceSource:
-    """Anonymous HTTP source for current public WB buyer prices."""
-
-    def __init__(
-        self,
-        *,
-        card_base_url: str | None = None,
-        card_api_base_url: str | None = None,
-        dest: str | None = None,
-        timeout_seconds: float | None = None,
-        http_get: HttpGet | None = None,
-        business_date_factory: BusinessDateFactory | None = None,
-    ) -> None:
-        self._card_base_url = (
-            card_base_url
-            or os.environ.get(PUBLIC_WB_CARD_BASE_URL_ENV, "").strip()
-            or DEFAULT_PUBLIC_WB_CARD_BASE_URL
-        ).rstrip("/")
-        self._card_api_base_url = (
-            card_api_base_url
-            or os.environ.get(PUBLIC_WB_CARD_API_BASE_URL_ENV, "").strip()
-            or DEFAULT_PUBLIC_WB_CARD_API_BASE_URL
-        ).rstrip("/")
-        self._dest = str(
-            dest
-            if dest is not None
-            else os.environ.get(PUBLIC_WB_CARD_DEST_ENV, "").strip() or DEFAULT_PUBLIC_WB_CARD_DEST
-        )
-        self._dest = _normalize_public_dest(self._dest)
-        self._timeout_seconds = (
-            timeout_seconds
-            if timeout_seconds is not None
-            else _float_env(PUBLIC_WB_CARD_TIMEOUT_ENV, 20.0)
-        )
-        self._http_get = http_get or _anonymous_http_get
-        self._business_date_factory = business_date_factory or _current_business_date
-
-    def for_destination(self, dest: str) -> "HttpBackedPublicWbCardBuyerPriceSource":
-        """Return an isolated anonymous source for one explicit WB destination."""
-
-        return HttpBackedPublicWbCardBuyerPriceSource(
-            card_base_url=self._card_base_url,
-            card_api_base_url=self._card_api_base_url,
-            dest=_normalize_public_dest(dest),
-            timeout_seconds=self._timeout_seconds,
-            http_get=self._http_get,
-            business_date_factory=self._business_date_factory,
-        )
-
-    def fetch(self, request: SppProxyRequest) -> Mapping[str, Any]:
-        if request.snapshot_date != self._business_date_factory():
-            return {
-                "snapshot_date": request.snapshot_date,
-                "requested_nm_ids": request.nm_ids,
-                "source": {
-                    "mode": "public_wb_card_buyer_price",
-                    "endpoint": "GET /catalog/{nmId}/detail.aspx",
-                    "temporal_capability": "current_only",
-                    "status": "historical_unavailable",
-                    "auth_context": "anonymous",
-                },
-                "data": {"items": []},
-                "diagnostics": {
-                    "current_only": True,
-                    "reason": "historical public card buyer price is unavailable",
-                },
-            }
-
-        items: list[dict[str, Any]] = []
-        missing: list[dict[str, Any]] = []
-        for nm_id in request.nm_ids:
-            item = self._fetch_one(nm_id)
-            if item.get("public_buyer_price") is None:
-                missing.append(item)
-            else:
-                items.append(item)
-        return {
-            "snapshot_date": request.snapshot_date,
-            "requested_nm_ids": request.nm_ids,
-            "source": {
-                "mode": "public_wb_card_buyer_price",
-                "endpoint": "GET /catalog/{nmId}/detail.aspx + public card API fallback",
-                "temporal_capability": "current_only",
-                "auth_context": "anonymous",
-                "region_context": f"dest={self._dest}",
-            },
-            "data": {"items": items},
-            "diagnostics": {
-                "requested_count": len(request.nm_ids),
-                "covered_count": len(items),
-                "missing_count": len(missing),
-                "missing": missing[:20],
-                "region_context": f"dest={self._dest}",
-            },
-        }
-
-    def _fetch_one(self, nm_id: int) -> dict[str, Any]:
-        card_url = public_wb_card_url(nm_id, base_url=self._card_base_url)
-        diagnostics: dict[str, Any] = {"card_url": card_url}
-        try:
-            status, body, headers = self._http_get(card_url, self._timeout_seconds)
-        except Exception as exc:  # pragma: no cover - live transport fallback
-            status, body, headers = 0, "", {}
-            diagnostics["card_http_error"] = str(exc)
-        diagnostics["card_http_status"] = status
-        if _looks_like_wb_antibot(body, headers):
-            diagnostics["card_antibot"] = True
-
-        extracted = extract_public_buyer_price_from_wb_card_html(body, nm_id=nm_id)
-        if extracted.price is not None:
-            return {
-                "nmId": nm_id,
-                "public_buyer_price": extracted.price,
-                "card_url": card_url,
-                "parse_method": extracted.method,
-                "diagnostics": {**diagnostics, **extracted.diagnostics},
-            }
-
-        diagnostics["card_parse_detail"] = extracted.detail
-        for api_url in self._public_api_urls(nm_id):
-            try:
-                api_status, api_body, api_headers = self._http_get(api_url, self._timeout_seconds)
-            except Exception as exc:  # pragma: no cover - live transport fallback
-                diagnostics.setdefault("api_errors", []).append({"url": api_url, "error": str(exc)})
-                continue
-            api_diag = {"url": api_url, "status": api_status}
-            if _looks_like_wb_antibot(api_body, api_headers):
-                api_diag["antibot"] = True
-            try:
-                payload = json.loads(api_body)
-            except json.JSONDecodeError:
-                diagnostics.setdefault("api_attempts", []).append({**api_diag, "json": "invalid"})
-                continue
-            api_extracted = extract_public_buyer_price_from_public_card_json(payload, nm_id=nm_id)
-            diagnostics.setdefault("api_attempts", []).append({**api_diag, **api_extracted.diagnostics})
-            if api_extracted.price is not None:
-                return {
-                    "nmId": nm_id,
-                    "public_buyer_price": api_extracted.price,
-                    "card_url": card_url,
-                    "api_url": api_url,
-                    "parse_method": api_extracted.method,
-                    "diagnostics": diagnostics,
-                }
-
-        return {
-            "nmId": nm_id,
-            "public_buyer_price": None,
-            "card_url": card_url,
-            "parse_method": "",
-            "diagnostics": diagnostics,
-        }
-
-    def _public_api_urls(self, nm_id: int) -> list[str]:
-        query = parse.urlencode(
-            {
-                "appType": "1",
-                "curr": "rub",
-                "dest": self._dest,
-                "spp": "30",
-                "ab_testing": "false",
-                "nm": str(nm_id),
-            }
-        )
-        legacy_query = parse.urlencode(
-            {
-                "appType": "1",
-                "curr": "rub",
-                "dest": self._dest,
-                "spp": "30",
-                "nm": str(nm_id),
-            }
-        )
-        return [
-            f"{self._card_api_base_url}/cards/v4/detail?{legacy_query}",
-            f"{self._card_api_base_url}/cards/v2/detail?{query}",
-            f"{self._card_api_base_url}/cards/detail?{legacy_query}",
-        ]
-
-
-def public_wb_card_url(nm_id: int, *, base_url: str = DEFAULT_PUBLIC_WB_CARD_BASE_URL) -> str:
-    return f"{base_url.rstrip('/')}/catalog/{int(nm_id)}/detail.aspx"
-
-
-def _normalize_public_dest(value: str) -> str:
-    normalized = str(value or "").strip()
-    if not re.fullmatch(r"-?\d+(?:,-?\d+)*", normalized):
-        raise ValueError("WB public card destination must be a comma-separated integer list")
-    return normalized
 
 
 def extract_public_buyer_price_from_wb_card_html(
@@ -583,46 +376,6 @@ def _looks_like_wb_antibot(body: str, headers: Mapping[str, str]) -> bool:
         or "почти готово" in body_text
         or "data-site-key" in body_text
     )
-
-
-def _anonymous_http_get(url: str, timeout_seconds: float) -> tuple[int, str, Mapping[str, str]]:
-    req = urllib_request.Request(
-        url=url,
-        method="GET",
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36"
-            ),
-            "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.7",
-        },
-    )
-    try:
-        with urllib_request.urlopen(req, timeout=timeout_seconds) as response:
-            body = response.read().decode("utf-8", errors="replace")
-            return int(response.status), body, dict(response.headers.items())
-    except error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return int(exc.code), body, dict(exc.headers.items())
-    except error.URLError as exc:
-        raise RuntimeError(f"public WB card request transport failed: {exc}") from exc
-
-
-def _current_business_date() -> str:
-    from datetime import datetime
-
-    return datetime.now(BUSINESS_TIMEZONE).date().isoformat()
-
-
-def _float_env(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
 
 
 def _int_or_none(value: Any) -> int | None:

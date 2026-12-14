@@ -2,7 +2,14 @@
     const root = document.querySelector("[data-notifications]");
     const endpoint = WEB_VITRINA_CONFIG.fbo_notifications_path;
     const allowed = Array.isArray(WEB_VITRINA_CONFIG.allowed_tabs) && WEB_VITRINA_CONFIG.allowed_tabs.includes("factory-order");
-    if (!root || !endpoint || !allowed) return;
+    const botsPath = WEB_VITRINA_CONFIG.wb_bot_notifications_path;
+    if (!root || (!botsPath && (!endpoint || !allowed))) return;
+    const pref = "wbc:bot-notifications:" + String(WEB_VITRINA_CONFIG.user_config_key || "local_operator");
+    const sources = {fbo: [], bots: []};
+    function botsEnabled() {
+      try { return Boolean(botsPath) && localStorage.getItem(pref) !== "off"; }
+      catch (_) { return Boolean(botsPath); }
+    }
     root.hidden = false;
     const bell = root.querySelector("[data-notification-bell]");
     const panel = root.querySelector("[data-notification-panel]");
@@ -42,7 +49,18 @@
         const shortageText = shortages.map(function(row) { return "SKU " + String(row.nm_id || row.vendor_code || "—") + ": не хватает " + number(row.missing) + " шт."; }).join("\n");
         detail.textContent = [facts, qty !== undefined && qty !== null ? number(qty) + " шт." : "", item.detail || (["missing_source", "reservation_pending"].includes(kind) ? "Товар ещё не зарезервирован." : ""), shortageText].filter(Boolean).join("\n");
         article.appendChild(detail);
-        if (item.supply_id) {
+        if (item.type === "wb_bot") {
+          detail.textContent = item.detail;
+          const action = document.createElement("button"); action.type = "button";
+          action.textContent = "Открыть";
+          action.addEventListener("click", function() {
+            const url = new URL(WEB_VITRINA_CONFIG.settings_path, location.origin);
+            url.hash = "sources-sessions";
+            url.searchParams.set("bot", item.bot);
+            location.assign(url.toString());
+          });
+          article.appendChild(action);
+        } else if (item.supply_id) {
           const action = document.createElement("button"); action.type = "button";
           action.textContent = kind === "fbo_cost_unallocated" ? "Открыть" : "Уточнить";
           action.addEventListener("click", function() { openSupply(String(item.supply_id)); });
@@ -57,21 +75,28 @@
       if (loading) return;
       loading = true;
       feedback.textContent = "Читаем уведомления…";
-      try {
-        const response = await fetch(endpoint, {headers: {Accept: "application/json"}, cache: "no-store"});
-        const payload = await response.json();
-        if (!response.ok) throw new Error("HTTP " + response.status);
-        const rows = Array.isArray(payload.notifications) ? payload.notifications : [];
-        const unique = new Map();
-        rows.forEach(function(item) { if (item && item.id) unique.set(String(item.id), item); });
-        items = Array.from(unique.values()); available = true;
-        feedback.textContent = items.length ? "" : ["disabled", "schema_absent"].includes(payload.status) ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
-        render();
-      } catch (_) {
-        feedback.textContent = "Не удалось обновить уведомления. Откройте панель ещё раз для проверки.";
-        // Keep the last known unresolved work visible on a read failure.
-        render();
-      } finally { loading = false; }
+      const urls = {fbo: allowed && endpoint, bots: botsEnabled() && botsPath};
+      let failed = false, fboDisabled = false;
+      await Promise.all(Object.entries(urls).map(async ([key, url]) => {
+        if (!url) { sources[key] = []; return; }
+        try {
+          const response = await fetch(url, {headers: {Accept:"application/json"}, cache:"no-store"});
+          const payload = await response.json();
+          if (!response.ok || !Array.isArray(payload.notifications)) throw new Error("unavailable");
+          if (key === "fbo") fboDisabled = ["disabled","schema_absent"].includes(payload.status);
+          sources[key] = payload.notifications;
+          available = true;
+        } catch (_) { failed = true; } // Preserve this feed's last known items.
+      }));
+      const unique = new Map();
+      [...sources.fbo, ...(botsEnabled() ? sources.bots : [])].forEach(function(item) {
+        if (item && item.id) unique.set(String(item.id), item);
+      });
+      items = Array.from(unique.values());
+      feedback.textContent = failed ? "Не удалось обновить уведомления. Откройте панель ещё раз для проверки." :
+        items.length ? "" : fboDisabled ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
+      loading = false;
+      render();
     }
     function openSupply(supplyId) {
       const button = document.querySelector('[data-unified-tab-button="factory-order"]');
@@ -114,6 +139,7 @@
       if ((event.data || {}).type === "sheet_vitrina_v1_operator_embed_pointerdown") close(false);
     });
     window.addEventListener("storage", function(event) {
+      if (event.key === pref) { void load(); return; }
       if (event.key !== readKey) return;
       try { const value = JSON.parse(event.newValue || "[]"); if (Array.isArray(value)) seen = value; } catch (_) {}
       render();

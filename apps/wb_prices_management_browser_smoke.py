@@ -52,18 +52,25 @@ def main() -> None:
                 if page.locator(removed_selector).count():
                     raise AssertionError(f"removed prices filter is still present: {removed_selector}")
             table_text = page.locator("[data-prices-table]").inner_text()
-            if "СПП" not in table_text or "29%" not in table_text:
+            if ("СПП с авторизацией" not in table_text or "28,60%" not in table_text
+                    or "Цена покупателя с кошельком" not in table_text or "375" not in table_text):
                 raise AssertionError(f"SPP column must render by default, got: {table_text}")
+            row = page.locator(f'[data-prices-row="{PRIMARY_NM}"]')
+            for value, instant in (("375", "10:50"), ("28,60%", "10:10")):
+                cell = row.locator("td").filter(has_text=value).filter(has_text=instant)
+                assert cell.count() == 1, (value, instant, row.inner_text())
+            assert not page.locator('[data-sku-management-subpanel="general"]').is_visible()
+            assert "SPP Proxy" not in table_text and "Цена без кошелька" not in table_text
             if "Акции" not in table_text or "2 / 4" not in table_text:
                 raise AssertionError(f"promo column must render by default, got: {table_text}")
             page.locator("[data-prices-column-manager] summary").click()
             if not page.locator("[data-prices-column-controls]").is_visible():
                 raise AssertionError("prices column menu must open")
-            page.locator('[data-prices-column-id="spp"]').uncheck()
+            page.locator('[data-prices-column-id="effective_discount"]').uncheck()
             table_text = page.locator("[data-prices-table]").inner_text()
-            if "СПП" in table_text or "29%" in table_text:
+            if "СПП" in table_text or "28,60%" in table_text:
                 raise AssertionError(f"SPP column must hide, got: {table_text}")
-            page.locator('[data-prices-column-id="spp"]').check()
+            page.locator('[data-prices-column-id="effective_discount"]').check()
             guard_text = page.locator("[data-prices-guard]").inner_text()
             if "выключено" not in guard_text:
                 raise AssertionError(f"write-disabled guard text mismatch: {guard_text}")

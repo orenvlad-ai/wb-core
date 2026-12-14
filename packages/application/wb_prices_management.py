@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
 from packages.application import sku_catalog
+from packages.application.sheet_vitrina_v1_authenticated_buyer import load_visible_snapshot, published_buyer_rows
 from packages.adapters.wb_prices_management import HttpBackedWbPricesManagementSource, WbPricesApiError, WbPricesManagementSource
 from packages.application.change_registry_writer import (
     InternalWriterRegistry,
@@ -645,9 +646,10 @@ class WbPricesManagementBlock:
             "ourSku": str(enrichment.get("our_sku") or ""),
             "barcode": str(enrichment.get("barcode") or enrichment.get("primary_barcode") or ""),
             "photoUrl": str(enrichment.get("photo_url") or ""),
-            "sppProxy": read_side.get("sppProxy"),
-            "sppProxyLabel": str(read_side.get("sppProxyLabel") or "н/д"),
-            "sppProxyReason": str(read_side.get("sppProxyReason") or ""),
+            "walletPrice": read_side.get("walletPrice"),
+            "walletMeasuredAt": read_side.get("walletMeasuredAt", ""),
+            "effectiveDiscount": read_side.get("effectiveDiscount"),
+            "discountMeasuredAt": read_side.get("discountMeasuredAt", ""),
             "promoEligibleCount": read_side.get("promoEligibleCount"),
             "promoCandidateCount": read_side.get("promoCandidateCount"),
             "promoCurrentCount": read_side.get("promoCurrentCount"),
@@ -687,9 +689,6 @@ class WbPricesManagementBlock:
         requested = _dedupe_ints([int(value) for value in nm_ids])
         result = {
             nm_id: {
-                "sppProxy": None,
-                "sppProxyLabel": "н/д",
-                "sppProxyReason": "spp_proxy source is unavailable",
                 "promoEligibleCount": None,
                 "promoCandidateCount": None,
                 "promoCurrentCount": None,
@@ -702,18 +701,16 @@ class WbPricesManagementBlock:
             return result
 
         try:
-            snapshot = self.runtime.load_sheet_vitrina_ready_snapshot()
+            snapshot = load_visible_snapshot(self.runtime, self.now_factory())
         except Exception as exc:
             reason = f"ready snapshot unavailable: {exc}"
             for row in result.values():
-                row["sppProxyReason"] = reason
                 row["promoReason"] = reason
             return result
 
         data_sheet = next((sheet for sheet in getattr(snapshot, "sheets", []) if sheet.sheet_name == "DATA_VITRINA"), None)
         if data_sheet is None:
             for row in result.values():
-                row["sppProxyReason"] = "DATA_VITRINA sheet is unavailable"
                 row["promoReason"] = "DATA_VITRINA sheet is unavailable"
             return result
 
@@ -725,17 +722,15 @@ class WbPricesManagementBlock:
         }
         promo_context_cache: dict[str, tuple[float | None, str, dict[int, float], set[int], str, str | None]] = {}
 
+        buyers = published_buyer_rows(snapshot, requested)
         for nm_id in requested:
-            spp_value, spp_date = _latest_metric_value(
-                row_by_id.get(f"SKU:{nm_id}|spp_proxy"),
-                date_columns=date_columns,
+            published = buyers[nm_id]
+            result[nm_id].update(
+                walletPrice=published.get("buyer_wallet_price_rub"),
+                walletMeasuredAt=published.get("buyer_wallet_price_rub__observed_at", ""),
+                effectiveDiscount=published.get("effective_nonwallet_discount"),
+                discountMeasuredAt=published.get("effective_nonwallet_discount__observed_at", ""),
             )
-            if spp_value is None:
-                result[nm_id]["sppProxyReason"] = "spp_proxy value is unavailable in latest ready snapshot"
-            else:
-                result[nm_id]["sppProxy"] = spp_value
-                result[nm_id]["sppProxyLabel"] = _format_percent_label(spp_value)
-                result[nm_id]["sppProxyReason"] = f"source=DATA_VITRINA metric=spp_proxy date={spp_date}"
 
             promo_eligible, promo_date = _latest_metric_value(
                 row_by_id.get(f"SKU:{nm_id}|promo_count_by_price"),
