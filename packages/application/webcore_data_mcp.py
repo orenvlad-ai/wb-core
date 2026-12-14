@@ -4734,6 +4734,8 @@ def _bounded_limit(value: Any, default_limit: int) -> int:
 
 def _infer_source_key(value: str) -> str:
     text = value.lower()
+    if "spp_proxy" in text or "buyer_price_rub" in text:
+        return ""
     known = (
         "fin_report_daily",
         "sales_funnel_history",
@@ -4744,7 +4746,6 @@ def _infer_source_key(value: str) -> str:
         "ads_bids",
         "prices_snapshot",
         "promo_by_price",
-        "spp_proxy",
         "spp",
         "web_source_snapshot",
     )

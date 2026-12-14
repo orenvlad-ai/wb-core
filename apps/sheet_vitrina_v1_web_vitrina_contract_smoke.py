@@ -322,28 +322,15 @@ def main() -> None:
         ):
             if archived_row_id in rows_by_id:
                 raise AssertionError(f"archived metric leaked into active web contract: {archived_row_id}")
-        seller_change_row = rows_by_id[f"SKU:{enabled[0].nm_id}|{SELLER_PRICE_CHANGE_RUB_METRIC_KEY}"]
+        assert f"SKU:{enabled[0].nm_id}|{SELLER_PRICE_CHANGE_RUB_METRIC_KEY}" not in rows_by_id
+        assert f"SKU:{enabled[0].nm_id}|{BUYER_PRICE_RUB_METRIC_KEY}" not in rows_by_id
         bid_change_row = rows_by_id[f"SKU:{enabled[0].nm_id}|{ADVERTISING_BID_CHANGE_RUB_METRIC_KEY}"]
-        buyer_price_row = rows_by_id[f"SKU:{enabled[0].nm_id}|{BUYER_PRICE_RUB_METRIC_KEY}"]
-        if (
-            seller_change_row.metric_label != "Изменение нашей цены, ₽"
-            or seller_change_row.section != "Цены"
-            or seller_change_row.format != "rub"
-        ):
-            raise AssertionError(f"seller price action metadata mismatch, got {seller_change_row}")
         if (
             bid_change_row.metric_label != "Изменение рекламной ставки, ₽"
             or bid_change_row.section != "Реклама"
             or bid_change_row.format != "rub"
         ):
             raise AssertionError(f"advertising bid action metadata mismatch, got {bid_change_row}")
-        if (
-            buyer_price_row.metric_label != "Цена для покупателя, ₽"
-            or buyer_price_row.section != "Цены"
-            or buyer_price_row.format != "rub"
-            or buyer_price_row.values_by_date != {"2026-04-19": 777.25, "2026-04-20": 778.0}
-        ):
-            raise AssertionError(f"buyer price metadata mismatch, got {buyer_price_row}")
 
         if payload.capabilities.exportable or not payload.capabilities.grid_library_agnostic:
             raise AssertionError(f"capabilities mismatch, got {payload.capabilities}")

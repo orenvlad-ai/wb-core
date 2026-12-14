@@ -75,7 +75,19 @@ def schedules(cleaner, principal: Principal, generation: str) -> dict:
         settings=cleaner._settings(c)
         rows=c.execute('SELECT schedule_id,local_time,enabled,owner,actor_authority,generation FROM cleaner_daily_schedules WHERE account=? ORDER BY local_time,schedule_id',(cleaner.key,)).fetchall() if available else []
     ready,reason=policy_ready(cleaner.store.registry.runtime_dir)
-    return dict(revision=settings['revision'],timezone='Asia/Yekaterinburg',
+    onboarding_status=None
+    if cleaner.store.separated:
+        from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+        from packages.application.search_cluster_cleaner_web import stage_e_config_path
+        auth=CleanerAuthority(cleaner.store.admission_dir or stage_e_config_path().parent,cleaner.store)
+        try:
+            policy=auth.daily_policy(auth._read(auth.path) if auth.path.exists() else {},cleaner,generation)
+            onboarding_status='both' if policy.get('include_manual') is True else 'daily'
+        except CleanerError as exc:
+            onboarding_status='off' if exc.code=='daily_policy_inactive' else 'unknown'
+        except (KeyError,TypeError,ValueError):
+            onboarding_status='unknown'
+    return dict(revision=settings['revision'],timezone='Asia/Yekaterinburg',onboarding_status=onboarding_status,
                 effective=available and ready and bool(settings['baseline_ready']) and not settings['enabled'],
                 pause_reason='Ожидается обновление схемы расписания' if not available else reason or ('Исходная база не подтверждена' if not settings['baseline_ready'] else ''),
                 schedules=[dict(id=r['schedule_id'],time=r['local_time'],enabled=bool(r['enabled']),owner=r['owner']) for r in rows] if rows else [dict(id='default',time='03:45',enabled=False,owner='')],
@@ -497,6 +509,30 @@ class DailyCleanerScheduler:
                       (state,reason,discovered,json.dumps(merged,ensure_ascii=False),self.cleaner.clock(),
                        self.cleaner.key,item['schedule_id'],item['local_date']))
 
+    def _prepare_active(self, item):
+        """Both triggers resolve the current WB catalog and run the same checks."""
+        cleaner=self.cleaner
+        from packages.adapters.search_cluster_cleaner_wb import CleanerWbSource
+        source=self.source_factory() if self.source_factory else CleanerWbSource.from_env(cleaner.account)
+        from packages.application.search_cluster_cleaner_batch_eligibility import checked_catalog
+        targets,_=checked_catalog(source)
+        active=[t for t in targets if t.payment_type=='cpm' and t.status==9]
+        rows=eligibility_rows(cleaner,self.generation,active,fixture_admission=self.fixture_admission)
+        extra={}
+        if self.onboarding is not None and cleaner.store.separated:
+            rows,extra=self.onboarding.select(self,item,source,active,rows)
+        return active,rows,extra
+
+    def prepare_manual(self, batch, principal):
+        if not self.cleaner.store.separated or not self.onboarding or principal.site_owner:
+            raise CleanerError('manual_grant_required','Автоподключение для ручной чистки выключено',409)
+        item=dict(batch_id=batch['batch_id'], actor=principal.username.strip().casefold(),
+                  manual_plan=batch['preparation'])
+        self.onboarding._current(self, item)
+        _,_,extra=self._prepare_active(item)
+        self.onboarding._current(self, item)
+        return extra['onboarding']
+
     def _enqueue(self,item):
         cleaner=self.cleaner
         if not self._deployment_ready():raise CleanerError('deployment_blocked','Выпуск сервиса не завершён',503)
@@ -504,17 +540,7 @@ class DailyCleanerScheduler:
             schedule=c.execute('SELECT * FROM cleaner_daily_schedules WHERE account=? AND schedule_id=?',
                                (cleaner.key,item['schedule_id'])).fetchone()
         if not self._bound(item,schedule):raise CleanerError('schedule_changed','Расписание изменилось до запуска',409)
-        from packages.adapters.search_cluster_cleaner_wb import CleanerWbSource
-        source=self.source_factory() if self.source_factory else CleanerWbSource.from_env(cleaner.account)
-        targets,errors,statuses=source.catalog(with_statuses=True)
-        if any(not (error.startswith('adverts_missing:') and error.removeprefix('adverts_missing:').isdigit()
-                    and statuses.get(int(error.removeprefix('adverts_missing:'))) in {7,-1}) for error in errors):
-            raise CleanerError('campaign_catalog_incomplete','Каталог WB вернул неполные данные',409)
-        active=[t for t in targets if t.payment_type=='cpm' and t.status==9]
-        rows=eligibility_rows(cleaner,self.generation,active,fixture_admission=self.fixture_admission)
-        extra={}
-        if self.onboarding is not None and cleaner.store.separated:
-            rows,extra=self.onboarding.select(self,item,source,active,rows)
+        active,rows,extra=self._prepare_active(item)
         selected=[r for r in rows if r['eligible'] and r['status']=='active']
         discovered=len({t.advert_id for t in active})
         if not selected:

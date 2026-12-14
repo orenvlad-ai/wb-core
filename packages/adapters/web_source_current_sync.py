@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
+from packages.application.wb_bot_status import PROBE, seller_evidence
 from dataclasses import asdict, dataclass, is_dataclass
 from decimal import Decimal
 import hashlib
@@ -403,6 +405,27 @@ class ShellBackedWebSourceCurrentSync:
         )
 
     def _ensure_seller_portal_session_ready(self) -> None:
+        context = PROBE.get()
+        deadline = monotonic() + min(self.config.timeout_sec, 45)
+        for attempt in range(2):
+            try:
+                self._probe_seller_portal(max(1, deadline - monotonic()))
+                return
+            except (subprocess.TimeoutExpired, OSError, RuntimeError) as error:
+                if str(error).startswith("seller_portal_session_missing"):
+                    seller_evidence("login_required")
+                    raise
+                if not str(error).startswith("seller_portal_session_probe_failed"):
+                    if not isinstance(error, (subprocess.TimeoutExpired, OSError)):
+                        raise
+                state = (context[0].get("wb_bots", {}).get("seller", {}) if context else {})
+                retry = bool(context and not attempt and not state.get("retried")
+                             and deadline - monotonic() > 5 and not isinstance(error, OSError))
+                seller_evidence("unknown", retry=retry)
+                if not retry:
+                    raise
+
+    def _probe_seller_portal(self, timeout: float) -> None:
         storage_state_path = self.config.wb_web_bot_dir / "storage_state.json"
         if not storage_state_path.exists():
             raise RuntimeError(
@@ -424,7 +447,7 @@ class ShellBackedWebSourceCurrentSync:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=min(self.config.timeout_sec, 45),
+            timeout=timeout,
         )
         if probe.returncode != 0:
             stderr_tail = probe.stderr.strip()[-800:]
@@ -470,7 +493,10 @@ class ShellBackedWebSourceCurrentSync:
                     }
                 else:
                     unique_supplier_ids = set()
-                if unique_supplier_ids and unique_supplier_ids != {expected_supplier_id}:
+                if not unique_supplier_ids:
+                    raise RuntimeError("seller_portal_session_probe_failed: supplier_unknown")
+                if unique_supplier_ids != {expected_supplier_id}:
+                    seller_evidence("wrong_org" if expected_supplier_id not in unique_supplier_ids else "unknown")
                     expected_label = str(self.config.canonical_supplier_label or "").strip()
                     details = "; ".join(
                         part
@@ -482,21 +508,14 @@ class ShellBackedWebSourceCurrentSync:
                         if part
                     )
                     raise RuntimeError(f"seller_portal_wrong_supplier: {details}")
+                seller_evidence("valid")
             return
 
-        status = str(payload.get("status") or "").strip() or "seller_portal_session_invalid"
-        final_url = str(payload.get("final_url") or "").strip()
-        title = str(payload.get("title") or "").strip()
-        details = "; ".join(
-            part
-            for part in [
-                f"final_url={final_url}" if final_url else "",
-                f"title={title}" if title else "",
-                "manual_relogin_required=login_and_save_state",
-            ]
-            if part
-        )
-        raise RuntimeError(f"{status}: {details}")
+        reason = str(payload.get("reason") or "")
+        if reason in {"login_page", "login_redirect", "two_factor_required", "security_challenge"}:
+            seller_evidence("login_required" if reason.startswith("login_") else reason)
+            raise RuntimeError(f"seller_portal_session_invalid: {reason}")
+        raise RuntimeError("seller_portal_session_probe_failed: unconfirmed")
 
 
 def _build_env(env_path: Path) -> dict[str, str]:
@@ -634,6 +653,7 @@ import json
 import sys
 import base64
 from pathlib import Path
+from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -701,7 +721,8 @@ with sync_playwright() as playwright:
         analytics_user_id = str(decoded.get("idUser") or "").strip()
     browser.close()
 
-login_redirect = "seller-auth.wildberries.ru" in final_url
+host = urlparse(final_url).hostname
+login_redirect = host == "seller-auth.wildberries.ru"
 has_validate_401 = 401 in auth_validate_statuses
 body_markers = {
     "login_page": any(
@@ -710,8 +731,7 @@ body_markers = {
             "вход в wb партнёры",
             "вход на портал",
             "введите номер телефона",
-            "войти",
-            "seller-auth",
+            "введите телефон для входа",
         )
     ),
     "captcha_or_challenge": any(
@@ -734,27 +754,32 @@ body_markers = {
         )
     ),
 }
-login_markers = bool(body_markers["login_page"])
-ok = not login_redirect and not has_validate_401 and not login_markers
-if ok:
-    reason = "valid"
-elif login_redirect:
-    reason = "login_redirect"
-elif has_validate_401:
-    reason = "validate_401"
+seller_page = host == "seller.wildberries.ru"
+if not (seller_page or login_redirect):
+    reason = "unexpected_page"
 elif body_markers["captcha_or_challenge"]:
     reason = "security_challenge"
 elif body_markers["access_denied"]:
     reason = "access_denied"
-elif login_markers:
-    reason = "login_page"
+elif any(marker in body_text for marker in ("введите код", "код из смс", "отправили код")):
+    reason = "two_factor_required"
+elif login_redirect or body_markers["login_page"]:
+    reason = "login_redirect" if login_redirect else "login_page"
+elif has_validate_401:
+    reason = "validate_401"
+elif any(200 <= status < 300 for status in auth_validate_statuses) or (
+        (current_supplier_id or analytics_supplier_id)
+        and any(marker in body_text for marker in ("мои поисковые запросы", "поисковые запросы", "аналитика продавца"))):
+    reason = "valid"
 else:
-    reason = "unknown_invalid"
+    reason = "unverified_page"
+ok = reason == "valid"
+explicit = reason in {"login_redirect", "login_page", "two_factor_required", "security_challenge"}
 print(
     json.dumps(
         {
             "ok": ok,
-            "status": "ok" if ok else "seller_portal_session_invalid",
+            "status": "ok" if ok else "seller_portal_session_invalid" if explicit else "seller_portal_session_probe_failed",
             "reason": reason,
             "final_url": final_url,
             "title": title,

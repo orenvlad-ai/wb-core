@@ -57,7 +57,7 @@ class BacklogTests(unittest.TestCase):
                 self.runtime.save_nomenclature_item(dict(item_id='fixture-' + str(row['nm_id']), nm_id=row['nm_id'],
                     our_sku='fixture-' + str(row['nm_id']), is_active=True, created_at=STAMP, updated_at=STAMP))
         self.counters = {argument: Source(block.source_key) for argument, block in _build_counting_blocks().items()}
-        self.counters.update(spp_proxy_block=Source('spp_proxy'), promo_live_source_block=Source('promo_by_price'))
+        self.counters.update(promo_live_source_block=Source('promo_by_price'))
         # Archived ONEC is deliberately unavailable, never silently excluded
         # from the full source request or turned into a zero operand.
         self.block = live.SheetVitrinaV1LivePlanBlock(self.runtime, now_factory=lambda: NOW,

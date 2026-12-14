@@ -29,6 +29,7 @@ POLICY = '.wb-buyer-cycle-policy.json'
 DEFAULT_BUDGET_SECONDS = 2400.0
 DEFAULT_RESERVE_SECONDS = 9600.0
 MAX_BATCH = 40
+HUMAN_STEPS = frozenset({"login_required", "two_factor_required", "security_challenge"})
 
 
 def utc_now():
@@ -100,6 +101,9 @@ def ensure_queue(runtime):
           run_id TEXT PRIMARY KEY,slot_key TEXT NOT NULL,batch_number INTEGER NOT NULL,
           business_date TEXT NOT NULL,started_at TEXT NOT NULL,requested_nm_ids_json TEXT NOT NULL,
           batch_nm_ids_json TEXT NOT NULL,reconciled_at TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS wb_buyer_cycle_probes(
+          slot_key TEXT NOT NULL, context_key TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0,
+          verified_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(slot_key,context_key));
         CREATE TABLE IF NOT EXISTS wb_buyer_cycle_sessions(
           context_key TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0,
           notification_count INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
@@ -501,6 +505,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
 
     from apps import wb_buyer_chrome_price as chrome
     from apps.wb_buyer_authenticated_collect import _sanitize_seller_goods
+    context = {}
     if profile_reference is None or auth_run_reference is None:
         context_budget = min(5.0, remaining())
         if prior and context_budget == 0:
@@ -524,10 +529,25 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                         (auth_run_reference, profile_reference, slot_key))
         _credit_legacy_progress(con, slot_key, slot_utc, business_date, auth_run_reference, profile_reference)
         con.execute('INSERT OR IGNORE INTO wb_buyer_cycle_sessions(context_key) VALUES(?)', (context_key,))
-        paused = bool(con.execute('SELECT paused FROM wb_buyer_cycle_sessions WHERE context_key=?', (context_key,)).fetchone()[0])
-    reason = 'human_confirmation_required' if paused else ''
+        # Only a completed NEW manual login for the same durable profile can
+        # settle its previous pause. No new Chrome operation is started here.
+        if (auth_run_reference and profile_reference and context.get('confirmed_run') == auth_run_reference
+                and context.get('profile_reference') == profile_reference):
+            con.execute("""UPDATE wb_buyer_cycle_sessions SET paused=0,confirmed_at=?,resolved_by_context=?
+                WHERE paused=1 AND context_key<>? AND json_extract(context_key,'$[1]')=?""",
+                (stamp(now()).isoformat(), context_key, context_key, profile_reference))
+        pause_row = con.execute("""SELECT reason FROM wb_buyer_cycle_sessions
+            WHERE paused=1 AND (context_key=? OR (?<>'' AND json_extract(context_key,'$[1]')=?))
+            ORDER BY context_key=? DESC LIMIT 1""",
+            (context_key, profile_reference, profile_reference, context_key)).fetchone()
+        paused = pause_row is not None
+        con.execute('INSERT OR IGNORE INTO wb_buyer_cycle_probes(slot_key,context_key) VALUES(?,?)',
+                    (slot_key, context_key))
+        session_retries, verified_at = con.execute(
+            'SELECT failures,verified_at FROM wb_buyer_cycle_probes WHERE slot_key=? AND context_key=?',
+            (slot_key, context_key)).fetchone()
+    reason = 'human_confirmation_required' if paused else ('session_unavailable' if session_retries >= 2 else '')
     run_ids = []
-    session_retries = 0
     consecutive_empty_batches = 0
     notifications = 0
     while not reason:
@@ -619,9 +639,19 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                 unbound_pair = True
             observation = classify_observation(nm_id=nm, buyer=row, seller=seller.get(nm))
             why = observation['reason']
-            if any(word in why for word in ('two_factor', 'security_challenge', 'human_login_required', 'captcha')):
+            if (generation_proved and not context_changed and not outside_window
+                    and row.get('authenticated_session_proof') is True and row.get('session_status') == 'authenticated_surface'):
+                verified_at = row.get('session_checked_at') or observed_at.isoformat()
+            if 'two_factor' in why:
                 batch_session = 'two_factor_required'
-            elif any(word in why for word in ('login_required', 'login_redirect', 'session_expired')) and not batch_session:
+            elif 'security_challenge' in why or 'captcha' in why:
+                batch_session = 'security_challenge'
+            elif why == 'buyer_human_login_required':
+                batch_session = 'login_required'
+            elif (why in {'buyer_recovery_in_progress', 'buyer_session_automation_busy'} and not batch_session):
+                batch_session = 'operator_busy'
+            elif (any(word in why for word in ('login_required', 'login_redirect', 'session_expired', 'session_probe_failed'))
+                    and not batch_session):
                 batch_session = 'session_unavailable'
             real_card = (row.get('card_attempted') is True or observation['status'] == 'observed') and not outside_window
             terminal = observation['status'] == 'observed' or (real_card and generation_proved and why == 'authenticated_price_unavailable')
@@ -661,7 +691,10 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             run_status = ('completed' if complete else 'batch_completed') if good_batch else 'partial'
             con.execute("UPDATE wb_buyer_authenticated_runs SET status=?,finished_at=? WHERE run_id=?", (run_status, stamp(now()).isoformat(), run_id))
             con.execute('UPDATE wb_buyer_cycle_slots SET next_batch=next_batch+1 WHERE slot_key=?', (slot_key,))
-            if batch_session == 'two_factor_required':
+            con.execute('''UPDATE wb_buyer_cycle_probes SET failures=failures+?,verified_at=?
+                WHERE slot_key=? AND context_key=?''',
+                (int(batch_session == 'session_unavailable'), verified_at, slot_key, context_key))
+            if batch_session in HUMAN_STEPS and not context_changed:
                 notification = con.execute("""UPDATE wb_buyer_cycle_sessions SET paused=1,confirmed_at='',
                     resolved_by_context='',reason=?,notification_count=notification_count+1
                     WHERE context_key=? AND paused=0""", (batch_session, context_key))
@@ -675,7 +708,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
         if context_changed:
             auth_run_reference, profile_reference = next(iter(batch_contexts)) if len(batch_contexts) == 1 else ('', '')
             reason = 'context_changed'
-        elif batch_session == 'two_factor_required':
+        elif batch_session in HUMAN_STEPS or batch_session == 'operator_busy':
             reason = batch_session
         elif unbound_pair:
             reason = 'buyer_generation_unconfirmed'
@@ -711,8 +744,10 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
               'notification_required': notifications > 0, 'completeness_policy': 'shadow',
               'priority_evidence': priorities, 'item_states': item_states, 'auth_run_reference': auth_run_reference,
               'profile_reference': profile_reference,
-              'operator_attention': {'required': bool(paused or reason == 'two_factor_required'),
-                                     'reason': reason if paused or reason == 'two_factor_required' else '',
+              'session_checked_at': verified_at if reason != 'context_changed' else '',
+              'session_probe_failures': session_retries,
+              'operator_attention': {'required': bool(paused or reason in HUMAN_STEPS),
+                                     'reason': pause_row[0] if paused else reason if reason in HUMAN_STEPS else '',
                                      'context_key': context_key},
               'next_retry': 'next_calendar_slot' if pending else '',
               'next_retry_at': next_slot.isoformat() if pending else '',

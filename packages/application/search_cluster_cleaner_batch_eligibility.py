@@ -77,6 +77,15 @@ def eligibility_rows(cleaner, generation: str, catalog: list[Target], *, fixture
     return result
 
 
+def checked_catalog(source):
+    """An incomplete list of active campaigns cannot prove a unique SKU."""
+    targets, errors, statuses = source.catalog(with_statuses=True)
+    if any(not (error.startswith('adverts_missing:') and error.removeprefix('adverts_missing:').isdigit()
+                and statuses.get(int(error.removeprefix('adverts_missing:'))) in {7, -1}) for error in errors):
+        raise CleanerError('campaign_catalog_incomplete', 'Каталог WB вернул неполные данные', 409)
+    return targets, errors
+
+
 def category_contract() -> dict:
     return {'active': {'selectable': True}, 'paused': {'selectable': True},
             'completed': {'selectable': False, 'reason': 'unsupported_campaign_status'},

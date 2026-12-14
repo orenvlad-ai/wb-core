@@ -37,6 +37,7 @@ def main():
     q = sub.add_parser("daily-onboarding")
     q.add_argument("--actor", required=True)
     q.add_argument("--expected-revision", type=int, required=True)
+    q.add_argument("--include-manual", action="store_true", help="Allow owner-selected batches to use the same preflight")
     q.add_argument("--renew-existing", action="store_true", help="Explicitly reset expiry of unrevoked auto grants")
     choice = q.add_mutually_exclusive_group(required=True)
     choice.add_argument("--expires-at", help="ISO 8601 with explicit UTC offset")
@@ -100,7 +101,7 @@ def main():
         result = authority.configure_daily(cleaner, web.generation, actor=args.actor,
                                            expected_revision=args.expected_revision,
                                            expires_at=expiry.timestamp() if expiry is not None else None,
-                                           renew_existing=args.renew_existing)
+                                           renew_existing=args.renew_existing, include_manual=args.include_manual)
     elif args.action == "publish-catalog":
         result = authority.publish_catalog(cleaner.account)
     elif args.action == "replace":

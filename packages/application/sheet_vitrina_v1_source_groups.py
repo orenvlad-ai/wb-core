@@ -40,10 +40,6 @@ WEB_VITRINA_SOURCE_GROUPS: dict[str, dict[str, Any]] = {
             "promo_by_price",
         ),
     },
-    "wb_public_card_bot": {
-        "label_ru": "WB public card / бот",
-        "source_keys": ("spp_proxy",),
-    },
     "wb_buyer_authenticated": {
         "label_ru": "WB Buyer / авторизованный профиль",
         "source_keys": (AUTHENTICATED_BUYER_SOURCE_KEY,),
@@ -67,7 +63,6 @@ WEB_VITRINA_SOURCE_GROUP_ORDER = (
     ONEC_STOCKS_SOURCE_GROUP_ID,
     OWN_PRODUCT_CAPITAL_SOURCE_GROUP_ID,
     "seller_portal_bot",
-    "wb_public_card_bot",
     "wb_buyer_authenticated",
     "other_sources",
 )
@@ -98,7 +93,7 @@ def active_source_expectations(source_keys: set[str] | None = None) -> list[dict
             )
     if restricted:
         known = {row["source_key"] for row in rows}
-        for source_key in sorted(restricted - known):
+        for source_key in sorted(restricted - known - {"spp_proxy"}):
             rows.append(
                 {
                     "source_group_id": "unclassified",

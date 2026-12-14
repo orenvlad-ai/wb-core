@@ -4144,7 +4144,7 @@ def _read_activity_surface(page: object, *, allow_empty_log: bool = False) -> di
     if not loading_ids:
         raise AssertionError(f"loading table must expose source rows, got {payload}")
     group_ids = [item["group_id"] for item in payload["loading"]["groups"]]
-    if group_ids != ["wb_api", "webcore_product_capital", "seller_portal_bot", "wb_public_card_bot", "wb_buyer_authenticated", "other_sources"]:
+    if group_ids != ["wb_api", "webcore_product_capital", "seller_portal_bot", "wb_buyer_authenticated", "other_sources"]:
         raise AssertionError(f"loading table must render grouped source headers, got {payload}")
     if not all(item["has_check_button"] and item["has_refresh_button"] for item in payload["loading"]["groups"]):
         raise AssertionError(f"each loading group must expose local check and retry buttons, got {payload}")
@@ -4160,15 +4160,7 @@ def _read_activity_surface(page: object, *, allow_empty_log: bool = False) -> di
         or seller_group["session_state_in_controls"]
     ):
         raise AssertionError(f"data monitoring groups must not duplicate session recovery controls, got {payload}")
-    public_card_group = next(item for item in payload["loading"]["groups"] if item["group_id"] == "wb_public_card_bot")
-    if (
-        public_card_group["has_session_check"]
-        or public_card_group["has_session_install"]
-        or public_card_group["has_session_recovery_start"]
-        or public_card_group["has_session_launcher"]
-        or public_card_group["session_state_in_main"]
-    ):
-        raise AssertionError(f"WB public card group must not expose Seller Portal controls, got {payload}")
+    assert "wb_public_card_bot" not in group_ids
     header_labels = [item["label"] for item in payload["loading"]["headers"]]
     for expected in ("Источник", "Причина сегодня", "Причина вчера", "Метрики", "Технический endpoint"):
         if expected not in header_labels:

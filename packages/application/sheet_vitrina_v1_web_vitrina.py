@@ -52,7 +52,7 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     AVG_EFFECTIVE_DISCOUNT_METRIC_KEY,
     EFFECTIVE_DISCOUNT_METRIC_KEY,
     extend_metrics_with_authenticated_buyer,
-    visible_authenticated_buyer_metrics,
+    visible_authenticated_buyer_metrics, HIDDEN_BUYER_ROWS,
 )
 from packages.application.sheet_vitrina_v1_onec_stocks import extend_metrics_with_onec_stock_metrics
 from packages.application.sheet_vitrina_v1_incident_stocks import (
@@ -2024,7 +2024,7 @@ def _normalize_rows(
         if not row_id or "|" not in row_id or (row_ids is not None and row_id not in row_ids):
             continue
         scope_token, metric_key = row_id.split("|", 1)
-        if metric_key in ARCHIVED_PUBLIC_METRIC_KEYS or metric_key == AUTHENTICATED_SPP_METRIC_KEY:
+        if metric_key in ARCHIVED_PUBLIC_METRIC_KEYS or metric_key in HIDDEN_BUYER_ROWS:
             continue
         metric = metrics_by_key.get(metric_key)
         scope = _parse_scope(scope_token, row_label=str(row[0] or ""), config_by_nm_id=config_by_nm_id)

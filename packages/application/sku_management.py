@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from hashlib import sha256
 import json
+import sqlite3
 import math
 from pathlib import Path
 import time
@@ -14,7 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
 from packages.application import sku_catalog
-from packages.adapters.spp_proxy_block import HttpBackedPublicWbCardBuyerPriceSource, SppProxySource
+from packages.application.sheet_vitrina_v1_authenticated_buyer import load_visible_snapshot, published_buyer_rows
 from packages.application.demand_estimation import estimate_availability_adjusted_demand, sales_lookup_days
 from packages.application.sheet_vitrina_v1_ads import SheetVitrinaV1AdsBlock
 from packages.application.stocks_block import (
@@ -35,7 +36,6 @@ from packages.application.wb_incident_policy import (
 )
 from packages.application.wb_prices_management import WbPricesManagementBlock, normalize_goods_payload
 from packages.business_time import current_business_date_iso
-from packages.contracts.spp_proxy_block import SppProxyRequest
 from packages.contracts.stocks_block import StocksRequest
 from packages.contracts.supplier_shipments import (
     MATCH_STATUS_MATCHED,
@@ -75,8 +75,8 @@ SKU_CUMULATIVE_METRIC_FIELDS = (
 )
 SKU_SNAPSHOT_METRIC_FIELDS = (
     "seller_price",
-    "buyer_price_rub",
-    "spp_proxy",
+    "buyer_wallet_price_rub",
+    "effective_nonwallet_discount",
     "promo_participation",
     "promo_count_by_price",
     "campaigns",
@@ -115,7 +115,7 @@ DEFAULT_TABLE_PREFERENCES: dict[str, Any] = {
 }
 TABLE_COLUMN_KEYS = {
     "product", "risk", "deficit_date", "coverage_pct", "deficit_units",
-    "nearest_inbound", "seller_price", "buyer_price", "spp_proxy", "promo",
+    "nearest_inbound", "seller_price", "buyer_price", "effective_nonwallet_discount", "promo",
     "campaigns", "current_bid", "ads_drr", "ads_drr_attributed", "ads_spend_rub", "funnel", "orders",
     "profit_rub", "margin_pct", "last_price_change_at", "last_bid_change_at", "diagnostics",
 }
@@ -510,7 +510,6 @@ class SkuManagementBlock:
         ads_block: SheetVitrinaV1AdsBlock,
         stocks_block: Any | None = None,
         sales_history: Any | None = None,
-        buyer_price_source: SppProxySource | None = None,
         now_factory: Callable[[], datetime] | None = None,
         timestamp_factory: Callable[[], str] | None = None,
         sleep: Callable[[float], None] | None = None,
@@ -525,7 +524,6 @@ class SkuManagementBlock:
         self.ads_block = ads_block
         self.stocks_block = stocks_block
         self.sales_history = sales_history
-        self.buyer_price_source = buyer_price_source or HttpBackedPublicWbCardBuyerPriceSource()
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
         self.timestamp_factory = timestamp_factory or (lambda: datetime.now(timezone.utc).isoformat())
         self.sleep = sleep or time.sleep
@@ -968,7 +966,6 @@ class SkuManagementBlock:
         ).isoformat()
         commercial = self._commercial_projection(nm_ids, target_date=cumulative_date)
         snapshot_metrics = self._snapshot_projection(nm_ids)
-        current_buyer_prices = self._current_buyer_price_projection(nm_ids)
         source_warnings: list[str] = []
         try:
             prices_payload = self.prices_block.build_goods_table()
@@ -1023,17 +1020,7 @@ class SkuManagementBlock:
             latest = last_events.get(nm_id, {})
             metrics = commercial.get(nm_id, {})
             snapshots = snapshot_metrics.get(nm_id, {})
-            latest_price_readback = (latest.get(PRICE_PARAMETER) or {}).get("readback") or {}
-            event_buyer = (
-                latest_price_readback.get("buyer_price") or {}
-                if isinstance(latest_price_readback, Mapping)
-                else {}
-            )
-            buyer = _select_observed_buyer_price(
-                event_buyer=event_buyer,
-                metrics=snapshots,
-                current_buyer=current_buyer_prices.get(nm_id),
-            )
+            buyer = _published_wallet(snapshots)
             promo_count = snapshots.get("promo_count_by_price")
             price_updated_at = str(
                 price.get("updated_at")
@@ -1077,11 +1064,10 @@ class SkuManagementBlock:
                     "buyer_price_updated_at": str(
                         buyer.get("observed_at") or buyer.get("freshness") or ""
                     ),
-                    "spp_proxy": snapshots.get("spp_proxy"),
-                    "spp_proxy_updated_at": str(
-                        snapshots.get("spp_proxy__observed_at")
-                        or snapshots.get("spp_proxy__date")
-                        or price_updated_at
+                    "effective_nonwallet_discount": snapshots.get("effective_nonwallet_discount"),
+                    "effective_nonwallet_discount_updated_at": str(
+                        snapshots.get("effective_nonwallet_discount__observed_at")
+                        or ""
                     ),
                     "promo_label": price.get("promoLabel") or "н/д",
                     "promo_count": promo_count,
@@ -1472,20 +1458,7 @@ class SkuManagementBlock:
                 {},
             ),
         )
-        buyer = {
-            "value": snapshots.get("public_buyer_price"),
-            "source": "spp_proxy_temporal_snapshot",
-            "freshness": snapshots.get("public_buyer_price__date", ""),
-            "observed_at": snapshots.get(
-                "public_buyer_price__observed_at",
-                "",
-            ),
-            "quality": (
-                "observed"
-                if snapshots.get("public_buyer_price") is not None
-                else "missing"
-            ),
-        }
+        buyer = _published_wallet(snapshots)
         placement_counts_known = True
         try:
             placement_read = self._measure_phase(
@@ -1558,10 +1531,10 @@ class SkuManagementBlock:
             "buyer_price_updated_at": str(
                 buyer.get("observed_at") or buyer.get("freshness") or ""
             ),
-            "spp_proxy": snapshots.get("spp_proxy"),
-            "spp_proxy_updated_at": str(
-                snapshots.get("spp_proxy__observed_at")
-                or snapshots.get("spp_proxy__date")
+            "effective_nonwallet_discount": snapshots.get("effective_nonwallet_discount"),
+            "effective_nonwallet_discount_updated_at": str(
+                snapshots.get("effective_nonwallet_discount__observed_at")
+                or snapshots.get("effective_nonwallet_discount__date")
                 or ""
             ),
             "promo_label": price.get("promoLabel") or "н/д",
@@ -1630,7 +1603,6 @@ class SkuManagementBlock:
             "wb_prices_exact_goods": 0,
             "wb_prices_preview_duplicate_goods": 0,
             "wb_quarantine_scan": 0,
-            "public_buyer_price_network": 0,
         }
         nm_id = _positive_int(payload.get("nm_id"), "nm_id")
         target = _money_decimal(payload.get("target_seller_price"), "target_seller_price")
@@ -1732,26 +1704,14 @@ class SkuManagementBlock:
         buyer = self._measure_phase(
             phases_ms,
             "buyer_price_cached_projection",
-            lambda: self._current_buyer_price_projection([nm_id]).get(
-                nm_id,
-                {
-                    "value": None,
-                    "source": "spp_proxy_temporal_snapshot",
-                    "freshness": "",
-                    "observed_at": "",
-                    "quality": "missing",
-                },
-            ),
+            lambda: _published_wallet(self._published_buyer([nm_id])[nm_id]),
         )
-        if buyer.get("quality") != "observed":
-            warnings.append("public_buyer_price_missing_or_stale")
         diagnostics = self._diagnostics(
             started=started,
             phases_ms=phases_ms,
             remote_call_counts=remote_call_counts,
             skipped_paths=(
                 "duplicate_current_price_reads",
-                "public_buyer_price_network",
             ),
         )
         preview = {
@@ -1792,7 +1752,6 @@ class SkuManagementBlock:
             "wb_prices_upload": 0,
             "wb_prices_upload_status": 0,
             "wb_prices_tuple_readback": 0,
-            "public_buyer_price_network": 0,
         }
         preview = self._load_preview(payload.get("preview_id"), expected_parameter=PRICE_PARAMETER)
         self._validate_confirmation(preview, payload=payload, actor=actor)
@@ -1907,10 +1866,7 @@ class SkuManagementBlock:
                 "quality": "deferred",
                 "value": None,
                 "post_commit_refresh": "not_awaited",
-                "reason": (
-                    "optional public buyer-price enrichment does not block "
-                    "confirmed seller-price success"
-                ),
+                "reason": "Следующий замер покупателя поступит из планового цикла.",
             }
             diagnostics = self._diagnostics(
                 started=started,
@@ -1919,7 +1875,6 @@ class SkuManagementBlock:
                 skipped_paths=(
                     "second_current_tuple_read",
                     "sequential_status_then_tuple_polling",
-                    "blocking_public_buyer_price_readback",
                 ),
             )
             event = self._persist_event(
@@ -1961,7 +1916,7 @@ class SkuManagementBlock:
                 started=started,
                 phases_ms=phases_ms,
                 remote_call_counts=remote_call_counts,
-                skipped_paths=("blocking_public_buyer_price_readback",),
+                skipped_paths=(),
             )
             if isinstance(exc, SkuManagementError):
                 exc.payload.setdefault("diagnostics", diagnostics)
@@ -2924,46 +2879,20 @@ class SkuManagementBlock:
                     result[nm_id][f"{metric}__date"] = exact_date
         return result
 
-    def _current_buyer_price_projection(self, nm_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
-        projected = self._latest_temporal_projection(
-            source_key="spp_proxy",
-            nm_ids=nm_ids,
-            fields=("public_buyer_price",),
-        )
-        return {
-            nm_id: {
-                "value": row.get("public_buyer_price"),
-                "source": "spp_proxy_temporal_snapshot",
-                "freshness": row.get("public_buyer_price__date", ""),
-                "observed_at": row.get("public_buyer_price__observed_at", ""),
-                "quality": "observed",
-            }
-            for nm_id, row in projected.items()
-            if row.get("public_buyer_price") is not None
-        }
+    def _published_buyer(self, nm_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        try:
+            snapshot = load_visible_snapshot(self.runtime, self.now_factory())
+            return published_buyer_rows(snapshot, nm_ids)
+        except (ValueError, OSError, sqlite3.Error):
+            return {nm: {} for nm in nm_ids}
 
     def _snapshot_projection(self, nm_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
-        result = {int(nm_id): {} for nm_id in nm_ids}
-        for source_key, fields in (
-            ("spp_proxy", ("spp_proxy", "public_buyer_price")),
-            ("promo_by_price", ("promo_participation", "promo_count_by_price")),
-        ):
-            projection = self._latest_temporal_projection(
-                source_key=source_key,
-                nm_ids=nm_ids,
-                fields=fields,
-            )
-            for nm_id, row in projection.items():
-                result[nm_id].update(row)
-        for nm_id, row in result.items():
-            if row.get("public_buyer_price") is not None:
-                row["buyer_price_rub"] = row["public_buyer_price"]
-                row["buyer_price_rub__date"] = row.get(
-                    "public_buyer_price__date", ""
-                )
-                row["buyer_price_rub__observed_at"] = row.get(
-                    "public_buyer_price__observed_at", ""
-                )
+        result = self._published_buyer(nm_ids)
+        for nm_id, row in self._latest_temporal_projection(
+            source_key="promo_by_price", nm_ids=nm_ids,
+            fields=("promo_participation", "promo_count_by_price"),
+        ).items():
+            result[nm_id].update(row)
         return result
 
     def _latest_temporal_projection(
@@ -3310,36 +3239,6 @@ class SkuManagementBlock:
             "reason": str(current_view.get("promoReason") or ""),
         }
 
-    def _fetch_buyer_price(self, nm_id: int) -> dict[str, Any]:
-        observed_at = self.timestamp_factory()
-        today = current_business_date_iso(self.now_factory())
-        try:
-            payload = self.buyer_price_source.fetch(SppProxyRequest(snapshot_type="spp_proxy", snapshot_date=today, nm_ids=[nm_id]))
-            items = ((payload.get("data") or {}).get("items") or []) if isinstance(payload, Mapping) else []
-            item = next((row for row in items if int(row.get("nmId") or 0) == nm_id), None)
-            value = _optional_float((item or {}).get("public_buyer_price"))
-            diagnostics = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {}
-            source_date = str(payload.get("snapshot_date") or today)
-            quality = (
-                "observed"
-                if value is not None and source_date == today and diagnostics.get("fresh") is not False
-                else "stale" if value is not None
-                else "missing"
-            )
-            return {"value": value, "observed_at": observed_at, "source": "public_wb_card", "freshness": source_date, "quality": quality, "evidence": item or diagnostics}
-        except Exception as exc:
-            return {"value": None, "observed_at": observed_at, "source": "public_wb_card", "freshness": today, "quality": "error", "error": str(exc)}
-
-    def _readback_buyer_price(self, nm_id: int) -> dict[str, Any]:
-        latest: dict[str, Any] = {}
-        for attempt in range(self.readback_attempts):
-            latest = self._fetch_buyer_price(nm_id)
-            if latest.get("quality") == "observed" and latest.get("value") is not None:
-                return latest
-            if attempt + 1 < self.readback_attempts:
-                self.sleep(self.readback_delay_seconds)
-        return latest
-
     def _persist_event(
         self,
         *,
@@ -3495,64 +3394,29 @@ def _first_problem_district(
     return (min(candidates)[1] if candidates else None), "available"
 
 
-def _select_observed_buyer_price(
-    *,
-    event_buyer: Mapping[str, Any],
-    metrics: Mapping[str, Any],
-    current_buyer: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    candidates: list[dict[str, Any]] = []
-    event_value = _optional_float(event_buyer.get("value"))
-    if event_value is not None and str(event_buyer.get("quality") or "") == "observed":
-        candidates.append(
-            {
-                "value": event_value,
-                "source": str(event_buyer.get("source") or "public_wb_card"),
-                "freshness": str(event_buyer.get("freshness") or event_buyer.get("observed_at") or ""),
-                "observed_at": str(event_buyer.get("observed_at") or ""),
-                "quality": "observed",
-                "_sort_freshness": str(event_buyer.get("observed_at") or event_buyer.get("freshness") or ""),
-            }
-        )
-    metric_value = _optional_float(metrics.get("buyer_price_rub"))
-    if metric_value is not None:
-        candidates.append(
-            {
-                "value": metric_value,
-                "source": "web_vitrina_spp_proxy_projection",
-                "freshness": str(metrics.get("buyer_price_rub__date") or ""),
-                "observed_at": str(metrics.get("buyer_price_rub__observed_at") or ""),
-                "quality": "observed",
-                "_sort_freshness": str(
-                    metrics.get("buyer_price_rub__observed_at")
-                    or metrics.get("buyer_price_rub__date")
-                    or ""
-                ),
-            }
-        )
-    current_value = _optional_float((current_buyer or {}).get("value"))
-    if current_value is not None and str((current_buyer or {}).get("quality") or "") == "observed":
-        candidates.append(
-            {
-                "value": current_value,
-                "source": str((current_buyer or {}).get("source") or "spp_proxy_temporal_snapshot"),
-                "freshness": str((current_buyer or {}).get("freshness") or ""),
-                "quality": "observed",
-                "observed_at": str((current_buyer or {}).get("observed_at") or ""),
-                "_sort_freshness": str(
-                    (current_buyer or {}).get("observed_at")
-                    or (current_buyer or {}).get("freshness")
-                    or ""
-                ),
-            }
-        )
-    if not candidates:
-        return {"value": None, "source": "public_wb_card", "freshness": "", "quality": "missing"}
-    selected = max(candidates, key=lambda item: str(item.get("_sort_freshness") or ""))
-    return {key: value for key, value in selected.items() if not key.startswith("_")}
+def _published_wallet(row: Mapping[str, Any]) -> dict[str, Any]:
+    value = row.get("buyer_wallet_price_rub")
+    return {
+        "value": value, "source": "wb_buyer_authenticated",
+        "freshness": row.get("buyer_wallet_price_rub__date", ""),
+        "observed_at": row.get("buyer_wallet_price_rub__observed_at", ""),
+        "quality": "observed" if value is not None else "missing",
+    }
 
 
 def _sanitize_table_preferences(payload: Mapping[str, Any]) -> dict[str, Any]:
+    # Migrate an existing column in place without changing a user's other choices.
+    def column(key):
+        return "effective_nonwallet_discount" if key == "spp_proxy" else key
+
+    payload = dict(payload)
+    for name in ("visible_columns", "column_order"):
+        payload[name] = list(dict.fromkeys(column(x) for x in _string_list(payload.get(name))))
+    if isinstance(payload.get("sort"), list):
+        payload["sort"] = [dict(item, key=column(item.get("key"))) for item in payload["sort"]
+                           if isinstance(item, Mapping)]
+    if isinstance(payload.get("column_widths"), Mapping):
+        payload["column_widths"] = {column(key): width for key, width in payload["column_widths"].items()}
     raw_filters = dict(payload.get("filters") or {}) if isinstance(payload.get("filters"), Mapping) else {}
     filters = {
         key: str(raw_filters[key])[:200]

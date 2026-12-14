@@ -86,6 +86,8 @@ def _english_login_and_account_surface() -> None:
         assert page.evaluate(auth.SURFACE_EXPRESSION) == "phone"
         page.route("https://www.wildberries.ru/**", lambda route: route.fulfill(body="<body>Подозрительная активность. Пожалуйста, подождите.</body>", content_type="text/html; charset=utf-8"))
         page.goto("https://www.wildberries.ru/lk")
+        assert page.evaluate(auth.SURFACE_EXPRESSION) == "unknown"
+        page.set_content("<body>Подтвердите, что вы не робот <button>Продолжить</button></body>")
         assert page.evaluate(auth.SURFACE_EXPRESSION) == "challenge"
         page.unroute_all()
         page.route("https://www.wildberries.ru/**", lambda route: route.fulfill(body="<body>Мои заказы <button>Выйти из аккаунта</button></body>", content_type="text/html; charset=utf-8"))
@@ -93,7 +95,13 @@ def _english_login_and_account_surface() -> None:
         assert page.evaluate(auth.SURFACE_EXPRESSION) == "account"
         page.route("https://id.wb.ru/**", lambda route: route.fulfill(body="<body>Challenge frame</body>", content_type="text/html; charset=utf-8"))
         page.locator("body").evaluate("node => node.insertAdjacentHTML('beforeend', '<iframe src=\"https://id.wb.ru/challenge\" style=\"position:fixed;inset:0;width:800px;height:600px\"></iframe>')")
-        assert page.evaluate(auth.SURFACE_EXPRESSION) == "challenge"
+        assert page.evaluate(auth.SURFACE_EXPRESSION) == "unknown"
+        page.set_content("<body>Почти готово. Код подтверждения</body>")
+        assert page.evaluate(auth.SURFACE_EXPRESSION) == "unknown"
+        page.set_content('<body>Введите код <input autocomplete="one-time-code"></body>')
+        assert page.evaluate(auth.SURFACE_EXPRESSION) == "sms"
+        page.set_content('<body>Получить код <input type="tel"></body>')
+        assert page.evaluate(auth.SURFACE_EXPRESSION) == "phone"
         browser.close()
 
 
@@ -110,7 +118,7 @@ def _foreground_target_is_not_ambiguous() -> None:
             return {"result": {"value": surfaces[session]}}
         return {}
     pipe.call = call
-    assert pipe.visible_surface() == "phone"
+    assert pipe.visible_surface() == "unknown"
     surfaces["login"] = "unknown"
     assert pipe.visible_surface() == "unknown"
     surfaces["login"] = "hidden"

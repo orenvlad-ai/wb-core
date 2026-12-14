@@ -58,10 +58,16 @@ SURFACE_EXPRESSION = """(() => {
   const host = location.hostname.toLowerCase();
   const path = location.pathname.toLowerCase().replace(/\\/$/, "");
   const body = (document.body?.innerText || "").toLowerCase();
-  if (["подозрительная активность", "подтвердите, что вы не робот", "captcha-support@rwb.ru", "почти готово", "suspicious activity", "verify you are human"].some(x => body.includes(x))) return "challenge";
-  if (["код из смс", "введите код", "код подтверждения", "отправили код", "enter code", "verification code", "sent code"].some(x => body.includes(x))) return "sms";
-  if (["введите номер телефона", "номер телефона", "получить код", "phone number", "receive code", "sign in with wb id"].some(x => body.includes(x))) return "phone";
-  const onAccount = (host === "wildberries.ru" || host.endsWith(".wildberries.ru")) && (path === "/lk" || path.startsWith("/lk/"));
+  const onAccount = ["wildberries.ru", "www.wildberries.ru"].includes(host) && (path === "/lk" || path.startsWith("/lk/"));
+  if (!onAccount && host !== "id.wb.ru" && !path.startsWith("/security/login")) return "unknown";
+  const visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility !== "hidden";
+  const inputs = [...document.querySelectorAll("input:not([disabled]):not([type=hidden])")].filter(visible);
+  const code = inputs.some(n => n.autocomplete === "one-time-code" || n.inputMode === "numeric" || n.type === "tel");
+  const phone = inputs.some(n => n.type === "tel" || n.autocomplete.startsWith("tel") || n.inputMode === "tel" || (host === "id.wb.ru" && n.placeholder.trim().startsWith("+7")));
+  if (["подтвердите, что вы не робот", "verify you are human", "captcha-support@rwb.ru"].some(x => body.includes(x)) &&
+      [...document.querySelectorAll("button,iframe,[role=checkbox],input")].some(visible)) return "challenge";
+  if (code && ["код из смс", "введите код", "код подтверждения", "отправили код", "enter code", "verification code", "sent code"].some(x => body.includes(x))) return "sms";
+  if (phone && ["введите номер телефона", "получить код", "enter phone number", "receive code", "sign in with wb id"].some(x => body.includes(x))) return "phone";
   // A cross-origin WB challenge can cover an already rendered /lk. Its text
   // is not available in body.innerText; a large visible frame blocks proof.
   const coveringFrame = [...document.querySelectorAll("iframe")].some(frame => {
@@ -70,7 +76,7 @@ SURFACE_EXPRESSION = """(() => {
     return style.display !== "none" && style.visibility === "visible" && Number(style.opacity) > 0 &&
       box.width >= 220 && box.height >= 180 && box.width * box.height >= 100000;
   });
-  if (onAccount && coveringFrame) return "challenge";
+  if (onAccount && coveringFrame) return "unknown";
   const account = ["мои заказы", "мои покупки", "история покупок", "личные данные", "мои адреса", "способы оплаты", "выйти из аккаунта"];
   const markers = account.filter(x => body.includes(x));
   return onAccount && document.readyState === "complete" && (markers.length >= 2 || body.includes("выйти из аккаунта")) ? "account" : "unknown";
@@ -459,11 +465,8 @@ class ChromePipe:
                     visible.append(surface)
             finally:
                 self.call("Target.detachFromTarget", {"sessionId": session})
-        for surface in ("challenge", "sms", "phone"):
-            if surface in visible:
-                return surface
-        if visible == ["account"]:
-            return "account"
+        if len(visible) == 1 and visible[0] in {"account", "challenge", "sms", "phone"}:
+            return visible[0]
         return "unknown"
 
 

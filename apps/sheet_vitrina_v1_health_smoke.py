@@ -96,10 +96,6 @@ class _FakeRuntime:
             _slot("spp", "yesterday_closed", YESTERDAY, kind="missing", requested=2, covered=0),
             _slot("spp", "today_current", TODAY, requested=2, covered=0, note="empty payload"),
         ]
-        by_source["spp_proxy"]["slots"] = [
-            _slot("spp_proxy", "yesterday_closed", YESTERDAY, kind="incomplete", requested=2, covered=1),
-            _slot("spp_proxy", "today_current", TODAY),
-        ]
         by_source["fin_report_daily"]["slots"] = [
             _slot("fin_report_daily", "yesterday_closed", YESTERDAY),
             _slot(
@@ -164,9 +160,9 @@ class _FakeRuntime:
                 "payload": {"kind": "success", "requested_count": 2, "covered_count": 2},
             },
             {
-                "source_key": "spp_proxy",
+                "source_key": "web_source_snapshot",
                 "snapshot_date": YESTERDAY,
-                "snapshot_role": "accepted_current_snapshot",
+                "snapshot_role": "accepted_closed_day_snapshot",
                 "payload": {"kind": "incomplete", "requested_count": 2, "covered_count": 1},
             },
             {
@@ -385,8 +381,8 @@ def _operator_payload(
     if unsupported:
         matrix.append(
             {
-                "source_group_id": "wb_public_card_bot",
-                "source_key": "spp_proxy",
+                "source_group_id": "wb_api",
+                "source_key": "spp",
                 "date_role": "yesterday_closed",
                 "target_date": YESTERDAY,
                 "expectation_state": "partial",
@@ -396,9 +392,9 @@ def _operator_payload(
         )
         actions.append(
             {
-                "source_group_id": "wb_public_card_bot",
+                "source_group_id": "wb_api",
                 "target_date": YESTERDAY,
-                "gap_source_keys": ["spp_proxy"],
+                "gap_source_keys": ["spp"],
                 "recoverable_source_keys": [],
                 "hook": "none",
                 "apply_allowed": False,
@@ -471,7 +467,7 @@ def main() -> None:
         (item["source_key"], item["date_role"]): item
         for item in evaluation["expectation_matrix"]
     }
-    assert len(evaluation["expectation_matrix"]) == 32
+    assert len(evaluation["expectation_matrix"]) == 30
     assert {role for source, role in cells if source == "wb_buyer_authenticated"} == {"yesterday_closed", "today_current"}
     assert "cost_price" not in {item["source_key"] for item in evaluation["expectation_matrix"]}
     assert "onec_stocks" not in {item["source_key"] for item in evaluation["expectation_matrix"]}
@@ -480,7 +476,7 @@ def main() -> None:
     assert cells[("stocks", "today_current")]["expectation_state"] == "inapplicable"
     assert cells[("fin_report_daily", "today_current")]["expectation_state"] == "accepted_fallback"
     assert cells[("spp", "yesterday_closed")]["expectation_state"] == "missing"
-    assert cells[("spp_proxy", "yesterday_closed")]["expectation_state"] == "partial"
+    assert not any(key[0] == "spp_proxy" for key in cells)
     assert evaluation["signals"]["yesterday_closed"]["state"] == "incomplete"
     assert evaluation["signals"]["today_current"]["state"] == "incomplete"
     assert evaluation["signals"]["bot_health"]["state"] == "ok"

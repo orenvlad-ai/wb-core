@@ -633,11 +633,15 @@ def command_dependency_checks():
         check(component, [component_script])
         assert component["groups"] == [], component
 
-    for path in ("apps/warehouse_recovery_policy_http_smoke.py", "packages/application/warehouse_recovery_policy.py"):
+    # Only the browser checks selected by the warehouse group need Chromium.
+    http = build_plan_from_paths(pull_request=35, base=BASE, head=HEAD,
+        paths=["apps/warehouse_recovery_policy_http_smoke.py"], file_exists=lambda _, p: (select_checks.ROOT / p).is_file())
+    assert "playwright==1.58.0" in http["pip"] and install not in http["commands"], http
+    warehouse = ("apps/warehouse_render_speed_smoke.py", "apps/warehouse_update_lazy_recovery_browser_smoke.py")
+    for path in (*warehouse, "packages/application/warehouse_recovery_policy.py"):
         plan = build_plan_from_paths(pull_request=35, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: (select_checks.ROOT / p).is_file())
-        assert "playwright==1.58.0" in plan["pip"], plan
-        assert install not in plan["commands"], plan
+        check(plan, warehouse if path not in warehouse else [path])
 
     combined = build_plan_from_paths(pull_request=32, base=BASE, head=HEAD,
         paths=[future_script, *scripts, "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"],
