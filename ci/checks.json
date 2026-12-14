@@ -1748,7 +1748,6 @@
         "packages/application/stock_catalog_scope.py",
         "packages/application/web_vitrina_dated_source_quality.py",
         "packages/application/web_vitrina_weighted_position.py",
-        "apps/web_vitrina_weighted_position_smoke.py",
         "packages/application/web_vitrina_history_frozen_adapter.py",
         "packages/application/web_vitrina_source_history_repair.py",
         "packages/application/web_source_snapshot_block.py",
@@ -1812,7 +1811,6 @@
       ],
       "commands": [
         ["python3", "apps/web_vitrina_dated_source_quality_smoke.py"],
-        ["python3", "apps/web_vitrina_weighted_position_smoke.py"],
         ["python3", "apps/web_vitrina_history_activation_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
@@ -1830,6 +1828,7 @@
         ["python3", "apps/web_vitrina_finished_snapshot_smoke.py"],
         ["python3", "apps/web_vitrina_history_read_cache_smoke.py"],
         ["python3", "apps/web_vitrina_group_blocks_browser_smoke.py"],
+        ["python3", "apps/web_vitrina_weighted_position_smoke.py"],
         ["python3", "apps/web_vitrina_history_diagnostics_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
