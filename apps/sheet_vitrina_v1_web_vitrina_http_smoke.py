@@ -475,7 +475,6 @@ def main() -> None:
                 "seller_portal_bot",
                 "wb_api",
                 "wb_buyer_authenticated",
-                "wb_public_card_bot",
                 "webcore_product_capital",
             ]:
                 raise AssertionError(f"web-vitrina loading table must expose stable source groups, got {loading_groups}")
@@ -483,8 +482,7 @@ def main() -> None:
                 raise AssertionError(f"WebCore product-capital group label mismatch, got {loading_groups}")
             if not loading_groups["seller_portal_bot"].get("session_controls"):
                 raise AssertionError(f"seller portal group must expose session controls, got {loading_groups}")
-            if loading_groups["wb_public_card_bot"].get("session_controls"):
-                raise AssertionError(f"WB public card group must not expose Seller Portal session controls, got {loading_groups}")
+            assert "wb_public_card_bot" not in loading_groups
             row_group_ids = {row.get("source_group_id") for row in loading_rows}
             expected_row_groups = {
                 "wb_api",
@@ -493,7 +491,7 @@ def main() -> None:
                 "other_sources",
             }
             if not expected_row_groups.issubset(row_group_ids) or not row_group_ids.issubset(
-                expected_row_groups | {"wb_public_card_bot", "wb_buyer_authenticated"}
+                expected_row_groups | {"wb_buyer_authenticated"}
             ):
                 raise AssertionError(f"loading table rows must be grouped by source group, got {loading_rows}")
             if not str((loading_columns.get("today_status") or {}).get("label") or "").startswith("Сегодня: "):
@@ -543,7 +541,8 @@ def main() -> None:
                 DEFAULT_SHEET_RESEARCH_PROMOTIONS_CALCULATE_PATH,
                 DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
                 DEFAULT_SHEET_OPERATOR_UI_PATH,
-                "surface=page_composition",
+                'url.searchParams.set("surface", WEB_VITRINA_CONFIG.page_composition_surface)',
+                '"page_composition_surface": "page_composition"',
                 "web_vitrina_page_composition",
                 "data-table-header",
                 "Загрузить",

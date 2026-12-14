@@ -36,7 +36,7 @@ from packages.application.sheet_vitrina_v1_temporal_policy import (
 HEALTH_CONTRACT = "sheet_vitrina_v1_web_health/v1"
 HEALTH_OPERATOR_CONTRACT = "sheet_vitrina_v1_web_health_operator/v1"
 GOOD_EXPECTATION_STATES = {"complete", "exact_zero", "inapplicable", "no_events", "accepted_fallback", "pre_cutover"}
-BOT_GROUP_IDS = {"seller_portal_bot", "wb_public_card_bot"}
+BOT_GROUP_IDS = {"seller_portal_bot", "wb_buyer_authenticated"}
 HISTORICAL_RECOVERY_SOURCE_KEYS = {
     "seller_funnel_snapshot",
     "sales_funnel_history",
@@ -55,7 +55,6 @@ BOT_HISTORICAL_ROLES = {
     "seller_funnel_snapshot": "accepted_closed_day_snapshot",
     "web_source_snapshot": "accepted_closed_day_snapshot",
     "promo_by_price": "accepted_closed_day_snapshot",
-    "spp_proxy": "accepted_current_snapshot",
 }
 BOT_CURRENT_ROLE = "accepted_current_snapshot"
 HEALTH_CURRENT_EXPECTATION_HOUR = 10
@@ -131,11 +130,15 @@ def evaluate_web_vitrina_health(
 
     yesterday_cells = [item for item in matrix if item["date_role"] == TEMPORAL_SLOT_YESTERDAY_CLOSED]
     today_cells = [item for item in matrix if item["date_role"] == TEMPORAL_SLOT_TODAY_CURRENT]
+    from packages.application import wb_bot_status as bot
     seller_health = runtime.load_source_health_status("seller_portal_auth") or {}
+    history = bot.recent(runtime)
+    bot_view = bot.project(history, seller=seller_health, now=observed_now.isoformat(),
+                           schedule=bot.schedule_state(runtime, history, observed_now.isoformat()))
     signals = {
         "yesterday_closed": _matrix_signal(yesterday_cells),
         "today_current": _matrix_signal(today_cells),
-        "bot_health": _bot_signal(matrix=matrix, seller_health=seller_health),
+        "bot_health": _bot_signal(matrix=matrix, bot_view=bot_view),
     }
     temporal_rows = runtime.list_temporal_source_slot_observations(
         source_keys=sorted(BOT_HISTORICAL_ROLES),
@@ -766,7 +769,7 @@ def _matrix_signal(cells: list[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _bot_signal(*, matrix: list[Mapping[str, Any]], seller_health: Mapping[str, Any]) -> dict[str, Any]:
+def _bot_signal(*, matrix: list[Mapping[str, Any]], bot_view: Mapping[str, Any]) -> dict[str, Any]:
     current_bot_cells = [
         item for item in matrix
         if item.get("source_group_id") in BOT_GROUP_IDS
@@ -777,17 +780,19 @@ def _bot_signal(*, matrix: list[Mapping[str, Any]], seller_health: Mapping[str, 
         state = str(cell.get("expectation_state") or "")
         if state in {"failure", "partial", "missing"}:
             confirmed.append(f"{cell.get('source_key')}:{state}")
-    session_status = str(seller_health.get("session_status") or "").strip().lower()
-    if any(
-        marker in session_status
-        for marker in ("expired", "invalid", "wrong_supplier", "route_unavailable", "collector_unavailable")
-    ):
-        confirmed.append(f"seller_portal_session:{session_status}")
+    # Completeness is a collection problem, never a diagnosis of an expired login.
+    session_status = bot_view["seller"]["access"]
+    for key in ("seller", "buyer"):
+        if bot_view[key].get("incident_since"):
+            confirmed.append(f"{key}_session:{bot_view[key]['access']}")
+    if bot_view["schedule"].get("missed"):
+        confirmed.append("scheduled_cycle:missed")
     return {
         "state": "error" if confirmed else "ok",
         "confirmed_problem_count": len(confirmed),
         "confirmed_problems": confirmed,
         "seller_session_status": session_status or "unknown",
+        "buyer_session_status": bot_view["buyer"]["access"],
         "generic_auth_is_nonblocking": True,
         "lawful_empty_is_nonblocking": True,
     }
@@ -958,7 +963,7 @@ def _operator_expectation_reason(cell: Mapping[str, Any]) -> str:
         return "Проверка выполнена: подтверждённых изменений цены или ставки не было."
     if state == "accepted_fallback":
         return "Использовано последнее подтверждённое значение по разрешённому правилу."
-    if source_key in {"spp", "spp_proxy", "card_rating"}:
+    if source_key in {"spp", "card_rating"}:
         return "Источнику нужно новое текущее наблюдение; исторический повтор недоступен."
     if state == "partial":
         return "Покрыта только часть обязательного набора."
@@ -980,7 +985,7 @@ def _operator_recovery_preview(
         hook = str(raw.get("hook") or "none")
         exact_apply_allowed = bool(raw.get("apply_allowed")) and hook == "group_refresh"
         group_id = str(raw.get("source_group_id") or "")
-        unsupported_current_only = bool(set(source_keys) & {"spp", "spp_proxy", "card_rating"})
+        unsupported_current_only = bool(set(source_keys) & {"spp", "card_rating"})
         if exact_apply_allowed and morning_pair_complete:
             reason = "Доступно одно точечное обновление этой группы с повторной проверкой результата."
         elif exact_apply_allowed:

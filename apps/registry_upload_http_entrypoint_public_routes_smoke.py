@@ -109,7 +109,6 @@ def main() -> None:
         "/v1/sheet-vitrina-v1/settings/users",
         "/v1/sheet-vitrina-v1/settings/users/",
         "/v1/sheet-vitrina-v1/settings/sources-sessions",
-        "/v1/sheet-vitrina-v1/settings/sources-sessions/spp-proxy/check",
         "/v1/sheet-vitrina-v1/settings/calculation-parameters-v4",
         "/v1/sheet-vitrina-v1/settings/calculation-parameters-v4/preview",
         "/sheet-vitrina-v1/supplier",
@@ -391,8 +390,8 @@ def main() -> None:
         raise AssertionError("rendered nginx block must include settings users API exactly once")
     if rendered.count("location = /v1/sheet-vitrina-v1/settings/sources-sessions {") != 1:
         raise AssertionError("rendered nginx block must include sources/sessions status exactly once")
-    if rendered.count("location = /v1/sheet-vitrina-v1/settings/sources-sessions/spp-proxy/check {") != 1:
-        raise AssertionError("rendered nginx block must include SPP Proxy source check exactly once")
+    if "/spp-proxy/check" in rendered:
+        raise AssertionError("retired public buyer check must not be reachable")
     if rendered.count("location = /v1/sheet-vitrina-v1/settings/calculation-parameters-v4 {") != 1:
         raise AssertionError("rendered nginx block must include Proxy V4 parameters exactly once")
     if rendered.count("location = /v1/sheet-vitrina-v1/settings/calculation-parameters-v4/preview {") != 1:

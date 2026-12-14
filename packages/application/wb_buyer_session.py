@@ -53,6 +53,8 @@ SAFE_BUYER_REASONS = {
     "buyer_human_action_required",
     "buyer_login_redirect",
     "buyer_login_required",
+    "buyer_human_login_required", "buyer_two_factor_required", "buyer_security_challenge",
+    "cycle_managed", "heavy_producer_running", "buyer_session_automation_busy",
     "buyer_login_timeout",
     "buyer_login_window_ready",
     "buyer_phone_required",
@@ -186,7 +188,7 @@ class WbBuyerSessionBlock:
             "authenticated_session_proof": bool(price.get("authenticated_session_proof")),
             "persistent_profile": bool(price.get("persistent_profile")),
             "recovery_run_id": str(price.get("recovery_run_id") or "")[:160],
-            "action": "" if session_valid else "Установить сессию",
+            "action": "" if session_valid else "Проверить вход",
         }
         diagnostic_category = _probe_diagnostic_category(price)
         if not diagnostic_category and retry_attempted and price_status == "ok":

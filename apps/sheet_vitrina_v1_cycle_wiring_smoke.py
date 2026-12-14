@@ -168,6 +168,14 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(entry.events, ['finance_sources','fbs_generation','warehouse','daily_projection',
             'ready:' + OLD[0], 'ready:' + OLD[1], 'ready:2026-04-19', 'rolling14'])
         self.assertEqual(entry.backfill, OLD)
+        # Use real stored closed_ready_proofs. No new scheduled job can run on a past business date.
+        from packages.application import wb_bot_status as bot
+        first = dict(day=OLD[0], slot=OLD[0] + "T07:00:00Z", cycle="prior", publication="unconfirmed", bots={})
+        evidence = bot.recent(self.case.runtime)
+        self.assertEqual(set(evidence[-1]["repairs"]), set(OLD))
+        self.assertFalse(bot.project([first])["alerts"])
+        self.assertEqual(bot.project([first])["publication_gap_days"], [OLD[0]])
+        self.assertFalse(bot.project([first, *evidence]).get("publication_gap_days"))
         self.assertEqual(len(entry.history_store.edition()['days']), 16)
         self.assertTrue(all(day not in entry.history_store.edition()['days'] for day in ('2026-04-03','2026-04-04','2026-04-05','2026-04-06')))
         self.assertEqual(self.case.runtime.load_sheet_vitrina_ready_snapshot().as_of_date, '2026-04-19')
@@ -180,9 +188,10 @@ class WiringTests(unittest.TestCase):
         # Canonical scope includes cached groups too; zero transport calls for
         # an admitted cache are not exclusion of that source group.
         main_summary = entry.source_adapter.collected_source_summary(full_summary.call_args.args[0])
+        self.assertNotIn('spp_proxy', {slot['source_key'] for slot in main_summary['slots']})
         self.assertTrue({'onec_stocks','wb_buyer_authenticated','web_source_snapshot','seller_funnel_snapshot',
             'fin_report_daily','sales_funnel_history','sf_period','stocks','ads_compact','ads_bids',
-            'prices_snapshot','card_rating','spp','spp_proxy'} <= {slot['source_key'] for slot in main_summary['slots']})
+            'prices_snapshot','card_rating','spp'} <= {slot['source_key'] for slot in main_summary['slots']})
         self.assertEqual(result['status'], 'degraded')
     def test_missing_old_cache_is_warning_not_old_day_success(self):
         with closing(sqlite3.connect(self.case.runtime.db_path)) as conn, conn:

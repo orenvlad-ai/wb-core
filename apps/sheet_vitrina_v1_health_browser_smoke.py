@@ -68,8 +68,8 @@ def _payload(
     if recovery == "unsupported":
         matrix.append(
             {
-                "source_group_id": "wb_public_card_bot",
-                "source_key": "spp_proxy",
+                "source_group_id": "wb_api",
+                "source_key": "spp",
                 "date_role": "yesterday_closed",
                 "target_date": YESTERDAY,
                 "expectation_state": "partial",
@@ -79,9 +79,9 @@ def _payload(
         )
         actions.append(
             {
-                "source_group_id": "wb_public_card_bot",
+                "source_group_id": "wb_api",
                 "target_date": YESTERDAY,
-                "gap_source_keys": ["spp_proxy"],
+                "gap_source_keys": ["spp"],
                 "recoverable_source_keys": [],
                 "hook": "none",
                 "apply_allowed": False,
@@ -260,9 +260,9 @@ def main() -> None:
             page.locator('[data-health-indicator="yesterday_closed"]').click()
             recovery_text = page.locator("[data-health-recovery-list]").inner_text()
             if "Автоматическое историческое восстановление недоступно" not in recovery_text:
-                raise AssertionError("unsupported spp_proxy must explain why historical recovery is unavailable")
+                raise AssertionError("unsupported historical spp must explain why historical recovery is unavailable")
             if page.locator("[data-health-recovery-index]").count() != 0:
-                raise AssertionError("unsupported spp_proxy must not expose a runnable recovery button")
+                raise AssertionError("unsupported historical spp must not expose a runnable recovery button")
             page.keyboard.press("Escape")
 
             bot_failure = _payload(yesterday_state="ok", bot_state="error")

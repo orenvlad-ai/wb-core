@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from math import isfinite
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
 
+from packages.business_time import business_date_from_timestamp
 from packages.contracts.registry_upload_bundle_v1 import MetricV2Item
 
 SOURCE_KEY = "wb_buyer_authenticated"
@@ -14,7 +15,6 @@ NONWALLET_PRICE_METRIC_KEY = "buyer_nonwallet_price_rub"
 EFFECTIVE_DISCOUNT_METRIC_KEY = "effective_nonwallet_discount"
 AVG_EFFECTIVE_DISCOUNT_METRIC_KEY = "avg_effective_nonwallet_discount"
 AUTHENTICATED_SPP_METRIC_KEY = "authenticated_spp"
-PUBLIC_SPP_LABEL = "СПП без авторизации"
 AUTHENTICATED_DISCOUNT_LABEL = "СПП с авторизацией"
 METRIC_KEYS = (
     WALLET_PRICE_METRIC_KEY,
@@ -26,11 +26,7 @@ METRIC_KEYS = (
 
 
 def extend_metrics_with_authenticated_buyer(metrics: Iterable[MetricV2Item]) -> list[MetricV2Item]:
-    existing = [
-        replace(item, label_ru=PUBLIC_SPP_LABEL)
-        if item.metric_key in {"spp_proxy", "avg_spp_proxy"} else item
-        for item in metrics
-    ]
+    existing = list(metrics)
     keys = {item.metric_key for item in existing}
     additions = (
         (WALLET_PRICE_METRIC_KEY, "Цена покупателя с кошельком, ₽", "rub", 516, "SKU"),
@@ -60,9 +56,63 @@ def extend_metrics_with_authenticated_buyer(metrics: Iterable[MetricV2Item]) -> 
     ]
 
 
+HIDDEN_BUYER_ROWS = frozenset({
+    AUTHENTICATED_SPP_METRIC_KEY, NONWALLET_PRICE_METRIC_KEY, "avg_spp", "seller_price_change_rub",
+    "spp_proxy", "avg_spp_proxy", "buyer_price_rub",
+})
+
+
 def visible_authenticated_buyer_metrics(metrics: Iterable[MetricV2Item]) -> list[MetricV2Item]:
-    """Keep the unproven pure-SPP column in stored plans, but hide it from UI catalogs."""
-    return [item for item in metrics if item.metric_key != AUTHENTICATED_SPP_METRIC_KEY]
+    """Visibility only. Keep the underlying pair, event ledger and API inputs."""
+    return [item for item in metrics if item.metric_key not in HIDDEN_BUYER_ROWS]
+
+
+def load_visible_snapshot(runtime: Any, now: Any) -> Any:
+    # Use the very same business-date anchor and atomic published fallback as Web Vitrina.
+    from packages.application.sheet_vitrina_v1_web_vitrina import _load_default_visible_snapshot
+    from packages.business_time import default_business_as_of_date
+    return _load_default_visible_snapshot(runtime=runtime, default_as_of_date=default_business_as_of_date(now))
+
+
+def published_buyer_rows(snapshot: Any, nm_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+    """One publication and column. Never fill a gap from an earlier day or an action."""
+    result = {int(nm): {} for nm in nm_ids}
+    dates = list(getattr(snapshot, "date_columns", ()) or ())
+    sheet = next((s for s in getattr(snapshot, "sheets", ()) if s.sheet_name == "DATA_VITRINA"), None)
+    if not dates or not sheet:
+        return result
+    day = max(dates)
+    index = 2 + dates.index(day)
+    cells = (getattr(snapshot, "metadata", {}) or {}).get("server_cell_presentation") or {}
+    rows = {r[1]: r for r in sheet.rows if len(r) > index}
+    for nm, record in result.items():
+        for key in (WALLET_PRICE_METRIC_KEY, EFFECTIVE_DISCOUNT_METRIC_KEY):
+            row_id = f"SKU:{nm}|{key}"
+            if row_id not in rows:
+                continue
+            cell = (cells.get(row_id) or {}).get(day) or {}
+            provenance = cell.get("source_provenance") or {}
+            facts = cell.get("metric_observations") or provenance.get("metric_observations") or []
+            if (cell.get("source") != SOURCE_KEY or cell.get("source_as_of_date") != day
+                    or len(facts) != 1 or not isinstance(facts[0], Mapping)):
+                continue
+            measured = str(facts[0].get("measured_at") or "")
+            reference = str(facts[0].get("observation_reference") or "")
+            if (not measured or measured != cell.get("source_observed_at")
+                    or not reference.endswith(f":{nm}") or not reference.rpartition(":")[0]
+                    or provenance.get("metric_key", key) != key or provenance.get("business_date", day) != day
+                    or provenance.get("source_key", SOURCE_KEY) != SOURCE_KEY):
+                continue
+            try:
+                if business_date_from_timestamp(measured) != day:
+                    continue
+                value = float(rows[row_id][index])
+            except (ValueError, TypeError):
+                continue
+            if not isfinite(value) or (key == WALLET_PRICE_METRIC_KEY and value <= 0):
+                continue
+            record.update({key: value, key + "__date": day, key + "__observed_at": measured})
+    return result
 
 
 def projection_payload(projection: Mapping[str, Any], *, business_date: str) -> SimpleNamespace:

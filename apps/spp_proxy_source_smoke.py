@@ -12,7 +12,6 @@ if str(ROOT) not in sys.path:
 
 from packages.adapters.spp_proxy_block import (  # noqa: E402
     ArtifactBackedPublicWbCardBuyerPriceSource,
-    HttpBackedPublicWbCardBuyerPriceSource,
     extract_public_buyer_price_from_public_card_json,
     extract_public_buyer_price_from_wb_card_html,
 )
@@ -39,9 +38,8 @@ def main() -> None:
     _assert_fixture_extractors()
     _assert_formula_and_percent_normalization()
     _assert_missing_inputs_stay_blank()
-    _assert_current_only_source_does_not_fetch_historical()
-    _assert_public_api_v4_fallback_after_card_antibot()
-    _assert_isolated_destination_override()
+    from packages.adapters import spp_proxy_block
+    assert not hasattr(spp_proxy_block, "HttpBackedPublicWbCardBuyerPriceSource")
     print("spp_proxy_source: ok")
 
 
@@ -126,116 +124,6 @@ def _assert_missing_inputs_stay_blank() -> None:
     _assert_equal(negative_case.kind, "empty", "buyer higher than seller result kind")
     if "public_buyer_price_exceeds_price_seller_discounted" not in negative_case.detail:
         raise AssertionError(f"negative SPP diagnostic mismatch, got {negative_case.detail}")
-
-
-def _assert_current_only_source_does_not_fetch_historical() -> None:
-    calls: list[str] = []
-
-    def http_get(url: str, timeout_seconds: float) -> tuple[int, str, dict[str, str]]:
-        calls.append(url)
-        return 200, HTML_FIXTURE.read_text(encoding="utf-8"), {}
-
-    source = HttpBackedPublicWbCardBuyerPriceSource(
-        http_get=http_get,
-        business_date_factory=lambda: "2026-05-06",
-    )
-    historical = source.fetch(
-        SppProxyRequest(
-            snapshot_type="spp_proxy",
-            snapshot_date="2026-05-05",
-            nm_ids=[210183919],
-        )
-    )
-    _assert_equal(calls, [], "historical current-only source must not fetch")
-    _assert_equal(historical["data"]["items"], [], "historical current-only source items")
-
-    current = source.fetch(
-        SppProxyRequest(
-            snapshot_type="spp_proxy",
-            snapshot_date="2026-05-06",
-            nm_ids=[210183919],
-        )
-    )
-    _assert_equal(len(calls), 1, "current source must fetch public card URL")
-    _assert_equal(current["data"]["items"][0]["public_buyer_price"], 770.0, "current source buyer price")
-
-
-def _assert_public_api_v4_fallback_after_card_antibot() -> None:
-    calls: list[str] = []
-    api_payload = {
-        "products": [
-            {
-                "id": 259460529,
-                "sizes": [
-                    {
-                        "price": {
-                            "basic": 169600,
-                            "product": 35400,
-                        }
-                    }
-                ],
-            }
-        ]
-    }
-
-    def http_get(url: str, timeout_seconds: float) -> tuple[int, str, dict[str, str]]:
-        del timeout_seconds
-        calls.append(url)
-        if "detail.aspx" in url:
-            return 498, '<html><script src="/__wbaas/challenges/antibot/app.js"></script></html>', {"server": "wbaas"}
-        if "/cards/v4/detail" in url:
-            return 200, json.dumps(api_payload), {"content-type": "application/json"}
-        raise AssertionError(f"v4 public card API must be attempted before older fallbacks, got {url}")
-
-    source = HttpBackedPublicWbCardBuyerPriceSource(
-        http_get=http_get,
-        business_date_factory=lambda: "2026-06-08",
-    )
-    current = source.fetch(
-        SppProxyRequest(
-            snapshot_type="spp_proxy",
-            snapshot_date="2026-06-08",
-            nm_ids=[259460529],
-        )
-    )
-    _assert_equal(len(calls), 2, "card antibot should fall through to v4 API once")
-    _assert_equal(current["data"]["items"][0]["public_buyer_price"], 354.0, "v4 sizes.price.product extraction")
-    if "/cards/v4/detail" not in calls[1]:
-        raise AssertionError(f"v4 public card API must be first fallback, got {calls}")
-
-
-def _assert_isolated_destination_override() -> None:
-    calls: list[str] = []
-    api_payload = {
-        "products": [{"id": 259460529, "sizes": [{"price": {"product": 35400}}]}]
-    }
-
-    def http_get(url: str, timeout_seconds: float) -> tuple[int, str, dict[str, str]]:
-        del timeout_seconds
-        calls.append(url)
-        if "detail.aspx" in url:
-            return 498, "", {}
-        return 200, json.dumps(api_payload), {"content-type": "application/json"}
-
-    source = HttpBackedPublicWbCardBuyerPriceSource(
-        dest="-1257786",
-        http_get=http_get,
-        business_date_factory=lambda: "2026-06-08",
-    )
-    request = SppProxyRequest(snapshot_type="spp_proxy", snapshot_date="2026-06-08", nm_ids=[259460529])
-    source.for_destination("-6441813").fetch(request)
-    if "dest=-6441813" not in calls[1]:
-        raise AssertionError(f"retargeted anonymous control did not use requested buyer destination: {calls}")
-    calls.clear()
-    source.fetch(request)
-    if "dest=-1257786" not in calls[1]:
-        raise AssertionError("per-read destination override must not mutate the module 35 default source")
-    try:
-        source.for_destination("-6441813&token=unsafe")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("invalid WB destination context must be rejected")
 
 
 if __name__ == "__main__":

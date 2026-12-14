@@ -8118,7 +8118,8 @@
       "price",
       "discount",
       "discounted_price",
-      "spp",
+      "wallet",
+      "effective_discount",
       "promo",
       "edit"
     ];
@@ -8133,7 +8134,8 @@
       {id: "club_discount", label: "WB Клуб", width: 110},
       {id: "club_discounted_price", label: "Цена WB Клуба", width: 130},
       {id: "type", label: "Тип", width: 120},
-      {id: "spp", label: "СПП", width: 90},
+      {id: "wallet", label: "Цена покупателя с кошельком", width: 165},
+      {id: "effective_discount", label: "СПП с авторизацией", width: 150},
       {id: "promo", label: "Акции", width: 90},
       {id: "upload", label: "Upload", width: 130},
       {id: "wb_error", label: "Ошибка WB", width: 180},
@@ -8143,8 +8145,8 @@
       {id:"product", label:"Название / nmID", width:240}, {id:"risk", label:"Риск", width:90},
       {id:"deficit_date", label:"Дата дефицита", width:120}, {id:"coverage_pct", label:"Обеспеченность, %", width:125},
       {id:"deficit_units", label:"Дефицит, шт.", width:110}, {id:"nearest_inbound", label:"Ближ. поставка", width:170},
-      {id:"seller_price", label:"Наша цена", width:190}, {id:"buyer_price", label:"Цена покупателя", width:120},
-      {id:"spp_proxy", label:"СПП без авторизации", width:150}, {id:"promo", label:"Акции", width:100},
+      {id:"seller_price", label:"Наша цена", width:190}, {id:"buyer_price", label:"Цена покупателя с кошельком", width:165},
+      {id:"effective_nonwallet_discount", label:"СПП с авторизацией", width:150}, {id:"promo", label:"Акции", width:100},
       {id:"campaigns", label:"Кампании", width:100}, {id:"current_bid", label:"Рекламная ставка", width:300},
       {id:"ads_drr", label:"Общий ДРР", width:100}, {id:"ads_drr_attributed", label:"ДРР рекламных заказов", width:150},
       {id:"ads_spend_rub", label:"Рекламные расходы", width:140},
@@ -17849,7 +17851,7 @@
         const groupId = String(group.source_group_id || "");
         const sources = (group.sources || []).filter(function(source) {
           if (isBot) {
-            return (groupId === SELLER_BOT_SOURCE_GROUP_ID || groupId === "wb_public_card_bot")
+            return (groupId === SELLER_BOT_SOURCE_GROUP_ID || groupId === "wb_buyer_authenticated")
               && String(source.date_role || "") === "today_current";
           }
           return String(source.date_role || "") === indicatorId;
@@ -27412,7 +27414,8 @@
       }
       try {
         const parsed = JSON.parse(window.localStorage.getItem(PRICES_VISIBLE_COLUMNS_STORAGE_KEY) || "null");
-        return sanitizePricesVisibleColumns(parsed);
+        return sanitizePricesVisibleColumns(Array.isArray(parsed)
+          ? parsed.flatMap(id => id === "spp" ? ["wallet", "effective_discount"] : [id]) : parsed);
       } catch (error) {
         return sanitizePricesVisibleColumns(PRICES_DEFAULT_VISIBLE_COLUMNS);
       }
@@ -27682,8 +27685,13 @@
       if (columnId === "type") {
         return '<td>' + context.typeBadge + context.quarantineBadge + '</td>';
       }
-      if (columnId === "spp") {
-        return renderPricesReadonlyMetricCell(row.sppProxyLabel, row.sppProxyReason);
+      if (columnId === "wallet" || columnId === "effective_discount") {
+        const wallet = columnId === "wallet";
+        const value = wallet ? row.walletPrice : row.effectiveDiscount;
+        const measured = wallet ? row.walletMeasuredAt : row.discountMeasuredAt;
+        if (value == null) return renderPricesReadonlyMetricCell("н/д", "В витрине нет подтверждённого замера за дату");
+        const label = wallet ? pricesMoney(value, "RUB") : formatNumber(value * 100, 2, true) + "%";
+        return '<td>' + escapeHtml(label) + '<br><span class="panel-meta">' + escapeHtml(skuSnapshotUpdatedLabel(measured, "Asia/Tbilisi")) + '</span></td>';
       }
       if (columnId === "promo") {
         return renderPricesReadonlyMetricCell(row.promoLabel, row.promoReason);
@@ -29333,7 +29341,7 @@
 
     function renderSkuManagementCell(id,row){
       const money=function(value){return value==null?"—":formatNumber(Number(value),2,true)+" ₽";};
-      const pct=function(value){return value==null?"—":formatNumber(Number(value)*((id==="spp_proxy"||id==="margin_pct"||id==="ads_drr"||id==="ads_drr_attributed")?100:1),1,true)+"%";};
+      const pct=function(value){return value==null?"—":formatNumber(Number(value)*((id==="effective_nonwallet_discount"||id==="margin_pct"||id==="ads_drr"||id==="ads_drr_attributed")?100:1),id==="effective_nonwallet_discount"?2:1,true)+"%";};
       const td=function(content,className,title){return '<td data-sku-cell="'+escapeHtml(id)+'"'+(className?' class="'+escapeHtml(className)+'"':'')+(title?' title="'+escapeHtml(title)+'"':'')+'>'+content+'</td>';};
       if(id==="product")return td('<strong class="sku-product-name">'+escapeHtml(row.name||"Без названия")+'</strong><span class="panel-meta">nmID '+escapeHtml(row.nm_id)+'</span>',"wrap sku-product-column",row.name||"");
       if(id==="risk")return td('<span class="sku-risk '+escapeHtml(row.risk||"unknown")+'">'+escapeHtml({high:"высокий",medium:"средний",low:"низкий",unknown:"нет данных"}[row.risk]||row.risk)+'</span>');
@@ -29346,8 +29354,8 @@
         return td('<div class="sku-nearest-inbound"><strong>'+escapeHtml(inbound.invoice_no||"—")+'</strong><span class="panel-meta">'+escapeHtml(formatSkuInboundDate(inbound.arrival_date))+' · '+escapeHtml(formatNumber(Number(inbound.quantity),0,true))+' шт.</span></div>',"",title);
       }
       if(id==="seller_price")return Number(state.skuManagement.editingPriceNmId)===Number(row.nm_id)?td('<div class="sku-inline-edit"><input class="input" type="number" min="0.01" step="0.01" value="'+escapeHtml(row.seller_price==null?"":row.seller_price)+'" data-sku-price-input="'+escapeHtml(row.nm_id)+'"><button class="button primary" type="button" data-sku-price-preview="'+escapeHtml(row.nm_id)+'">Изменить</button></div>'):td('<button class="button ghost sku-edit-trigger" type="button" data-sku-price-edit="'+escapeHtml(row.nm_id)+'">'+money(row.seller_price)+'</button><br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.seller_price_updated_at))+'</span>',"sku-cell-number");
-      if(id==="buyer_price")return td(money(row.buyer_price)+'<br><span class="panel-meta">'+escapeHtml(row.buyer_price_quality||"missing")+' · '+escapeHtml(skuSnapshotUpdatedLabel(row.buyer_price_updated_at||row.buyer_price_freshness))+'</span>',"sku-cell-number");
-      if(id==="spp_proxy")return td(pct(row.spp_proxy)+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.spp_proxy_updated_at))+'</span>',"sku-cell-number");
+      if(id==="buyer_price")return td(money(row.buyer_price)+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.buyer_price_updated_at||row.buyer_price_freshness, "Asia/Tbilisi"))+'</span>',"sku-cell-number");
+      if(id==="effective_nonwallet_discount")return td(pct(row.effective_nonwallet_discount)+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.effective_nonwallet_discount_updated_at, "Asia/Tbilisi"))+'</span>',"sku-cell-number");
       if(id==="promo")return td(escapeHtml(row.promo_label||"н/д")+'<br><span class="panel-meta">Участвует: '+escapeHtml(row.promo_participation==null?"н/д":Number(row.promo_participation)>0?"да":"нет")+' · доступно: '+escapeHtml(row.promo_count==null?"н/д":row.promo_count)+' · '+escapeHtml(skuSnapshotUpdatedLabel(row.promo_freshness))+'</span>');
       if(id==="campaigns"){const names=Array.from(new Set((row.ad_options||[]).map(function(item){return item.campaign_name||String(item.advert_id||"");}).filter(Boolean)));return td(escapeHtml(String(row.campaign_count??"н/д"))+' / '+escapeHtml(String(row.placement_count??"н/д"))+(names.length?'<br><span class="panel-meta sku-cell-truncate">'+escapeHtml(names.join(", "))+'</span>':"")+'<br><span class="panel-meta">'+escapeHtml(skuSnapshotUpdatedLabel(row.campaigns_updated_at))+'</span>',"wrap",names.join(", "));}
       if(id==="current_bid")return td(renderSkuBidEditor(row),"sku-cell-number");
@@ -29368,13 +29376,13 @@
       return column.label+" (за "+exactDate.slice(8,10)+"."+exactDate.slice(5,7)+")";
     }
 
-    function skuSnapshotUpdatedLabel(value){
+    function skuSnapshotUpdatedLabel(value, zone="Asia/Yekaterinburg"){
       const raw=String(value||"").trim();
       if(!raw)return "обновление не подтверждено";
       if(/^\d{4}-\d{2}-\d{2}$/.test(raw))return "обновлено "+raw.slice(8,10)+"."+raw.slice(5,7);
       const parsed=new Date(raw);
       if(Number.isNaN(parsed.getTime()))return "обновлено "+raw;
-      return "обновлено "+new Intl.DateTimeFormat("ru-RU",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:"Asia/Yekaterinburg"}).format(parsed).replace(",","");
+      return "обновлено "+new Intl.DateTimeFormat("ru-RU",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:zone}).format(parsed).replace(",","");
     }
 
     function formatSkuInboundDate(value){
@@ -29583,12 +29591,12 @@
       }
     }
 
-    function skuManagementWarningLabel(value){const labels={quarantine_risk_discounted_price_drop_at_least_33_3_percent:"Цена со скидкой снижается на 33,3% или больше: риск карантина WB.",promo_evidence_unavailable_or_stale:"Данные об акциях для этого SKU отсутствуют или устарели.",active_promo_participation:"SKU участвует в действующей акции; изменение цены может повлиять на условия акции.",public_buyer_price_missing_or_stale:"Свежая публичная цена покупателя не подтверждена и не будет подменена расчётом.",min_bid_unavailable:"Текущий минимум ставки WB не подтверждён."};return labels[String(value||"")]||String(value||"");}
+    function skuManagementWarningLabel(value){const labels={quarantine_risk_discounted_price_drop_at_least_33_3_percent:"Цена со скидкой снижается на 33,3% или больше: риск карантина WB.",promo_evidence_unavailable_or_stale:"Данные об акциях для этого SKU отсутствуют или устарели.",active_promo_participation:"SKU участвует в действующей акции; изменение цены может повлиять на условия акции.",min_bid_unavailable:"Текущий минимум ставки WB не подтверждён."};return labels[String(value||"")]||String(value||"");}
 
     function skuManagementPreviewFactsHtml(p){
       if(!p)return "";
       const identity='<p><strong>Товар:</strong> '+escapeHtml(p.product_name||"SKU")+' · <strong>nmID:</strong> '+escapeHtml(p.nm_id)+'</p>';
-      if(state.skuManagement.previewKind==="price")return identity+'<p><strong>Текущая / целевая цена продавца:</strong> '+escapeHtml(p.current.discountedPrice)+' → '+escapeHtml(p.target_seller_price)+' ₽</p><p><strong>Первоначальная цена:</strong> '+escapeHtml(p.current.price)+' → '+escapeHtml(p.new.price)+' ₽ · <strong>скидка:</strong> '+escapeHtml(p.current.discount)+'% → '+escapeHtml(p.new.discount)+'%</p><p><strong>Текущая цена покупателя:</strong> '+escapeHtml(p.current_buyer_price==null?"н/д":p.current_buyer_price+" ₽")+' · оценочная цена не подменяет факт.</p>';
+      if(state.skuManagement.previewKind==="price")return identity+'<p><strong>Текущая / целевая цена продавца:</strong> '+escapeHtml(p.current.discountedPrice)+' → '+escapeHtml(p.target_seller_price)+' ₽</p><p><strong>Первоначальная цена:</strong> '+escapeHtml(p.current.price)+' → '+escapeHtml(p.new.price)+' ₽ · <strong>скидка:</strong> '+escapeHtml(p.current.discount)+'% → '+escapeHtml(p.new.discount)+'%</p><p><strong>Цена покупателя с кошельком в витрине:</strong> '+escapeHtml(p.current_buyer_price==null?"н/д":p.current_buyer_price+" ₽")+' · '+escapeHtml(skuSnapshotUpdatedLabel((p.buyer_price_evidence||{}).observed_at))+'</p>';
       return identity+'<p><strong>advert_id / campaign / placement:</strong> '+escapeHtml(p.advert_id)+' / '+escapeHtml(p.campaign_name||"—")+' / '+escapeHtml(p.placement)+'</p><p><strong>Ставка:</strong> '+escapeHtml(p.old_value)+' → '+escapeHtml(p.requested_value)+' ₽ · минимум '+escapeHtml(p.min_bid_rub==null?"н/д":p.min_bid_rub+' ₽')+'</p>';
     }
 
@@ -29700,7 +29708,6 @@
       const cells=[];const confirmedAt=String((payload.event||{}).confirmed_at||"");
       if(update.kind==="price"){
         row.seller_price=Number(payload.confirmed_value);if(payload.confirmed_price!=null)row.initial_price=Number(payload.confirmed_price);if(payload.confirmed_discount!=null)row.seller_discount=Number(payload.confirmed_discount);if(confirmedAt)row.last_price_change_at=confirmedAt;state.skuManagement.editingPriceNmId=null;cells.push("seller_price","last_price_change_at");
-        const buyer=payload.buyer_price||{};if(buyer.quality==="observed"&&buyer.value!==null&&buyer.value!==undefined){row.buyer_price=Number(buyer.value);row.buyer_price_quality="observed";row.buyer_price_source=String(buyer.source||"public_wb_card");row.buyer_price_freshness=String(buyer.freshness||buyer.observed_at||"");cells.push("buyer_price");}
       }else{
         const option=(row.ad_options||[]).find(function(item){return Number(item.advert_id)===Number(preview.advert_id)&&String(item.placement||"")===String(preview.placement||"");});if(option)option.current_bid_rub=Number(payload.confirmed_value);const bidValues=(row.ad_options||[]).map(function(item){return Number(item.current_bid_rub);}).filter(Number.isFinite);row.current_bid=(row.ad_options||[]).length===1&&bidValues.length?bidValues[0]:null;row.bid_sort_value=bidValues.length?Math.min.apply(null,bidValues):null;if(confirmedAt)row.last_bid_change_at=confirmedAt;state.skuManagement.editingBidNmId=null;cells.push("current_bid","last_bid_change_at");
       }

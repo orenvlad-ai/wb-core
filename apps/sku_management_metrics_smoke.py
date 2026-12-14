@@ -25,7 +25,7 @@ from packages.contracts.sheet_vitrina_v1 import SheetVitrinaV1TemporalSlot
 def main() -> None:
     metrics = extend_metrics_with_sku_action_metrics([])
     by_key = {item.metric_key: item for item in metrics}
-    if set(by_key) != {SELLER_PRICE_CHANGE_RUB_METRIC_KEY, ADVERTISING_BID_CHANGE_RUB_METRIC_KEY, BUYER_PRICE_RUB_METRIC_KEY}:
+    if set(by_key) != {SELLER_PRICE_CHANGE_RUB_METRIC_KEY, ADVERTISING_BID_CHANGE_RUB_METRIC_KEY}:
         raise AssertionError(by_key)
     if any(not item.show_in_data or item.scope != "SKU" for item in metrics):
         raise AssertionError("all new metrics must be selectable SKU rows")
@@ -33,7 +33,6 @@ def main() -> None:
     nm_id = 101
     lookups = SlotLookups(
         seller_funnel_lookup={}, history_lookup={}, web_lookup={}, prices_lookup={}, sf_period_lookup={}, spp_lookup={}, ads_bids_lookup={}, stocks_lookup={}, onec_stocks_lookup={}, ads_compact_lookup={}, fin_lookup={}, fin_storage_fee_total=None, cost_price_lookup={}, promo_lookup={},
-        spp_proxy_lookup={nm_id: SimpleNamespace(public_buyer_price=777.25, spp_proxy=0.12)},
         sku_action_lookup={nm_id: {SELLER_PRICE_CHANGE_RUB_METRIC_KEY: -60.0, ADVERTISING_BID_CHANGE_RUB_METRIC_KEY: 3.0}},
         column_date="2026-07-13",
     )
@@ -51,8 +50,7 @@ def main() -> None:
         raise AssertionError("daily seller price delta must be the confirmed daily sum")
     if evaluator.resolve_sku(ADVERTISING_BID_CHANGE_RUB_METRIC_KEY, nm_id, "today_current") != 3.0:
         raise AssertionError("daily bid delta must preserve all-event aggregation")
-    if evaluator.resolve_sku(BUYER_PRICE_RUB_METRIC_KEY, nm_id, "today_current") != 777.25:
-        raise AssertionError("buyer price metric must use observed public-card value")
+    assert BUYER_PRICE_RUB_METRIC_KEY not in by_key
     if evaluator.resolve_sku(SELLER_PRICE_CHANGE_RUB_METRIC_KEY, 999, "today_current") is not None:
         raise AssertionError("missing change must remain blank, not zero")
 

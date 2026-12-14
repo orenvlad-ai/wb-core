@@ -157,16 +157,8 @@ def main() -> None:
             {OLD_DATE: 0.11, NEW_DATE: 0.12},
             "existing SPP must remain readable and unchanged",
         )
-        _assert_values(
-            rows[f"SKU:{nm_id}|spp_proxy"].values_by_date,
-            {OLD_DATE: None, NEW_DATE: 0.23},
-            "new SPP proxy must be blank only where old snapshot lacks the row",
-        )
-        _assert_values(
-            rows["TOTAL|avg_spp_proxy"].values_by_date,
-            {OLD_DATE: None, NEW_DATE: 0.23},
-            "new average SPP proxy must be blank only where old snapshot lacks the row",
-        )
+        assert f"SKU:{nm_id}|spp_proxy" not in rows
+        assert "TOTAL|avg_spp_proxy" not in rows
 
         _assert_page_composition_http_schema_evolution(runtime=runtime, runtime_dir=Path(tmp) / "runtime")
 
@@ -232,6 +224,11 @@ def _build_snapshot(*, snapshot_id: str, as_of_date: str, rows: list[list[Any]])
             )
         ],
         source_temporal_policies={},
+        # The legacy WB-only fixture must carry its dated source. A combined
+        # stock_total label by itself is deliberately not a WB stock proof.
+        metadata={"server_cell_presentation": {
+            row[1]: {as_of_date: {"source": "stocks"}} for row in rows if row[1].endswith("|stock_total")
+        }},
         sheets=[
             SheetVitrinaWriteTarget(
                 sheet_name="DATA_VITRINA",
