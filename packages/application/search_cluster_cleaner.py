@@ -407,6 +407,7 @@ class KeywordCleaner:
                     batch_progress=json.loads(batch_state['facts']) if batch_state else batch_facts
                     if (batch_id!=batch_facts['batch_id'] or state in BATCH_TERMINAL_STATES
                             or type(batch_index) is not int or batch_index<0 or batch_index>=len(frozen)
+                            or batch_progress.get('stage')=='preparing'
                             or batch_progress.get('current_index',0)!=batch_index
                             or str(batch_index) in batch_progress.get('item_updates',{})
                             or frozen[batch_index]['advert_id']!=advert_id or frozen[batch_index]['nm_id']!=nm_id
@@ -444,10 +445,11 @@ class KeywordCleaner:
 
     def start_manual_batch(self,payload:Mapping,principal:Principal,*,snapshot:list[dict]|None=None,
                            daily_occurrence:tuple[str,str]|None=None,daily_deployment_check=None,
-                           daily_report:dict|None=None) -> dict:
+                           daily_report:dict|None=None,selection=None,preparation=None) -> dict:
         """Freeze only caller-selected exact pairs admitted by one fresh catalog."""
         def command(c,actor):
-            targets=payload.get('targets');categories=payload.get('selected_categories')
+            targets=selection if selection is not None else payload.get('targets')
+            categories=payload.get('selected_categories')
             if (not isinstance(targets,list) or not targets
                     or not isinstance(categories,list) or categories not in (['active'],['active','paused'])):
                 raise CleanerError('batch_selection_invalid','Выберите точные пары и разрешённые статусы',422)
@@ -480,9 +482,15 @@ class KeywordCleaner:
                 raise CleanerError('batch_catalog_stale','Обновите список кампаний перед запуском',409)
             indexed={f"{row['advert_id']}:{row['nm_id']}":row for row in snapshot}
             frozen=[]
+            pending=set(preparation['targets']) if preparation else set()
+            if preparation and (daily_occurrence or principal.site_owner or not self.store.separated
+                                or not preparation.get('policy_id') or not pending or not pending.issubset(identities)):
+                raise CleanerError('batch_authority_mismatch','Нельзя подготовить эту группу',409)
             for identity in identities:
                 row=indexed.get(identity)
-                if not row or not row.get('eligible') or row.get('status') not in categories:
+                admitted = row and (row.get('can_prepare') and row.get('status')=='active'
+                                    if identity in pending else row.get('eligible'))
+                if not admitted or row.get('status') not in categories:
                     raise CleanerError('batch_target_ineligible','Одна из выбранных пар больше недоступна. Обновите список',409)
                 frozen.append({key:row[key] for key in ('advert_id','nm_id','campaign_name','product_title','status','status_code')})
             latest=c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind='self_service_batch_requested' ORDER BY sequence DESC LIMIT 1",(self.key,)).fetchone()
@@ -510,7 +518,8 @@ class KeywordCleaner:
                     (daily_report['discovered'],canonical(details),created_at,self.key,sid,local_date))
             self._event(c,'self_service_batch_requested',dict(batch_id=batch_id,items=frozen,selected_categories=categories,actor=actor,
                          actor_authority='bootstrap_operator' if principal.site_owner else 'configured_owner',
-                         account_key=self.key,generation=s['generation'],state='queued',stage='queued',current_index=0,item_updates={},
+                         account_key=self.key,generation=s['generation'],state='queued',current_index=0,item_updates={},
+                         stage='preparing' if preparation else 'queued',preparation=preparation,
                          daily_occurrence=dict(schedule_id=daily_occurrence[0],local_date=daily_occurrence[1]) if daily_occurrence else None))
             return dict(batch_id=batch_id,state='queued',selected_count=len(frozen),created_at=created_at)
         return self._command(principal,'manual-batches',payload,command)
@@ -531,6 +540,7 @@ class KeywordCleaner:
             if not rows:raise CleanerError('batch_journal_missing','Журнал массовой чистки недоступен',503)
             original=json.loads(rows[0]['facts']);latest=json.loads(rows[-1]['facts'])
             return dict(batch_id=batch_id,items=original['items'],selected_categories=original['selected_categories'],
+                        preparation=original.get('preparation'),onboarding=latest.get('onboarding'),
                         state=latest.get('state','queued'),stage=latest.get('stage','queued'),
                         item_updates=latest.get('item_updates',{}),current_index=latest.get('current_index'),
                         read_retry_attempts=latest.get('read_retry_attempts',{}),
@@ -545,6 +555,8 @@ class KeywordCleaner:
             if not request:raise CleanerError('batch_missing','Массовая команда не найдена',404)
             previous=c.execute("SELECT facts FROM cleaner_events WHERE account=? AND kind LIKE 'self_service_batch_%' AND json_extract(facts,'$.batch_id')=? ORDER BY sequence DESC LIMIT 1",(self.key,batch_id)).fetchone()
             value=dict(json.loads(previous['facts']) if previous else {})
+            if 'onboarding' in facts and (value.get('stage')!='preparing' or value.get('state')!='queued'):
+                return
             value.update(facts)
             value['batch_id']=batch_id
             if 'item_update' in value:

@@ -132,8 +132,12 @@ def activity_by_pair(payload, targets, first, last):
                     if not isinstance(app['nms'], list):
                         raise ValueError
                     for item in app['nms']:
-                        if type(item['nmId']) is not int or item['nmId'] != target.nm_id:
+                        if type(item['nmId']) is not int or item['nmId'] <= 0:
                             raise ValueError
+                        # WB can report associated products in fullstats even for a
+                        # one-SKU campaign. Only the independently verified SKU counts.
+                        if item['nmId'] != target.nm_id:
+                            continue
                         views, spend = item.get('views'), item.get('sum')
                         if views is not None and (type(views) is not int or views < 0):
                             raise ValueError
