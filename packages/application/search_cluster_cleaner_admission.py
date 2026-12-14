@@ -400,7 +400,10 @@ class AdmissionSession:
             from packages.application.search_cluster_cleaner_authority import CleanerAuthority,run_actor
             with self.guard.store.read() as conn:
                 actor=run_actor(conn,self.state['account'],run_id)
-            lease=CleanerAuthority(self.guard.directory,self.guard.store).permit(self.state, target,actor=actor)
+            # Legacy scheduled work also has no actor. Only a daily manual batch
+            # can consume the scoped delegation for an automatically enrolled pair.
+            lease=CleanerAuthority(self.guard.directory,self.guard.store).permit(
+                self.state, target, actor=actor, daily=self.manual and actor is None)
             lease.__enter__()
             self._authority_leases[operation]=lease
         self.state['seals'][operation]=dict(target=target,digest=candidate_digest)

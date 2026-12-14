@@ -6,7 +6,7 @@ Recovery is an explicit new local operation over the same claim, never WB apply.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -288,7 +288,7 @@ def _command_id(operation,nm,phase):
 
 
 def execute(*,action,operation_id,request,cleaner,directory,package,package_path,generation,runtime_sha,
-            expected_prestate='',expected_candidate='',actor='',fetch=None,hook=None):
+            expected_prestate='',expected_candidate='',actor='',fetch=None,hook=None,admission_guard=None):
     directory=Path(directory);package_path=Path(package_path)
     hook=hook or (lambda *_:None)
     recover=request['mode']=='admit_profiles_recover'
@@ -361,7 +361,11 @@ def execute(*,action,operation_id,request,cleaner,directory,package,package_path
                     original_operation_id=original if recover else None,candidate=candidate,prestate=prestate,
                     phase='claimed',actor=str(actor)[:160],claimed_at=cleaner.clock())
         journal['records'][operation_id]=record
-        _save(directory,journal);hook('claimed',None)
+        # Recheck local delegation after the last Content request and serialize
+        # the irreversible claim with revocation. Never hold this lock over WB I/O.
+        with admission_guard() if admission_guard else nullcontext():
+            _save(directory,journal)
+        hook('claimed',None)
         principal=Principal(cleaner.owner_username,True,True,True)
         for p in profiles:
             create_id=_command_id(original,p.nm_id,'create')
