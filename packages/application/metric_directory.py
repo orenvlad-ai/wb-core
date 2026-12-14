@@ -61,8 +61,8 @@ def _display(config, row):
                                                "pair::avg_price_seller_discounted::price_seller_discounted",
                                                "total::avg_price_seller_discounted", "sku::price_seller_discounted")
                           if k in display), None)
-        if value is None and row["sku"] == "effective_nonwallet_discount":
-            value = display.get("sku::effective_nonwallet_discount")
+        if value is None and row["total"] and row["sku"]:
+            value = display.get("total::" + row["total"], display.get("sku::" + row["sku"]))
     else:
         scopes = config.get("scopes", {})
         value = scopes.get("total" if row["total"] else "sku", {}).get("display", {}).get(row["total"] or row["sku"])
@@ -76,7 +76,13 @@ def _display(config, row):
 def _set_display(config, row, value):
     if config.setdefault("version", 5) >= 4:
         presentation = config.setdefault("presentation", {})
-        presentation.setdefault("display", {})[row["id"]] = value
+        display = presentation.setdefault("display", {})
+        display[row["id"]] = value
+        if row["total"] and row["sku"]:
+            # Keep an earlier partial-page identity in sync until the next native save.
+            for alias in ("total::" + row["total"], "sku::" + row["sku"]):
+                if alias in display:
+                    display[alias] = value
         presentation["manual"] = True
     else:
         scope = config.setdefault("scopes", {}).setdefault("total" if row["total"] else "sku", {})

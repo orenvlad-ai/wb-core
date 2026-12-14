@@ -3709,6 +3709,7 @@ def _build_handler(
                                  snapshot_pilot_store.with_name(snapshot_pilot_store.name + ".initialized").exists())),
                         finished_snapshots_configured=snapshot_pilot_store is not None,
                         history_snapshots_configured=history_snapshot_store is not None,
+                        archived_metric_keys=_shell_metric_archive(self, entrypoint),
                         operator_path=sheet_operator_ui_path,
                         refresh_path=sheet_refresh_path,
                         job_path=sheet_job_path,
@@ -3774,6 +3775,7 @@ def _build_handler(
                                  snapshot_pilot_store.with_name(snapshot_pilot_store.name + ".initialized").exists())),
                         finished_snapshots_configured=snapshot_pilot_store is not None,
                         history_snapshots_configured=history_snapshot_store is not None,
+                        archived_metric_keys=_shell_metric_archive(self, entrypoint),
                         operator_path=sheet_operator_ui_path,
                         refresh_path=sheet_refresh_path,
                         job_path=sheet_job_path,
@@ -3821,6 +3823,7 @@ def _build_handler(
                                  snapshot_pilot_store.with_name(snapshot_pilot_store.name + ".initialized").exists())),
                         finished_snapshots_configured=snapshot_pilot_store is not None,
                         history_snapshots_configured=history_snapshot_store is not None,
+                        archived_metric_keys=_shell_metric_archive(self, entrypoint),
                         operator_path=sheet_operator_ui_path,
                         refresh_path=sheet_refresh_path,
                         job_path=sheet_job_path,
@@ -3947,6 +3950,7 @@ def _build_handler(
                                  snapshot_pilot_store.with_name(snapshot_pilot_store.name + ".initialized").exists())),
                         finished_snapshots_configured=snapshot_pilot_store is not None,
                         history_snapshots_configured=history_snapshot_store is not None,
+                        archived_metric_keys=_shell_metric_archive(self, entrypoint),
                             operator_path=sheet_operator_ui_path,
                             refresh_path=sheet_refresh_path,
                             job_path=sheet_job_path,
@@ -12541,6 +12545,17 @@ def _render_instruction_error_page(title: str, detail: str) -> str:
     )
 
 
+def _shell_metric_archive(handler, entrypoint):
+    # A fresh, user-independent mask lets the regular personal fallback work across a failed GET.
+    if WEB_AUTH_SECTION_VITRINA not in _current_web_user_allowed_sections(handler):
+        return ()
+    from packages.application.metric_directory import archived_keys
+    try:
+        return archived_keys(entrypoint.runtime)
+    except Exception:
+        return None  # The normal user-config request can recover an unavailable archive.
+
+
 def _render_sheet_vitrina_web_vitrina_ui(
     *,
     read_path: str,
@@ -12556,6 +12571,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
     finished_snapshots_enabled: bool = False,
     finished_snapshots_configured: bool = False,
     history_snapshots_configured: bool = False,
+    archived_metric_keys: Sequence[str] | None = (),
 ) -> str:
     normalized_role = _normalize_runtime_role(role) or WEB_AUTH_ROLE_ADMIN
     normalized_sections = (
@@ -12602,6 +12618,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
         "health_recovery_start_path": DEFAULT_SHEET_WEB_VITRINA_HEALTH_RECOVERY_START_PATH,
         "user_config_path": DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
         "retired_metric_keys": sorted(RETIRED),
+        "archived_metric_keys": archived_metric_keys,
         "notification_prefs_path": NOTIFICATION_PREFS_PATH,
         "research_options_path": DEFAULT_SHEET_RESEARCH_SKU_GROUP_COMPARISON_OPTIONS_PATH,
         "research_calculate_path": DEFAULT_SHEET_RESEARCH_SKU_GROUP_COMPARISON_CALCULATE_PATH,

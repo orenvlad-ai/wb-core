@@ -147,13 +147,35 @@ def run():
             && !metricExcluded("ads_bid_search") && !metricExcluded("effective_nonwallet_discount")
             && webVitrinaMetricCaption("total_promo_participation", "old") === "Подходят по цене, SKU";
         }""")
-        with table.expect_response(lambda r: r.url.endswith(http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH) and r.request.method == "POST"):
+        def collapsed_saved(response):
+            # On first open the legacy migrations can save a different revision in parallel.
+            if (not response.ok or response.request.method != "POST" or
+                    not response.url.endswith(http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH)):
+                return False
+            view = response.request.post_data_json["config"]["presentation"]
+            return view["display"].get("pair::total_orderCount::orderCount") == "collapsed"
+        with table.expect_response(collapsed_saved):
             _set_metric_display_status(table, scope_id="total", metric_key="total_orderCount", status="collapsed")
         page.locator("#mt-body [data-field=display]").select_option("shown")
         expect(page.locator("#mt-feedback")).to_contain_text("изменил")
         page.reload()
         page.locator("#mt-find").fill("orderCount")
         expect(page.locator("#mt-body [data-field=display]")).to_have_value("collapsed")
+        # This fixture serves orderSum as TOTAL-only. The directory knows both sides.
+        page.locator("#mt-find").fill("total_orderSum")
+        page.locator("#mt-body [data-field=display]").select_option("hidden")
+        confirm()
+        quick()
+        narrow = table.locator('[data-metric-config-row][data-total-metric-key="total_orderSum"] [data-metric-display-select]')
+        expect(narrow).to_have_value("hidden")
+        with table.expect_response(lambda r: r.ok and r.request.method == "POST"
+                and r.url.endswith(http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH)
+                and r.request.post_data_json["config"]["presentation"]["display"].get("total::total_orderSum") == "collapsed"):
+            _set_metric_display_status(table, scope_id="total", metric_key="total_orderSum", status="collapsed")
+        page.reload()
+        page.locator("#mt-find").fill("total_orderSum")
+        expect(page.locator("#mt-body [data-field=display]")).to_have_value("collapsed")
+        page.locator("#mt-find").fill("orderCount")
         page.locator("#mt-all").check()
         page.locator("#mt-archive").click()
         expect(page.locator("#mt-edit")).to_contain_text("всех пользователей")
@@ -161,9 +183,12 @@ def run():
         interruptions.append("once")
         expect(quick()).to_have_count(0)
         interruptions.extend(["offline", "offline"])
-        table.reload()
-        expect(table.get_by_text("Не удалось проверить архив метрик", exact=True)).to_be_visible()
+        expect(quick()).to_have_count(0)
+        expect(table.locator("[data-metric-config-row]").first).to_be_visible()
         assert not interruptions
+        with patch("packages.application.metric_directory.archived_keys", side_effect=RuntimeError("fixture archive")):
+            table.reload()
+            expect(table.get_by_text("Не удалось проверить архив метрик", exact=True)).to_be_visible()
         page.locator("#mt-goto").click()
         expect(page.locator("#mt-body .name")).to_have_count(1)
         shot(page, "05-archive")

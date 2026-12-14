@@ -7957,7 +7957,7 @@
     const METRIC_PRESENTATION_VERSION = 5;
     const retiredMetricKeys = new Set(WEB_VITRINA_CONFIG.retired_metric_keys || []);
     let archiveUnavailable = false;
-    let archivedMetricKeys = new Set();
+    let archivedMetricKeys = new Set(WEB_VITRINA_CONFIG.archived_metric_keys || []);
     function metricExcluded(key) {
       return archiveUnavailable || retiredMetricKeys.has(key) || archivedMetricKeys.has(key);
     }
@@ -14189,7 +14189,7 @@
           throw new Error((payload && payload.error) ? payload.error : "user config route returned " + response.status);
         }
         archiveUnavailable = false;
-        archivedMetricKeys = new Set(payload.archived_metric_keys || []);
+        if (Array.isArray(payload.archived_metric_keys)) archivedMetricKeys = new Set(payload.archived_metric_keys);
         const normalizedConfig = normalizePersistedMetricPresentation(payload && payload.config);
         serverConfig.loaded = true;
         serverConfig.available = true;
@@ -14208,8 +14208,10 @@
       } catch (error) {
         // A missing common mask must not expose archived rows through a legacy local view.
         if (retry) return await loadMetricPresentationUserConfig(false);
-        archiveUnavailable = true;
-        if (state.composition) renderTable();
+        // The shell carries a current common mask independent of local personal preferences.
+        // After a later directory change the initial mask is no longer authoritative.
+        archiveUnavailable = serverConfig.loaded || !Array.isArray(WEB_VITRINA_CONFIG.archived_metric_keys);
+        if (archiveUnavailable && state.composition) renderTable();
         serverConfig.loaded = true;
         serverConfig.available = false;
         serverConfig.status = "unavailable";
@@ -14488,6 +14490,32 @@
       return result;
     }
 
+    function alignPersistedMetricScopes(model, saved) {
+      // The directory sees the complete catalog. A bounded initial page may have only one side.
+      if (!saved || !saved.presentation || saved.version < 4) return saved;
+      const current = id => {
+        if (model.logicalById.has(id)) return id;
+        const [kind, first, second] = String(id).split("::");
+        const lookup = (scope, key) => model.logicalIdByScopedKey.get(scopedMetricLookupKey(scope, key));
+        if (kind === "pair") {
+          const total = lookup("total", first), sku = lookup("sku", second);
+          if (total && !sku && total === "total::" + first) return total;
+          if (sku && !total && sku === "sku::" + second) return sku;
+        } else if (kind === "sku" || kind === "total") {
+          return lookup(kind, first) || id;
+        }
+        return id;
+      };
+      const prior = saved.presentation;
+      const display = {...prior.display};
+      for (const [id, value] of Object.entries(prior.display || {})) {
+        const target = current(id);
+        if (!Object.hasOwn(display, target)) display[target] = value;
+      }
+      return {...saved, presentation: {...prior, display, order: (prior.order || []).map(current)},
+              expanded_anchors: (saved.expanded_anchors || []).map(current)};
+    }
+
     function initializeMetricPresentation(payload, options) {
       const forceDefault = !!(options && options.forceDefault);
       // A bounded SKU page can turn a TOTAL-only logical metric into a pair
@@ -14521,9 +14549,9 @@
           || !persistedBeforeSellerPriceMigration.migrations.sellerPriceWeightedV1
         )
       );
-      const persisted = migrateAuthenticatedDiscountPresentationPayload(
+      const persisted = alignPersistedMetricScopes(model, migrateAuthenticatedDiscountPresentationPayload(
         migrateSellerPricePresentationPayload(persistedBeforeSellerPriceMigration)
-      );
+      ));
       const preservedSkuPresets = options && Array.isArray(options.preservedSkuPresets)
         ? options.preservedSkuPresets
         : null;
