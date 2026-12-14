@@ -98,6 +98,7 @@ from packages.application.sheet_vitrina_v1_weighted_seller_price import (
     extend_metrics_with_weighted_seller_price,
 )
 from packages.application.wb_incident_policy import get_policy_state, policy_badge
+from packages.application import web_vitrina_weighted_position as search_position
 from packages.application.warehouse_business_projection import (
     apply_warehouse_business_projection_overlay,
 )
@@ -135,7 +136,7 @@ WEB_VITRINA_DEFAULT_PERIOD_DAYS = 14
 
 def _effective_web_vitrina_metrics(metrics: list[MetricV2Item]) -> list[MetricV2Item]:
     """Keep the lightweight catalog and the full row builder in lockstep."""
-    return visible_authenticated_buyer_metrics(
+    effective = visible_authenticated_buyer_metrics(
         extend_metrics_with_authenticated_buyer(
             extend_metrics_with_buyout_percent(
                 extend_metrics_with_weighted_seller_price(
@@ -154,6 +155,13 @@ def _effective_web_vitrina_metrics(metrics: list[MetricV2Item]) -> list[MetricV2
             )
         )
     )
+    effective = [m for m in effective if m.metric_key != search_position.WEIGHTED]
+    for index, metric in enumerate(effective):
+        if metric.metric_key == search_position.MEAN and metric.scope == "TOTAL":
+            weighted = replace(metric, metric_key=search_position.WEIGHTED, label_ru=search_position.LABEL,
+                               calc_ref="aggregate:weighted_avg:position_avg:orderCount")
+            return [*effective[:index + 1], weighted, *effective[index + 1:]]
+    return effective
 
 
 FUNNEL_SECTION_LABEL = "Воронка"
@@ -689,6 +697,11 @@ class SheetVitrinaV1WebVitrinaBlock:
                 source_statuses=(dict(snapshot.metadata or {}).get('group_source_statuses', [])
                     if date_from and date_to else [status for day in snapshot.date_columns
                         for status in accepted_source_statuses(snapshot, column_date=day)]))
+        if output_row_ids is None or any(r.endswith("|" + search_position.WEIGHTED) for r in output_row_ids):
+            rows = search_position.include_weighted_positions(
+                rows, dates=snapshot.date_columns, config=[x for x in current_state.config_v2 if x.enabled],
+                catalog_scopes=(snapshot.metadata or {}).get("sku_catalog_scopes"), compact=window_operands,
+            )
         from packages.application.fbs_accounting_degraded import apply_degraded_rows
         rows = apply_degraded_rows(rows,
             presentation=dict(snapshot.metadata or {}).get('server_cell_presentation', {}))
@@ -1219,6 +1232,9 @@ def _window_source_row_ids(
                            for scope, _ in selected_proxy)
     selected_sku_proxy_scopes = {scope for scope, _ in selected_proxy if scope.startswith("SKU:")}
     need_discount_total = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}" in output_row_ids
+    need_position = any(metric == search_position.WEIGHTED for _, metric in parsed)
+    if need_position:
+        included.add("TOTAL|" + search_position.MEAN)
     need_planning = any(
         metric.startswith(("inventory_", "total_inventory_"))
         or metric in {"stock_total", "total_stock_total"}
@@ -1241,6 +1257,8 @@ def _window_source_row_ids(
         if need_v4_marker:
             # This persisted marker suppresses the legacy additive TOTAL.
             included.add(f"{scope}|{PROXY_V4_MARGIN_PER_UNIT_RUB_METRIC_KEY}")
+        if need_position:
+            included.update(f"{scope}|{metric}" for metric in search_position.OPERANDS)
         if need_discount_total:
             included.add(f"{scope}|{EFFECTIVE_DISCOUNT_METRIC_KEY}")
         if need_planning:
@@ -1273,6 +1291,8 @@ def _window_normalized_row_ids(output_row_ids: frozenset[str]) -> frozenset[str]
     included = set(output_row_ids)
     if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
         included.add("TOTAL|avg_card_rating")
+    if any(r.endswith("|" + search_position.WEIGHTED) for r in output_row_ids):
+        included.add("TOTAL|" + search_position.MEAN)
     from packages.application.vitrina_economics import METRICS as PROXY_METRICS
     for row_id in output_row_ids:
         if "|" not in row_id:
