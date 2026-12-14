@@ -215,6 +215,17 @@ class CleanerWeb:
                for row in projection['items']]
         return dict(items=items,error=projection['error'],loading=projection['loading'])
 
+    def _needs_catalog(self, identities):
+        """A known exact manual grant does not depend on unrelated WB details."""
+        store=self.require_service().store
+        if not store.separated:
+            return False
+        from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+        auth=CleanerAuthority(store.admission_dir or stage_e_config_path().parent,store)
+        grants=auth._read(auth.path)['grants'] if auth.path.exists() else {}
+        return any(key not in grants or 'daily_origin' in grants[key]
+                   for key in (f'{a}:{n}' for a,n in identities))
+
     def _restrict_manual_selection(self, rows, principal, search_keys):
         """Only project candidates. No profile or permission is published by a GET."""
         cleaner = self.require_service()
@@ -384,10 +395,16 @@ class CleanerWeb:
             all_active=payload.get('all_active',False)
             if type(all_active) is not bool:
                 raise CleanerError('batch_selection_invalid','Некорректный выбор активных кампаний',422)
+            pauses=payload.get('paused_keys',[])
+            if (not isinstance(pauses,list) or any(not isinstance(k,str) for k in pauses)
+                    or len(pauses)!=len(set(pauses)) or not set(pauses)<={f'{a}:{n}' for a,n in identities}
+                    or (all_active or 'paused_keys' in payload)
+                    and bool(pauses)!=(payload.get('selected_categories')==['active','paused'])):
+                raise CleanerError('batch_selection_invalid','Уточните выбранные кампании на паузе',422)
             ids=sorted({advert_id for advert_id,_ in identities})
             source=CleanerWbSource.from_env(cleaner.account)
             search_keys=frozenset()
-            if cleaner.store.separated or all_active:
+            if all_active or self._needs_catalog(identities):
                 from packages.application.search_cluster_cleaner_batch_eligibility import checked_catalog
                 catalog,_=checked_catalog(source)
                 search_keys=frozenset(t.key for t in catalog if t.payment_type=='cpm' and source.search_only(t))
@@ -406,11 +423,16 @@ class CleanerWeb:
             if all_active:
                 if not policy:
                     raise CleanerError('manual_grant_required','Автоподключение выключено. Чистка всех активных не началась',409)
-                for row in snapshot:
-                    pair=(row['advert_id'],row['nm_id'])
-                    if pair not in chosen and row['status']=='active' and (row['eligible'] or row.get('can_prepare')):
-                        chosen.add(pair)
-                        selection.append(dict(advert_id=pair[0],nm_id=pair[1]))
+                # Replace the old view, including campaigns which have since paused.
+                # Only a separately confirmed pause may enlarge the current active set.
+                chosen={(r['advert_id'],r['nm_id']) for r in snapshot
+                        if r['status']=='active' and (r['eligible'] or r.get('can_prepare'))}
+                chosen.update((a,n) for a,n in identities if f'{a}:{n}' in pauses)
+                selection=[dict(advert_id=a,nm_id=n) for a,n in sorted(chosen)]
+            elif 'paused_keys' in payload:
+                if any((r['advert_id'],r['nm_id']) in chosen and (r['status']=='paused') !=
+                       (f"{r['advert_id']}:{r['nm_id']}" in pauses) for r in snapshot):
+                    raise CleanerError('selected_status_changed','Статус выбранной кампании изменился. Проверьте выбор',409)
             pending=[f"{r['advert_id']}:{r['nm_id']}" for r in snapshot
                      if (r['advert_id'],r['nm_id']) in chosen and r.get('can_prepare')]
             preparation=dict(policy_id=policy['policy_id'],targets=pending) if pending else None

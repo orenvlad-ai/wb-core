@@ -776,7 +776,7 @@ class BatchCleanerCoordinator:
             if isinstance(exc,StorageRegistryError) or is_proven_local_contention(exc):raise
             self._stop(batch,index,code='campaign_catalog_unavailable',message='Не удалось проверить текущую кампанию WB')
             return self._result(batch['batch_id'])
-        if not row['eligible'] or row['status'] not in batch['selected_categories']:
+        if not row['eligible'] or row['status'] not in batch['selected_categories'] or row['status']!=item['status']:
             reason=row['reason'] or 'selected_status_changed'
             self.cleaner.record_manual_batch(batch['batch_id'],state='running',stage='next_target',current_index=index+1,error=None,error_code=None,
                                              item_update=(index,dict(state='skipped',stage='finished',error_code=reason,

@@ -209,6 +209,48 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(parent.pending_batches(),[])
             self.assertEqual(web.start_manual_batch(request(OLD),OWNER)['selected_count'],1)
 
+    def test_paused_scope_is_explicit_before_and_after_queueing(self):
+        just_paused=Target(OLD.advert_id,OLD.nm_id,status=11,contract_verified=True)
+        explicit=Target(12,101,status=11,contract_verified=True)
+        for case in ('active_only','mixed','after_queue'):
+            with self.subTest(case=case), unified((OLD,explicit,NEW)) as (app,daily,src,auth,cards,web,parent,check):
+                auth.replace_permissions(account=app.account,generation=GENERATION,actor='admin',expected_revision=2,
+                    grants=[dict(target=t.key,rules_version=app.rules_version,expires_at=time.time()+3600)
+                            for t in (OLD,explicit)])
+                auth.configure_daily(app,GENERATION,actor='admin',expected_revision=3,
+                                     expires_at=time.time()+3600,include_manual=True)
+                web._refresh_batch_catalog()
+                command=request(OLD,all_active=True)
+                if case!='active_only':
+                    command=request(OLD,explicit,all_active=True)
+                    command.update(selected_categories=['active','paused'],paused_keys=[explicit.key])
+                if case!='after_queue':
+                    src.targets=[just_paused,explicit,NEW]
+                receipt=web.start_manual_batch(command,OWNER)
+                src.targets=[just_paused,explicit,NEW]
+                result=parent.tick()
+                ids=[r['advert_id'] for r in result['items']]
+                self.assertIn(NEW.advert_id,ids)
+                self.assertEqual(explicit.advert_id in ids,case!='active_only')
+                self.assertEqual(OLD.advert_id in ids,case=='after_queue')
+                if case=='after_queue':
+                    self.assertEqual(ids[0],OLD.advert_id)
+                    self.assertEqual(parent.tick()['items'][0]['error_code'],'selected_status_changed')
+                self.assertEqual(web.start_manual_batch(command,OWNER),receipt)
+
+    def test_unrelated_missing_campaign_cannot_block_existing_manual_subset(self):
+        with unified() as (app,daily,src,auth,cards,web,parent,check):
+            src.errors=['adverts_missing:21']
+            with self.assertRaisesRegex(CleanerError,'неполные данные'):
+                web.start_manual_batch(request(NEW),OWNER)
+            with self.assertRaisesRegex(CleanerError,'неполные данные'):
+                web.start_manual_batch(request(OLD,all_active=True),OWNER)
+            with patch.object(src,'_adverts',wraps=src._adverts) as requested:
+                self.assertEqual(web.start_manual_batch(request(OLD),OWNER)['selected_count'],1)
+                self.assertEqual(requested.call_args.args[0],[OLD.advert_id])
+            self.assertEqual(src.calls,2)
+            self.assertEqual(src.stats_calls,0)
+
     def test_revocation_and_catalog_error_after_click_do_not_start_partial_group(self):
         for case in ('actor','policy','catalog','master'):
             with self.subTest(case=case), unified() as (app,daily,src,auth,cards,web,parent,check):

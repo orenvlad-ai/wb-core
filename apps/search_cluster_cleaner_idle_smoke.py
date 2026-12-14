@@ -98,6 +98,7 @@ def maintenance_read_quiescence_regressions():
             batch=SimpleNamespace(pending_batches=observed('batches',[]),
                 waiting_only=observed('waiting',False),tick=observed('batch'))
             daily=SimpleNamespace(tick=observed('daily'),reconcile_finished=observed('reconcile'),
+                                  prepare_manual=observed('prepare_manual'),
                 observe_deployment_blocked=observed('armed'))
             acquire(runtime)
             def sleep(_seconds):
@@ -168,7 +169,7 @@ def main():
         def consume():child.calls+=1;child.consumed=True
         child.tick=consume
         batch=SimpleNamespace(pending_batches=lambda:[],waiting_only=lambda:False,tick=lambda:None)
-        daily=SimpleNamespace(ticks=0)
+        daily=SimpleNamespace(ticks=0,prepare_manual=lambda *_:None)
         def tick():daily.ticks+=1;return None
         daily.tick=tick
         daily.reconcile_finished=lambda:None
@@ -183,11 +184,12 @@ def main():
               patch.object(worker.CleanerWeb,'from_env',return_value=SimpleNamespace(require_service=lambda:cleaner,generation='current')),
               patch.object(worker,'LocalStageEAdapter'),
               patch.object(worker,'ManualCleanerCoordinator',return_value=child),
-              patch.object(worker,'BatchCleanerCoordinator',return_value=batch),
+              patch.object(worker,'BatchCleanerCoordinator',return_value=batch) as batch_factory,
               patch.object(worker,'DailyCleanerScheduler',return_value=daily),
               patch.object(worker.time,'sleep',side_effect=sleep)):
             try:worker.run(runtime_dir=runtime,env_file=root/'env',admission_dir=admission)
             except KeyboardInterrupt:pass
+        assert batch_factory.call_args.kwargs['preparation'] is daily.prepare_manual
         assert daily.ticks==3,daily.ticks  # cold start, manual event, then drain to idle
         assert child.calls==1 and child.released==daily.ticks
         assert json.loads((admission/'self-service-worker-health.json').read_text())['state']=='ready'

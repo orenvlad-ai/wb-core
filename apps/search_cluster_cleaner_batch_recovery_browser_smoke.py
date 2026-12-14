@@ -109,7 +109,7 @@ def run(output: Path):
         # or just one new card. A missing delegation cannot silently shrink "all".
         with running_fixture() as fixture:
             manual_ready(fixture)
-            for mode in ('active', 'subset', 'single', 'disabled'):
+            for mode in ('active', 'subset', 'single', 'disabled', 'paused'):
                 page = browser.new_page()
                 page.set_default_timeout(6000)
                 enabled = mode != 'disabled'
@@ -120,6 +120,9 @@ def run(output: Path):
                 projection = dict(items=[old,new],loading=False,error=None,onboarding_enabled=enabled,
                     counts=dict(total=2,eligible=1,unknown=0,profile_required=0,preparing=int(enabled),
                                 onboarding_blocked=int(not enabled)),categories={'active':dict(selectable=True)})
+                if mode=='paused':
+                    projection['categories']['paused']=dict(selectable=True)
+                    projection['items'].append(dict(old,advert_id=203,status='paused'))
                 posts = []
                 def capture(route):
                     posts.append(route.request.post_data_json)
@@ -144,6 +147,15 @@ def run(output: Path):
                         continue
                     expect(start).to_have_text('Сверить все активные')
                     expect(page.locator('[data-kc-batch-choices] input[value="202:102"]')).to_be_checked()
+                    if mode=='paused':
+                        page.locator('[data-kc-batch-choices] input[value="203:101"]').check()
+                        page.locator('[data-kc-batch-close]').click()
+                        old['status']='paused'
+                        page.reload(wait_until='domcontentloaded')
+                        page.locator('[data-kc-batch-open]').click()
+                        expect(page.locator('[data-kc-batch-choices] input[value="201:101"]')).not_to_be_checked()
+                        expect(page.locator('[data-kc-batch-choices] input[value="203:101"]')).to_be_checked()
+                        expect(start).to_have_text('Сверить все активные и выбранные на паузе')
                     if mode=='subset':
                         page.locator('[data-kc-batch-choices] input[value="201:101"]').uncheck()
                         page.locator('[data-kc-batch-close]').click()
@@ -152,8 +164,10 @@ def run(output: Path):
                         expect(start).to_have_text('Сверить выбранные — 1')
                     start.click()
                 expect(page.locator('[data-kc-batch-stage-text]')).to_contain_text('Проверка состава команды')
-                assert len(posts)==1 and posts[0].get('all_active',False)==(mode=='active'), posts
-                assert [t['advert_id'] for t in posts[0]['targets']]==([201,202] if mode=='active' else [202]),posts
+                assert len(posts)==1 and posts[0].get('all_active',False)==(mode in ('active','paused')), posts
+                expected={'active':[201,202],'paused':[202,203]}.get(mode,[202])
+                assert [t['advert_id'] for t in posts[0]['targets']]==expected,posts
+                assert posts[0].get('paused_keys',[])==(['203:101'] if mode=='paused' else []),posts
                 page.close()
             checks.append('preflight_active_selection_single_subset_and_disabled')
 

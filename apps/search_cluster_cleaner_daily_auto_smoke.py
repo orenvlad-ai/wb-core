@@ -48,6 +48,9 @@ class Campaigns(Source):
         self.search = {t.key for t in targets}
         self.changes = set()
 
+    def count_statuses(self, deadline):
+        return {t.advert_id:t.status for t in self.targets}
+
     def search_only(self, target):
         return target.key in self.search
 

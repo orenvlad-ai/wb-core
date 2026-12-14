@@ -857,7 +857,10 @@ def run(output:Path):
             page=browser.new_page();calls=[];retries=[]
             categories={status:dict(selectable=status in ('active','paused'),reason='unsupported_campaign_status' if status in ('completed','archive') else None) for status in ('active','paused','completed','archive')}
             def delayed_eligibility(route):
-                refresh='refresh=1' in route.request.url;calls.append(refresh)
+                calls.append('refresh=1' in route.request.url)
+                # Opening now asks for fresh data as well. Subsequent forced
+                # reads are the explicit retries after the loading state.
+                refresh=calls[-1] and len(calls)>1
                 if refresh:
                     retries.append(True)
                     if len(retries)==1:
@@ -870,7 +873,7 @@ def run(output:Path):
             expect(page.locator('[data-kc-batch-choices]')).not_to_contain_text('Доступных пар пока нет')
             expect(page.locator('[data-kc-batch-categories]')).to_contain_text('Активные · всего —')
             expect(page.locator('[data-kc-batch-overview]')).to_contain_text('всего — · готовы — · требуют настройки —')
-            check('batch_pending_counts_unknown_and_no_false_empty')
+            check('batch_pending_counts_unknown_and_no_false_empty',calls[0] is True)
             expect(page.locator('[data-kc-batch-choices]')).to_contain_text('Не удалось загрузить список кампаний. Повторяем чтение.',timeout=8000)
             expect(page.get_by_role('button',name='Повторить загрузку')).to_be_visible()
             expect(page.locator('[data-kc-batch-categories]')).to_contain_text('Активные · всего —')
