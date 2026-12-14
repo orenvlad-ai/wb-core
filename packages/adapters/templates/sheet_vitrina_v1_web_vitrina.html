@@ -5893,11 +5893,20 @@
       .table-heading-row.is-history .table-heading-left,
       .table-heading-row.is-history .table-heading-right { width: auto; }
     }
-    @media (max-width: 359px) {
+    @media (max-width: 449px) {
       .table-snapshot-summary { margin-inline-end: 2px; }
-      .table-summary-line { padding-inline: 3px; }
-      .table-heading-right .table-header-controls { flex: 1 1 150px; max-width: 222px; }
-      .table-header-controls .history-compact-control { padding-inline: 5px; gap: 4px; }
+      .table-summary-line { padding-inline: 5px; border-radius: 10px; }
+      .table-summary-token {
+        max-width: calc(17ch + 1px);
+        white-space: normal;
+        text-wrap: balance;
+        text-align: center;
+        line-height: 1.1;
+      }
+      .table-heading-right .table-header-controls { flex: 1 1 128px; max-width: 222px; }
+      .table-header-controls .toolbar-field-range { min-width: 0; }
+      .table-header-controls .history-compact-control { padding: 2px 5px; gap: 4px; min-height: 30px; }
+      .table-header-controls .history-control-label { white-space: normal; line-height: 1.1; }
     }
     @media (max-height: 720px), (max-width: 480px) and (max-height: 820px) {
       .is-history .history-popover { padding: 8px; }
@@ -15970,11 +15979,8 @@
         const updatedText = formatSummaryCardValue(pageRefreshCard, {suppressTimezone: true, noSeconds: true});
         if (updatedText) {
           const isSnapshot = snapshotPilotEnabled();
-          const timestamp = new Date(pageRefreshCard.updated_at);
           const title = (isSnapshot ? "Снимок сохранён: " : "Обновлено: ") + updatedText;
-          const caption = isSnapshot
-            ? (Number.isNaN(timestamp.getTime()) ? updatedText : timestamp.toLocaleDateString("ru-RU"))
-            : "обн: " + updatedText;
+          const caption = (isSnapshot ? "Снимок: " : "обн: ") + updatedText;
           parts.push(
             '<time class="table-summary-token" data-table-summary-updated' +
               ' data-table-summary-updated-at="' + escapeHtml(pageRefreshCard.updated_at) + '"' +
