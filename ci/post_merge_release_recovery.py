@@ -522,7 +522,7 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722} and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
                 raise RecoveryError(f'pr{pr}-untrusted-release-marker')
@@ -546,6 +546,9 @@ def installed_completion(release_run_id):
     if release_run_id == 49181049944:
         from ci import pr1722_completion
         return pr1722_completion
+    if release_run_id == 49256332570:
+        from ci import pr1724_completion
+        return pr1724_completion
     return None
 
 
@@ -815,7 +818,10 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
     if run.get("name") != RELEASE_WORKFLOW or run.get("path") != RELEASE_WORKFLOW_PATH:
         reasons.append("release-workflow-mismatch")
     manual_release = _canonical_manual_release(run, release_run_id)
-    if (run.get("event") != "workflow_run" and not manual_release) or run.get("run_attempt") != 1:
+    if release_run_id == 49256332570:
+        from ci.pr1724_completion import verify_attempts
+        verify_attempts(client, run)
+    elif (run.get("event") != "workflow_run" and not manual_release) or run.get("run_attempt") != 1:
         reasons.append("release-provenance-invalid")
     if run.get("status") != "completed" or run.get("conclusion") != "failure":
         reasons.append("release-not-failed")
