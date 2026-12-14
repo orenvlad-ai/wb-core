@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from playwright.sync_api import sync_playwright, expect
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
 from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer, _set_metric_display_status
 from apps.fbo_notifications_ui_http_smoke import NotificationFixture
 from packages.adapters import registry_upload_http_entrypoint as http
@@ -35,7 +36,7 @@ def run():
             patch.object(http, "_authenticated_web_user", side_effect=current_user):
         notifications = NotificationFixture()
         fixture.entrypoint.handle_fbo_notifications_request = notifications.notifications
-        browser = pw.chromium.launch(headless=True)
+        browser = _launch_chromium(pw)
         errors = []
         interruptions = []
         test_alerts = None
