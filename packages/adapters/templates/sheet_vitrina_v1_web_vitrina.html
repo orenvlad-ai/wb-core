@@ -7955,6 +7955,12 @@
     const ALL_VALUE = "__all__";
     const METRIC_DISPLAY_STATUSES = new Set(["shown", "collapsed", "hidden"]);
     const METRIC_PRESENTATION_VERSION = 5;
+    const retiredMetricKeys = new Set(WEB_VITRINA_CONFIG.retired_metric_keys || []);
+    let archiveUnavailable = false;
+    let archivedMetricKeys = new Set();
+    function metricExcluded(key) {
+      return archiveUnavailable || retiredMetricKeys.has(key) || archivedMetricKeys.has(key);
+    }
     const METRIC_PRESENTATION_SAVE_RETRY_LIMIT = 2;
     const METRIC_PRESENTATION_SAVE_RETRY_BASE_DELAY_MS = 600;
     const METRIC_PRESENTATION_LEGACY_VERSIONS = new Set([2, 3, 4]);
@@ -12423,6 +12429,9 @@
     }
 
     function ensureSettingsEmbed() {
+      if (settingsEmbedFrame?.getAttribute("src")) {
+        settingsEmbedFrame.contentWindow?.postMessage({type: "wbc_refresh_directory"}, location.origin);
+      }
       if (!settingsEmbedFrame || settingsEmbedFrame.getAttribute("src")) {
         return;
       }
@@ -12748,12 +12757,15 @@
 
     function webVitrinaMetricCaption(metricKey, fallback) {
       const label=String(fallback || metricKey || "");
+      if (["promo_participation", "total_promo_participation"].includes(metricKey)) return "Подходят по цене, SKU";
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_CAPTION;
       if (["total_ads_sum","total_ads_sum_price"].includes(metricKey) && !label.includes("₽")) return label + ", ₽";
       return label;
     }
 
     function webVitrinaMetricExplanation(metricKey) {
+      if (["promo_participation", "total_promo_participation"].includes(metricKey)) return "Соответствие цене не подтверждает участие в акции.";
+      if (["promo_entry_price_best", "avg_promo_entry_price_best"].includes(metricKey)) return "Одна лучшая цена для каждого SKU с предложением WB, даже если текущая цена пока не подходит.";
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
       if (metricKey === "avg_position_avg") return "У всех карточек с известной позицией за день одинаковый вес.";
       if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. Карточки с нулём заказов не влияют на результат.";
@@ -13326,7 +13338,8 @@
       const totalsBySku = new Map();
       totalOrder.forEach(function(totalMetricKey) {
         const candidates = deterministicMetricAnalogCandidates(totalMetricKey).filter(function(candidate) {
-          return skuSet.has(candidate);
+          // Retain retired identities in the stored model without taking an active item's only match.
+          return skuSet.has(candidate) && retiredMetricKeys.has(totalMetricKey) === retiredMetricKeys.has(candidate);
         });
         candidatesByTotal.set(totalMetricKey, candidates);
         candidates.forEach(function(skuMetricKey) {
@@ -13659,6 +13672,7 @@
     function sellerPricePresentationLogicalId(logicalMetricId) {
       const normalized = String(logicalMetricId || "");
       return new Set([
+        "total::" + WEIGHTED_SELLER_PRICE_TOTAL_METRIC_KEY,
         LEGACY_SELLER_PRICE_LOGICAL_ID,
         "total::" + LEGACY_SELLER_PRICE_TOTAL_METRIC_KEY,
         "sku::" + SELLER_PRICE_SKU_METRIC_KEY
@@ -13735,6 +13749,7 @@
       });
       [
         WEIGHTED_SELLER_PRICE_LOGICAL_ID,
+        "total::" + WEIGHTED_SELLER_PRICE_TOTAL_METRIC_KEY,
         LEGACY_SELLER_PRICE_LOGICAL_ID,
         "total::" + LEGACY_SELLER_PRICE_TOTAL_METRIC_KEY,
         "sku::" + SELLER_PRICE_SKU_METRIC_KEY
@@ -14133,6 +14148,19 @@
       return String(WEB_VITRINA_CONFIG.user_config_path || "");
     }
 
+    window.addEventListener("message", async event => {
+      if (event.origin !== location.origin || event.source !== settingsEmbedFrame?.contentWindow ||
+          event.data?.type !== "wbc_metric_directory_changed" || event.data.user !== WEB_VITRINA_CONFIG.user_config_key) return;
+      const server = state.metricPresentation.serverConfig;
+      if (!state.composition || server.dirty || server.loading || state.metricPresentation.draft) return;
+      await loadMetricPresentationUserConfig();
+      if (server.available) {
+        initializeMetricPresentation(state.composition);
+        refreshSkuMetricFilterState(state.composition);
+        renderTable();
+      }
+    });
+
     function ensureMetricPresentationUserConfigLoaded() {
       const serverConfig = state.metricPresentation.serverConfig;
       if (serverConfig.loaded) return Promise.resolve();
@@ -14140,7 +14168,7 @@
       return serverConfig.loadPromise;
     }
 
-    async function loadMetricPresentationUserConfig() {
+    async function loadMetricPresentationUserConfig(retry = true) {
       const serverConfig = state.metricPresentation.serverConfig;
       const path = metricPresentationUserConfigPath();
       if (!path) {
@@ -14160,6 +14188,8 @@
         if (!response.ok) {
           throw new Error((payload && payload.error) ? payload.error : "user config route returned " + response.status);
         }
+        archiveUnavailable = false;
+        archivedMetricKeys = new Set(payload.archived_metric_keys || []);
         const normalizedConfig = normalizePersistedMetricPresentation(payload && payload.config);
         serverConfig.loaded = true;
         serverConfig.available = true;
@@ -14176,6 +14206,10 @@
         serverConfig.saveStatus = normalizedConfig ? "saved" : "idle";
         serverConfig.lastError = "";
       } catch (error) {
+        // A missing common mask must not expose archived rows through a legacy local view.
+        if (retry) return await loadMetricPresentationUserConfig(false);
+        archiveUnavailable = true;
+        if (state.composition) renderTable();
         serverConfig.loaded = true;
         serverConfig.available = false;
         serverConfig.status = "unavailable";
@@ -15014,7 +15048,12 @@
       const defaultOrder = (state.metricPresentation.logicalMetrics || []).map(function(record) {
         return record.logicalId;
       });
-      return sanitizeMetricOrder((editing ? metricPresentationEditingState() : state.metricPresentation).unifiedOrder, defaultOrder);
+      const order = sanitizeMetricOrder((editing ? metricPresentationEditingState() : state.metricPresentation).unifiedOrder, defaultOrder);
+      // Keep the entire persisted order and all preset members, even while in the common archive.
+      return editing ? order.filter(id => {
+        const record = state.metricPresentation.logicalById.get(id) || {};
+        return !metricExcluded(record.totalKey) && !metricExcluded(record.skuKey);
+      }) : order;
     }
 
     function unifiedMetricDisplayStatus(logicalMetricId, editing) {
@@ -15581,7 +15620,11 @@
         insertIndex += 1;
       }
       remaining.splice.apply(remaining, [insertIndex, 0].concat(sourceMetrics));
-      metricPresentationEditingState().unifiedOrder = remaining;
+      // A drag reorders the visible slots only, keeping archived slots in place.
+      const visible = new Set(order);
+      let next = 0;
+      const draft = metricPresentationEditingState();
+      draft.unifiedOrder = draft.unifiedOrder.map(id => visible.has(id) ? remaining[next++] : id);
       metricPresentationEditingState().unifiedManual = true;
       renderMetricPresentationPanel(state.composition);
     }
@@ -15674,7 +15717,7 @@
     function isMetricHiddenByPresentation(row) {
       const scopeId = rowMetricPresentationScopeId(row);
       const metricKey = String(cellValue(row, "metric_key") || "");
-      if (!metricAllowedForRowLevel(row.row_kind, scopeId, metricKey)) { return true; }
+      if (metricExcluded(metricKey) || !metricAllowedForRowLevel(row.row_kind, scopeId, metricKey)) { return true; }
       const status = metricDisplayStatusForScope(scopeId, metricKey);
       if (status === "hidden") {
         return true;
@@ -15697,7 +15740,7 @@
     }
 
     function metricCollapsedAnchorMetricKey(scopeId, metricKey, rowKind) {
-      const order = metricPresentationScopeOrder(scopeId).filter(function(key) { return metricAllowedForRowLevel(rowKind, scopeId, key); });
+      const order = metricPresentationScopeOrder(scopeId).filter(function(key) { return !metricExcluded(key) && metricAllowedForRowLevel(rowKind, scopeId, key); });
       const metricIndex = order.indexOf(metricKey);
       if (metricIndex <= 0 || metricDisplayStatusForScope(scopeId, metricKey) !== "collapsed") {
         return "";
@@ -15713,7 +15756,7 @@
     }
 
     function metricAnchorCollapsedMetricKeys(scopeId, anchorMetricKey, rowKind) {
-      const order = metricPresentationScopeOrder(scopeId).filter(function(key) { return metricAllowedForRowLevel(rowKind, scopeId, key); });
+      const order = metricPresentationScopeOrder(scopeId).filter(function(key) { return !metricExcluded(key) && metricAllowedForRowLevel(rowKind, scopeId, key); });
       const anchorIndex = order.indexOf(anchorMetricKey);
       if (anchorIndex < 0 || metricDisplayStatusForScope(scopeId, anchorMetricKey) !== "shown") {
         return [];
@@ -17278,6 +17321,7 @@
       const searchNeedle = String(editor.search || "").trim().toLowerCase();
       const grouped = new Map();
       skuMetricFilterOptions(state.composition).forEach(function(option) {
+        if (metricExcluded(option.value)) return;
         const label = String(option.label || option.value || "");
         const groupLabel = String(option.section_label || "Без группы");
         const haystack = (label + " " + groupLabel + " " + String(option.value || "")).toLowerCase();
@@ -17430,7 +17474,7 @@
         return;
       }
       renderSkuMetricSelectionModes();
-      const options = skuMetricFilterOptions(payload);
+      const options = skuMetricFilterOptions(payload).filter(option => !metricExcluded(option.value));
       const parts = [
         '<div class="sku-metric-options-header" aria-hidden="true"><span>Показ</span><span>Метрика</span><span>Цвет</span></div>',
         '<div class="sku-metric-option sku-metric-option-all">',
@@ -18097,6 +18141,10 @@
     }
 
     function renderTable() {
+      if (archiveUnavailable) {
+        setStateBox("warning", "Не удалось проверить архив метрик", "Обновите страницу, чтобы перечитать настройки.");
+        return;
+      }
       const payload = state.composition;
       if (!payload) {
         setStateBox("warning", "Payload не загружен", "Page composition пока не получен.");

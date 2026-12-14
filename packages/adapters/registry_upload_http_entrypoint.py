@@ -503,6 +503,8 @@ DEFAULT_NOMENCLATURE_IMPORT_PATH = "/v1/sheet-vitrina-v1/settings/nomenclature/i
 DEFAULT_NOMENCLATURE_BARCODE_SYNC_PATH = "/v1/sheet-vitrina-v1/settings/nomenclature/barcode-sync"
 DEFAULT_SKU_GROUPS_PATH = "/v1/sheet-vitrina-v1/settings/sku-groups"
 DEFAULT_TRADE_DOCUMENTS_PATH = "/v1/sheet-vitrina-v1/settings/documents"
+METRIC_DIRECTORY_PATH = "/v1/sheet-vitrina-v1/settings/metrics"
+NOTIFICATION_PREFS_PATH = "/v1/sheet-vitrina-v1/settings/notifications"
 DEFAULT_SETTINGS_USERS_PATH = "/v1/sheet-vitrina-v1/settings/users"
 DEFAULT_CALCULATION_PARAMETERS_PATH = "/v1/sheet-vitrina-v1/settings/calculation-parameters"
 DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH = f"{DEFAULT_CALCULATION_PARAMETERS_PATH}/preview"
@@ -1619,6 +1621,10 @@ def _build_handler(
                     HTTPStatus.ACCEPTED,
                     _with_sheet_job_urls(job_payload, sheet_job_path),
                 )
+                return
+
+            if parsed.path in {METRIC_DIRECTORY_PATH, NOTIFICATION_PREFS_PATH}:
+                _handle_directory_preferences(self, parsed, entrypoint, history_snapshot_store)
                 return
 
             if parsed.path == DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH:
@@ -3752,6 +3758,7 @@ def _build_handler(
                         _render_sheet_vitrina_settings_ui(
                             embedded=True,
                             can_manage_users=_current_web_user_can_manage_users(self),
+                            can_view_metrics=WEB_AUTH_SECTION_VITRINA in _current_web_user_allowed_sections(self),
                             operator_actor_scope=_current_web_user_config_key(self),
                             user_config_key=_current_web_user_config_key(self),
                         ),
@@ -4824,11 +4831,17 @@ def _build_handler(
                 _write_json_response(self, HTTPStatus.OK, payload)
                 return
 
+            if parsed.path in {METRIC_DIRECTORY_PATH, NOTIFICATION_PREFS_PATH}:
+                _handle_directory_preferences(self, parsed, entrypoint, history_snapshot_store)
+                return
+
             if parsed.path == DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH:
                 try:
                     payload = entrypoint.handle_sheet_web_vitrina_user_config_request(
                         user_key=_current_web_user_config_key(self),
                     )
+                    from packages.application.metric_directory import archived_keys
+                    payload["archived_metric_keys"] = archived_keys(entrypoint.runtime)
                 except ValueError as exc:
                     _write_json_response(self, HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -7193,6 +7206,55 @@ def _build_handler(
         pass
 
     return ObservedRegistryHandler
+
+
+def _handle_directory_preferences(handler, parsed, entrypoint, history_root):
+    from importlib.util import find_spec
+    from packages.application import metric_directory as directory
+    headers = {"Cache-Control": "private, no-store"}
+    status = HTTPStatus.OK
+    try:
+        user = _current_web_user_config_key(handler)
+        sections = set(_current_web_user_allowed_sections(handler))
+        command = None
+        if parsed.query:
+            raise ValueError("Параметры адреса не поддерживаются.")
+        if handler.command == "POST":
+            if handler.headers.get("X-WebCore-User-Config-Key") != user:
+                raise PermissionError
+            if handler.headers.get_content_type() != "application/json" or not 0 < int(handler.headers.get("Content-Length", 0)) <= 131072:
+                raise ValueError("Проверьте размер и формат запроса.")
+            command = _load_optional_request_payload(handler)
+            if not isinstance(command, dict) or not command:
+                raise ValueError("Укажите действие.")
+        if parsed.path == METRIC_DIRECTORY_PATH:
+            if not {WEB_AUTH_SECTION_SETTINGS, WEB_AUTH_SECTION_VITRINA} <= sections:
+                raise PermissionError
+            admin = _current_web_user_role(handler) == WEB_AUTH_ROLE_ADMIN
+            result = directory.directory(entrypoint.runtime, user, admin, history_root, command)
+        else:
+            channels = {}
+            if WEB_AUTH_SECTION_SUPPLY in sections:
+                channels["fbo"] = True
+            if WEB_AUTH_SECTION_SETTINGS in sections and find_spec("packages.application.wb_bot_status"):
+                channels["bots"] = True
+            provider = getattr(entrypoint, "search_campaign_alerts", None)
+            if WEB_AUTH_SECTION_ADS in sections:
+                channels["ads"] = provider is not None
+            if command is not None and WEB_AUTH_SECTION_SETTINGS not in sections:
+                raise PermissionError
+            result = directory.notifications(entrypoint.runtime, user, channels, command)
+            if channels.get("ads") and result["values"].get("ads", True):
+                result["ads"] = provider.notifications()
+    except PermissionError:
+        status, result = HTTPStatus.FORBIDDEN, {"error": "Недостаточно прав для изменения."}
+    except directory.Conflict as exc:
+        status, result = HTTPStatus.CONFLICT, {"error": str(exc)}
+    except ValueError as exc:
+        status, result = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+    except Exception:
+        status, result = HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Настройки недоступны. Перечитайте данные."}
+    _write_json_response(handler, status, result, extra_headers=headers)
 
 
 def _handle_web_vitrina_history_snapshot_request(handler, query_string, store):
@@ -9828,6 +9890,7 @@ def _ensure_web_auth(handler: BaseHTTPRequestHandler, parsed: urllib_parse.Parse
 
 def _is_personal_config_identity_request(handler: BaseHTTPRequestHandler, parsed: urllib_parse.ParseResult) -> bool:
     return parsed.path in {
+        METRIC_DIRECTORY_PATH, NOTIFICATION_PREFS_PATH,
         DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
         DEFAULT_SKU_MANAGEMENT_PATH, DEFAULT_SKU_MANAGEMENT_SETTINGS_PATH,
         DEFAULT_SKU_INVENTORY_BALANCE_PATH, DEFAULT_SKU_INVENTORY_BALANCE_SETTINGS_PATH,
@@ -11581,6 +11644,12 @@ def _user_can_access_path(user: Mapping[str, Any], path: str, *, query: str = ""
                 WEB_AUTH_SECTION_PRICES,
             )
         )
+    if normalized == METRIC_DIRECTORY_PATH:
+        return all(_user_has_section_access(user, section)
+                   for section in (WEB_AUTH_SECTION_SETTINGS, WEB_AUTH_SECTION_VITRINA))
+    if normalized == NOTIFICATION_PREFS_PATH:
+        return any(_user_has_section_access(user, section)
+                   for section in (WEB_AUTH_SECTION_SETTINGS, WEB_AUTH_SECTION_SUPPLY, WEB_AUTH_SECTION_ADS))
     if normalized == DEFAULT_SETTINGS_USERS_PATH or normalized.startswith(DEFAULT_SETTINGS_USERS_PATH + "/"):
         return _user_can_manage_users(user)
     if normalized == DEFAULT_SHEET_WEB_VITRINA_UI_PATH:
@@ -12182,10 +12251,12 @@ def _render_sheet_vitrina_supplier_safe_ui(*, user_config_key: str = "local_oper
     )
 
 
-def _render_sheet_vitrina_settings_ui(*, embedded: bool = False, can_manage_users: bool = True, operator_actor_scope: str = "local_operator", user_config_key: str | None = None) -> str:
+def _render_sheet_vitrina_settings_ui(*, embedded: bool = False, can_view_metrics: bool = True, can_manage_users: bool = True, operator_actor_scope: str = "local_operator", user_config_key: str | None = None) -> str:
     user_config_key = user_config_key or operator_actor_scope
     config_payload = {
         "page_title": "Настройки",
+        "metric_directory_path": METRIC_DIRECTORY_PATH if can_view_metrics else "",
+        "notification_prefs_path": NOTIFICATION_PREFS_PATH,
         "user_config_key": user_config_key,
         "nomenclature_path": DEFAULT_NOMENCLATURE_PATH,
         "nomenclature_export_path": DEFAULT_NOMENCLATURE_EXPORT_PATH,
@@ -12238,6 +12309,9 @@ def _render_sheet_vitrina_settings_ui(*, embedded: bool = False, can_manage_user
     asset = UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_trade_acceptance.js").read_text(encoding="utf-8")
     template = template.replace("</head>", "<script>\n" + asset + "\n</script>\n</head>", 1)
     driver=(SETTINGS_UI_TEMPLATE_PATH.parent / "sheet_vitrina_v1_operator_nomenclature.js").read_text(encoding="utf-8")
+    for extension in ("css", "js"):
+        asset = SETTINGS_UI_TEMPLATE_PATH.with_name("sheet_vitrina_v1_metric_directory." + extension)
+        template = template.replace("<!-- metric-directory-" + extension + " -->", asset.read_text(encoding="utf-8"))
     template=template.replace("<!-- operator-nomenclature-driver -->","<script>"+driver+"</script>")
     template=template.replace('<!-- OPERATOR_POLICY_ASSET -->','<script>'+UI_SYSTEM_CSS_PATH.with_name('sheet_vitrina_v1_operator_policy.js').read_text(encoding='utf-8')+'</script>')
     return (
@@ -12497,6 +12571,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
     if finance_navigation_available:
         allowed_tabs.append("finance")
     initial_tab = active_tab if active_tab in allowed_tabs else (allowed_tabs[0] if allowed_tabs else "vitrina")
+    from packages.application.metric_directory_catalog import RETIRED
     config_payload = {
         "page_title": "Web-витрина",
         "finished_snapshots_enabled": finished_snapshots_enabled,
@@ -12526,6 +12601,8 @@ def _render_sheet_vitrina_web_vitrina_ui(
         "health_path": DEFAULT_SHEET_WEB_VITRINA_HEALTH_PATH,
         "health_recovery_start_path": DEFAULT_SHEET_WEB_VITRINA_HEALTH_RECOVERY_START_PATH,
         "user_config_path": DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
+        "retired_metric_keys": sorted(RETIRED),
+        "notification_prefs_path": NOTIFICATION_PREFS_PATH,
         "research_options_path": DEFAULT_SHEET_RESEARCH_SKU_GROUP_COMPARISON_OPTIONS_PATH,
         "research_calculate_path": DEFAULT_SHEET_RESEARCH_SKU_GROUP_COMPARISON_CALCULATE_PATH,
         "research_promotions_calculate_path": DEFAULT_SHEET_RESEARCH_PROMOTIONS_CALCULATE_PATH,

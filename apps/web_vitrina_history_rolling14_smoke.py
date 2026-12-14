@@ -342,10 +342,49 @@ def native_bridge(root):
             assert not status["compiler_constructed"] and status["recomputes"] == 0
             assert store.edition()["days"] == unchanged_refs
             assert store.read(date_from="2026-04-01", date_to="2026-04-01")["archive_status"]["backfill_required"] == ["2026-04-01"]
+            check_promo_ready_transition(root, runtime, now)
             return {"native_recomputes": len(calls), "nochange_compiler_constructed": False,
                     "adapter_metadata_without_compiler": True,
                     "archive_refs_preserved": len(baseline_days) - len(calls)}
 
+
+
+def check_promo_ready_transition(root, runtime, now):
+    """The reviewed READY-only change preserves accepted dates; one fresh input changes one day."""
+    from dataclasses import replace
+    from apps.ready_publication_fixture import save_ready_fixture
+    from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import _build_plan
+    from packages.application.web_vitrina_history_live_adapter import LiveNativeAdapter, update_live_history
+    repo = Path(__file__).resolve().parents[1]
+    contract = json.loads((repo / "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
+    epoch = contract["formula_epoch"]
+    transition = contract.get("promo_ready_transition", {})
+    if epoch != transition.get("to"):
+        # A later formula release must get its own ordinary invalidation.
+        return
+    def source(revision):
+        return LiveNativeAdapter(db_path=runtime.db_path, runtime_dir=runtime.runtime_dir, cache_dir=root/"promo-proofs",
+            now=now, date_from="2026-04-18", date_to="2026-04-20", formula_epoch=revision)
+    store = HistoryStore(root / "promo-ready")
+    initial = update_live_history(adapter=source(transition["from"]), runtime=runtime, store=store, rolling14=True)
+    assert initial["recomputes"] == 3
+    before = store.edition()
+    updated = source(epoch)
+    assert updated.capture()["epoch"] != source("another-review").capture()["epoch"]
+    stable = update_live_history(adapter=updated, runtime=runtime, store=store, rolling14=True)
+    assert stable["status"] == "unchanged" and not stable["compiler_constructed"] and stable["recomputes"] == 0
+    assert store.edition() == before
+    state = runtime.load_current_state()
+    a, b = [item for item in state.config_v2 if item.enabled][:2]
+    plan = _build_plan(as_of_date="2026-04-20", first_nm_id=a.nm_id, second_nm_id=b.nm_id, first_group=a.group)
+    row = next(row for row in plan.sheets[0].rows if row[1] == f"SKU:{a.nm_id}|promo_participation")
+    row[2] = 0
+    save_ready_fixture(runtime, current_state=state, refreshed_at="2026-04-20T16:00:00Z",
+                       plan=replace(plan, snapshot_id="fixture-new-promo"))
+    result = update_live_history(adapter=source(epoch), runtime=runtime, store=store, rolling14=True)
+    after = store.edition()
+    changed = [d for d, ref in before["days"].items() if after["days"][d] != ref]
+    assert changed == ["2026-04-20"] and result["recomputes"] == 1, (changed, result)
 
 def cli_worker(root):
     (root/"native").mkdir(parents=True)

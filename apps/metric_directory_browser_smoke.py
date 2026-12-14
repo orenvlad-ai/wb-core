@@ -1,0 +1,272 @@
+"""Two synthetic operators on one loopback fixture. No marketplace connections."""
+from pathlib import Path
+from importlib.util import find_spec
+import os
+import sys
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from playwright.sync_api import sync_playwright, expect
+from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer, _set_metric_display_status
+from apps.fbo_notifications_ui_http_smoke import NotificationFixture
+from packages.adapters import registry_upload_http_entrypoint as http
+from packages.application.search_campaign_alerts import SearchCampaignAlerts
+
+
+def shot(page, name):
+    folder = os.getenv("WBC_METRIC_SCREENSHOTS")
+    if folder:
+        page.screenshot(path=str(Path(folder) / (name + ".png")))
+
+
+def current_user(handler, config):
+    admin = handler.headers.get("X-Test-Role") == "admin"
+    return dict(username="test_admin" if admin else "test_operator", role="admin" if admin else "operator",
+                allowed_sections=["settings", "vitrina", "supply"] + (["ads", "sku_management"] if admin else []),
+                display_name="Test", manage_users=admin)
+
+
+def run():
+    fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=True, ready_days=2)
+    with fixture as base, sync_playwright() as pw, \
+            patch.object(http, "_web_auth_config", return_value={"configured": True, "enabled": True}), \
+            patch.object(http, "_authenticated_web_user", side_effect=current_user):
+        notifications = NotificationFixture()
+        fixture.entrypoint.handle_fbo_notifications_request = notifications.notifications
+        browser = pw.chromium.launch(headless=True)
+        errors = []
+        interruptions = []
+        test_alerts = None
+
+        def context(role):
+            ctx = browser.new_context(viewport={"width": 1200, "height": 880}, extra_http_headers={"X-Test-Role": role})
+            def route_request(route):
+                url = route.request.url
+                if not url.startswith(base + "/"):
+                    return route.abort()
+                if "/v1/sheet-vitrina-v1/ads/" in url:
+                    return route.fulfill(json={"items": []})
+                if role == "admin" and test_alerts is not None and url.endswith("/sources-sessions?scope=alerts"):
+                    return route.fulfill(json={"notifications": test_alerts * 2})
+                if role == "admin" and interruptions and url.endswith(http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH):
+                    return route.fulfill(status=503, json={"error": interruptions.pop()})
+                return route.continue_()
+            ctx.route("**/*", route_request)
+            ctx.set_default_timeout(12000)
+            ctx.on("page", lambda p: p.on("pageerror", lambda exc: errors.append(str(exc))))
+            return ctx
+
+        owner, colleague = context("admin"), context("operator")
+        settings = base + http.DEFAULT_SETTINGS_UI_PATH + "?embedded=1"
+        vitrina = base + http.DEFAULT_SHEET_WEB_VITRINA_UI_PATH
+        metrics = '[data-settings-tab-button="metrics"]'
+        notices = '[data-settings-group-button="notifications"]'
+        page, other, table = owner.new_page(), colleague.new_page(), owner.new_page()
+        for p in (page, other):
+            p.goto(settings)
+            p.locator(metrics).click()
+            expect(p.locator("#mt-body .name").first).to_be_visible()
+        assert not page.locator("#mt-archive").is_disabled()
+        expect(other.locator("#mt-archive")).to_be_disabled()
+        expect(other.locator('[data-field="group"]').first).to_be_disabled()
+        expect(other.locator('[data-field="display"]').first).to_be_enabled()
+        expect(page.locator('#wbc-mt2 [role="tab"]')).to_have_count(2)
+        shot(page, "01-list")
+        page.locator("#mt-all").check()
+        total = int(page.locator("#mt-n").inner_text())
+        assert total > 12
+        expect(page.locator("#mt-selected")).to_contain_text(f"Выбрано {total} ")
+        page.locator("#mt-next").click()
+        expect(page.locator("[data-pick]").first).to_be_checked()
+        page.locator("#mt-action").select_option("display")
+        page.locator("#mt-value").select_option("hidden")
+        page.locator("#mt-apply").click()
+        expect(page.locator("#mt-edit")).to_contain_text(f"Выбрано {total} ")
+        shot(page, "02-batch")
+        page.locator("#mt-close").click()
+        page.locator("#mt-clear").click()
+        page.locator("#mt-group").select_option("search")
+        page.locator("#mt-find").fill("views_current")
+        expect(page.locator("#mt-body .name")).to_have_count(1)
+        page.locator("[data-pick]").check()
+        page.locator("#mt-body .name").focus()
+        expect(page.locator("#mt-tip")).to_be_visible()
+        page.keyboard.press("Enter")
+        expect(page.locator("#mt-box")).to_be_visible()
+        shot(page, "03-card")
+        page.keyboard.press("Escape")
+        expect(page.locator("[data-pick]")).to_be_checked()
+        expect(page.locator("#mt-find")).to_have_value("views_current")
+        expect(page.locator("#mt-body .name")).to_be_focused()
+
+        def confirm():
+            page.locator('#mt-actions .pri').click()
+            expect(page.locator("#mt-box")).not_to_be_visible()
+
+        page.locator("#mt-body [data-field=rule]").select_option("stock")
+        confirm()
+        page.reload()
+        expect(page.locator('#mt-n')).to_have_text(str(total))
+        page.locator("#mt-rules").click()
+        shot(page, "04-rules")
+        page.locator("[data-linked=stock]").click()
+        expect(page.locator("#mt-edit li")).to_have_count(1)
+        page.keyboard.press("Escape")
+        page.locator("#mt-new").click()
+        page.locator("#mt-name").fill("Правило оператора")
+        page.locator("#mt-condition").select_option("stock")
+        page.locator("#mt-actions .pri").click()
+        expect(page.locator("#mt-edit")).to_contain_text("Выбрано")
+        confirm()
+        page.locator("#mt-list").click()
+        page.locator("#mt-find").fill("orderCount")
+        page.locator("#mt-body [data-field=display]").select_option("hidden")
+        confirm()
+        page.reload()
+        page.locator("#mt-find").fill("orderCount")
+        expect(page.locator("#mt-body [data-field=display]")).to_have_value("hidden")
+        other.locator("#mt-find").fill("orderCount")
+        expect(other.locator("#mt-body [data-field=display]")).to_have_value("shown")
+
+        def quick():
+            table.goto(vitrina)
+            table.locator("[data-metrics-settings-open]").click()
+            table.locator("[data-metric-list-filter]").select_option("all")
+            return table.locator('[data-metric-config-row][data-total-metric-key="total_orderCount"] [data-metric-display-select]')
+
+        expect(quick()).to_have_value("hidden")
+        # Older merged catalogs still contain the retired seller average alongside the weighted row.
+        assert table.evaluate("""() => {
+          const options = ["avg_price_seller_discounted", "weighted_price_seller_discounted", "price_seller_discounted"]
+            .map((value,i) => ({value, label:value, scope_group_id:i === 2 ? "sku" : "total"}));
+          const model = buildMetricPresentationModel({filter_surface:{controls:[{control_id:"metric", options}]}});
+          return model.logicalById.has("pair::weighted_price_seller_discounted::price_seller_discounted")
+            && metricExcluded("avg_price_seller_discounted") && metricExcluded("advertising_bid_change_rub")
+            && !metricExcluded("ads_bid_search") && !metricExcluded("effective_nonwallet_discount")
+            && webVitrinaMetricCaption("total_promo_participation", "old") === "Подходят по цене, SKU";
+        }""")
+        with table.expect_response(lambda r: r.url.endswith(http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH) and r.request.method == "POST"):
+            _set_metric_display_status(table, scope_id="total", metric_key="total_orderCount", status="collapsed")
+        page.locator("#mt-body [data-field=display]").select_option("shown")
+        expect(page.locator("#mt-feedback")).to_contain_text("изменил")
+        page.reload()
+        page.locator("#mt-find").fill("orderCount")
+        expect(page.locator("#mt-body [data-field=display]")).to_have_value("collapsed")
+        page.locator("#mt-all").check()
+        page.locator("#mt-archive").click()
+        expect(page.locator("#mt-edit")).to_contain_text("всех пользователей")
+        confirm()
+        interruptions.append("once")
+        expect(quick()).to_have_count(0)
+        interruptions.extend(["offline", "offline"])
+        table.reload()
+        expect(table.get_by_text("Не удалось проверить архив метрик", exact=True)).to_be_visible()
+        assert not interruptions
+        page.locator("#mt-goto").click()
+        expect(page.locator("#mt-body .name")).to_have_count(1)
+        shot(page, "05-archive")
+        page.locator("#mt-body .name").click()
+        page.locator("#mt-actions .danger").click()
+        expect(page.locator("#mt-title")).to_contain_text("Вернуть")
+        confirm()
+        expect(quick()).to_have_value("collapsed")
+        table.keyboard.press("Escape")
+        page.locator("#mt-view").select_option("")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+        shot(page, "06-mobile")
+        page.set_viewport_size({"width": 1200, "height": 880})
+        page.locator(notices).click()
+        other.locator(notices).click()
+        expect(page.locator("#mt-channels")).to_contain_text("Ожидает подключения")
+        expect(other.locator("#mt-channels")).not_to_contain_text("Рекламные кампании")
+        shot(page, "07-notifications")
+        fbo = page.get_by_role("switch", name="Поставки FBO")
+        expect(fbo).to_be_checked()
+        with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):
+            fbo.uncheck()
+        page.reload()
+        expect(fbo).not_to_be_checked()
+        expect(other.get_by_role("switch", name="Поставки FBO")).to_be_checked()
+        expect(table.locator("[data-notification-dot]")).to_be_hidden()
+        if find_spec("packages.application.wb_bot_status"):
+            from apps.wb_bot_status_smoke import event
+            from packages.application.wb_bot_status import project
+            stale = owner.new_page()
+            stale.goto(settings)
+            stale.locator(notices).click()
+            stale_bot = stale.get_by_role("switch", name="Боты WB")
+            expect(stale_bot).to_be_checked()
+            bot = page.get_by_role("switch", name="Боты WB")
+            expect(page.locator("#botAlertsEnabled")).to_have_count(1)
+            expect(bot).to_be_checked()
+            def toggle_fbo():
+                with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):
+                    fbo.click()
+                expect(page.locator("#mt-channels")).not_to_have_attribute("inert", "")
+            toggle_fbo()
+            toggle_fbo()
+            with stale.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.status == 409):
+                stale_bot.uncheck()
+            expect(stale_bot).to_be_checked()
+            stale.reload()
+            expect(stale_bot).to_be_checked()
+            stale.close()
+            login = project([event(1, access="login_required")])["alerts"]
+            assert len(login) == 1
+            test_alerts = login
+            table.reload()
+            expect(table.locator("[data-notification-id]")).to_have_count(1)
+            table.locator("[data-notification-bell]").click()
+            expect(table.locator("[data-notification-dot]")).to_be_hidden()
+            login[:] = project([event(1, access="login_required"), event(2, access="two_factor_required")])["alerts"]
+            table.reload()
+            expect(table.locator("[data-notification-id]")).to_have_count(1)
+            expect(table.locator("[data-notification-dot]")).to_be_hidden()
+            with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):
+                bot.uncheck()
+            page.reload()
+            expect(bot).not_to_be_checked()
+            expect(other.get_by_role("switch", name="Боты WB")).to_be_checked()
+            table.reload()
+            expect(table.locator("[data-notification-feedback]")).to_contain_text("Нет уведомлений")
+            expect(table.locator("[data-notification-id]")).to_have_count(0)
+            with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):
+                bot.check()
+            expect(table.locator("[data-notification-id]")).to_have_count(1)
+            login.clear()
+            table.reload()
+            expect(table.locator("[data-notification-feedback]")).to_contain_text("Нет уведомлений")
+        feed = SearchCampaignAlerts("test")
+        fixture.entrypoint.search_campaign_alerts = feed
+        feed.accept(checked_at="2026-12-14T16:00:00+04:00", complete=True, expected_ids=[123],
+                    rows=[dict(nm_id=123, name="Clean", wb=4, fbs=0, orders=0, active_search=False, in_assortment=True)])
+        table.reload()
+        expect(table.locator("[data-notification-dot]")).to_be_visible()
+        table.locator("[data-notification-bell]").click()
+        expect(table.locator("[data-notification-id]")).to_have_count(1)
+        expect(table.locator("[data-notification-dot]")).to_be_hidden()
+        table.get_by_text("Показать товары", exact=True).click()
+        expect(table.locator("#notification-products")).to_contain_text("123 · Clean")
+        expect(table.locator("#notification-products")).to_be_visible()
+        shot(table, "08-ads-fixture")
+        notifications.states["42000001"] = "reserved"
+        notifications.states["42000002"] = "shortage"
+        with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):
+            fbo.check()
+        page.reload()
+        expect(fbo).to_be_checked()
+        expect(page.get_by_role("switch", name="Рекламные кампании")).to_be_checked()
+        table.reload()
+        expect(table.locator("[data-notification-id]")).to_have_count(2)
+        expect(table.locator('[data-notification-id="fbo:42000002"]')).to_have_count(1)
+        expect(table.locator('[data-notification-id="fbo:42000001"]')).to_have_count(0)
+        assert not errors, errors
+        browser.close()
+    print("metric_directory_browser_smoke OK")
+
+
+if __name__ == "__main__":
+    run()

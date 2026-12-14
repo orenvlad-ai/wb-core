@@ -322,6 +322,9 @@
     @media(pointer:coarse) { #nomenclaturePanel td { height: 44px; padding-top: 1px; padding-bottom: 1px; } #nomenclaturePanel .sku-name,#nomenclaturePanel td select,#nomenclaturePanel .sku-tick { min-height: 42px; } .sku-help { width: 36px; min-width: 36px; min-height: 36px; } }
   </style>
 <!-- OPERATOR_POLICY_ASSET -->
+  <style>/* directory */
+<!-- metric-directory-css -->
+  </style>
 </head>
 <body class="__SHEET_VITRINA_V1_SETTINGS_BODY_CLASS__">
   <div id="policyAcceptance" hidden></div>
@@ -342,12 +345,14 @@
       <nav class="settings-group-tabs" aria-label="Группы настроек">
         <button class="settings-tab-button is-active" type="button" data-settings-group-button="directories" aria-controls="directoriesGroupPanel" aria-selected="true">Справочники</button>
         <button class="settings-tab-button" type="button" data-settings-group-button="user-directory" aria-controls="userDirectoryGroupPanel" aria-selected="false">Расчёты</button>
+        <button class="settings-tab-button" type="button" data-settings-group-button="notifications" aria-controls="notificationsGroupPanel" aria-selected="false">Уведомления</button>
         <button class="settings-tab-button" type="button" data-system-group aria-controls="systemTabs" aria-selected="false">Система</button>
         <button class="settings-tab-button" type="button" data-settings-group-button="users" aria-controls="usersGroupPanel" aria-selected="false">Пользователи</button>
       </nav>
 
         <nav id="directoryTabs" class="settings-tabs" aria-label="Подразделы справочников">
           <button class="settings-tab-button is-active" type="button" data-settings-tab-button="nomenclature" aria-controls="nomenclaturePanel" aria-selected="true">Номенклатура</button>
+          <button class="settings-tab-button" type="button" data-settings-tab-button="metrics" aria-controls="wbc-mt2" aria-selected="false">Метрики</button>
           <button class="settings-tab-button" type="button" data-settings-group-button="warehouses" aria-controls="warehousesGroupPanel" aria-selected="false">Склады</button>
           <button class="settings-tab-button" type="button" data-settings-tab-button="contracts" aria-controls="contractsPanel" aria-selected="false">Договоры</button>
           <button class="settings-tab-button" type="button" data-settings-tab-button="invoices" aria-controls="invoicesPanel" aria-selected="false">Инвойсы</button>
@@ -449,6 +454,57 @@
         <header class="sku-card-head"><h2 id="skuCardTitle">Карточка SKU</h2><button id="skuCardClose" type="button">Закрыть</button></header>
         <div id="skuCardBody"></div><p id="skuCardMessage" role="status"></p>
       </dialog>
+      <section id="wbc-mt2" class="settings-panel" data-settings-panel="metrics" hidden aria-label="Метрики">
+  <div class="area">
+    <div class="head"><h2>Метрики</h2><button class="link" id="mt-reload" type="button">Обновить</button>
+      <div class="archivebar" id="mt-archivebar">
+        <button type="button" class="link" id="mt-goto" data-tooltip="Посмотреть архив и вернуть метрики" hidden>Открыть архив</button>
+        <button type="button" id="mt-archive" data-tooltip="Отметьте строки в таблице. История сохранится.">В архив</button>
+      </div>
+    </div>
+    <div id="mt-guide" role="status" hidden>Поставьте галочки слева от нужных метрик и нажмите «В архив».</div>
+    <nav class="tabs" role="tablist" aria-label="Метрики">
+      <button id="mt-list" type="button" role="tab" aria-selected="true" aria-controls="mt-table">Список метрик <span id="mt-n"></span></button>
+      <button id="mt-rules" type="button" role="tab" aria-selected="false" aria-controls="mt-library">Правила <span id="mt-nr"></span></button>
+    </nav>
+    <p class="draft">Правила пока не влияют на расчёты.</p>
+    <div id="mt-table" role="tabpanel" aria-labelledby="mt-list">
+      <div class="tools">
+        <input type="search" placeholder="Найти метрику" autocomplete="off" id="mt-find" class="q" aria-label="Найти метрику" data-tooltip="Поиск по полному и короткому названию">
+        <select id="mt-group" aria-label="Группа метрик" data-tooltip="Показать одну группу для массового выбора"></select>
+        <select id="mt-rule" aria-label="Фильтр по правилу" data-tooltip="Каким метрикам назначено это правило"></select>
+        <select id="mt-view" aria-label="Видимость в моей витрине" data-tooltip="Мой вид в витрине и отдельный список архивных метрик"></select>
+      </div>
+      <div class="multi" id="mt-batch" hidden>
+        <strong id="mt-selected"></strong><select id="mt-action" aria-label="Массовое действие"></select>
+        <select id="mt-value" aria-label="Новое значение для выбранных"></select>
+        <button id="mt-apply" class="pri" type="button">Применить</button><button id="mt-clear" type="button" class="link end">Снять выбор</button>
+      </div>
+      <table class="grid" aria-label="Список метрик">
+        <thead><tr>
+          <th class="check"><label data-tooltip="Выбрать все найденные метрики на всех страницах"><input type="checkbox" id="mt-all" aria-label="Все найденные метрики на всех страницах"></label></th>
+          <th><button type="button" class="sort" id="mt-sortname" data-tooltip="Сортировать по названию">Метрика ↕</button></th>
+          <th class="cgroup"><button type="button" class="sort" id="mt-sortgroup" data-tooltip="Расположить метрики одной группы рядом">Группа ↕</button></th>
+          <th class="crule" data-tooltip="Проект проверки данных">Правило полноты</th>
+          <th class="cview" data-tooltip="Личный показ в таблице. На полноту не влияет">Моя витрина</th>
+        </tr></thead>
+        <tbody id="mt-body"></tbody>
+      </table>
+      <div class="foot"><span class="note" id="mt-info" aria-live="polite"></span><div class="pair"><button type="button" data-tooltip="Предыдущая страница" aria-label="Предыдущая страница" id="mt-prev">←</button><span id="mt-page"></span><button type="button" id="mt-next" aria-label="Следующая страница" data-tooltip="Следующая страница">→</button></div></div>
+    </div>
+    <div id="mt-library" role="tabpanel" aria-labelledby="mt-rules" hidden>
+      <div class="rulebar"><div class="groupNote">Авто сохраняет штатную проверку источника.</div><button id="mt-new" type="button" class="pri">＋ Создать правило</button></div>
+      <table class="grid rt" aria-label="Правила полноты"><thead><tr><th class="rname">Правило</th><th class="rdesc">Что проверяем</th><th class="result">При пропуске</th><th class="use">Метрик</th></tr></thead><tbody id="mt-rbody"></tbody></table>
+    </div>
+    <div id="mt-notice"><span id="mt-feedback" role="status" aria-live="polite"></span></div>
+  </div>
+  <div id="mt-tip" class="metric-tip" role="tooltip" hidden></div>
+  <dialog id="mt-box" aria-labelledby="mt-title">
+    <div class="modalhead"><h3 id="mt-title"></h3><button type="button" id="mt-close" aria-label="Закрыть">×</button></div>
+    <div id="mt-edit"></div><div id="mt-error" role="alert" hidden></div>
+    <div class="cmds" id="mt-actions"></div>
+  </dialog>
+      </section>
       <section id="contractsPanel" class="block settings-panel" data-settings-panel="contracts" aria-labelledby="contractsTitle" hidden>
         <div class="toolbar" style="justify-content: space-between;">
           <div>
@@ -559,6 +615,12 @@
       </div>
       </section>
 
+      <section id="notificationsGroupPanel" class="block settings-group-panel" data-settings-group-panel="notifications" hidden>
+        <h2>Уведомления</h2>
+        <div id="mt-channels"></div>
+        <p id="mt-channel-state" role="status"></p>
+        <button id="mt-channel-retry" type="button" hidden>Обновить</button>
+      </section>
       <section id="userDirectoryGroupPanel" class="block settings-group-panel" data-settings-group-panel="user-directory" aria-label="Расчётные параметры" hidden>
         <div class="toolbar" style="justify-content: space-between;">
           <p>Версионные параметры формул. Изменение не затрагивает физические склады.</p>
@@ -827,6 +889,9 @@
   </main>
 
   <script id="sheet-vitrina-v1-settings-config" type="application/json">__SHEET_VITRINA_V1_SETTINGS_CONFIG_JSON__</script>
+  <script>
+<!-- metric-directory-js -->
+  </script>
   <!-- operator-nomenclature-driver -->
   <script>
     (() => {
@@ -1139,7 +1204,7 @@
         });
       });
       function activateSettingsGroup(groupName, options) {
-        const allowed = ["user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses"].includes(groupName) || (groupName === "users" && canManageUsers);
+        const allowed = ["user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses", "notifications"].includes(groupName) || (groupName === "users" && canManageUsers);
         const requested = allowed ? groupName : "directories";
         const system = ["auto-updates", "sources-sessions", "diagnostics"].includes(requested);
         systemGroup.classList.toggle("is-active", system);
@@ -1171,6 +1236,7 @@
         if (requested === "users" && !users.length) {
           loadUsers();
         }
+        if (requested === "notifications") window.WbcMetricDirectory.notifications();
         if (requested === "user-directory") {
           loadCalculationParameters();
           loadProxyV4Parameters();
@@ -1198,7 +1264,7 @@
 
       function restoreSettingsGroup() {
         const requestedByHash = String(window.location.hash || "").replace(/^#/, "");
-        if (["users", "user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses"].includes(requestedByHash)) {
+        if (["users", "user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses", "notifications"].includes(requestedByHash)) {
           activateSettingsGroup(requestedByHash, { persist: false });
           return;
         }
@@ -1208,11 +1274,11 @@
         } catch (error) {
           saved = "";
         }
-        activateSettingsGroup(["users", "user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses"].includes(saved) ? saved : "directories", { persist: false });
+        activateSettingsGroup(["users", "user-directory", "auto-updates", "sources-sessions", "diagnostics", "warehouses", "notifications"].includes(saved) ? saved : "directories", { persist: false });
       }
 
       function activateSettingsTab(tabName, options) {
-        const requested = ["sku-groups", "contracts", "invoices"].includes(tabName) ? tabName : "nomenclature";
+        const requested = ["sku-groups", "contracts", "invoices", ...(config.metric_directory_path ? ["metrics"] : [])].includes(tabName) ? tabName : "nomenclature";
         settingsTabButtons.forEach((button) => {
           const isActive = button.dataset.settingsTabButton === (requested === "sku-groups" ? "nomenclature" : requested);
           button.classList.toggle("is-active", isActive);
@@ -1221,6 +1287,7 @@
         document.getElementById("skuChildTabs").hidden = !["nomenclature","sku-groups"].includes(requested);
         document.querySelectorAll("[data-sku-tab]").forEach(button=>{const active=button.dataset.skuTab===requested;button.classList.toggle("is-active",active);button.setAttribute("aria-selected",String(active));button.tabIndex=active?0:-1;});
         settingsPanels.forEach((panel) => { panel.hidden = panel.dataset.settingsPanel !== requested; });
+        if (requested === "metrics" && !document.getElementById("directoriesGroupPanel").hidden) window.WbcMetricDirectory.load();
         if (!options || options.persist !== false) {
           try {
             window.localStorage.setItem(SETTINGS_TAB_STORAGE_KEY, requested);
@@ -1237,7 +1304,7 @@
         } catch (error) {
           saved = "";
         }
-        activateSettingsTab(["sku-groups", "contracts", "invoices"].includes(saved) ? saved : "nomenclature", { persist: false });
+        activateSettingsTab(["sku-groups", "contracts", "invoices", ...(config.metric_directory_path ? ["metrics"] : [])].includes(saved) ? saved : "nomenclature", { persist: false });
       }
 
       async function fetchJson(url, options) {

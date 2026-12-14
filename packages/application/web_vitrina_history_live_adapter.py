@@ -139,6 +139,31 @@ def _verify_revision_triggers(conn, tables: set[str]) -> None:
                 raise LiveSourceUnavailable("native_revision_trigger_unknown:" + name)
 
 
+def accepted_ready_dependency(epoch):
+    """One forward-only change of READY inputs, never a backfill of accepted dates.
+
+    The current code epoch still protects activation, capture caches and leases. Only the
+    dependency shared by immutable READY objects stays stable for this reviewed pair.
+    New READY snapshots invalidate their own dates through their normal source tokens.
+    """
+    contract = json.loads((Path(__file__).resolve().parents[2] /
+        "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
+    transition = contract.get("promo_ready_transition", {})
+    prefix = "wbc0069k16-reviewed-native-v1:"
+    hashes = contract["formula_code_hashes"]
+    if (epoch != transition.get("to") or epoch != contract["formula_epoch"]
+            or epoch != prefix + digest(hashes)):
+        return epoch
+    prior = transition.get("previous_hashes", {})
+    if set(prior) != {"packages/application/" + name + ".py" for name in (
+            "sheet_vitrina_v1_live_plan", "web_vitrina_group_blocks", "web_vitrina_history_live_adapter")}:
+        return epoch
+    previous = {**hashes, **prior}
+    previous.pop("packages/application/promo_observations.py", None)
+    old = prefix + digest(previous)
+    return old if old == transition.get("from") else epoch
+
+
 class LiveNativeAdapter:
     def __init__(self, *, db_path: Path, runtime_dir: Path, cache_dir: Path,
                  now: datetime, date_from: str, date_to: str, formula_epoch: str,
@@ -149,6 +174,7 @@ class LiveNativeAdapter:
         if self.cache_dir.is_relative_to(self.runtime_dir) or not formula_epoch or now.tzinfo is None:
             raise ValueError("separate private cache, formula epoch and explicit timezone required")
         self.now, self.days, self.formula_epoch = now, dates_between(date_from, date_to), formula_epoch
+        self.ready_dependency = accepted_ready_dependency(formula_epoch)
         self.max_read_bytes, self.max_capture_seconds = max_read_bytes, max_capture_seconds
         self.max_cache_bytes = max_cache_bytes
         self.context = self.availability = None
@@ -347,7 +373,7 @@ class LiveNativeAdapter:
                     (" WHERE bundle_version=? ORDER BY 1" if name.startswith("registry_upload_") else " ORDER BY 1"),
                     (current[0][0],) if name.startswith("registry_upload_") else ())) for name in sorted(STATIC_TABLES & tables)}
                 policies = {name: digest((context.read_file_once(self.runtime_dir / name) or b"").hex()) for name in POLICIES}
-                epoch_parts = {"formula": self.formula_epoch, "static": static, "policies": policies,
+                epoch_parts = {"formula": self.ready_dependency, "static": static, "policies": policies,
                                 "labels": labels, "facilities": facilities, "identities": history_identities,
                                 "scopes": sorted(scope_ids), "legacy": any(nodes[k]["legacy"] for k in keys)}
                 epoch = digest(epoch_parts)

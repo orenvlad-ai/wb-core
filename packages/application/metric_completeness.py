@@ -107,6 +107,10 @@ def aggregate_counters(rows, *, dates, metrics=None, compact_operands=None):
                 if missing:
                     cell['quality_reason'] = (str(cell.get('quality_reason') or cell.get('reason') or '') +
                         ' SKU с отсутствующей или неполной метрикой: ' + ', '.join(sorted(missing)) + '.').strip()
+            elif (row.metric_key == 'avg_promo_entry_price_best'
+                  and (cell.get('aggregation_evidence') or {}).get('zero_denominator')
+                  and cell.get('completeness_state') == 'complete'):
+                pass  # The report was complete. No member had an offer.
             elif cell.get('quality_state') in ('partial', 'inventory_history_partial') or row.values_by_date.get(day) in (None, ''):
                 cell.update(completeness_state='unknown_scope', missing_sku_count=None)
                 cell.setdefault('quality_reason', 'Точный датированный состав отсутствующих SKU не подтверждён.')
