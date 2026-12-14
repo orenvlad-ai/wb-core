@@ -303,7 +303,9 @@ def profile_command_browser(browser, fixture):
 
 def daily_register_browser(output):
     base=dict(batch_id='daily-test',state='partial',local_date='2026-11-01',due_at='2026-10-31T22:45:00Z',started_at='2026-10-31T22:45:00Z',finished_at='2026-11-01T00:01:00Z',checked_campaigns=61,completed_campaigns=59,discovered_campaigns=61,checked_keys=9158,confirmed_excluded=7,archived_retired=44,confirmed_returned=2,deferred_count=1,failed_count=0,held_count=0,unknown_pairs=0,summary_available=True)
-    rows=[base,dict(base,state='complete',confirmed_excluded=0,archived_retired=0,deferred_count=0),dict(base,state='complete',unknown_pairs=1),dict(base,state='partial',held_count=1),dict(base,state='failed',failed_count=1),dict(base,state='partial',summary_available=False,confirmed_excluded=None,archived_retired=None,deferred_count=None,failed_count=None,held_count=None,unknown_pairs=None)]
+    first_auto=dict(connected=1,waiting=1,review=1,targets=['12:101'],awaiting_minus=['12:101'],
+                    issues={'13:102':'waiting_activity','14:103':'duplicate_sku'})
+    rows=[dict(base,details=dict(onboarding=first_auto)),dict(base,state='complete',confirmed_excluded=0,archived_retired=0,deferred_count=0),dict(base,state='complete',unknown_pairs=1),dict(base,state='partial',held_count=1),dict(base,state='failed',failed_count=1),dict(base,state='partial',summary_available=False,confirmed_excluded=None,archived_retired=None,deferred_count=None,failed_count=None,held_count=None,unknown_pairs=None)]
     with sync_playwright() as p, running_fixture() as f:
      browser=p.chromium.launch()
      page=browser.new_page(viewport={'width':1440,'height':1080},timezone_id='Asia/Tbilisi');errors=[]
@@ -316,6 +318,11 @@ def daily_register_browser(output):
      table=page.locator('.kc-daily-table');expect(table).to_be_visible()
      expect(table.locator('th')).to_have_text(['Запуск / статус','Кампании','Ключи','Исключено','Убран архив','Отложено','Подробнее'])
      first=table.locator('tbody>tr').nth(0)
+     expect(first.locator('summary')).to_contain_text('Подключено автоматически 1 · Ждут показов или расхода 1 · Нужна проверка 1')
+     first.locator('summary').click()
+     expect(first).to_contain_text('Кампания 12 · артикул 101 · WB не вернул список минус-фраз')
+     expect(first).to_contain_text('Кампания 14 · артикул 103 · несколько активных CPM')
+     first.locator('summary').click()
      expect(first.locator('td').nth(1)).to_contain_text('59 / 61')
      expect(first.locator('td').nth(1)).to_contain_text('проверено 61')
      expect(first).to_contain_text('02:45–04:01');expect(first).to_contain_text('Завершено с замечанием')
@@ -387,6 +394,9 @@ def daily_register_browser(output):
      scheduled.hover()
      expect(page.locator('[data-kc-message]')).to_have_text('')
      expect(table).to_be_visible()
+     # Both tabs transition on selection. Sample the reference colour after the transition.
+     page.locator('[data-kc-mode-tab]').evaluate_all(
+         '(buttons)=>Promise.allSettled(buttons.flatMap(b=>b.getAnimations().map(a=>a.finished)))')
      expect(scheduled).to_have_css('background-color',page.locator('[data-kc-mode-tab="manual"]').evaluate(
          '(button)=>getComputedStyle(button).color'))
      page.screenshot(path=str(output/'daily-wait-desktop.png'),full_page=True)

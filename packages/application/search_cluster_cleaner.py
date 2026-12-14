@@ -443,7 +443,8 @@ class KeywordCleaner:
         return self._command(principal,'manual-clean',payload,command)
 
     def start_manual_batch(self,payload:Mapping,principal:Principal,*,snapshot:list[dict]|None=None,
-                           daily_occurrence:tuple[str,str]|None=None,daily_deployment_check=None) -> dict:
+                           daily_occurrence:tuple[str,str]|None=None,daily_deployment_check=None,
+                           daily_report:dict|None=None) -> dict:
         """Freeze only caller-selected exact pairs admitted by one fresh catalog."""
         def command(c,actor):
             targets=payload.get('targets');categories=payload.get('selected_categories')
@@ -500,6 +501,13 @@ class KeywordCleaner:
             if c.execute("SELECT 1 FROM cleaner_runs WHERE account=? AND state IN('queued','accepted','running')",(self.key,)).fetchone():
                 raise CleanerError('manual_queue_blocked','Есть другое незавершённое задание',409)
             batch_id=payload['request_id'];created_at=self.clock()
+            if daily_occurrence is not None and daily_report is not None:
+                # Keep the frozen selection and its discovery report across a worker restart.
+                details = json.loads(occurrence['details'])
+                details.update(daily_report['details'], next_retry_at=None)
+                c.execute("""UPDATE cleaner_daily_occurrences SET state='batch_queued',reason='',
+                    discovered_count=?,details=?,updated_at=? WHERE account=? AND schedule_id=? AND local_date=?""",
+                    (daily_report['discovered'],canonical(details),created_at,self.key,sid,local_date))
             self._event(c,'self_service_batch_requested',dict(batch_id=batch_id,items=frozen,selected_categories=categories,actor=actor,
                          actor_authority='bootstrap_operator' if principal.site_owner else 'configured_owner',
                          account_key=self.key,generation=s['generation'],state='queued',stage='queued',current_index=0,item_updates={},

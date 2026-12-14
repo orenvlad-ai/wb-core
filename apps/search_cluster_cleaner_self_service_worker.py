@@ -163,8 +163,10 @@ def run(*,runtime_dir:Path,env_file:Path,admission_dir:Path,poll_seconds:float=2
         bootstrap_owner_username=os.environ.get('WB_CORE_WEB_AUTH_USERNAME','')
         coordinator=ManualCleanerCoordinator(cleaner,adapter,bootstrap_owner_username=bootstrap_owner_username)
         batch_coordinator=BatchCleanerCoordinator(cleaner,generation=web.generation,bootstrap_owner_username=bootstrap_owner_username,project_result=False)
+        from packages.application.search_cluster_cleaner_daily_auto import DailyOnboarding
         daily=DailyCleanerScheduler(cleaner,generation=web.generation,bootstrap_owner_username=bootstrap_owner_username,
-                                    deployment_check=deployment_ready)
+                                    deployment_check=deployment_ready,
+                                    onboarding=DailyOnboarding(adapter))
         wake=IdleWake(cleaner,runtime_dir)
         idle=False
         while True:

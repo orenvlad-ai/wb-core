@@ -214,6 +214,23 @@ class CleanerWeb:
                for row in projection['items']]
         return dict(items=items,error=projection['error'],loading=projection['loading'])
 
+    def _restrict_manual_selection(self, rows):
+        """Daily-only authorization must not create a permanently waiting manual job."""
+        store = self.require_service().store
+        if not store.separated:
+            return
+        from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+        auth = CleanerAuthority(store.admission_dir or stage_e_config_path().parent, store)
+        if not auth.path.exists():
+            return
+        permissions = auth._read(auth.path)
+        for row in rows:
+            key = f"{row['advert_id']}:{row['nm_id']}"
+            grant = permissions['grants'].get(key)
+            if row['eligible'] and (grant and 'daily_origin' in grant
+                                    or not grant and 'daily_onboarding' in permissions):
+                row.update(eligible=False, reason='manual_grant_required')
+
     def start_manual_clean(self, payload: dict, principal: Principal) -> dict:
         cleaner=self.require_mutation(principal)
         # A lost POST response is retried with the same request ID while the
@@ -289,6 +306,7 @@ class CleanerWeb:
             return dict(items=[],counts=empty_counts,loading=loading,error=None if loading else error or 'campaign_catalog_unavailable',categories=category_contract())
         try:
             rows=eligibility_rows(self.require_service(),self.generation,targets,fixture_admission=self._fixture_approved_targets)
+            self._restrict_manual_selection(rows)
         except CleanerError:
             return dict(items=[],counts=empty_counts,loading=False,error='manual_admission_unavailable',categories=category_contract())
         rows.sort(key=lambda row:({'active':0,'paused':1,'completed':2,'archive':3}.get(row['status'],4),
@@ -338,6 +356,7 @@ class CleanerWeb:
             catalog=[]
             for offset in range(0,len(ids),50):catalog.extend(source._adverts(ids[offset:offset+50],deadline))
             snapshot=eligibility_rows(cleaner,self.generation,catalog,fixture_admission=self._fixture_approved_targets)
+            self._restrict_manual_selection(snapshot)
         except CleanerError:raise
         except Exception as exc:
             raise CleanerError('campaign_catalog_unavailable','Не удалось проверить текущие кампании WB',409) from exc

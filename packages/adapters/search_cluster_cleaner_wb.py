@@ -14,6 +14,7 @@ import json
 import http.client
 import io
 import logging
+import math
 import os
 import threading
 import time
@@ -104,6 +105,54 @@ class DeadlineSocket:
     def makefile(self,*args,**kwargs):return io.BufferedReader(DeadlineRaw(self.sock,self.deadline,self.monotonic))
 
 
+def activity_by_pair(payload, targets, first, last):
+    """Only exact day/app/nm evidence. Omitted rows are not confirmed zeros."""
+    result = {t.key: 'unavailable' for t in targets}
+    if not isinstance(payload, list):
+        raise WbReadError('fullstats_malformed')
+    by_advert = {}
+    for row in payload:
+        if not isinstance(row, dict) or type(row.get('advertId')) is not int:
+            raise WbReadError('fullstats_malformed')
+        by_advert.setdefault(row['advertId'], []).append(row)
+    for target in targets:
+        rows = by_advert.get(target.advert_id, [])
+        if not rows:
+            continue
+        active = observed = incomplete = False
+        try:
+            row, = rows
+            if not isinstance(row['days'], list):
+                raise ValueError
+            for day in row['days']:
+                stamp = datetime.fromisoformat(day['date'].replace('Z', '+00:00'))
+                if not first <= stamp.date() <= last or not isinstance(day['apps'], list):
+                    raise ValueError
+                for app in day['apps']:
+                    if not isinstance(app['nms'], list):
+                        raise ValueError
+                    for item in app['nms']:
+                        if type(item['nmId']) is not int or item['nmId'] != target.nm_id:
+                            raise ValueError
+                        views, spend = item.get('views'), item.get('sum')
+                        if views is not None and (type(views) is not int or views < 0):
+                            raise ValueError
+                        if spend is not None and (type(spend) not in (int, float) or not math.isfinite(spend) or spend < 0):
+                            raise ValueError
+                        observed = True
+                        incomplete |= views is None or spend is None
+                        if (views or 0) > 0 or (spend or 0) > 0:
+                            active = True
+        except (KeyError, ValueError, AttributeError, TypeError, OverflowError):
+            result[target.key] = 'invalid'
+        else:
+            if active:
+                result[target.key] = 'active'
+            elif observed and not incomplete:
+                result[target.key] = 'waiting'
+    return result
+
+
 class CleanerWbSource:
     def __init__(self,*,account,runtime,limiter=None,clock=utcnow,monotonic=time.monotonic,fixture=False):
         url=parse.urlparse(runtime.base_url)
@@ -114,6 +163,8 @@ class CleanerWbSource:
         self.campaign_version = campaign_details_version()
         self.limiter=limiter or AccountLimiter.shared(account.key)
         self.initial_empty_policy=None
+        self._search_pairs = set()
+        self.daily_auto_targets = set()
         self._slot=None;self._target_deadline=None
         self.timeout=min(float(runtime.timeout_seconds),20)
         if self.timeout<=0:raise CleanerError('invalid_timeout','Неверный таймаут')
@@ -242,6 +293,7 @@ class CleanerWbSource:
             raise WbReadError('adverts_unconfirmed')
         if not isinstance(body,dict) or not isinstance(body.get('adverts'),list):raise WbReadError('adverts_malformed')
         result=[];seen=set()
+        self._search_pairs = {key for key in self._search_pairs if key[0] not in ids}
         for ad in body['adverts']:
             if not isinstance(ad,dict) or type(ad.get('id')) is not int or ad['id'] not in ids or ad['id'] in seen:raise WbReadError('adverts_identity')
             seen.add(ad['id']);settings=ad.get('settings');nms=ad.get('nm_settings')
@@ -251,6 +303,12 @@ class CleanerWbSource:
             for item in nms:
                 if not isinstance(item,dict) or type(item.get('nm_id')) is not int or item['nm_id']<=0 or item['nm_id'] in nm_seen:raise WbReadError('adverts_nm_identity')
                 nm_seen.add(item['nm_id'])
+                placements = settings.get('placements')
+                if (len(nms) == 1 and isinstance(placements, dict)
+                        and placements.get('search') is True and placements.get('recommendations') is False
+                        and placements.get('combined', False) is False
+                        and set(placements) <= {'search','recommendations','combined'}):
+                    self._search_pairs.add((ad['id'], item['nm_id']))
                 bid_evidence = ''
                 if self.campaign_version == 'v3':
                     bid_evidence = json.dumps(item['bids_kopecks'], sort_keys=True, separators=(',', ':'))
@@ -297,10 +355,36 @@ class CleanerWbSource:
                 errors.append(exc.code)
         return (targets,errors,statuses) if with_statuses else (targets,errors)
 
+    def search_only(self, target):
+        return (target.advert_id, target.nm_id) in self._search_pairs
+
+    def daily_activity(self, targets, day):
+        """One bounded read per <=50 newly discovered campaigns, not per SKU."""
+        first = day - timedelta(days=30)
+        result = {}
+        deadline = self.monotonic() + 75
+        for offset in range(0, len(targets), 50):
+            group = targets[offset:offset+50]
+            if offset:
+                # WB fullstats allows one request per 20 seconds.
+                if self.monotonic() + 21 >= deadline:
+                    break
+                time.sleep(21)
+            query = parse.urlencode(dict(ids=','.join(str(t.advert_id) for t in group),
+                                         beginDate=first.isoformat(), endDate=day.isoformat()))
+            try:
+                rows = self._call('GET', '/adv/v3/fullstats?' + query, deadline=deadline)
+                result.update(activity_by_pair(rows, group, first, day))
+            except WbReadError:
+                break
+        return result
+
     def refresh_target(self,target):
         values=self._adverts([target.advert_id],self.monotonic()+120)
         actual=next((v for v in values if v.nm_id==target.nm_id),None)
         if actual is None or actual.unsupported_reason:raise WbReadError('target_changed')
+        if target.key in self.daily_auto_targets and (actual.status != 9 or not self.search_only(actual)):
+            raise WbReadError('target_changed')
         # Full campaign membership is returned separately for exact preflight CAS.
         return actual,tuple(sorted(v.nm_id for v in values))
 

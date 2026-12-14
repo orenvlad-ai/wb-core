@@ -20,6 +20,11 @@ from packages.contracts.search_cluster_cleaner import CleanerError, canonical, d
 SNAPSHOT_MAX_AGE = 300
 SNAPSHOT_REFRESH_SECONDS = 60
 MAX_PERMISSION_LIFETIME = 30 * 24 * 3600
+DAILY_PRODUCT_TYPES = {
+    prefix + group: (kind, frame)
+    for prefix, frame in (('', 'black'), ('no_frame_', 'none'))
+    for group, kind in (('clean', 'clean'), ('anti_spy', 'anti'), ('matte', 'matte'))
+}
 
 
 def _atomic(path, value):
@@ -39,6 +44,11 @@ def _atomic(path, value):
             os.close(fd)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _current_rules_digest():
+    from packages.application.search_cluster_cleaner_rules_identity import executable_rules_digest
+    return executable_rules_digest()
 
 
 class CleanerAuthority:
@@ -82,6 +92,7 @@ class CleanerAuthority:
             dict(
                 nm_id=int(r["nm_id"]),
                 item_id=r["item_id"],
+                product_type=r.get("product_type"),
                 archived=not bool(r.get("is_active", 1)),
             )
             for r in snapshot.items
@@ -195,8 +206,100 @@ class CleanerAuthority:
                 grants=prepared,
             )
             value["revoked_actors"] = previous.get("revoked_actors", [])
+            # An administrator omitting an old target is never consent to rediscover it.
+            excluded = (set(previous.get("daily_excluded", [])) | set(previous.get("grants", {}))) - set(prepared)
+            if excluded:
+                value["daily_excluded"] = sorted(excluded)
+            if "daily_onboarding" in previous:
+                value["daily_onboarding"] = dict(previous["daily_onboarding"], enabled=False, expires_at=None)
             _atomic(self.path, value)
             return value
+
+    def configure_daily(self, cleaner, generation, *, actor, expected_revision, expires_at, renew_existing=False):
+        """Explicit, time-bounded admin delegation. Replacement of rights cancels it."""
+        with self._lock():
+            rights = self._read(self.path)
+            now = self.clock()
+            if (not self.store.separated or not actor.strip() or rights.get('version') != 1 or rights.get('account') != cleaner.key
+                    or rights.get('generation') != generation or rights.get('revision') != expected_revision):
+                raise CleanerError('authority_revision_conflict', 'Изменились права или продавец', 409)
+            if expires_at is not None and (type(expires_at) not in (int, float)
+                    or not now < expires_at <= now + MAX_PERMISSION_LIFETIME):
+                raise ValueError('invalid expiry')
+            previous = rights.get('daily_onboarding', {})
+            scope = dict(rules_version=cleaner.rules_version, rules_digest=cleaner.rules_digest,
+                         owner=cleaner.owner_username)
+            same_scope = all(previous.get(key) == value for key, value in scope.items())
+            policy_id = previous['policy_id'] if same_scope else uuid.uuid4().hex
+            if renew_existing:
+                if not same_scope or expires_at is None:
+                    raise ValueError('renewal requires unchanged scope and explicit expiry')
+                for grant in rights['grants'].values():
+                    if (grant.get('daily_origin', {}).get('policy_id') == policy_id
+                            and grant.get('revoked') is False):
+                        grant['expires_at'] = expires_at
+            rights['daily_onboarding'] = dict(**scope, enabled=expires_at is not None,
+                                              expires_at=expires_at, actor=actor, policy_id=policy_id)
+            rights.update(revision=expected_revision + 1, actor=actor, updated_at=now)
+            _atomic(self.path, rights)
+            return rights
+
+    def daily_catalog_item(self, account_key, nm_id):
+        snapshot = self._read(self.snapshot_path)
+        unsigned = {k: v for k, v in snapshot.items() if k != "sha256"}
+        age = self.clock() - float(snapshot['published_at'])
+        if (snapshot.get('version') != 1 or snapshot.get('sha256') != digest(unsigned)
+                or snapshot.get('account') != account_key or not 0 <= age <= SNAPSHOT_MAX_AGE):
+            raise CleanerError('catalog_stale', 'Нужен свежий справочник SKU', 409)
+        matches = [r for r in snapshot['items'] if int(r['nm_id']) == nm_id]
+        if (len(matches) != 1 or matches[0]['archived'] is not False
+                or not isinstance(matches[0].get('item_id'), str) or not matches[0]['item_id']):
+            raise CleanerError('catalog_unavailable', 'Нет однозначной активной карточки SKU', 409)
+        if matches[0].get('product_type') not in DAILY_PRODUCT_TYPES:
+            raise CleanerError('catalog_group_unknown', 'Не определена группа стекла в справочнике', 409)
+        return dict(item_id=matches[0]['item_id'], product_type=matches[0]['product_type'])
+
+    def daily_policy(self, rights, cleaner, generation):
+        policy = rights.get('daily_onboarding') or {}
+        now = self.clock()
+        if (rights.get('version') != 1 or rights.get('account') != cleaner.key
+                or rights.get('generation') != generation or policy.get('enabled') is not True
+                or not policy.get('policy_id') or policy.get('owner') != cleaner.owner_username
+                or cleaner.owner_username.casefold() in rights.get('revoked_actors', [])
+                or policy.get('rules_version') != cleaner.rules_version
+                or policy.get('rules_digest') != cleaner.rules_digest
+                or not now < policy['expires_at'] <= now + MAX_PERMISSION_LIFETIME):
+            raise CleanerError('daily_policy_inactive', 'Нет действующего разрешения на автоподключение', 409)
+        return policy
+
+    def grant_daily_pair(self, cleaner, generation, target, *, expected, sku, fingerprint, batch_id, recheck):
+        # Never issue a second grant, overwrite a denial or extend an existing term.
+        with self._lock():
+            rights = self._read(self.path)
+            policy = self.daily_policy(rights, cleaner, generation)
+            if (rights['revision'] != expected['revision'] or policy != expected['daily_onboarding']
+                    or target.key in rights['grants'] or target.key in rights.get('daily_excluded', [])
+                    or self.daily_catalog_item(cleaner.key, target.nm_id) != sku):
+                raise CleanerError('authority_revision_conflict', 'Изменились условия допуска', 409)
+            with self.store.read() as conn:
+                settings = cleaner._settings(conn)
+                profile = cleaner._profile(conn, target.nm_id)
+                if (settings['generation'] != generation or settings['rules_version'] != cleaner.rules_version
+                        or not profile or profile.semantic_fingerprint != fingerprint
+                        or DAILY_PRODUCT_TYPES[sku['product_type']] != (profile.kind, profile.frame)
+                        or conn.execute('SELECT 1 FROM cleaner_target_holds WHERE account=? AND target=?',
+                                        (cleaner.key, target.key)).fetchone()):
+                    raise CleanerError('daily_profile_changed', 'Допуск товара изменился', 409)
+            # Last check under the external permission lock, after all WB reads.
+            recheck()
+            rights['grants'][target.key] = dict(
+                revoked=False, expires_at=policy['expires_at'], rules_version=policy['rules_version'],
+                daily_origin=dict(batch_id=batch_id, policy_id=policy['policy_id'],
+                                  item_id=sku['item_id'], product_type=sku['product_type'], fingerprint=fingerprint),
+            )
+            rights.update(revision=rights['revision'] + 1, actor='daily-onboarding', updated_at=self.clock())
+            _atomic(self.path, rights)
+            return rights
 
     def revoke(self, target, *, actor, expected_revision):
         with self._lock():
@@ -234,7 +337,7 @@ class CleanerAuthority:
             return value
 
     @contextmanager
-    def permit(self, admission, target, *, actor=None):
+    def permit(self, admission, target, *, actor=None, daily=False):
         with self._lock():
             # Distinguish an unprovisioned owner from individual revocations.
             # CleanerError is a ValueError, so keep this outside the broad guard.
@@ -284,6 +387,27 @@ class CleanerAuthority:
                     or grant["rules_version"] != settings["rules_version"]
                 ):
                     raise ValueError("current dispatch right unavailable")
+                if 'daily_origin' in grant:
+                    origin = grant['daily_origin']
+                    policy = rights['daily_onboarding']
+                    if (not daily or actor is not None or policy.get('enabled') is not True
+                            or origin['policy_id'] != policy['policy_id']
+                            or not now < policy['expires_at'] <= now + MAX_PERMISSION_LIFETIME
+                            or policy['rules_version'] != settings['rules_version']
+                            or policy['rules_digest'] != _current_rules_digest()
+                            or policy['owner'].casefold() in rights.get('revoked_actors', [])
+                            or matching[0]['item_id'] != origin['item_id']
+                            or origin['product_type'] not in DAILY_PRODUCT_TYPES
+                            or matching[0].get('product_type') != origin['product_type']):
+                        raise ValueError("daily authorization changed")
+                    with self.store.read() as conn:
+                        current = conn.execute(
+                            "SELECT p.fingerprint FROM cleaner_profiles p JOIN cleaner_profile_heads h "
+                            "ON p.account=h.account AND p.nm_id=h.nm_id AND p.version=h.active_version "
+                            "WHERE p.account=? AND p.nm_id=?", (admission['account'], int(target.split(':')[1]))
+                        ).fetchone()
+                    if not current or current[0] != origin['fingerprint']:
+                        raise ValueError("daily profile changed")
                 if actor:
                     if actor.casefold() in rights.get("revoked_actors", []):
                         raise ValueError("actor revoked")

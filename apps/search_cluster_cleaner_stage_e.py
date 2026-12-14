@@ -438,7 +438,7 @@ def _bootstrap_apply(service:KeywordCleaner, package:dict, generation:str, opera
     receipt['phase']='applied';_bootstrap_journal(admission_dir,receipt)
     return dict(operation_id=operation_id,disposition='submitted')
 
-def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admission_dir:Path) -> dict:
+def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admission_dir:Path, admission_guard=None) -> dict:
     if not isinstance(envelope,Mapping) or set(envelope)-{'action','operation_id','request','expected_prestate','expected_candidate','expected_runtime_sha','actor'}:_fail('envelope_invalid')
     action=str(envelope.get('action') or '');operation_id=str(envelope.get('operation_id') or '')
     request=envelope.get('request')
@@ -473,6 +473,7 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
         package=_package(package_path,account,generation)
         return onboard(action=action,operation_id=operation_id,request=request,cleaner=service,
                        directory=admission_dir.resolve(),package=package,package_path=package_path,generation=generation,
+                       admission_guard=admission_guard,
                        runtime_sha=expected_sha,expected_prestate=str(envelope.get('expected_prestate') or ''),
                        expected_candidate=str(envelope.get('expected_candidate') or ''),actor=envelope.get('actor',''))
     if mode in {'bootstrap','bootstrap_recover'}:
@@ -515,6 +516,16 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
         ready=bool(event and settings and not settings['enabled'] and settings['baseline_ready'] and settings['restore_hold'] and not settings['transport_enabled'] and baseline==len(package['rows']) and all(profiles) and config==expected_config and held and event.get('foreign_schema_sha256')==_schema_state(service)['foreign_schema_sha256'])
         if mode=='bootstrap_recover' and _bootstrap_journal(admission_dir.resolve()).get('recovery_operation_id')!=operation_id:ready=False
         return dict(operation_id=operation_id,state='applied' if ready else 'not_submitted')
+    def target_source():
+        source = CleanerWbSource.from_env(account)
+        if service.store.separated:
+            from packages.application.search_cluster_cleaner_authority import CleanerAuthority
+            auth = CleanerAuthority(admission_dir.resolve(), service.store)
+            if auth.path.exists():
+                grants = auth._read(auth.path)['grants']
+                source.daily_auto_targets = {key for key, grant in grants.items() if 'daily_origin' in grant}
+        return source
+
     if mode=='manual_prepare':
         if not isinstance(request.get('scan_run_id'),str):_fail('request_invalid')
         targets=_targets(request)
@@ -536,7 +547,7 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
         package=_package(package_path,account,generation)
         # Preparation has no Worker.preview; verify exact live CPM membership
         # before the new SKU-based admission can create its write run.
-        CleanerWbSource.from_env(account).refresh_target(target)
+        target_source().refresh_target(target)
         from packages.application.search_cluster_cleaner_onboarding import load_context
         context=load_context(package,admission_dir.resolve(),package_path=package_path,cleaner=service,generation=generation)
         admitted=_admitted_targets(package,targets,admission_dir.resolve(),context=context)
@@ -562,7 +573,7 @@ def execute(envelope:Mapping[str,Any], *, runtime_dir:Path, env_file:Path, admis
     def fresh_context():
         return load_context(package,admission_dir.resolve(),package_path=package_path,cleaner=service,generation=generation)
     admitted=_admitted_targets(package,targets,admission_dir.resolve(),context=context) if package else None
-    source=CleanerWbSource.from_env(account)
+    source=target_source() if package else CleanerWbSource.from_env(account)
     worker=ManualCleanerWorker(service,source,AdmissionGuard(admission_dir.resolve(),service.store),generation=generation,
                                card_verifier=lambda target:_verify_fresh_card(package,target,admission_dir.resolve(),service,context=fresh_context())) if package else None
     if package:

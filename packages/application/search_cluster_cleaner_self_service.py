@@ -39,8 +39,16 @@ class LocalStageEAdapter:
     def preview(self,request:dict,operation_id:str) -> dict:
         return self._call('preview',request,operation_id)
 
-    def apply(self,request:dict,operation_id:str,preview:dict) -> dict:
+    def apply(self,request:dict,operation_id:str,preview:dict,*,admission_guard=None) -> dict:
         try:
+            if admission_guard is not None:
+                if request['mode'] != 'admit_profiles':
+                    raise ValueError('guard only for local SKU admission')
+                return stage_e.execute(dict(action='apply',request=request,operation_id=operation_id,
+                    expected_runtime_sha=self.runtime_sha, actor='daily-onboarding',
+                    expected_prestate=preview['prestate_sha256'],expected_candidate=preview['candidate_sha256']),
+                    runtime_dir=self.runtime_dir,env_file=self.env_file,admission_dir=self.admission_dir,
+                    admission_guard=admission_guard)
             return self._call('apply',request,operation_id,expected_prestate=preview['prestate_sha256'],expected_candidate=preview['candidate_sha256'])
         except Exception as exc:
             # An exception after entering Stage E cannot prove that a submit
@@ -194,9 +202,14 @@ class ManualCleanerCoordinator:
             with self.cleaner.store.read() as conn:
                 actor=None if is_daily_job(conn,self.cleaner.key,job) else self.owner.username
             try:
-                with CleanerAuthority(directory,self.cleaner.store).permit(guard._load(),f"{target['advert_id']}:{target['nm_id']}",actor=actor):
+                with CleanerAuthority(directory,self.cleaner.store).permit(
+                        guard._load(),f"{target['advert_id']}:{target['nm_id']}",actor=actor,daily=actor is None):
                     pass
             except CleanerError as exc:
+                if actor is None and exc.code == 'dispatch_authority_revoked':
+                    from packages.application.search_cluster_cleaner_daily_auto import skip_unsubmitted_daily
+                    if skip_unsubmitted_daily(self, job):
+                        return
                 if job.get('authority_wait_reason')!=exc.code:
                     self._save(job_id,state='waiting',authority_wait_reason=exc.code,error_code=exc.code,error=str(exc))
                 return

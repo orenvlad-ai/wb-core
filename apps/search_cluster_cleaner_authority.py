@@ -34,6 +34,13 @@ def main():
     q.add_argument("--transition-id", required=True)
     q.add_argument("--quiesce-request-id", required=True)
     q.add_argument("--evidence", required=True)
+    q = sub.add_parser("daily-onboarding")
+    q.add_argument("--actor", required=True)
+    q.add_argument("--expected-revision", type=int, required=True)
+    q.add_argument("--renew-existing", action="store_true", help="Explicitly reset expiry of unrevoked auto grants")
+    choice = q.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--expires-at", help="ISO 8601 with explicit UTC offset")
+    choice.add_argument("--disable", action="store_true")
     for name in ("replace", "revoke", "restore-actor"):
         q = sub.add_parser(name)
         q.add_argument("--actor", required=True)
@@ -86,6 +93,14 @@ def main():
             raise ValueError("explicit time zone required")
         result = authority.preview_daily_grants(cleaner, generation=web.generation,
                                                 batch_id=args.batch_id, expires_at=expiry.timestamp())
+    elif args.action == "daily-onboarding":
+        expiry = None if args.disable else datetime.fromisoformat(args.expires_at)
+        if expiry is not None and expiry.utcoffset() is None:
+            raise ValueError("explicit time zone required")
+        result = authority.configure_daily(cleaner, web.generation, actor=args.actor,
+                                           expected_revision=args.expected_revision,
+                                           expires_at=expiry.timestamp() if expiry is not None else None,
+                                           renew_existing=args.renew_existing)
     elif args.action == "publish-catalog":
         result = authority.publish_catalog(cleaner.account)
     elif args.action == "replace":

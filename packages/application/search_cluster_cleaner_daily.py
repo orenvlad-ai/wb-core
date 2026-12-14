@@ -130,7 +130,7 @@ def occurrence_id(cleaner, sid: str, local_date: str) -> str:
 
 class DailyCleanerScheduler:
     def __init__(self, cleaner, *, generation: str, source_factory=None, fixture_admission=None, now=None,
-                 bootstrap_owner_username: str='', deployment_check=None):
+                 bootstrap_owner_username: str='', deployment_check=None, onboarding=None):
         self.cleaner=cleaner
         self.generation=generation
         self.source_factory=source_factory
@@ -138,6 +138,7 @@ class DailyCleanerScheduler:
         self.now=now or (lambda: datetime.now(timezone.utc))
         self.bootstrap_owner_username=bootstrap_owner_username.strip().casefold()
         self.deployment_check=deployment_check
+        self.onboarding=onboarding
 
     @staticmethod
     def _binding(row) -> dict:
@@ -511,11 +512,14 @@ class DailyCleanerScheduler:
             raise CleanerError('campaign_catalog_incomplete','Каталог WB вернул неполные данные',409)
         active=[t for t in targets if t.payment_type=='cpm' and t.status==9]
         rows=eligibility_rows(cleaner,self.generation,active,fixture_admission=self.fixture_admission)
+        extra={}
+        if self.onboarding is not None and cleaner.store.separated:
+            rows,extra=self.onboarding.select(self,item,source,active,rows)
         selected=[r for r in rows if r['eligible'] and r['status']=='active']
         discovered=len({t.advert_id for t in active})
         if not selected:
             self._finish(item,'no_targets','Нет допущенных активных CPM-пар',discovered=discovered,
-                         details=dict(discovered_pairs=len(active),eligible_pairs=0))
+                         details=dict(discovered_pairs=len(active),eligible_pairs=0,**extra))
             return dict(batch_id=item['batch_id'],state='no_targets')
         if not self._deployment_ready():raise CleanerError('deployment_blocked','Выпуск сервиса не завершён',503)
         with cleaner.store.read() as c:
@@ -528,14 +532,13 @@ class DailyCleanerScheduler:
         if not ready or not self._ready():
             self._finish(item,'skipped',reason or 'Расписание больше не допущено')
             return dict(batch_id=item['batch_id'],state='skipped')
-        result=cleaner.start_manual_batch(payload,actor,snapshot=rows,
+        details=dict(discovered_pairs=len(active),eligible_pairs=len(selected),**extra,
+                     ineligible_campaign_ids=sorted({row['advert_id'] for row in rows if not row['eligible']}),
+                     selected_campaigns=len({r['advert_id'] for r in selected}))
+        return cleaner.start_manual_batch(payload,actor,snapshot=rows,
                                           daily_occurrence=(item['schedule_id'],item['local_date']),
-                                          daily_deployment_check=self.deployment_check)
-        self._finish(item,'batch_queued',discovered=discovered,
-                     details=dict(discovered_pairs=len(active),eligible_pairs=len(selected),
-                                  ineligible_campaign_ids=sorted({row['advert_id'] for row in rows if not row['eligible']}),
-                                  selected_campaigns=len({r['advert_id'] for r in selected})))
-        return result
+                                          daily_deployment_check=self.deployment_check,
+                                          daily_report=dict(discovered=discovered,details=details))
 
     def reconcile_finished(self) -> dict | None:
         """Persist one compact terminal receipt; expensive batch detail is read once."""
@@ -561,7 +564,15 @@ class DailyCleanerScheduler:
                       failed_count=batch['failed_count'],skipped_count=batch['skipped_count'],
                       error=batch.get('error'),error_code=batch.get('error_code'))
         detail.update(result_summary(cleaner,batch,{**detail,'discovered_count':pending['discovered_count']}))
-        incomplete=detail.get('discovered_pairs',0)>detail.get('eligible_pairs',0)
+        if 'onboarding' in detail:
+            auto=detail['onboarding']
+            for r in items:
+                if r.get('error_code') == 'daily_permission_lost':
+                    auto['issues'][f"{r['advert_id']}:{r['nm_id']}"] = 'daily_permission_lost'
+            auto['review'] = len(auto['issues']) - auto['waiting']
+            auto['awaiting_minus']=[f"{r['advert_id']}:{r['nm_id']}" for r in items
+                                    if r.get('blocked_write_reason')=='minus_pair_omitted']
+        incomplete=detail.get('discovered_pairs',0)>detail.get('eligible_pairs',0)+detail.get('onboarding',{}).get('waiting',0)
         final='partial' if incomplete and batch['state']=='complete' else batch['state']
         reason='; '.join(part for part in (batch.get('error') or '',
             'Часть активных CPM-пар не допущена к проверке' if incomplete else '') if part)
@@ -616,7 +627,8 @@ def result_summary(cleaner, batch: dict, occurrence: dict | None=None) -> dict:
         unknown+=bool(ex is None or ret is None or item.get('can_recheck') or item.get('review_required')
                       or item.get('write_run_id') and item.get('delivery_state') not in {'confirmed','not_sent'})
     occurrence=occurrence or {}
-    unknown+=max(0,occurrence.get('discovered_pairs',0)-occurrence.get('eligible_pairs',0))
+    unknown+=max(0,occurrence.get('discovered_pairs',0)-occurrence.get('eligible_pairs',0)
+                 -occurrence.get('onboarding',{}).get('waiting',0))
     completed={item['advert_id'] for item in items if item.get('state') in {'complete','no_change'}}
     incomplete={item['advert_id'] for item in items if item.get('state') not in {'complete','no_change'}
                 or item.get('can_recheck') or item.get('review_required') or item.get('checked_total') is None
