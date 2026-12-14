@@ -839,12 +839,15 @@ def capture_pending_completion(runtime, *, finance_block=None):
             if queue and queue[0] == 'complete': sources.append(_completion_source(conn,row[0]))
     planned_finance=None
     finance_context={}
+    pending_skus=[]
     if sources:
         from datetime import date
         if finance_block is None: raise ValueError('overhead_completion_finance_owner_required')
         finance_block._pin_active_cost()
         finance_plan=finance_block.plan_stale_cost_weeks(date_from=date.fromisoformat(finance_block.shared_cost_snapshot.effective_date))
         planned_finance=finance_plan['fingerprint']
+        if finance_plan['stale_week_count']==0:
+            pending_skus=finance_plan.get('operator_nomenclature_sources',[])
         finance_context={key:finance_plan.get(key) for key in ('date_from','date_to','target_before_digest','target_before_image_digest','non_target_digest')}
         finance_context['source_dependency_digest']=(finance_plan.get('source_dependency') or {}).get('digest')
         finance_context['fingerprint']=planned_finance
@@ -852,7 +855,7 @@ def capture_pending_completion(runtime, *, finance_block=None):
         finance_context['cost_snapshot_effective_date']=finance_block.shared_cost_snapshot.effective_date
     if registry.load() != authority: raise ValueError('overhead_completion_storage_changed')
     return dict(authority=authority,sources=sources,finance_plan_fingerprint=planned_finance,
-                finance_plan_context=finance_context)
+                finance_plan_context=finance_context,finance_pending_skus=pending_skus)
 
 
 def _completion_split_tokens(observer, identity):
@@ -956,6 +959,39 @@ def _complete_cohort(runtime, captured, *, finance_block, finance_receipt, econo
         error=CompletionProofError('overhead_completion_unproven',business_write_started=state['business_write_started'])
         error.processed_count=state['completed_count']
         raise error from exc
+
+
+def _unchanged_finance_mismatch(conn, pending, receipt, observed):
+    """Only the exact SKU acknowledgements made by this plan may disappear."""
+    from packages.application.operator_nomenclature import unchanged_finance_acks_match
+    from packages.application.wb_finance_weekly import stale_cost_plan_fingerprint
+
+    if (receipt.get('weeks')!=[] or type(receipt.get('recalculated_week_count')) is not int
+            or receipt['recalculated_week_count']!=0):
+        return 'recalculated_weeks'
+    if (receipt.get('operator_nomenclature_acks',[])!=[s['operation_id'] for s in pending]
+            or 'operator_nomenclature_sources' in observed):
+        return 'nomenclature_ack'
+    if not pending:
+        return None if receipt['fingerprint']==observed['fingerprint'] else 'zero_stale_plan'
+
+    # Reconstruct the entire signed input from the live, zero-stale plan.
+    # Never drop pending work from either side of the comparison.
+    original=dict(observed)
+    after=original.pop('fingerprint')
+    if stale_cost_plan_fingerprint(original)!=after:
+        return 'zero_stale_plan'
+    original['operator_nomenclature_sources']=pending
+    original['fingerprint']=stale_cost_plan_fingerprint(original)
+    if (original['fingerprint']!=receipt['fingerprint']
+            or type(receipt.get('checked_week_count')) is not int
+            or receipt['checked_week_count']!=observed['checked_week_count']
+            or receipt.get('non_target_digest_before')!=observed['non_target_digest']
+            or receipt.get('non_target_digest_after')!=observed['non_target_digest']):
+        return 'zero_stale_plan'
+    if not unchanged_finance_acks_match(conn,original):
+        return 'nomenclature_ack'
+    return None
 
 
 def _complete_cohort_proof(runtime, captured, *, finance_block, finance_receipt, economics_receipt, now=None, deadline=None, write_state):
@@ -1064,8 +1100,16 @@ def _complete_cohort_proof(runtime, captured, *, finance_block, finance_receipt,
         image=dict(source=finance_block._finance_source_dependency_fingerprint(reads,target_keys=keys,force_reload=True),
             target_digest=finance_block._json_digest(finance_block._finance_target_images(reads,keys)))
         if finance_receipt['status']=='already_current':
-            if finance_receipt.get('fingerprint')!=plan['fingerprint'] or finance_receipt.get('weeks')!=[]:
-                raise ValueError('overhead_completion_finance_foreign')
+            failed=_unchanged_finance_mismatch(detached,captured['finance_pending_skus'],finance_receipt,plan)
+            if failed:
+                error=CompletionProofError('overhead_completion_finance_unproven')
+                error.before_vector_digest=captured['finance_plan_fingerprint']
+                error.after_vector_digest=plan['fingerprint']
+                error.finance_handoff=dict(failed_condition=failed,captured=captured['finance_plan_context'],
+                    applied={'fingerprint':finance_receipt['fingerprint'],'status':finance_receipt['status']},
+                    observed_after={'fingerprint':plan['fingerprint'],'non_target_digest':plan['non_target_digest'],
+                                    'source_dependency_digest':plan['source_dependency']['digest']})
+                raise error
         else:
             targets={(finance_block.seller_id,str(w['week_start']),str(w['week_end'])) for w in finance_receipt.get('weeks',[])}
             actual=finance_block._finance_source_dependency_fingerprint(detached,target_keys=targets,force_reload=True)

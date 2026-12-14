@@ -106,7 +106,8 @@ def _safe_finance_handoff(value):
         for key in ('applied_source_dependency_digest', 'post_source_dependency_digest')}
     failed = value.get('failed_condition')
     result['failed_condition'] = failed if isinstance(failed, str) and failed in {
-        'fingerprint', 'status', 'non_target', 'stale_weeks', 'source_advanced'} else 'unknown'
+        'fingerprint', 'status', 'non_target', 'stale_weeks', 'source_advanced',
+        'recalculated_weeks', 'zero_stale_plan', 'nomenclature_ack'} else 'unknown'
     for section in ('captured', 'applied', 'observed_after'):
         data = value.get(section)
         result[section] = {key: safe(key, data[key]) for key in sorted(fields) if key in data} if isinstance(data, dict) else {}

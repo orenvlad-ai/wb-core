@@ -204,13 +204,41 @@ def valid_finance_proof(proof):
                 not proof.get('target_image_digest') or proof.get('post_source_dependency',{}).get('digest')!=proof['source_dependency']['digest'])))
 
 
+def unchanged_finance_proof(plan):
+    """The native receipt for a cost check with no weeks to rewrite."""
+    return {'status':'already_current','outcome':'derived_no_change',
+            'consumer':'wb_finance_stale_cost_recalculation_v1',
+            'fingerprint':plan['fingerprint'],'checked_week_count':plan['checked_week_count'],
+            'source_dependency':plan['source_dependency'],
+            'catalog_price_policy':'supplier_reference_not_historical_cost',
+            'non_target_preserved':True,'post_verify_stale_week_count':0}
+
+
+def _finance_source_row(conn, captured):
+    row=conn.execute(f'SELECT * FROM {TABLE} WHERE operation_id=?',(captured['operation_id'],)).fetchone()
+    if not row or row['source_digest']!=captured['source_digest'] or _actual_source(conn,_source(row))!=captured['sources']:
+        return None
+    return row
+
+
+def unchanged_finance_acks_match(conn, plan):
+    """Recheck each durable receipt and its exact live revision on the proof reader."""
+    proof=unchanged_finance_proof(plan)
+    for captured in plan['operator_nomenclature_sources']:
+        row=_finance_source_row(conn,captured)
+        expected={**proof,**captured,'exact_revision_acked':True}
+        if not row or row['cost_required']!=1 or digest(json.loads(row['cost_receipt_json']))!=digest(expected):
+            return False
+    return True
+
+
 def acknowledge_finance(conn, *, selected, proof):
     """Only native plan/apply invokes this within its exact writer transaction."""
     if not valid_finance_proof(proof):
         raise ValueError('operator_nomenclature_finance_proof_incomplete')
     for captured in selected:
-        row=conn.execute(f'SELECT * FROM {TABLE} WHERE operation_id=?',(captured['operation_id'],)).fetchone()
-        if not row or row['source_digest']!=captured['source_digest'] or _actual_source(conn,_source(row))!=captured['sources']:
+        row=_finance_source_row(conn,captured)
+        if not row:
             raise ValueError('operator_nomenclature_finance_source_changed')
         receipt={**proof,**captured,'exact_revision_acked':True}
         previous=json.loads(row['cost_receipt_json'])
