@@ -221,6 +221,7 @@ def serve():
             set_value(row,'metric_label',label)
             totals.insert(totals.index(mean),row)
         totals.append(weighted)
+        set_value(mean, 'date:2026-04-19', 11.777778)
         sku_rows = [r for r in table['rows'] if r['row_kind']=='sku']
         first_sku = sku_rows[0]['row_id'].split('|')[0]
         sku_metrics = [r for r in sku_rows if r['row_id'].split('|')[0] == first_sku]
@@ -326,8 +327,11 @@ def check_browser_complete_groups(base, expected, transport):
         toggles.first.click()
         assert positions.count() == 4 and positions.first.inner_text() == 'Средневзвешенная позиция в поиске'
         assert 'заказы карточки' in positions.first.get_attribute('title')
-        assert '12,17' in page.locator('[data-table-body] td[data-metric-key="weighted_search_position"][data-col-id^="date:"]').first.inner_text()
         for scope in ['TOTAL', 'GROUP:clean', 'GROUP:matte', 'GROUP:no_frame_clean']:
+            for metric, day, value in [('avg_position_avg', '19', '11,78'), ('avg_position_avg', '20', '13,00'),
+                                       ('weighted_search_position', '20', '12,17')]:
+                cell = page.locator(f'[data-table-body] tr[data-row-scope-key="{scope}"] td[data-metric-key="{metric}"][data-col-id="date:2026-04-{day}"]')
+                assert cell.inner_text().endswith(value), (scope, metric, day, cell.inner_text())
             keys = page.locator(f'[data-table-body] tr[data-row-scope-key="{scope}"] td[data-col-id="metric_label"]').evaluate_all('a=>a.map(t=>t.dataset.metricKey)')
             start = keys.index('avg_ctr_current')
             assert keys[start:start+4] == ['avg_ctr_current','total_orders_current','avg_position_avg','weighted_search_position']
