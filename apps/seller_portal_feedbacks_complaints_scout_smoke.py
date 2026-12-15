@@ -118,11 +118,32 @@ def _assert_complaint_table_dom() -> None:
             }, 250); }""")
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 1500) == "ready"
             assert len(scout.extract_visible_complaint_rows(page, max_rows=20)) == 1
+            _assert_distinct_complaint_rows(page)
             page.locator("tbody").evaluate("el => el.replaceChildren()")
             page.locator("main").evaluate("el => el.insertAdjacentHTML('beforeend','<div role=status>Нет жалоб</div>')")
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 500) == "ready"
         finally:
             browser.close()
+
+
+def _assert_distinct_complaint_rows(page) -> None:
+    row = page.locator("tbody tr")
+    row.evaluate("""el => {
+        el.dataset.feedbackId = 'one-feedback-id';
+        el.dataset.complaintId = 'complaint-A';
+        const other = el.cloneNode(true);
+        other.dataset.complaintId = 'complaint-B';
+        el.after(other);
+    }""")
+    for expected in (["complaint-A", "complaint-B"], ["complaint-B", "complaint-A"]):
+        rows, _ = scout.collect_complaint_rows_with_scroll(page, max_rows=2)
+        assert [r["data_attributes"]["data-complaint-id"] for r in rows] == expected
+        page.locator("tbody").evaluate("el => el.prepend(el.lastElementChild)")
+    page.locator("tbody tr").last.evaluate("el => el.remove()")
+    with patch.object(scout, "_wait_settle"):
+        rows, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=2)
+    assert len(rows) == 1 and rows[0]["data_attributes"]["data-complaint-id"] == "complaint-A"
+    assert stats["scroll_attempts"] > 1
 
 
 def _assert_feedback_parser() -> None:

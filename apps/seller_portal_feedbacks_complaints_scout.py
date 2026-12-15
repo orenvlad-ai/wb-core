@@ -1119,6 +1119,15 @@ def _complaint_row_has_sync_evidence(row: Mapping[str, Any]) -> bool:
 
 def _complaint_row_identity(row: Mapping[str, Any]) -> str:
     hidden_ids = row.get("hidden_ids") if isinstance(row.get("hidden_ids"), Mapping) else {}
+    attrs = row.get("data_attributes") or {}
+    if attrs.get("data-complaint-id"):
+        # Different complaints can concern the same feedback and have identical text.
+        # Keep conflicting observations for the strict status/readback checks.
+        return "complaint:" + json.dumps([
+            attrs["data-complaint-id"], hidden_ids.get("feedback_id") or row.get("feedback_id"),
+            attrs.get("data-supplier-id"), attrs.get("data-seller-id"),
+            row.get("decision_label"), row.get("displayed_status"),
+        ])
     feedback_id = str(hidden_ids.get("feedback_id") or row.get("feedback_id") or "").strip()
     if feedback_id:
         return f"feedback_id:{feedback_id}"
@@ -2960,8 +2969,12 @@ _DOM_CANDIDATE_SCRIPT = r"""
     if (kind === 'feedback' && !feedbackLike) continue;
     if (kind === 'complaint' && !complaintLike) continue;
     const hash = norm.slice(0, 260);
-    if (seen.has(hash)) continue;
-    seen.add(hash);
+    const key = kind === 'complaint' && attrs['data-complaint-id']
+      ? JSON.stringify([attrs['data-complaint-id'], attrs['data-feedback-id'], attrs['data-review-id'],
+                        attrs['data-supplier-id'], attrs['data-seller-id'], norm])
+      : hash;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const scoutId = `${kind}-${rows.length}`;
     el.setAttribute('data-wb-core-scout-id', scoutId);
     rows.push({
