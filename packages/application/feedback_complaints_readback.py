@@ -1,20 +1,37 @@
-"""Identity-only evidence for recovery of an already accepted complaint send."""
+"""Explicit identity evidence shared by complaint status sync and recovery."""
 
 from collections.abc import Mapping
 
 
-def feedback_ids(row):
-    hidden = row.get("hidden_ids") if isinstance(row.get("hidden_ids"), Mapping) else {}
+FEEDBACK_ATTRIBUTES = ("data-feedback-id", "data-review-id", "feedback-id", "review-id")
+SELLER_ATTRIBUTES = ("data-supplier-id", "data-seller-id", "supplier-id", "seller-id")
+COMPLAINT_ATTRIBUTES = ("data-complaint-id", "complaint-id")
+IDENTITY_ATTRIBUTES = FEEDBACK_ATTRIBUTES + SELLER_ATTRIBUTES + COMPLAINT_ATTRIBUTES
+SELLER_KEYS = (
+    "current_supplier_id", "current_supplier_external_id", "analytics_supplier_id",
+    "seller_id", "supplier_id",
+)
+
+
+def _row_ids(row, keys):
+    sources = (row, row.get("hidden_ids"), row.get("data_attributes"), *(row.get("identity_cells") or ()))
     return {
-        str(value).strip()
-        for value in (
-            hidden.get("feedback_id"),
-            row.get("feedback_id"),
-            row.get("seller_portal_feedback_id"),
-            row.get("review_id"),
-        )
-        if value is not None and str(value).strip()
+        str(source[key]).strip()
+        for source in sources if isinstance(source, Mapping)
+        for key in keys if source.get(key) is not None and str(source[key]).strip()
     }
+
+
+def feedback_ids(row):
+    return _row_ids(row, ("feedback_id", "seller_portal_feedback_id", "review_id") + FEEDBACK_ATTRIBUTES)
+
+
+def complaint_ids(row):
+    return _row_ids(row, ("complaint_id",) + COMPLAINT_ATTRIBUTES)
+
+
+def complaint_seller_ids(row):
+    return _row_ids(row, SELLER_KEYS + SELLER_ATTRIBUTES)
 
 
 def overflow_feedback_ids(tabs):
@@ -26,16 +43,43 @@ def overflow_feedback_ids(tabs):
 
 
 def seller_ids(value):
-    return {
-        str(value.get(key) or "").strip()
-        for key in (
-            "current_supplier_id",
-            "current_supplier_external_id",
-            "analytics_supplier_id",
-            "seller_id",
-            "supplier_id",
-        )
-    } - {""}
+    return {str(value.get(key) or "").strip() for key in SELLER_KEYS} - {""}
+
+
+def verified_statuses(tabs, seller_id):
+    """Resolve the same evidence for the journal and an outstanding send."""
+    if not seller_id:
+        return {}
+    excluded = overflow_feedback_ids(tabs)
+    matches = {}
+    for tab in ("pending", "answered"):
+        for row in (tabs.get(tab) or {}).get("rows") or []:
+            ids = feedback_ids(row)
+            if len(ids) != 1:
+                # A conflict also rules out a clean-looking row for either ID.
+                excluded.update(ids)
+                continue
+            identity = next(iter(ids))
+            sellers = complaint_seller_ids(row)
+            if (
+                identity in matches
+                or row.get("identity_incomplete")
+                or len(complaint_ids(row)) > 1
+                or (sellers and sellers != {seller_id})
+            ):
+                excluded.add(identity)
+                continue
+            status = "waiting_response" if tab == "pending" else answered_status(row)
+            if not status:
+                excluded.add(identity)
+                continue
+            matches[identity] = (row, status)
+    return {key: value for key, value in matches.items() if key not in excluded}
+
+
+def answered_status(row):
+    decision = str(row.get("decision_label") or "").strip()
+    return {"approved": "satisfied", "rejected": "rejected"}.get(decision, "")
 
 
 def exact_fresh_confirmation(report, *, feedback_id, seller_id, request_id):
@@ -56,44 +100,21 @@ def exact_fresh_confirmation(report, *, feedback_id, seller_id, request_id):
     ) != {seller_id}:
         raise ComplaintDeferred(fail)
     my = report.get("my_complaints") or {}
-    if not my.get("success") or my.get("blocker") or feedback_id in overflow_feedback_ids(my):
+    if not my.get("success") or my.get("blocker"):
         raise ComplaintDeferred(fail)
-    matches = []
-    for tab in ("pending", "answered"):
-        for row in (my.get(tab) or {}).get("rows") or []:
-            ids = feedback_ids(row)
-            if feedback_id not in ids:
-                continue
-            if ids != {feedback_id}:
-                raise ComplaintDeferred(fail)
-            observed_sellers = seller_ids(row) | seller_ids(row.get("hidden_ids") or {})
-            if observed_sellers and observed_sellers != {seller_id}:
-                raise ComplaintDeferred(fail)
-            from apps.seller_portal_feedbacks_complaints_status_sync import (
-                _status_from_answered_row,
-            )
-
-            status = (
-                "waiting_response"
-                if tab == "pending"
-                else _status_from_answered_row(row)
-            )
-            matches.append(
-                {
-                    "feedback_id": feedback_id,
-                    "seller_id": seller_id,
-                    "status": status,
-                    "request_id": request_id,
-                    "observed_at": report["finished_at"],
-                    "identity": "explicit_feedback_id",
-                    "row": dict(row),
-                }
-            )
-    # Neither composite matching, an old journal status, nor duplicate rows
-    # provide a unique proof for this particular external send.
-    if len(matches) != 1:
+    match = verified_statuses(my, seller_id).get(feedback_id)
+    if not match:
         raise ComplaintDeferred(fail)
-    return matches[0]
+    row, status = match
+    return {
+        "feedback_id": feedback_id,
+        "seller_id": seller_id,
+        "status": status,
+        "request_id": request_id,
+        "observed_at": report["finished_at"],
+        "identity": "explicit_feedback_id",
+        "row": dict(row),
+    }
 
 
 def browser_wait_reason(report):

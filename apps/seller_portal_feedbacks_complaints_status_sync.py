@@ -39,6 +39,12 @@ from apps.seller_portal_automation_guard import (  # noqa: E402
     seller_portal_storage_state_path,
     validate_storage_state_path_for_runtime,
 )
+from packages.application.feedback_complaints_readback import (  # noqa: E402
+    answered_status,
+    feedback_ids,
+    seller_ids,
+    verified_statuses,
+)
 from packages.application.sheet_vitrina_v1_feedbacks_complaints import (  # noqa: E402
     COMPLAINT_STATUS_LABELS,
     CONTRACT_NAME,
@@ -106,8 +112,7 @@ def run_status_sync_for_runtime(
 ) -> dict[str, Any]:
     run_id = str(run_id or "").strip() or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     from packages.application.feedback_complaints_dispatch import isolated
-    from packages.application.feedback_complaints_readback import seller_ids
-    strict_identity = isolated(runtime_dir) or bool(exact_feedback_id)
+    require_live_session = isolated(runtime_dir) or bool(exact_feedback_id)
     canonical_seller = str(os.environ.get('SELLER_PORTAL_CANONICAL_SUPPLIER_ID') or '').strip()
     expected_seller_id = expected_seller_id or canonical_seller
     journal = JsonFileFeedbacksComplaintJournal(runtime_dir)
@@ -212,9 +217,12 @@ def run_status_sync_for_runtime(
         # Retain the freshly observed live identity independently of any legacy
         # storage-state fallback. A cookie/profile file is not WB readback.
         session['live_supplier_context'] = dict(session.get('supplier_context') or {})
-        if strict_identity:
-            if (not expected_seller_id or canonical_seller != expected_seller_id or not session.get('ok')
-                    or seller_ids(session['live_supplier_context']) != {expected_seller_id}):
+        seller_confirmed = (
+            bool(expected_seller_id) and canonical_seller == expected_seller_id
+            and session.get("ok") and seller_ids(session["live_supplier_context"]) == {expected_seller_id}
+        )
+        if require_live_session:
+            if not seller_confirmed:
                 report['session'] = session
                 report['errors'].append({'stage':'session','code':'exact_seller_session_unconfirmed','message':'Fresh seller identity is not confirmed'})
                 report['finished_at'] = _iso_now()
@@ -271,6 +279,8 @@ def run_status_sync_for_runtime(
                         report["errors"].append(
                             {"stage": "my_complaints_navigation", "code": "not_reached", "message": str(my.get("blocker") or "")}
                         )
+                    elif not seller_confirmed:
+                        report["errors"].append({"stage": "session", "code": "exact_seller_session_unconfirmed"})
                     else:
                         _apply_status_updates(
                             report,
@@ -279,7 +289,7 @@ def run_status_sync_for_runtime(
                             my,
                             run_id=run_id,
                             record_statuses="all" if target_statuses is None else sorted(target_statuses),
-                            strict_identity=strict_identity,
+                            strict_identity=True,
                         )
                 finally:
                     context.close()
@@ -422,22 +432,26 @@ def _apply_status_updates(
     report["aggregate"]["answered_oldest_review_date"] = str((answered_stats or {}).get("oldest_review_date") or "")
     updates: list[dict[str, Any]] = []
     best_matches: dict[str, dict[str, Any]] = {}
-    ambiguous_ids: set[str] = set()
+    if strict_identity:
+        session = report.get("session") or {}
+        expected = seller_ids(session.get("live_supplier_context") or {})
+        seller = next(iter(expected)) if len(expected) == 1 else ""
+        verified = verified_statuses(my_complaints, seller)
     matched_candidate_count = 0
     weak_matches_rejected = 0
     unmatched = 0
     for row, status in [(row, "waiting_response") for row in pending_rows] + [
-        (row, _status_from_answered_row(row)) for row in answered_rows
+        (row, answered_status(row)) for row in answered_rows
     ]:
         candidate = _match_complaint_row_to_record(row, records)
-        if not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
+        if not status or not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
             if _weak_complaint_row_to_record(row, records):
                 weak_matches_rejected += 1
             unmatched += 1
             continue
         match = candidate["record"]
         feedback_id = str(match.get("feedback_id") or "")
-        if feedback_id not in local_by_id:
+        if feedback_id not in local_by_id or (strict_identity and feedback_id not in verified):
             unmatched += 1
             continue
         matched_candidate_count += 1
@@ -450,21 +464,11 @@ def _apply_status_updates(
             "match_kind": candidate.get("kind") or "unknown",
         }
         previous = best_matches.get(feedback_id)
-        if previous is not None and strict_identity:ambiguous_ids.add(feedback_id)
         if previous is None or _sync_match_rank(current) > _sync_match_rank(previous):
             best_matches[feedback_id] = current
-    if strict_identity:
-        from packages.application.feedback_complaints_readback import overflow_feedback_ids
-        ambiguous_ids.update(best_matches.keys() & overflow_feedback_ids(my_complaints))
     duplicate_matches_skipped = max(0, matched_candidate_count - len(best_matches))
     for feedback_id, item in best_matches.items():
-        if feedback_id in ambiguous_ids:continue
         row = item["row"]
-        if strict_identity:
-            from packages.application.feedback_complaints_readback import seller_ids
-            expected = seller_ids((report.get("session") or {}).get("live_supplier_context") or {})
-            observed = seller_ids(row) | seller_ids(row.get("hidden_ids") or {})
-            if len(expected) != 1 or (observed and observed != expected):continue
         updated = journal.update_status(
             feedback_id,
             status=str(item.get("status") or "waiting_response"),
@@ -497,7 +501,6 @@ def _apply_status_updates(
 
 
 def _match_complaint_row_to_record(row: Mapping[str, Any], records: list[Mapping[str, Any]]) -> dict[str, Any] | None:
-    from packages.application.feedback_complaints_readback import feedback_ids
     explicit = feedback_ids(row)
     if explicit:
         if len(explicit) != 1:return None
@@ -599,15 +602,6 @@ def _strong_text_match(left: str, right: str, *, min_chars: int = 8) -> bool:
     if len(left) < min_chars or len(right) < min_chars:
         return False
     return left in right or right in left
-
-
-def _status_from_answered_row(row: Mapping[str, Any]) -> str:
-    decision = str(row.get("decision_label") or "").strip()
-    if decision == "approved":
-        return "satisfied"
-    if decision == "rejected":
-        return "rejected"
-    return "waiting_response"
 
 
 def _norm(value: Any) -> str:

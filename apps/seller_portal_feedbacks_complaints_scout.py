@@ -8,6 +8,7 @@ only records bounded, sanitized UI observations for future implementation.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -49,6 +50,12 @@ from apps.seller_portal_automation_guard import (  # noqa: E402
     validate_storage_state_path_for_runtime,
 )
 from packages.application.feedback_review_tags import known_review_tags_from_text, normalize_review_tags  # noqa: E402
+from packages.application.feedback_complaints_readback import (  # noqa: E402
+    IDENTITY_ATTRIBUTES,
+    complaint_ids,
+    complaint_seller_ids,
+    feedback_ids,
+)
 
 
 DEFAULT_START_URL = "https://seller.wildberries.ru"
@@ -712,13 +719,14 @@ def extract_visible_feedback_rows(page: Page, *, max_rows: int) -> list[dict[str
 
 
 def extract_visible_complaint_rows(page: Page, *, max_rows: int) -> list[dict[str, Any]]:
-    raw_rows = page.evaluate(_DOM_CANDIDATE_SCRIPT, {"kind": "complaint", "limit": max_rows})
+    raw_rows = page.evaluate(_DOM_CANDIDATE_SCRIPT, {
+        "kind": "complaint", "limit": max_rows, "identityAttributes": IDENTITY_ATTRIBUTES,
+    })
     return [parse_complaint_candidate(row) for row in raw_rows]
 
 
 def collect_complaint_rows_with_scroll(page: Page, *, max_rows: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     max_rows = max(1, int(max_rows))
-    max_visible_read = min(max(max_rows, 20), 160)
     max_attempts = max(8, min(MAX_COMPLAINT_SCROLL_ATTEMPTS, max_rows + 20))
     collected: dict[str, dict[str, Any]] = {}
     attempts_log: list[dict[str, Any]] = []
@@ -730,13 +738,20 @@ def collect_complaint_rows_with_scroll(page: Page, *, max_rows: int) -> tuple[li
     pages_visited: set[int] = set()
     pagination_moves = 0
     for attempts in range(1, max_attempts + 1):
-        visible_rows = extract_visible_complaint_rows(page, max_rows=max_visible_read)
+        # Inspect the last visible viewport even when the requested output is one row.
+        visible_rows = extract_visible_complaint_rows(page, max_rows=160)
         new_count = 0
+        occurrences = Counter()
         for row in visible_rows:
             if not _complaint_row_has_sync_evidence(row):
                 continue
             key = _complaint_row_identity(row)
-            if not key or key in collected:
+            if not complaint_ids(row) and feedback_ids(row):
+                # Two physical rows without complaint IDs cannot vouch for one
+                # another. Re-observing the same viewport must still be idempotent.
+                occurrences[key] += 1
+                key = f"{pagination_moves}:{occurrences[key]}:{key}"
+            if key in collected:
                 continue
             enriched = dict(row)
             enriched["ui_collection_index"] = len(collected)
@@ -787,8 +802,6 @@ def collect_complaint_rows_with_scroll(page: Page, *, max_rows: int) -> tuple[li
             break
     observed = list(collected.values())
     rows = observed[:max_rows]
-    from packages.application.feedback_complaints_readback import feedback_ids
-
     # A physical complaint in the last viewport can also contradict a result
     # in the other tab. Keep its identity evidence across the output boundary.
     overflow_ids = {key for row in observed[max_rows:] for key in feedback_ids(row)}
@@ -1125,19 +1138,13 @@ def _complaint_row_has_sync_evidence(row: Mapping[str, Any]) -> bool:
 
 
 def _complaint_row_identity(row: Mapping[str, Any]) -> str:
-    hidden_ids = row.get("hidden_ids") if isinstance(row.get("hidden_ids"), Mapping) else {}
-    attrs = row.get("data_attributes") or {}
-    if attrs.get("data-complaint-id"):
-        # Different complaints can concern the same feedback and have identical text.
-        # Keep conflicting observations for the strict status/readback checks.
+    complaints = complaint_ids(row)
+    feedback = feedback_ids(row)
+    if complaints or feedback:
         return "complaint:" + json.dumps([
-            attrs["data-complaint-id"], hidden_ids.get("feedback_id") or row.get("feedback_id"),
-            attrs.get("data-supplier-id"), attrs.get("data-seller-id"),
-            row.get("decision_label"), row.get("displayed_status"),
+            sorted(complaints), sorted(feedback), sorted(complaint_seller_ids(row)),
+            row.get("identity_incomplete"), row.get("decision_label"), row.get("displayed_status"),
         ])
-    feedback_id = str(hidden_ids.get("feedback_id") or row.get("feedback_id") or "").strip()
-    if feedback_id:
-        return f"feedback_id:{feedback_id}"
     parts = [
         str(row.get("review_datetime") or row.get("review_date") or ""),
         str(row.get("product_title") or ""),
@@ -1230,12 +1237,12 @@ def parse_feedback_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
 def parse_complaint_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
     text = str(candidate.get("text") or "")
     attrs = _safe_mapping(candidate.get("attrs") if isinstance(candidate.get("attrs"), dict) else {})
-    decision = _guess_decision(text)
+    status_text = str(candidate.get("decision_cell", text))
     review_text = _field_after_label(text, ("Отзыв",)) or _guess_review_text(text)
     complaint_reason = _field_after_label(text, ("Причина",)) or _guess_complaint_category(text)
     complaint_description = _field_after_label(text, ("Описание",)) or _guess_complaint_description(text, complaint_reason)
     supplier_article = _guess_supplier_article(text, []) or _guess_art_line(text)
-    return {
+    row = {
         "dom_scout_id": str(candidate.get("dom_scout_id") or ""),
         "product_title": _guess_product_title(text),
         "supplier_article": supplier_article,
@@ -1247,11 +1254,13 @@ def parse_complaint_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         "review_rating": _guess_rating(text),
         "review_date": _guess_date(text),
         "review_datetime": _guess_datetime(text),
-        "displayed_status": _guess_status(text),
-        "decision_label": decision,
+        "displayed_status": _guess_status(status_text),
+        "decision_label": _guess_decision(status_text),
         "wb_response_snippet": _field_after_label(text, ("Ответ WB", "Решение", "Комментарий")),
         "row_menu_available": _has_three_dot_button([str(item) for item in candidate.get("buttons") or []]),
-        "hidden_ids": _extract_hidden_ids(attrs, [str(item) for item in candidate.get("links") or []], text),
+        "hidden_ids": {key: value for key, value in attrs.items() if "id" in key and value},
+        "identity_cells": candidate.get("identity_cells") or [],
+        "identity_incomplete": bool(candidate.get("identity_incomplete")),
         "data_attributes": attrs,
         "dom_fingerprint": _fingerprint(text),
         "row_text_fingerprint": _fingerprint(text),
@@ -1260,6 +1269,12 @@ def parse_complaint_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         "selector_hints": [str(candidate.get("selector") or "")] if candidate.get("selector") else [],
         "raw_text_lines": _safe_lines(text, 10),
     }
+    # Complaint evidence is structural. The buyer controls the review body,
+    # including strings which resemble IDs or links to a different feedback.
+    identities = feedback_ids(row)
+    if len(identities) == 1 and not row["identity_incomplete"]:
+        row["hidden_ids"]["feedback_id"] = next(iter(identities))
+    return row
 
 
 def parse_feedback_rows_from_html(html: str, max_rows: int = 20) -> list[dict[str, Any]]:
@@ -1358,6 +1373,8 @@ def parse_my_complaints_rows_from_html(html: str, max_rows: int = 20) -> list[di
                     {
                         "text": text,
                         "attrs": attrs,
+                        "identity_cells": element.get("identity_cells", []),
+                        "decision_cell": element.get("decision_cell", text),
                         "links": [],
                         "buttons": element.get("buttons", []),
                         "dom_scout_id": attrs.get("data-scout-id", f"fixture-complaint-{len(rows)}"),
@@ -2579,12 +2596,15 @@ def _guess_status(text: str) -> str:
 
 
 def _guess_decision(text: str) -> str:
-    lower = text.lower()
-    if any(token in lower for token in ("одобрен", "удовлетвор", "принят")):
+    lower = _norm_text(text).lower()
+    negative = re.search(r"\bне (?:одобрен|удовлетвор|принят)\w*", lower)
+    positive = re.search(r"\b(?:одобрен|удовлетвор|принят)\w*", lower)
+    rejected = re.search(r"\b(?:отклон|отказ)\w*", lower)
+    if negative or re.search(r"\bне (?:отклон|отказ)", lower):
+        return ""
+    if positive and not rejected:
         return "approved"
-    if any(token in lower for token in ("отклон", "не одобрен", "отказ")):
-        return "rejected"
-    return ""
+    return "rejected" if rejected and not positive else ""
 
 
 def _extract_feedback_id(attrs: dict[str, Any], links: list[str], text: str) -> str:
@@ -2598,17 +2618,6 @@ def _extract_feedback_id(attrs: dict[str, Any], links: list[str], text: str) -> 
         if match:
             return match.group(1)
     return ""
-
-
-def _extract_hidden_ids(attrs: dict[str, Any], links: list[str], text: str) -> dict[str, str]:
-    result: dict[str, str] = {}
-    feedback_id = _extract_feedback_id(attrs, links, text)
-    if feedback_id:
-        result["feedback_id"] = feedback_id
-    for key, value in attrs.items():
-        if "id" in key.lower() and value:
-            result[key] = _safe_text(str(value), 120)
-    return result
 
 
 def _has_three_dot_button(buttons: list[str]) -> bool:
@@ -2784,20 +2793,27 @@ class _ScoutHTMLParser(HTMLParser):
             return
         node = self.stack.pop()
         text = _norm_text(" ".join(node["text"]))
+        if node["tag"] in {"td", "th"} and self.stack and self.stack[-1]["tag"] == "tr":
+            parent = self.stack[-1]
+            ids = {k: v for k, v in node["attrs"].items() if k in IDENTITY_ATTRIBUTES}
+            if ids:
+                parent.setdefault("identity_cells", []).append(ids)
+            if node["attrs"].get("data-column") in {"status", "decision"}:
+                parent["decision_cell"] = text
         if node["tag"] == "button" and self.stack:
             self.stack[-1].setdefault("buttons", []).append(text)
         if text and (
             node["tag"] in {"article", "tr", "li", "section", "div", "label", "button"}
             or any(key.startswith("data-") for key in node["attrs"])
         ):
-            self.elements.append({"tag": node["tag"], "attrs": node["attrs"], "text": text, "buttons": node.get("buttons", [])})
+            self.elements.append({**node, "text": text})
         if self.stack:
             self.stack[-1]["text"].append(text)
             self.stack[-1].setdefault("buttons", []).extend(node.get("buttons", []))
 
 
 _DOM_CANDIDATE_SCRIPT = r"""
-({kind, limit}) => {
+({kind, limit, identityAttributes}) => {
   const visible = (el) => {
     const style = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
@@ -2935,6 +2951,35 @@ _DOM_CANDIDATE_SCRIPT = r"""
     '[role="row"]:has(> [role="cell"], > [role="gridcell"])',
     'article[data-complaint-id]', 'li[data-complaint-id]'
   ].join(',');
+  const complaintEvidence = (row, attrs) => {
+    const cells = Array.from(row.querySelectorAll('td,th,[role="cell"],[role="gridcell"],[data-testid="Base-table-cell"]'))
+      .filter(cell => cell.closest('tr,[role="row"],[data-testid="Base-table-row"],article[data-complaint-id],li[data-complaint-id]') === row);
+    const identity_cells = [];
+    let identity_incomplete = false;
+    for (const node of [row, ...cells]) {
+      const ids = {};
+      for (const name of identityAttributes) {
+        const value = (node.getAttribute(name) || '').trim();
+        if (!value) continue;
+        if (value.length > 160 || /\s|token|cookie|secret|password|auth|<redacted>/i.test(value)) {
+          identity_incomplete = true;
+          if (node === row) delete attrs[name];
+          continue;
+        }
+        ids[name] = value;
+      }
+      if (node === row) Object.assign(attrs, ids);
+      else if (Object.keys(ids).length) identity_cells.push(ids);
+    }
+    // Never interpret a decision word in the buyer's text as the WB decision.
+    const header = row.closest('table')?.tHead?.rows[0];
+    const status = cells.filter(cell => {
+      const label = header && header.cells.length === row.cells?.length && header.cells[cell.cellIndex];
+      return cell.matches('[data-column="status"],[data-column="decision"]')
+        || (label && /^(статус|решение)( жалобы| wb)?$/i.test(textFor(label)));
+    });
+    return {identity_cells, identity_incomplete, decision_cell: status.length === 1 ? textFor(status[0]) : ''};
+  };
   const preferred = kind === 'feedback'
     ? (feedbackBaseRows.length ? feedbackBaseRows : Array.from(document.querySelectorAll('[data-testid="feedback-item"], article, li')))
     : Array.from(document.querySelectorAll(complaintDataRows)).filter(
@@ -2975,13 +3020,11 @@ _DOM_CANDIDATE_SCRIPT = r"""
     const complaintLike = /(Причина|Описание|Мои жалобы|Ждут ответа|Есть ответ|Одобрен|Отклон|Отзыв)/i.test(norm);
     if (kind === 'feedback' && !feedbackLike) continue;
     if (kind === 'complaint' && !complaintLike) continue;
-    const hash = norm.slice(0, 260);
-    const key = kind === 'complaint' && attrs['data-complaint-id']
-      ? JSON.stringify([attrs['data-complaint-id'], attrs['data-feedback-id'], attrs['data-review-id'],
-                        attrs['data-supplier-id'], attrs['data-seller-id'], norm])
-      : hash;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (kind === 'feedback') {
+      const key = norm.slice(0, 260);
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
     const scoutId = `${kind}-${rows.length}`;
     el.setAttribute('data-wb-core-scout-id', scoutId);
     rows.push({
@@ -2989,6 +3032,7 @@ _DOM_CANDIDATE_SCRIPT = r"""
       selector: `[data-wb-core-scout-id="${scoutId}"]`,
       text: text,
       attrs,
+      ...(kind === 'complaint' ? complaintEvidence(el, attrs) : {}),
       buttons: buttonLabels(el),
       links: links(el),
       link_texts: linkTexts(el),
