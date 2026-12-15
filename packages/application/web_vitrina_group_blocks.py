@@ -10,6 +10,7 @@ import math
 import json
 import zlib
 
+from packages.application import promo_observations as promo
 from packages.application.sheet_vitrina_v1_live_plan import _MetricEvaluator, TemporalLiveSources
 from packages.application.sheet_vitrina_v1_buyout_percent import (
     BUYOUT_PERCENT_METRIC_KEY, aggregate_buyout_percent, load_buyout_percent_snapshot_metrics,
@@ -451,6 +452,16 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     value, reason = None, 'Состав группы в принятой публикации на дату не подтверждён.'
                 elif unknown_working_scope:
                     value, reason = None, 'Исторический состав рабочего ассортимента требует сверки.'
+                elif metric in promo.TOTALS:
+                    source = promo.TOTALS[metric]
+                    operands = [r for r in group_rows if r.metric_key == source]
+                    snapshot = {r.nm_id: {source: accepted_number(r, day),
+                        "promo_candidate_count": r.presentation_by_date.get(day, {}).get("promo_candidate_count")}
+                        for r in operands if not input_incomplete(r.presentation_by_date.get(day, {}))}
+                    value, proof = promo.aggregate(metric, selected_ids, snapshot)
+                    evaluator.aggregation_evidence[(day, metric)] = proof
+                    reason = ("Одна лучшая цена на товар с предложением WB." if metric == promo.AVERAGE
+                              else "Сумма подтверждённых значений по товарам группы.")
                 elif metric in UNALLOCATED_METRICS:
                     value, reason = None, 'Нет подтверждённого распределения по группам.'
                 elif metric == BUYOUT_PERCENT_METRIC_KEY:
@@ -507,7 +518,9 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                         and p.get('observation_quality') == 'historical_composite_observation_only')))
                 reason = ' '.join([reason, *[r for r in inherited_reasons if r][:3]])
                 undefined = value is None and aggregation.get('zero_denominator', False)
-                if undefined:
+                if undefined and metric == promo.AVERAGE:
+                    reason = "По полной выгрузке WB предложений нет."
+                elif undefined:
                     reason += ' Нулевой знаменатель: отношение не определено; это не отсутствие числителя.'
                 presentation[day] = {'state': 'unavailable' if value is None else 'unconfirmed' if uncertain else 'available',
                     'tone': 'neutral' if value is None else 'warning' if uncertain else 'neutral',

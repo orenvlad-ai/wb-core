@@ -24,7 +24,7 @@ from packages.application.promo_metric_truth import (
     HEADER_PLAN_PRICE,
     PromoCandidateRow,
     PromoEligibilityEvaluation,
-    evaluate_candidate_rows,
+    evaluate_candidate_rows, checked_plan_price, InvalidOfferPrice,
     find_workbook_data_sheet,
     header_index_from_row,
     iter_workbook_plan_rows,
@@ -600,6 +600,9 @@ def materialize_promo_result_from_archive(
     price_truth: DailyPriceTruthResolution | None = None,
     identity_run_summary: Path | None = None,
 ) -> PromoLiveSourceSuccess | PromoLiveSourceIncomplete:
+    # Keep a positive coverage proof even for replays that do not request timing diagnostics.
+    if diagnostics is None:
+        diagnostics = {}
     if sync_summary is None:
         sync_phase = _start_promo_diag_phase(diagnostics, "archive_sync")
         sync_state = sync_promo_campaign_archive(runtime_dir)
@@ -873,13 +876,22 @@ def materialize_promo_result_from_archive(
         )
     workbook_phase = _start_promo_diag_phase(diagnostics, "workbook_inspection")
     candidate_row_count = 0
-    for record in usable:
-        candidate_row_count += _merge_archive_candidate_rows(
-            candidate_rows_by_nm_id=candidate_rows_by_nm_id,
-            record=record,
-            requested_nm_ids=requested,
-            campaign_identity=_campaign_identity(record),
-        )
+    try:
+        for record in usable:
+            candidate_row_count += _merge_archive_candidate_rows(
+                candidate_rows_by_nm_id=candidate_rows_by_nm_id,
+                record=record,
+                requested_nm_ids=requested,
+                campaign_identity=_campaign_identity(record),
+            )
+        for candidates in candidate_rows_by_nm_id.values():
+            if len(candidates) > 1:
+                evaluate_candidate_rows(candidate_rows=candidates, price_seller_discounted=None)
+    except InvalidOfferPrice:
+        _finish_promo_diag_phase(diagnostics, workbook_phase, status="incomplete")
+        return PromoLiveSourceIncomplete(
+            kind="incomplete", covered_count=0, items=[], missing_nm_ids=requested,
+            detail="invalid_promo_offer_price", diagnostics=_snapshot_promo_diagnostics(diagnostics), **common)
     _set_promo_diag_counter(diagnostics, "candidate_row_count", candidate_row_count)
     _finish_promo_diag_phase(diagnostics, workbook_phase, status="success")
     detail_parts.append(f"requested_candidate_rows={candidate_row_count}")
@@ -1416,9 +1428,9 @@ def _build_normalized_campaign_rows_archive(
             start=header_row_index + 1,
         ):
             nm_id = parse_int(row[header_index[HEADER_NM_ID]])
-            plan_price = parse_float(row[header_index[HEADER_PLAN_PRICE]])
-            if nm_id is None or plan_price is None:
+            if nm_id is None:
                 continue
+            plan_price = checked_plan_price(row[header_index[HEADER_PLAN_PRICE]])
             rows.append(
                 {
                     "schema_version": NORMALIZED_CAMPAIGN_ROWS_SCHEMA_VERSION,
@@ -2047,9 +2059,7 @@ def _merge_archive_normalized_rows(
             nm_id = parse_int(payload.get("nm_id") or payload.get("sku"))
             if nm_id is None or nm_id not in requested:
                 continue
-            plan_price = parse_float(payload.get("plan_price"))
-            if plan_price is None:
-                continue
+            plan_price = checked_plan_price(payload.get("plan_price"))
             candidate_rows_by_nm_id.setdefault(nm_id, []).append(
                 PromoCandidateRow(
                     nm_id=nm_id,

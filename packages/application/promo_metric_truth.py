@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
@@ -70,6 +71,17 @@ def header_index_from_row(header: list[object]) -> dict[str, int]:
     }
 
 
+class InvalidOfferPrice(ValueError):
+    pass
+
+
+def checked_plan_price(value):
+    price = parse_float(value)
+    if price is None or not isfinite(price) or price <= 0:
+        raise InvalidOfferPrice("invalid WB promotion price")
+    return price
+
+
 def iter_workbook_plan_rows(
     *,
     sheet: Any,
@@ -98,9 +110,7 @@ def iter_workbook_plan_rows(
         nm_id = parse_int(row[header_index[HEADER_NM_ID]])
         if nm_id is None or nm_id not in requested_nm_ids:
             continue
-        plan_price = parse_float(row[header_index[HEADER_PLAN_PRICE]])
-        if plan_price is None:
-            continue
+        plan_price = checked_plan_price(row[header_index[HEADER_PLAN_PRICE]])
         plan_rows.append(
             PromoWorkbookPlanRow(
                 nm_id=nm_id,
@@ -116,7 +126,14 @@ def evaluate_candidate_rows(
     candidate_rows: list[PromoCandidateRow],
     price_seller_discounted: float | None,
 ) -> PromoEligibilityEvaluation:
-    ordered_rows = list(candidate_rows)
+    pairs = {}
+    for row in candidate_rows:
+        checked_plan_price(row.plan_price)
+        pair = (row.nm_id, row.campaign_identity)
+        if pair in pairs and pairs[pair].plan_price != row.plan_price:
+            raise InvalidOfferPrice("conflicting prices for the same SKU and campaign")
+        pairs[pair] = row
+    ordered_rows = list(pairs.values())
     eligible_rows = (
         []
         if price_seller_discounted is None

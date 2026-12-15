@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from packages.application import promo_observations as promo
+
 import ast
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -1006,6 +1008,7 @@ class _SyntheticNoPromoLiveSourceBlock:
                 promo_count_by_price=0.0,
                 promo_entry_price_best=0.0,
                 promo_participation=0.0,
+                promo_candidate_count=0.0,
             )
             for nm_id in sorted(request.nm_ids)
         ]
@@ -1656,6 +1659,7 @@ class SheetVitrinaV1LivePlanBlock:
                     card_rating_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     authenticated_buyer_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, evaluator=evaluator),
+                    promo.offer_evidence(data_rows, temporal_slots, evaluator),
                     _promo_composite_cell_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     _finance_daily_cell_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, nm_ids=[item.nm_id for item in enabled_config]),
@@ -2165,7 +2169,7 @@ class SheetVitrinaV1LivePlanBlock:
                             getattr(storage_total, "fin_storage_fee_total", 0.0)
                         )
                 elif source_key == "promo_by_price":
-                    current_lookups.promo_lookup = _index_promo_items(payload)
+                    current_lookups.promo_lookup = promo.index_report(payload)
                     current_lookups.promo_reconstruction_proof = dict(_payload_diagnostics(payload).get("historical_reconstruction") or {})
 
             if _collect_only:
@@ -3649,7 +3653,10 @@ class _MetricEvaluator:
             raise ValueError(f"metric_key missing in current registry: {metric_key}")
 
         if metric.calc_type == "metric":
-            if metric.metric_key == "fin_storage_fee_total":
+            if metric_key in promo.TOTALS:
+                value, _ = promo.aggregate(metric_key, (x.nm_id for x in self.enabled_config),
+                                           self._slot_lookups(temporal_slot).promo_lookup)
+            elif metric.metric_key == "fin_storage_fee_total":
                 value = self._slot_lookups(temporal_slot).fin_storage_fee_total
             elif metric.metric_key == ONEC_TOTAL_PROXY_PROFIT_2_RUB_METRIC_KEY:
                 value = self._aggregate_sum(
@@ -3884,7 +3891,10 @@ class _MetricEvaluator:
             raise ValueError(f"metric_key missing in current registry: {metric_key}")
         group_items = self.grouped_config.get(group_name, [])
         if metric.calc_type == "metric":
-            if metric.metric_key in {
+            if metric_key in promo.TOTALS:
+                value, _ = promo.aggregate(metric_key, (x.nm_id for x in group_items),
+                                           self._slot_lookups(temporal_slot).promo_lookup)
+            elif metric.metric_key in {
                 OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
                 PROXY_V4_PROFIT_RUB_METRIC_KEY,
             }:
@@ -6026,25 +6036,6 @@ def _index_items_by_nm_id(payload: Any | None) -> dict[int, Any]:
     return {int(item.nm_id): item for item in items if isinstance(getattr(item, "nm_id", None), int)}
 
 
-def _index_promo_items(payload: Any | None) -> dict[int, dict[str, float]]:
-    if payload is None:
-        return {}
-    items = getattr(payload, "items", None)
-    if not isinstance(items, list):
-        return {}
-    out: dict[int, dict[str, float]] = {}
-    for item in items:
-        nm_id = getattr(item, "nm_id", None)
-        if not isinstance(nm_id, int):
-            continue
-        out[nm_id] = {
-            "promo_count_by_price": float(getattr(item, "promo_count_by_price", 0.0) or 0.0),
-            "promo_entry_price_best": float(getattr(item, "promo_entry_price_best", 0.0) or 0.0),
-            "promo_participation": float(getattr(item, "promo_participation", 0.0) or 0.0),
-        }
-    return out
-
-
 def _index_cost_price_rows(cost_price_rows: list[CostPriceRow]) -> dict[str, list[CostPriceRow]]:
     grouped: dict[str, list[CostPriceRow]] = {}
     for row in sorted(cost_price_rows, key=lambda item: (item.group, item.effective_from)):
@@ -6577,7 +6568,8 @@ def _merge_cell_presentations(
                 merged = dict(value)
                 # Domain presentation keeps its own evidence. Coverage belongs
                 # to the same cell and must survive later domain overlays.
-                for key in ("metric_scope_evidence", "completeness_state", "missing_sku_count"):
+                for key in ("metric_scope_evidence", "completeness_state", "missing_sku_count",
+                            "promo_candidate_count", "aggregation_evidence"):
                     if key in previous and key not in merged:
                         merged[key] = previous[key]
                 if previous.get("completeness_state") == "unknown_scope":
