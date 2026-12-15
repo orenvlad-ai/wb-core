@@ -4460,6 +4460,7 @@
       color: var(--success-text);
     }
 
+    #notification-products ~ * { display: none !important; }
     .ads-panel {
       display: grid;
       gap: 14px;
@@ -28792,7 +28793,7 @@
       skuManagementSubtabButtons.forEach(function(button){const active=button.getAttribute("data-sku-management-subtab")===normalized;button.classList.toggle("is-active",active);button.setAttribute("aria-selected",active?"true":"false");});
       skuManagementSubpanels.forEach(function(panel){panel.hidden=panel.getAttribute("data-sku-management-subpanel")!==normalized;});
       const url=new URL(window.location.href);url.searchParams.set("sku_tab",normalized);window.history.replaceState({},"",url);
-      if(normalized==="inventory-balance")loadInventoryBalance({force:true});else if(normalized==="change-registry")loadChangeRegistry();else if(normalized==="prices")ensurePricesLoaded();else if(normalized==="ads")activateAdsSection(new URL(window.location.href).searchParams.get("ads_tab"));
+      if(normalized==="inventory-balance")loadInventoryBalance({force:true});else if(normalized==="change-registry")loadChangeRegistry();else if(normalized==="prices")ensurePricesLoaded();else if(normalized==="ads"&&!document.getElementById("notification-products"))activateAdsSection(new URL(window.location.href).searchParams.get("ads_tab"));
     }
 
 

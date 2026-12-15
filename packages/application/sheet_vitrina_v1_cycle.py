@@ -682,15 +682,17 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
                     warnings.append(dict(source_key=key, date=day, policy='accepted_retained'))
         return StageProof({'closed_receipt_digest': digest(canonical(closed.status())),
             'closed_selected_dates': canonical(tuple(sorted(value['dates'])))}, tuple(warnings))
-    buyer = None
+    buyer = observation = None
     def sources():
-        nonlocal handle, summary, buyer
+        nonlocal handle, summary, buyer, observation
+        from packages.adapters.search_campaign_observation import observe
         scope, buyer = _buyer_source_input(entrypoint, receipt)
         if buyer and buyer.get('status') != 'saved_input_only':
             receipt.setdefault('wb_bots', {})['buyer'] = bot_status.buyer_evidence(buyer)
             bot_status.record_received(entrypoint.runtime, receipt, buyer)
             store.write(receipt)
-        with scope, bot_status.capture_seller(receipt, entrypoint.now_factory):
+        capture = nullcontext() if recovery_day else observe(receipt['business_date'], entrypoint.now_factory)
+        with scope, bot_status.capture_seller(receipt, entrypoint.now_factory), capture as observation:
             handle = source_adapter.collect_sources(as_of_date=recovery_day or entrypoint._cycle_as_of_date(),
                 log=log, execution_mode='manual_operator' if recovery_day else 'auto_daily')
         # The signed dated manual request changes only the closed date/retry
@@ -853,6 +855,14 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
                 store.write(receipt)
                 observed.update(state=item["status"], warnings=len(proof.warnings))
             if item['stage'] == 'final_ready':
+                if observation and observation.campaigns and not observation.invalid:
+                    try:
+                        from packages.application.search_campaign_alerts import publish
+                        publish(entrypoint.runtime, observation, source_adapter.collected_catalog_version(handle),
+                                receipt, summary, entrypoint.now_factory())
+                    except Exception:
+                        # An optional consumer cannot affect receipts, Ready or History.
+                        pass
                 # Closed and final Ready have durably consumed this collection.
                 # History reads native published sources and needs only their
                 # small proofs. Dropping the opaque weak-key handle releases

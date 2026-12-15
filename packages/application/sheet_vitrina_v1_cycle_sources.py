@@ -64,6 +64,9 @@ class SheetVitrinaCycleSources:
         self._source_collections[handle] = invocation
         return handle
 
+    def collected_catalog_version(self, handle):
+        return self._owned_collection(handle).sources.effects["sku_catalog_version"][1]
+
     def derive_collected(self, handle: CollectedLivePlanSources) -> SheetVitrinaV1Envelope:
         """Derive from an owned capture with fresh local pins and no source fetch.
 

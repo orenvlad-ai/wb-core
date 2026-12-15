@@ -7242,14 +7242,20 @@ def _handle_directory_preferences(handler, parsed, entrypoint, history_root):
                 channels["fbo"] = True
             if WEB_AUTH_SECTION_SETTINGS in sections and find_spec("packages.application.wb_bot_status"):
                 channels["bots"] = True
-            provider = getattr(entrypoint, "search_campaign_alerts", None)
             if WEB_AUTH_SECTION_ADS in sections:
-                channels["ads"] = provider is not None
+                from packages.adapters.search_campaign_observation import shop_id
+                shop = shop_id()
+                channels["ads"] = bool(shop)
             if command is not None and WEB_AUTH_SECTION_SETTINGS not in sections:
                 raise PermissionError
             result = directory.notifications(entrypoint.runtime, user, channels, command)
             if channels.get("ads") and result["values"].get("ads", True):
-                result["ads"] = provider.notifications()
+                try:
+                    from packages.application.search_campaign_alerts import SearchCampaignAlerts
+                    provider = SearchCampaignAlerts(shop, entrypoint.runtime.runtime_dir)
+                    result["ads_checked_at"], result["ads"] = provider.snapshot()
+                except Exception:
+                    result["ads_unavailable"] = True
     except PermissionError:
         status, result = HTTPStatus.FORBIDDEN, {"error": "Недостаточно прав для изменения."}
     except directory.Conflict as exc:
