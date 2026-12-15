@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window
 from apps.search_cluster_cleaner_separation_smoke import split, common_count, Crash
 from packages.application.search_cluster_cleaner_migration import localize, rollback, shadow_import, cutover
 from packages.application.search_cluster_cleaner_audit_transport import audit_status, deliver_audit, require_dispatch_capacity
@@ -250,7 +250,7 @@ class AuthorityChecks(unittest.TestCase):
 
     def test_restored_rollback_accepts_next_shadow_and_fences_retired_request(self):
         from apps.search_cluster_cleaner_recovery_image import restore, snapshot
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             runtime = f.store.registry.runtime_dir
             records = f.root / 'archives'
             self.run_once(f)
@@ -274,6 +274,7 @@ class AuthorityChecks(unittest.TestCase):
                     part.rename(f.root / ('old-owner.sqlite3' + suffix))
             candidate.rename(old_path)
             self.assertNotEqual(old_path.stat().st_ino, original)
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             rollback(f.store, f.guard, evidence='verified return')
             receipt_path = runtime / 'cleaner_shadow_receipt.json'
             old_receipt = receipt_path.read_bytes()
@@ -586,7 +587,7 @@ class AuthorityChecks(unittest.TestCase):
     def test_import_legacy_only_other_scope_history_and_lossless_rollback(self):
         from packages.application.change_registry_search_cluster import prepare_in_transaction
         from packages.contracts.search_cluster_cleaner import Account
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             # An old surface operation which has no cleaner_write_operations row.
             with f.store.registry.session('operational', mode='rw', operation='fixture_legacy_history') as c:
@@ -605,6 +606,7 @@ class AuthorityChecks(unittest.TestCase):
                 annotation_revision_id='fixture-new-note', subject_kind='operation', subject_id='legacy-only-operation',
                 parent_revision_id='fixture-old-note', actor_principal='owner', created_at='2026-09-11T00:02:00Z', comment='new note')
             self.assertEqual(f.count('change_registry_operations'), 2)
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             result = rollback(f.store, f.guard, evidence='synthetic rollback')
             self.assertEqual(result['state'], 'rollback')
             self.assertTrue(f.guard._load()['hold'])
@@ -730,7 +732,7 @@ class AuthorityChecks(unittest.TestCase):
 
     def test_cutover_retry_preserves_pending_rollback_before_its_intent(self):
         for audit_mode in ('legacy_transport', 'local'):
-            with self.subTest(audit_mode=audit_mode), fixture(rollback_window=True) as f:
+            with self.subTest(audit_mode=audit_mode), fixture() as f:
                 shadow = shadow_import(f.store, f.guard, evidence='synthetic')
                 options = dict(expected_shadow_digest=shadow['digest'], audit_mode=audit_mode)
                 cutover(f.store, f.guard, evidence='synthetic', **options)
@@ -739,6 +741,7 @@ class AuthorityChecks(unittest.TestCase):
                     if stage == 'after_freeze':
                         raise Crash()
 
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 with self.assertRaises(Crash):
                     rollback(f.store, f.guard, evidence='synthetic rollback', hook=hook)
                 marker = f.store.registry.runtime_dir / 'cleaner_storage_transition.json'
@@ -850,7 +853,7 @@ class AuthorityChecks(unittest.TestCase):
     def test_localize_accepts_partial_prefix_and_restored_receiver_cursor(self):
         from apps.search_cluster_cleaner_separation_smoke import drain_audit
         for restored in [False, True]:
-            with self.subTest(restored=restored), fixture(rollback_window=True) as f:
+            with self.subTest(restored=restored), fixture() as f:
                 split(f)
                 backup_path = f.root / 'common-before.sqlite3'
                 with f.store.registry.session('operational', mode='ro', operation='fixture_backup') as source, closing(sqlite3.connect(backup_path)) as backup:
@@ -868,6 +871,7 @@ class AuthorityChecks(unittest.TestCase):
                 self.assertEqual(result['previous_receiver'], dict(received_sequence=expected, previous_acknowledged=previous, retained_sequence=2))
                 self.assertEqual(audit_status(f.store)['pending'], 0)
                 self.assertEqual(audit_status(f.store)['legacy_acknowledged'], expected)
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 rollback(f.store, f.guard, evidence='verify preserved incomplete tail')
                 self.assertEqual(common_count(f, 'cleaner_audit_inbox'), 2)
                 self.assertEqual(common_count(f, 'change_registry_facts'), 2)

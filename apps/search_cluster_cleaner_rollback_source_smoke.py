@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window
 from apps.search_cluster_cleaner_separation_smoke import split, common_count
 from packages.application import search_cluster_cleaner_migration as migration
 from packages.contracts.search_cluster_cleaner import CleanerError
@@ -59,7 +59,7 @@ class RollbackSourceChecks(unittest.TestCase):
         self.assertEqual(attempts, [])
 
     def test_prelocal_source_without_new_seals_cannot_revert_owner(self):
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             source = f.store.path
             old = f.root / 'pre-local.sqlite3'
@@ -68,6 +68,7 @@ class RollbackSourceChecks(unittest.TestCase):
             manifest = f.store.manifest_path.read_text()
             self.assertEqual(f.guard._load()['seals'], {})
             copy_db(old, source)
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             self.reject_without_export(f, 'audit_generation_mismatch')
             self.assertEqual(f.store.manifest_path.read_text(), manifest)
             self.assertEqual(f.guard._load()['storage_path'], str(source))
@@ -75,7 +76,7 @@ class RollbackSourceChecks(unittest.TestCase):
             self.assertEqual(len(f.fake.writes), 0)
 
     def test_same_generation_source_missing_accepted_seal_cannot_export(self):
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             localize(f)
             source = f.store.path
@@ -85,6 +86,7 @@ class RollbackSourceChecks(unittest.TestCase):
             self.assertEqual(len(f.guard._load()['seals']), 1)
             manifest = f.store.manifest_path.read_text()
             copy_db(old, source)
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             self.reject_without_export(f, 'restore_journal_gap')
             self.assertEqual(f.store.manifest_path.read_text(), manifest)
             self.assertEqual(common_count(f, 'cleaner_audit_inbox'), 0)
@@ -92,7 +94,7 @@ class RollbackSourceChecks(unittest.TestCase):
 
     def test_resume_after_guard_and_manifest_checks_retained_prior_owner(self):
         for boundary in ['after_guard', 'after_manifest']:
-            with self.subTest(boundary=boundary), fixture(rollback_window=True) as f:
+            with self.subTest(boundary=boundary), fixture() as f:
                 split(f)
                 source = f.store.path
                 old = f.root / 'pre-local.sqlite3'
@@ -103,6 +105,7 @@ class RollbackSourceChecks(unittest.TestCase):
                 def crash(stage, transition):
                     if stage == boundary:
                         raise Crash()
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 with self.assertRaises(Crash):
                     migration.rollback(f.store, f.guard, evidence='interrupt owner transfer', hook=crash)
                 copy_db(old, source)
@@ -118,12 +121,13 @@ class RollbackSourceChecks(unittest.TestCase):
 
     def test_valid_local_and_legacy_transport_rollback_preserve_effects(self):
         for authoritative in [False, True]:
-            with self.subTest(authoritative=authoritative), fixture(rollback_window=True) as f:
+            with self.subTest(authoritative=authoritative), fixture() as f:
                 split(f)
                 if authoritative:
                     localize(f)
                 run_once(f)
                 operation = f.rows('cleaner_write_operations')[0]['operation_id']
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 result = migration.rollback(f.store, f.guard, evidence='valid synthetic rollback')
                 self.assertEqual(result['state'], 'rollback')
                 self.assertEqual(common_count(f, 'change_registry_facts'), 2)

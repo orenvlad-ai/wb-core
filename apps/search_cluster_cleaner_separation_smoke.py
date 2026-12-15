@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from apps.search_cluster_cleaner_write_fixture import fixture, Q1, Q2
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window, Q1, Q2
 from packages.application.search_cluster_cleaner_migration import (
     shadow_import,
     _cutover_transport as cutover,
@@ -221,7 +221,7 @@ class SeparationTests(unittest.TestCase):
                 self.assertEqual(len(f.fake.writes), expected)
 
     def test_pending_and_lost_response_rollback_preserves_ids_and_effect(self):
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             f.fake.mode = "timeout"
             run = f.start()
@@ -235,6 +235,7 @@ class SeparationTests(unittest.TestCase):
             operation = f.rows("cleaner_write_operations")[0]
             f.clock.advance(400)
             # Rollback retains the ambiguous job and its immutable send marker.
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             receipt = rollback(
                 f.store, f.guard, evidence="loopback rollback with accepted operation"
             )
@@ -349,7 +350,7 @@ class SeparationTests(unittest.TestCase):
         import threading
         from packages.application import search_cluster_cleaner_migration as migration
 
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             accepted = []
             errors = []
@@ -370,6 +371,7 @@ class SeparationTests(unittest.TestCase):
                 self.assertFalse(accepted)
                 original(source, target, **kwargs)
 
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             with patch.object(migration, "_copy_cleaner", side_effect=intercept):
                 rollback(f.store, f.guard, evidence="concurrent acceptance")
             threads[0].join(3)

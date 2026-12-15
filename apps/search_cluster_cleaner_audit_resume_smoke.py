@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window
 from apps.search_cluster_cleaner_separation_smoke import drain_audit
 from apps.search_cluster_cleaner_separation_smoke import split, common_count, Crash
 from packages.application.search_cluster_cleaner_audit_transport import (
@@ -419,7 +419,7 @@ class AuditResumeTests(unittest.TestCase):
             "after_manifest",
             "after_done",
         ]:
-            with self.subTest(boundary=boundary), fixture(rollback_window=True) as f:
+            with self.subTest(boundary=boundary), fixture() as f:
                 split(f)
                 f.start()
                 with f.worker() as (w, _, __):
@@ -431,6 +431,7 @@ class AuditResumeTests(unittest.TestCase):
                     if stage == boundary:
                         raise Crash()
 
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 with self.assertRaises(Crash):
                     rollback(
                         f.store, f.guard, evidence="interrupted rollback", hook=crash
@@ -452,7 +453,7 @@ class AuditResumeTests(unittest.TestCase):
                 self.assertEqual(len(f.fake.writes), 1)
 
     def test_rollback_retry_replays_restored_receiver_without_new_wb_effect(self):
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             backup = sqlite3.connect(f.root / "receiver-before.db")
             with f.store.registry.session(
@@ -469,6 +470,7 @@ class AuditResumeTests(unittest.TestCase):
                 if stage == "after_manifest":
                     raise Crash()
 
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             with self.assertRaises(Crash):
                 rollback(f.store, f.guard, evidence="receiver recovery", hook=crash)
             backup = sqlite3.connect(f.root / "receiver-before.db")
@@ -524,7 +526,7 @@ class AuditResumeTests(unittest.TestCase):
             self.assertTrue(all("minus" in evidence for evidence in raw))
 
     def test_rollback_raw_evidence_keeps_legacy_reader_contract(self):
-        with fixture(rollback_window=True) as f:
+        with fixture() as f:
             split(f)
             f.start()
             with f.worker() as (w, _, __):
@@ -542,6 +544,7 @@ class AuditResumeTests(unittest.TestCase):
                     )
                 )
             operation = f.rows("cleaner_write_operations")[0]
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             rollback(f.store, f.guard, evidence="old binary compatibility")
             with f.store.read() as c:
                 evidence = [

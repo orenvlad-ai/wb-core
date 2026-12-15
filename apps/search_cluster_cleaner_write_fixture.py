@@ -138,10 +138,7 @@ def hold_fixture_rollback_window(runtime):
 
 
 @contextmanager
-def fixture(*, rollback_window=False):
+def fixture():
     fake=FakeWB()
     with tempfile.TemporaryDirectory(prefix='cleaner-D-') as root, fake.server() as url:
-        instance = Fixture(root,url,fake)
-        if rollback_window:
-            hold_fixture_rollback_window(instance.store.registry.runtime_dir)
-        yield instance
+        yield Fixture(root,url,fake)
