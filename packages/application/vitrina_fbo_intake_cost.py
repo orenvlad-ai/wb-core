@@ -118,7 +118,8 @@ def _lots(proof):
 
 def _previous_lots(nm, capture, previous, transit):
     records = previous.get("source_records", [])
-    if len(records) != 1 or records[0].get("missing_cost_reason") not in INTAKE_REASONS:
+    if len(records) != 1 or (records[0].get("missing_cost_reason") not in INTAKE_REASONS
+                             and "initial_fbo_settlement" not in records[0]):
         return {}
     record = records[0]
     lots = (_lots(record[PROOF]) if PROOF in record else
@@ -274,7 +275,7 @@ def _legacy_lots(conn, version, nm, record):
     return _reviewed_lots(version, nm, record, json.loads(balance[0]).get("source_records", []))
 
 
-def _witness(conn, version, nm, wb, day, issues):
+def _witness(conn, version, nm, wb, day, issues, *, gaps=None):
     source = wb["source"]
     if (wb.get("reason") != "wb_cost_coverage_incomplete" or source.get("version_id") != version
             or source.get("snapshot_date") != day or not wb.get("quantity")):
@@ -324,13 +325,18 @@ def _witness(conn, version, nm, wb, day, issues):
         issues[str(nm)] = "разные цены отгрузки с ФФ по поставкам " + ", ".join(sorted(revisions))
         return None
     if not 0 < wb["quantity"] <= accepted:
-        issues[str(nm)] = f"в приёмке подтверждено {accepted} шт. при остатке WB {wb['quantity']} шт."
-        return None
+        from packages.application.fbo_intake_evidence import provisional_gap
+        gap = provisional_gap(conn, nm, wb, lots) if native and gaps is not None else None
+        if not gap:
+            issues[str(nm)] = f"в приёмке подтверждено {accepted} шт. при остатке WB {wb['quantity']} шт"
+            return None
+        gaps[str(nm)] = gap
     return costs.pop(), revisions
 
 
-def estimate_cells(conn, shared, wb, day, *, issues=None):
+def estimate_cells(conn, shared, wb, day, *, issues=None, gaps=None):
     issues = {} if issues is None else issues
+    gaps = {} if gaps is None else gaps
     if (shared.get("business_date") != day or wb.get("business_date") != day or shared.get("reason")
             or not wb.get("authority_complete") or not wb.get("version_id")
             or shared["source"].get("wb_source_digest") != wb.get("source_digest")
@@ -358,7 +364,8 @@ def estimate_cells(conn, shared, wb, day, *, issues=None):
                 complete = False
                 continue
             stock = official[nm]
-            proof = _witness(conn, wb["version_id"], int(nm), stock, day, issues)
+            proof = _witness(conn, wb["version_id"], int(nm), stock, day, issues,
+                             gaps=gaps if Decimal(parts["FF_FBS"]["quantity"]) == 0 else None)
             if proof is None:
                 issues.setdefault(nm, "нет подтверждённой связи остатка WB с отгрузкой с ФФ")
                 complete = False
@@ -442,8 +449,8 @@ def apply_rows(rows, *, runtime, metadata, dates):
                         or display["quality"] != binding["quality"] or display["quality"] == "unavailable"
                         or display["shared_cost_version"] != shared["version_id"] or display.get("pending_documents")):
                     continue
-                issues = {}
-                projected = estimate_cells(conn, shared, wb, day, issues=issues)
+                issues, gaps = {}, {}
+                projected = estimate_cells(conn, shared, wb, day, issues=issues, gaps=gaps)
             except (AttributeError, KeyError, ValueError, TypeError, InvalidOperation, zlib.error):
                 # This optional estimate cannot authorize a value with incomplete operands.
                 continue
@@ -459,11 +466,18 @@ def apply_rows(rows, *, runtime, metadata, dates):
                 row = changed.get(key, targets[key])
                 prefix = "по поставке" if len(receipts) == 1 else "по поставкам"
                 label = f"Предварительно, {prefix} № " + ", ".join(sorted(receipts))
+                residuals = {nm: gap for nm, gap in gaps.items() if key in (TOTAL, f"SKU:{nm}|{COST}")}
+                details = []
+                for nm, gap in sorted(residuals.items()):
+                    label += f". Расхождение по {nm} — {gap['unmatched_quantity']} шт"
+                    details.append(f"WB показывает {gap['wb_quantity']} шт., в приёмке подтверждено "
+                                   f"{gap['confirmed_quantity']} шт. Предел по отгрузкам — {gap['dispatch_ceiling']} шт.")
                 cell = {**row.presentation_by_date[day], "source": PROOF, "state": "unconfirmed",
                         "tone": "warning", "quality_label": label, "management_value": str(value),
-                        "reason": label + ". Стоимость отгрузки с ФФ до подтверждения себестоимости WB.",
+                        "reason": " ".join([label + ". Стоимость отгрузки с ФФ до подтверждения себестоимости WB.", *details]),
                         "source_provenance": {"source": PROOF, "book_version": binding["book_version"],
-                                              "warehouse_version": wb["version_id"], "supply_revisions": receipts}}
+                                              "warehouse_version": wb["version_id"], "supply_revisions": receipts,
+                                              **({"unconfirmed_intake": residuals} if residuals else {})}}
                 changed[key] = replace(row, values_by_date={**row.values_by_date, day: float(value)},
                                        presentation_by_date={**row.presentation_by_date, day: cell})
     return [changed.get(r.row_id, r) for r in rows] if changed else rows

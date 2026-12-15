@@ -154,7 +154,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
                 from packages.application.report_read_sources import connect_report_operational
                 with closing(connect_report_operational(self.store_registry,
                         operation="finance_approved_cost_estimates")) as estimates:
-                    self._shared_cost_snapshot = approved_snapshot_for_report(self._shared_cost_snapshot, estimates)
+                    self._shared_cost_snapshot = approved_snapshot_for_report(self._shared_cost_snapshot, estimates, runtime_dir=self.runtime_dir)
         else:
             self._pin_active_cost()
         manifest = self.store_registry.load()
@@ -368,11 +368,13 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
                 "WHERE seller_id=? AND report_day=?", (self.seller_id, day_text),
             ).fetchone()
             allocation_current = self._allocation_dependency_hash(verifier, day)
+            cost_current = self._cost_source_hash(verifier, day)
             verifier.rollback()
         if (pointer is None or pointer["batch_id"] != batch_id
             or pointer["content_hash"] != content_hash
             or int(pointer["row_count"]) != raw_row_count
-            or allocation_current != allocation_dependency_hash):
+            or allocation_current != allocation_dependency_hash
+            or cost_current != prepared["cost_source_hash"]):
             return {"status": "source_advanced", "report_day": day_text}
         now = self.now_factory().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         with self.store_registry.session(

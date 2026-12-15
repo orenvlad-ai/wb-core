@@ -1068,7 +1068,7 @@ def _complete_cohort_proof(runtime, captured, *, finance_block, finance_receipt,
         observed.__enter__()
         scope.callback(observed.__exit__, None, None, None)
         verify_registry_rows(detached,registry,captured['authority'])
-        finance_block._shared_cost_snapshot=approved_reporting_snapshot(accounting.load_shared(runtime.runtime_dir,bound_book=(book,version)),detached)
+        finance_block._shared_cost_snapshot=approved_reporting_snapshot(accounting.load_shared(runtime.runtime_dir,bound_book=(book,version)),detached,runtime_dir=runtime.runtime_dir)
         finance_block._canonical_cost_snapshot_connection=None
         finance_block._nomenclature_cache_connection=None
         plan=finance_block._plan_stale_cost_weeks_in_connection(detached,

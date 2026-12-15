@@ -1,5 +1,5 @@
 """Real DELETE contention at checkpoint, overhead and ready RO boundaries."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ from packages.application import operator_ff_overhead as overhead
 from packages.application import fbs_current_snapshot_policy as policy
 from packages.application import ready_publication as ready
 from packages.application.sqlite_contention import (
-    connect_sqlite, current_sqlite_contention_state, SQLiteContentionExhausted,
+    connect_sqlite, current_sqlite_contention_state, sqlite_operation_context, SQLiteContentionExhausted,
 )
 from packages.application.warehouse_functional_lock import warehouse_functional_job_lock
 
@@ -148,17 +148,28 @@ def overhead_cases():
         with closing(sqlite3.connect(runtime.db_path)) as conn, conn:
             conn.execute('CREATE TABLE fixture(value INTEGER)')
         for transient in (True, False):
-            with patch.object(overhead, 'connect_sqlite', bounded_connect), warehouse_functional_job_lock(runtime.runtime_dir):
-                with exclusive(runtime.db_path, transient=transient):
+            with warehouse_functional_job_lock(runtime.runtime_dir), sqlite_operation_context(), ExitStack() as locks:
+                # Cold imports in reconcile can outlast the transient writer.
+                # Start real contention at the connection boundary and keep
+                # the writer alive through the deferred BEGIN and first read.
+                started = None
+                def locked_connect(*args, **kwargs):
+                    nonlocal started
+                    assert started is None, 'unexpected second connection'
+                    locks.enter_context(exclusive(runtime.db_path, transient=transient))
                     started = time.monotonic()
+                    return bounded_connect(*args, **kwargs)
+
+                with patch.object(overhead, 'connect_sqlite', locked_connect):
                     try:
                         result = overhead.reconcile(runtime)
                     except SQLiteContentionExhausted as exc:
                         assert not transient and exc.phase == 'read_statement'
-                        assert 1 <= time.monotonic() - started < 3
+                        assert started is not None and 1 <= time.monotonic() - started < 3
                     else:
                         assert transient and result == {'processed_count': 0}, result
                         state = current_sqlite_contention_state()
+                        assert state is not None and state.phase == 'read_statement'
                         assert state.retries > 0 and not state.exhausted
         with closing(overhead.readonly(runtime.db_path)) as conn:
             assert conn.in_transaction  # Existing caller-owned snapshot semantics.

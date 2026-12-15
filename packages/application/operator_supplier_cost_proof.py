@@ -174,6 +174,11 @@ def _finance_retained_stamp_no_change(current, expected, *, shared_version, appr
                         if not approved_estimates or node['management_estimate_policy'] != 'explicit_applied_same_sku_closed_cost_v1':
                             raise ValueError('supplier_finance_global_stamp_unproven')
                         fields.add('management_estimate_policy')
+                    if 'fbo_sale_estimate_policy' in node:
+                        from packages.application.fbo_intake_reporting import METHOD
+                        if not approved_estimates or node['fbo_sale_estimate_policy'] != METHOD:
+                            raise ValueError('supplier_finance_global_stamp_unproven')
+                        fields.add('fbo_sale_estimate_policy')
                     if (set(node) != fields or node['cost_method_version'] != POLICY
                             or node['candidate_only'] is not False):
                         raise ValueError('supplier_finance_global_stamp_unproven')
@@ -259,7 +264,9 @@ def _finance_snapshot(block, conn, *, seller_id, queue_ref, shared_version, proj
         if projection is None:
             projection = block._build_week_target_projection(conn, week_start=date.fromisoformat(start), week_end=date.fromisoformat(end))
             if projections is not None:projections[key] = projection
-        if projection["coverage"]["unmatched_units"]:
+        if (projection["coverage"]["unmatched_units"]
+                or any(str(r["nm_id"]) in scope_ids and r["operation_date"] >= effective.isoformat()
+                       for r in projection["coverage"].get("quality", {}).get("initial_fbo_sales", []))):
             raise ValueError("supplier_finance_cost_incomplete")
         for table, image in projection["images"].items():
             expected.setdefault(table, {"columns": image["columns"], "rows": []})["rows"].extend(image["rows"])
