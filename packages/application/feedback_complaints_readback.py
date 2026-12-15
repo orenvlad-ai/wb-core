@@ -17,6 +17,14 @@ def feedback_ids(row):
     }
 
 
+def overflow_feedback_ids(tabs):
+    return {
+        identity
+        for name in ("pending", "answered")
+        for identity in ((tabs.get(name) or {}).get("collection_stats") or {}).get("overflow_feedback_ids", [])
+    }
+
+
 def seller_ids(value):
     return {
         str(value.get(key) or "").strip()
@@ -48,7 +56,7 @@ def exact_fresh_confirmation(report, *, feedback_id, seller_id, request_id):
     ) != {seller_id}:
         raise ComplaintDeferred(fail)
     my = report.get("my_complaints") or {}
-    if not my.get("success") or my.get("blocker"):
+    if not my.get("success") or my.get("blocker") or feedback_id in overflow_feedback_ids(my):
         raise ComplaintDeferred(fail)
     matches = []
     for tab in ("pending", "answered"):
@@ -56,7 +64,7 @@ def exact_fresh_confirmation(report, *, feedback_id, seller_id, request_id):
             ids = feedback_ids(row)
             if feedback_id not in ids:
                 continue
-            if ids != {feedback_id} or row.get("ambiguous_at_collection_limit"):
+            if ids != {feedback_id}:
                 raise ComplaintDeferred(fail)
             observed_sellers = seller_ids(row) | seller_ids(row.get("hidden_ids") or {})
             if observed_sellers and observed_sellers != {seller_id}:

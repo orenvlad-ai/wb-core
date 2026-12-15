@@ -787,15 +787,11 @@ def collect_complaint_rows_with_scroll(page: Page, *, max_rows: int) -> tuple[li
             break
     observed = list(collected.values())
     rows = observed[:max_rows]
-    if len(observed) > max_rows:
-        from packages.application.feedback_complaints_readback import feedback_ids
+    from packages.application.feedback_complaints_readback import feedback_ids
 
-        # The last viewport can contain more rows than the output limit. A
-        # second physical complaint already seen there still rules out uniqueness.
-        overflow_ids = {key for row in observed[max_rows:] for key in feedback_ids(row)}
-        for row in rows:
-            if feedback_ids(row) & overflow_ids:
-                row["ambiguous_at_collection_limit"] = True
+    # A physical complaint in the last viewport can also contradict a result
+    # in the other tab. Keep its identity evidence across the output boundary.
+    overflow_ids = {key for row in observed[max_rows:] for key in feedback_ids(row)}
     for index, row in enumerate(rows):
         row["row_index"] = index
     return rows, {
@@ -803,6 +799,7 @@ def collect_complaint_rows_with_scroll(page: Page, *, max_rows: int) -> tuple[li
         "max_scroll_attempts": max_attempts,
         "stop_reason": stop_reason or "max_scroll_attempts_reached",
         "collected_unique_rows": len(rows),
+        "overflow_feedback_ids": sorted(overflow_ids),
         "oldest_review_date": oldest_date,
         "newest_review_date": newest_date,
         "pages_visited": sorted(pages_visited),

@@ -220,6 +220,27 @@ def report_for(runtime, payload):
     )
 
 
+def observed_complaint_beyond_other_tab_limit():
+    with TemporaryDirectory() as directory:
+        runtime = Path(directory)
+        dispatch.switch_owner(runtime, "isolated")
+        journal = status.JsonFileFeedbacksComplaintJournal(runtime)
+        journal.create_or_update({"feedback_id": "target", "complaint_status": "waiting_response"})
+        tabs = {"success": True, "pending": {"rows": [{"feedback_id": "other"}],
+                "collection_stats": {"overflow_feedback_ids": ["target"]}},
+                "answered": {"rows": [{"feedback_id": "target", "decision_label": "approved"}]}}
+        with real_status_transport(runtime, tabs):
+            report = report_for(runtime, {"run_id": "fixture-limit"})
+        assert not report["errors"] and not report["updates"]
+        assert journal.list_records()[0]["complaint_status"] == "waiting_response"
+        try:
+            exact_fresh_confirmation(report, feedback_id="target", seller_id="fixture", request_id="fixture-limit")
+        except dispatch.ComplaintDeferred:
+            pass
+        else:
+            raise AssertionError("another observed complaint was discarded at the tab limit")
+
+
 def exact_readback_counterexamples():
     def my(rows):
         return {"success": True, "pending": {"rows": rows}, "answered": {"rows": []}}
@@ -633,6 +654,7 @@ def actual_tick_does_not_starve_due_schedules():
 
 
 def main():
+    observed_complaint_beyond_other_tab_limit()
     immutable_selection()
     exact_readback_counterexamples()
     native_reports_defer()
