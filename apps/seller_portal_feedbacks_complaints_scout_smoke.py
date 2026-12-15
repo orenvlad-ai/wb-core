@@ -120,6 +120,7 @@ def _assert_complaint_table_dom() -> None:
             assert len(scout.extract_visible_complaint_rows(page, max_rows=20)) == 1
             _assert_distinct_complaint_rows(page)
             _assert_status_identity(page)
+            _assert_conflicting_complaint_ids(page)
             page.locator("tbody").evaluate("el => el.replaceChildren()")
             page.locator("main").evaluate("el => el.insertAdjacentHTML('beforeend','<div role=status>Нет жалоб</div>')")
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 500) == "ready"
@@ -167,6 +168,8 @@ def _assert_status_identity(page) -> None:
         (conflict, direct, "Отклонена", None),
         ("", direct, "Отклонена", "rejected"),
         (direct, "", "Одобрена", "satisfied"),
+        (direct, "", "Принята к рассмотрению", None),
+        (direct, "", "Не одобрена", None),
         (direct, "", "", None),
     ):
         page.locator("tbody").evaluate("(el, html) => el.innerHTML = html", f"""
@@ -193,6 +196,30 @@ def _assert_status_identity(page) -> None:
             assert expected is None
         else:
             assert proof["status"] == expected
+
+
+def _assert_conflicting_complaint_ids(page) -> None:
+    from packages.application.feedback_complaints_readback import verified_statuses
+
+    first = """<tr data-complaint-id="one" data-feedback-id="target">
+        <td>Описание жалобы на отзыв</td><td data-column="status">Отклонена</td></tr>"""
+    for complaint, feedback, text in (
+        ("two", "target", "A"),
+        ("two", "target", "Отзыв: ИИ-ответы подключены"),
+        ("one", "another", "Описание жалобы на отзыв"),
+    ):
+        second = f"""<tr data-complaint-id="{complaint}" data-feedback-id="{feedback}">
+            <td>{text}</td><td data-column="status">Отклонена</td></tr>"""
+        for html in (first + second, second + first):
+            page.locator("tbody").evaluate("(el, html) => el.innerHTML = html", html)
+            for limit in (1, 2):
+                rows, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=limit)
+                assert len(rows) == limit and all(r["decision_label"] == "rejected" for r in rows)
+                tabs = {"answered": {"rows": rows, "collection_stats": stats}}
+                assert not verified_statuses(tabs, "fixture")
+            assert not verified_statuses(
+                {"pending": {"rows": rows[:1]}, "answered": {"rows": rows[1:]}}, "fixture"
+            )
 
 
 def _assert_feedback_parser() -> None:
@@ -303,7 +330,7 @@ def _assert_my_complaints_parser() -> None:
           <td>Отзыв</td><td>Упаковка пришла мятая.</td>
           <td>Оценка 2 звезды</td>
           <td>Дата 28.04.2026</td>
-          <td>Отклонена</td>
+          <td data-column="status">Отклонена</td>
         </tr>
         """,
         max_rows=3,

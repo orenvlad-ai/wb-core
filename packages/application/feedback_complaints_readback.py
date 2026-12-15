@@ -1,5 +1,6 @@
 """Explicit identity evidence shared by complaint status sync and recovery."""
 
+from collections import Counter
 from collections.abc import Mapping
 
 
@@ -34,14 +35,6 @@ def complaint_seller_ids(row):
     return _row_ids(row, SELLER_KEYS + SELLER_ATTRIBUTES)
 
 
-def overflow_feedback_ids(tabs):
-    return {
-        identity
-        for name in ("pending", "answered")
-        for identity in ((tabs.get(name) or {}).get("collection_stats") or {}).get("overflow_feedback_ids", [])
-    }
-
-
 def seller_ids(value):
     return {str(value.get(key) or "").strip() for key in SELLER_KEYS} - {""}
 
@@ -50,7 +43,17 @@ def verified_statuses(tabs, seller_id):
     """Resolve the same evidence for the journal and an outstanding send."""
     if not seller_id:
         return {}
-    excluded = overflow_feedback_ids(tabs)
+    excluded = set()
+    complaints = Counter()
+    # The collector already collapsed repeat observations. A complaint seen
+    # against a second feedback ID must not attest either, even across tabs.
+    for tab in ("pending", "answered"):
+        group = tabs.get(tab) or {}
+        stats = group.get("collection_stats") or {}
+        excluded.update(stats.get("overflow_feedback_ids") or [])
+        complaints.update(stats.get("overflow_complaint_ids") or [])
+        for row in group.get("rows") or []:
+            complaints.update(complaint_ids(row))
     matches = {}
     for tab in ("pending", "answered"):
         for row in (tabs.get(tab) or {}).get("rows") or []:
@@ -61,10 +64,12 @@ def verified_statuses(tabs, seller_id):
                 continue
             identity = next(iter(ids))
             sellers = complaint_seller_ids(row)
+            complaint = complaint_ids(row)
             if (
                 identity in matches
                 or row.get("identity_incomplete")
-                or len(complaint_ids(row)) > 1
+                or len(complaint) > 1
+                or any(complaints[key] > 1 for key in complaint)
                 or (sellers and sellers != {seller_id})
             ):
                 excluded.add(identity)
