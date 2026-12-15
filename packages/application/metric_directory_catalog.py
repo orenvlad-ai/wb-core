@@ -46,7 +46,7 @@ DESCRIPTIONS = {
     "feedbackRating": ("rating", "Периодная аналитика WB · рейтинг по отзывам."),
     "card_rating": ("rating", "Карточка WB · рейтинг товара. Итог учитывает оценки товаров."),
     "localizationPercent": ("stock", "Периодная аналитика WB · локализация по SKU. В итоге среднее."),
-    "stock_total": ("stock", "Остатки WB · сумма остатков по складам WB."),
+    "stock_total": ("stock", "Физический остаток на складах WB + доступный остаток FBS."),
     "inventory_wb_total_qty_v1": ("stock", "Снимок остатков складов WB за дату."),
     "inventory_fbs_total_qty_v1": ("stock", "Сумма доступных остатков складов FBS за дату."),
     "our_wb_unit_cost_rub": ("capital", "Учёт поставок WB · стоимость остатков / количество единиц."),

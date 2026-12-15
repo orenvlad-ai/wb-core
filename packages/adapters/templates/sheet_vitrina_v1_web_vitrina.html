@@ -8421,6 +8421,7 @@
         logicalIdByScopedKey: new Map(),
         unifiedOrder: [],
         unifiedDisplay: {},
+        savedOutsidePage: null,
         unifiedManual: false,
         rowMetricAllowlists: {group: [], sku: []},
         draft: null,
@@ -14507,13 +14508,51 @@
         return id;
       };
       const prior = saved.presentation;
-      const display = {...prior.display};
+      const display = {};
       for (const [id, value] of Object.entries(prior.display || {})) {
         const target = current(id);
-        if (!Object.hasOwn(display, target)) display[target] = value;
+        // Keep one identity for a represented row. A stale alias must not undo a later edit.
+        // A legacy pair follows the TOTAL setting even when the server sorted SKU first.
+        if (Object.hasOwn(prior.display, target)) display[target] = prior.display[target];
+        else if (id.startsWith("total::") || !Object.hasOwn(display, target)) display[target] = value;
       }
       return {...saved, presentation: {...prior, display, order: (prior.order || []).map(current)},
               expanded_anchors: (saved.expanded_anchors || []).map(current)};
+    }
+
+    function savedMetricsOutsidePage(model, saved) {
+      if (!saved) return null;
+      // Permanent retirements are distinct from a reversible directory archive.
+      const retained = id => !id.split("::").slice(1).some(key => retiredMetricKeys.has(key));
+      const absent = id => !model.logicalById.has(id) && retained(id);
+      const {order = [], display = {}} = saved.presentation || {};
+      const outside = {
+        order: uniqueLogicalMetricIds(order.filter(retained), 500),
+        display: Object.fromEntries(Object.entries(display).filter(([id]) => absent(id))),
+        anchors: (saved.expanded_anchors || []).filter(absent)
+      };
+      if (saved.version < 4) {
+        // During legacy migration, a missing key has no logical pair on this page yet.
+        for (const scope of ["total", "sku"]) {
+          const legacy = (saved.scopes || {})[scope] || {};
+          const idFor = key => model.logicalIdByScopedKey.get(scopedMetricLookupKey(scope, key)) || scope + "::" + key;
+          for (const [key, value] of Object.entries(legacy.display || {})) {
+            const id = idFor(key);
+            if (absent(id)) outside.display[id] = value;
+          }
+          outside.order.push(...(legacy.order || []).map(idFor).filter(retained));
+        }
+        outside.order = uniqueLogicalMetricIds(outside.order, 500);
+      }
+      return outside;
+    }
+
+    function mergeMetricPageOrder(saved, current) {
+      // Only replace slots held by this page. New rows follow the saved order.
+      const present = new Set(current);
+      let index = 0;
+      const order = saved.map(id => present.has(id) ? current[index++] : id);
+      return uniqueLogicalMetricIds(order.concat(current.slice(index)), 500);
     }
 
     function initializeMetricPresentation(payload, options) {
@@ -14534,7 +14573,9 @@
       }
       const model = buildMetricPresentationModel(payload);
       const storageKey = buildMetricPresentationStorageKey(payload);
-      const persistedCandidate = resolveMetricPresentationPersistedCandidate(storageKey, forceDefault);
+      const persistedCandidate = options?.projectConfig
+        ? {source: "server", payload: options.projectConfig}
+        : resolveMetricPresentationPersistedCandidate(storageKey, forceDefault);
       const persistedBeforeSellerPriceMigration = persistedCandidate.payload;
       const authDiscountPresentation = persistedBeforeSellerPriceMigration && persistedBeforeSellerPriceMigration.presentation || {};
       const requiresAuthenticatedDiscountMigration = !!(
@@ -14591,6 +14632,7 @@
       state.metricPresentation.logicalMetrics = model.logicalMetrics;
       state.metricPresentation.logicalById = model.logicalById;
       state.metricPresentation.logicalIdByScopedKey = model.logicalIdByScopedKey;
+      state.metricPresentation.savedOutsidePage = savedMetricsOutsidePage(model, persisted);
       const defaultOrder = unifiedMetricDefaultOrder(model);
       const persistedPresentation = persisted && persisted.presentation
         ? persisted.presentation
@@ -14694,10 +14736,8 @@
             state.metricPresentation.unifiedDisplay[id] = normalizeMetricDisplayStatus(setting.display);
           }
         });
-        state.metricPresentation.unifiedOrder.sort(function(a, b) {
-          const left = preservedById.get(a), right = preservedById.get(b);
-          return (left ? left.rank : Infinity) - (right ? right.rank : Infinity) || 0;
-        });
+        const carried = Array.from(preservedById.keys()).sort((a, b) => preservedById.get(a).rank - preservedById.get(b).rank);
+        state.metricPresentation.unifiedOrder = mergeMetricPageOrder(state.metricPresentation.unifiedOrder, carried);
       }
       // Insert a newly available total next to the original mean, keeping manual moves intact.
       const positionId = model.logicalIdByScopedKey.get(scopedMetricLookupKey("total", "avg_position_avg"));
@@ -14714,6 +14754,7 @@
         }
       }
       pruneExpandedMetricPresentationAnchors();
+      if (options?.projectConfig) return metricPresentationStoragePayload();
       persistMetricPresentation({skipServer: true});
       if (
         persistedCandidate.source === "local_migration"
@@ -14727,8 +14768,7 @@
         persistMetricPresentation({
           serverBaseRevision: persistedCandidate.source === "local_migration"
             ? 0
-            : Number(state.metricPresentation.serverConfig.revision || 0),
-          serverBaseConfig: persistedBeforeSellerPriceMigration
+            : Number(state.metricPresentation.serverConfig.revision || 0)
         });
       }
       renderMetricPresentationPanel(payload);
@@ -14828,10 +14868,23 @@
       }
     }
 
+    function metricPresentationStoragePayload() {
+      const payload = buildMetricPresentationPersistedPayload();
+      // The modal edits the current rows only. Both storage layers need the complete preferences.
+      const outside = state.metricPresentation.savedOutsidePage;
+      if (outside) {
+        const page = payload.presentation;
+        page.display = {...outside.display, ...page.display};
+        page.order = mergeMetricPageOrder(outside.order, page.order);
+        payload.expanded_anchors = uniqueLogicalMetricIds(outside.anchors.concat(payload.expanded_anchors), 500);
+      }
+      return payload;
+    }
+
     function persistMetricPresentation(options) {
       const normalizedOptions = options || {};
       const storageKey = state.metricPresentation.storageKey;
-      const payload = buildMetricPresentationPersistedPayload();
+      const payload = metricPresentationStoragePayload();
       writeMetricPresentationLocalCache(storageKey, payload);
       if (normalizedOptions.skipServer) {
         if (!state.metricPresentation.serverConfig.dirty) {
@@ -14843,8 +14896,7 @@
       }
       const serverConfig = state.metricPresentation.serverConfig || {};
       if (!serverConfig.dirty) {
-        serverConfig.pendingBaseConfig = normalizedOptions.serverBaseConfig
-          || serverConfig.materializedConfig
+        serverConfig.pendingBaseConfig = serverConfig.materializedConfig
           || serverConfig.config
           || null;
         serverConfig.retryCount = 0;
@@ -15003,12 +15055,19 @@
           const latestLocalPayload = metricPresentationConfigOrEmpty(
             serverConfig.desiredConfig || configPayloadNormalized
           );
+          // Compare like-for-like. A migration or a pair projected onto a single
+          // scope is not a user edit and must not overwrite a newer directory revision.
+          const project = config => state.composition && config
+            ? initializeMetricPresentation(state.composition, {projectConfig: config})
+            : config;
+          const base = project(baseConfigPayload);
+          const remote = project(serverConfig.config);
           serverConfig.desiredConfig = rebaseMetricPresentationConfig(
-            baseConfigPayload,
+            base,
             latestLocalPayload,
-            serverConfig.config
+            remote
           );
-          serverConfig.pendingBaseConfig = serverConfig.config;
+          serverConfig.pendingBaseConfig = remote;
           serverConfig.pendingBaseRevision = Number(serverConfig.revision) || 0;
           serverConfig.dirty = true;
           if (state.composition && serverConfig.config) {

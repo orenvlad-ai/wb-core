@@ -128,6 +128,14 @@ def run():
         expect(page.locator("#mt-edit")).to_contain_text("Выбрано")
         confirm()
         page.locator("#mt-list").click()
+        page.locator("#mt-find").fill("total_stock_total")
+        page.locator("#mt-body .name").focus()
+        expect(page.locator("#mt-tip")).to_contain_text("на складах WB + доступный остаток FBS")
+        shot(page, "09-stock-tooltip")
+        promo_id = "pair::avg_promo_entry_price_best::promo_entry_price_best"
+        page.locator("#mt-find").fill("avg_promo_entry_price_best")
+        page.locator("#mt-body [data-field=display]").select_option("hidden")
+        confirm()
         page.locator("#mt-find").fill("orderCount")
         page.locator("#mt-body [data-field=display]").select_option("hidden")
         confirm()
@@ -143,7 +151,35 @@ def run():
             table.locator("[data-metric-list-filter]").select_option("all")
             return table.locator('[data-metric-config-row][data-total-metric-key="total_orderCount"] [data-metric-display-select]')
 
+        def check_absent_promo():
+            table.wait_for_function("() => !state.metricPresentation.serverConfig.dirty")
+            values = table.evaluate("""async id => {
+              const view = state.metricPresentation;
+              const remote = await fetch(metricPresentationUserConfigPath(), {headers: personalConfigRequestHeaders()});
+              const local = JSON.parse(localStorage.getItem(view.storageKey));
+              return [view.logicalById.has(id), local.presentation.display[id],
+                      (await remote.json()).config.presentation.display[id]];
+            }""", promo_id)
+            assert values == [False, "hidden", "hidden"], values
+
         expect(quick()).to_have_value("hidden")
+        check_absent_promo()
+        # Migrate a legacy preference while both scopes are absent, then return to the full pair.
+        assert table.evaluate("""id => {
+          const [, total, sku] = id.split("::");
+          const options = [total, sku].map((value, i) => ({value, label:value, scope_group_id:i ? "sku" : "total"}));
+          const full = buildMetricPresentationModel({filter_surface:{controls:[{control_id:"metric", options}]}});
+          const legacy = normalizePersistedMetricPresentation({version:3, scopes:{
+            total:{display:{[total]:"hidden"}}, sku:{display:{[sku]:"shown"}}
+          }});
+          const outside = savedMetricsOutsidePage(state.metricPresentation, legacy);
+          const display = Object.fromEntries(Object.entries(outside.display).sort());
+          const restored = alignPersistedMetricScopes(full, {version:5, presentation:{display}});
+          const edited = alignPersistedMetricScopes(full, {version:5, presentation:{display:{...display,[id]:"collapsed"}}});
+          const order = mergeMetricPageOrder(["a", id, "b"], ["b","a","c"]);
+          return restored.presentation.display[id] === "hidden" && Object.keys(restored.presentation.display).length === 1
+            && edited.presentation.display[id] === "collapsed" && order.join() === ["b",id,"a","c"].join();
+        }""", promo_id)
         # Older merged catalogs still contain the retired seller average alongside the weighted row.
         assert table.evaluate("""() => {
           const options = ["avg_price_seller_discounted", "weighted_price_seller_discounted", "price_seller_discounted"]
@@ -163,9 +199,52 @@ def run():
             return view["display"].get("pair::total_orderCount::orderCount") == "collapsed"
         with table.expect_response(collapsed_saved):
             _set_metric_display_status(table, scope_id="total", metric_key="total_orderCount", status="collapsed")
+        check_absent_promo()
+        # A directory change during auto-migration wins over the old, unedited projection.
+        for version, expand in ((3, False), (5, False), (3, True), (5, True)):
+            probe = colleague.new_page()
+            writes = []
+
+            def snapshot(value, revision):
+                if version == 3:
+                    config = {"version": 3, "scopes": {"total": {"display": {"total_orderSum": value}}}}
+                else:
+                    config = {"version": 5, "presentation": {"display": {"pair::total_orderSum::orderSum": value}}}
+                return dict(status="ok", revision=revision, config=config)
+
+            def concurrent_view(route):
+                if route.request.method == "GET":
+                    return route.fulfill(json=snapshot("hidden", 1))
+                writes.append(route.request.post_data_json)
+                if len(writes) == 1:
+                    if expand:
+                        probe.evaluate("""() => {
+                          const page = state.composition;
+                          page.filter_surface.controls.find(c => c.control_id === "metric").options.push(
+                            {value:"orderSum", label:"orderSum", scope_group_id:"sku"});
+                          initializeMetricPresentation(page, {preserveExistingPresentation:true});
+                          setMetricDisplayStatusForScope("total", "total_orderCount", "collapsed");
+                          persistMetricPresentation();
+                        }""")
+                    return route.fulfill(status=409, json=dict(status="conflict", current=snapshot("shown", 2)))
+                return route.fulfill(json=dict(status="ok", revision=3, config=writes[-1]["config"]))
+
+            probe.route("**" + http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH, concurrent_view)
+            probe.goto(vitrina)
+            probe.wait_for_function("() => state.metricPresentation.serverConfig.revision === 3")
+            assert [w["base_revision"] for w in writes] == [1, 2]
+            first, retry = (w["config"]["presentation"]["display"] for w in writes)
+            assert first["total::total_orderSum"] == "hidden"
+            assert retry["pair::total_orderSum::orderSum" if expand else "total::total_orderSum"] == "shown", version
+            if expand:
+                assert retry["pair::total_orderCount::orderCount"] == "collapsed"
+            probe.close()
         page.locator("#mt-body [data-field=display]").select_option("shown")
         expect(page.locator("#mt-feedback")).to_contain_text("изменил")
         page.reload()
+        page.locator("#mt-find").fill("avg_promo_entry_price_best")
+        expect(page.locator("#mt-body [data-field=display]")).to_have_value("hidden")
+        shot(page, "10-retained-promo")
         page.locator("#mt-find").fill("orderCount")
         expect(page.locator("#mt-body [data-field=display]")).to_have_value("collapsed")
         # This fixture serves orderSum as TOTAL-only. The directory knows both sides.
