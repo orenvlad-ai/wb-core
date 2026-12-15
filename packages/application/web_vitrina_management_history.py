@@ -351,7 +351,8 @@ def dated_parameters(conn: Any, day: str) -> tuple[Any, Any] | None:
             return None
         record = conn.execute('SELECT * FROM ' + table + ' WHERE block_key=? AND effective_date<=? ORDER BY effective_date DESC,revision DESC,created_at DESC LIMIT 1', (block, day)).fetchone()
         if record is None: return None
-        results.append(parse(record))
+        from packages.application.management_tax import for_proxy
+        results.append(for_proxy(conn, day, parse(record)))
     return tuple(results)
 
 

@@ -1247,8 +1247,10 @@
     },
     "operator_policy": {
       "patterns": [
+        "apps/management_tax_smoke.py",
         "packages/application/operator_policy.py",
         "packages/application/operator_policy_history.py",
+        "packages/application/management_tax.py",
         "packages/application/operator_operations.py",
         "packages/adapters/registry_upload_http_entrypoint.py",
         "packages/application/calculation_parameters.py",
@@ -1273,6 +1275,10 @@
         [
           "python3",
           "apps/operator_policy_history_smoke.py"
+        ],
+        [
+          "python3",
+          "apps/management_tax_smoke.py"
         ],
         [
           "python3",
@@ -1836,6 +1842,7 @@
         "packages/application/promo_historical_recovery.py",
         "packages/application/historical_dated_inputs.py",
         "packages/application/operator_policy_history.py",
+        "packages/application/management_tax.py",
         "packages/application/vitrina_incident_rematerialization.py",
         "packages/application/wb_incident_policy.py"
       ],

@@ -33,7 +33,7 @@ def main():
                 with urlopen(req) as response:return response.status,json.load(response)
             except HTTPError as error:return error.code,json.load(error)
         try:
-            payload={'effective_date':DAY,'buyout_rate':'1','tax_rate':'0.1'}
+            payload={'effective_date':DAY,'buyout_rate':'1','tax_rate':'0.06'}
             code,preview=request(web.DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH,payload);assert code==200
             payload['preview_fingerprint']=preview['preview_fingerprint'];identity='oppolicy_'+'b'*32;payload['_operator_request_id']=identity
             with busy(runtime.runtime_dir),patch.object(entry.calculation_parameters_block,'create_version',side_effect=AssertionError('HTTP native apply')):
@@ -64,9 +64,23 @@ def main():
             saved=op.accept
             def lose(*args,**kwargs):saved(*args,**kwargs);raise RuntimeError('lost response after accepted')
             # Separate kind avoids an intentional pending-command business conflict.
-            v4={'tax_rate':'0.1'};v4['preview_fingerprint']=entry.proxy_v4_parameters_block.preview_tax_version(v4)['preview_fingerprint'];late='oppolicy_'+'f'*32
-            with patch.object(op,'accept',side_effect=lose):code,result=request(web.DEFAULT_PROXY_V4_PARAMETERS_PATH,{**v4,'_operator_request_id':late},late)
+            assert request(web.DEFAULT_PROXY_V4_PARAMETERS_PATH, {"tax_rate": "0.1"})[0] == 422
+            assert not web._user_can_access_path(supply, web.DEFAULT_MANAGEMENT_TAX_PATH)
+            code, calendar = request(web.DEFAULT_MANAGEMENT_TAX_PATH)
+            assert code == 200 and calendar["current"]["rate_pct"] == "6.00"
+            late='oppolicy_'+'f'*32
+            change={"rate_pct":"9.25","effective_from":"2027-01-01","base_revision":calendar["revision"]}
+            with patch.object(op,'accept',side_effect=lose):
+                code,result=request(web.DEFAULT_MANAGEMENT_TAX_PATH,change,late)
             assert code==200 and result['acceptance']['operation_id']==late,result
+            assert result["acceptance"]["state"]=="completed"
+            assert request(web.DEFAULT_MANAGEMENT_TAX_PATH, change, late)[1]["acceptance"] == result["acceptance"]
+            assert request(web.DEFAULT_MANAGEMENT_TAX_PATH, {**change,"rate_pct":"9"}, late)[0]==422
+            assert request(web.DEFAULT_MANAGEMENT_TAX_PATH, change, 'oppolicy_'+'9'*32)[0]==422
+            readback = request(web.DEFAULT_MANAGEMENT_TAX_PATH)[1]
+            assert readback["rates"][-1]=={"effective_from":"2027-01-01","rate_pct":"9.25"}
+            assert readback["revision"]==calendar["revision"]+1 and readback["current"]==calendar["current"]
+            assert request(op.PATH+'management_tax/'+late)[1]["operation"]["state"]=="completed"
         finally:server.shutdown();server.server_close();thread.join(timeout=5)
     print('operator_policy_http_smoke: PASS busy/no HTTP apply/actor/permissions/exact GET/known-unsaved/alias/after-save readback')
 if __name__=='__main__':main()

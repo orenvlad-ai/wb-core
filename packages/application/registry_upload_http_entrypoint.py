@@ -1355,6 +1355,8 @@ class RegistryUploadHttpEntrypoint:
             now_factory=self.now_factory,
             timestamp_factory=self.activated_at_factory,
         )
+        from packages.application.management_tax import initialize as initialize_tax
+        initialize_tax(self.runtime)
         self.calculation_parameters_block = CalculationParametersBlock(runtime=self.runtime)
         self.proxy_v4_parameters_block = ProxyV4ParametersBlock(
             runtime=self.runtime,
@@ -8561,18 +8563,42 @@ class RegistryUploadHttpEntrypoint:
             "use the repo-owned reviewed-plan runner and its status/readback flow"
         )
 
+    def handle_management_tax_request(self):
+        from contextlib import closing
+        from packages.application import management_tax, operator_policy
+        from packages.business_time import current_business_date_iso
+        with closing(operator_policy.readonly(self.runtime.db_path)) as conn:
+            return management_tax.require_calendar(conn).public(current_business_date_iso(self.now_factory()))
+
+    def handle_management_tax_save_request(self, payload, *, actor):
+        from packages.application.management_tax import KIND
+        if not payload.get("_operator_request_id"):
+            raise ValueError("Для сохранения ставки нужен идентификатор операции.")
+        return self._accept_policy_command(KIND, payload, actor=actor)
+
     def handle_calculation_parameters_request(self) -> dict[str, Any]:
         return self.calculation_parameters_block.get_payload()
 
     def handle_calculation_parameters_preview_request(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return self.calculation_parameters_block.preview_version(payload)
+        return self.calculation_parameters_block.preview_version(self._with_shared_tax(payload))
+
+    def _with_shared_tax(self, payload):
+        from decimal import Decimal, InvalidOperation
+        day = str(payload.get("effective_date") or "")[:10]
+        rate = self.calculation_parameters_block.parameters_for_date(day).tax_rate
+        try:
+            if Decimal(str(payload.get("tax_rate", rate))) != rate:
+                raise ValueError("Ставка изменилась. Обновите параметры расчёта.")
+        except InvalidOperation as exc:
+            raise ValueError("Некорректная ставка.") from exc
+        return {**payload, "tax_rate": str(rate)}
 
     def handle_calculation_parameters_save_request(
         self, payload: Mapping[str, Any], *, actor: str
     ) -> dict[str, Any]:
-        return self._accept_policy_command('legacy_proxy',payload,actor=actor)
+        return self._accept_policy_command('legacy_proxy', self._with_shared_tax(payload), actor=actor)
 
     def handle_proxy_v4_parameters_request(self) -> dict[str, Any]:
         return self.proxy_v4_parameters_block.get_payload()
@@ -8580,12 +8606,12 @@ class RegistryUploadHttpEntrypoint:
     def handle_proxy_v4_parameters_preview_request(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return self.proxy_v4_parameters_block.preview_tax_version(payload)
+        raise ValueError("Налог настраивается в разделе «Настройки → Расчёты → Налоги».")
 
     def handle_proxy_v4_parameters_save_request(
         self, payload: Mapping[str, Any], *, actor: str
     ) -> dict[str, Any]:
-        return self._accept_policy_command('proxy_v4_tax',payload,actor=actor)
+        raise ValueError("Налог настраивается в разделе «Настройки → Расчёты → Налоги».")
 
     def _accept_policy_command(self,kind,payload,*,actor):
         from uuid import uuid4

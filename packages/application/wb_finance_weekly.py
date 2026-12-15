@@ -2053,6 +2053,7 @@ class WbFinanceWeeklyBlock:
             )
         }
         unknown: set[str] = set()
+        needs_tax_days = False
         for row in rows:
             check_deadline()
             points, fee = loyalty(row)
@@ -2061,6 +2062,8 @@ class WbFinanceWeeklyBlock:
             doc = str(row.get("docTypeName") or "").casefold()
             quantity = _decimal(row.get("quantity"))
             revenue = _decimal(row.get("retailPriceWithDisc"))
+            if revenue and doc in {"продажа", "возврат"} and not int(quantity):
+                needs_tax_days = True
             combined = revenue - _decimal(row.get("forPay"))
             acquiring = _decimal(row.get("acquiringFee"))
             adjustment = _decimal(row.get("additionalPayment"))
@@ -2247,6 +2250,24 @@ class WbFinanceWeeklyBlock:
             "profit_method_version": PROFIT_METHOD_VERSION,
             "profit_semantics_complete": coverage["unmatched_units"] == 0,
         }
+        if needs_tax_days and coverage_override is None:
+            # Quantity-free adjustments are legitimate money, but the cost
+            # ledger skips them. Preserve a separate complete revenue series.
+            daily: dict[str, list[Decimal]] = {}
+            for row in rows:
+                check_deadline()
+                doc = str(row.get("docTypeName") or "").casefold()
+                if doc not in {"продажа", "возврат"}:
+                    continue
+                operation, source = _operation_date(row, week_start)
+                key = "" if source == "week_start_fallback" else operation.isoformat()
+                pair = daily.setdefault(key, [ZERO, ZERO])
+                pair[0 if doc == "продажа" else 1] += _decimal(row.get("retailPriceWithDisc"))
+            coverage["tax_daily_rows"] = [
+                {"operation_date": day, "sales_revenue_rub": _money_text(sales),
+                 "returns_revenue_rub": _money_text(returns), "net_revenue_rub": _money_text(sales - returns)}
+                for day, (sales, returns) in sorted(daily.items())
+            ]
         return metrics, coverage, sorted(unknown)
 
     def _capitalization_reconciliation_legacy_deprecated(
@@ -3654,6 +3675,7 @@ class WbFinanceWeeklyBlock:
         }
 
     def build_payload(self) -> dict[str, Any]:
+        from packages.application import management_tax
         from packages.application.report_read_sources import report_connection, load_report_cost_book
 
         if self.shared_cost_is_candidate:
@@ -3668,6 +3690,7 @@ class WbFinanceWeeklyBlock:
             bootstrap=self.ensure_schema,
             operation="wb_finance_weekly_report_read",
         ) as conn:
+            schedule = management_tax.calendar(conn)
             shared = load_report_cost_book(self.runtime_dir)
             self._shared_cost_base = shared
             if shared is not None:
@@ -3739,6 +3762,8 @@ class WbFinanceWeeklyBlock:
                     "spp": spp,
                 }
             )
+            if schedule is not None:
+                management_tax.enrich_period(weeks[-1], schedule, row["week_start"], row["week_end"])
         return {
             "status": "ok",
             "contract_version": "wb_finance_weekly_v1",

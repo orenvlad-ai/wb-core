@@ -21,8 +21,8 @@ if str(ROOT) not in sys.path:
 
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_CALCULATION_PARAMETERS_PATH,
+    DEFAULT_MANAGEMENT_TAX_PATH,
     DEFAULT_PROXY_V4_PARAMETERS_PATH,
-    DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH,
     DEFAULT_SETTINGS_UI_PATH,
     _render_sheet_vitrina_settings_ui,
 )
@@ -32,6 +32,8 @@ class _Server(AbstractContextManager):
     def __init__(self) -> None:
         self.bodies: list[tuple[str, dict[str, object]]] = []
         self.saved = False
+        self.hold_calendar = threading.Event()
+        self.hold_calendar.set()
         self.server = ThreadingHTTPServer(("127.0.0.1", _free_port()), self._handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
@@ -71,20 +73,22 @@ class _Server(AbstractContextManager):
             self.bodies.append((path, body))
         if path == DEFAULT_CALCULATION_PARAMETERS_PATH:
             payload = _v3_payload()
-        elif path == DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH:
-            payload = {
-                "status": "preview_ready",
-                "effective_date": "2026-08-09",
-                "before_tax_rate_pct": "6",
-                "after_tax_rate_pct": "7",
-                "changed": True,
-                "preview_fingerprint": "sha256:test-preview",
-            }
-        elif path == DEFAULT_PROXY_V4_PARAMETERS_PATH:
+        elif path == DEFAULT_MANAGEMENT_TAX_PATH:
+            self.hold_calendar.wait(timeout=12)
+            current = {"effective_from": "2026-01-01", "rate_pct": "6.00"}
+            future = {"effective_from": "2027-01-01", "rate_pct": "7.25"}
             if method == "POST":
                 self.saved = True
-                payload={'status':'ok','acceptance':{'operation_id':body['_operator_request_id'],'domain':'proxy_v4_tax','document_kind':'proxy_v4_tax','accepted_at':'2026-08-09T08:00:00Z','durable_saved':True,'state':'processing','physical_applied':False,'primary_effect':'source_saved'}}
-            else:payload = _v4_payload(saved=False)
+                payload = {"status": "ok", "acceptance": {"operation_id": body["_operator_request_id"],
+                    "domain": "management_tax", "document_kind": "management_tax",
+                    "accepted_at": "2026-08-09T08:00:00Z", "durable_saved": True, "state": "completed",
+                    "physical_applied": False, "primary_effect": "source_saved"}}
+            else:
+                payload = {"business_date": "2026-08-09", "next_date": "2026-08-10",
+                           "revision": 2 if self.saved else 1, "current": current,
+                           "rates": [current, future] if self.saved else [current]}
+        elif path == DEFAULT_PROXY_V4_PARAMETERS_PATH:
+            payload = _v4_payload(saved=False)
         else:
             payload = {
                 "items": [],
@@ -127,6 +131,7 @@ def _v3_payload() -> dict[str, object]:
     }
     return {
         "status": "ready",
+        "business_date": "2026-08-09",
         "current": {
             "version_id": "calculation_parameters_proxy_v1_20260701",
             "effective_date": "2026-07-01",
@@ -271,12 +276,16 @@ def main() -> None:
                 if message.type == "error"
                 else None,
             )
+            server.hold_calendar.clear()
             response = page.goto(
                 server.base_url + DEFAULT_SETTINGS_UI_PATH + "#user-directory",
                 wait_until="domcontentloaded",
             )
             if response is None or response.status != 200:
                 raise AssertionError("Settings V4 page did not return HTTP 200")
+            page.wait_for_function("() => document.querySelector('#calculationEffectiveDate').value !== ''", timeout=8000)
+            assert page.locator("#calculationEffectiveDate").input_value() == "2026-08-09"
+            server.hold_calendar.set()
             page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
             page.wait_for_function("() => document.querySelector('#proxyV4TaxRate')?.value === '6'")
             panel = page.locator('[data-settings-group-panel="user-directory"]')
@@ -292,7 +301,8 @@ def main() -> None:
                 "Агентское вознаграждение WB",
                 "2026-07-20 — 2026-07-26",
                 "Действует последняя подтверждённая immutable V4 version.",
-                "Combined 1–3 READY weeks в справочной таблице выше — только аналитическая информация",
+                "Данные за 1–3 недели в таблице выше даны для справки.",
+                "Ставка налога задаётся на вкладке «Налоги».",
                 "последняя подтверждённая неделя: 2026-07-27 — 2026-08-02",
                 "source mode: latest_confirmed_week",
                 "latest candidate: последняя подтверждённая неделя: 2026-07-27 — 2026-08-02",
@@ -318,23 +328,29 @@ def main() -> None:
             if finance_cells[-2:] != ["—", "15%"]:
                 raise AssertionError(f"missing latest Finance cell/combined fallback drifted: {finance_cells}")
 
-            page.locator("#proxyV4TaxRate").fill("7")
-            page.locator("#previewProxyV4TaxButton").click()
-            page.wait_for_function("() => !document.querySelector('#saveProxyV4TaxButton')?.disabled")
-            page.locator("#saveProxyV4TaxButton").click()
+            assert page.locator("#calculationEffectiveDate").input_value() == "2026-08-09"
+            assert not page.locator("#proxyV4TaxRate").is_editable()
+            assert page.locator('[data-calculation-rate="tax_rate"]').get_attribute("readonly") is not None
+            page.locator('[data-formula="tax"]').click()
+            page.locator("#taxAdd").click()
+            assert page.locator("#taxStart").input_value() == "2027-01-01"
+            page.locator("#taxPercent").fill("7,25")
+            page.locator("#taxSave").click()
             page.wait_for_selector('#policyAcceptance .ff-operation-check')
-            if page.locator('#policyAcceptance .ff-operation-status').inner_text()!='Обрабатывается':raise AssertionError('Saved source must retain pending publication state')
-            v4_posts = [body for path, body in server.bodies if path in {DEFAULT_PROXY_V4_PARAMETERS_PATH, DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH}]
-            if len(v4_posts) != 2 or any("effective_date" in body for body in v4_posts):
-                raise AssertionError(f"V4 browser must never submit manual effective_date: {v4_posts}")
-            if any(set(body) - {"tax_rate", "preview_fingerprint", "_operator_request_id"} for body in v4_posts):
-                raise AssertionError(f"V4 browser submitted non-tax editable fields: {v4_posts}")
+            page.wait_for_selector('#taxHistory .is-upcoming')
+            assert "7,25%" in page.locator("#taxHistory .is-upcoming").inner_text()
+            assert "6%" in page.locator("#taxHistory .is-current").inner_text()
+            assert len(server.bodies) == 1
+            path, body = server.bodies[0]
+            assert path == DEFAULT_MANAGEMENT_TAX_PATH
+            assert body.pop("_operator_request_id").startswith("oppolicy_")
+            assert body == {"rate_pct": "7.25", "effective_from": "2027-01-01", "base_revision": 1}
             page.screenshot(path=str(Path(temp_dir) / "proxy-v4-settings.png"), full_page=True)
             if page_errors or console_errors:
                 raise AssertionError(f"browser errors: page={page_errors} console={console_errors}")
             browser.close()
     print("proxy_v4_settings_v3_v4_blocks: ok")
-    print("proxy_v4_settings_tax_auto_effective_date: ok")
+    print("shared_management_tax_future_effective_date: ok")
     print("proxy_v4_settings_rates_source_status_no_errors: ok")
 
 

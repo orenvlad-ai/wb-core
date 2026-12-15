@@ -138,7 +138,7 @@ MATERIAL_TABLES = (
         "fbo_forward_cost_effects", "fbo_forward_cost_config",
         "warehouse_archival_estimate_versions", "warehouse_archival_estimate_rows", "warehouse_archival_estimate_active",
         "warehouse_functional_read_models", "warehouse_wb_snapshots", "warehouse_business_projection_current_rows",
-        "calculation_parameter_versions", "proxy_v4_parameter_versions",
+        "calculation_parameter_versions", "proxy_v4_parameter_versions", "management_tax_parameter_versions",
         "sku_action_events",
         "inventory_history_captures", "inventory_history_components", "inventory_history_finalizations",
     )],
@@ -460,6 +460,7 @@ def pin_proxy_repair_sources(conn):
     """Exact compact source boundary before the existing bounded V4 rebuild."""
     tables = ("registry_upload_current_state", "registry_upload_config_v2",
         "sheet_vitrina_v1_calculation_parameter_versions", "sheet_vitrina_v1_proxy_v4_parameter_versions",
+        "sheet_vitrina_v1_management_tax_parameter_versions",
         "wb_finance_weekly_aggregates", "wb_finance_weekly_sync")
     placeholders = ",".join("?" for _ in tables)
     queries = [(f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders}) ORDER BY name", tables),
