@@ -84,7 +84,10 @@ class ManagementTax(unittest.TestCase):
             _accept(runtime, "2027-02-01", "7", 2)
             _accept(runtime, "2027-01-01", "12", 3, op="b")
             with closing(sqlite3.connect(runtime.db_path)) as conn:
-                tax.validate_new_parameters(conn, "legacy_proxy", risky, PROXY_BLOCK_KEY)
+                tax.validate_new_parameters(conn, "legacy_proxy", replace(
+                    risky, tax_rate=Decimal(".07")), PROXY_BLOCK_KEY)
+                with self.assertRaisesRegex(ValueError, "Ставка изменилась"):
+                    tax.validate_new_parameters(conn, "legacy_proxy", risky, PROXY_BLOCK_KEY)
                 with self.assertRaisesRegex(ValueError, "100%"):
                     tax.validate_new_parameters(conn, "legacy_proxy", replace(
                         risky, effective_date="2026-12-20"), PROXY_BLOCK_KEY)

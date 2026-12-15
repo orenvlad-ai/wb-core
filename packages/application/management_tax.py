@@ -150,7 +150,10 @@ def validate_new_parameters(conn, kind, params, block):
         f"SELECT MIN(effective_date) FROM {NATIVE[kind]} WHERE block_key=? AND effective_date>?",
         (block, start),
     ).fetchone()[0]
-    _check_retained(params, schedule.at(start))
+    active = schedule.at(start)
+    if kind == "legacy_proxy" and active and params.tax_rate != active.percent / HUNDRED:
+        raise ValueError("Ставка изменилась. Обновите параметры расчёта.")
+    _check_retained(params, active)
     for rate in schedule.rates:
         if start < rate.start and (end is None or rate.start < end):
             _check_retained(params, rate)

@@ -248,7 +248,10 @@ class CalculationParametersBlock:
             return for_proxy(conn, target, DEFAULT_PROXY_PARAMETERS if row is None else _parameters_from_row(row))
 
     def preview_version(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from packages.application.management_tax import validate_new_parameters
         parameters = _parameters_from_payload(payload)
+        with _connect(self.runtime.db_path) as conn:
+            validate_new_parameters(conn, "legacy_proxy", parameters, PROXY_BLOCK_KEY)
         current = self.parameters_for_date(parameters.effective_date)
         normalized = parameters.public()
         fingerprint = _settings_fingerprint(normalized)
