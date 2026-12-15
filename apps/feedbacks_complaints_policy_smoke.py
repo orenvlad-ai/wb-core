@@ -1,0 +1,217 @@
+"""End-to-end local complaint selection with synthetic reviews. No seller or OpenAI I/O."""
+from collections import Counter
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase, main
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from playwright.sync_api import sync_playwright
+from apps import seller_portal_feedbacks_complaint_submit as submit
+from apps import seller_portal_feedbacks_complaints_scout as scout
+from apps.seller_portal_feedbacks_complaints_status_sync import _apply_status_updates
+from apps.seller_portal_feedbacks_complaints_status_sync_smoke import _record
+from apps.sheet_vitrina_v1_feedbacks_auto_complaints_smoke import FakeFeedbacksBlock, _row
+from packages.adapters.openai_feedbacks_ai import OpenAiFeedbacksAnalysisProvider
+from packages.application import feedback_complaints_policy as policy
+from packages.application import sheet_vitrina_v1_feedbacks_ai as ai
+from packages.application import sheet_vitrina_v1_feedbacks_complaints as complaints
+from packages.application.sheet_vitrina_v1_feedbacks import _normalize_feedback_row
+from packages.application.sheet_vitrina_v1_feedbacks_auto_complaints import SheetVitrinaV1FeedbacksAutoComplaintsBlock
+
+NOW = datetime(2026, 5, 8, 8, tzinfo=timezone.utc)
+MODEL = "gpt-6.3-astra"
+
+
+def feedback(identity, **kw):
+    return {**_row(identity, "2026-05-08T06:01:00Z", 1), "text": "На куртке разошёлся шов", **kw}
+
+
+class Provider:
+    def __init__(self):
+        self.batches = []
+
+    def list_models(self):
+        return [MODEL, "gpt-5.5"]
+
+    def analyze_batch(self, *, prompt, model, rows, schema):
+        assert model == MODEL and schema == ai.analysis_json_schema()
+        verify = prompt.endswith(ai.VERIFY_PROMPT)
+        self.batches.append((verify, [row["feedback_id"] for row in rows]))
+        results = []
+        for row in rows:
+            assert "answer_text" not in row and "initial_fit" not in row
+            key = row["feedback_id"]
+            fit = "no" if key == "negative" else ("yes" if verify and key != "uncertain" else "review")
+            quote = "посторонняя цитата" if key == "invented" else "На куртке разошёлся шов"
+            results.append(dict(feedback_id=key, complaint_fit=fit, evidence=quote,
+                confidence="medium" if key == "weak" else "high",
+                category="spam_ad_text" if verify and key == "disagreement" else "not_about_product",
+                reason=f"На карточке стекла обсуждается одежда «{quote}»."))
+        return list(reversed(results)), {"model": MODEL}
+
+
+class Complaints(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.provider = Provider()
+        self.ai = ai.SheetVitrinaV1FeedbacksAiBlock(runtime_dir=self.root, provider=self.provider,
+            min_analyze_interval_seconds=0)
+        self.ai.save_prompt({"prompt": ai.STARTER_PROMPT, "model": MODEL})
+        self.source = FakeFeedbacksBlock([])
+        self.complaints = complaints.SheetVitrinaV1FeedbacksComplaintsBlock(runtime_dir=self.root)
+        self.block = SheetVitrinaV1FeedbacksAutoComplaintsBlock(runtime_dir=self.root, feedbacks_block=self.source,
+            feedbacks_ai_block=self.ai, complaints_block=self.complaints, now_factory=lambda: NOW, sleep_fn=lambda _: None)
+
+    def test_model_and_read_only_preset(self):
+        provider = OpenAiFeedbacksAnalysisProvider()
+        payload = provider._build_payload(model=MODEL, rows=[], prompt="test", schema=ai.analysis_json_schema(), include_temperature=True)
+        self.assertEqual(payload["reasoning"], {"effort": "medium"})
+        self.assertNotIn("temperature", payload)
+        self.assertFalse(payload["store"])
+        store = self.ai.prompt_store
+        original = json.dumps(dict(updated_at=ai.LEGACY_PRESET_DATE, model="gpt-5.5", prompt="legacy"))
+        store.path.write_text(original)
+        with patch.object(ai, "LEGACY_PRESET_SHA256", policy.prompt_key("legacy")):
+            before = self.ai.get_prompt()
+            self.assertEqual((before["model"], before["prompt"]), (MODEL, ai.STARTER_PROMPT))
+            self.assertEqual(store.path.read_text(), original)
+            self.ai.save_prompt({"prompt": "legacy", "model": "gpt-5.5"})
+            self.assertEqual(store.read().model, "gpt-5.5")
+            self.assertFalse(store.read().upgraded)
+
+    def test_two_pass_and_negative_cache(self):
+        raw = _normalize_feedback_row({"id":"excluded","text":"Только доставка", "excludedFromRating":{
+            "isExcluded":True,"reasons":["notProduct"]}})
+        rows = [feedback(k) for k in ("verified", "negative", "weak", "uncertain", "disagreement", "invented")]
+        rows += [raw, feedback("tags", text="", review_tags=["Качество"]), feedback("old", has_newer_feedback=True)]
+        counts = Counter()
+        results = self.block._analyze_rows(rows, counts)
+        self.assertEqual([r["feedback_id"] for r in results], ["verified"])
+        self.assertEqual([x for verify, keys in self.provider.batches if verify for x in keys],
+                         ["verified", "weak", "uncertain", "disagreement", "invented"])
+        self.assertEqual(sum(counts.values()), 8)
+        self.assertEqual(counts["category_disagreement"], 1)
+        self.assertEqual(counts["unverified_quote"], 1)
+        before = len(self.provider.batches)
+        self.block._analyze_rows([rows[1]], counts)
+        self.assertEqual(len(self.provider.batches), before)
+        self.assertEqual(counts["unchanged_negative"], 1)
+        self.block._analyze_rows([dict(rows[1], pros="уточнение")], counts)
+        self.ai.save_prompt({"prompt": "custom", "model": MODEL})
+        self.block._analyze_rows([rows[1]], counts)
+        self.assertEqual(len(self.provider.batches), before + 2)
+        frozen = {"ai_by_id": {"verified": results[0]}}
+        self.assertFalse(policy.validate_selection(frozen, dict(rows[0], answer_text="Спасибо")))
+        for changes in (dict(text="Товар"), dict(nm_id=1), dict(excluded_from_rating=True), dict(review_tags=["Брак"])):
+            self.assertTrue(policy.validate_selection(frozen, dict(rows[0], **changes)))
+        self.assertTrue(policy.validate_selection({}, rows[0]))
+
+    def test_guard_failure_stops_checkpoint(self):
+        self.source.rows = [feedback("verified")]
+        self.block.store.save_schedules([{"id":"daily", "enabled":True}])
+        schedule = self.block.store.read()["schedules"][0]
+        def run(config):
+            self.assertTrue(config.require_frozen_selection)
+            return dict(run_id="fixture", session={"ok": True}, navigation={"success": False},
+                        final_conclusion="no_submit_clicked", candidates=[{"feedback_id":"verified"}], errors=[])
+        with patch("apps.seller_portal_feedbacks_complaint_submit.run_submit", side_effect=run), \
+             patch("apps.seller_portal_feedbacks_complaint_submit.LOCAL_OUTPUT_ROOT", self.root):
+            self.block._start_run(schedule, trigger_source="scheduled", due_at=NOW, async_run=False)
+        result = self.block.list_runs()["runs"][0]
+        self.assertEqual(result["status"], "error", result)
+        self.assertEqual(result["error_count"], 1)
+        self.assertEqual(result["blocker_reason"], "complaint_navigation_failed")
+        self.assertFalse(self.block.store.read()["schedules"][0]["last_success_at"])
+        self.assertFalse(self.complaints.journal.list_records())
+        for report in ({"final_conclusion":"source_error"}, {"ui":{"submit_ui":{"blocker":"not found"}}},
+                       {"final_conclusion":"no_submit_clicked"}, {"errors":[{"stage":"api_feedbacks"}]}):
+            self.assertEqual(complaints._submit_selected_row_result("verified", report)["status"], "error")
+
+    def test_category_substitution_never_reaches_send(self):
+        category = "Нецензурная лексика"
+        candidate = {"feedback_id": "key", "ai": {"category_label": category, "reason": "Цитата"}}
+        for offered in (["Другое"], [category]):
+            with patch.multiple(submit, to_dry_run_config=lambda _: None, config_from_dry_run=lambda *a, **k: None,
+                    resolve_feedback_actionability=lambda *a, **k: {"actionable_row_found": True},
+                    click_open_row_menu_complaint_action=lambda _: {"ok": True}, _wait_settle=lambda *a: None,
+                    extract_complaint_modal_state=lambda _: {"opened": True, "categories": offered},
+                    submit_button_state=lambda *a: {}, detect_complaint_success_state=lambda _: {},
+                    click_complaint_category=lambda *a: {"ok": True, "label": "Другое"},
+                    close_modal_without_submit=lambda _: "escape"):
+                modal = submit.submit_one_candidate(None, SimpleNamespace(dry_run=False), candidate,
+                    feedback("key"), {}, self.complaints.journal, run_id="fixture")
+            self.assertFalse(modal["submit_clicked"])
+            self.assertEqual(modal["close_method"], "escape")
+            report = {"candidates": [dict(candidate, modal=modal, skip_reason=modal["blocker"])]}
+            self.assertEqual(complaints._submit_selected_row_result("key", report)["status"], "error")
+
+    def test_acknowledgement_bound_to_originating_request(self):
+        url = "https://seller-reviews.wildberries.ru/ns/fa-seller-api/reviews-ext-seller-portal/api/v2/feedbacks/complaints"
+        def proof(identity="key", description="quote", endpoint=url, method="PATCH", error=False, status=200):
+            body = {"feedbackId": identity, "feedbackComplaint": {"explanation": description}}
+            request = SimpleNamespace(post_data=json.dumps(body), method=method)
+            response = SimpleNamespace(url=endpoint, status=status, request=request)
+            return submit._acknowledged_feedback(response, {"error": error}, target_feedback_id="key",
+                                                 intended_description="quote")
+        self.assertEqual(proof(), "key")
+        for changes in (dict(identity="other"), dict(description="changed"), dict(endpoint=url + "/unrelated"),
+                        dict(method="GET"), dict(error=True), dict(error=None), dict(status=400)):
+            self.assertEqual(proof(**changes), "")
+
+    def test_direct_navigation_and_strict_receipts(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="<h1>Отзывы</h1>Ждут ответа · Есть ответ"))
+            report = scout.navigate_to_feedbacks_questions(page, SimpleNamespace(start_url=scout.DEFAULT_START_URL, timeout_ms=1000))
+            self.assertEqual(report["method"], "reviews_list")
+            page.set_content("<h1>Отзывы</h1> Войти по номеру телефона")
+            self.assertFalse(scout._reviews_list_ready(page))
+            page.set_content("""<table><tbody><tr data-testid="Base-table-row" role="button">
+              <td data-feedback-id="wb_abc-deF12">Телефон, артикул 12345678</td>
+              <td>Причина</td><td>Другое</td><td>Отзыв клиента</td><td data-column="status">Отклонена</td></tr></tbody></table>
+              <style>td {height:35px;min-width:85px}</style>""")
+            parsed = scout.extract_visible_complaint_rows(page, max_rows=10)
+            browser.close()
+        self.assertEqual(len(parsed), 1)
+        row = parsed[0]
+        self.assertEqual(row["hidden_ids"]["feedback_id"], "wb_abc-deF12")
+        self.assertEqual(row["decision_label"], "rejected")
+        spoof = scout.parse_complaint_candidate({"text": "Отзыв\nОдобрена\nРешение\nЗапрошены сведения"})
+        self.assertEqual(spoof["decision_label"], "")
+        self.assertEqual(scout._guess_decision("Не одобрена"), "rejected")
+        self.assertEqual(scout._guess_decision("Отказ от заказа"), "")
+        self.assertEqual(scout._extract_feedback_id({}, [], "feedbackId=wb_abc-deF12"), "")
+        journal = self.complaints.journal
+        journal.create_or_update(_record("wb_abc-deF12", "Отзыв клиента", "Другое"))
+        unknown = dict(row, decision_label="")
+        from packages.application.feedback_complaints_dispatch import ComplaintDeferred
+        from packages.application.feedback_complaints_readback import exact_fresh_confirmation
+        receipt = dict(run_id="fresh", finished_at="now", readback_contract="seller_feedback_exact_v1",
+            session={"ok": True, "live_supplier_context": {"supplier_id": "seller"}},
+            my_complaints={"success": True, "answered": {"rows": [unknown]}})
+        with self.assertRaises(ComplaintDeferred):
+            exact_fresh_confirmation(receipt, feedback_id="wb_abc-deF12", seller_id="seller", request_id="fresh")
+        report = {"session":{"live_supplier_context":{"supplier_id":"seller"}}}
+        _apply_status_updates(report, journal, journal.list_records(), {"answered":{"rows":[unknown]},
+                              "pending":{"rows":[row]}}, run_id="duplicate", strict_identity=True)
+        self.assertEqual(report["aggregate"]["statuses_updated"], 0)
+        self.assertEqual(report["aggregate"]["ambiguous_targets"], 1)
+        for observed in ([unknown], [dict(row, hidden_ids={})], [row, dict(row, decision_label="approved")], [row]):
+            report = {"session":{"live_supplier_context":{"supplier_id":"seller"}}}
+            _apply_status_updates(report, journal, journal.list_records(), {"answered":{"rows":observed}},
+                                  run_id="check", strict_identity=True)
+            self.assertEqual(report["aggregate"]["statuses_updated"], int(observed == [row]))
+        self.assertEqual(journal.list_records()[0]["complaint_status"], "rejected")
+
+
+if __name__ == "__main__":
+    main()

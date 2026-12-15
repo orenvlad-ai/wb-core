@@ -495,6 +495,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
                 context = browser.new_context(viewport={"width": 1280, "height": 900})
+                # This fixture does not own the global WB session monitoring service.
+                context.route("**/sources-sessions?scope=alerts", lambda route: route.fulfill(json={"notifications": []}))
                 context.route(
                     "**/v1/sheet-vitrina-v1/feedbacks/autoanswers/settings",
                     route_settings,
@@ -663,6 +665,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
                 context = browser.new_context(viewport={"width": 1440, "height": 900})
+                # This fixture does not own the global WB session monitoring service.
+                context.route("**/sources-sessions?scope=alerts", lambda route: route.fulfill(json={"notifications": []}))
                 context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base_url)
                 context.route(
                     "**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options",
@@ -706,6 +710,7 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 self.assertIn(box_metrics["overflowY"], {"auto", "scroll"})
                 self.assertNotEqual(box_metrics["background"], "rgb(248, 250, 252)")
                 self.assertNotEqual(box_metrics["color"], "rgb(0, 0, 0)")
+                page.locator("[data-feedbacks-queue-details] > summary").click()
                 queue_metrics = page.locator("[data-autoanswers-queue-metrics]")
                 self.assertEqual(queue_metrics.locator(".autoanswers-queue-metric").count(), 27)
                 self.assertIn("Начальный состав", queue_metrics.inner_text())

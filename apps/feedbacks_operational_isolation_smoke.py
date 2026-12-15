@@ -514,7 +514,7 @@ class Isolation(unittest.TestCase):
                         job=generated['job'];key=job['processing_key']
                         repo.claim_processing_job(worker_id='synthetic-ai')
                         repo.complete_generation(key,result=successful_result(),worker_id='synthetic-ai')
-                        edited=http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/manual/edit',dict(processing_key=key,reply='Спасибо за отзыв!'),expected=202)
+                        edited=http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/manual/edit',dict(processing_key=key,reply='Здравствуйте. Благодарим за отзыв.'),expected=202)
                         reviewed=edited['job']
                         http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/review/approve',dict(processing_key=key,confirmed=True,reply_sha256=reviewed['manual_reply_sha256']),expected=202)
                         # The true worker CLI uses native official API adapters and

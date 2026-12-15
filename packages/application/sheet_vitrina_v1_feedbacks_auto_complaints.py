@@ -25,6 +25,7 @@ from packages.application.sheet_vitrina_v1_feedbacks import SheetVitrinaV1Feedba
 from packages.application.sheet_vitrina_v1_feedbacks_ai import MAX_ROWS_PER_RUN, SheetVitrinaV1FeedbacksAiBlock
 from packages.application import operator_feedback_complaint_schedules as operator_schedules
 from packages.application import feedback_complaints_dispatch as dispatch
+from packages.application import feedback_complaints_policy as policy
 from packages.application import operator_complaint_runs as operator_runs
 from packages.application.sheet_vitrina_v1_feedbacks_complaints import (
     SUBMIT_JOB_MAX_SELECTED_IDS,
@@ -495,9 +496,22 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 queue_full = True
                 break
             started.append(_public_run(_reconcile_run_with_journal(started_run, self._journal_by_feedback_id())))
+        # Status collection is independent of submissions. Use the existing
+        # single-flight queue, including on days with no new eligible feedback.
+        sync = {}
+        if started and not queue_full and dispatch.isolated(self.runtime_dir) and any(
+            record.get("complaint_status") == "waiting_response" for record in self.complaints_block.journal.list_records()
+        ):
+            try:
+                sync = self.complaints_block.sync_status({"requested_by": "daily_complaint_check"})
+            except ValueError as exc:
+                if str(exc) != "complaint_queue_capacity_exceeded":
+                    raise
+                sync = {"status": "queue_full"}
         return {
             "contract_name": TICK_CONTRACT_NAME,
             "contract_version": CONTRACT_VERSION,
+            "pending_check": sync.get("status") or "",
             "status": "queue_full" if queue_full else "started",
             "reason": "complaint_queue_capacity_exceeded" if queue_full else "",
             "started_runs": started,
@@ -628,8 +642,8 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     run = self.store.update_run(run_id, {"automation_lock": lock.public_payload()})
                     return self._run_locked(run_id, schedule, run, hard_cap=hard_cap, storage_state_path=str(storage_state_path))
             return self._run_locked(run_id, schedule, run, hard_cap=hard_cap, storage_state_path=str(storage_state_path))
-        except dispatch.ComplaintDeferred:
-            self.store.update_run(run_id, {"status": "queued", "blocker_reason": "seller_portal_automation_busy", "finished_at": ""})
+        except dispatch.ComplaintDeferred as exc:
+            self.store.update_run(run_id, {"status": "queued", "blocker_reason": str(exc), "finished_at": ""})
             raise
         except SellerPortalAutomationBusy as exc:
             if dispatch.isolated(self.runtime_dir):
@@ -691,6 +705,8 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     stars=[1, 2],
                     is_answered="all",
                 )
+                if (feedbacks_payload.get("meta") or {}).get("truncated") or not isinstance(feedbacks_payload.get("rows"), list):
+                    raise ValueError("incomplete WB feedback window")
             except Exception as exc:
                 return self.store.update_run(
                     run_id,
@@ -728,8 +744,9 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                         events=[_event("no_low_rating_feedbacks", "No 1-2 star feedbacks in computed window", status="success")],
                     ),
                 )
+            reason_counts = Counter()
             try:
-                ai_results = self._analyze_rows(low_rating_rows)
+                ai_results = self._analyze_rows(low_rating_rows, reason_counts)
             except Exception as exc:
                 return self.store.update_run(
                     run_id,
@@ -745,12 +762,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     ),
                 )
             ai_by_id = {str(item.get("feedback_id") or ""): item for item in ai_results}
-            candidate_ids = [
-                str(row.get("feedback_id") or "")
-                for row in low_rating_rows
-                if _is_ai_candidate(ai_by_id.get(str(row.get("feedback_id") or "")) or {})
-            ]
-            reason_counts: Counter[str] = Counter()
+            candidate_ids = list(ai_by_id)
             attempts: list[dict[str, Any]] = []
             journal_by_id = {
                 str(record.get("feedback_id") or "").strip(): record
@@ -842,16 +854,16 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                         ai_candidates_count=0,
                         attempts=attempts,
                         reason_counts=dict(reason_counts),
-                        events=[_event("no_ai_candidates", "AI returned no yes/review candidates", status="success")],
+                        events=[_event("no_ai_candidates", "No verified complaints", status="success")],
                         session={"storage_state_path": storage_state_path, "route_specific_checks": "deferred_to_guarded_submit_if_candidates"},
                     ),
                 )
-            if dispatch.isolated(self.runtime_dir):
+            if selected_ids or dispatch.isolated(self.runtime_dir):
                 selection = queue.freeze_selection(run_id + "_submit", {
                     "selected_ids": selected_ids, "hard_cap": hard_cap,
                     "date_from": date_from, "date_to": date_to,
                     "loaded_count": len(rows), "low_rating_count": len(low_rating_rows),
-                    "candidate_count": len(candidate_ids),
+                    "candidate_count": len(candidate_ids), "filters": dict(reason_counts),
                     "ai_by_id": {identity: ai_by_id[identity] for identity in selected_ids},
                     "attempts": attempts, "diagnostic_events": diagnostic_events,
                     "retry_errors_for_selected": retry_errors_for_selected,
@@ -869,7 +881,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             diagnostic_events = list(selection['diagnostic_events'])
             retry_errors_for_selected = selection['retry_errors_for_selected']
             unconfirmed_existing_count = selection['unconfirmed_existing_count']
-            reason_counts = Counter()
+            reason_counts = Counter(selection.get("filters", {}))
         pre_submit_attempt_count = len(attempts)
         submit_report: dict[str, Any] = {}
         if selected_ids:
@@ -939,16 +951,97 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             ),
         )
 
-    def _analyze_rows(self, rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        for index in range(0, len(rows), MAX_ROWS_PER_RUN):
-            if index:
+    def _analyze_rows(self, rows, counts):
+        """Verify only shortlisted rows. A second call never sees the first verdict."""
+        by_id = {}
+        for row in rows:
+            blocker = policy.prefilter(row)
+            if blocker:
+                counts[blocker] += 1
+                continue
+            if row["feedback_id"] in by_id:
+                raise ValueError("duplicate feedback in complaint window")
+            by_id[row["feedback_id"]] = row
+
+        # Keep only hashes of unchanged, negative decisions for the overlapping
+        # window. Cache loss is safe. No cached value ever permits a submission.
+        cache_path = self.runtime_dir / "feedbacks_complaints_negatives.json"
+        now = self.now_factory().timestamp()
+        cached = {}
+        store = getattr(self.feedbacks_ai_block, "prompt_store", None)
+        expected = None
+        if store is not None:
+            preset = store.read()
+            expected = (preset.model, policy.prompt_key(preset.prompt))
+            try:
+                data = json.loads(cache_path.read_text(encoding="utf-8"))
+                if data["version"] == policy.POLICY_VERSION and tuple(data["settings"]) == expected:
+                    cached = {k: v for k, v in data["negative"].items()
+                              if isinstance(v, (float, int)) and 0 <= now - v < 48 * 3600}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                cached = {}
+            repeated = [k for k, row in by_id.items() if policy.content_key(row) in cached]
+            for key in repeated:
+                del by_id[key]
+            if repeated:
+                counts["unchanged_negative"] += len(repeated)
+
+        settings = None
+
+        def classify(batch, *, verify):
+            nonlocal settings
+            if settings is not None:
                 self.sleep_fn(3.0)
-            batch = rows[index : index + MAX_ROWS_PER_RUN]
-            payload = self.feedbacks_ai_block.analyze({"rows": batch})
-            batch_results = payload.get("results") if isinstance(payload.get("results"), list) else []
-            results.extend([dict(item) for item in batch_results if isinstance(item, Mapping)])
-        return results
+            payload = self.feedbacks_ai_block.analyze({"rows": batch}, verify=verify)
+            meta = payload.get("meta") or {}
+            current = (meta.get("model"), meta.get("prompt_sha256"))
+            if (settings is not None and settings != current) or (expected is not None and expected != current):
+                raise ValueError("complaint settings changed during analysis")
+            settings = current
+            results = payload["results"]
+            indexed = {r["feedback_id"]: r for r in results}
+            if len(indexed) != len(results) or set(indexed) != {r["feedback_id"] for r in batch}:
+                raise ValueError("incomplete complaint analysis")
+            return indexed
+
+        def batches(items):
+            for index in range(0, len(items), MAX_ROWS_PER_RUN):
+                yield items[index:index + MAX_ROWS_PER_RUN]
+
+        first = {}
+        for batch in batches(list(by_id.values())):
+            first.update(classify(batch, verify=False))
+        shortlist = [r for key, r in by_id.items() if _is_ai_candidate(first[key])]
+        if len(by_id) > len(shortlist):
+            counts["no_violation"] += len(by_id) - len(shortlist)
+            if expected:
+                for identity, result in first.items():
+                    if result.get("complaint_fit") == "no":
+                        cached[policy.content_key(by_id[identity])] = now
+                try:
+                    dispatch.atomic_write_text(cache_path, json.dumps({
+                        "version": policy.POLICY_VERSION, "settings": expected, "negative": cached,
+                    }))
+                except OSError:
+                    counts["negative_cache_unavailable"] += 1
+        verified = []
+        for batch in batches(shortlist):
+            decisions = classify(batch, verify=True)
+            for row in batch:
+                identity = row["feedback_id"]
+                initial, final = first[identity], decisions[identity]
+                blocker = policy.decision_blocker(row, final)
+                if not blocker and initial.get("category") != final.get("category"):
+                    blocker = "category_disagreement"
+                if blocker:
+                    counts[blocker] += 1
+                    continue
+                verified.append({
+                    **final, "initial_fit": initial["complaint_fit"],
+                    "policy": policy.POLICY_VERSION, "content_key": policy.content_key(row),
+                    "model": settings[0], "prompt_sha256": settings[1],
+                })
+        return sorted(verified, key=policy.priority)
 
     def _journal_by_feedback_id(self) -> dict[str, Mapping[str, Any]]:
         return {
@@ -970,9 +1063,8 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
 
     def _due_schedules(self, now: datetime) -> list[tuple[dict[str, Any], datetime]]:
         due: list[tuple[dict[str, Any], datetime]] = []
-        isolated_owner = dispatch.isolated(self.runtime_dir)
         active = self.store.active_run()
-        if active is not None and not isolated_owner:
+        if active is not None and not dispatch.isolated(self.runtime_dir):
             return []
         source = self.store.read()
         accepted_pairs = {(str(run.get('schedule_id') or ''), str(run.get('due_at') or ''))
@@ -983,7 +1075,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             latest_due = _latest_due_at(schedule, now)
             if latest_due is None:
                 continue
-            if isolated_owner and (
+            if (
                 (str(schedule.get('id') or ''), _iso_datetime(latest_due)) in accepted_pairs
                 or str(schedule.get('last_due_at') or '') == _iso_datetime(latest_due)
             ):
@@ -1376,8 +1468,11 @@ def _attempts_from_submit_report(run_id: str, submit_report: Mapping[str, Any], 
             action = "submitted_attempted_unconfirmed"
             reason = "submitted_attempted_unconfirmed"
         else:
-            raw_reason = _safe_text(row.get("skip_reason") or row.get("block_reason") or "safety_rejected", 240)
-            action, reason = _classify_submit_skip(raw_reason)
+            if row.get("status") == "error":
+                action, reason = "before_submit_failed", _safe_text(row.get("block_reason") or "before_submit_failed", 240)
+            else:
+                raw_reason = _safe_text(row.get("skip_reason") or row.get("block_reason") or "safety_rejected", 240)
+                action, reason = _classify_submit_skip(raw_reason)
         attempts.append(_attempt(run_id, feedback_id, action=action, reason=reason, ai=ai_by_id.get(feedback_id)))
     return attempts
 

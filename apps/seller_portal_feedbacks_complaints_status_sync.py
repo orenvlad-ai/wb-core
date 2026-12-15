@@ -424,11 +424,22 @@ def _apply_status_updates(
     best_matches: dict[str, dict[str, Any]] = {}
     ambiguous_ids: set[str] = set()
     matched_candidate_count = 0
+    unknown_decisions = 0
     weak_matches_rejected = 0
     unmatched = 0
+    # Count physical rows before interpreting the status. A duplicate of an
+    # unknown decision must invalidate even a seemingly valid pending row.
+    if strict_identity:
+        from packages.application.feedback_complaints_readback import feedback_ids
+        occurrences = Counter(identity for row in pending_rows + answered_rows for identity in feedback_ids(row))
+        ambiguous_ids.update(key for key, count in occurrences.items() if count > 1)
     for row, status in [(row, "waiting_response") for row in pending_rows] + [
         (row, _status_from_answered_row(row)) for row in answered_rows
     ]:
+        if not status:
+            unknown_decisions += 1
+            unmatched += 1
+            continue
         candidate = _match_complaint_row_to_record(row, records)
         if not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
             if _weak_complaint_row_to_record(row, records):
@@ -483,6 +494,9 @@ def _apply_status_updates(
     report["aggregate"]["matched_local_complaints"] = len(updates)
     report["aggregate"]["statuses_updated"] = len(updates)
     report["aggregate"]["unmatched_rows"] = unmatched
+    report["aggregate"]["unverified_targets"] = len(records) - len(updates)
+    report["aggregate"]["unknown_decisions"] = unknown_decisions
+    report["aggregate"]["ambiguous_targets"] = len(ambiguous_ids)
     report["aggregate"]["duplicate_row_matches_skipped"] = duplicate_matches_skipped
     report["aggregate"]["weak_matches_rejected"] = weak_matches_rejected
     report["aggregate"]["updated_status_counts"] = dict(Counter(str(item.get("status") or "unknown") for item in updates))
@@ -604,7 +618,7 @@ def _status_from_answered_row(row: Mapping[str, Any]) -> str:
         return "satisfied"
     if decision == "rejected":
         return "rejected"
-    return "waiting_response"
+    return ""
 
 
 def _norm(value: Any) -> str:

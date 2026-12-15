@@ -46,7 +46,7 @@ class FakeAiProvider:
     def list_models(self) -> list[str]:
         if self.models_fail:
             raise RuntimeError("models endpoint unavailable in fixture")
-        return ["gpt-5.5", "gpt-5.4-mini", "gpt-5", "gpt-5-mini"]
+        return ["gpt-6.3-astra", "gpt-5.5", "gpt-5.4-mini", "gpt-5", "gpt-5-mini"]
 
     def analyze_batch(
         self,
@@ -110,9 +110,9 @@ def main() -> None:
         initial = block.get_prompt()
         if initial.get("status") != "missing" or not initial.get("starter_prompt"):
             raise AssertionError(f"initial prompt must expose missing status and starter prompt: {initial}")
-        if initial.get("model") != "gpt-5-mini" or "gpt-5.5" not in (initial.get("available_models") or []):
+        if initial.get("model") != "gpt-6.3-astra" or "gpt-5.5" not in (initial.get("available_models") or []):
             raise AssertionError(f"initial prompt must expose default model and discovered models: {initial}")
-        if initial.get("preferred_models", [None])[0] != "gpt-5.5" or initial.get("model_discovery_status") != "available":
+        if initial.get("preferred_models", [None])[0] != "gpt-6.3-astra" or initial.get("model_discovery_status") != "available":
             raise AssertionError(f"initial prompt must expose preferred/discovery metadata: {initial}")
         if (initial.get("analysis_limits") or {}).get("max_rows_per_run") != 3:
             raise AssertionError(f"initial prompt must expose AI row cap, got: {initial}")
@@ -163,7 +163,7 @@ def main() -> None:
             min_analyze_interval_seconds=0,
         )
         fallback_prompt = fallback.get_prompt()
-        if fallback_prompt.get("model_discovery_status") != "fallback" or fallback_prompt.get("available_models")[:2] != ["gpt-5-mini", "gpt-5"]:
+        if fallback_prompt.get("model_discovery_status") != "fallback" or fallback_prompt.get("available_models")[:3] != ["gpt-6.3-astra", "gpt-5-mini", "gpt-5"]:
             raise AssertionError(f"models endpoint failure must expose safe fallback allowlist: {fallback_prompt}")
 
         failing = SheetVitrinaV1FeedbacksAiBlock(

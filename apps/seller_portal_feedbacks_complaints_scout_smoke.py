@@ -233,7 +233,7 @@ def _assert_my_complaints_parser() -> None:
           <td>Отзыв</td><td>Упаковка пришла мятая.</td>
           <td>Оценка 2 звезды</td>
           <td>Дата 28.04.2026</td>
-          <td>Отклонена</td>
+          <td data-column="status">Отклонена</td>
         </tr>
         """,
         max_rows=3,

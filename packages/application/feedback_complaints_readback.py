@@ -70,6 +70,8 @@ def exact_fresh_confirmation(report, *, feedback_id, seller_id, request_id):
                 if tab == "pending"
                 else _status_from_answered_row(row)
             )
+            if not status:
+                raise ComplaintDeferred(fail)
             matches.append(
                 {
                     "feedback_id": feedback_id,

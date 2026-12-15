@@ -101,8 +101,8 @@ def _assert_exact_and_reason_guards() -> None:
         raise AssertionError(f"high preliminary match must defer to filter-aware resolver: {by_id['high']}")
     if "ai_no_not_submit_ready" not in by_id["no-fit"].get("skip_reason", ""):
         raise AssertionError(f"complaint_fit=no must be blocked: {by_id['no-fit']}")
-    if by_id["no-ready"].get("skip_reason"):
-        raise AssertionError(f"operator-selected complaint-ready no must pass gates: {by_id['no-ready']}")
+    if "ai_no_not_submit_ready" not in by_id["no-ready"].get("skip_reason", ""):
+        raise AssertionError(f"operator-selected no must remain blocked: {by_id['no-ready']}")
     if "placeholder" not in by_id["bad-reason"].get("skip_reason", ""):
         raise AssertionError(f"diagnostic reason must be blocked: {by_id['bad-reason']}")
     if by_id["tag-contradiction"].get("skip_reason") != "reason_contradicts_review_tags":
@@ -113,8 +113,8 @@ def _assert_exact_and_reason_guards() -> None:
         raise AssertionError("diagnostic reason must not pass")
     if ai_result_submit_readiness({"complaint_fit": "no", "category_label": "Другое", "reason": "Жалобу не подавать: обычная претензия."}).get("eligible"):
         raise AssertionError("AI no with explicit no-submit reason must not be submit-ready")
-    if not ai_result_submit_readiness({"complaint_fit": "no", "category_label": "Другое", "reason": "Просим проверить отзыв: покупатель описывает другой товар."}).get("eligible"):
-        raise AssertionError("operator-selected AI no with factual complaint reason/category must be submit-ready")
+    if ai_result_submit_readiness({"complaint_fit": "no", "category_label": "Другое", "reason": "Просим проверить отзыв: покупатель описывает другой товар."}).get("eligible"):
+        raise AssertionError("AI no is not eligible even with a plausible description")
 
 
 def _assert_duplicate_guard_storage() -> None:
@@ -246,8 +246,13 @@ def _assert_submit_result_classification() -> None:
     if classify_submit_result(click_only) != SUBMIT_RESULT_UNCONFIRMED_AFTER_CLICK:
         raise AssertionError("click alone must not be classified as success")
     success = {**click_only, "success_state": {"seen": True, "text": "Жалоба отправлена"}}
-    if classify_submit_result(success) != SUBMIT_RESULT_CONFIRMED_SUCCESS:
-        raise AssertionError("success toast must confirm success")
+    if classify_submit_result(success) != SUBMIT_RESULT_UNCONFIRMED_AFTER_CLICK:
+        raise AssertionError("a toast is not a receipt for this feedback")
+    receipt = dict(success, verified_seller_id="shop", feedback_id="exact",
+                   submit_network_capture={"responses":[{"acknowledged_feedback_id":"exact"}]})
+    assert classify_submit_result(receipt) == SUBMIT_RESULT_CONFIRMED_SUCCESS
+    assert classify_submit_result(dict(receipt, feedback_id="other")) == SUBMIT_RESULT_UNCONFIRMED_AFTER_CLICK
+    assert classify_submit_result(dict(receipt, verified_seller_id="")) == SUBMIT_RESULT_UNCONFIRMED_AFTER_CLICK
     validation = {**click_only, "visible_messages_after_click": ["Заполните обязательное поле"]}
     if classify_submit_result(validation) != SUBMIT_RESULT_CONFIRMED_VALIDATION_ERROR:
         raise AssertionError("validation message must classify validation failure")

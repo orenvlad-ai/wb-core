@@ -77,7 +77,7 @@ def dom_transport(base, runtime, *, lose=False, before_send=False, after_post=No
         "submit_button_state": {"enabled": True},
         "detect_complaint_success_state": {"seen": False},
         "choose_complaint_category": "Другое",
-        "click_complaint_category": {"ok": True},
+        "click_complaint_category": {"ok": True, "label": "Другое"},
         "wait_for_description_field_ready": True,
         "fill_description_field": {
             "ok": True,
@@ -131,11 +131,12 @@ def dom_transport(base, runtime, *, lose=False, before_send=False, after_post=No
                 result = submit.submit_one_candidate(
                     SimpleNamespace(on=lambda *args: None),
                     config,
-                    {"feedback_id": identity, "ai": {"reason": text}},
+                    {"feedback_id": identity, "ai": {"reason": text, "category_label": "Другое"}},
                     {"feedback_id": identity},
                     {},
                     block_holder[0].journal,
                     run_id=config.operation_id,
+                    session_seller=dispatch.require_authority(runtime),
                 )
         finally:
             lock.release()

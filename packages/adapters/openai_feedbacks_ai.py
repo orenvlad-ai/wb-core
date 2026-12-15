@@ -8,7 +8,7 @@ from typing import Any, Mapping
 from urllib import error, request as urllib_request
 
 
-DEFAULT_OPENAI_MODEL = "gpt-5-mini"
+DEFAULT_OPENAI_MODEL = "gpt-6.3-astra"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 DEFAULT_OPENAI_TIMEOUT_SECONDS = 60.0
 
@@ -165,7 +165,10 @@ class OpenAiFeedbacksAnalysisProvider:
             },
             "max_output_tokens": 6000,
         }
-        if include_temperature:
+        if model == "gpt-6.3-astra":
+            payload["reasoning"] = {"effort": "medium"}
+            payload["store"] = False
+        elif include_temperature:
             payload["temperature"] = 0
         return payload
 

@@ -1427,6 +1427,7 @@ def _run_guarded_submit_selected_for_runtime(
             deny_feedback_ids=deny_ids,
             target_feedback_id=feedback_id,
             operation_id=run_id,
+            require_frozen_selection=payload.get("requested_by") == "auto_complaints",
         )
         try:
             submit_report = dict(run_submit(config))
@@ -1437,7 +1438,8 @@ def _run_guarded_submit_selected_for_runtime(
             if effect_after and effect_after['operation_id'] == run_id:reserved_ids.add(feedback_id)
             if effect_after and effect_after['state'] != 'confirmed':
                 raise dispatch.ComplaintDeferred('complaint_send_unconfirmed:' + feedback_id)
-            artifact_paths = write_report_artifacts(submit_report, output_root)
+            # The operation ID is shared by all its reviews. Retain per-review evidence.
+            artifact_paths = write_report_artifacts(submit_report, output_root / ("item-" + str(selected_ids.index(feedback_id) + 1)))
             submit_report["artifact_paths"] = {key: str(path) for key, path in artifact_paths.items()}
         except dispatch.ComplaintDeferred:
             raise
@@ -1472,6 +1474,14 @@ def _run_guarded_submit_selected_for_runtime(
             submitted_ids.append(feedback_id)
             attempts.append(_submit_attempt_from_row(row_result, run_id=run_id))
             report["aggregate"]["submitted_count"] += 1
+        elif row_result.get("status") == "error":
+            report["aggregate"]["error_count"] += 1
+            error = str(row_result["block_reason"])
+            report["errors"].append({"feedback_id": feedback_id, "stage": "before_submit", "message": error})
+            attempts.append(_submit_attempt(feedback_id, status="error", label="Ошибка",
+                                            code="before_submit", reason=error, run_id=run_id))
+            publish(status="error", error=error)
+            break
         elif row_result.get("submit_clicked"):
             report["aggregate"]["error_count"] += 1
             error = str(row_result.get("block_reason") or row_result.get("submit_result") or "submit unconfirmed")
@@ -1539,14 +1549,30 @@ def _submit_selected_row_result(feedback_id: str, submit_report: Mapping[str, An
     modal = candidate.get("modal") if isinstance(candidate.get("modal"), Mapping) else {}
     aggregate = submit_report.get("aggregate") if isinstance(submit_report.get("aggregate"), Mapping) else {}
     runner_error = _submit_report_row_error_text(feedback_id, submit_report)
+    ui = submit_report.get("ui") or {}
+    navigation = submit_report.get("navigation") or {}
+    failure = ""
+    if not (modal.get("submit_success") or modal.get("submit_clicked")):
+        if navigation.get("success") is False and not navigation.get("skipped"):
+            failure = "complaint_navigation_failed"
+        elif runner_error or submit_report.get("final_conclusion") in {"source_error", "selection_changed"}:
+            failure = runner_error or str(submit_report["final_conclusion"])
+        elif (ui.get("submit_ui") or {}).get("blocker") or ui.get("blocker"):
+            failure = "complaint_reviews_unavailable"
+        elif (modal.get("blocker") and not modal.get("complaint_action_disabled")
+              and "already_complained_in_wb" not in str(modal["blocker"]).lower()):
+            failure = str(modal["blocker"])
+        elif not candidate or (submit_report.get("final_conclusion") == "no_submit_clicked"
+                               and not candidate.get("skip_reason") and not modal.get("complaint_action_disabled")):
+            failure = "complaint_target_not_reached"
     return {
         "feedback_id": feedback_id,
-        "status": "submitted" if modal.get("submit_success") else "skipped",
+        "status": "submitted" if modal.get("submit_success") else ("error" if failure else "skipped"),
         "submitted": bool(modal.get("submit_success")),
         "submit_clicked": bool(modal.get("submit_clicked")),
         "submit_result": _safe_text(modal.get("submit_result"), 120),
         "skip_reason": _safe_text(candidate.get("skip_reason"), 600),
-        "block_reason": _safe_text(modal.get("blocker") or runner_error or submit_report.get("final_conclusion"), 600),
+        "block_reason": _safe_text(failure or modal.get("blocker") or runner_error or submit_report.get("final_conclusion"), 600),
         "complaint_action_found": bool(modal.get("complaint_action_found") or modal.get("modal_opened")),
         "complaint_action_available": bool(modal.get("complaint_action_available") or modal.get("modal_opened")),
         "complaint_action_disabled": bool(modal.get("complaint_action_disabled")),
@@ -1941,6 +1967,8 @@ def _sync_job_summary_from_report(
         "direct_matches": _safe_int(aggregate.get("direct_matches")),
         "strong_composite_matches": _safe_int(aggregate.get("strong_composite_matches")),
         "unmatched_rows": _safe_int(aggregate.get("unmatched_rows")),
+        "unverified_targets": _safe_int(aggregate.get("unverified_targets")),
+        "unknown_decisions": _safe_int(aggregate.get("unknown_decisions")),
         "duplicate_row_matches_skipped": _safe_int(aggregate.get("duplicate_row_matches_skipped")),
         "error_count": len(errors),
     }

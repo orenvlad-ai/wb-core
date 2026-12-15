@@ -623,6 +623,11 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             page.wait_for_selector("[data-unified-tab-button='feedbacks']")
             page.locator("[data-unified-tab-button='feedbacks']").click()
             page.wait_for_selector("[data-feedbacks-panel]")
+            assert page.locator('[data-customer-tab="feedbacks"]').get_attribute("aria-selected") == "true"
+            assert not page.locator("[data-feedbacks-complaint-tabs]").is_visible()
+            assert not page.locator("[data-autoanswers-mode]").is_visible()
+            page.locator('[data-customer-tab="complaints"]').click()
+            assert page.locator('[data-customer-tab="complaints"]').get_attribute("aria-selected") == "true"
             page.wait_for_selector("[data-feedbacks-subtab='reviews']")
             page.wait_for_selector("[data-feedbacks-subtab='prompt']")
             page.wait_for_selector("[data-feedbacks-subtab='complaints']")
@@ -631,7 +636,9 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             page.wait_for_function(
                 "() => document.querySelector('[data-feedbacks-auto-runtime-state]')?.textContent.includes('Работает')"
             )
-            if "Actual timer" not in page.locator(
+            assert not page.locator("[data-feedbacks-auto-runtime-meta]").is_visible()
+            page.locator('[data-feedbacks-subpanel="automation"] details > summary').first.click()
+            if "Таймер запусков" not in page.locator(
                 "[data-feedbacks-auto-runtime-meta]"
             ).inner_text():
                 raise AssertionError(
@@ -664,7 +671,8 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 raise AssertionError("lost schedule response must recover the same receipt with one POST")
             if saved_receipt["external_confirmed"] or saved_receipt["execution_required"] or saved_receipt["primary_effect"] != "source_saved":
                 raise AssertionError("schedule receipt must confirm only the native source save")
-            page.locator("#operator-complaint-schedule-receipt").get_by_role("button", name="Закрыть", exact=True).click()
+            assert page.locator("#operator-complaint-schedule-receipt h3").text_content() == "Принято"
+            assert not page.locator("#operator-complaint-schedule-receipt").is_visible()
             page.locator("[data-feedbacks-auto-run-now]").click()
             page.wait_for_function("() => document.querySelector('[data-feedbacks-auto-log-body]')?.textContent.includes('no_new_feedbacks')")
             if not automation_run_now_requests:
@@ -681,7 +689,8 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             if (automation_run_receipt["source_ref"]["entity_id"] != run_source.native_id(run_command)
                     or automation_run_receipt["state"] != "needs_attention" or not automation_run_receipt["execution_required"]):
                 raise AssertionError("native run receipt must bind canonical job identity without terminal execution proof")
-            page.locator("#operator-complaint-run-receipt").get_by_role("button", name="Закрыть", exact=True).click()
+            assert page.locator("#operator-complaint-run-receipt h3").text_content() == "Принято"
+            assert not page.locator("#operator-complaint-run-receipt").is_visible()
             schedule_text_after_run = page.locator("[data-feedbacks-auto-schedules-body]").inner_text()
             if "no_new_feedbacks" not in schedule_text_after_run:
                 raise AssertionError(f"automation schedule summary must refresh after run-now, got {schedule_text_after_run!r}")
@@ -697,12 +706,17 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             complaints_header_text = page.locator("[data-feedbacks-complaints-table] thead").inner_text()
             if "Ждёт ответа" not in complaints_table_text:
                 raise AssertionError("complaints table must render waiting response status")
-            for expected in ("Категория WB", "Текст жалобы", "Match status"):
+            if "Match status" in complaints_header_text or "ID отзыва" in complaints_header_text:
+                raise AssertionError("technical fields must be opt-in")
+            assert "Доля одобрений" in page.locator("[data-feedbacks-complaints-summary]").text_content()
+            for expected in ("Категория WB", "Текст жалобы", "Текст отзыва"):
                 if expected not in complaints_header_text:
                     raise AssertionError(f"complaints table must render {expected!r}; header={complaints_header_text!r}")
             if page.locator("[data-feedbacks-complaints-column-id='match_score']").count() != 1:
                 raise AssertionError("complaints table must expose column visibility controls")
             page.locator("[data-feedbacks-complaints-column-manager] summary").click()
+            page.locator("[data-feedbacks-complaints-column-id='match_score']").click()
+            assert "Match score" in page.locator("[data-feedbacks-complaints-table] thead").inner_text()
             page.locator("[data-feedbacks-complaints-column-id='match_score']").click()
             if "Match score" in page.locator("[data-feedbacks-complaints-table] thead").inner_text():
                 raise AssertionError("complaints column visibility must hide optional columns")
@@ -711,7 +725,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             before_sync_load_count = len(complaints_requests)
             page.locator("[data-feedbacks-complaints-sync]").click()
             page.wait_for_function("() => document.querySelector('[data-feedbacks-complaints-status]')?.textContent.includes('Запущено обновление статусов')")
-            page.wait_for_function("() => document.querySelector('[data-feedbacks-complaints-status]')?.textContent.includes('Последний sync: success')")
+            page.wait_for_function("() => document.querySelector('[data-feedbacks-complaints-status]')?.textContent.includes('Проверка завершена')")
             if not complaints_sync_requests:
                 raise AssertionError("complaints status sync button must call the sync route")
             if not complaints_job_polls:
@@ -890,7 +904,8 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             page.wait_for_function(
                 "() => document.querySelector('[data-feedbacks-prompt-status]')?.textContent.includes('Сохранён')"
             )
-            page.locator('#operator-analysis-settings-receipt button').filter(has_text='Закрыть').click()
+            assert page.locator("#operator-analysis-settings-receipt h3").text_content() == "Принято"
+            assert not page.locator("#operator-analysis-settings-receipt").is_visible()
             page.locator("[data-feedbacks-back-to-reviews]").click()
             if "WB API / feedbacks" not in page.locator("[data-feedbacks-meta]").inner_text():
                 raise AssertionError("feedbacks tab must expose read-only WB API source context")
@@ -928,6 +943,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             )
             page.wait_for_selector("[data-unified-tab-button='feedbacks']")
             page.locator("[data-unified-tab-button='feedbacks']").click()
+            page.locator('[data-customer-tab="complaints"]').click()
             page.locator("[data-feedbacks-subtab='reviews']").click()
             page.locator("[data-feedbacks-load]").click()
             page.wait_for_selector("[data-feedbacks-table] tbody tr")
@@ -1029,6 +1045,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             )
             page.wait_for_selector("[data-unified-tab-button='feedbacks']")
             page.locator("[data-unified-tab-button='feedbacks']").click()
+            page.locator('[data-customer-tab="complaints"]').click()
             page.locator("[data-feedbacks-subtab='reviews']").click()
             page.locator("[data-feedbacks-load]").click()
             page.wait_for_function("() => document.querySelectorAll('[data-feedbacks-table] tbody tr').length === 24")

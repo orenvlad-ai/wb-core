@@ -34,6 +34,7 @@ from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     ScoutConfig,
     _click_safe_row_menu,
     _click_tab_like,
+    _reviews_list_ready,
     _safe_escape,
     _wait_for_feedback_rows,
     _wait_settle,
@@ -552,7 +553,7 @@ def collect_matching_rows(config: DryRunConfig, selected_api_rows: list[dict[str
                 if not navigation.get("success"):
                     report["ui"]["blocker"] = str(navigation.get("blocker") or "Отзывы и вопросы page not reached")
                     return report
-                if not _click_tab_like(page, "Отзывы"):
+                if not _reviews_list_ready(page) and not _click_tab_like(page, "Отзывы"):
                     report["ui"]["blocker"] = "Отзывы tab was not found"
                     return report
                 _wait_settle(page, 2500)
@@ -692,7 +693,7 @@ def draft_modals_for_exact_candidates(
                 if not navigation.get("success"):
                     report["ui"]["blocker"] = str(navigation.get("blocker") or "Отзывы и вопросы page not reached")
                     return report
-                if not _click_tab_like(page, "Отзывы"):
+                if not _reviews_list_ready(page) and not _click_tab_like(page, "Отзывы"):
                     report["ui"]["blocker"] = "Отзывы tab was not found"
                     return report
                 _wait_settle(page, 2500)
