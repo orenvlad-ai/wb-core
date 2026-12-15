@@ -291,7 +291,11 @@ class HistoricalReceipt:
         native={}
         for day in self.dates:
             require(day in edition['days'] and proofs.get(day)==dict(epoch=vector['epoch'],token=vector['dates'].get(day)), 'historical_history_native_date_pending',day=day)
-            _object(store,day,edition['days'][day],store.day_catalogs(edition)[day],time.monotonic()+30)
+            unit = _object(store,day,edition['days'][day],store.day_catalogs(edition)[day],time.monotonic()+30)
+            ff = unit.get("fulfillment") or {}
+            require(ff.get("book_version") == before["dated"][day]["book_version"]
+                    and ff.get("state") in ("preliminary", "partial"),
+                    "historical_history_capital_unproven", day=day)
             native[day]=dict(edition_id=pointer['current'],object_digest=edition['days'][day],**proofs[day],**before['dated'][day])
         require(self.validate_sources_readonly(now=now)==before and adapter.capture()==vector and adapter.fence==fence and store._current()==pointer,'historical_history_changed_during_ack')
         return dict(receipt_digest=self._history['manifest_digest'],current=pointer,vector=vector,fence=fence,native=native)
@@ -322,25 +326,40 @@ def pending_receipt(runtime):
     return HistoricalReceipt(runtime,selected[0]['operation_id'],selected[0]['attempt_id']) if selected else None
 
 
-def restore_revision_rows(rows, *, runtime, plan, inventory_history, business_date):
-    """Native full physical warehouse rows do not own revised management cost.
-
-    Only exact ready-bound historical editions with a native typed quantity
-    capture may restore the admitted presentation. The ordinary source overlay
-    and its guard still own every other date/version.
-    """
+def restore_revision_rows(rows, *, runtime, plan, inventory_history, business_date, bases=None):
+    """Keep native revision guards. Ordinary dates restore only FF and its totals."""
+    from packages.application.fulfillment_capital import Basis, dated_basis
+    from packages.application.inventory_quantity import _verified_book_quantities
     from packages.application.fbs_accounting_runtime import ActiveInventorySnapshot
     from packages.application.inventory_quantity import resolve_plan_quantities
     for day,binding in dict(plan.metadata or {}).get('fbs_accounting_bindings',{}).items():
         if day>=business_date:continue
         book,version=accounting.load(runtime.runtime_dir,version=binding['book_version'])
         edition=book.get('historical_revision',{}).get('native_stage_editions',{}).get(day)
-        if not edition:continue
+        dated = inventory_history.get("dates", {}).get(day, {})
+        if not edition:
+            if bases is None or day not in bases:
+                continue
+            target = (plan.metadata.get("fbs_accounting_targets", {}).get(day)
+                      or plan.metadata.get("ready_publication_target"))
+            period = book["state"]["periods"].get(day, {})
+            # Between midnight and the first close only the accepted preliminary
+            # capture of that same day may remain visible.
+            closed = period.get("status") == "closed"
+            preliminary = period.get("status") == "open" and dated.get("accepted_publication")
+            try:
+                _verified_book_quantities(book=book, book_version=version, binding=binding,
+                                          target=target, day=day, require_closed=not preliminary)
+            except ValueError as exc:
+                bases[day] = Basis.missing(day, str(exc))
+                continue
+            bases[day] = dated_basis(db_path=runtime.db_path, day=day, binding=binding,
+                data=book["presentations"][day], dated=dated, closed=closed)
+            continue
         require(book['wb_days'][day]['version_id']==edition or day==book['historical_revision']['date_to'],
             'historical_management_stage_binding_changed',day=day)
         operands=resolve_plan_quantities(plan,day=day,runtime_dir=runtime.runtime_dir,require_closed=True)
         require(operands is not None,'historical_management_quantity_binding_missing',day=day)
-        dated=inventory_history.get('dates',{}).get(day,{})
         require(dated.get('finalization_id') or dated.get('accepted_publication'),'historical_management_quantity_publication_missing',day=day)
         with ready.readonly(runtime.db_path) as conn:
             from packages.application.sheet_vitrina_v1_inventory_history import CAPTURES_TABLE
@@ -350,6 +369,10 @@ def restore_revision_rows(rows, *, runtime, plan, inventory_history, business_da
             capture=conn.execute(f'SELECT source_manifest_json FROM {CAPTURES_TABLE} WHERE capture_id=?',(dated.get('capture_id',''),)).fetchone()
             require(capture and json.loads(capture[0])['source_refs']['presentation_digest']==fingerprint(book['presentations'][day]),
                 'historical_management_quantity_presentation_changed',day=day)
+        if bases is not None and day in bases:
+            bases[day] = dated_basis(db_path=runtime.db_path, day=day, binding=binding,
+                data=book["presentations"][day], dated=dated, closed=True, special=True)
+            require(bases[day].data is not None, "historical_management_quantity_presentation_changed", day=day)
         payload=deepcopy(book['presentations'][day]);payload['accounting_effective_date']=book['effective_date']
         snapshot=ActiveInventorySnapshot.__new__(ActiveInventorySnapshot)
         object.__setattr__(snapshot,'_json',canonical(payload))

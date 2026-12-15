@@ -65,6 +65,28 @@ def operands(rows, *, blocked=False):
             "wac_rub": text(c / q) if c is not None and q else None}
 
 
+def fulfillment_operands(locations, *, blocked=False):
+    """A known pool cannot price other units that have no valuation."""
+    rows = list(locations)
+    incomplete = any(number(r.get("quantity")) and not number(r.get("capital_rub")) for r in rows)
+    return operands(rows, blocked=blocked or incomplete)
+
+
+def presented_fulfillment(item):
+    """Read old immutable presentations with the same coverage as new ones."""
+    saved = item["stages"]["FF"]
+    if saved["quantity"] is None:
+        return saved
+    with localcontext() as ctx:
+        ctx.prec = 50
+        ff = fulfillment_operands(item["locations"], blocked=any(
+            item[pool]["capital_rub"] is None for pool in ("fbs", "fbo")))
+    if (number(ff["quantity"]) != number(saved["quantity"]) or
+            (ff["capital_rub"] is not None and any(number(ff[k]) != number(saved[k]) for k in ff))):
+        raise ValueError("fulfillment_stage_mismatch")
+    return ff
+
+
 def capture_retained_stages(db_path: Path, *, day: str, wb_version_id: str, nm_ids: list[int],
                             connection: sqlite3.Connection | None = None) -> dict:
     """Read exact published stage cells once, without schema initializers.
@@ -214,7 +236,7 @@ class FbsInventorySnapshot:
                     stages["WB"].update(quantity=text(number(expected_wb["quantity"])),
                                         capital_rub=None, wac_rub=None,
                                         valuation_reason=expected_wb.get("reason", "wb_cost_unavailable"))
-                stages["FF"] = operands([*fbs, *fbo], blocked=blocked)
+                stages["FF"] = fulfillment_operands([*fbs, *fbo], blocked=blocked)
                 for stage in RETAINED_STAGES:
                     stages[stage] = {**stages[stage], **{k: text(number(stages[stage].get(k)))
                         for k in ("quantity", "capital_rub", "wac_rub")}}
@@ -257,7 +279,10 @@ class FbsInventorySnapshot:
         return json.loads(self._json)
 
     def presentation(self, value, *, data=None, nm=None, metric_key=None):
-        data = data or self.payload()
+        return self.cell_presentation(value, data=data or self.payload(), nm=nm, metric_key=metric_key)
+
+    @staticmethod
+    def cell_presentation(value, *, data, nm=None, metric_key=None):
         result = {"source": SOURCE, "candidate_only": True, "source_as_of_date": data["date"],
             "source_version_id": data["version_id"], "source_generation_id": data["quantity_snapshot"]["id"],
             "captured_at": data["quantity_snapshot"]["captured_at"], "quality_state": "preliminary",
@@ -334,7 +359,7 @@ class FbsInventorySnapshot:
         data = self.payload()
         rows = []
         for nm, item in data["rows"].items():
-            ff, identity = item["stages"]["FF"], item["identity"]
+            ff, identity = presented_fulfillment(item), item["identity"]
             if number(ff["quantity"]) == 0:
                 continue
             rows.append({"nm_id": int(nm), "warehouse_key": "ff", "line_id": data["version_id"] + ":" + nm,
@@ -357,6 +382,8 @@ class FbsInventorySnapshot:
                     'cost_source': accepted['business_decision'], 'confirmation_status': acceptance_label(accepted),
                     'quantity_source': 'Доступный FBS; документальный FBO. Полный физический FBS неизвестен.'})
         ff = data["totals"]["stages"]["FF"]
+        if any(r["capital_rub"] is None for r in rows):
+            ff = {**ff, "capital_rub": None, "wac_rub": None}
         warehouse = {"warehouse_key": "ff", "warehouse_name": "Склад FF", "sku_count": len(rows),
             "total_quantity": ff["quantity"], "total_capital_rub": ff["capital_rub"], "average_unit_cost_rub": ff["wac_rub"],
             "quantity_label": "FBS + FBO, всего", "updated_at": data["quantity_snapshot"]["captured_at"],

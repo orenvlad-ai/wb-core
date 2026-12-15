@@ -107,6 +107,8 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         "total_available": any(r["row_kind"] == "group" and r.get("group_id") == "group:" + g["group_key"]
             for r in catalog["rows"].values())} for g in registry_groups]
     marker["archive_status"] = page.get("archive_status", {})
+    if "fulfillment_by_date" in page:
+        marker["fulfillment_by_date"] = page["fulfillment_by_date"]
     marker.update(date_from=date_from, date_to=date_to, group_id=group_id or "",
                   current_preliminary=today in page["dates"], saved_at=saved_at)
     dates = sorted(edition["days"])
