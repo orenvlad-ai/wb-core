@@ -2454,6 +2454,7 @@ def main() -> None:
     subprocess.run([sys.executable, str(ROOT / "ci/pr1726_completion_smoke.py")], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / "ci/pr1733_completion_smoke.py")], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / "ci/pr1746_completion_smoke.py")], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, str(ROOT / "ci/pr1748_completion_smoke.py")], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / "ci/pr1701_secondary_recovery_smoke.py")], cwd=ROOT, check=True)
     test_existing_started_owner_real_state()
     test_existing_started_owner_apply_binding()
