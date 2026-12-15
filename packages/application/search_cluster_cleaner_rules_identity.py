@@ -64,7 +64,8 @@ def _value(value: Any) -> Any:
 
 def executable_rules_digest(classifier=rules.classify) -> str:
     executable = (
-        classifier.__code__, rules.norm.__code__, rules.models.__code__, rules.frame_requests.__code__,
+        classifier.__code__, rules._screen_protector_query.__code__,
+        rules.norm.__code__, rules.models.__code__, rules.frame_requests.__code__,
         Profile.parse.__func__.__code__, query_hash.__code__,
         rules.BRANDS, rules.PRODUCT, rules.VOCAB, rules.BROAD_WORDS,
         rules.FRAMELESS, rules.FRAME_EDGE, rules.FRAME_GLASS_EDGE, rules.FRAME_NEGATION,
