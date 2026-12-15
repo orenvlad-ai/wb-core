@@ -924,6 +924,7 @@
     }
 
     .wb-finance-negative { color: var(--error-text); font-weight: 700; }
+    .wb-finance-table .finance-after-tax td { font-weight: 700; }
     .wb-finance-table td.wb-finance-cost-missing { color: var(--error-text); background: var(--error-bg); font-weight: 700; }
     .wb-finance-week-status { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; font-weight: 600; }
     .wb-finance-warning { color: var(--error-text); }
@@ -4204,15 +4205,6 @@
                   <label>Расходы на офис, ₽/нед.
                     <input id="partnerReportOffice" type="number" min="0" step="0.01" placeholder="например, 10000">
                   </label>
-                  <label>Исходная ставка налога, %
-                    <input id="partnerReportTax" type="number" min="0" max="100" step="0.01" placeholder="например, 6">
-                  </label>
-                  <label>Новая ставка налога, %
-                    <input id="partnerTaxNewRate" type="number" min="0" max="100" step="0.01">
-                  </label>
-                  <label>Дата начала новой ставки
-                    <input id="partnerTaxEffectiveFrom" type="date">
-                  </label>
                   <label>Распределение общих расходов WB
                     <select id="partnerReportCommonRule"></select>
                   </label>
@@ -5720,10 +5712,7 @@
       const partnerReportCapital = document.getElementById("partnerReportCapital");
       const partnerReportReserve = document.getElementById("partnerReportReserve");
       const partnerReportOffice = document.getElementById("partnerReportOffice");
-      const partnerTaxNewRate = document.getElementById("partnerTaxNewRate");
-      const partnerTaxEffectiveFrom = document.getElementById("partnerTaxEffectiveFrom");
       const partnerTaxSchedule = document.getElementById("partnerTaxSchedule");
-      const partnerReportTax = document.getElementById("partnerReportTax");
       const partnerReportCommonRule = document.getElementById("partnerReportCommonRule");
       const partnerReportWeekSummary = document.getElementById("partnerReportWeekSummary");
       const partnerReportWeekList = document.getElementById("partnerReportWeekList");
@@ -7478,7 +7467,7 @@
       if (partnerReportNmId) {
         partnerReportNmId.addEventListener("change", applyPartnerSavedSettings);
       }
-      [partnerReportShare, partnerReportCapital, partnerReportReserve, partnerReportOffice, partnerReportTax, partnerTaxNewRate, partnerTaxEffectiveFrom, partnerReportCommonRule]
+      [partnerReportShare, partnerReportCapital, partnerReportReserve, partnerReportOffice, partnerReportCommonRule]
         .filter(Boolean)
         .forEach((control) => control.addEventListener("input", invalidatePartnerReportPreview));
       if (partnerReportWeekList) {
@@ -15090,13 +15079,14 @@
         updatePartnerWeekSummary();
       }
 
-      function renderPartnerTaxSchedule(params) {
-        const changes = params && params.tax_rate_changes || [];
-        partnerReportTax.readOnly = changes.length > 0;
-        partnerTaxSchedule.hidden = !changes.length;
-        partnerTaxSchedule.textContent = changes.map(change =>
-          "С " + change.effective_from + " — " + Number(change.rate_pct) + "%"
-        ).join(" · ");
+      function renderPartnerTaxSchedule() {
+        const schedule = partnerReportOptions?.management_tax;
+        const rates = schedule?.rates || [];
+        partnerTaxSchedule.hidden = false;
+        partnerTaxSchedule.textContent = rates.length
+          ? "Налог с выручки · " + rates.map(r => Number(r.rate_pct).toLocaleString("ru-RU") +
+              "% с " + r.effective_from.split("-").reverse().join(".")).join(" · ") + "   /   Настройки → Расчёты → Налоги"
+          : "Ставка налога определяется по дате операции.";
       }
 
       function applyPartnerSavedSettings() {
@@ -15107,10 +15097,7 @@
         partnerReportCapital.value = params ? valueOrDash(params.invested_capital_rub).replace("—", "") : "";
         partnerReportReserve.value = params ? valueOrDash(params.replenishment_reserve_pct).replace("—", "") : "";
         partnerReportOffice.value = params ? valueOrDash(params.weekly_office_expense_rub).replace("—", "") : "";
-        partnerReportTax.value = params ? valueOrDash(params.tax_rate_pct).replace("—", "") : "";
-        partnerTaxNewRate.value = "";
-        partnerTaxEffectiveFrom.value = "";
-        renderPartnerTaxSchedule(params);
+        renderPartnerTaxSchedule();
         if (params && params.common_expense_rule) partnerReportCommonRule.value = params.common_expense_rule;
         invalidatePartnerReportPreview();
         partnerReportNotes.innerHTML = params
@@ -15161,18 +15148,13 @@
 
       function partnerSettingsPayload() {
         const card = partnerReportOptions.cards.find(item => String(item.nm_id) === partnerReportNmId.value);
-        const effective = partnerTaxEffectiveFrom.value;
-        const rate = partnerTaxNewRate.value;
-        if (Boolean(effective) !== Boolean(rate)) throw new Error("Для новой ставки заполните процент и дату начала.");
         return {
           base_settings_version_id: card && card.settings ? card.settings.settings_version_id : "",
-          ...(effective ? {tax_change: {effective_from: effective, rate_pct: rate}} : {}),
           nm_id: String(partnerReportNmId.value || ""),
           partner_share_pct: partnerReportShare.value,
           invested_capital_rub: partnerReportCapital.value,
           replenishment_reserve_pct: partnerReportReserve.value,
           weekly_office_expense_rub: partnerReportOffice.value,
-          tax_rate_pct: partnerReportTax.value,
           common_expense_rule: partnerReportCommonRule.value
         };
       }
@@ -15252,12 +15234,7 @@
             card.settings = saved;
             if (partnerReportNmId.value === String(source.entity_id)) {
               if (result.pendingResolved) {
-                renderPartnerTaxSchedule(saved.parameters);
-                if ((saved.parameters.tax_rate_changes || []).some(change =>
-                    change.effective_from === partnerTaxEffectiveFrom.value && Number(change.rate_pct) === Number(partnerTaxNewRate.value))) {
-                  partnerTaxEffectiveFrom.value = "";
-                  partnerTaxNewRate.value = "";
-                }
+                renderPartnerTaxSchedule();
               } else {
                 applyPartnerSavedSettings();
               }
@@ -15452,7 +15429,10 @@
           {key:"before_cogs_margin_pct", label:"Рентабельность до себестоимости, %", type:"percent"},
           {internal: true, label:"Внутренние данные WB Core — не входят в финансовый отчёт Wildberries"},
           {key:"cogs", label:"Себестоимость наша", type:"money"}, {key:"profit_after_cogs", label:"Прибыль после себестоимости", type:"money"},
-          {key:"final_margin_pct", label:"Итоговая рентабельность, %", type:"percent"},
+          {key:"final_margin_pct", label:"Рентабельность до налога, %", type:"percent"},
+          {key:"management_tax", label:"Налог с выручки", type:"money"},
+          {key:"profit_after_tax", label:"Прибыль после налога", type:"money", total:true},
+          {key:"margin_after_tax_pct", label:"Итоговая рентабельность, %", type:"percent", total:true},
           {group: "Продажи без себестоимости"},
           {key:"sales_without_cost_rub", label:"Сумма продаж, ₽ · должно быть 0", type:"money", missingCost:true},
           {key:"sales_with_estimated_cost_rub", label:"Продажи с оценочной себестоимостью, ₽", type:"money"},
@@ -15474,7 +15454,8 @@
           if (definition.internal) {
             return "<tr class=\"wb-finance-internal-divider\"><td>" + escapeHtml(definition.label) + "</td>" + weeks.map(function () { return "<td></td>"; }).join("") + "</tr>";
           }
-          return "<tr><td>" + escapeHtml(definition.label) + "</td>" + weeks.map((week, weekIndex) => {
+          return '<tr data-finance-row="' + definition.key + '"' + (definition.total ? ' class="finance-after-tax"' : '') +
+            "><td>" + escapeHtml(definition.label) + "</td>" + weeks.map((week, weekIndex) => {
             if (definition.costQuality) {
               const status = (week.metrics && week.metrics.profit_coverage_status)
                 || (week.cost_coverage && week.cost_coverage.profit_coverage_status);
@@ -15488,6 +15469,18 @@
             const className = definition.missingCost && numeric > 0
               ? " class=\"wb-finance-cost-missing\""
               : (numeric !== null && numeric < 0 ? " class=\"wb-finance-negative\"" : "");
+            if (definition.key === "management_tax") {
+              const parts = week.tax_breakdown || [];
+              if (numeric === null || !parts.length) {
+                return '<td title="Для расчёта не хватает подтверждённых данных">—</td>';
+              }
+              const percent = part => Number(part.rate_pct).toLocaleString("ru-RU") + "%";
+              const detail = parts.map(part => formatFinanceMetric(part.base_rub, "money") + " × " +
+                percent(part) + " = " + formatFinanceMetric(part.tax_rub, "money")).join("\n");
+              return '<td' + className + ' title="' + escapeHtml(detail) + '"><span class="wb-finance-expense-cell">' +
+                '<span class="wb-finance-expense-main">' + escapeHtml(formatFinanceMetric(numeric, "money")) +
+                '</span><small>' + escapeHtml(parts.map(percent).join(" / ")) + '</small></span></td>';
+            }
             if (definition.expense) {
               const share = financeExpenseShare(value, week.metrics && week.metrics.net_revenue);
               const previousWeek = weekIndex > 0 ? weeks[weekIndex - 1] : null;
@@ -15521,6 +15514,9 @@
           return '<li>' + escapeHtml(formatPeriod(week) + ' · ' + identity + (problem.operation_date ? ' · операция ' + problem.operation_date : '') + (problem.reason ? ' · ' + problem.reason : '')) + '</li>';
         }).join('') + '</ul></details>' : '';
         notesElement.innerHTML =
+          "<p>Налог рассчитывается с продаж за вычетом возвратов по ставке на дату операции. Наведите курсор на сумму налога, чтобы увидеть расчёт.</p>" +
+          (weeks.some(w => w.tax_status && w.tax_status !== "calculated") ?
+            "<p class=\"wb-finance-warning\">Для части периодов недоступна ставка или разбивка выручки. Прочерк означает, что расчёт не подтверждён.</p>" : "") +
           "<p>Единый источник себестоимости выбирается построчно: стоимость того же nmId на 01.07 проецируется на более ранние операции; с 01.07 используется стоимость на дату операции. При её отсутствии допускается явно утверждённая оценка того же товара с указанием исходной даты. Выручка учитывается полностью; прибыль после себестоимости доступна только при полном покрытии стоимости. Legacy COST_PRICE и отдельный Finance retro-map в расчёте не участвуют.</p>" +
           "<p>Агентское вознаграждение и эквайринг показаны отдельно и учитываются по одному разу. Приёмка/транзит исключаются из расходов периода только при exact Finance↔supply cost-layer lineage; неподтверждённая сумма остаётся расходом.</p>" +
           "<p>СПП FBO/FBS: средний процент по количеству проданных единиц в России; неизвестный канал или отсутствующий СПП не приравниваются к нулю. Покрытие указано в подсказке периода.</p>" +

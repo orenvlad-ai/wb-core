@@ -46,6 +46,32 @@
     .message { min-height: 20px; margin: 0; font-size: 13px; }
     .message.error { color: var(--danger); }
     .message.success { color: var(--success); }
+    .tax-calendar { max-width: 800px; margin: 22px auto 6px; font-variant-numeric: tabular-nums; }
+    .tax-heading, .tax-line { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .tax-heading { justify-content: space-between; margin-bottom: 16px; }
+    .tax-heading p, .tax-calendar .message { line-height: 1.5; }
+    .tax-line { border-bottom: 1px solid var(--border); padding: 15px 12px; }
+    .tax-line strong { font-size: 19px; min-width: 78px; }
+    .tax-line time { color: var(--muted); }
+    .tax-line .tax-state { margin-left: auto; font-size: 13px; color: var(--muted); }
+    .tax-line.is-current { border-radius: 8px; background: color-mix(in srgb,var(--success) 9%,transparent); border-color: transparent; }
+    .tax-line.is-current .tax-state { color: var(--success); font-weight: 700; }
+    .tax-line.is-upcoming .tax-state { color: var(--accent); font-weight: 700; }
+    .tax-line button { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+    .tax-editor { padding: 16px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; }
+    .tax-editor .toolbar { align-items: end; }
+    .tax-editor label { flex: 1 1 135px; font-size: 13px; font-weight: 600; }
+    .tax-editor input { margin-top: 6px; font-size: 15px; font-weight: 500; }
+    .tax-calendar .message { margin-top: 10px; }
+    .tax-editor output { display: block; margin-top: 12px; color: var(--muted); font-size: 13px; }
+    @media (max-width: 540px) {
+      .tax-line { gap: 8px; padding: 12px 8px; }
+      .tax-line strong { min-width: 52px; }
+      #userDirectoryGroupPanel .settings-tabs { width: 100%; gap: 3px; }
+      #userDirectoryGroupPanel [data-formula] { flex: 1 0 auto; width: auto; padding-inline: 7px; }
+      .tax-editor .toolbar label { flex: 0 0 auto; width: 100%; }
+      .tax-line .tax-state { font-size: 12px; }
+    }
     .message.warning { color: var(--warning); }
     .table-wrap { overflow: auto; border: 1px solid var(--border); border-radius: 8px; margin-top: 12px; }
     table { width: 100%; min-width: 1680px; border-collapse: collapse; table-layout: fixed; }
@@ -623,13 +649,38 @@
       </section>
       <section id="userDirectoryGroupPanel" class="block settings-group-panel" data-settings-group-panel="user-directory" aria-label="Расчётные параметры" hidden>
         <div class="toolbar" style="justify-content: space-between;">
-          <p>Версионные параметры формул. Изменение не затрагивает физические склады.</p>
+          <p>Прибыль и маржинальность</p>
           <button id="reloadCalculationParametersButton" type="button">Обновить</button>
         </div>
         <nav class="settings-tabs" aria-label="Версия расчёта">
           <button class="settings-tab-button is-active" type="button" data-formula="v4" aria-selected="true">V4</button>
           <button class="settings-tab-button" type="button" data-formula="v3" aria-selected="false">V3</button>
+          <button class="settings-tab-button" type="button" data-formula="tax" aria-selected="false">Налоги</button>
         </nav>
+        <section class="tax-calendar" data-formula-panel="tax" aria-labelledby="taxTitle" hidden>
+          <div class="tax-heading">
+            <div>
+              <h2 id="taxTitle">Налог с выручки</h2>
+              <p>Общая ставка для витрины и всех финансовых отчётов.</p>
+            </div>
+            <button class="primary" id="taxAdd" type="button" aria-controls="taxEditor" aria-expanded="false" disabled>+ Добавить ставку</button>
+          </div>
+          <form id="taxEditor" class="tax-editor" hidden>
+            <div class="toolbar">
+              <label>Ставка, %
+                <input type="text" inputmode="decimal" required autocomplete="off" id="taxPercent" maxlength="6" placeholder="0,00">
+              </label>
+              <label>Действует с
+                <input type="date" id="taxStart" required>
+              </label>
+              <button type="submit" class="primary" id="taxSave" disabled>Сохранить</button>
+              <button type="button" id="taxCancel">Отмена</button>
+            </div>
+            <output id="taxPreview" aria-live="polite"></output>
+          </form>
+          <div id="taxHistory" aria-label="История ставок"></div>
+          <p class="message" id="taxStatus" role="status"></p>
+        </section>
         <details class="workspace-more" data-wb-reference>
           <summary>Справочная информация по WB за три закрытые недели</summary>
         <p id="calculationReferenceStatus" class="message">Проверяем полный календарный набор недель...</p>
@@ -646,14 +697,14 @@
         <h2>Прибыль и маржинальность · V3</h2>
         <div id="calculationParametersForm" class="calculation-grid">
           <label class="field"><span>Коэффициент выкупа, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="buyout_rate"></label>
-          <label class="field"><span>Налог, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="tax_rate"></label>
+          <label class="field"><span>Налог, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="tax_rate" readonly title="Общая ставка на выбранную дату"></label>
           <label class="field"><span>Агентское вознаграждение WB и прочие расходы, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="wb_agent_and_other_rate"></label>
           <label class="field"><span>Эквайринг, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="acquiring_rate"></label>
           <label class="field"><span>Логистика WB до покупателя, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="wb_logistics_rate"></label>
           <label class="field"><span>Хранение WB, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="wb_storage_rate"></label>
           <label class="field"><span>Штрафы/корректировки, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="penalties_adjustments_rate"></label>
           <label class="field"><span>Другие расходы, %</span><input type="number" min="0" max="100" step="0.01" data-calculation-rate="other_expense_rate"></label>
-          <label class="field"><span>Effective date</span><input id="calculationEffectiveDate" type="date" value="2026-07-01"></label>
+          <label class="field"><span>Действует с</span><input id="calculationEffectiveDate" type="date"></label>
           <div class="calculation-card"><span class="muted">Всего расходов</span><div id="calculationExpenseTotal" class="calculation-total">44%</div></div>
           <div class="calculation-card"><span class="muted">Остаётся</span><div id="calculationRetainedShare" class="calculation-total">56%</div></div>
         </div>
@@ -671,10 +722,10 @@
         </div>
         <div data-formula-panel="v4">
         <h2>Прибыль и маржинальность · V4</h2>
-        <p class="calculation-reference-meta">Фиксированная граница публикации: 2026-08-01. Формула использует ровно одну последнюю подтверждённую Monday–Sunday неделю, одновременно READY COMPLETE для Buyout и Finance. Combined 1–3 READY weeks в справочной таблице выше — только аналитическая информация и не является input формулы. Автоматические ставки заморожены в immutable version; вручную меняется только налог.</p>
+        <p class="calculation-reference-meta">С 1 августа 2026 года V4 берёт последнюю полную неделю с понедельника по воскресенье, за которую подтверждены и выкуп, и финансы. Данные за 1–3 недели в таблице выше даны для справки. Ставка налога задаётся на вкладке «Налоги».</p>
         <div id="proxyV4ParametersForm" class="calculation-grid">
           <label class="field"><span>Расчётный выкуп (подтверждённый), %</span><input type="number" readonly data-proxy-v4-rate="buyout_rate"></label>
-          <label class="field"><span>Налог, %</span><input id="proxyV4TaxRate" type="number" min="0" max="100" step="0.01"></label>
+          <label class="field"><span>Налог, %</span><input id="proxyV4TaxRate" readonly title="Общая ставка на сегодня" type="number" min="0" max="100" step="0.01"></label>
           <label class="field"><span>Агентское вознаграждение WB, %</span><input type="number" readonly data-proxy-v4-rate="agent_remuneration_rate"></label>
           <label class="field"><span>Эквайринг, %</span><input type="number" readonly data-proxy-v4-rate="acquiring_rate"></label>
           <label class="field"><span>Логистика WB до покупателя, %</span><input type="number" readonly data-proxy-v4-rate="wb_logistics_rate"></label>
@@ -687,11 +738,6 @@
         <div id="proxyV4FormulaPreview" class="formula-preview">expected_buyout_revenue × (1 − included_expense_rate) − expected_buyout_qty × canonical_WB_WAC − ads_sum</div>
         <p id="proxyV4SourceMeta" class="calculation-reference-meta">Source period и version metadata загружаются...</p>
         <p id="proxyV4ParametersMessage" class="message">Читаем V4 параметры...</p>
-        <pre id="proxyV4ParametersDiff" class="calculation-diff"></pre>
-        <div class="toolbar" style="margin-top: 10px;">
-          <button id="previewProxyV4TaxButton" type="button" disabled>Что изменится в налоге</button>
-          <button id="saveProxyV4TaxButton" class="primary" type="button" disabled>Сохранить версию V4</button>
-        </div>
         <details class="workspace-more"><summary>История версий V4</summary>
         <div class="table-wrap"><table class="calculation-table"><thead><tr><th>Версия</th><th>Effective from</th><th>Source weeks</th><th>Выкуп</th><th>Налог</th><th>Расходы</th><th>Статус</th><th>Создано</th></tr></thead><tbody id="proxyV4HistoryRows"><tr><td colspan="8">История загружается...</td></tr></tbody></table></div>
         </details>
@@ -906,7 +952,6 @@
       const calculationParametersPath = config.calculation_parameters_path;
       const calculationParametersPreviewPath = config.calculation_parameters_preview_path;
       const proxyV4ParametersPath = config.proxy_v4_parameters_path;
-      const proxyV4ParametersPreviewPath = config.proxy_v4_parameters_preview_path;
       const autoUpdatesPath = config.auto_updates_path;
       const sourcesSessionsPath = config.sources_sessions_path;
       const ffPoolPath = config.ff_pool_path;
@@ -1023,10 +1068,7 @@
       const proxyV4RetainedShare = document.getElementById("proxyV4RetainedShare");
       const proxyV4SourceMeta = document.getElementById("proxyV4SourceMeta");
       const proxyV4Message = document.getElementById("proxyV4ParametersMessage");
-      const proxyV4Diff = document.getElementById("proxyV4ParametersDiff");
       const proxyV4HistoryRows = document.getElementById("proxyV4HistoryRows");
-      const previewProxyV4TaxButton = document.getElementById("previewProxyV4TaxButton");
-      const saveProxyV4TaxButton = document.getElementById("saveProxyV4TaxButton");
       const autoUpdatesRows = document.getElementById("autoUpdatesRows");
       const autoUpdatesMessage = document.getElementById("autoUpdatesMessage");
       const autoUpdatesOverallStatus = document.getElementById("autoUpdatesOverallStatus");
@@ -1084,10 +1126,9 @@
       let pendingDocumentType = "";
       let editingContractId = "";
       let users = [];
-      const policyOperator=OperatorPolicy.create(config,document.getElementById('policyAcceptance'),['legacy_proxy','proxy_v4_tax']);
+      const policyOperator=OperatorPolicy.create(config,document.getElementById('policyAcceptance'),['legacy_proxy','proxy_v4_tax','management_tax']);
       policyOperator.restore({background:true});
       let calculationPreviewFingerprint = "";
-      let proxyV4PreviewFingerprint = "";
       let autoUpdatesState = null;
       let sourcesSessionsState = null;
       let buyerSourceRevision = 0;
@@ -1238,6 +1279,7 @@
         }
         if (requested === "notifications") window.WbcMetricDirectory.notifications();
         if (requested === "user-directory") {
+          loadTaxCalendar();
           loadCalculationParameters();
           loadProxyV4Parameters();
         }
@@ -3692,14 +3734,158 @@
         }
       }
 
+      const taxEditor = document.getElementById("taxEditor");
+      const taxAdd = document.getElementById("taxAdd");
+      const taxStart = document.getElementById("taxStart");
+      const taxPercent = document.getElementById("taxPercent");
+      const taxSave = document.getElementById("taxSave");
+      const taxCancel = document.getElementById("taxCancel");
+      const taxStatus = document.getElementById("taxStatus");
+      const taxPreview = document.getElementById("taxPreview");
+      const taxHistory = document.getElementById("taxHistory");
+      let taxCalendar = null, taxBusy = false, taxLoad = 0;
+      const taxDate = day => day.split("-").reverse().join(".");
+      const taxLabel = pct => Number(pct).toLocaleString("ru-RU") + "%";
+      const rateAt = day => taxCalendar && taxCalendar.rates.filter(item => item.effective_from <= day).at(-1);
+
+      function taxMessage(message, mood = "") {
+        taxStatus.textContent = message;
+        taxStatus.className = "message " + mood;
+      }
+
+      function taxDraft() {
+        taxSave.disabled = true;
+        taxPreview.textContent = "";
+        if (!taxCalendar || taxBusy) return;
+        const day = taxStart.value;
+        const raw = taxPercent.value.trim().replace(",", ".");
+        if (!day || day < taxCalendar.next_date || day.length !== 10) {
+          taxPreview.textContent = "Выберите дату с " + taxDate(taxCalendar.next_date) + ".";
+          return;
+        }
+        if (!/^[0-9]{1,3}(?:\.[0-9]{1,2})?$/.test(raw) || Number(raw) > 100) {
+          taxPreview.textContent = raw ? "От 0 до 100%, не больше двух знаков после запятой." :
+            "Ставка начнёт действовать автоматически в выбранную дату.";
+          return;
+        }
+        const old = rateAt(day);
+        if (old && Number(old.rate_pct) === Number(raw)) {
+          taxPreview.textContent = "Эта ставка уже действует на выбранную дату.";
+          return;
+        }
+        const next = taxCalendar.rates.find(item => item.effective_from > day);
+        taxPreview.textContent = (old && old.effective_from === day ? "Замена запланированной ставки. " : "") +
+          "С " + taxDate(day) + (old ? "   " + taxLabel(old.rate_pct) + " → " : "   ") + taxLabel(raw) +
+          (next ? ". Следующая ставка с " + taxDate(next.effective_from) + "." : ".") +
+          " Предыдущие периоды сохранятся.";
+        taxSave.disabled = false;
+        return {effective_from:day, rate_pct:raw, base_revision:taxCalendar.revision};
+      }
+
+      function setTaxEditor(open, rate) {
+        taxEditor.hidden = !open;
+        taxAdd.setAttribute("aria-expanded", String(open));
+        taxAdd.disabled = open || !taxCalendar;
+        if (open) {
+          taxMessage("");
+          taxStart.min = taxCalendar.next_date;
+          taxStart.value = rate ? rate.effective_from : (Number(taxCalendar.business_date.slice(0,4)) + 1) + "-01-01";
+          taxStart.readOnly = Boolean(rate);
+          taxPercent.value = rate ? String(Number(rate.rate_pct)).replace(".", ",") : "";
+          taxDraft();
+          taxPercent.focus();
+          taxPercent.select();
+        }
+        taxHistory.querySelectorAll("button").forEach(b => { b.disabled = open; });
+      }
+
+      async function loadTaxCalendar() {
+        if (!config.management_tax_path) return;
+        const attempt = ++taxLoad;
+        taxAdd.disabled = true;
+        try {
+          const data = await fetchJson(config.management_tax_path, {cache:"no-store"});
+          if (attempt !== taxLoad) return;
+          taxCalendar = data;
+          taxHistory.replaceChildren();
+          document.querySelector('[data-formula="tax"]').textContent = "Налоги" +
+            (data.current ? " · " + taxLabel(data.current.rate_pct) : "");
+          for (const rate of [...data.rates].reverse()) {
+            const future = rate.effective_from > data.business_date;
+            const active = rate.effective_from === data.current?.effective_from;
+            const line = document.createElement("div");
+            line.className = "tax-line" + (active ? " is-current" : future ? " is-upcoming" : "");
+            const value = document.createElement("strong");
+            value.textContent = taxLabel(rate.rate_pct);
+            const since = document.createElement("time");
+            since.dateTime = rate.effective_from;
+            since.textContent = "с " + taxDate(rate.effective_from);
+            const state = document.createElement("span");
+            state.className = "tax-state";
+            state.textContent = active ? "Действует" : future ? "Запланирована" : "Архив";
+            line.append(value, since, state);
+            if (future) {
+              const change = document.createElement("button");
+              change.type = "button";
+              change.textContent = "Изменить";
+              change.addEventListener("click", () => setTaxEditor(true, rate));
+              line.append(change);
+            }
+            taxHistory.append(line);
+          }
+          setTaxEditor(false);
+          taxMessage("");
+          if (calculationEffectiveDate.value) refreshCalculationPreview();
+          return data;
+        } catch (error) {
+          if (attempt !== taxLoad) return;
+          taxCalendar = null;
+          document.querySelector('[data-formula="tax"]').textContent = "Налоги";
+          taxHistory.replaceChildren();
+          setTaxEditor(false);
+          taxMessage("Не удалось загрузить ставки. Нажмите «Обновить».", "error");
+        }
+      }
+      taxAdd.addEventListener("click", () => setTaxEditor(true));
+      taxCancel.addEventListener("click", () => { setTaxEditor(false); taxAdd.focus(); });
+      taxEditor.addEventListener("input", taxDraft);
+      taxEditor.addEventListener("submit", async event => {
+        event.preventDefault();
+        const body = taxDraft();
+        if (!body) return;
+        taxBusy = true;
+        for (const field of taxEditor.elements) field.disabled = true;
+        reloadCalculationButton.disabled = true;
+        try {
+          const result = await policyOperator.submit("management_tax", config.management_tax_path, body);
+          const saved = await loadTaxCalendar();
+          const match = saved?.rates.find(r => r.effective_from === body.effective_from);
+          if (result.acceptance?.state === "completed" && match && Number(match.rate_pct) === Number(body.rate_pct)) {
+            taxMessage("Ставка " + taxLabel(body.rate_pct) + " запланирована с " + taxDate(body.effective_from) + ".", "success");
+          } else {
+            taxMessage("Проверьте сохранённую ставку по номеру операции. Повторная отправка не нужна.", "warning");
+          }
+        } catch (error) {
+          taxMessage(error.message, "error");
+        } finally {
+          taxBusy = false;
+          for (const field of taxEditor.elements) field.disabled = false;
+          reloadCalculationButton.disabled = false;
+          if (!taxEditor.hidden) taxDraft();
+        }
+      });
+
       function calculationPayload() {
         const payload = { effective_date: calculationEffectiveDate.value };
+        const rate = rateAt(payload.effective_date);
+        if (rate) document.querySelector('[data-calculation-rate="tax_rate"]').value = rate.rate_pct;
         calculationInputs.forEach((input) => {
           const value = Number(input.value);
           if (!Number.isFinite(value) || value < 0 || value > 100) {
             throw new Error("Все проценты должны быть от 0 до 100.");
           }
-          payload[input.dataset.calculationRate] = String(value / 100);
+          payload[input.dataset.calculationRate] = input.dataset.calculationRate === "tax_rate"
+            ? (value / 100).toFixed(4) : String(value / 100);
         });
         const expenseFields = [
           "tax_rate", "wb_agent_and_other_rate", "acquiring_rate", "wb_logistics_rate",
@@ -4409,7 +4595,7 @@
             const raw = parameters[input.dataset.calculationRate];
             input.value = raw == null ? "0" : String(Number(raw) * 100);
           });
-          calculationEffectiveDate.value = (payload.current && payload.current.effective_date) || "2026-07-01";
+          calculationEffectiveDate.value = payload.business_date || taxCalendar?.business_date || "";
           renderCalculationReference(payload.reference || {});
           renderCalculationHistory(Array.isArray(payload.history) ? payload.history : []);
           refreshCalculationPreview();
@@ -4456,30 +4642,6 @@
         }
       }
 
-      function proxyV4TaxPayload() {
-        const value = Number(proxyV4TaxRate.value);
-        if (!Number.isFinite(value) || value < 0 || value > 100) {
-          throw new Error("Налог V4 должен быть от 0 до 100%.");
-        }
-        return {tax_rate: String(value / 100)};
-      }
-
-      function refreshProxyV4TaxDraft() {
-        proxyV4PreviewFingerprint = "";
-        saveProxyV4TaxButton.disabled = true;
-        proxyV4Diff.textContent = "";
-        try {
-          proxyV4TaxPayload();
-          previewProxyV4TaxButton.disabled = false;
-          proxyV4Message.textContent = "Изменение налога получит текущую business date автоматически; сначала проверьте diff.";
-          proxyV4Message.className = "message warning";
-        } catch (error) {
-          previewProxyV4TaxButton.disabled = true;
-          proxyV4Message.textContent = error.message;
-          proxyV4Message.className = "message error";
-        }
-      }
-
       function renderProxyV4(payload) {
         const current = payload && payload.current && typeof payload.current === "object" ? payload.current : null;
         const parameters = current && current.parameters && typeof current.parameters === "object" ? current.parameters : {};
@@ -4489,7 +4651,6 @@
         });
         proxyV4TaxRate.value = parameters.tax_rate == null || parameters.tax_rate === "" ? "" : String(Number(parameters.tax_rate) * 100);
         proxyV4TaxRate.disabled = !current;
-        previewProxyV4TaxButton.disabled = !current;
         proxyV4ExpenseTotal.textContent = formatCalculationReferencePct(parameters.included_expense_rate_pct);
         proxyV4RetainedShare.textContent = formatCalculationReferencePct(parameters.retained_share_pct);
         const latest = payload && payload.latest_confirmed_week && typeof payload.latest_confirmed_week === "object"
@@ -4532,9 +4693,6 @@
             "</td><td>" + escapeHtml(item.version_kind || "—") +
             "</td><td>" + escapeHtml(item.created_at || "—") + "</td></tr>";
         }).join("") : "<tr><td colspan=\"8\">Guarded historical initialization ещё не выполнена.</td></tr>";
-        proxyV4PreviewFingerprint = "";
-        proxyV4Diff.textContent = "";
-        saveProxyV4TaxButton.disabled = true;
       }
 
       async function loadProxyV4Parameters() {
@@ -4542,41 +4700,6 @@
         try {
           const payload = await fetchJson(proxyV4ParametersPath, {headers: {Accept: "application/json"}});
           renderProxyV4(payload);
-        } catch (error) {
-          proxyV4Message.textContent = error.message;
-          proxyV4Message.className = "message error";
-        }
-      }
-
-      async function previewProxyV4Tax() {
-        try {
-          const result = await fetchJson(proxyV4ParametersPreviewPath, {
-            method: "POST",
-            headers: {Accept: "application/json", "Content-Type": "application/json; charset=utf-8"},
-            body: JSON.stringify(proxyV4TaxPayload())
-          });
-          proxyV4PreviewFingerprint = String(result.preview_fingerprint || "");
-          proxyV4Diff.textContent = result.changed
-            ? "Налог: " + String(result.before_tax_rate_pct || "—") + "% → " + String(result.after_tax_rate_pct || "—") + "%\nEffective business date: " + String(result.effective_date || "—")
-            : "Налог V4 не изменился.";
-          saveProxyV4TaxButton.disabled = !result.changed || !proxyV4PreviewFingerprint;
-          proxyV4Message.textContent = result.changed ? "Diff V4 готов; effective date назначена автоматически." : "Изменений нет.";
-          proxyV4Message.className = "message warning";
-        } catch (error) {
-          proxyV4Message.textContent = error.message;
-          proxyV4Message.className = "message error";
-        }
-      }
-
-      async function saveProxyV4Tax() {
-        if (!proxyV4PreviewFingerprint) return;
-        try {
-          const body = proxyV4TaxPayload();
-          body.preview_fingerprint = proxyV4PreviewFingerprint;
-          await policyOperator.submit('proxy_v4_tax',proxyV4ParametersPath,body);
-          proxyV4PreviewFingerprint='';saveProxyV4TaxButton.disabled=true;
-          proxyV4Message.textContent = "Документ сохранён. Налог и публикация ожидают обработки.";
-          proxyV4Message.className = "message success";
         } catch (error) {
           proxyV4Message.textContent = error.message;
           proxyV4Message.className = "message error";
@@ -4665,14 +4788,12 @@
       calculationInputs.forEach((input) => input.addEventListener("input", refreshCalculationPreview));
       calculationEffectiveDate.addEventListener("change", refreshCalculationPreview);
       reloadCalculationButton.addEventListener("click", () => {
+        loadTaxCalendar();
         loadCalculationParameters();
         loadProxyV4Parameters();
       });
       previewCalculationButton.addEventListener("click", previewCalculationParameters);
       saveCalculationButton.addEventListener("click", saveCalculationParameters);
-      proxyV4TaxRate.addEventListener("input", refreshProxyV4TaxDraft);
-      previewProxyV4TaxButton.addEventListener("click", previewProxyV4Tax);
-      saveProxyV4TaxButton.addEventListener("click", saveProxyV4Tax);
       reloadAutoUpdatesButton.addEventListener("click", () => {
         loadAutoUpdates();
         loadVitrinaSchedules();
@@ -4763,6 +4884,7 @@
       renderColumnOptions();
       document.querySelectorAll("[data-formula]").forEach(button => {
         button.addEventListener("click", () => {
+          document.querySelector("[data-wb-reference]").hidden = button.dataset.formula === "tax";
           document.querySelectorAll("[data-formula-panel]").forEach(panel => {
             panel.hidden = panel.dataset.formulaPanel !== button.dataset.formula;
           });

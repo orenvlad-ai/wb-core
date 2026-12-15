@@ -343,12 +343,19 @@ class LiveNativeAdapter:
                         applicable = name in tables and (name != PARAMETERS[1] or day >= "2026-08-01")
                         rows = self._rows(conn, "SELECT * FROM " + name + " WHERE block_key=? AND effective_date<=? ORDER BY effective_date DESC,revision DESC,created_at DESC LIMIT 1", (block, day)) if applicable else []
                         per_day[day][name] = digest(rows)
+                from packages.application.management_tax import TABLE as tax_table, calendar
+                schedule = calendar(conn) if tax_table in tables else None
+                if schedule:
+                    for day in self.days:
+                        rate = schedule.at(day)
+                        if rate is not None:
+                            per_day[day][tax_table] = digest(rate.public())
                 self._temporal(conn, tables, cache, per_day, business_day)
                 self._finance(conn, tables, per_day)
                 self._archival(conn, tables, per_day)
                 self._breakglass(conn, tables, per_day)
                 self._book(context, nodes, bindings, cache, per_day, business_day)
-                current_alarms = {k: v for k, v in alarms.items() if k not in STATIC_TABLES | set(DATED_TABLES) | set(PARAMETERS) | {components} and not k.startswith("registry_upload_")}
+                current_alarms = {k: v for k, v in alarms.items() if k not in STATIC_TABLES | set(DATED_TABLES) | set(PARAMETERS) | {components, tax_table} and not k.startswith("registry_upload_")}
                 yesterday = (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()
                 current_headers, planning_day = self._current_evidence(conn, tables)
                 supplier = _current_supplier_certification_material(conn, tables,

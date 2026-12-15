@@ -627,10 +627,14 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
     def build_daily_payload(self, *, report_read: bool = False) -> dict[str, Any]:
         """Light read-only payload; never fetch or recalculate on HTTP GET."""
 
+        from packages.application import management_tax
         with closing(self._connect_daily_read(report_read=True) if report_read
                      else self._connect_daily_read()) as reader:
             reader.execute("BEGIN")
             pointer_table = self._raw_pointer_table(reader)
+            # Cycle proofs compare the exact stored metrics. Only the report
+            # presentation adds the dated tax and after-tax totals.
+            schedule = management_tax.calendar(reader) if report_read else None
             first_displayed = closed_daily_dates(self.now_factory())[0].isoformat()
             rows = reader.execute(
                 f"""SELECT s.*,a.metrics_json,a.coverage_json,a.unknown_reasons_json,
@@ -688,6 +692,8 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
                 "report_count": len(json.loads(row["report_ids_json"])) if admitted else 0,
                 "last_synced_at": row["last_synced_at"], "last_error": row["last_error"],
             })
+            if schedule is not None:
+                management_tax.enrich_period(days[-1], schedule, row["report_day"], row["report_day"])
         return {"status": "ok", "contract_version": DAILY_CONTRACT_VERSION,
                 "days": days, "day_count": len(days),
                 "generated_at": self.now_factory().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}

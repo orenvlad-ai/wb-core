@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime,timezone
 from pathlib import Path
 import hashlib,json,re,sqlite3
+from packages.application import management_tax as tax
 
 TABLE='sheet_vitrina_v1_operator_policy_commands'
 BINDINGS='sheet_vitrina_v1_operator_policy_bindings'
-KINDS={'legacy_proxy':'Параметры Proxy','proxy_v4_tax':'Налог Proxy V4','wb_incident_policy':'Политика инцидентов WB'}
+KINDS={tax.KIND:'Налог с выручки','legacy_proxy':'Параметры Proxy','proxy_v4_tax':'Налог Proxy V4','wb_incident_policy':'Политика инцидентов WB'}
 PATH='/v1/sheet-vitrina-v1/settings/policy-operations/'
-NATIVE={'legacy_proxy':'sheet_vitrina_v1_calculation_parameter_versions','proxy_v4_tax':'sheet_vitrina_v1_proxy_v4_parameter_versions','wb_incident_policy':'sheet_vitrina_v1_wb_incident_policy_revisions'}
+NATIVE={tax.KIND:tax.TABLE,'legacy_proxy':'sheet_vitrina_v1_calculation_parameter_versions','proxy_v4_tax':'sheet_vitrina_v1_proxy_v4_parameter_versions','wb_incident_policy':'sheet_vitrina_v1_wb_incident_policy_revisions'}
 
 def canonical(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
 def digest(value):return 'sha256:'+hashlib.sha256(canonical(value).encode()).hexdigest()
@@ -114,6 +115,11 @@ def source_not_saved(path,identity):
 def proof_valid(conn,row,native,proof):
     if not native or not proof or proof.get('readback_verified') is not True or str(proof.get('exact_version'))!=str(native['identity']):return False
     table=NATIVE[row['kind']]
+    if row['kind']==tax.KIND:
+        current=conn.execute(f'SELECT * FROM {table} WHERE version_id=?',(native['identity'],)).fetchone()
+        return bool(current and digest(dict(current))==digest(native['row'])
+                    and proof.get('consumer')=='management_tax_schedule_v1'
+                    and proof.get('rate')=={'effective_from':current['effective_date'],'rate_pct':current['rate_pct']})
     if proof.get('consumer')=='operator_policy_dated_publication_v1':
         from packages.application.operator_policy_history import publication_proof_valid
         return publication_proof_valid(conn,native,proof,operation_id=row['operation_id'] if 'operation_id' in row.keys() else None)
@@ -147,7 +153,8 @@ def public(conn,row):
     return {'operation_id':row['operation_id'],'domain':row['kind'],'document_kind':row['kind'],'title_ru':KINDS[row['kind']],
         'actor':row['actor'],'accepted_at':row['accepted_at'],'status':'accepted','accepted':True,'durable_saved':True,
         'primary_effect':'source_saved','physical_applied':False,'state':state,'reason_code':('native_publication_proof_missing' if row['state']=='completed' and not complete else row['reason_code']) or ('' if complete else 'native_publication_pending' if native else 'native_apply_pending'),
-        'message':'Документ сохранён.','fields':[{'label':'Действует с','value':row['effective_date']}],
+        'message':'Документ сохранён.','fields':[{'label':'Действует с','value':row['effective_date']}]+(
+            [{'label':'Налог','value':native['row']['rate_pct']+'%'}] if native and row['kind']==tax.KIND else []),
         'source_ref':{'domain':row['kind'],'operation_id':row['operation_id'],'source_digest':row['source_digest'],'native_identity':native.get('identity') if native else None},
         'processing_receipt':{'native':native,'publication':proof,'progress':json.loads(row['progress_json'])},
         'detail_path':PATH+row['kind']+'/'+row['operation_id'],
@@ -177,6 +184,8 @@ def accept(entry,kind,payload,*,actor,operation_id):
         if competing:raise ValueError('operator_policy_pending_command_conflict')
         conn.execute(f'INSERT INTO {TABLE}(operation_id,kind,actor,request_digest,accepted_at,effective_date,source_json,source_digest) VALUES(?,?,?,?,?,?,?,?)',
             (operation_id,kind,actor,request_digest,entry.activated_at_factory(),source['effective_date'],canonical(source),digest(source)))
+        if kind==tax.KIND:
+            tax.save_accepted(conn,entry,operation_id)
         conn.commit()
     receipt=read(entry.runtime.db_path,operation_id,actor=actor)
     if not receipt:raise ValueError('operator_policy_saved_readback_missing')
@@ -192,6 +201,9 @@ def read_bound(path,operation_id,*,actor,kind,payload):
 def prepare(entry,kind,payload):
     from packages.business_time import current_business_date_iso
     today=current_business_date_iso(entry.now_factory())
+    if kind==tax.KIND:
+        with closing(readonly(entry.runtime.db_path)) as observer:
+            return tax.prepare(observer,today,payload)
     if kind=='legacy_proxy':
         from packages.application.calculation_parameters import _parameters_from_payload
         before_date=_parameters_from_payload(payload).effective_date

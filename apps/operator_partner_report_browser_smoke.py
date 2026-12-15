@@ -66,20 +66,23 @@ def main():
                     page.goto(url);page.locator('[data-report-section-button="partner"]').click()
                     page.locator('#partnerReportControls').wait_for(state='visible')
                     page.locator('#partnerReportNmId').select_option('101101')
-                    for selector,value in {'Share':'40','Capital':'500000','Reserve':'20','Office':'10000','Tax':'6'}.items():
+                    for selector,value in {'Share':'40','Capital':'500000','Reserve':'20','Office':'10000'}.items():
                         page.locator('#partnerReport'+selector).fill(value)
                     page.locator('#partnerReportSaveSettings').click()
                     page.locator('#operatorSourceReceipt .ff-operation-check').wait_for(state='attached')
                     assert not page.locator('#operatorSourceReceiptDialog').is_visible()
                     assert 'Изменение сохранено.' in page.locator('#operatorSourceReceipt').inner_text()
                     controls['lost_reply'] = True
-                    page.locator('#partnerTaxNewRate').fill('8')
-                    page.locator('#partnerTaxEffectiveFrom').fill('2026-12-01')
+                    assert not page.locator('#partnerReportTax, #partnerTaxNewRate').count()
+                    page.locator('#partnerReportOffice').fill('11000')
                     page.locator('#partnerReportSaveSettings').click()
                     page.locator('#operatorSourceReceipt .ff-operation-check').wait_for(state='attached')
                     assert not page.locator('#operatorSourceReceiptDialog').is_visible()
-                    page.get_by_text('С 2026-12-01 — 8%', exact=True).wait_for(state='attached')
-                    assert page.locator('#partnerTaxNewRate').input_value() == ''
+                    page.wait_for_function("!document.getElementById('partnerReportSaveSettings').disabled")
+                    assert len(posts) == 2
+                    assert page.locator('[data-ff-operation-receipt]').get_attribute('data-ff-operation-receipt') == posts[1]
+                    assert '8% с 01.12.2026' in page.locator('#partnerTaxSchedule').inner_text()
+                    assert float(page.locator('#partnerReportOffice').input_value()) == 11000
                     controls['lost_reply'] = False
                     controls['lost']=True
                     page.locator('#partnerReportShare').fill('41');page.locator('#partnerReportSaveSettings').click()
