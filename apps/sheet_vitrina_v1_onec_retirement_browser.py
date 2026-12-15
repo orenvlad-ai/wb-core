@@ -15,6 +15,8 @@ from apps.sheet_vitrina_v1_operator_ui_persistence_smoke import (
 def _assert_retired_stock_selection(context, base_url: str) -> None:
     page = context.new_page()
     requests = []
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("request", lambda request: requests.append(request.url))
     page.goto(base_url + DEFAULT_SHEET_OPERATOR_UI_PATH, wait_until="domcontentloaded")
     assert page.locator('input[name="stockFfSource"][value="manual_excel"]').is_checked()
@@ -35,8 +37,12 @@ def _assert_retired_stock_selection(context, base_url: str) -> None:
     if not page.locator("#legacyFactoryOrderDetails").evaluate("(el) => el.open"):
         page.click("#legacyFactoryOrderDetails > summary")
     page.click("#calculateFactoryOrderButton")
+    warning = "Выберите источник остатков ФФ для нового расчёта."
+    assert warning in page.locator("#factoryMessage").inner_text()
     page.click('[data-supply-section-button="regional"]')
+    assert page.locator("#stockFfSelectionRequired").is_visible()
     page.click("#calculateRegionalSupplyButton")
+    assert warning in page.locator("#regionalMessage").inner_text()
     page.reload(wait_until="domcontentloaded")
     assert not page.locator('input[name="stockFfSource"]:checked').count()
     assert not any(path in url for url in requests for path in (
@@ -66,6 +72,7 @@ def _assert_retired_stock_selection(context, base_url: str) -> None:
         page.click("#calculateFactoryOrderButton")
     assert [v["stock_ff_source"] for v in payloads] == ["ff_stock_ledger", "ff_stock_ledger"]
     assert not any("/stock-ff/onec" in url for url in requests)
+    assert not errors, errors
     context.close()
 
 

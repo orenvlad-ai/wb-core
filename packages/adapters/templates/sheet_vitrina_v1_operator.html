@@ -13079,6 +13079,20 @@
         }
       }
 
+      function currentWbSuppliesListParams() {
+        return {
+          search: wbSuppliesState.search,
+          warehouse_id: wbSuppliesState.warehouse_id,
+          district_keys: wbSuppliesState.district_keys.slice(),
+          status_ids: sortedWbSuppliesStatusIds(wbSuppliesState.status_ids),
+          size_filter: wbSuppliesState.size_filter || WB_SUPPLIES_DEFAULT_SIZE_FILTER,
+          limit: wbSuppliesState.limit || WB_SUPPLIES_DEFAULT_LIMIT,
+          offset: wbSuppliesState.offset || 0,
+          sort_key: wbSuppliesState.sort_key || "supply_date",
+          sort_dir: wbSuppliesState.sort_dir || "desc"
+        };
+      }
+
       async function syncWbSupplies(options) {
         if (!config.wb_supplies_sync_path || wbSuppliesSyncing || wbSuppliesTransitCostRefreshing) {
           return;
@@ -13092,17 +13106,7 @@
           mode: "incremental_refresh",
           limit: options && options.limit ? Number(options.limit) : 1000,
           enrich: "changed_only",
-          list_params: {
-            search: wbSuppliesState.search,
-            warehouse_id: wbSuppliesState.warehouse_id,
-            district_keys: wbSuppliesState.district_keys.slice(),
-            status_ids: sortedWbSuppliesStatusIds(wbSuppliesState.status_ids),
-            size_filter: wbSuppliesState.size_filter || WB_SUPPLIES_DEFAULT_SIZE_FILTER,
-            limit: wbSuppliesState.limit || WB_SUPPLIES_DEFAULT_LIMIT,
-            offset: wbSuppliesState.offset || 0,
-            sort_key: wbSuppliesState.sort_key || "supply_date",
-            sort_dir: wbSuppliesState.sort_dir || "desc"
-          }
+          list_params: currentWbSuppliesListParams()
         };
         wbSuppliesSyncing = true;
         updateWbSuppliesBusyState();
