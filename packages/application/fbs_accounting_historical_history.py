@@ -279,6 +279,7 @@ class HistoricalReceipt:
         return version,proof
 
     def validate_native_readonly(self, *, adapter, store, now):
+        from packages.application.fulfillment_capital import MISSING_BREAKDOWN
         from packages.application.web_vitrina_history_live_adapter import LiveNativeAdapter
         from packages.application.web_vitrina_history_store import HistoryStore
         from packages.application.owned_history_native_ack import _object
@@ -294,7 +295,8 @@ class HistoricalReceipt:
             unit = _object(store,day,edition['days'][day],store.day_catalogs(edition)[day],time.monotonic()+30)
             ff = unit.get("fulfillment") or {}
             require(ff.get("book_version") == before["dated"][day]["book_version"]
-                    and ff.get("state") in ("preliminary", "partial"),
+                    and ff.get("state") in ("preliminary", "partial")
+                    and MISSING_BREAKDOWN not in ff.get("reasons", ()),
                     "historical_history_capital_unproven", day=day)
             native[day]=dict(edition_id=pointer['current'],object_digest=edition['days'][day],**proofs[day],**before['dated'][day])
         require(self.validate_sources_readonly(now=now)==before and adapter.capture()==vector and adapter.fence==fence and store._current()==pointer,'historical_history_changed_during_ack')

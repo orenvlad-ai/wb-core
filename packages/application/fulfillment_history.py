@@ -1,7 +1,7 @@
 """Check stored values against the dated calculation, independently of publication status."""
 from __future__ import annotations
 
-from packages.application.fulfillment_capital import KEYS, METHOD, seal
+from packages.application.fulfillment_capital import KEYS, METHOD, MISSING_BREAKDOWN, seal
 
 
 def values(cells):
@@ -40,7 +40,10 @@ def protect_past(store, old, unit, *, business_day, deadline, historical_receipt
     proof = unit.get("fulfillment")
     if not old or day >= business_day or day not in old["days"]:
         return unit
-    if (proof and proof.get("special") and historical_receipt and day in historical_receipt.dates):
+    reasons = (proof or {}).get("reasons", ())
+    incomplete = MISSING_BREAKDOWN in reasons or "incomplete_valuation" in reasons
+    authorized = proof and proof.get("special") and historical_receipt and day in historical_receipt.dates
+    if authorized and not incomplete and proof["state"] != "missing":
         return unit
     ref = old["days"][day]
     prior = store._read_day_metadata(ref).get("fulfillment", {})
@@ -53,10 +56,18 @@ def protect_past(store, old, unit, *, business_day, deadline, historical_receipt
     # historical publication. A different book can carry the same presentation.
     changed = (prior.get("finalization") and
                prior.get("presentation_digest") != proof.get("presentation_digest"))
-    if not legacy and proof["state"] != "missing" and not changed:
+    replaceable = not legacy and proof["state"] != "missing" and not changed
+    if replaceable and not incomplete:
         return unit
     from packages.application.owned_history_native_ack import _object
     previous = _object(store, day, ref, store.day_catalogs(old)[day], deadline or float("inf"))
+    if incomplete and (replaceable or authorized) and proof["state"] != "missing":
+        # A valid receipt cannot authorize the loss of an observed quantity
+        # or price. Keep the entire capital slice if any such value is lost.
+        incoming = values(unit["cells"])
+        if not any(v not in ("", None) and incoming.get(k) in ("", None)
+                   for k, v in values(previous["cells"]).items()):
+            return unit
     def capital(key):
         return key.partition("|")[2].startswith(("own_capital_", "total_own_capital_", "avg_own_capital_")) or key.partition("|")[2] in KEYS
     saved = {k: cell for k, cell in previous["cells"].items() if capital(k)}
@@ -76,7 +87,9 @@ def protect_past(store, old, unit, *, business_day, deadline, historical_receipt
         k for k in previous["members"] if capital(k)]
     unit["fulfillment"] = seal({"method": METHOD, "date": day, "state": "retained",
         "reason": "legacy_requires_review" if legacy else (
-            "closed_presentation_changed" if changed else proof["reason"]),
+            "closed_presentation_changed" if changed else
+            MISSING_BREAKDOWN if MISSING_BREAKDOWN in reasons else
+            "incomplete_valuation" if incomplete else proof["reason"]),
         "presentation_digest": prior.get("presentation_digest"),
         "finalization": prior.get("finalization"),
         "retained_object": prior.get("retained_object", ref)}, values(unit["cells"]))

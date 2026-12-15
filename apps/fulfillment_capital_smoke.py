@@ -207,6 +207,200 @@ class Capital(unittest.TestCase):
         self.assertEqual(native.cell(case.store, first, "SKU:1|own_capital_FF_capital_rub")[0], 350000)
 
 
+class Breakdown(unittest.TestCase):
+    def project(self, data):
+        saved = accounting.ActiveInventorySnapshot.__new__(accounting.ActiveInventorySnapshot)
+        object.__setattr__(saved, "_json", canonical(data))
+        members = [SimpleNamespace(group=nm, nm_id=int(nm)) for nm in data["rows"]]
+        rows = [row(k, nm=None) for k in ff.TOTAL_KEYS]
+        for member in members:
+            rows.extend(row(k, nm=member.nm_id) for k in ff.SKU_KEYS)
+            scope = "GROUP:" + member.group
+            rows.extend(replace(row(k, nm=None), row_id=scope + "|" + k, scope_key=scope,
+                                group=member.group, scope_kind="GROUP") for k in ff.TOTAL_KEYS)
+        # Current and special dates materialize snapshot cells before the overlay.
+        previous = {r.row_id: r.values_by_date["2026-09-06"] for r in rows}
+        rows = saved.apply_rows(rows, business_date=DAY)
+        rows, proofs = ff.apply_capital(rows, bases={DAY: ff.Basis(data, {"state": "preliminary"})},
+                                        group_members={DAY: members})
+        cells = {r.row_id: r for r in rows}
+        def numbers(scope):
+            keys = ff.SKU_KEYS if scope.startswith("SKU:") else ff.TOTAL_KEYS
+            return [cells[scope + "|" + k].values_by_date[DAY] for k in keys]
+        for r in rows:
+            self.assertEqual(r.values_by_date["2026-09-06"], previous.get(r.row_id, ""))
+        warehouse = saved.warehouse_detail()["warehouse"]
+        overview = ff.warehouse_overview({"warehouses": [{"warehouse_key": "ff"}]}, saved)
+        self.assertEqual([warehouse["total_quantity"], warehouse["total_capital_rub"]],
+                         [overview["warehouses"][0][k] for k in ("quantity", "capital_rub")])
+        self.assertEqual([float(warehouse[k]) if warehouse[k] is not None else ""
+                          for k in ("total_quantity", "total_capital_rub", "average_unit_cost_rub")],
+                         numbers("TOTAL")[:3])
+        return numbers, proofs[DAY], cells
+
+    def test_missing_pool_location_or_stage_never_supplies_quantity(self):
+        for path in (("nm_id",), ("fbs",), ("fbo",), ("locations",), ("stages",), ("stages", "FF"),
+                     ("fbs", "quantity"), ("fbo", "quantity"), ("stages", "FF", "quantity"),
+                     ("locations", 0, "quantity"), ("locations", 1, "quantity"),
+                     ("locations", 0, "pool"), ("locations", 1, "facility_id"),
+                     ("locations", 0), ("locations", 1)):
+            for remove in (False, True):
+                with self.subTest(path=path, remove=remove):
+                    data = snapshot().payload()
+                    target = data["rows"]["1"]
+                    for part in path[:-1]:
+                        target = target[part]
+                    if remove:
+                        del target[path[-1]]
+                    else:
+                        target[path[-1]] = None
+                    numbers, proof, cells = self.project(data)
+                    self.assertEqual((proof["state"], proof["reason"]), ("missing", ff.MISSING_BREAKDOWN))
+                    for scope in ("SKU:1", "GROUP:1", "TOTAL"):
+                        self.assertEqual(numbers(scope), [""] * 6)
+                    cell = cells["SKU:1|" + ff.SKU_KEYS[0]].presentation_by_date[DAY]
+                    self.assertEqual((cell["reason_code"], cell["quality_state"]), (ff.MISSING_BREAKDOWN, "missing"))
+
+    def test_quantity_survives_missing_price_at_each_level(self):
+        for path in (("fbs",), ("fbo",), ("locations", 0), ("locations", 1), ("stages", "FF")):
+            for field in ("capital_rub", "wac_rub"):
+                with self.subTest(path=path, field=field):
+                    data = snapshot().payload()
+                    target = data["rows"]["1"]
+                    for part in path:
+                        target = target[part]
+                    del target[field]
+                    numbers, proof, cells = self.project(data)
+                    self.assertEqual(proof["state"], "partial")
+                    self.assertIn("incomplete_valuation", proof["reasons"])
+                    for scope in ("SKU:1", "GROUP:1", "TOTAL"):
+                        self.assertEqual(numbers(scope), [1500, "", "", 2040, "", ""])
+                    cell = cells["TOTAL|" + ff.TOTAL_KEYS[1]].presentation_by_date[DAY]
+                    self.assertEqual(cell["reason_code"], "incomplete_valuation")
+
+    def test_one_incomplete_sku_does_not_hide_other_skus_or_groups(self):
+        data = snapshot().payload()
+        other = deepcopy(data["rows"]["1"])
+        other["nm_id"] = 2
+        for loc in other["locations"]:
+            loc["nm_id"] = 2
+        data["rows"]["2"] = other
+        data["quantity_snapshot"]["rows"].append(dict(data["quantity_snapshot"]["rows"][0], nm_id=2))
+        del data["rows"]["1"]["fbo"]
+        numbers, proof, cells = self.project(data)
+        self.assertEqual((proof["state"], proof["reason"]), ("partial", ff.MISSING_BREAKDOWN))
+        for scope in ("SKU:1", "GROUP:1", "TOTAL"):
+            self.assertEqual(numbers(scope), [""] * 6)
+        for scope in ("SKU:2", "GROUP:2"):
+            self.assertEqual(numbers(scope)[:2], [1500, 250000])
+        self.assertEqual(cells["SKU:1|own_capital_WB_qty"].values_by_date[DAY], 500)
+
+    def test_conflicting_present_operands_are_rejected(self):
+        for path, value, error in (
+                (("fbs", "quantity"), "50", "pool_sum"),
+                (("fbo", "capital_rub"), "1", "pool_sum"),
+                (("locations", 0, "quantity"), "1", "location_quantity"),
+                (("locations", 1, "wac_rub"), "999999", "location_price"),
+                (("locations", 1, "pool"), "OTHER", "unknown_pool"),
+                (("locations", 1, "nm_id"), 2, "location_identity"),
+                (("stages", "FF", "quantity"), "1", "stage_mismatch"),
+                (("stages", "FF", "capital_rub"), "1", "stage_mismatch")):
+            with self.subTest(path=path):
+                data = snapshot().payload()
+                target = data["rows"]["1"]
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    self.project(data)
+
+    def test_whole_foreign_card_with_matching_quantity_is_rejected(self):
+        data = snapshot().payload()
+        item = data["rows"]["1"]
+        item["nm_id"] = 999
+        for loc in item["locations"]:
+            loc["nm_id"] = 999
+        saved = accounting.ActiveInventorySnapshot.__new__(accounting.ActiveInventorySnapshot)
+        object.__setattr__(saved, "_json", canonical(data))
+        for read in (lambda: ff.presented_fulfillments(data), saved.warehouse_detail,
+                     saved.metrics, lambda: saved.metrics(1)):
+            with self.assertRaisesRegex(ValueError, "fulfillment_sku_identity_mismatch"):
+                read()
+
+    def test_missing_location_field_cannot_hide_another_contradiction(self):
+        for reverse in (False, True):
+            for field in ("quantity", "pool", "nm_id", "facility_id"):
+                data = snapshot().payload()
+                locations = data["rows"]["1"]["locations"]
+                del locations[0][field]
+                locations[1]["nm_id"] = 999
+                if reverse:
+                    locations.reverse()
+                with self.subTest(field=field, reverse=reverse), self.assertRaisesRegex(ValueError, "location_identity"):
+                    self.project(data)
+
+    def test_quantity_only_book_still_supplies_cards_and_never_a_partial_total(self):
+        from apps.sheet_vitrina_v1_inventory_quantity_smoke import book_fixture, DAYS as dates
+        from packages.application.fbs_inventory_presentation import FBS_TOTAL, COST
+        data = book_fixture([1, 2])["presentations"][dates[0]]
+        for missing in (False, True):
+            if missing:
+                # Even removal of a zero loses proof of the full roster.
+                self.assertEqual(data["quantity_snapshot"]["rows"].pop()["quantity"], 0)
+            saved = accounting.ActiveInventorySnapshot.__new__(accounting.ActiveInventorySnapshot)
+            object.__setattr__(saved, "_json", canonical(data))
+            planning = {r["metric_key"]: r["value"] for r in saved.planning_payload()["metrics"]}
+            self.assertEqual(planning["wb_total"], 8)
+            self.assertEqual(planning["fbs_facility:moscow"], 3)
+            self.assertEqual(planning["fbs_facility:orenburg"], None if missing else 2)
+            self.assertEqual(planning["fbs_total"], None if missing else 5)
+            self.assertEqual(planning["total"], None if missing else 13)
+            self.assertEqual(saved.metrics(1)[FBS_TOTAL], "5")
+            self.assertEqual(saved.metrics(2)[FBS_TOTAL], None if missing else "0")
+            self.assertEqual(saved.metrics()["total_" + FBS_TOTAL], None if missing else "5")
+            self.assertIsNone(saved.metrics(1)[ff.SKU_KEYS[0]])
+            detail = saved.warehouse_detail()["warehouse"]
+            self.assertEqual(detail["snapshot_inventory"]["fbs_quantity"], None if missing else "5")
+            self.assertIsNone(detail["total_quantity"])
+            untouched = replace(row(COST), values_by_date={dates[0]: 777})
+            self.assertEqual(saved.apply_rows([untouched], business_date=dates[0])[0], untouched)
+
+    def test_special_receipt_cannot_erase_or_acknowledge_missing_breakdown(self):
+        case = native.HistoricalHistory()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        day = "2026-09-08"
+        compute = ff.presented_fulfillments
+        def missing_one(data):
+            damaged = deepcopy(data)
+            if data["date"] == day:
+                del damaged["rows"]["1"]["fbs"]
+            return compute(damaged)
+        with patch.object(ff, "presented_fulfillments", missing_one):
+            adapter = case.compile()
+        info = case.store.read(date_from=day, date_to=day, scope="summary")["fulfillment_by_date"][day]
+        self.assertEqual((info["state"], info["reason"]), ("partial", ff.MISSING_BREAKDOWN))
+        with self.assertRaisesRegex(ValueError, "historical_history_capital_unproven"):
+            case.receipt.validate_native_readonly(adapter=adapter, store=case.store, now=native.NOW)
+        def publish(epoch):
+            adapter = native.LiveNativeAdapter(db_path=case.db, runtime_dir=case.runtime.runtime_dir,
+                cache_dir=case.root / "proofs", now=native.NOW, date_from=day, date_to="2026-09-10",
+                formula_epoch=epoch, historical_receipt=case.receipt)
+            result = native.update_live_history(adapter=adapter, runtime=case.runtime, store=case.store,
+                max_recomputes=10, rolling14=True, group_blocks=True)
+            self.assertEqual(result["status"], "published")
+            return adapter
+        good = publish("full")
+        case.receipt.validate_native_readonly(adapter=good, store=case.store, now=native.NOW)
+        with patch.object(ff, "presented_fulfillments", missing_one):
+            adapter = publish("lost")
+        self.assertEqual(native.cell(case.store, day, "SKU:1|own_capital_FF_capital_rub")[0], 350000)
+        info = case.store.read(date_from=day, date_to=day, scope="summary")["fulfillment_by_date"][day]
+        self.assertEqual((info["state"], info["reason"]), ("retained", ff.MISSING_BREAKDOWN))
+        with self.assertRaisesRegex(ValueError, "historical_history_capital_unproven"):
+            case.receipt.validate_native_readonly(adapter=adapter, store=case.store, now=native.NOW)
+
+
 class Readback(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()

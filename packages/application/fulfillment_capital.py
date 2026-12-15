@@ -5,13 +5,14 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 
 from packages.application.fbs_inventory_presentation import (
-    RETAINED_STAGES, SOURCE, number, operands, presented_fulfillment, text, total,
+    RETAINED_STAGES, SOURCE, number, operands, presented_fulfillments, text, total,
 )
 from packages.application.fbs_snapshot_cost import fingerprint
 from packages.application.inventory_quantity import CONTRACT, KNOWN_BAD_CAPTURES
 from packages.application.sheet_vitrina_v1_own_product_capital import own_stage_metric_key
 
 METHOD = "dated_fbs_fbo_capital_v1"
+MISSING_BREAKDOWN = "incomplete_fulfillment_breakdown"
 SKU_KEYS = ("own_capital_FF_qty", "own_capital_FF_capital_rub", "own_capital_FF_unit_cost_rub",
             "own_total_product_qty", "own_total_product_capital_rub", "own_avg_product_cost_rub")
 TOTAL_KEYS = tuple(("avg_" if k.endswith("FF_unit_cost_rub") else "total_") + k for k in SKU_KEYS)
@@ -108,7 +109,9 @@ def dated_basis(*, db_path, day, binding, data, dated, closed, special=False):
                     or cell["source_revision"] != snap["id"] or cell["source_digest"] != snap["digest"]
                     or refs.get("presentation_digest") != digest):
                 return Basis.missing(day, "capture_version_mismatch")
-        if sum(c["value"] for c in facilities.values()) != number(item["fbs"]["quantity"]):
+        pool = item.get("fbs")
+        amount = number(pool.get("quantity")) if isinstance(pool, dict) else None
+        if amount is not None and sum(c["value"] for c in facilities.values()) != amount:
             return Basis.missing(day, "capture_quantity_mismatch")
     omitted = _coverage(db_path, snap)
     reasons = []
@@ -143,27 +146,11 @@ def _aggregate(items):
     return _values(*(operands(rows) for rows in zip(*items)))
 
 
-def _fulfillment(item):
-    # Sum the original locations in the same order as the dated presentation.
-    # Adding already rounded FBS/FBO subtotals can differ at Decimal digit 50.
-    locations = item["locations"]
-    if any(row["pool"] not in {"FBS", "FBO"} for row in locations):
-        raise ValueError("fulfillment_unknown_pool")
-    for pool in ("fbs", "fbo"):
-        subtotal = item[pool]
-        actual = operands((row for row in locations if row["pool"] == pool.upper()),
-                          blocked=subtotal["capital_rub"] is None)
-        if any(number(actual[k]) != number(subtotal[k]) for k in ("quantity", "capital_rub")):
-            raise ValueError("fulfillment_pool_sum_mismatch")
-    return presented_fulfillment(item)
-
-
 def _dated_values(day, basis, indexed, groups):
     sku = {}
-    data = basis.data
-    for nm, item in (data or {}).get("rows", {}).items():
+    amounts = presented_fulfillments(basis.data) if basis.data else {}
+    for nm, ff in amounts.items():
         scope = "SKU:" + nm
-        ff = _fulfillment(item)
         # The projection still owns all five retained stages on ordinary days.
         def component(key):
             row = indexed.get(scope + "|" + key)
@@ -194,6 +181,9 @@ def apply_capital(rows, *, bases, group_members):
             values = _dated_values(day, basis, indexed, groups)
         proof = dict(basis.evidence)
         reasons = list(proof.get("reasons", []))
+        observations = [v for key, v in values.items() if key.startswith("SKU:")]
+        missing = [v for v in observations if v[0] == ""]
+        unpriced = any(v[0] != "" and v[1] == "" for v in observations)
         if basis.data:
             members = [s for group in groups.values() for s in group]
             book_skus = {"SKU:" + nm for nm in basis.data["rows"]}
@@ -223,7 +213,13 @@ def apply_capital(rows, *, bases, group_members):
             partial = absent or bool(reasons) or proof.get("state") in {"partial", "missing"}
             details.update(completeness_state="partial" if partial else "complete",
                            quality_state="missing" if absent else "undefined" if value == "" else "preliminary")
-            if partial:
+            if missing and amounts[0] == "":
+                details.update(reason_code=MISSING_BREAKDOWN,
+                    reason="Нет подтверждённой разбивки ФФ по площадкам, пулам FBS и FBO и этапу ФФ.")
+            elif unpriced and amounts[0] != "" and amounts[1] == "" and absent:
+                details.update(reason_code="incomplete_valuation",
+                    reason="Количество ФФ подтверждено. Стоимость части остатка неизвестна.")
+            elif partial:
                 details["reason_code"] = reasons[-1] if reasons else proof.get("reason") or "incomplete_valuation"
             if row.scope_kind == "GROUP":
                 details.update(group_key=row.group, calculation_scope=groups.get(row.scope_key, []))
@@ -231,17 +227,19 @@ def apply_capital(rows, *, bases, group_members):
             updates[row.row_id] = replace(current,
                 values_by_date={**current.values_by_date, day: value},
                 presentation_by_date={**current.presentation_by_date, day: details})
-        missing = any(v[1] == "" for key, v in values.items() if key.startswith("SKU:"))
         if basis.data:
             required = {scope + "|" + key for scope in values
                         for key in (SKU_KEYS if scope.startswith("SKU:") else TOTAL_KEYS)}
             if not required <= expected.keys() and "incomplete_roster" not in reasons:
                 reasons.append("incomplete_roster")
-            if missing:
+            if unpriced:
                 reasons.append("incomplete_valuation")
             if values["TOTAL"][4] == "" and "incomplete_roster" not in reasons:
                 reasons.append("incomplete_product_capital")
+            if missing:
+                reasons.append(MISSING_BREAKDOWN)
             if reasons:
-                proof.update(state="partial", reason=reasons[-1], reasons=reasons)
+                state = "missing" if missing and len(missing) == len(observations) else "partial"
+                proof.update(state=state, reason=reasons[-1], reasons=reasons)
         proofs[day] = {**proof, "expected": expected}
     return [updates.get(row.row_id, row) for row in rows], proofs

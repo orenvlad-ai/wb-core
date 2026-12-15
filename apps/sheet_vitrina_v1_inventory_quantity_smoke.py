@@ -291,6 +291,8 @@ class TypedInventoryTests(unittest.TestCase):
                 self.assertEqual(non_target_rows(old),non_target_rows(current))
                 self.assertNotEqual(old.meta.inventory_history_version,current.meta.inventory_history_version)
                 for day in DAYS:
+                    proof=current.meta.warehouse_business_projection['fulfillment'][day]
+                    self.assertEqual((proof['state'],proof['reason']),('missing','incomplete_fulfillment_breakdown'))
                     self.assertEqual(rows['TOTAL|total_inventory_wb_total_qty_v1'].values_by_date[day],8)
                     self.assertEqual(rows['TOTAL|total_stock_total'].values_by_date[day],13)
                     for nm in nms:
@@ -326,6 +328,7 @@ class TypedInventoryTests(unittest.TestCase):
                 rolled=contract();self.assertEqual(next(r for r in rolled.rows if r.row_id=='TOTAL|total_inventory_wb_total_qty_v1').values_by_date[DAYS[0]],'')
                 self.assertEqual(next(r for r in rolled.rows if r.row_id=='TOTAL|total_stock_total').values_by_date[DAYS[0]],'')
                 self.assertEqual(non_target_rows(current),non_target_rows(rolled))
+                self.assertEqual(rolled.meta.warehouse_business_projection['fulfillment'][DAYS[0]]['state'],'missing')
                 self.assertEqual(next(r for r in rolled.rows if r.row_id=='TOTAL|total_inventory_wb_total_qty_v1').values_by_date[DAYS[1]],8)
                 self.assertNotEqual(rolled.meta.inventory_history_version,current.meta.inventory_history_version)
             self.assertEqual(accounting.load(runtime.runtime_dir)[1],version)
@@ -603,4 +606,4 @@ class TypedInventoryTests(unittest.TestCase):
                     browser.close()
 
 
-if __name__=='__main__':unittest.main()
+if __name__=='__main__':unittest.main(verbosity=2)

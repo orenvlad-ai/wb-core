@@ -1032,6 +1032,10 @@
     },
     "fbs_accounting_sources": {
       "patterns": [
+        "apps/sheet_vitrina_v1_inventory_quantity_smoke.py",
+        "packages/application/inventory_quantity.py",
+        "packages/application/fbs_accounting_historical_history.py",
+        "packages/application/sheet_vitrina_v1_web_vitrina.py",
         "apps/fulfillment_capital_smoke.py",
         "packages/application/fulfillment_capital.py",
         "packages/application/fulfillment_history.py",
@@ -1045,6 +1049,7 @@
         ["python3", "apps/fbs_snapshot_cost_sources_smoke.py"],
         ["python3", "apps/shared_sku_cost_sources_smoke.py"],
         ["python3", "apps/fbs_inventory_presentation_smoke.py"],
+        ["python3", "apps/sheet_vitrina_v1_inventory_quantity_smoke.py"],
         ["python3", "apps/fulfillment_capital_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]

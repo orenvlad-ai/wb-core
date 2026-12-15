@@ -72,19 +72,141 @@ def fulfillment_operands(locations, *, blocked=False):
     return operands(rows, blocked=blocked or incomplete)
 
 
-def presented_fulfillment(item):
-    """Read old immutable presentations with the same coverage as new ones."""
-    saved = item["stages"]["FF"]
-    if saved["quantity"] is None:
-        return saved
+def _record(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _snapshot_matrix(data, nm=None):
+    """Use the official quantities independently of the optional cost pools.
+
+    A facility subtotal needs every SKU. Legacy candidate snapshots predate
+    facility_evidence and carry their roster in the snapshot rows themselves.
+    """
+    snap = data["quantity_snapshot"]
+    if data["quality"] == "unavailable" or snap.get("complete") is not True or snap.get("date") != data["date"]:
+        return {}
+    rows = snap.get("rows") or []
+    roster = snap.get("facility_evidence")
+    if roster is None:
+        roster = dict.fromkeys(r["facility_id"] for r in rows)
+    if not roster:
+        return {}
+    skus = data["rows"] if nm is None else (str(nm),)
+    matrix = {sku: {} for sku in skus}
+    for row in rows:
+        sku, fid = str(row["nm_id"]), row["facility_id"]
+        if nm is not None and sku != str(nm):
+            continue
+        if sku not in matrix or fid not in roster or fid in matrix[sku]:
+            raise ValueError("fulfillment_snapshot_scope_mismatch")
+        matrix[sku][fid] = number(row.get("quantity"))
+    return {sku: {fid: cells.get(fid) for fid in roster} for sku, cells in matrix.items()}
+
+
+def _availability(data, nm=None):
+    matrix = _snapshot_matrix(data, nm)
+    if nm is not None:
+        return matrix.get(str(nm), {})
+    return {fid: total(cells[fid] for cells in matrix.values()) for fid in next(iter(matrix.values()), {})}
+
+
+def _check_price(row):
+    quantity, price, amount = (number(row.get(k)) for k in ("quantity", "wac_rub", "capital_rub"))
+    if quantity is None or amount is None or price is None:
+        return
+    # The document ledger can carry the amount or the unit price through
+    # successive 50-digit Decimal operations. Allow only the rounding unit.
     with localcontext() as ctx:
         ctx.prec = 50
-        ff = fulfillment_operands(item["locations"], blocked=any(
-            item[pool]["capital_rub"] is None for pool in ("fbs", "fbo")))
-    if (number(ff["quantity"]) != number(saved["quantity"]) or
-            (ff["capital_rub"] is not None and any(number(ff[k]) != number(saved[k]) for k in ff))):
-        raise ValueError("fulfillment_stage_mismatch")
-    return ff
+        product = price * quantity
+        if abs(product - amount) > max(amount, product).scaleb(1 - ctx.prec):
+            raise ValueError("fulfillment_location_price_mismatch")
+
+
+def _check_subtotal(actual, saved, error):
+    """Compare every known component even when another field is missing."""
+    for key, value in actual.items():
+        recorded = number(saved.get(key))
+        if recorded is not None and value is not None and recorded != number(value):
+            raise ValueError(error)
+    return (actual["capital_rub"] is not None and number(saved.get("capital_rub")) is not None
+            and (not number(actual["quantity"]) or number(saved.get("wac_rub")) is not None))
+
+
+def presented_fulfillment(item, *, sku, facilities):
+    """Quantities require a complete breakdown. Prices gate money only."""
+    unknown = dict(quantity=None, capital_rub=None, wac_rub=None)
+    # A catalog entry with no observations has no authority. For an observed
+    # SKU, even a replacement of the entire card and its locations must fail.
+    if not any(q is not None for q in facilities.values()):
+        return unknown
+    if item.get("nm_id") not in (None, "") and str(item["nm_id"]) != str(sku):
+        raise ValueError("fulfillment_sku_identity_mismatch")
+    saved = _record(_record(item.get("stages")).get("FF"))
+    pools = {name: _record(item.get(name.lower())) for name in ("FBS", "FBO")}
+    rows = item.get("locations")
+    rows = rows if isinstance(rows, list) else []
+    missing = set()
+    seen = set()
+    unpriced = False
+    for raw in rows:
+        row = _record(raw)
+        pool, fid, nm = row.get("pool"), row.get("facility_id"), row.get("nm_id")
+        if pool and pool not in pools:
+            raise ValueError("fulfillment_unknown_pool")
+        if nm not in (None, "") and str(nm) != str(sku):
+            raise ValueError("fulfillment_location_identity_mismatch")
+        quantity = number(row.get("quantity"))
+        if pool == "FBS" and facilities.get(fid) is not None and quantity is not None and quantity != facilities[fid]:
+            raise ValueError("fulfillment_location_quantity_mismatch")
+        _check_price(row)
+        if not pool:
+            missing.update(pools)
+            continue
+        if fid:
+            if (pool, fid) in seen:
+                raise ValueError("fulfillment_location_identity_mismatch")
+            seen.add((pool, fid))
+        if not fid or not nm or quantity is None:
+            missing.add(pool)
+        if quantity and number(row.get("wac_rub")) is None:
+            unpriced = True
+    if facilities and any(pool == "FBS" and fid not in facilities for pool, fid in seen):
+        raise ValueError("fulfillment_location_quantity_mismatch")
+    if any(q is None or ("FBS", fid) not in seen for fid, q in facilities.items()):
+        missing.add("FBS")
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for pool, subtotal in pools.items():
+            quantity = number(subtotal.get("quantity"))
+            selected = [r for r in rows if _record(r).get("pool") == pool]
+            # Zero documentary FBO may legitimately have no locations.
+            if pool not in missing and (selected or quantity == 0):
+                actual = fulfillment_operands(selected)
+                if not _check_subtotal(actual, subtotal, "fulfillment_pool_sum_mismatch"):
+                    unpriced = True
+            else:
+                missing.add(pool)
+            if quantity is None:
+                missing.add(pool)
+        stage_qty = number(saved.get("quantity"))
+        declared = total(number(v.get("quantity")) for v in pools.values())
+        if stage_qty is not None and declared is not None and stage_qty != declared:
+            raise ValueError("fulfillment_stage_mismatch")
+        if missing or stage_qty is None or not item.get("nm_id"):
+            return unknown
+        # Sum locations in their original order, without rounding pool totals.
+        ff = fulfillment_operands(rows)
+        complete = _check_subtotal(ff, saved, "fulfillment_stage_mismatch")
+        if unpriced or not complete:
+            return {**ff, "capital_rub": None, "wac_rub": None}
+        return ff
+
+
+def presented_fulfillments(data):
+    matrix = _snapshot_matrix(data)
+    return {nm: presented_fulfillment(item, sku=nm, facilities=matrix.get(nm, {}))
+            for nm, item in data["rows"].items()}
 
 
 def capture_retained_stages(db_path: Path, *, day: str, wb_version_id: str, nm_ids: list[int],
@@ -303,19 +425,29 @@ class FbsInventorySnapshot:
         item = data["totals"] if nm is None else data["rows"].get(str(nm))
         if item is None:
             return {}
-        result = {"own_total_product_qty": item["total"]["quantity"],
-            "own_total_product_capital_rub": item["total"]["capital_rub"],
-            "own_avg_product_cost_rub": item["total"]["wac_rub"],
-            COST: item["shared_cost"].get("unit_cost_rub", item["shared_cost"].get("wac_rub")),
-            FBS_TOTAL: item["fbs"]["quantity"], "stock_total": item["stock_total"]}
-        for s, values in item["stages"].items():
+        # Quantity-only books are valid for stock, even on the current day
+        # and in a native revision where this runs before the dated overlay.
+        facilities = _availability(data, nm)
+        if nm is None:
+            with localcontext() as ctx:
+                ctx.prec = 50
+                ff = operands(presented_fulfillments(data).values())
+        else:
+            ff = presented_fulfillment(item, sku=nm, facilities=facilities)
+        overall = item.get("total", {})
+        shared = item.get("shared_cost", {})
+        available = total(facilities.values()) if facilities else None
+        result = {"own_total_product_qty": overall.get("quantity") if ff["quantity"] is not None else None,
+            "own_total_product_capital_rub": overall.get("capital_rub") if ff["capital_rub"] is not None else None,
+            "own_avg_product_cost_rub": overall.get("wac_rub") if ff["capital_rub"] is not None else None,
+            FBS_TOTAL: text(available), "stock_total": item["stock_total"] if available is not None else None}
+        if "shared_cost" in item:
+            result[COST] = shared.get("unit_cost_rub", shared.get("wac_rub"))
+        for s, values in {**_record(item.get("stages")), "FF": ff}.items():
             for field, key in (("qty", "quantity"), ("capital_rub", "capital_rub"), ("unit_cost_rub", "wac_rub")):
                 result[own_stage_metric_key(s, field)] = values[key]
-        for r in (data["rows"].values() if nm is None else [item]):
-            for loc in r["locations"]:
-                if loc["pool"] == "FBS":
-                    key = FBS_FACILITY + loc["facility_id"]
-                    result[key] = text(number(result.get(key, "0")) + number(loc["quantity"]))
+        for fid, quantity in facilities.items():
+            result[FBS_FACILITY + fid] = text(quantity)
         if nm is None:
             result = {("avg_" + k if k.startswith("own_capital_") and k.endswith("unit_cost_rub") else "total_" + k): v
                       for k, v in result.items()}
@@ -358,9 +490,20 @@ class FbsInventorySnapshot:
     def warehouse_detail(self):
         data = self.payload()
         rows = []
+        amounts = presented_fulfillments(data)
         for nm, item in data["rows"].items():
-            ff, identity = presented_fulfillment(item), item["identity"]
+            ff, identity = amounts[nm], item["identity"]
             if number(ff["quantity"]) == 0:
+                continue
+            if ff["quantity"] is None:
+                facilities = _availability(data, nm)
+                available = text(total(facilities.values())) if facilities else None
+                rows.append({"nm_id": int(nm), "warehouse_key": "ff", "line_id": data["version_id"] + ":" + nm,
+                    "sku": identity.get("sku") or nm, "nomenclature_name": identity.get("name", ""),
+                    "barcode": identity.get("barcode", ""), **ff, "average_unit_cost_rub": None,
+                    "physical_quantity": None, "reserved_quantity": None, "available_quantity": available,
+                    "fbs_quantity": available, "fbo_quantity": None, "provenance_available": False,
+                    "warning": "Нет подтверждённой разбивки ФФ."})
                 continue
             rows.append({"nm_id": int(nm), "warehouse_key": "ff", "line_id": data["version_id"] + ":" + nm,
                 "sku": identity.get("sku") or nm, "nomenclature_name": identity.get("name", ""), "barcode": identity.get("barcode", ""),
@@ -381,15 +524,19 @@ class FbsInventorySnapshot:
                     'document': accepted['document_id'], 'date': accepted['cutoff_date'],
                     'cost_source': accepted['business_decision'], 'confirmation_status': acceptance_label(accepted),
                     'quantity_source': 'Доступный FBS; документальный FBO. Полный физический FBS неизвестен.'})
-        ff = data["totals"]["stages"]["FF"]
-        if any(r["capital_rub"] is None for r in rows):
-            ff = {**ff, "capital_rub": None, "wac_rub": None}
+        with localcontext() as ctx:
+            ctx.prec = 50
+            ff = operands(amounts.values())
+        facilities = _availability(data)
         warehouse = {"warehouse_key": "ff", "warehouse_name": "Склад FF", "sku_count": len(rows),
             "total_quantity": ff["quantity"], "total_capital_rub": ff["capital_rub"], "average_unit_cost_rub": ff["wac_rub"],
             "quantity_label": "FBS + FBO, всего", "updated_at": data["quantity_snapshot"]["captured_at"],
             "source_basis": "Снимок доступного FBS и документальный FBO", "status_label": "Предварительная оценка",
             "status_description": "Проверочный вариант перехода. " + EXPLANATION,
-            "snapshot_inventory": {"fbs_quantity": data["totals"]["fbs"]["quantity"], "fbo_quantity": data["totals"]["fbo"]["quantity"]}}
+            "snapshot_inventory": {"fbs_quantity": text(total(facilities.values())) if facilities else None,
+                "fbo_quantity": _record(data["totals"].get("fbo")).get("quantity") if ff["quantity"] is not None else None}}
+        if ff["quantity"] is None:
+            warehouse.update(status_label="Данные недоступны", status_description="Нет подтверждённой разбивки ФФ.")
         return {"status": "ready", "candidate_only": True, "read_model": SOURCE, "version_id": data["version_id"],
             "etag": '"' + data["version_id"] + '"', "warehouse": warehouse, "balances": rows, "documents": [],
             "documents_page": {"loaded": False}, "sync_presentation": {"tone": "warning"}}
@@ -397,20 +544,17 @@ class FbsInventorySnapshot:
     def planning_payload(self):
         data = self.payload()
         totals = data["totals"]
-        facilities = {}
-        for row in data["rows"].values():
-            for loc in row["locations"]:
-                if loc["pool"] == "FBS":
-                    facilities[loc["facility_id"]] = facilities.get(loc["facility_id"], ZERO) + number(loc["quantity"])
+        facilities = _availability(data)
         def metric(key, label, value):
             return {"metric_key": key, "label_ru": label, "value": float(value) if value is not None else None,
                     "available": value is not None, "quality": "snapshot_candidate"}
+        available = total(facilities.values()) if facilities else None
         return {"candidate_only": True, "version_id": data["version_id"], "metrics": [
             metric("wb_total", "Остаток WB: всего", totals["wb_physical"]),
-            metric("fbs_total", "Остаток FBS: всего", totals["fbs"]["quantity"]),
+            metric("fbs_total", "Остаток FBS: всего", available),
             *(metric("fbs_facility:" + f, "Остаток FBS: " + f, q) for f, q in facilities.items()),
-            metric("total", "Остаток: всего", totals["stock_total"])],
-            "freshness": {"wb_fetched_at": data["wb_source"].get("fetched_at"), "fbs_updated_at": data["quantity_snapshot"]["captured_at"]},
+            metric("total", "Остаток: всего", totals["stock_total"] if available is not None else None)],
+            "freshness": {"wb_fetched_at": data.get("wb_source", {}).get("fetched_at"), "fbs_updated_at": data["quantity_snapshot"]["captured_at"]},
             "formula": {"formula_ru": "WB на складе + доступный FBS; FBO в показатель FBS не добавляется.", "history_rule": EXPLANATION},
             "fbs": {"facilities": [{"facility_id": f, "name": f, "available": text(q),
                 "stock_source": {"captured_at": data["quantity_snapshot"]["captured_at"], "generation_id": data["quantity_snapshot"]["id"]}}
