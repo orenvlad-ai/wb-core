@@ -3039,13 +3039,11 @@ class RegistryUploadHttpEntrypoint:
         normalized_config_key = _normalize_web_vitrina_user_config_key(
             str(payload.get("config_key") or WEB_VITRINA_METRIC_PRESENTATION_CONFIG_KEY)
         )
-        config = _sanitize_web_vitrina_metric_presentation_config(payload.get("config"))
         expected_revision = _optional_int(payload.get("base_revision"))
-        saved = self.runtime.save_sheet_vitrina_user_config(
+        saved = self.runtime.edit_sheet_vitrina_metric_config(
             user_key=user_key,
-            config_key=normalized_config_key,
             schema_version=WEB_VITRINA_USER_CONFIG_SCHEMA_VERSION,
-            payload=config,
+            edit=lambda current: _merge_web_vitrina_metric_config(current, payload.get("config")),
             updated_at=_default_activated_at_factory(),
             expected_revision=expected_revision,
         )
@@ -11096,6 +11094,31 @@ def _optional_int(value: Any) -> int | None:
         raise ValueError("base_revision must be an integer") from exc
 
 
+def _merge_web_vitrina_metric_config(current: Mapping[str, Any], submitted: Any) -> dict[str, Any]:
+    if not isinstance(submitted, Mapping):
+        raise ValueError("metric config must be an object")
+    # Older clients can omit a section or one row level. Only a supplied list
+    # replaces that level, including an explicit empty list.
+    merged = {**current, **submitted}
+    if "scopes" not in submitted and "presentation" not in submitted:
+        # A partial edit carries no representation to migrate or downgrade.
+        merged["version"] = current.get("version", WEB_VITRINA_METRIC_PRESENTATION_PAYLOAD_VERSION)
+    if not current and "scopes" not in submitted:
+        merged.setdefault("version", WEB_VITRINA_METRIC_PRESENTATION_PAYLOAD_VERSION)
+    for section in ("presentation", "sku_metric_selection", "migrations"):
+        if isinstance(current.get(section), Mapping) and isinstance(submitted.get(section), Mapping):
+            merged[section] = {**current[section], **submitted[section]}
+    if "row_metric_allowlists" in current or "row_metric_allowlists" in submitted:
+        previous = current.get("row_metric_allowlists", {})
+        changes = submitted.get("row_metric_allowlists", {})
+        if not isinstance(changes, Mapping) or any(
+            level in changes and not isinstance(changes[level], list) for level in ("group", "sku")
+        ):
+            raise ValueError("row_metric_allowlists must contain lists")
+        merged["row_metric_allowlists"] = {**(previous if isinstance(previous, Mapping) else {}), **changes}
+    return _sanitize_web_vitrina_metric_presentation_config(merged)
+
+
 def _sanitize_web_vitrina_metric_presentation_config(value: Any) -> dict[str, Any]:
     source = value if isinstance(value, Mapping) else {}
     try:
@@ -11344,6 +11367,7 @@ def _sanitize_web_vitrina_metric_presentation_config(value: Any) -> dict[str, An
 
     return {
         "version": WEB_VITRINA_METRIC_PRESENTATION_LEGACY_PAYLOAD_VERSION,
+        **({"row_metric_allowlists": row_metric_allowlists} if raw_allowlists is not None else {}),
         "scopes": scopes,
         "expanded_anchors": expanded_anchors,
         "sku_presets": sku_presets,

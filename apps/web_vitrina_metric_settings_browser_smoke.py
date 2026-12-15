@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from apps.sheet_vitrina_v1_web_vitrina_user_config_browser_smoke import (
     FixtureServer, _build_composition, _wait_for_server_save_count,
-    DEFAULT_SHEET_WEB_VITRINA_UI_PATH,
+    DEFAULT_SHEET_WEB_VITRINA_UI_PATH, DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
 )
 from packages.application.registry_upload_http_entrypoint import _sanitize_web_vitrina_metric_presentation_config
 
@@ -47,6 +47,116 @@ def composition_with_groups(directory):
         group_rows.append(row)
     table["rows"].extend(group_rows)
     return composition
+
+
+def check_legacy_row_round_trip(browser, server, baseline):
+    original = deepcopy(baseline)
+    group = ["total_proxy_profit_4_rub", "total_orderCount", "ads_drr_total",
+             "avg_position_avg", "avg_ctr_current", "avg_card_rating"]
+    original["row_metric_allowlists"] = {"group": group, "sku": ["orderCount", "off_page"]}
+    original["presentation"]["order"].insert(1, "sku::off_page")
+    original["presentation"]["display"]["sku::off_page"] = "collapsed"
+    original["sku_metric_selection"] = {"mode": "manual", "preset_id": "", "all": False,
+                                        "metric_keys": ["orderCount", "off_page"]}
+    original["sku_highlight_metric_keys"] = ["off_page"]
+    original["sku_presets"] = [{"preset_id": "saved", "name": "Мой список", "metric_keys": ["off_page"]}]
+    server.user_config = {"status": "ok", "revision": 74, "config": deepcopy(original)}
+    page = browser.new_page()
+    path = server.base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH
+    page.goto(path)
+
+    def open_settings():
+        page.locator('[data-metrics-settings-open]').click()
+        page.locator('[data-metric-list-filter]').select_option("all")
+        return page.locator('[data-metric-level-checkbox="group"][data-metric-level-key="total_orderSum"]')
+
+    def save(expected, revision):
+        with page.expect_response(lambda response: response.request.method == "POST"
+                                  and response.url.endswith(DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH)
+                                  and response.ok):
+            page.locator('[data-metrics-settings-save]').click()
+        page.wait_for_function("!state.metricPresentation.serverConfig.dirty")
+        assert server.user_config["revision"] == revision
+        assert server.user_config["config"] == expected
+
+    enabled = deepcopy(original)
+    enabled["row_metric_allowlists"]["group"].append("total_orderSum")
+    open_settings().check()
+    save(enabled, 75)
+    page.reload()
+    box = open_settings()
+    assert box.is_checked()
+    box.uncheck()
+    save(original, 76)
+    page.reload()
+    assert not open_settings().is_checked()
+    cached = page.evaluate("JSON.parse(localStorage.getItem(state.metricPresentation.storageKey))")
+    assert cached == original
+
+    # Another tab changes the same level and an off-page preset while this dialog is open.
+    remote = deepcopy(original)
+    remote["row_metric_allowlists"]["group"].append("other_group_metric")
+    remote["sku_presets"][0]["metric_keys"].append("remote")
+    server.user_config.update(revision=77, config=remote)
+    box.check()
+    merged = deepcopy(remote)
+    merged["row_metric_allowlists"]["group"].append("total_orderSum")
+    save(merged, 78)
+    page.reload()
+    open_settings()
+    page.locator('[data-metric-level-clear="group"]').click()
+    cleared = deepcopy(merged)
+    cleared["row_metric_allowlists"]["group"] = []
+    save(cleared, 79)
+
+    # The second edit is made while the first HTTP response is still in flight.
+    held = []
+    def hold_first_save(route):
+        if route.request.method == "POST" and not held:
+            held.append(route)
+        else:
+            route.continue_()
+    page.route("**" + DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH, hold_first_save)
+    open_settings().check()
+    page.locator('[data-metrics-settings-save]').click()
+    page.wait_for_function("state.metricPresentation.serverConfig.saveInFlight")
+    open_settings()
+    display = page.locator('[data-metric-display-select]').first
+    metric_id = display.get_attribute("data-metric-config-key")
+    status = "collapsed" if display.input_value() != "collapsed" else "shown"
+    display.select_option(status)
+    page.locator('[data-metrics-settings-save]').click()
+    held[0].continue_()
+    page.wait_for_function("!state.metricPresentation.serverConfig.dirty")
+    page.unroute("**" + DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH, hold_first_save)
+    expected = deepcopy(cleared)
+    expected["row_metric_allowlists"]["group"] = ["total_orderSum"]
+    expected["presentation"]["display"][metric_id] = status
+    expected["presentation"]["manual"] = True
+    assert server.user_config["revision"] == 81 and server.user_config["config"] == expected
+
+    # The extra group row temporarily takes a collapsed child away from its expanded anchor.
+    ids = page.evaluate("Object.fromEntries(state.metricPresentation.logicalMetrics.map(r => [r.totalKey, r.logicalId]))")
+    anchor, toggled, child = (ids[key] for key in ("total_view_count", "total_orderSum", "total_proxy_profit_4_rub"))
+    anchored = deepcopy(original)
+    order = anchored["presentation"]["order"]
+    leading = [anchor, toggled, child]
+    anchored["presentation"]["order"] = leading + [key for key in order if key not in leading]
+    anchored["presentation"]["display"].update({key: "shown" for key in order})
+    anchored["presentation"]["display"][child] = "collapsed"
+    anchored["row_metric_allowlists"] = {"group": ["total_view_count", *group[:5]], "sku": ["off_page"]}
+    anchored["expanded_anchors"] = [anchor]
+    server.user_config = {"status": "ok", "revision": 82, "config": deepcopy(anchored)}
+    page.reload()
+    open_settings().check()
+    mid = deepcopy(anchored)
+    mid["row_metric_allowlists"]["group"].append("total_orderSum")
+    save(mid, 83)
+    page.reload()
+    open_settings().uncheck()
+    save(anchored, 84)
+    assert page.evaluate("id => state.metricPresentation.expandedAnchors.has(id)", anchor)
+    page.close()
 
 
 def run_browser(server, evidence):
@@ -204,8 +314,9 @@ def run_browser(server, evidence):
         assert page.locator('[data-metrics-settings-save]').bounding_box()['x'] + page.locator('[data-metrics-settings-save]').bounding_box()['width'] <= 390
         if evidence: page.screenshot(path=str(evidence / 'metric-settings-mobile.png'))
         assert not errors,errors
+        check_legacy_row_round_trip(browser, server, baseline)
         browser.close()
-    print(json.dumps({'status':'pass','synthetic_localhost_only':True,'draft_cancel_escape_backdrop':True,'filter_only_modal':True,'independent_group_sku_allowlists':True,'overall_total_preserved':True,'empty_means_all':True,'hidden_not_unchecked':True,'column_clear_including_filtered_rows':True,'server_save_reload':True,'reset_confirmation_cancel_accept_save':True,'sku_picker_preferences_preserved':True,'desktop_mobile_geometry':True,'filtered_collapse_toggle_prune':True,'catalog_evolution_absent_keys':True,'concurrent_per_level_rebase':True}))
+    print(json.dumps({'status':'pass','synthetic_localhost_only':True,'draft_cancel_escape_backdrop':True,'filter_only_modal':True,'independent_group_sku_allowlists':True,'overall_total_preserved':True,'empty_means_all':True,'hidden_not_unchecked':True,'column_clear_including_filtered_rows':True,'server_save_reload':True,'reset_confirmation_cancel_accept_save':True,'sku_picker_preferences_preserved':True,'desktop_mobile_geometry':True,'filtered_collapse_toggle_prune':True,'catalog_evolution_absent_keys':True,'concurrent_per_level_rebase':True,'legacy_full_document_round_trip_and_conflict':True}))
 
 
 def main():
