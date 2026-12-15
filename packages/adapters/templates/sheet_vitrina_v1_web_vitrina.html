@@ -567,9 +567,41 @@
     [data-feedbacks-subpanel="complaints"] .research-actions { flex-wrap: wrap; align-items: center; }
     [data-feedbacks-subpanel="complaints"] .column-manager { min-width: 110px; }
     [data-feedbacks-complaints-table] td { padding: 9px 10px; }
-    [data-feedbacks-complaints-table] .feedbacks-text-clip {
-      display: block; white-space: normal; width: clamp(210px, 24vw, 410px);
+    [data-feedbacks-panel] :is([data-feedbacks-complaints-table], [data-feedbacks-auto-table]) {
+      width: 100%; min-width: 0; table-layout: auto;
+    }
+    [data-feedbacks-complaints-table] .feedbacks-text-cell {
+      white-space: normal; min-width: 180px; max-width: 380px;
       overflow-wrap: anywhere; line-height: 1.45;
+    }
+    .complaint-long-text summary { cursor: pointer; color: var(--text); }
+    .complaint-long-text[open] summary span { display: none; }
+    .complaint-long-text[open] summary::after { content: "Свернуть"; color: var(--muted); }
+    [data-feedbacks-auto-table] td { padding: 10px 8px; line-height: 1.6; white-space: normal; }
+    [data-feedbacks-auto-table] .input { width: 116px; }
+    [data-feedbacks-auto-table] .feedbacks-action-group { flex-wrap: wrap; }
+    [data-feedbacks-auto-error]:empty { display: none; }
+    .autoanswers-table th { white-space: nowrap; }
+    @media (max-width: 860px) {
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) {
+        display: block; width: 100%; min-width: 0;
+      }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) thead {
+        position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+      }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) tbody { display: grid; gap: 12px; }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) tr {
+        display: block; padding: 10px; border-bottom: 1px solid var(--line); min-width: 0;
+      }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) td {
+        display: block; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere;
+        min-width: 0; max-width: 100%; padding: 5px 0; font-size: 13px;
+      }
+      [data-feedbacks-panel] td[data-label]::before {
+        content: attr(data-label); display: block; color: var(--muted); font-size: 11px; margin-bottom: 2px;
+      }
+      [data-feedbacks-panel] .autoanswers-table .cell-badge { max-width: 100%; white-space: normal; }
+      [data-feedbacks-panel] .autoanswers-list-card { padding: 8px; }
     }
     [data-feedbacks-panel] .autoanswers-stop-reason:has([data-autoanswers-stop-reason]:empty) { display: none; }
     [data-feedbacks-panel] .autoanswers-queue-dashboard { padding: 4px 12px; }
@@ -6835,7 +6867,7 @@
 	                <span class="research-result-note" data-feedbacks-auto-status>Расписания не загружены</span>
 	              </div>
 	            </div>
-	            <p class="feedbacks-source-helper">Проверяем отзывы на 1 и 2 звезды. Для отправки нужны повторная проверка и точная цитата.</p>
+	            <p class="feedbacks-source-helper">Проверяем отзывы на 1 и 2 звезды. Отправляем после повторной проверки. Время указано в часовом поясе расписания.</p>
                 <details class="feedbacks-fold"><summary>Состояние службы</summary>
                   <div class="spp-test-field-grid" data-feedbacks-auto-runtime-meta></div>
                 </details>
@@ -6847,17 +6879,14 @@
 	                    <tr>
 	                      <th>Вкл</th>
 	                      <th>Время</th>
-	                      <th>Часовой пояс</th>
 	                      <th>Последний запуск</th>
-	                      <th>Последний успех</th>
 	                      <th>Следующий запуск</th>
-	                      <th>Статус</th>
-	                      <th>Статистика</th>
+	                      <th>Результат</th>
 	                      <th></th>
 	                    </tr>
 	                  </thead>
 	                  <tbody data-feedbacks-auto-schedules-body>
-	                    <tr><td colspan="9">Расписания не загружены.</td></tr>
+	                    <tr><td colspan="6">Расписания не загружены.</td></tr>
 	                  </tbody>
 	                </table>
 	              </div>
@@ -20126,7 +20155,8 @@
         const mediaLabel = [row.has_photo ? "Фото" : "", row.has_video ? "Видео" : ""].filter(Boolean).join(" · ") || "Нет";
         const priority = row.priority_unanswered ? '<strong>Приоритет · без ответа WB</strong><br>' : '';
         const reason = row.error || (row.review_reasons || [])[0];
-        return '<tr><td>' + escapeHtml(row.createdDate || "—") + '</td><td>' + escapeHtml(row.productValuation || "—") + '</td><td>' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен")) + '</td><td>' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td>' + escapeHtml(mediaLabel) + '</td><td>' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td>' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
+        const date = formatTimestampDisplay(row.createdDate, {suppressTimezone: true, noSeconds: true});
+        return '<tr><td data-label="Дата" title="' + escapeHtml(formatTimestampDisplay(row.createdDate)) + '">' + escapeHtml(date || "—") + '</td><td data-label="Оценка">' + escapeHtml(row.productValuation || "—") + '</td><td data-label="Товар">' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен"))  + '</td><td data-label="Отзыв">' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td data-label="Медиа">' + escapeHtml(mediaLabel) + '</td><td data-label="Статус">' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td data-label="Ответ">' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
       }).join("") + '</tbody></table>';
     }
 
@@ -22384,26 +22414,35 @@
       }
       const schedules = state.feedbacks.automation.schedules || [];
       if (!schedules.length) {
-        feedbacksAutoSchedulesBodyNode.innerHTML = '<tr><td colspan="9">Добавьте расписание для ежедневной проверки.</td></tr>';
+        feedbacksAutoSchedulesBodyNode.innerHTML = '<tr><td colspan="6">Добавьте расписание для ежедневной проверки.</td></tr>';
         return;
       }
       feedbacksAutoSchedulesBodyNode.innerHTML = schedules.map(function(schedule) {
         const id = String(schedule.id || "");
         const stats = schedule.last_stats || {};
+        const when = value => escapeHtml(formatScheduleTimestampDisplay(value, schedule.timezone, {suppressTimezone: true, noSeconds: true}) || "—");
+        const labels = {
+          completed: "Завершено", no_new_feedbacks: "Новых отзывов нет", no_low_rating_feedbacks: "Нет оценок 1–2",
+          no_ai_candidates: "Нет оснований", error: "Ошибка", hard_cap_reached: "Лимит исчерпан",
+          submit_unconfirmed: "Отправка не подтверждена", status_sync_failed: "Не удалось сверить статус",
+          running: "Идёт проверка", queued: "В очереди", skipped_maintenance: "Пауза на время работ"
+        };
+        const status = schedule.last_status ? labels[schedule.last_status] || "Нужна проверка" : "Ещё не запускалось";
+        const sent = stats.submit_confirmed_count ?? stats.submitted_count;
+        const summary = sent == null ? "—" : "Подтверждено отправок " + sent + (stats.error_count ? " · ошибок " + stats.error_count : "");
         const windowHint = schedule.last_success_at
-          ? "С момента последней проверки с запасом в сутки"
+          ? "Проверено по " + formatScheduleTimestampDisplay(schedule.last_success_at, schedule.timezone, {suppressTimezone: true, noSeconds: true})
           : "Первый запуск обработает последние 24 часа";
         return [
           "<tr>",
-          '<td><input type="checkbox" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="enabled"' + (schedule.enabled ? " checked" : "") + "></td>",
-          '<td><input class="input" type="time" value="' + escapeHtml(schedule.local_time_hhmm || "12:00") + '" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="local_time_hhmm"></td>',
-          "<td>" + escapeHtml(schedule.timezone_label || schedule.timezone || "Екатеринбург") + "</td>",
-          "<td>" + escapeHtml(formatTimestampDisplay(schedule.last_run_at || "")) + "</td>",
-          "<td>" + escapeHtml(formatTimestampDisplay(schedule.last_success_at || "")) + "</td>",
-          "<td>" + escapeHtml(formatTimestampDisplay(schedule.next_run_at || "")) + "</td>",
-          "<td>" + escapeHtml(schedule.last_status || "—") + "</td>",
-          '<td><span>' + escapeHtml("AI " + (stats.ai_candidates_count || 0) + " · к отправке " + (stats.eligible_for_submit_count || 0) + " · подтверждено " + (stats.submit_confirmed_count || stats.submitted_count || 0) + " · уже было " + (stats.already_confirmed_count || 0)) + '</span><br><span class="research-result-note" data-feedbacks-auto-window-hint="' + escapeHtml(id) + '">' + escapeHtml(windowHint) + "</span></td>",
-          '<td><div class="feedbacks-action-group"><button class="button secondary" type="button" data-feedbacks-auto-log-schedule="' + escapeHtml(id) + '">Посмотреть лог</button><button class="button ghost" type="button" data-feedbacks-auto-off="' + escapeHtml(id) + '">Выключить расписание</button><button class="button ghost" type="button" data-feedbacks-auto-delete="' + escapeHtml(id) + '">Удалить</button></div></td>',
+          '<td data-label="Включено"><input type="checkbox" aria-label="Подача по расписанию" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="enabled"' + (schedule.enabled ? " checked" : "") + "></td>",
+          '<td data-label="Время"><input class="input" type="time" aria-label="Время проверки" value="' + escapeHtml(schedule.local_time_hhmm || "12:00") + '" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="local_time_hhmm"><br>' + escapeHtml(schedule.timezone_label || schedule.timezone || "Екатеринбург") + "</td>",
+          '<td data-label="Последний запуск"><strong>' + escapeHtml(status) + '</strong><br>' + when(schedule.last_run_at) + '</td>',
+          '<td data-label="Следующий запуск">' + (schedule.enabled ? when(schedule.next_run_at) : "Выключено") + '</td>',
+          '<td data-label="Результат">' + escapeHtml(summary) + '<br><span class="research-result-note" data-feedbacks-auto-window-hint="' + escapeHtml(id) + '">' + escapeHtml(windowHint) + "</span></td>",
+          '<td><div class="feedbacks-action-group"><button class="button secondary" type="button" data-feedbacks-auto-log-schedule="' + escapeHtml(id) + '">Детали</button>' +
+          (schedule.enabled ? '<button class="button ghost" type="button" data-feedbacks-auto-off="' + escapeHtml(id) + '">Выключить</button>' : '') +
+          '<button class="button ghost" type="button" data-feedbacks-auto-delete="' + escapeHtml(id) + '">Удалить</button></div></td>',
           "</tr>"
         ].join("");
       }).join("");
@@ -22759,7 +22798,10 @@
             const raw = complaintCellValue(row, key);
             const value = ["submitted_at", "review_created_at", "last_status_checked_at"].includes(key) && row[key] ? formatTimestampDisplay(row[key]) : raw;
             const isText = ["complaint_text", "review_text", "pros", "cons", "answer_text", "ai_reason", "product_name", "last_error", "wb_decision_text"].includes(key);
-            return '<td' + (isText ? ' class="feedbacks-text-cell"' : "") + ">" + (isText ? '<span class="feedbacks-text-clip">' : "") + escapeHtml(value) + (isText ? "</span>" : "") + "</td>";
+            const display = isText && value.length > 135
+              ? '<details class="complaint-long-text"><summary><span>' + escapeHtml(value.slice(0, 100)) + '…</span></summary>' + escapeHtml(value) + '</details>'
+              : escapeHtml(value);
+            return '<td data-label="' + escapeHtml(column[1] || key) + '"' + (isText ? ' class="feedbacks-text-cell"' : "") + ">" + display + "</td>";
           }).join("") + "</tr>";
         }).join(""),
         "</tbody></table></div></div>"

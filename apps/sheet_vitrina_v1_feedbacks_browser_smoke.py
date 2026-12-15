@@ -645,6 +645,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                     "auto-complaints functional surface must expose actual timer evidence"
                 )
             page.wait_for_function("() => document.querySelector('[data-feedbacks-auto-status]')?.textContent.includes('Расписаний: 1')")
+            assert "Ещё не запускалось" in page.locator("[data-feedbacks-auto-schedules-body]").inner_text()
             if not page.locator("[data-feedbacks-auto-schedules-body]").inner_text().count("Екатеринбург"):
                 raise AssertionError("automation subtab must render schedule timezone label")
             page.locator("[data-feedbacks-auto-log-schedule]").first.click()
@@ -692,7 +693,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             assert page.locator("#operator-complaint-run-receipt h3").text_content() == "Принято"
             assert not page.locator("#operator-complaint-run-receipt").is_visible()
             schedule_text_after_run = page.locator("[data-feedbacks-auto-schedules-body]").inner_text()
-            if "no_new_feedbacks" not in schedule_text_after_run:
+            if "Новых отзывов нет" not in schedule_text_after_run:
                 raise AssertionError(f"automation schedule summary must refresh after run-now, got {schedule_text_after_run!r}")
             page.locator("[data-feedbacks-auto-log-schedule]").first.click()
             page.wait_for_function("() => document.querySelector('[data-feedbacks-auto-log-body]')?.textContent.includes('run_id: auto-run-now-smoke')")
@@ -712,6 +713,14 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             for expected in ("Категория WB", "Текст жалобы", "Текст отзыва"):
                 if expected not in complaints_header_text:
                     raise AssertionError(f"complaints table must render {expected!r}; header={complaints_header_text!r}")
+            page.set_viewport_size({"width": 390, "height": 844})
+            long_text = page.locator("[data-feedbacks-complaints-table] .complaint-long-text").first
+            long_text.locator("summary").click()
+            assert "последняя строка" in long_text.inner_text()
+            assert page.locator("[data-feedbacks-complaints-table-scroll]").evaluate(
+                "node => node.scrollWidth <= node.clientWidth + 1")
+            long_text.locator("summary").click()
+            page.set_viewport_size({"width": 1280, "height": 900})
             if page.locator("[data-feedbacks-complaints-column-id='match_score']").count() != 1:
                 raise AssertionError("complaints table must expose column visibility controls")
             page.locator("[data-feedbacks-complaints-column-manager] summary").click()
@@ -1287,7 +1296,7 @@ def _complaints_payload(*, status_label: str = "Ждёт ответа") -> dict[
                 "nm_id": "123456",
                 "supplier_article": "ART-1",
                 "product_name": "Товар",
-                "review_text": "Текст отзыва",
+                "review_text": "Текст отзыва " * 16 + "последняя строка",
                 "ai_complaint_fit_label": "Да",
                 "ai_category_label": "Другое",
                 "ai_reason": "Просим проверить отзыв: тестовое описание.",
