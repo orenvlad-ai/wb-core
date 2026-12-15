@@ -121,14 +121,13 @@ def load_report_cost_presentations(conn, *, bundle_version):
     return _presentations.load(conn, bundle_version=bundle_version)
 
 
-def approved_snapshot_for_report(exact, conn):
+def approved_snapshot_for_report(exact, conn, *, runtime_dir=None):
     """HTTP equivalent of approved_reporting_snapshot, with cached raw inputs only.
 
     The formula owner retains the approval predicate and overlay semantics.
-    Its code and the history worker's pinned formula epoch stay unchanged.
     """
     from packages.application.vitrina_last_known_cost import (
-        ApprovedEstimateCostSnapshot, COST, _approved_cost_cell,
+        _reporting_overlay, COST, _approved_cost_cell,
     )
     if exact is None:
         return None
@@ -151,4 +150,4 @@ def approved_snapshot_for_report(exact, conn):
             if _approved_cost_cell(exact._days, nm=nm, day=day, cell=cell,
                                    invalid_from=getattr(exact, 'invalid_from_date', None)):
                 approved.setdefault(nm, {})[day] = cell
-    return ApprovedEstimateCostSnapshot(exact, approved) if approved else exact
+    return _reporting_overlay(exact, approved, conn, runtime_dir)

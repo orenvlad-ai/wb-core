@@ -185,22 +185,34 @@ def project_costs(plan: dict[str, Any], *, dates: list[str], source: dict[str, A
 class ApprovedEstimateCostSnapshot:
     """Pinned reporting overlay; never writes or invents inventory/book facts."""
 
-    def __init__(self, exact, cells):
+    def __init__(self, exact, cells, intake=None):
         self.exact = exact
         self.cells = json.loads(json.dumps(cells))
-        self.version_id = fingerprint({'exact': exact.version_id, 'approved_estimates': self.cells})
+        self.intake = intake or {}
+        self.version_id = fingerprint({'exact': exact.version_id, 'approved_estimates': self.cells,
+                                       **({'intake': self.intake} if self.intake else {})})
 
     def __getattr__(self, name):
         return getattr(self.exact, name)
 
     def metadata(self):
-        return {**self.exact.metadata(), 'version_id': self.version_id,
-                'management_estimate_policy': 'explicit_applied_same_sku_closed_cost_v1'}
+        policies = {}
+        if self.cells:
+            policies['management_estimate_policy'] = 'explicit_applied_same_sku_closed_cost_v1'
+        if self.intake:
+            policies['fbo_sale_estimate_policy'] = 'dated_initial_fbo_sale_v1'
+        return {**self.exact.metadata(), 'version_id': self.version_id, **policies}
 
     def resolve(self, *, nm_id, operation_date):
         resolved = self.exact.resolve(nm_id=nm_id, operation_date=operation_date)
         if resolved.get('status') == 'resolved':
             return resolved
+        if resolved.get('reason') == 'wb_cost_coverage_incomplete':
+            offers = self.intake.get(operation_date.isoformat(), {}).get(str(nm_id))
+            if offers:
+                # Pin every eligible giId in both the weekly handoff and daily source
+                # hash. Only an individual sale can select its own offer.
+                return {**resolved, 'source_digest': fingerprint([resolved['source_digest'], offers])}
         # Do not override invalid identity, invalidated books or unresolved
         # exact-day components. Only a genuinely absent day/SKU is eligible.
         if resolved.get('reason') not in {'shared_cost_exact_date_missing', 'shared_cost_sku_missing'}:
@@ -267,7 +279,7 @@ def restore_revision_cost_estimates(rows, *, plan, book, day, business_date, bun
     return result
 
 
-def approved_reporting_snapshot(exact, conn):
+def approved_reporting_snapshot(exact, conn, *, runtime_dir=None):
     """Read only applied Vitrina estimates, and revalidate their closed source."""
     if exact is None:
         return None
@@ -292,4 +304,10 @@ def approved_reporting_snapshot(exact, conn):
             if _approved_cost_cell(exact._days, nm=nm, day=day, cell=cell,
                                    invalid_from=getattr(exact, 'invalid_from_date', None)):
                 approved.setdefault(nm, {})[day] = cell
-    return ApprovedEstimateCostSnapshot(exact, approved) if approved else exact
+    return _reporting_overlay(exact, approved, conn, runtime_dir)
+
+
+def _reporting_overlay(exact, approved, conn, runtime_dir):
+    from packages.application.fbo_intake_reporting import dated_supplies
+    intake = dated_supplies(exact, conn, runtime_dir) if runtime_dir else {}
+    return ApprovedEstimateCostSnapshot(exact, approved, intake) if approved or intake else exact

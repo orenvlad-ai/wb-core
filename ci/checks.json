@@ -1747,16 +1747,26 @@
     },
     "vitrina_fbo_intake_cost": {
       "patterns": [
+        "packages/application/fbo_intake_*.py",
+        "packages/application/warehouse_fbo_intake.py",
+        "apps/fbo_intake_reconciliation_smoke.py",
         "packages/application/vitrina_fbo_intake_cost.py",
         "apps/vitrina_fbo_intake_cost_smoke.py"
       ],
       "commands": [
-        ["python3", "apps/vitrina_fbo_intake_cost_smoke.py"]
+        ["python3", "apps/vitrina_fbo_intake_cost_smoke.py"],
+        ["python3", "apps/fbo_intake_reconciliation_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/fbo_intake_evidence.py",
+        "packages/application/fbo_intake_reporting.py",
+        "packages/application/fbo_intake_sales.py",
+        "packages/application/shared_sku_cost_sources.py",
+        "packages/application/warehouse_fbo_intake.py",
+        "packages/application/wb_finance_spp.py",
         "packages/application/vitrina_fbo_intake_cost.py",
         "apps/vitrina_fbo_intake_cost_smoke.py",
         "packages/application/wb_buyer_authenticated_observations.py",

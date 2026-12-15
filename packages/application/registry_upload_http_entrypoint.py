@@ -3393,6 +3393,11 @@ class RegistryUploadHttpEntrypoint:
             for row in valuation.get(key, []):
                 valuation_warnings.append({'source_key': 'warehouse_valuation', 'policy': policy,
                     'nm_id': str(row['nm_id']), 'date': receipt['business_date']})
+                if row.get('fbo_intake_discrepancy'):
+                    gap = row['fbo_intake_discrepancy']
+                    valuation_warnings[-1].update({k: str(v) for k, v in {**row['components'], **gap}.items()
+                                                   if k != 'supply_ids'})
+                    valuation_warnings[-1]['supply_ids'] = ','.join(gap['supply_ids'])
         return StageProof({'warehouse_run': run_id, 'functional_version': active['version_id'],
             'fbo_snapshot': stocks[0]['snapshot_id'], 'fbo_digest': stocks[0]['raw_rows_digest'],
             'fbs_book': version, 'fbs_ready_operation': accounting['operation_id'],

@@ -4286,6 +4286,10 @@ class WarehouseFunctionalBlock:
         if forward_state and kind != "functional_cutover":
             from packages.application.fbo_forward_costs import apply_pending
             if kind == "hourly_wb_sync":
+                from packages.application.warehouse_fbo_intake import restore
+                with _connect(self.runtime.db_path) as intake_conn:
+                    lines = restore(intake_conn, lines, post_cutover_wb_cost_projection,
+                                    capture["wb_snapshot"], events, unmatched, self.runtime.runtime_dir)
                 lines, forward_cost_updates = apply_pending(lines, forward_state,
                     snapshot=capture["wb_snapshot"], posted_at=captured_at, business_date=effective_date)
             for effect in forward_cost_updates:
@@ -4658,6 +4662,9 @@ class WarehouseFunctionalBlock:
                     normalized.get("wb_supply_source_digest") or ""
                 ):
                     raise WarehouseFunctionalError("WB supply sources drifted while acquiring apply lock")
+                if kind == "hourly_wb_sync":
+                    from packages.application.warehouse_fbo_intake import validate_settlements
+                    validate_settlements(conn, normalized, self.runtime.runtime_dir)
                 if kind == "emergency_rebuild":
                     self._validate_emergency_correction_against_current(
                         normalized,
@@ -6661,6 +6668,7 @@ class WarehouseFunctionalBlock:
         doprinato_rows: list[dict[str, Any]] = []
         transitional_unmatched: list[dict[str, Any]] = []
         new_events: list[dict[str, Any]] = []
+        final_layers = defaultdict(dict)
         accepted_event_totals = self._accepted_event_totals()
         pending_dispatches = capture.get("pending_fbo_dispatches", {})
         for raw in _wb_supplies_for_current_replay(capture):
@@ -6871,6 +6879,7 @@ class WarehouseFunctionalBlock:
                         }
                     )
                 elif status_id == WB_FINAL_ACCEPTED_STATUS_ID:
+                    final_layers[nm_id][supply_id] = dict(provenance, business_date=business_date)
                     quantity = max(packed - accepted, ZERO)
                     if quantity > ZERO:
                         discrepancy_receipts.append(
@@ -7045,6 +7054,12 @@ class WarehouseFunctionalBlock:
                 prior_anchor = _initial_valuation_anchor(previous_line.provenance) if valid_previous else None
                 if prior_anchor:
                     provenance["initial_valuation_anchor"] = prior_anchor
+                from packages.application.warehouse_fbo_intake import carry_settlement
+                if valid_previous and not carry_settlement(
+                        previous_line, final_layers.get(nm_id, {}), contour, inbound_qty, provenance,
+                        runtime_dir=self.runtime.runtime_dir, day=capture["wb_snapshot"]["snapshot_date"],
+                        events=new_events):
+                    wac = None
                 if wac is None:
                     from packages.application.wb_initial_fbs_cost import resolve as resolve_initial_fbs_cost
                     fbo_source_present = any(
@@ -7076,6 +7091,9 @@ class WarehouseFunctionalBlock:
                                 transit=transit.provenance if transit else None,
                                 posted=accepted_event_totals, events=new_events,
                             ))
+                        from packages.application.warehouse_fbo_intake import track_intake
+                        track_intake(provenance, previous_line, contour, capture["wb_snapshot"]["snapshot_date"],
+                                     final_layers.get(nm_id, {}))
             _add_bucket(
                 buckets,
                 stage=STAGE_WB,
@@ -9195,6 +9213,9 @@ def _wb_valuation_report(lines: Iterable[WarehouseLine]) -> dict[str, Any]:
                 "components": {"quantity": _text(line.wb_quantity),
                     "in_way_to_client": _text(line.wb_in_way_to_client),
                     "in_way_from_client": _text(line.wb_in_way_from_client)}})
+            for record in records:
+                if record.get("fbo_intake_discrepancy"):
+                    missing[-1]["fbo_intake_discrepancy"] = dict(record["fbo_intake_discrepancy"])
         elif anchor := _initial_valuation_anchor(line.provenance):
             provisional.append({"nm_id": line.nm_id, "quantity": _text(line.quantity),
                 "quality": anchor["quality"], "proof_digest": anchor["proof_digest"],

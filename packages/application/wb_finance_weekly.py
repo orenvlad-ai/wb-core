@@ -895,7 +895,7 @@ class WbFinanceWeeklyBlock:
                 with closing(self.store_registry.connect("operational", mode="ro",
                         operation="finance_approved_cost_estimates", manifest=manifest or self.store_registry.load())) as estimate_conn:
                     estimate_conn.execute("PRAGMA query_only=ON")
-                    self._shared_cost_snapshot = approved_reporting_snapshot(self._shared_cost_snapshot, estimate_conn)
+                    self._shared_cost_snapshot = approved_reporting_snapshot(self._shared_cost_snapshot, estimate_conn, runtime_dir=self.runtime_dir)
 
     def ensure_schema(self) -> None:
         if self.shared_cost_is_candidate:
@@ -1758,7 +1758,9 @@ class WbFinanceWeeklyBlock:
         if sync is None:
             raise ValueError("Finance sync identity is missing for loaded week")
         sync_row = dict(sync)
-        if coverage["unmatched_units"] != 0:
+        # A sale estimate restores management profit. Keep the existing Proxy
+        # eligibility gate closed until ordinary costing has replaced it.
+        if coverage["unmatched_units"] != 0 or coverage.get("quality", {}).get("initial_fbo_sales"):
             if str(sync_row.get("status") or "") != "error_loading":
                 sync_row["status"] = "incomplete_cost"
         elif str(sync_row.get("status") or "") == "incomplete_cost":
@@ -3167,6 +3169,10 @@ class WbFinanceWeeklyBlock:
         unmatched_units = 0
         problem_rows: dict[tuple[str, ...], dict[str, Any]] = {}
         detail_rows: list[dict[str, Any]] = []
+        from packages.application.fbo_intake_reporting import resolve_sale, sales_volume, METHOD
+        intake = getattr(self.shared_cost_snapshot, "intake", {})
+        sale_counts = sales_volume(rows, intake)
+        intake_sales = {}
         dependency_digest = _StreamingCostDependencyDigest()
         shared_used = False
         source_units = {
@@ -3306,6 +3312,19 @@ class WbFinanceWeeklyBlock:
                     operation_date=operation_date,
                     operation=row,
                 )
+            if (intake and shared_applies and identity_method == "direct_nm_id"
+                    and resolution.get("reason") == "wb_cost_coverage_incomplete"):
+                from packages.application.fbo_forward_cost_consumers import effects_for_day
+                if not effects_for_day(self._forward_cost_effects, nm_id, operation_day):
+                    resolution = resolve_sale(intake, sale_counts, row, resolution)
+                if resolution.get("selection_method") == METHOD:
+                    proof = intake_sales.setdefault(resolution["canonical_source_identity"], {
+                        "operation_date": operation_day, "nm_id": nm_id, "supply_id": resolution["supply_id"],
+                        "warehouse_version": resolution["canonical_source_version"],
+                        "unit_cost_rub": resolution["unit_cost_rub"], "quality": "management_estimate",
+                        "reason": resolution["exact_cost_missing_reason"], "selection_method": METHOD,
+                        "source_digest": resolution["source_digest"], "units": 0})
+                    proof["units"] += gross_qty
             if shared_applies and resolution.get("status") != "resolved":
                 resolution.update(
                     formula_version=shared.formula_version,
@@ -3464,7 +3483,8 @@ class WbFinanceWeeklyBlock:
                         "economic_unit_cost_rub": _signature_decimal_text(unit_cost),
                         **({key: resolution[key] for key in ("cost_effective_at", "forward_cost_epoch", "valuation_time_precision", "valuation_time_reason")
                             if key in resolution}),
-                        "cost_source": "shared_sku_daily_cost" if shared_applies else "canonical_our_wb_cost",
+                        "cost_source": METHOD if resolution.get("selection_method") == METHOD else
+                                       "shared_sku_daily_cost" if shared_applies else "canonical_our_wb_cost",
                         "channel": str(resolution.get("channel") or ""),
                         "facility_id": str(resolution.get("facility_id") or ""),
                         "pool": str(resolution.get("pool") or ""),
@@ -3574,6 +3594,8 @@ class WbFinanceWeeklyBlock:
                 "projection from the same SKU canonical cost on 2026-07-01."
             ),
         }
+        if intake_sales:
+            quality["initial_fbo_sales"] = [intake_sales[k] for k in sorted(intake_sales)]
         if forward_date_only_units:
             quality.update(forward_cost_time_precision="date_only_frozen",
                 forward_date_only_units=forward_date_only_units,
@@ -3650,7 +3672,7 @@ class WbFinanceWeeklyBlock:
             self._shared_cost_base = shared
             if shared is not None:
                 from packages.application.report_cost_presentations import approved_snapshot_for_report
-                shared = approved_snapshot_for_report(shared, conn)
+                shared = approved_snapshot_for_report(shared, conn, runtime_dir=self.runtime_dir)
             self._shared_cost_snapshot = shared
             rows = conn.execute(
                 """SELECT s.week_start,s.week_end,a.metrics_json,a.report_ids_json,a.report_types_json,
@@ -7297,7 +7319,7 @@ class WbFinanceWeeklyBlock:
     def _observe_active_cost(self, conn):
         if not self.shared_cost_is_candidate and getattr(self, '_shared_cost_base', None) is not None:
             from packages.application.vitrina_last_known_cost import approved_reporting_snapshot
-            self._shared_cost_snapshot = approved_reporting_snapshot(self._shared_cost_base, conn)
+            self._shared_cost_snapshot = approved_reporting_snapshot(self._shared_cost_base, conn, runtime_dir=self.runtime_dir)
         # A new observed scope must not reuse a cache filled before its authorizer.
         self._canonical_cost_snapshot_connection = None
         self._forward_cost_connection = None
