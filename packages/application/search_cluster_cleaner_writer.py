@@ -237,7 +237,8 @@ class CleanerWriter:
     def admit(self,operation,run_id,token,fresh,membership):
         app=self.app
         self.source.require_target_budget()
-        with app.store.transaction() as c:
+        from packages.application.search_cluster_cleaner_first_fill import dispatch_guard
+        with app.store.transaction() as c, dispatch_guard(c, self.source, operation, fresh):
             s,run=self._guard(c,run_id,token)
             row=c.execute('SELECT * FROM cleaner_write_operations WHERE account=? AND operation_id=?',(app.key,operation)).fetchone()
             if not row or row['state']!='prepared' or row['run_id']!=run_id or row['worker_token']!=token or row['worker_generation']!=self.generation:
