@@ -429,6 +429,9 @@ def _apply_status_updates(
     for row, status in [(row, "waiting_response") for row in pending_rows] + [
         (row, _status_from_answered_row(row)) for row in answered_rows
     ]:
+        if strict_identity and row.get("ambiguous_at_collection_limit"):
+            from packages.application.feedback_complaints_readback import feedback_ids
+            ambiguous_ids.update(feedback_ids(row))
         candidate = _match_complaint_row_to_record(row, records)
         if not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
             if _weak_complaint_row_to_record(row, records):

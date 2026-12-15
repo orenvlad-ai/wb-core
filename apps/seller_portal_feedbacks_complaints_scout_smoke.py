@@ -138,11 +138,14 @@ def _assert_distinct_complaint_rows(page) -> None:
     for expected in (["complaint-A", "complaint-B"], ["complaint-B", "complaint-A"]):
         rows, _ = scout.collect_complaint_rows_with_scroll(page, max_rows=2)
         assert [r["data_attributes"]["data-complaint-id"] for r in rows] == expected
+        capped, _ = scout.collect_complaint_rows_with_scroll(page, max_rows=1)
+        assert len(capped) == 1 and capped[0]["ambiguous_at_collection_limit"]
         page.locator("tbody").evaluate("el => el.prepend(el.lastElementChild)")
     page.locator("tbody tr").last.evaluate("el => el.remove()")
     with patch.object(scout, "_wait_settle"):
         rows, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=2)
     assert len(rows) == 1 and rows[0]["data_attributes"]["data-complaint-id"] == "complaint-A"
+    assert not rows[0].get("ambiguous_at_collection_limit")
     assert stats["scroll_attempts"] > 1
 
 

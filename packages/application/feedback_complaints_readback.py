@@ -56,7 +56,7 @@ def exact_fresh_confirmation(report, *, feedback_id, seller_id, request_id):
             ids = feedback_ids(row)
             if feedback_id not in ids:
                 continue
-            if ids != {feedback_id}:
+            if ids != {feedback_id} or row.get("ambiguous_at_collection_limit"):
                 raise ComplaintDeferred(fail)
             observed_sellers = seller_ids(row) | seller_ids(row.get("hidden_ids") or {})
             if observed_sellers and observed_sellers != {seller_id}:

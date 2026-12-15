@@ -785,7 +785,17 @@ def collect_complaint_rows_with_scroll(page: Page, *, max_rows: int) -> tuple[li
         if idle_attempts >= 4:
             stop_reason = "no_new_complaint_rows_after_scroll_or_pagination"
             break
-    rows = list(collected.values())[:max_rows]
+    observed = list(collected.values())
+    rows = observed[:max_rows]
+    if len(observed) > max_rows:
+        from packages.application.feedback_complaints_readback import feedback_ids
+
+        # The last viewport can contain more rows than the output limit. A
+        # second physical complaint already seen there still rules out uniqueness.
+        overflow_ids = {key for row in observed[max_rows:] for key in feedback_ids(row)}
+        for row in rows:
+            if feedback_ids(row) & overflow_ids:
+                row["ambiguous_at_collection_limit"] = True
     for index, row in enumerate(rows):
         row["row_index"] = index
     return rows, {
