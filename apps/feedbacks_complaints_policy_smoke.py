@@ -153,6 +153,32 @@ class Complaints(TestCase):
             report = {"candidates": [dict(candidate, modal=modal, skip_reason=modal["blocker"])]}
             self.assertEqual(complaints._submit_selected_row_result("key", report)["status"], "error")
 
+    def test_same_label_but_unchanged_selected_control(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content("""<section role="dialog">
+                <label><input type="radio" name="reason" checked>Другое</label>
+                <label onclick="event.preventDefault()"><input id="wanted" type="radio" name="reason">Нецензурная лексика</label>
+                <textarea data-wb-core-description-field="1">Цитата</textarea>
+                <button onclick="window.sends++">Отправить</button></section><script>window.sends = 0;</script>""")
+            category = "Нецензурная лексика"
+            args = (page, "Отправить", category, "Цитата")
+            self.assertEqual(submit.click_complaint_category(page, category)["label"], category)
+            self.assertFalse(submit.click_final_complaint_submit(*args)["ok"])
+            page.evaluate("document.querySelector('#wanted').checked = true")
+            self.assertTrue(submit._complaint_form_action(*args, click=False)["ok"])
+            page.evaluate("document.querySelector('#wanted').checked = false")
+            self.assertFalse(submit.click_final_complaint_submit(*args)["ok"])
+            page.evaluate("document.querySelector('#wanted').checked = true")
+            page.locator("textarea").fill("Другой текст")
+            self.assertFalse(submit.click_final_complaint_submit(*args)["ok"])
+            self.assertEqual(page.evaluate("window.sends"), 0)
+            page.locator("textarea").fill("Цитата")
+            self.assertTrue(submit.click_final_complaint_submit(*args)["ok"])
+            self.assertEqual(page.evaluate("window.sends"), 1)
+            browser.close()
+
     def test_acknowledgement_bound_to_originating_request(self):
         url = "https://seller-reviews.wildberries.ru/ns/fa-seller-api/reviews-ext-seller-portal/api/v2/feedbacks/complaints"
         def proof(identity="key", description="quote", endpoint=url, method="PATCH", error=False, status=200):

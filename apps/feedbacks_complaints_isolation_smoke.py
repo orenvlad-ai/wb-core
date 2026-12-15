@@ -86,6 +86,7 @@ def dom_transport(base, runtime, *, lose=False, before_send=False, after_post=No
             "value_after_blur": text,
         },
         "description_is_ready_for_submit": True,
+        "_complaint_form_action": {"ok": True, "category": "Другое"},
         "extract_visible_submit_messages": [],
         "read_network_status_after_submit": {},
         "inspect_post_submit_row_state": {},

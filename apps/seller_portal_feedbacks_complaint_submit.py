@@ -35,6 +35,7 @@ from apps.seller_portal_feedbacks_actionable_resolver import (  # noqa: E402
     resolve_feedback_actionability,
 )
 from apps.seller_portal_feedbacks_complaint_dry_run_plan import (  # noqa: E402
+    DESCRIPTION_FIELD_MARKER_ATTR,
     DryRunConfig,
     analyze_feedback_rows,
     apply_exact_matches,
@@ -905,6 +906,13 @@ def submit_one_candidate(
         result["close_method"] = close_modal_without_submit(page)
         result["modal_closed"] = True
         return result
+    # Refuse an unchanged default option before reserving the durable send.
+    proof = _complaint_form_action(page, result["submit_button_label"], expected_category, draft_text, click=False)
+    if not proof.get("ok"):
+        result["blocker"] = str(proof.get("reason") or "complaint_form_unverified")
+        result["close_method"] = close_modal_without_submit(page)
+        return result
+    result["modal_state_before_click"]["checked_category"] = proof["category"]
     captured_network: list[dict[str, Any]] = []
     captured_requests: list[dict[str, Any]] = []
     capture_state = {"enabled": True, "stage": "before_final_submit_click"}
@@ -949,7 +957,7 @@ def submit_one_candidate(
     journal.create_or_update(intent_record, retry_errors=config.retry_errors)
     result["final_submit_click_started_at"] = iso_now()
     capture_state["stage"] = "after_final_submit_click"
-    submit_click = click_final_complaint_submit(page, result["submit_button_label"])
+    submit_click = click_final_complaint_submit(page, result["submit_button_label"], expected_category, draft_text)
     result["final_submit_click_finished_at"] = iso_now()
     result["final_submit_click"] = submit_click
     result["submit_clicked"] = bool(submit_click.get("ok"))
@@ -1129,35 +1137,59 @@ def inspect_post_submit_row_state(
     return state
 
 
-def click_final_complaint_submit(page: Page, label: str = "") -> dict[str, Any]:
+def click_final_complaint_submit(page: Page, label: str, category: str, description: str) -> dict[str, Any]:
+    return _complaint_form_action(page, label, category, description, click=True)
+
+
+def _complaint_form_action(page: Page, label: str, category: str, description: str, *, click: bool) -> dict[str, Any]:
+    """Recheck the marked field and the selected control in the same JS turn as the final click."""
     try:
         return page.evaluate(
             r"""
-(expectedLabel) => {
-  const visible = (el) => {
-    const style = window.getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    return style && style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
-  };
-  const labelFor = (el) => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal"], [class*="Modal"], [class*="popup"], [class*="Popup"]')).filter(visible);
-  const root = dialogs[dialogs.length - 1] || document.body;
-  const expected = String(expectedLabel || '').trim().toLowerCase();
-  const buttons = Array.from(root.querySelectorAll('button, [role="button"], input[type="submit"]')).filter(visible)
-    .map((el) => ({el, label: labelFor(el)}));
-  const target = buttons.find((item) => {
-    const lower = item.label.toLowerCase();
-    if (!lower) return false;
-    if (expected && lower === expected) return true;
-    return /^(отправить|подать|подать жалобу|отправить жалобу|пожаловаться)$/i.test(item.label);
-  });
-  if (!target) return {ok: false, reason: 'final submit button not found', labels: buttons.map((item) => item.label).slice(0, 12)};
-  const rect = target.el.getBoundingClientRect();
-  target.el.click();
-  return {ok: true, label: target.label, rect: {x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height)}};
+({marker, label, category, description, click}) => {
+  const visible = (el) => el && el.getBoundingClientRect().width > 0 &&
+    el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const norm = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const name = (el) => norm(el.innerText || el.getAttribute('aria-label') || el.value);
+  const fail = reason => ({ok: false, reason});
+  const fields = Array.from(document.querySelectorAll('[' + marker + '="1"]')).filter(visible);
+  if (fields.length !== 1 || !description || (fields[0].value ?? fields[0].innerText) !== description)
+    return fail('complaint_description_unconfirmed');
+  const field = fields[0];
+  const root = field.closest('[role="dialog"], [aria-modal="true"], dialog') ||
+    Array.from(document.querySelectorAll('form, [class*="modal" i], [class*="popup" i]'))
+      .filter(el => el.contains(field) && visible(el) && el.querySelector('button, [role="button"], input[type="submit"]')).pop();
+  if (!root) return fail('complaint_modal_unconfirmed');
+  const selected = Array.from(root.querySelectorAll(
+    'input[type="radio"]:checked, [role="radio"][aria-checked="true"], [role="option"][aria-selected="true"], ' +
+    '[aria-pressed="true"], select option:checked, [class*="Complaint-form-section__item"][data-state="checked"]'
+  ));
+  function optionName(el) {
+    if (el.matches('option')) return visible(el.closest('select')) ? norm(el.textContent) : '';
+    const labels = Array.from(el.labels || []).filter(item => root.contains(item) && visible(item));
+    if (labels.length) return labels.length === 1 ? name(labels[0]) : '';
+    const id = el.getAttribute('aria-labelledby');
+    if (id) {
+      const title = document.getElementById(id);
+      return root.contains(title) && visible(title) ? name(title) : '';
+    }
+    if (el.matches('input')) return visible(el) ? norm(el.getAttribute('aria-label')) : '';
+    return visible(el) ? name(el) : '';
+  }
+  if (!category || !selected.length || selected.some(el => optionName(el) !== category))
+    return fail('complaint_selected_category_unconfirmed');
+  const targets = Array.from(root.querySelectorAll('button, [role="button"], input[type="submit"]'))
+    .filter(el => visible(el) && !el.matches(':disabled, [aria-disabled="true"]') &&
+      /^(отправить|подать|подать жалобу|отправить жалобу|пожаловаться)$/i.test(name(el)) &&
+      (!label || name(el) === norm(label)));
+  if (targets.length !== 1) return fail('complaint_submit_button_unconfirmed');
+  const result = {ok: true, label: name(targets[0]), category};
+  if (click) targets[0].click();
+  return result;
 }
             """,
-            label,
+            {"marker": DESCRIPTION_FIELD_MARKER_ATTR, "label": label, "category": category,
+             "description": description, "click": click},
         )
     except PlaywrightError as exc:
         return {"ok": False, "reason": safe_text(str(exc), 500)}
