@@ -30,7 +30,7 @@ class JournalTests(unittest.TestCase):
         self.entry = RegistryUploadHttpEntrypoint(runtime_dir=self.runtime.runtime_dir,
             runtime=self.runtime, activated_at_factory=lambda: NOW,
             now_factory=lambda: datetime(2026, 8, 26, 12, tzinfo=timezone.utc))
-        legacy = {'effective_date': DAY, 'buyout_rate': '1', 'tax_rate': '0.1234'}
+        legacy = {'effective_date': DAY, 'buyout_rate': '0.1234', 'tax_rate': '0.06'}
         legacy['preview_fingerprint'] = self.entry.calculation_parameters_block.preview_version(legacy)['preview_fingerprint']
         v4 = {'tax_rate': '0.4321'}
         v4['preview_fingerprint'] = self.entry.proxy_v4_parameters_block.preview_tax_version(v4)['preview_fingerprint']
