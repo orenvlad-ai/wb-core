@@ -112,15 +112,22 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
     page_url = base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(ignore_https_errors=ignore_https_errors, viewport={"width": 1280, "height": 900})
-        context.add_init_script(
-            "if (!window.sessionStorage.getItem('wb_core_feedbacks_broken_widths_seeded')) {"
-            "window.localStorage.setItem('wb_core_feedbacks_column_widths_v1', '{broken-json');"
-            "window.localStorage.setItem('wb_core_feedbacks_range_v3', JSON.stringify({"
-            "version:3,date_from:'2026-04-20',date_to:'2026-04-24',default_end_date:'2026-04-30',saved_at_ms:1"
-            "}));"
-            "window.sessionStorage.setItem('wb_core_feedbacks_broken_widths_seeded', '1');"
-            "}"
+        # Seed the corrupt values once. An init script runs on every document
+        # and child frame, including frames created during the reload under test.
+        parsed = urlparse(page_url)
+        widths_key = "wb_core_feedbacks_column_widths_v1"
+        context = browser.new_context(
+            ignore_https_errors=ignore_https_errors, viewport={"width": 1280, "height": 900},
+            storage_state={"cookies": [], "origins": [{
+                "origin": f"{parsed.scheme}://{parsed.netloc}",
+                "localStorage": [
+                    {"name": widths_key, "value": "{broken-json"},
+                    {"name": "wb_core_feedbacks_range_v3", "value": json.dumps({
+                        "version": 3, "date_from": "2026-04-20", "date_to": "2026-04-24",
+                        "default_end_date": "2026-04-30", "saved_at_ms": 1,
+                    })},
+                ],
+            }]},
         )
         page = context.new_page()
         page_errors: list[str] = []
@@ -931,7 +938,10 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             if page.locator("[data-feedbacks-column-resize]").count() == 0:
                 raise AssertionError("feedbacks table must expose column resize handles")
             first_handle = page.locator("[data-feedbacks-column-resize='created_date']").first
-            before_width = page.locator("[data-feedbacks-column-key='created_date']").first.evaluate("node => node.getBoundingClientRect().width")
+            header = page.locator("[data-feedbacks-column-key='created_date']").first
+            first_handle.scroll_into_view_if_needed()
+            assert page.evaluate("key => localStorage.getItem(key)", widths_key) == "{broken-json"
+            before_width = header.evaluate("node => node.getBoundingClientRect().width")
             handle_box = first_handle.bounding_box()
             if not handle_box:
                 raise AssertionError("feedbacks column resize handle must have a bounding box")
@@ -939,10 +949,17 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             page.mouse.down()
             page.mouse.move(handle_box["x"] + handle_box["width"] / 2 + 90, handle_box["y"] + handle_box["height"] / 2)
             page.mouse.up()
-            after_width = page.locator("[data-feedbacks-column-key='created_date']").first.evaluate("node => node.getBoundingClientRect().width")
+            after_width = header.evaluate("node => node.getBoundingClientRect().width")
             if after_width <= before_width:
                 raise AssertionError(f"feedbacks column resize must increase width, got {before_width} -> {after_width}")
+            # Verify mouseup saved the actual width before leaving this document.
+            page.wait_for_function("""([key, width]) => {
+                try { return JSON.parse(localStorage.getItem(key)).created_date === width; }
+                catch { return false; }
+            }""", arg=[widths_key, round(after_width)], timeout=5000)
             page.reload(wait_until="domcontentloaded")
+            saved = json.loads(page.evaluate("key => localStorage.getItem(key)", widths_key))
+            assert saved["created_date"] == round(after_width), (saved, after_width)
             history_reload_before_activation = page.evaluate("""() => ({
                 activeTab: document.querySelector('[data-unified-tab-button][aria-selected="true"]')?.getAttribute('data-unified-tab-button'),
                 historyLabel: document.querySelector('[data-history-label]')?.textContent
@@ -962,9 +979,13 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             page.locator("[data-feedbacks-subtab='reviews']").click()
             page.locator("[data-feedbacks-load]").click()
             page.wait_for_selector("[data-feedbacks-table] tbody tr")
-            persisted_width = page.locator("[data-feedbacks-column-key='created_date']").first.evaluate("node => node.getBoundingClientRect().width")
-            if persisted_width < after_width - 2:
-                raise AssertionError("feedbacks column width must persist in localStorage across reload")
+            page.wait_for_function("""width => {
+                const th = document.querySelector("[data-feedbacks-column-key='created_date']");
+                return th && Math.abs(th.getBoundingClientRect().width - width) <= 2;
+            }""", arg=after_width, timeout=5000)
+            persisted_width = header.evaluate("node => node.getBoundingClientRect().width")
+            if abs(persisted_width - after_width) > 2:
+                raise AssertionError(f"feedbacks width after reload: {persisted_width}, saved {saved}")
             page.locator("[data-feedbacks-ai-analyze]").click()
             page.wait_for_function(
                 "() => document.querySelector('[data-feedbacks-error]')?.textContent.includes('ошибками')"
