@@ -1,4 +1,4 @@
-"""Owner-confirmed, pair-scoped first-fill evidence. Never a WB empty receipt.
+"""Pair-scoped first-fill evidence. Never a WB empty receipt.
 
 The private journal is outside business backups. A fsynced prepared-operation
 claim precedes the DB commit; losing the commit sacrifices availability rather
@@ -127,19 +127,29 @@ def journal(directory):
     return value
 
 
-def history(c,cleaner,directory,key,own_operation=None):
+def history(c,cleaner,directory,key,own_operation=None,*,automatic=False):
+    from packages.application.search_cluster_cleaner_first_fill import closed, marker
+    if (os.path.lexists(closed(directory, cleaner.key, key))
+            or automatic and os.path.lexists(closed(directory, cleaner.key, key, archived=True))):
+        return 'known_nonempty_minus'
+    if not own_operation and os.path.lexists(marker(directory, cleaner.key, key)):
+        return 'previous_first_fill'
     operations=c.execute('SELECT * FROM cleaner_write_operations WHERE account=? AND target=?',(cleaner.key,key)).fetchall()
     if any(row['operation_id']!=own_operation for row in operations):return 'previous_write_operation'
     if own_operation:
         own=next((row for row in operations if row['operation_id']==own_operation),None)
         if not own or own['state']!='prepared' or own['dispatch_count']!=0:return 'previous_write_attempt'
-    if c.execute("SELECT 1 FROM cleaner_observations WHERE account=? AND target=? AND observed_state='excluded'",(cleaner.key,key)).fetchone():return 'known_nonempty_minus'
-    if c.execute("SELECT 1 FROM cleaner_baselines WHERE account=? AND target=? AND observed_state='excluded'",(cleaner.key,key)).fetchone():return 'known_nonempty_minus'
+    forbidden = ('excluded', 'archived') if automatic else ('excluded',)
+    params = ','.join('?' for _ in forbidden)
+    for table in ('cleaner_observations', 'cleaner_baselines'):
+        if c.execute(f"SELECT 1 FROM {table} WHERE account=? AND target=? AND observed_state IN ({params}) LIMIT 1",
+                     (cleaner.key, key, *forbidden)).fetchone():
+            return 'known_nonempty_minus'
     for event in c.execute("SELECT kind,facts FROM cleaner_events WHERE account=? AND kind IN('initial_empty_nonempty','partial_snapshot_preview','external_state_drift','controversial_decision') AND json_extract(facts,'$.target')=?",(cleaner.key,key)):
         facts=json.loads(event['facts'])
         if (event['kind'] in {'initial_empty_nonempty','external_state_drift'}
-                or event['kind']=='controversial_decision' and facts.get('before')=='excluded'
-                or event['kind']=='partial_snapshot_preview' and any(row['observed_state']=='excluded' for row in facts.get('queries',[]))):return 'known_nonempty_minus'
+                or event['kind']=='controversial_decision' and facts.get('before') in forbidden
+                or event['kind']=='partial_snapshot_preview' and any(row['observed_state'] in forbidden for row in facts.get('queries',[]))):return 'known_nonempty_minus'
     from packages.application.search_cluster_cleaner_admission import AdmissionGuard
     guard=AdmissionGuard(directory,cleaner.store)._load()
     if guard['account']!=cleaner.key or any(row['target']==key for row in guard['seals'].values()):return 'previous_dispatch_seal'
@@ -198,6 +208,7 @@ class InitialEmptyPolicy:
     def __init__(self,cleaner,directory,generation,run_id):
         self.cleaner,self.directory,self.generation,self.run_id=cleaner,Path(directory),generation,run_id
         self.operation=None;self.token=None
+        self.auto_input = None
 
     def manual_intent(self,c,record=None):
         app=self.cleaner
@@ -259,13 +270,41 @@ class InitialEmptyPolicy:
         if record and (timestamp(parent['created_at'])<timestamp(record['installed_at']) or timestamp(run['created_at'])<timestamp(record['installed_at'])):return False
         return True
 
-    def resolve(self,snapshot):
+    def observe_prior(self, target, *, archived=False):
+        """Keep negative evidence even if the next WB request never succeeds."""
+        if not self.cleaner.store.separated:
+            return
+        from packages.application.search_cluster_cleaner_first_fill import closed, seal
+        path = closed(self.directory, self.cleaner.key, target.key, archived=archived)
+        if os.path.lexists(path):
+            return
+        with locked(self.directory):
+            if not os.path.lexists(path):
+                reason = 'archive_observed' if archived else 'nonempty_observed'
+                seal(path, dict(closed=reason, target=target.key))
+
+    def matches_raw(self, snapshot):
+        return self.auto_input is not None and snapshot == replace(
+            self.auto_input[0], complete=True, reasons=(), initial_empty_evidence=snapshot.initial_empty_evidence)
+
+    def resolve(self,snapshot, *, campaign_times=None):
         app=self.cleaner;t=snapshot.target
-        if not (self.directory/JOURNAL).exists():return snapshot
+        self.auto_input = None
+        nonempty = bool(snapshot.minus or 'excluded' in snapshot.queries.values())
+        if nonempty or snapshot.archived:
+            self.observe_prior(t, archived=not nonempty)
+        if campaign_times is None and not (self.directory/JOURNAL).exists():
+            return snapshot
         with app.store.read() as c,locked(self.directory):
             state=journal(self.directory);pair=state['pairs'].get(t.key)
-            if not pair:return snapshot
-            if snapshot.minus or 'excluded' in snapshot.queries.values():
+            if not pair:
+                from packages.application.search_cluster_cleaner_first_fill import evidence
+                proof = evidence(c, self, snapshot, campaign_times)
+                if not proof:
+                    return snapshot
+                self.auto_input = (snapshot, dict(campaign_times))
+                return replace(snapshot, complete=True, reasons=(), initial_empty_evidence=proof)
+            if nonempty:
                 if pair['state']!='closed':pair.update(state='closed',closed_at=app.clock(),reason='nonempty_observed');save(self.directory,state)
                 return snapshot
             # Historical evidence must not gate ordinary authoritative WB
@@ -291,6 +330,17 @@ class InitialEmptyPolicy:
         if run_id!=self.run_id or not self.manual_intent(c):fail('initial_empty_manual_intent_required')
         with locked(self.directory):
             state=journal(self.directory);pair=state['pairs'].get(key)
+            from packages.application.search_cluster_cleaner_first_fill import BASIS, evidence, marker, seal
+            if snapshot.initial_empty_evidence.get('basis') == BASIS:
+                if pair or not self.matches_raw(snapshot):
+                    fail('initial_empty_claim_lost')
+                proof = evidence(c, self, *self.auto_input, preparing=operation)
+                if not proof or proof != snapshot.initial_empty_evidence:
+                    fail('initial_empty_claim_lost')
+                seal(marker(self.directory, app.key, key), dict(
+                    operation_id=operation, run_id=run_id, token=token, proof=proof))
+                self.operation, self.token = operation, token
+                return
             if not pair or pair['state']!='available' or pair['installation']!=snapshot.initial_empty_evidence['installation']:fail('initial_empty_claim_lost')
             record=state['installations'][pair['installation']]
             bound(record['candidate'],app,self.generation)

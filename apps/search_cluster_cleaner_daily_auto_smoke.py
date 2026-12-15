@@ -244,10 +244,11 @@ class Tests(unittest.TestCase):
 
     def test_loopback_discovery_to_daily_receipt(self):
         # Real scheduler, HTTP parser, split stores, Stage E and queues, isolated WB.
-        for case in ['omitted', 'confirmed', 'prepare_ready', 'write_ready', 'lost_write_answer', 'recovered', 'uncertain',
+        for case in ['fresh', 'manual_fresh', 'omitted', 'confirmed', 'prepare_ready', 'write_ready', 'lost_write_answer', 'recovered', 'uncertain',
                      'manual', 'manual_revoke', 'manual_lost_write_answer']:
             manual = case.startswith('manual')
             omitted = case == 'omitted'
+            fresh = case in {'fresh', 'manual_fresh'}
             with self.subTest(case=case), scenario((NEW,)) as (app, daily, src, auth, cards):
                 fake = FakeWB()
                 fake.targets[21] = fake.targets.pop(11)
@@ -257,12 +258,16 @@ class Tests(unittest.TestCase):
                     if path.startswith('/adv/v3/fullstats?'):
                         fake.calls.append((method, path, body))
                         return 200, [stats(21, 202, spend=0.01)]
-                    if omitted and path.endswith('/get-minus') and not fake.targets[21]['minus']:
+                    if (omitted or fresh) and path.endswith('/get-minus') and not fake.targets[21]['minus']:
                         return 200, dict(items=[])
                     status, value = response(method, path, body)
                     for ad in value.get('adverts', []):
                         if 'settings' in ad:
                             ad['settings']['placements'] = dict(search=True, recommendations=False)
+                            if fresh:
+                                start = (NOW-timedelta(hours=2)).isoformat()
+                                ad['timestamps'] = dict(created=(NOW-timedelta(hours=3)).isoformat(),
+                                                        started=start, updated=start, ended=None)
                     return status, value
                 fake.response = answer
                 clock = Clock()
@@ -335,7 +340,7 @@ class Tests(unittest.TestCase):
                             self.assertEqual(saved['item_updates']['0']['error_code'], 'daily_permission_lost')
                         continue
                     self.assertEqual(summary(app)['awaiting_minus'], [NEW.key] if omitted else [])
-                    accepted = case in {'confirmed', 'lost_write_answer'}
+                    accepted = case in {'confirmed', 'lost_write_answer', 'fresh'}
                     self.assertEqual(len(fake.writes), int(accepted), history(app, OWNER)['items'][0])
                     self.assertEqual(saved['state'], 'complete' if accepted else 'partial')
                     if case in {'prepare_ready', 'write_ready'}:
@@ -411,26 +416,198 @@ class Tests(unittest.TestCase):
         self.assertEqual(summary(app)['connected'], 0)
         self.assertEqual(journal(auth.directory)['pairs'][NEW.key]['state'], 'claimed')
 
-    def test_six_framed_skus_then_last_first_impression(self):
+    def _six_cards(self, targets, auth, cards):
         from apps.search_cluster_cleaner_stage_e_recovery_smoke import semantic_fixture_card
+        catalog = auth._read(auth.snapshot_path)
+        catalog.pop('sha256')
+        expected = {}
+        for i, target in enumerate(targets):
+            n = target.nm_id
+            model = 'iPhone 18 Pro' + (' Max' if i % 2 else '')
+            vendor, kind = [('Clean', 'clean'), ('Matte', 'matte'), ('Anti-Spy', 'anti')][i//2]
+            catalog['items'].append(dict(nm_id=n, item_id='sku-'+str(n), archived=False,
+                                         product_type='anti_spy' if kind == 'anti' else kind))
+            card = dict(semantic_fixture_card(n), subject_id=1571, vendor_code=f'({vendor}) {model}',
+                        title=f'Защитное стекло {model}')
+            card['characteristics'][0]['value'] = ['Apple', model]
+            cards[n] = card
+            expected[n] = (kind, 'black', ('18 promax' if i % 2 else '18 pro',))
+        auth.snapshot_path.write_text(json.dumps(dict(catalog, sha256=digest(catalog))))
+        return expected
+
+    def test_first_fill_rejects_ambiguous_history_and_dates(self):
+        from packages.application.search_cluster_cleaner_initial_empty import InitialEmptyPolicy
+        from packages.contracts.search_cluster_cleaner import Snapshot
+        targets = [Target(100+i, 400+i, contract_verified=True) for i in range(6)]
+        with scenario(targets) as (app, daily, src, auth, cards):
+            self._six_cards(targets, auth, cards)
+            with self._v3_batches(app, daily, targets) as (fake, times, run):
+                times[100].pop('ended')
+                times[101]['created'] = (NOW-timedelta(days=21)).isoformat()
+                times[102]['updated'] = (NOW-timedelta(minutes=60)).isoformat()
+                times[103]['started'] = times[103]['updated'] = (NOW+timedelta(days=1)).isoformat()
+                # A real earlier partial event, without a new on-disk marker.
+                with app.store.transaction() as c:
+                    app._event(c, 'partial_snapshot_preview', dict(target=targets[4].key,
+                               queries=[dict(observed_state='archived')]))
+                # A preview saw an exclusion, but the campaign response had no dates.
+                preview = InitialEmptyPolicy(app, auth.directory, GENERATION, '')
+                preview.resolve(Snapshot(targets[5], app.clock(), {'old':'excluded'}, (), {},
+                                         False, ('minus_pair_omitted',)), campaign_times=None)
+                self.assertEqual(run(0)['state'], 'partial')
+                self.assertEqual(set(summary(app)['awaiting_minus']), {t.key for t in targets})
+                self.assertEqual(fake.writes, [])
+
+    def test_first_fill_remembers_list_before_stats_timeout(self):
+        from packages.application.search_cluster_cleaner_initial_empty import InitialEmptyPolicy, history as blocked
+        with scenario((NEW, ALT)) as (app, daily, src, auth, cards):
+            with self._v3_batches(app, daily, [NEW, ALT]) as (fake, times, run):
+                wb = daily.source_factory()
+                wb.initial_empty_policy = InitialEmptyPolicy(app, auth.directory, GENERATION, '')
+                fake.codes['/adv/v0/normquery/stats'] = 408
+                for t, field in ((NEW, 'minus'), (ALT, 'archived')):
+                    fake.targets[t.advert_id][field] = ['old']
+                    with self.assertRaises(WbReadError) as error:
+                        wb.snapshot(t)
+                    self.assertEqual(error.exception.code, 'source_temporarily_unavailable')
+                    fake.targets[t.advert_id][field] = []
+                fake.codes.clear()
+                with app.store.read() as db:
+                    # Known exclusions also fence a subsequent owner declaration.
+                    self.assertEqual(blocked(db, app, auth.directory, NEW.key), 'known_nonempty_minus')
+                    self.assertIsNone(blocked(db, app, auth.directory, ALT.key))
+                    self.assertEqual(blocked(db, app, auth.directory, ALT.key, automatic=True), 'known_nonempty_minus')
+                self.assertEqual(run(0)['state'], 'partial')
+                self.assertEqual(set(summary(app)['awaiting_minus']), {NEW.key, ALT.key})
+                self.assertEqual(fake.writes, [])
+
+    def test_first_fill_drift_after_prepare(self):
+        from packages.application.search_cluster_cleaner_first_fill import marker, closed
+        from packages.application.search_cluster_cleaner_initial_empty import InitialEmptyPolicy
+        from packages.contracts.search_cluster_cleaner import Snapshot
+        with scenario((NEW,)) as (app, daily, src, auth, cards):
+            with self._v3_batches(app, daily, [NEW]) as (fake, times, run):
+                # A second reader discovers an exclusion after the first reader
+                # claimed its one shot. The final get-minus still omits the pair.
+                preview = InitialEmptyPolicy(app, auth.directory, GENERATION, '')
+                def during_preflight(endpoint, body):
+                    if endpoint.endswith('/list') and marker(auth.directory, app.key, NEW.key).exists():
+                        preview.resolve(Snapshot(NEW, app.clock(), {'old':'excluded'}, ('old',), {}, True))
+                fake.on_call = during_preflight
+                self.assertNotEqual(run(0)['state'], 'complete')
+                self.assertTrue(closed(auth.directory, app.key, NEW.key).exists())
+                self.assertEqual(fake.writes, [])
+                with app.store.read() as db:
+                    op = db.execute('SELECT state, dispatch_count FROM cleaner_write_operations').fetchone()
+                    self.assertEqual(tuple(op), ('cancelled_before_send', 0))
+
+    def test_first_fill_after_partial_six_v3(self):
+        # Simulate the previous release's incomplete receipt, then run with the
+        # new rule and the same immutable enrollment, without re-enrollment.
+        from packages.application import search_cluster_cleaner_first_fill as first_fill
+        targets = [Target(100+i, 400+i, contract_verified=True) for i in range(6)]
+        with scenario(targets) as (app, daily, src, auth, cards):
+            self._six_cards(targets, auth, cards)
+            with self._v3_batches(app, daily, targets) as (fake, times, run):
+                for t in targets:
+                    fake.targets[t.advert_id]['stats'] = ['для iphone'] if t == targets[3] else []
+                with patch.object(first_fill, 'evidence', return_value=None):
+                    previous = run(0)
+                self.assertEqual(previous['state'], 'partial')
+                self.assertEqual(set(summary(app)['awaiting_minus']), {t.key for t in targets})
+                self.assertEqual(fake.writes, [])
+                current = run(1)
+                self.assertEqual(current['state'], 'complete')
+                result = history(app, OWNER, saved_only=True)['items'][0]['details']
+                self.assertEqual((result['completed_campaigns'],result['checked_keys'],result['confirmed_excluded']), (6,1,1))
+                self.assertEqual(summary(app)['connected'], 0)
+                self.assertEqual(summary(app)['awaiting_minus'], [])
+                self.assertEqual(fake.writes, [dict(advert_id=103, nm_id=403, norm_queries=['для iphone'])])
+                with app.store.read() as db:
+                    proofs = [json.loads(r[0])['evidence'] for r in db.execute(
+                        "SELECT facts FROM cleaner_events WHERE kind='initial_empty_basis'")]
+                self.assertEqual({r['target'] for r in proofs}, {t.key for t in targets})
+                self.assertTrue(all(r['basis'] == first_fill.BASIS and r['origin_batch'] == previous['batch_id']
+                                    for r in proofs))
+                # A no-change scan does not consume the single first write.
+                # A lost WB entry for an already written pair cannot grant a second.
+                fake.targets[103]['minus'] = []
+                fake.targets[100]['stats'] = [Q1]
+                self.assertEqual(run(2)['state'], 'partial')
+                self.assertEqual(summary(app)['awaiting_minus'], [targets[3].key])
+                self.assertEqual([x['advert_id'] for x in fake.writes], [103, 100])
+
+    @contextmanager
+    def _v3_batches(self, app, daily, targets):
+        from urllib.parse import parse_qs, urlparse
+        fake = FakeWB()
+        base = fake.targets.pop(11)
+        start = (NOW-timedelta(hours=2)).isoformat()
+        times = {}
+        for t in targets:
+            fake.targets[t.advert_id] = dict(copy.deepcopy(base), nm=t.nm_id, members=[t.nm_id], minus=[], stats=[Q1])
+            times[t.advert_id] = dict(created=(NOW-timedelta(hours=3)).isoformat(), started=start, updated=start, ended=None)
+        response = fake.response
+        def answer(method, path, body):
+            query = parse_qs(urlparse(path).query)
+            if path.startswith('/api/advert/v3/adverts?'):
+                ids = [int(i) for i in query['advertIds'][0].split(',')]
+                return 200, dict(adverts=[dict(advertId=i, status=9, currency='RUB', timestamps=times[i],
+                    settings=dict(name='Search fixture', paymentType='cpm', placements=['search']),
+                    nms=[dict(nmId=fake.targets[i]['nm'], bids=[dict(type='search', value=10000)])]) for i in ids])
+            if path.startswith('/adv/v3/fullstats?'):
+                ids = [int(i) for i in query['ids'][0].split(',')]
+                return 200, [stats(i, fake.targets[i]['nm'], spend=0.01) for i in ids]
+            if path.endswith('/get-minus') and not fake.targets[body['items'][0]['advert_id']]['minus']:
+                return 200, dict(items=[])
+            return response(method, path, body)
+        fake.response = answer
+        clock = Clock()
+        clock.base = NOW-timedelta(seconds=30)
+        app.clock = clock
+        with fake.server() as url, patch.dict(os.environ, WB_CAMPAIGN_DETAILS_VERSION='v3'):
+            wb = CleanerWbSource(account=app.account, runtime=OfficialApiRuntimeConfig('synthetic',url,2),
+                                 fixture=True, clock=clock, monotonic=clock.monotonic,
+                                 limiter=AccountLimiter(monotonic=clock.monotonic, sleep=clock.advance))
+            daily.source_factory = lambda: wb
+            parent = BatchCleanerCoordinator(app, generation=GENERATION, source_factory=lambda: wb,
+                                             preparation=daily.prepare_manual)
+            child = ManualCleanerCoordinator(app, daily.onboarding.adapter)
+            original_cleaner = stage_e.KeywordCleaner
+            def run(day):
+                clock.seconds = day*86400
+                daily.now = lambda: clock.base+timedelta(days=day)
+                result = daily.tick()
+                self.assertEqual(result.get('selected_count'), len(targets), result)
+                for _ in range(40*len(targets)):
+                    if parent.pending_batches(): parent.tick()
+                    if child.pending_jobs():
+                        current = child.tick()
+                        if current and current.get('state') == 'ambiguous':
+                            # Advance beyond the worker lease, then recover the same
+                            # cancelled operation through the normal readback path.
+                            clock.advance(240)
+                            app.record_manual_job(current['job_id'], next_readback_at=0)
+                    elif not parent.pending_batches():
+                        parent.now = lambda: time.time() + 7500
+                    saved = daily.reconcile_finished()
+                    if saved: return saved
+                with app.store.read() as db:
+                    stages = [dict(json.loads(r[1]), event=r[0]) for r in db.execute(
+                        "SELECT kind,facts FROM cleaner_events ORDER BY sequence DESC LIMIT 12")]
+                    ops = [tuple(r) for r in db.execute('SELECT state,dispatch_count FROM cleaner_write_operations')]
+                    self.fail(str((ops, [{k:v for k,v in row.items() if k in (
+                        'event','state','stage','reason','retry_cause','error','error_code','can_recheck',
+                        'resource_wait_reason','authority_wait_reason')} for row in stages])))
+            with patch.object(CleanerWbSource, 'from_env', return_value=wb), \
+                 patch.object(stage_e, 'KeywordCleaner', side_effect=lambda *a, **k: original_cleaner(*a, clock=clock, **k)):
+                yield fake, times, run
+
+    def test_six_framed_skus_then_last_first_impression(self):
         targets = [Target(100+i, 400+i, contract_verified=True) for i in range(6)]
         clicks = [Target(200+i, 400+i, payment_type='cpc') for i in range(6)]
         with scenario([OLD, *targets, *clicks]) as (app, daily, src, auth, cards):
-            catalog = auth._read(auth.snapshot_path)
-            catalog.pop('sha256')
-            expected = {}
-            for i, target in enumerate(targets):
-                n = target.nm_id
-                model = 'iPhone 18 Pro' + (' Max' if i % 2 else '')
-                vendor, kind = [('Clean', 'clean'), ('Matte', 'matte'), ('Anti-Spy', 'anti')][i//2]
-                catalog['items'].append(dict(nm_id=n, item_id='sku-'+str(n), archived=False,
-                                             product_type='anti_spy' if kind == 'anti' else kind))
-                card = dict(semantic_fixture_card(n), subject_id=1571, vendor_code=f'({vendor}) {model}',
-                            title=f'Защитное стекло {model}')
-                card['characteristics'][0]['value'] = ['Apple', model]
-                cards[n] = card
-                expected[n] = (kind, 'black', ('18 promax' if i % 2 else '18 pro',))
-            auth.snapshot_path.write_text(json.dumps(dict(catalog, sha256=digest(catalog))))
+            expected = self._six_cards(targets, auth, cards)
             src.seen = {t.key for t in targets[:-1]}
             first = daily.tick()
             self.assertEqual(first['selected_count'], 6)

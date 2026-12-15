@@ -168,6 +168,7 @@ class CleanerWbSource:
         self.limiter=limiter or AccountLimiter.shared(account.key)
         self.initial_empty_policy=None
         self._search_pairs = set()
+        self._first_fill = None
         self.daily_auto_targets = set()
         self._slot=None;self._target_deadline=None
         self.timeout=min(float(runtime.timeout_seconds),20)
@@ -282,7 +283,8 @@ class CleanerWbSource:
             raise WbReadError('source_temporarily_unavailable',endpoint=endpoint,category='transport') from None
         finally:connection.close()
 
-    def _adverts(self,ids,deadline,*,strict=True):
+    def _adverts(self,ids,deadline,*,strict=True,first_fill_times=None):
+        self._first_fill = None
         def read():
             return read_campaign_batch(lambda path: self._call('GET', path, deadline=deadline),
                                        self.campaign_version, ids)
@@ -313,6 +315,11 @@ class CleanerWbSource:
                         and placements.get('combined', False) is False
                         and set(placements) <= {'search','recommendations','combined'}):
                     self._search_pairs.add((ad['id'], item['nm_id']))
+                    # Only a strict, exact campaign refresh can qualify the next
+                    # snapshot. A catalog page must not supply stale provenance.
+                    key = f"{ad['id']}:{item['nm_id']}"
+                    if first_fill_times is not None and strict and len(ids) == 1:
+                        first_fill_times[key] = ad.get('timestamps')
                 bid_evidence = ''
                 if self.campaign_version == 'v3':
                     bid_evidence = json.dumps(item['bids_kopecks'], sort_keys=True, separators=(',', ':'))
@@ -384,11 +391,14 @@ class CleanerWbSource:
         return result
 
     def refresh_target(self,target):
-        values=self._adverts([target.advert_id],self.monotonic()+120)
+        times = {}
+        values=self._adverts([target.advert_id],self.monotonic()+120,first_fill_times=times)
         actual=next((v for v in values if v.nm_id==target.nm_id),None)
         if actual is None or actual.unsupported_reason:raise WbReadError('target_changed')
         if target.key in self.daily_auto_targets and (actual.status != 9 or not self.search_only(actual)):
             raise WbReadError('target_changed')
+        if target.key in self.daily_auto_targets and target.key in times:
+            self._first_fill = (actual, times[target.key])
         # Full campaign membership is returned separately for exact preflight CAS.
         return actual,tuple(sorted(v.nm_id for v in values))
 
@@ -400,9 +410,18 @@ class CleanerWbSource:
         return row
 
     def snapshot(self,target):
+        refreshed, self._first_fill = self._first_fill, None
+        campaign_times = refreshed[1] if refreshed and refreshed[0] == target else None
         deadline=self.monotonic()+120;times={}
         pair={'advert_id':target.advert_id,'nm_id':target.nm_id}
         listing=self._pair(self._call('POST','/adv/v0/normquery/list',{'items':[{'advertId':target.advert_id,'nmId':target.nm_id}]},deadline=deadline),'items',target,camel=True).get('normQueries');times['list']=self.clock()
+        # Persist the exact pair before /stats or /get-minus can time out.
+        if self.initial_empty_policy and isinstance(listing, dict):
+            for state in ('excluded', 'archived'):
+                values = listing.get(state)
+                if isinstance(values, list) and any(isinstance(q, str) and q.strip() for q in values):
+                    self.initial_empty_policy.observe_prior(target, archived=state == 'archived')
+                    break
         day=datetime.fromisoformat(self.clock().replace('Z','+00:00')).date()
         stats=self._pair(self._call('POST','/adv/v0/normquery/stats',{'from':(day-timedelta(days=STATS_WINDOW_DAYS-1)).isoformat(),'to':day.isoformat(),'items':[pair]},deadline=deadline),'stats',target).get('stats');times['statistics']=self.clock()
         if not isinstance(stats,list) or any(not isinstance(v,dict) or not isinstance(v.get('norm_query'),str) for v in stats):raise WbReadError('statistics_malformed')
@@ -415,7 +434,9 @@ class CleanerWbSource:
         snapshot=union_snapshot(target,list_entry=listing,stats_queries=[v['norm_query'] for v in stats],minus_queries=minus,observed_at=self.clock(),source_times=times)
         if omitted:
             snapshot=replace(snapshot,reasons=tuple('minus_pair_omitted' if reason=='minus_missing_or_malformed' else reason for reason in snapshot.reasons))
-        return self.initial_empty_policy.resolve(snapshot) if self.initial_empty_policy else snapshot
+        if not self.initial_empty_policy:
+            return snapshot
+        return self.initial_empty_policy.resolve(snapshot, campaign_times=campaign_times)
 
     def read_minus(self,target):
         body=self._call('POST','/adv/v0/normquery/get-minus',{'items':[{'advert_id':target.advert_id,'nm_id':target.nm_id}]},deadline=self.monotonic()+20)
