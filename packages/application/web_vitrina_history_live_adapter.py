@@ -168,13 +168,21 @@ class LiveNativeAdapter:
     def __init__(self, *, db_path: Path, runtime_dir: Path, cache_dir: Path,
                  now: datetime, date_from: str, date_to: str, formula_epoch: str,
                  max_read_bytes: int = 32 * 1024**2, max_capture_seconds: float = 20,
-                 max_cache_bytes: int = 128 * 1024**2):
+                 max_cache_bytes: int = 128 * 1024**2, historical_receipt=None):
         self.db_path = Path(db_path).resolve()
         self.runtime_dir, self.cache_dir = Path(runtime_dir).resolve(), Path(cache_dir).resolve()
         if self.cache_dir.is_relative_to(self.runtime_dir) or not formula_epoch or now.tzinfo is None:
             raise ValueError("separate private cache, formula epoch and explicit timezone required")
         self.now, self.days, self.formula_epoch = now, dates_between(date_from, date_to), formula_epoch
         self.ready_dependency = accepted_ready_dependency(formula_epoch)
+        self.historical_receipt = historical_receipt
+        self._historical_binding = None
+        if historical_receipt is not None:
+            from packages.application.fbs_accounting_historical_history import HistoricalReceipt
+            if type(historical_receipt) is not HistoricalReceipt or (
+                    Path(historical_receipt.runtime.runtime_dir).resolve() != self.runtime_dir):
+                raise ValueError("history_receipt_runtime_mismatch")
+            self._historical_binding = historical_receipt.binding()
         self.max_read_bytes, self.max_capture_seconds = max_read_bytes, max_capture_seconds
         self.max_cache_bytes = max_cache_bytes
         self.context = self.availability = None
@@ -382,6 +390,13 @@ class LiveNativeAdapter:
                     "inventory_catalog_present": bool(captures), "legacy_wb_present": any(nodes[k]["legacy"] for k in keys),
                     "static_config": {"proof": static, "dependency_epoch": epoch}}
                 self.availability = {b.date: b.coverage != "missing" for b in bindings}
+                # Retention and a native historical operation have different
+                # authority even on identical Ready inputs. Neither an already
+                # published day nor a pending checkpoint is interchangeable.
+                if self._historical_binding:
+                    for day in self._historical_binding["dates"]:
+                        if day in per_day:
+                            per_day[day]["historical_receipt"] = digest(self._historical_binding)
                 vector = {"coverage": "complete_live_native_v1", "epoch": epoch,
                           "dates": {day: digest(per_day[day]) for day in self.days}}
                 self.stats["seconds"] = self.max_capture_seconds - (self.deadline - time.monotonic())
@@ -865,7 +880,12 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
                 batch.close()
                 current = adapter.capture()
                 return current if adapter.fence == initial_fence else {**current, "publication_fence": "changed"}
-            result = store.update(vector=vector, catalog=compiler.catalog, compile_day=compiler.compile,
+            def compile_day(day):
+                from packages.application.fulfillment_history import protect_past
+                return protect_past(store, old, compiler.compile(day), business_day=business_day,
+                                    deadline=deadline_monotonic, historical_receipt=adapter.historical_receipt)
+
+            result = store.update(vector=vector, catalog=compiler.catalog, compile_day=compile_day,
                 revalidate=revalidate, max_recomputes=max_recomputes,
                 deadline_monotonic=deadline_monotonic, expected_base=pointer["current"] if pointer else None,
                 business_date=business_day if rolling14 else None, backfill_dates=backfill_dates,

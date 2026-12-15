@@ -178,17 +178,18 @@ def reconcile_recovered_accounting(plan, *, book):
     return replace(plan, metadata=metadata, sheets=sheets)
 
 
+def degraded_dates(presentation):
+    return {day: cell for by_date in presentation.values() for day, cell in by_date.items()
+            if cell.get('reason_code') == _REASON and cell.get('state') == 'unavailable'}
+
+
 def apply_degraded_rows(rows, *, presentation):
     """Last read overlay, including History workers without the writer context.
 
     Persisted evidence can only withhold operands. It cannot authorize a write
     or select a different book. Apply after group and historical restorations.
     """
-    dates = {}
-    for by_date in presentation.values():
-        for day, cell in by_date.items():
-            if cell.get('reason_code') == _REASON and cell.get('state') == 'unavailable':
-                dates[day] = cell
+    dates = degraded_dates(presentation)
     if not dates:
         return rows
     result = []

@@ -349,6 +349,13 @@ class SheetVitrinaV1WebVitrinaBlock:
                 if any(x.group not in keys for x in config):
                     raise ValueError('reporting_group_identity_unmapped')
                 current_state = replace(current_state, config_v2=config)
+        from packages.application.fulfillment_capital import Basis, KEYS, OTHER, TOTAL_KEYS, apply_capital, seal
+        requested = output_row_ids
+        if output_row_ids is not None and any(k.split("|")[-1] in KEYS for k in output_row_ids):
+            # A one-row window needs the same five dated operands as a full day.
+            output_row_ids = output_row_ids.union(
+                (f"SKU:{item.nm_id}|{key}" for item in current_state.config_v2 for pair in OTHER for key in pair),
+                ("TOTAL|" + key for key in TOTAL_KEYS))
         source_row_ids = (
             _window_source_row_ids(output_row_ids, current_state.config_v2)
             if output_row_ids is not None else None
@@ -588,8 +595,20 @@ class SheetVitrinaV1WebVitrinaBlock:
         from packages.application.fbs_accounting_runtime import load as load_accounting, load_management_inventory
         accounting_book, _ = load_accounting(self.runtime.runtime_dir)
         management_book_mode = accounting_book is not None and self._fbs_inventory_snapshot is None
-        inventory_snapshot = (load_management_inventory(self.runtime.runtime_dir, snapshot, now=now)
-                              if management_book_mode else self.fbs_inventory_snapshot)
+        today = current_business_date_iso(now)
+        accounting_metadata = dict(snapshot.metadata or {})
+        bases = {day: Basis.missing(day, "missing_book")
+                 for day in accounting_metadata.get("fbs_accounting_bindings", {})
+                 if self._fbs_inventory_snapshot is None and day in snapshot.date_columns and day <= today}
+        if management_book_mode:
+            bases = {day: Basis.missing(day) for day in snapshot.date_columns
+                     if accounting_book["effective_date"] <= day <= today
+                     and (accounting_book["active"] or day < today)}
+            inventory_snapshot = load_management_inventory(self.runtime.runtime_dir, snapshot, now=now,
+                current=accounting_book, bases=bases, db_path=self.runtime.db_path,
+                dated=inventory_history["dates"].get(today))
+        else:
+            inventory_snapshot = self.fbs_inventory_snapshot
         rows = restore_materialized_official_fbs_estimates(
             rows,
             presentation=dict(snapshot.metadata or {}).get("server_cell_presentation", {}),
@@ -601,7 +620,7 @@ class SheetVitrinaV1WebVitrinaBlock:
         if management_book_mode:
             from packages.application.fbs_accounting_historical_history import restore_revision_rows
             rows=restore_revision_rows(rows,runtime=self.runtime,plan=snapshot,
-                inventory_history=inventory_history,business_date=current_business_date_iso(now))
+                inventory_history=inventory_history, business_date=today, bases=bases)
         if current_business_date_iso(now) in snapshot.date_columns:
             if inventory_snapshot is not None:
                 rows = inventory_snapshot.apply_rows(rows, business_date=current_business_date_iso(now))
@@ -719,6 +738,7 @@ class SheetVitrinaV1WebVitrinaBlock:
                 now=now, quantity_only=True,
             )
             rows = apply_current_official_fbs_estimate(rows, estimate=quantity, compact_operands=window_operands)
+        group_members = {}
         if management_book_mode and self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_official_fbs import restore_official_quantity_groups
             from packages.application.web_vitrina_group_blocks import published_group_membership
@@ -728,10 +748,24 @@ class SheetVitrinaV1WebVitrinaBlock:
                     catalog_scopes=quantity_scopes,
                     groups=self.reporting_groups, config=[x for x in current_state.config_v2 if x.enabled],
                     dates=[quantity_day])
+                group_members.update(quantity_members)
+                # Before the dated catalog, published_group_membership returns
+                # today's config. A later SKU is not a missing historical asset.
+                basis = bases.get(quantity_day)
+                if (basis and basis.data and quantity_members[quantity_day] is not None
+                        and quantity_day not in (quantity_scopes or {}).get("group_membership_by_date", {})):
+                    group_members[quantity_day] = [item for item in quantity_members[quantity_day]
+                        if str(item.nm_id) in basis.data["rows"]]
                 if quantity_members[quantity_day] is not None:
                     rows = restore_official_quantity_groups(rows, groups=quantity_groups,
                         config=quantity_members[quantity_day], metrics=metrics_by_key,
                         runtime=self.runtime, day=quantity_day, catalog_scopes=quantity_scopes)
+        if bases:
+            from packages.application.fbs_accounting_degraded import degraded_dates
+            for day, cell in degraded_dates(accounting_metadata.get("server_cell_presentation", {})).items():
+                if day in bases:
+                    bases[day] = Basis.missing(day, cell["reason_code"])
+        rows, capital_proofs = apply_capital(rows, bases=bases, group_members=group_members)
         from packages.application.ads_spend_presentation import verified_presentation
         from packages.application.ads_spend_verification import verified_days
         from packages.application.ready_publication import readonly
@@ -741,8 +775,13 @@ class SheetVitrinaV1WebVitrinaBlock:
         rows = verified_presentation(rows, proofs)
         from packages.application.vitrina_catalog import filter_visible_rows
         rows = filter_visible_rows(self.runtime.db_path, rows)
-        if output_row_ids is not None:
-            rows = [row for row in rows if row.row_id in output_row_ids]
+        if requested is not None:
+            rows = [row for row in rows if row.row_id in requested]
+        if capital_proofs:
+            visible = {row.row_id for row in rows}
+            for day, proof in capital_proofs.items():
+                expected = proof.pop("expected")
+                capital_proofs[day] = seal(proof, {k: v for k, v in expected.items() if k in visible})
         from packages.application.vitrina_fbo_intake_cost import apply_rows as apply_intake_cost
         intake_dates = [
             day for day in snapshot.date_columns
@@ -758,6 +797,8 @@ class SheetVitrinaV1WebVitrinaBlock:
         )
 
         projection_metadata = deepcopy(dict(snapshot.metadata or {}).get("warehouse_business_projection") or {})
+        if capital_proofs:
+            projection_metadata["fulfillment"] = capital_proofs
         if inventory_snapshot is not None and current_business_date_iso(now) in snapshot.date_columns:
             candidate = inventory_snapshot.payload()
             projection_metadata["fbs_inventory_candidate"] = {

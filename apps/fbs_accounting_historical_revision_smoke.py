@@ -210,8 +210,11 @@ def native_writer_fixture(path, *, end=END, receipt_source_type=None, receipt_so
     conn.execute(f"DROP TABLE {FACILITIES_TABLE}")
     ensure_ff_pool_document_schema(conn)
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("CREATE TABLE sheet_vitrina_v1_nomenclature_items(item_id,nm_id,is_active,is_hidden,updated_at)")
-    conn.executemany("INSERT INTO sheet_vitrina_v1_nomenclature_items VALUES(?,?,1,0,?)",
+    # Declare identity fields before native revision triggers are installed.
+    conn.execute("""CREATE TABLE sheet_vitrina_v1_nomenclature_items(
+        item_id,nm_id,is_active,is_hidden,updated_at,our_sku TEXT DEFAULT '',vendor_code TEXT DEFAULT '',
+        nomenclature_name TEXT DEFAULT '',wb_title TEXT DEFAULT '',barcode TEXT DEFAULT '')""")
+    conn.executemany("INSERT INTO sheet_vitrina_v1_nomenclature_items(item_id,nm_id,is_active,is_hidden,updated_at) VALUES(?,?,1,0,?)",
                      [("synthetic-1", 1, BASE), ("synthetic-2", 2, BASE)])
     for facility in ("A", "B"):
         conn.execute(f"INSERT INTO {FACILITIES_TABLE} VALUES(?,?,?,1,'Asia/Yekaterinburg',?,?)",
