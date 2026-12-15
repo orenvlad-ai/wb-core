@@ -121,8 +121,27 @@ class Fixture:
         with self.store.read() as c:return [dict(r) for r in c.execute('SELECT * FROM '+table)]
 
 
+def hold_fixture_rollback_window(runtime):
+    """Complete a maintenance drain on this disposable runtime using fake units and proc."""
+    from unittest.mock import patch
+    from apps.business_data_maintenance_pause_smoke import fixture as maintenance_fixture
+    from packages.application import business_data_maintenance_pause as pause
+
+    systemd, activity = maintenance_fixture(runtime)
+    proc = runtime / "fixture-proc"
+    proc.mkdir(exist_ok=True)
+    options = dict(window_id="cleaner-rollback-fixture", actor="fixture", reason="local rollback",
+                   systemd=systemd, activity_reader=activity, proc_root=proc)
+    with patch.object(pause, "_cron_entries", return_value=[]):
+        assert pause.pause(runtime, **options)["status"] == "held"
+    return options
+
+
 @contextmanager
-def fixture():
+def fixture(*, rollback_window=False):
     fake=FakeWB()
     with tempfile.TemporaryDirectory(prefix='cleaner-D-') as root, fake.server() as url:
-        yield Fixture(root,url,fake)
+        instance = Fixture(root,url,fake)
+        if rollback_window:
+            hold_fixture_rollback_window(instance.store.registry.runtime_dir)
+        yield instance

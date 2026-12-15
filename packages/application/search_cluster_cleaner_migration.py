@@ -6,7 +6,7 @@ ends held; explicit recovery activation is a separate, reviewed step.
 """
 
 from __future__ import annotations
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -987,6 +987,8 @@ class RollbackWait(CleanerError):
     """Retryable rollback result captured while the admission lock is held."""
 
     retry_after = {
+        "rollback_maintenance_wait": "подтверждения полной сервисной паузы",
+        "rollback_warehouse_busy": "освобождения допуска и записи склада",
         "audit_delivery_busy": "освобождения доставки",
         "audit_backlog": "возобновления доставки",
         "audit_cpu_wait": "проверки доступности квоты CPU",
@@ -1024,6 +1026,50 @@ def _pending_rollback_id(store, guard):
     return None
 
 
+@contextmanager
+def _rollback_warehouse_window(runtime):
+    """Pin the actual full pause and exclude an already admitted warehouse writer."""
+    from packages.application import business_data_maintenance_pause as pause
+    from packages.application.business_data_write_barrier import _BarrierLock, barrier_status
+    from packages.application.business_data_procedure_admission import admission_idle
+    from packages.application.warehouse_functional_lock import (
+        WarehouseFunctionalBusyError, WarehouseJobOwnershipError,
+        warehouse_functional_job_lock, warehouse_functional_write_lock,
+    )
+
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(pause._ExclusiveRestoreLock(runtime))
+        except RuntimeError as exc:
+            raise CleanerError("rollback_maintenance_wait", "Сервисная пауза занята", 423) from exc
+        locks.enter_context(_BarrierLock(runtime))
+        state = pause.load_state(runtime) or {}
+        barrier = barrier_status(runtime)
+        if not (
+            state.get("phase") == "held" and (state.get("hold_readback") or {}).get("quiet") is True
+            and state.get("window_id") and state["window_id"] == barrier.get("window_id")
+            and state.get("baseline_fingerprint")
+            and state["baseline_fingerprint"] == state.get("plan_fingerprint") == barrier.get("plan_fingerprint")
+            and barrier.get("window_kind") == "maintenance_pause" and barrier.get("active") is True
+            and barrier.get("phase") == "held" and barrier.get("hold_confirmed") is True
+        ):
+            raise CleanerError("rollback_maintenance_wait", "Для возврата нужна подтверждённая полная пауза", 423)
+
+        # These two locks outlive SQLite COMMIT and publication of the owner.
+        try:
+            locks.enter_context(warehouse_functional_job_lock(runtime, blocking=False))
+            writer = locks.enter_context(warehouse_functional_write_lock(runtime, blocking=False))
+        except (WarehouseFunctionalBusyError, WarehouseJobOwnershipError) as exc:
+            raise CleanerError("rollback_warehouse_busy", "Откат ожидает освобождения писателя", 423) from exc
+        if writer.get("reentrant"):
+            raise CleanerError("rollback_warehouse_busy", "Текущий поток владеет записью склада", 423)
+        # A request paused just before its SH flock must be able to acquire it
+        # and recheck the still-held maintenance barrier, even during a long copy.
+        if not admission_idle(runtime)["idle"]:
+            raise CleanerError("rollback_warehouse_busy", "Нет подтверждения свободного допуска записи", 423)
+        yield
+
+
 def rollback(store, guard, *, evidence, hook=None):
     if not evidence.strip():
         raise ValueError("evidence required")
@@ -1037,7 +1083,7 @@ def rollback(store, guard, *, evidence, hook=None):
         state = guard._load()
         guard._previous_stopped(state)
         try:
-            with audit_delivery_lock(store):
+            with _rollback_warehouse_window(store.registry.runtime_dir), audit_delivery_lock(store):
                 return _rollback_owned(store, guard, evidence=evidence, hook=hook)
         except (AuditCpuWait, CleanerError) as exc:
             if exc.code == "audit_delivery_busy":

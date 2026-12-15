@@ -59,7 +59,7 @@ class RollbackSourceChecks(unittest.TestCase):
         self.assertEqual(attempts, [])
 
     def test_prelocal_source_without_new_seals_cannot_revert_owner(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             source = f.store.path
             old = f.root / 'pre-local.sqlite3'
@@ -75,7 +75,7 @@ class RollbackSourceChecks(unittest.TestCase):
             self.assertEqual(len(f.fake.writes), 0)
 
     def test_same_generation_source_missing_accepted_seal_cannot_export(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             localize(f)
             source = f.store.path
@@ -92,7 +92,7 @@ class RollbackSourceChecks(unittest.TestCase):
 
     def test_resume_after_guard_and_manifest_checks_retained_prior_owner(self):
         for boundary in ['after_guard', 'after_manifest']:
-            with self.subTest(boundary=boundary), fixture() as f:
+            with self.subTest(boundary=boundary), fixture(rollback_window=True) as f:
                 split(f)
                 source = f.store.path
                 old = f.root / 'pre-local.sqlite3'
@@ -118,7 +118,7 @@ class RollbackSourceChecks(unittest.TestCase):
 
     def test_valid_local_and_legacy_transport_rollback_preserve_effects(self):
         for authoritative in [False, True]:
-            with self.subTest(authoritative=authoritative), fixture() as f:
+            with self.subTest(authoritative=authoritative), fixture(rollback_window=True) as f:
                 split(f)
                 if authoritative:
                     localize(f)

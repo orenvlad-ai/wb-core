@@ -250,7 +250,7 @@ class AuthorityChecks(unittest.TestCase):
 
     def test_restored_rollback_accepts_next_shadow_and_fences_retired_request(self):
         from apps.search_cluster_cleaner_recovery_image import restore, snapshot
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             runtime = f.store.registry.runtime_dir
             records = f.root / 'archives'
             self.run_once(f)
@@ -586,7 +586,7 @@ class AuthorityChecks(unittest.TestCase):
     def test_import_legacy_only_other_scope_history_and_lossless_rollback(self):
         from packages.application.change_registry_search_cluster import prepare_in_transaction
         from packages.contracts.search_cluster_cleaner import Account
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             # An old surface operation which has no cleaner_write_operations row.
             with f.store.registry.session('operational', mode='rw', operation='fixture_legacy_history') as c:
@@ -730,7 +730,7 @@ class AuthorityChecks(unittest.TestCase):
 
     def test_cutover_retry_preserves_pending_rollback_before_its_intent(self):
         for audit_mode in ('legacy_transport', 'local'):
-            with self.subTest(audit_mode=audit_mode), fixture() as f:
+            with self.subTest(audit_mode=audit_mode), fixture(rollback_window=True) as f:
                 shadow = shadow_import(f.store, f.guard, evidence='synthetic')
                 options = dict(expected_shadow_digest=shadow['digest'], audit_mode=audit_mode)
                 cutover(f.store, f.guard, evidence='synthetic', **options)
@@ -850,7 +850,7 @@ class AuthorityChecks(unittest.TestCase):
     def test_localize_accepts_partial_prefix_and_restored_receiver_cursor(self):
         from apps.search_cluster_cleaner_separation_smoke import drain_audit
         for restored in [False, True]:
-            with self.subTest(restored=restored), fixture() as f:
+            with self.subTest(restored=restored), fixture(rollback_window=True) as f:
                 split(f)
                 backup_path = f.root / 'common-before.sqlite3'
                 with f.store.registry.session('operational', mode='ro', operation='fixture_backup') as source, closing(sqlite3.connect(backup_path)) as backup:

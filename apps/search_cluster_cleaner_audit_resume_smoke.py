@@ -419,7 +419,7 @@ class AuditResumeTests(unittest.TestCase):
             "after_manifest",
             "after_done",
         ]:
-            with self.subTest(boundary=boundary), fixture() as f:
+            with self.subTest(boundary=boundary), fixture(rollback_window=True) as f:
                 split(f)
                 f.start()
                 with f.worker() as (w, _, __):
@@ -452,7 +452,7 @@ class AuditResumeTests(unittest.TestCase):
                 self.assertEqual(len(f.fake.writes), 1)
 
     def test_rollback_retry_replays_restored_receiver_without_new_wb_effect(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             backup = sqlite3.connect(f.root / "receiver-before.db")
             with f.store.registry.session(
@@ -524,7 +524,7 @@ class AuditResumeTests(unittest.TestCase):
             self.assertTrue(all("minus" in evidence for evidence in raw))
 
     def test_rollback_raw_evidence_keeps_legacy_reader_contract(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             f.start()
             with f.worker() as (w, _, __):

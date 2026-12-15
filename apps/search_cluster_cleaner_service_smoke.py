@@ -106,7 +106,8 @@ class ServiceChecks(unittest.TestCase):
         from urllib.request import Request
         from apps.search_cluster_cleaner_stage_e_recovery_smoke import Sandbox
         from apps.search_cluster_cleaner_web_fixture import running_fixture, PREFIX
-        from packages.application.business_data_write_barrier import acquire_barrier, confirm_barrier_hold, barrier_status
+        from packages.application.business_data_write_barrier import barrier_status
+        from apps.search_cluster_cleaner_write_fixture import hold_fixture_rollback_window
         from packages.application.change_registry import ChangeRegistryRepository
         from packages.application.search_cluster_cleaner_admission import AdmissionGuard, process_identity
         from packages.application.search_cluster_cleaner_lifecycle import (
@@ -135,11 +136,7 @@ class ServiceChecks(unittest.TestCase):
             box.env.write_text("")
             cleanup.enter_context(patch.object(live, "ROOT", box.app))
             cleanup.enter_context(patch.dict(os.environ, {"PYTHONPATH": str(ROOT)}))
-            window = dict(window_id="legacy-return-drill", plan_fingerprint="sha256:" + "c" * 64)
-            acquire_barrier(f.runtime_dir, **window, window_kind="rollback_drill", approval_reference="fixture-drill",
-                            actor="fixture-owner", reason="verify held legacy owner")
-            confirm_barrier_hold(f.runtime_dir, **window, maintenance_state=dict(
-                schema_version="business_data_maintenance_v1", phase="held", hold_readback=dict(quiet=True)))
+            hold_fixture_rollback_window(f.runtime_dir)
 
             def start(port):
                 return live.start_cleaner_contour(f.server, f.entrypoint, f.runtime_dir, port=port,
@@ -268,7 +265,7 @@ class ServiceChecks(unittest.TestCase):
         from packages.application.search_cluster_cleaner_admission import process_identity
         from packages.application import search_cluster_cleaner_web as web_module
 
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             f.start()
             with f.worker() as (worker, _, __):
                 worker.tick()

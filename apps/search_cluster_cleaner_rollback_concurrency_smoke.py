@@ -69,13 +69,48 @@ class RollbackConcurrencyTests(unittest.TestCase):
         self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
         self.assertEqual(len(f.fake.writes), 1)
 
+    def test_full_pause_precedes_delivery_and_any_transfer_of_ownership(self):
+        from apps.search_cluster_cleaner_write_fixture import hold_fixture_rollback_window
+        from packages.application.search_cluster_cleaner_audit_transport import audit_delivery_lock
+        from packages.application.warehouse_functional_lock import (
+            warehouse_functional_job_lock, warehouse_functional_write_lock,
+        )
+        from packages.application.business_data_procedure_admission import LOCK_FILENAME
+        import fcntl
+
+        with fixture() as f:
+            split(f)
+            runtime = f.store.registry.runtime_dir
+            files = (f.guard.path, f.store.manifest_path, runtime / "cleaner_storage_transition.json")
+            saved = [path.read_bytes() for path in files]
+
+            def waiting(reason):
+                with self.assertRaises(CleanerError) as raised:
+                    rollback(f.store, f.guard, evidence="guarded rollback")
+                self.assertEqual(raised.exception.code, reason)
+                self.assertIsNone(raised.exception.transition_id)
+                self.assertFalse(raised.exception.external_hold)
+                self.assertEqual([path.read_bytes() for path in files], saved)
+
+            with audit_delivery_lock(f.store):
+                waiting("rollback_maintenance_wait")
+            hold_fixture_rollback_window(runtime)
+            for lock in (warehouse_functional_job_lock, warehouse_functional_write_lock):
+                with self.subTest(lock=lock.__name__), lock(runtime):
+                    waiting("rollback_warehouse_busy")
+            with (runtime / LOCK_FILENAME).open("rb") as active:
+                fcntl.flock(active, fcntl.LOCK_SH)
+                waiting("rollback_warehouse_busy")
+            self.assertEqual(rollback(f.store, f.guard, evidence="quiet held pause")["state"], "rollback")
+            self.assertEqual(f.fake.writes, [])
+
     def test_sql_budget_interrupt_preserves_pending_rollback_receipt(self):
         from packages.application import search_cluster_cleaner_audit_stage as stage
         def interrupt(conn, **event):
             conn.set_progress_handler(lambda: 1, 1)
             conn.execute("SELECT 1")
 
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             with patch.object(stage, "publish", interrupt), self.assertRaises(CleanerError) as waiting:
                 rollback(f.store, f.guard, evidence="interrupt receiver publication")
@@ -89,7 +124,7 @@ class RollbackConcurrencyTests(unittest.TestCase):
                              waiting.exception.transition_id)
 
     def test_busy_delete_commit_yields_writer_and_preserves_rollback(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             registry = f.store.registry
             with registry.session("operational", mode="rw", operation="fixture_delete") as setup:
@@ -116,7 +151,7 @@ class RollbackConcurrencyTests(unittest.TestCase):
             self.assertEqual(receipt["transition_id"], waiting.exception.transition_id)
 
     def test_cached_zero_never_authorizes_busy_rollback(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             lock = f.store.registry.runtime_dir / "cleaner-audit-delivery.lock"
             script = """import fcntl,sys
@@ -152,7 +187,7 @@ with open(sys.argv[1], 'a+b') as lock:
 
     def test_completed_retry_does_not_touch_active_owner_or_delivery_lock(self):
         from packages.application.search_cluster_cleaner_audit_transport import audit_delivery_lock
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             self.assert_recovered_rollback(f)
             f.guard.activate(account=f.account, generation="g1", evidence="resume legacy")
@@ -169,7 +204,7 @@ with open(sys.argv[1], 'a+b') as lock:
         import shutil
         from apps import search_cluster_cleaner_storage_migration as cli
 
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             directory = f.store.registry.runtime_dir
             marker = directory / "cleaner_storage_transition.json"
@@ -217,7 +252,7 @@ with open(sys.argv[1], 'a+b') as lock:
         from packages.application.search_cluster_cleaner_audit_cpu import AuditCpuWait
         from packages.application import search_cluster_cleaner_audit_transport as transport
 
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             args = ["migration", "rollback", "--runtime-dir", str(f.store.registry.runtime_dir),
                     "--admission-dir", str(f.guard.directory), "--evidence", "cpu wait retry"]
@@ -242,7 +277,7 @@ with open(sys.argv[1], 'a+b') as lock:
         from packages.application.search_cluster_cleaner_migration import _inline_restore_bytes
         from packages.application.search_cluster_cleaner_storage_budget import storage_budget
 
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             f.fake.targets[11]["minus"].append("x" * 1500)
             self.accepted_restored_receiver(f)
             directory = f.store.registry.runtime_dir
@@ -271,7 +306,7 @@ with open(sys.argv[1], 'a+b') as lock:
     def test_no_progress_yields_same_transition_then_real_ticks_finish(self):
         from packages.application import search_cluster_cleaner_migration as migration
         from packages.application.search_cluster_cleaner_audit_transport import _deliver_audit
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             with patch.object(migration, "_deliver_audit", return_value=dict(pending=2, delivered=0)) as stalled:
                 with self.assertRaises(CleanerError) as waiting:
@@ -288,7 +323,7 @@ with open(sys.argv[1], 'a+b') as lock:
             self.assertEqual(json.loads(path.read_text())["transition_id"], original)
 
     def test_actual_delivery_resumes_without_storage_lock_inversion(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
             acquired, release = threading.Event(), threading.Event()
 
@@ -314,7 +349,7 @@ with open(sys.argv[1], 'a+b') as lock:
             self.assert_recovered_rollback(f)
 
     def test_restore_between_drain_and_copy_cannot_transfer_owner(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             self.accepted_restored_receiver(f)
 
             def restore(stage, transition):

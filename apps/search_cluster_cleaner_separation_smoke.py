@@ -221,7 +221,7 @@ class SeparationTests(unittest.TestCase):
                 self.assertEqual(len(f.fake.writes), expected)
 
     def test_pending_and_lost_response_rollback_preserves_ids_and_effect(self):
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             f.fake.mode = "timeout"
             run = f.start()
@@ -349,7 +349,7 @@ class SeparationTests(unittest.TestCase):
         import threading
         from packages.application import search_cluster_cleaner_migration as migration
 
-        with fixture() as f:
+        with fixture(rollback_window=True) as f:
             split(f)
             accepted = []
             errors = []
