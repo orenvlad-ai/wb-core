@@ -514,7 +514,8 @@ def promo_composite_reason_scope_checks(runtime):
     cost_basis = {day: {11: {'quantity': 5, 'capital': 100, 'source_digest': 'sha256:source',
         'presentation_digest': 'sha256:blob', 'presentation_version': 'sha256:version'}}}
     def project(presentation):
-        sku = [row('SKU', key, 11, {day: value}, {day: dict(presentation)}) for key, value in values.items()]
+        sku = [row('SKU', key, 11, {day: value}, {day: dict(presentation, promo_candidate_count=2) if key == 'promo_entry_price_best'
+                                        else dict(presentation)}) for key, value in values.items()]
         result = include_group_rows(totals+sku, groups=groups, config=config, metrics=metrics,
             formulas={f.formula_id:f for f in state.formulas_v2}, dates=[day], runtime=runtime,
             today=day, parameters3=lambda d:params, parameters4=lambda d:params, cost_basis=cost_basis)

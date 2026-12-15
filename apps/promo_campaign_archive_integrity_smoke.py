@@ -207,6 +207,11 @@ def _assert_expected_non_materializable_is_not_fatal(runtime_dir: Path) -> None:
     item = result.items[0]
     if item.promo_count_by_price != 3.0 or item.promo_participation != 1.0 or item.promo_entry_price_best != 999.0:
         raise AssertionError(f"expected values from three usable campaigns only, got {item}")
+    from packages.application import promo_observations as promo
+    accepted = promo.index_report(result)
+    for metric, expected_value in ((promo.AVERAGE, 999), ("total_" + promo.COUNT, 3), ("total_" + promo.MATCH, 1)):
+        value, proof = promo.aggregate(metric, [123456], accepted)
+        assert value == expected_value and not proof["missing_nm_ids"], (metric, proof)
     diagnostics = result.diagnostics
     summary = diagnostics.get("artifact_validation_summary") or {}
     if int(summary.get("fatal_missing_artifact_count") or 0) != 0:
@@ -455,6 +460,8 @@ def _assert_announcement_is_date_scoped(runtime_dir: Path) -> None:
     _write_identity_summary(runtime_dir, "2026-04-27__100000", [3001], blocked_before=0)
     absent = replay("2026-04-27")
     assert absent.kind == "success", absent
+    from packages.application import promo_observations as promo
+    assert promo.index_report(absent)[123456][promo.PRICE] == 999
     assert absent.diagnostics["counters"]["announcement_placeholders_excluded_by_discovery"] == 1
     _write_identity_summary(runtime_dir, "2026-04-27__103000", [None], blocked_before=1)
     assert replay("2026-04-27").kind == "incomplete", "later unknown without period cannot inherit earlier absence"

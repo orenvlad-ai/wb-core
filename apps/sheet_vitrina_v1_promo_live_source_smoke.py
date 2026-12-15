@@ -226,14 +226,14 @@ def _assert_cross_year_parse_rule() -> None:
 
 def _assert_promo_source_runtime_mapping(bundle: dict[str, Any], requested_nm_ids: list[int]) -> None:
     yesterday_items = [
-        PromoLiveSourceItem(snapshot_date=AS_OF_DATE, nm_id=requested_nm_ids[0], promo_count_by_price=1.0, promo_entry_price_best=500.0, promo_participation=1.0),
-        PromoLiveSourceItem(snapshot_date=AS_OF_DATE, nm_id=requested_nm_ids[1], promo_count_by_price=0.0, promo_entry_price_best=450.0, promo_participation=0.0),
-        PromoLiveSourceItem(snapshot_date=AS_OF_DATE, nm_id=requested_nm_ids[2], promo_count_by_price=0.0, promo_entry_price_best=0.0, promo_participation=0.0),
+        PromoLiveSourceItem(snapshot_date=AS_OF_DATE, nm_id=requested_nm_ids[0], promo_count_by_price=1.0, promo_entry_price_best=500.0, promo_participation=1.0, promo_candidate_count=1.0),
+        PromoLiveSourceItem(snapshot_date=AS_OF_DATE, nm_id=requested_nm_ids[1], promo_count_by_price=0.0, promo_entry_price_best=450.0, promo_participation=0.0, promo_candidate_count=1.0),
+        PromoLiveSourceItem(snapshot_date=AS_OF_DATE, nm_id=requested_nm_ids[2], promo_count_by_price=0.0, promo_entry_price_best=0.0, promo_participation=0.0, promo_candidate_count=0.0),
     ]
     today_items = [
-        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[0], promo_count_by_price=2.0, promo_entry_price_best=600.0, promo_participation=1.0),
-        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[1], promo_count_by_price=1.0, promo_entry_price_best=550.0, promo_participation=1.0),
-        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[2], promo_count_by_price=0.0, promo_entry_price_best=0.0, promo_participation=0.0),
+        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[0], promo_count_by_price=2.0, promo_entry_price_best=600.0, promo_participation=1.0, promo_candidate_count=2.0),
+        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[1], promo_count_by_price=1.0, promo_entry_price_best=550.0, promo_participation=1.0, promo_candidate_count=1.0),
+        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[2], promo_count_by_price=0.0, promo_entry_price_best=0.0, promo_participation=0.0, promo_candidate_count=0.0),
     ]
     with TemporaryDirectory(prefix="sheet-vitrina-promo-source-map-") as tmp:
         runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(tmp) / "runtime")
@@ -314,9 +314,9 @@ def _assert_accepted_current_preserved_after_invalid_attempt(
     requested_nm_ids: list[int],
 ) -> str:
     valid_items = [
-        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[0], promo_count_by_price=2.0, promo_entry_price_best=600.0, promo_participation=1.0),
-        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[1], promo_count_by_price=1.0, promo_entry_price_best=550.0, promo_participation=1.0),
-        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[2], promo_count_by_price=0.0, promo_entry_price_best=0.0, promo_participation=0.0),
+        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[0], promo_count_by_price=2.0, promo_entry_price_best=600.0, promo_participation=1.0, promo_candidate_count=2.0),
+        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[1], promo_count_by_price=1.0, promo_entry_price_best=550.0, promo_participation=1.0, promo_candidate_count=1.0),
+        PromoLiveSourceItem(snapshot_date=CURRENT_DATE, nm_id=requested_nm_ids[2], promo_count_by_price=0.0, promo_entry_price_best=0.0, promo_participation=0.0, promo_candidate_count=0.0),
     ]
     with TemporaryDirectory(prefix="sheet-vitrina-promo-source-preserve-") as tmp:
         runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(tmp) / "runtime")
@@ -929,9 +929,9 @@ def _assert_web_vitrina_period_payload_for_promo_dates(
                 f"got {truthful_zero_entry_values}"
             )
         missing_price_values = missing_price_row["values_by_date"]
-        if missing_price_values["2026-04-24"] != 0.0:
+        if missing_price_values["2026-04-24"] != "":
             raise AssertionError(
-                f"missing price truth must not fake-positive participation, got {missing_price_values}"
+                f"missing seller price must leave eligibility unknown, got {missing_price_values}"
             )
         missing_price_entry_values = missing_price_entry_row["values_by_date"]
         if missing_price_entry_values["2026-04-24"] != 1300.0:
@@ -1287,6 +1287,11 @@ class _SyntheticPromoSourceBlock:
     def execute(self, request: PromoLiveSourceRequest) -> PromoLiveSourceEnvelope:
         items = self.snapshot_items_by_date.get(request.snapshot_date, self.snapshot_items)
         if self.mode == "success":
+            # The fixture declares complete coverage. Represent the remaining
+            # requested products explicitly, as the WB archive adapter does.
+            observed = {item.nm_id for item in items}
+            items = [*items, *(PromoLiveSourceItem(request.snapshot_date, nm, 0, 0, 0, 0)
+                                for nm in request.nm_ids if nm not in observed)]
             return PromoLiveSourceEnvelope(
                 result=PromoLiveSourceSuccess(
                     kind="success",

@@ -370,13 +370,18 @@ def save(runtime, user, key, schema_version, payload, updated_at, expected_revis
             raise ValueError("business_settings_identity_invalid")
         with db:
             db.execute("BEGIN IMMEDIATE")
-            current = _metric(db, user)
-            if expected_revision is not None and int(expected_revision) != current["revision"]:
-                return dict(status="conflict", expected_revision=int(expected_revision), current=current)
-            saved = dict(current, status="ok", revision=current["revision"] + 1, schema_version=schema_version,
-                         updated_at=updated_at, config=dict(payload))
-            put_view(db, saved, 0, "")
-            return saved
+            return save_metric_view(db, user, schema_version, payload, updated_at, expected_revision)
+
+
+def save_metric_view(db, user, schema_version, payload, updated_at, expected_revision):
+    """Caller holds the personal module write transaction (also used for directory batches)."""
+    current = _metric(db, user)
+    if expected_revision is not None and int(expected_revision) != current["revision"]:
+        return dict(status="conflict", expected_revision=int(expected_revision), current=current)
+    saved = dict(current, status="ok", revision=current["revision"] + 1, schema_version=schema_version,
+                 updated_at=updated_at, config=dict(payload))
+    put_view(db, saved, 0, "")
+    return saved
 
 
 def list_records(runtime, key):

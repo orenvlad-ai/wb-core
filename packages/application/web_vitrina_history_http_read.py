@@ -18,6 +18,9 @@ def _history_metric_label(row):
     cell = row.get("values", {}).get("metric_label", [])
     metric = row.get("values", {}).get("metric_key", [])
     key = metric[0] if metric else ""
+    if key in {"promo_participation", "total_promo_participation"}:
+        from packages.application.promo_observations import MATCH_LABEL
+        return [MATCH_LABEL, MATCH_LABEL, *cell[2:]]
     if key not in {"inventory_fbs_total_qty_v1", "total_inventory_fbs_total_qty_v1"}:
         return cell
     label = (cell[1] or cell[0]) if len(cell) >= 2 else cell[0] if cell else ""
@@ -128,18 +131,7 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         if formatter_id not in formatters and formatter_id in _FORMATTER_LIBRARY:
             formatters[formatter_id] = asdict(_FORMATTER_LIBRARY[formatter_id])
     presentation["formatters"] = list(formatters.values())
-    # Full structural metric metadata keeps normal TOTAL/SKU logical IDs stable
-    # before any lazy SKU cells are requested.
-    metric_rows = []
-    for row in catalog["rows"].values():
-        values = {}
-        for key in ("metric_key", "metric_label", "section"):
-            cell = _history_metric_label(row) if key == "metric_label" else row.get("values", {}).get(key, [])
-            values[key] = {"value": cell[0] if cell else None,
-                           "display_text": cell[1] if len(cell) > 1 else ""}
-        metric_rows.append({"row_kind": "total" if row["row_kind"] == "group" else row["row_kind"], "section_id": row.get("section_id", ""),
-                            "values": values})
-    metric_options = _build_metric_options(_count_metric_rows(metric_rows), sections=[])
+    metric_options = history_metric_options(catalog)
     payload = {
         "composition_name": "web_vitrina_page_composition", "response_schema_version": 2,
         "history_snapshot": marker,
@@ -165,3 +157,22 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
     if len(_json(payload)) > store.max_reply_bytes:
         raise HistoryUnavailable("history_reply_limit")
     return payload
+
+
+def history_metric_options(catalog, *, split_scopes=False):
+    # Full structural metric metadata keeps normal TOTAL/SKU logical IDs stable
+    # before any lazy SKU cells are requested.
+    metric_rows = []
+    for row in catalog["rows"].values():
+        values = {}
+        for key in ("metric_key", "metric_label", "section"):
+            cell = _history_metric_label(row) if key == "metric_label" else row.get("values", {}).get(key, [])
+            values[key] = {"value": cell[0] if cell else None,
+                           "display_text": cell[1] if len(cell) > 1 else ""}
+        metric_rows.append({"row_kind": "total" if row["row_kind"] == "group" else row["row_kind"], "section_id": row.get("section_id", ""),
+                            "values": values})
+    if split_scopes:
+        return [option for scope in ("total", "sku")
+                for option in _build_metric_options(
+                    _count_metric_rows([r for r in metric_rows if r["row_kind"] == scope]), sections=[])[1:]]
+    return _build_metric_options(_count_metric_rows(metric_rows), sections=[])
