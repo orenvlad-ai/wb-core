@@ -14,6 +14,8 @@ if str(ROOT) not in sys.path:
 
 import apps.registry_upload_http_entrypoint_hosted_runtime as hosted_runtime  # noqa: E402
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
+    DEFAULT_MANAGEMENT_TAX_PATH,
+    DEFAULT_POLICY_OPERATIONS_PATH,
     DEFAULT_PROXY_V4_PARAMETERS_PATH,
     DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH,
     WEB_AUTH_SECTION_SETTINGS,
@@ -176,6 +178,20 @@ def main() -> None:
         manifest,
         proxy_pass_url="http://127.0.0.1:8765",
     )
+    tax_receipts = DEFAULT_POLICY_OPERATIONS_PATH + "management_tax/"
+    for path, match, methods in (
+        (DEFAULT_MANAGEMENT_TAX_PATH, "exact", {"GET", "POST"}),
+        (tax_receipts, "prefix", {"GET"}),
+    ):
+        request = path if match == "exact" else path + "oppolicy_" + "a" * 32
+        route = route_for(request)
+        if not route or route["path"] != path or route["match"] != match or set(route["methods"]) != methods:
+            raise AssertionError(f"Missing or incorrect management tax route for {request}")
+        if _required_section_for_path(request) != WEB_AUTH_SECTION_SETTINGS:
+            raise AssertionError(f"Management tax requires settings access for {request}")
+        location = ("location = " if match == "exact" else "location ^~ ") + path + " {"
+        if rendered.count(location) != 1:
+            raise AssertionError(f"Management tax location missing or duplicated for {path}")
     # Monitoring must reach the authenticated application through the public
     # listener. Exact routes must not expose arbitrary monitor descendants.
     for path, method in (
