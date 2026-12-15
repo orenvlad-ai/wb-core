@@ -20,7 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from packages.business_time import business_date_from_timestamp
 
-from packages.application import personal_ui_store, sku_catalog
+from packages.application import onec_archive, personal_ui_store, sku_catalog
 from packages.application.change_registry import ensure_change_registry_schema
 from packages.application.ready_publication import record_source, ExpectedReady, replace_ready
 from packages.application.cost_price_upload import CostPriceUploadBlock, parse_cost_price_upload_payload
@@ -2855,6 +2855,7 @@ class RegistryUploadDbBackedRuntime:
         captured_at: str,
         payload: Any,
     ) -> None:
+        onec_archive.require_writable_source(source_key)
         _validate_timestamp(captured_at, field_name="captured_at")
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
@@ -2894,6 +2895,7 @@ class RegistryUploadDbBackedRuntime:
     ) -> dict[str, int]:
         """Atomically replace one bounded source/date window."""
 
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         _validate_timestamp(captured_at, field_name="captured_at")
@@ -3023,6 +3025,7 @@ class RegistryUploadDbBackedRuntime:
         date_from: str,
         date_to: str,
     ) -> int:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         if date_to < date_from:
@@ -3051,6 +3054,7 @@ class RegistryUploadDbBackedRuntime:
         captured_at: str,
         payload: Any,
     ) -> None:
+        onec_archive.require_writable_source(source_key)
         _validate_timestamp(captured_at, field_name="captured_at")
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
@@ -3149,6 +3153,7 @@ class RegistryUploadDbBackedRuntime:
         date_to: str,
         snapshot_roles: list[str] | None = None,
     ) -> int:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         if date_to < date_from:
@@ -3189,6 +3194,7 @@ class RegistryUploadDbBackedRuntime:
         last_success_at: str | None,
         accepted_at: str | None,
     ) -> None:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(target_date, field_name="target_date")
         _validate_optional_timestamp(next_retry_at, field_name="next_retry_at")
         _validate_optional_timestamp(last_attempt_at, field_name="last_attempt_at")
@@ -3341,6 +3347,7 @@ class RegistryUploadDbBackedRuntime:
         date_from: str,
         date_to: str,
     ) -> int:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         if date_to < date_from:
@@ -14376,6 +14383,7 @@ def _ensure_schema_uncached(
     ensure_warehouse_business_projection_schema(conn)
     from packages.application.ready_publication import ensure_publication_schema
     ensure_publication_schema(conn)
+    onec_archive.ensure_archive(conn)
 
 
 def _ensure_column(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from packages.application.onec_archive import original_export_plan
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
 from packages.application.sheet_vitrina_v1_onec_stocks import onec_stage_metric_key
 from packages.contracts.factory_order_supply import (
@@ -29,12 +30,10 @@ class OnecStockFfResolveResult:
 def build_onec_stock_ff_state(
     *,
     runtime: RegistryUploadDbBackedRuntime,
-    active_skus: list[tuple[int, str]],
     sample_size: int = 5,
 ) -> FactoryOrderStockFfOnecState:
     return resolve_onec_stock_ff_rows(
         runtime=runtime,
-        active_skus=active_skus,
         sample_size=sample_size,
     ).state
 
@@ -42,27 +41,25 @@ def build_onec_stock_ff_state(
 def resolve_onec_stock_ff_rows(
     *,
     runtime: RegistryUploadDbBackedRuntime,
-    active_skus: list[tuple[int, str]],
     sample_size: int = 5,
 ) -> OnecStockFfResolveResult:
-    if not active_skus:
-        return OnecStockFfResolveResult(
-            rows=[],
-            state=_state(
-                status="error",
-                errors=("current registry config_v2 does not contain enabled rows for 1C FF_STOCK check",),
-            ),
-        )
-
     try:
-        plan = runtime.load_sheet_vitrina_ready_snapshot()
+        plan, active_skus = original_export_plan(runtime)
     except Exception as exc:
         return OnecStockFfResolveResult(
             rows=[],
             state=_state(
                 status="missing",
-                active_sku_count=len(active_skus),
                 errors=(f"sheet_vitrina_v1 ready snapshot with 1C metrics is missing: {exc}",),
+            ),
+        )
+
+    if not active_skus:
+        return OnecStockFfResolveResult(
+            rows=[],
+            state=_state(
+                status="error",
+                errors=("В архиве 1С нет состава товаров для проверки ФФ.",),
             ),
         )
 

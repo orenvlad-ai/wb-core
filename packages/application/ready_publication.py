@@ -85,6 +85,8 @@ def replace_ready(conn, *, expected: ExpectedReady, plan_json: str,
     if not conn.in_transaction:
         raise ValueError("ready_publication_requires_owner_transaction")
     check_expected(conn, expected)
+    from packages.application.onec_archive import protect_first_write
+    protect_first_write(conn)
     values = {"plan_json": plan_json, "activated_at": activated_at, "snapshot_id": snapshot_id,
               "plan_version": plan_version, "refreshed_at": refreshed_at}
     if expected.exists:
@@ -110,6 +112,8 @@ def delete_ready(conn, *, expected: ExpectedReady):
     if not conn.in_transaction or not expected.exists:
         raise ValueError("ready_delete_requires_owner_transaction_and_after_image")
     check_expected(conn, expected)
+    from packages.application.onec_archive import protect_first_write
+    protect_first_write(conn)
     result = conn.execute(f"DELETE FROM {TABLE} WHERE bundle_version=? AND as_of_date=? AND plan_json=?",
                          (expected.bundle_version, expected.as_of_date, expected.plan_json))
     if result.rowcount != 1:

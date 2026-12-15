@@ -43,7 +43,6 @@ HISTORICAL_RECOVERY_SOURCE_KEYS = {
     "web_source_snapshot",
     "sf_period",
     "stocks",
-    "onec_stocks",
     "ads_compact",
     "fin_report_daily",
     "cost_price",

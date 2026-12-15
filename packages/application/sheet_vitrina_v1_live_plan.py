@@ -21,7 +21,6 @@ from packages.adapters.ads_bids_block import HttpBackedAdsBidsSource
 from packages.adapters.ads_compact_block import HttpBackedAdsCompactSource
 from packages.adapters.fin_report_daily_block import HttpBackedFinReportDailySource
 from packages.adapters.wb_finance_api import FinanceApiError, FinanceRateLimited
-from packages.adapters.onec_stocks_block import HttpBackedOnecStocksSource
 from packages.adapters.card_rating import HttpBackedCardRatingSource
 from packages.application.card_rating import CardRatingBlock, normalize_rating_star_groups, fold_rating_star_groups, rating_from_stars
 from packages.contracts.card_rating import CardRatingRequest
@@ -55,7 +54,6 @@ from packages.application.inventory_cost_blend import (
     build_inventory_cost_blend_lookup,
     inventory_cost_evidence_reason,
 )
-from packages.application.onec_stocks_block import OnecStocksBlock
 from packages.application.own_product_capital import OwnProductCapitalBlock
 from packages.application.promo_live_source import PromoLiveSourceBlock
 from packages.application.prices_snapshot_block import PricesSnapshotBlock
@@ -89,25 +87,21 @@ from packages.application.wb_buyer_authenticated_observations import (
     load_source_requested_nm_ids as load_authenticated_buyer_source_scope,
 )
 from packages.application.sheet_vitrina_v1_onec_stocks import (
-    DEFAULT_ONEC_STAGE_MAPPING,
     ONEC_INVENTORY_CAPITAL_RETURN_PCT_METRIC_KEY,
     ONEC_INVENTORY_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_PROFIT_2_RUB_METRIC_KEY,
     ONEC_STOCKS_SOURCE_KEY,
+    ONEC_STOCKS_SOURCE_GROUP_ID,
+    ONEC_STOCKS_ARCHIVED_METRIC_KEYS,
     ONEC_STOCKS_SKU_TOTAL_COST_RUB_METRIC_KEY,
     ONEC_STOCKS_TOTAL_COST_RUB_METRIC_KEY,
     ONEC_STOCKS_WB_UNIT_COST_RUB_METRIC_KEY,
     ONEC_TOTAL_PROXY_PROFIT_2_RUB_METRIC_KEY,
-    build_onec_stocks_lookup,
-    extend_metrics_with_onec_stock_metrics,
     is_onec_stock_sku_metric_key,
-    normalize_onec_stage_code,
     onec_weighted_unit_cost_components,
     resolve_onec_stock_metric_value,
-    resolve_onec_stocks_account_id,
-    summarize_onec_stage_bucket_coverage,
 )
 from packages.application.sheet_vitrina_v1_incident_stocks import (
     INCIDENT_STOCK_FIELDS,
@@ -214,7 +208,6 @@ from packages.contracts.cost_price_upload import CostPriceCurrentState, CostPric
 from packages.contracts.ads_bids_block import AdsBidsRequest
 from packages.contracts.ads_compact_block import AdsCompactRequest
 from packages.contracts.fin_report_daily_block import FinReportDailyRequest
-from packages.contracts.onec_stocks_block import OnecStocksRequest
 from packages.contracts.promo_live_source import PromoLiveSourceRequest
 from packages.contracts.promo_live_source import (
     PromoLiveSourceEnvelope,
@@ -266,13 +259,12 @@ HISTORICAL_CLOSED_DAY_SOURCE_KEYS = STRICT_CLOSED_DAY_SOURCE_KEYS | {
     "stocks",
     "ads_compact",
     "fin_report_daily",
-    ONEC_STOCKS_SOURCE_KEY,
     OWN_PRODUCT_CAPITAL_SOURCE_KEY,
 }
 CURRENT_SNAPSHOT_ONLY_SOURCE_KEYS = {"card_rating", "prices_snapshot", "ads_bids", "promo_by_price"}
 CURRENT_SNAPSHOT_ONLY_ROLLOVER_SOURCE_KEYS = {"card_rating", "prices_snapshot", "ads_bids", "spp"}
 ACCEPTED_CURRENT_SOURCE_KEYS = HISTORICAL_CLOSED_DAY_SOURCE_KEYS | CURRENT_SNAPSHOT_ONLY_SOURCE_KEYS
-EXACT_DATE_RUNTIME_CACHE_SOURCE_KEYS = {"sales_funnel_history", "stocks", "promo_by_price", ONEC_STOCKS_SOURCE_KEY}
+EXACT_DATE_RUNTIME_CACHE_SOURCE_KEYS = {"sales_funnel_history", "stocks", "promo_by_price"}
 TEMPORAL_ROLE_PROVISIONAL_CURRENT = "provisional_current_snapshot"
 TEMPORAL_ROLE_CLOSED_DAY_CANDIDATE = "closed_day_candidate_snapshot"
 TEMPORAL_ROLE_ACCEPTED_CLOSED = "accepted_closed_day_snapshot"
@@ -304,7 +296,6 @@ SOURCE_CLASSIFICATION_GROUPS = {
     "spp": "C_seller_portal_current_snapshot_with_accepted_current_rollover",
     AUTHENTICATED_BUYER_SOURCE_KEY: "G_wb_buyer_authenticated_persisted_daily_observation",
     "stocks": "B_wb_api_date_period_capable",
-    ONEC_STOCKS_SOURCE_KEY: "E_onec_product_capital_date_capable",
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: "F_webcore_product_capital_persisted_events",
     "ads_compact": "B_wb_api_date_period_capable",
     "fin_report_daily": "B_wb_api_date_period_capable",
@@ -391,12 +382,6 @@ SOURCE_DIAGNOSTIC_SPECS = {
             "GET /api/v2/nm-report/downloads/file/{downloadId} "
             "[reportType=STOCK_HISTORY_DAILY_CSV]"
         ),
-    },
-    ONEC_STOCKS_SOURCE_KEY: {
-        "module": "packages.application.onec_stocks_block",
-        "block": "OnecStocksBlock",
-        "adapter": "HttpBackedOnecStocksSource",
-        "endpoint": "GET /hs/soykasoft/stocks_wb?account_id=<account_id>&date=<YYYY-MM-DD>&nmId=<nmId>",
     },
     "ads_compact": {
         "module": "packages.application.ads_compact_block",
@@ -1100,7 +1085,6 @@ class SheetVitrinaV1LivePlanBlock:
         spp_block: SppBlock | None = None,
         ads_bids_block: AdsBidsBlock | None = None,
         stocks_block: StocksBlock | None = None,
-        onec_stocks_block: OnecStocksBlock | None = None,
         ads_compact_block: AdsCompactBlock | None = None,
         fin_report_daily_block: FinReportDailyBlock | None = None,
         promo_live_source_block: PromoLiveSourceProtocol | None = None,
@@ -1129,10 +1113,6 @@ class SheetVitrinaV1LivePlanBlock:
                     _persisted_stocks_warehouse_region_map(runtime)
                 )
             )
-        )
-        self.onec_stocks_block = onec_stocks_block or OnecStocksBlock(
-            HttpBackedOnecStocksSource(),
-            stage_mapping=DEFAULT_ONEC_STAGE_MAPPING,
         )
         self.ads_compact_block = ads_compact_block or AdsCompactBlock(HttpBackedAdsCompactSource(
             complete_catalog=True, partial_from_date="2026-09-11"))
@@ -1213,6 +1193,9 @@ class SheetVitrinaV1LivePlanBlock:
             if not selected_source_keys:
                 raise ValueError("WB Card больше не используется. Обновите список источников.")
         selected_metric_keys = {str(item).strip() for item in (metric_keys or []) if str(item).strip()}
+        if (selected_source_keys.intersection({ONEC_STOCKS_SOURCE_KEY, ONEC_STOCKS_SOURCE_GROUP_ID})
+                or selected_metric_keys.intersection(ONEC_STOCKS_ARCHIVED_METRIC_KEYS)):
+            raise ValueError("Сбор 1С отключён. Исторические данные доступны только для чтения.")
         if _include_archived_metrics_for_audit and (
             not selected_source_keys
             or not selected_source_keys.issubset(ARCHIVED_ONLY_SOURCE_KEYS)
@@ -1396,9 +1379,7 @@ class SheetVitrinaV1LivePlanBlock:
                         extend_metrics_with_own_product_capital_metrics(
                             extend_metrics_with_proxy_v4(
                                 extend_metrics_with_our_wb_cost_metrics(
-                                    extend_metrics_with_onec_stock_metrics(
-                                        current_state.metrics_v2
-                                    )
+                                    current_state.metrics_v2
                                 )
                             )
                         )
@@ -1910,17 +1891,6 @@ class SheetVitrinaV1LivePlanBlock:
                 ),
                 ("stocks", None),  # Bound below after the current catalog read.
                 (
-                    ONEC_STOCKS_SOURCE_KEY,
-                    lambda slot=slot: self.onec_stocks_block.execute(
-                        OnecStocksRequest(
-                            snapshot_type=ONEC_STOCKS_SOURCE_KEY,
-                            account_id=resolve_onec_stocks_account_id(),
-                            nm_ids=requested_nm_ids,
-                            date=slot.column_date,
-                        )
-                    ).result,
-                ),
-                (
                     "ads_compact",
                     lambda slot=slot: self.ads_compact_block.execute(
                         AdsCompactRequest(
@@ -2153,11 +2123,6 @@ class SheetVitrinaV1LivePlanBlock:
                         current_lookups.incident_projection_quality = dict(
                             projection.get("quality") or {}
                         )
-                elif source_key == ONEC_STOCKS_SOURCE_KEY:
-                    current_lookups.onec_stocks_lookup = build_onec_stocks_lookup(
-                        payload,
-                        expected_nm_ids=requested_nm_ids,
-                    )
                 elif source_key == "ads_compact":
                     current_lookups.ads_compact_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "fin_report_daily":
@@ -2830,17 +2795,6 @@ class SheetVitrinaV1LivePlanBlock:
                     captured_at=now_iso,
                     payload=payload,
                 )
-            if source_key == ONEC_STOCKS_SOURCE_KEY:
-                payload, status = self._preserve_onec_missing_stage_buckets(
-                    status=status,
-                    payload=payload,
-                    temporal_slot=temporal_slot,
-                    temporal_policy=temporal_policy,
-                    column_date=column_date,
-                    requested_nm_ids=requested_nm_ids,
-                    accepted_snapshot=accepted_snapshot,
-                    accepted_role=accepted_role,
-                )
 
         candidate_valid = not sync_error and not (source_key in STRICT_CLOSED_DAY_SOURCE_KEYS and current_web_source_sync_note and source_state is None) and _is_valid_temporal_candidate(
             source_key=source_key,
@@ -3154,73 +3108,6 @@ class SheetVitrinaV1LivePlanBlock:
         if admitted_payload is None:
             return None
         return cached_status, admitted_payload, cached_at
-
-    def _preserve_onec_missing_stage_buckets(
-        self,
-        *,
-        status: LiveSourceStatus,
-        payload: Any | None,
-        temporal_slot: str,
-        temporal_policy: str,
-        column_date: str,
-        requested_nm_ids: list[int],
-        accepted_snapshot: tuple[LiveSourceStatus, Any, str | None] | None,
-        accepted_role: str,
-    ) -> tuple[Any | None, LiveSourceStatus]:
-        if status.source_key != ONEC_STOCKS_SOURCE_KEY or payload is None:
-            return payload, status
-        missing_buckets = _missing_onec_stage_buckets_from_status(status)
-        if not missing_buckets:
-            return payload, status
-
-        fallback_candidates: list[tuple[str, LiveSourceStatus, Any, str | None]] = []
-        if accepted_snapshot is not None:
-            fallback_status, fallback_payload, fallback_at = accepted_snapshot
-            fallback_candidates.append((accepted_role, fallback_status, fallback_payload, fallback_at))
-        if temporal_slot == TEMPORAL_SLOT_YESTERDAY_CLOSED:
-            accepted_current = self._load_slot_snapshot_status(
-                source_key=ONEC_STOCKS_SOURCE_KEY,
-                temporal_slot=temporal_slot,
-                temporal_policy=temporal_policy,
-                column_date=column_date,
-                requested_nm_ids=requested_nm_ids,
-                snapshot_role=TEMPORAL_ROLE_ACCEPTED_CURRENT,
-            )
-            if accepted_current is not None:
-                fallback_status, fallback_payload, fallback_at = accepted_current
-                fallback_candidates.append(
-                    (TEMPORAL_ROLE_ACCEPTED_CURRENT, fallback_status, fallback_payload, fallback_at)
-                )
-
-        for fallback_role, _fallback_status, fallback_payload, fallback_at in fallback_candidates:
-            merged_payload, preserved_buckets = _merge_onec_missing_stage_buckets_from_payload(
-                payload=payload,
-                fallback_payload=fallback_payload,
-                missing_stage_buckets=missing_buckets,
-            )
-            if merged_payload is None or not preserved_buckets:
-                continue
-            diagnostics = dict(status.diagnostics or {})
-            diagnostics["onec_stage_bucket_fallback"] = {
-                "role": fallback_role,
-                "captured_at": fallback_at or "",
-                "stage_buckets": preserved_buckets,
-                "source": "server_side_accepted_snapshot",
-            }
-            note = _format_note(
-                {
-                    "accepted_fallback_stage_buckets": ",".join(preserved_buckets),
-                    "accepted_fallback_role": fallback_role,
-                    "accepted_fallback_captured_at": fallback_at or "",
-                    "missing_stage_bucket_rows": "filled_from_server_side_accepted_snapshot",
-                }
-            )
-            return merged_payload, replace(
-                status,
-                note=_append_invalid_payload_note(status.note, note),
-                diagnostics=diagnostics,
-            )
-        return payload, status
 
     def _capture_cached_temporal_source(
         self,
@@ -5087,10 +4974,7 @@ def _capture_live_source(
             note=str(getattr(payload, "detail", "") or ""),
             diagnostics=payload_diagnostics,
         )
-        return (
-            _with_onec_stage_bucket_coverage_status(status, payload),
-            payload,
-        )
+        return status, payload
 
     items = list(getattr(payload, "items", []) or [])
     covered_nm_ids = {getattr(item, "nm_id", None) for item in items if isinstance(getattr(item, "nm_id", None), int)}
@@ -5131,180 +5015,7 @@ def _capture_live_source(
                 + "stock_catalog_coverage_incomplete"
                 + f"; duplicate_nm_ids={duplicate_nm_ids}; invalid_item_identity={invalid_items}",
             )
-    return (
-        _with_onec_stage_bucket_coverage_status(status, payload),
-        payload,
-    )
-
-
-def _with_onec_stage_bucket_coverage_status(
-    status: LiveSourceStatus,
-    payload: Any | None,
-) -> LiveSourceStatus:
-    if status.source_key != ONEC_STOCKS_SOURCE_KEY or status.kind not in {"success", "incomplete"}:
-        return status
-    coverage = summarize_onec_stage_bucket_coverage(payload)
-    if not coverage or int(coverage.get("item_count") or 0) <= 0:
-        return status
-
-    diagnostics = dict(status.diagnostics or {})
-    diagnostics["onec_stage_bucket_coverage"] = coverage
-    missing_stage_buckets = [
-        str(item)
-        for item in (coverage.get("missing_stage_buckets") or [])
-        if str(item).strip()
-    ]
-    if not missing_stage_buckets:
-        return replace(status, diagnostics=diagnostics)
-
-    covered_stage_buckets = [
-        str(item)
-        for item in (coverage.get("covered_stage_buckets") or [])
-        if str(item).strip()
-    ]
-    if _onec_missing_stage_buckets_are_zero_stock(status, coverage):
-        diagnostics["onec_zero_stock_stage_buckets"] = {
-            "stage_buckets": missing_stage_buckets,
-            "reason": "empty_bucket_after_active_sku_filter",
-            "materialization": "zero_stock_rows",
-        }
-        coverage_note = _format_note(
-            {
-                "zero_stock_stage_buckets": ",".join(missing_stage_buckets),
-                "covered_stage_buckets": ",".join(covered_stage_buckets),
-                "missing_stage_bucket_rows": "materialized_as_zero_stock",
-                "zero_stock_reason": "empty_bucket_after_active_sku_filter",
-            }
-        )
-        return replace(
-            status,
-            kind="success",
-            note=_append_invalid_payload_note(status.note, coverage_note),
-            diagnostics=diagnostics,
-        )
-    coverage_note = _format_note(
-        {
-            "missing_stage_buckets": ",".join(missing_stage_buckets),
-            "covered_stage_buckets": ",".join(covered_stage_buckets),
-            "missing_stage_bucket_rows": "left_blank_without_fake_zeros",
-        }
-    )
-    return replace(
-        status,
-        kind="incomplete",
-        note=_append_invalid_payload_note(status.note, coverage_note),
-        diagnostics=diagnostics,
-    )
-
-
-def _onec_missing_stage_buckets_are_zero_stock(
-    status: LiveSourceStatus,
-    coverage: Mapping[str, Any],
-) -> bool:
-    if status.kind != "success":
-        return False
-    if int(status.requested_count or 0) <= 0:
-        return False
-    if int(status.covered_count or 0) < int(status.requested_count or 0):
-        return False
-    if status.missing_nm_ids:
-        return False
-    if coverage.get("unmapped_stage_names"):
-        return False
-    return True
-
-
-def _missing_onec_stage_buckets_from_status(status: LiveSourceStatus) -> list[str]:
-    if _note_csv_values(status.note, "zero_stock_stage_buckets"):
-        return []
-    diagnostics = status.diagnostics if isinstance(status.diagnostics, Mapping) else {}
-    zero_stock = diagnostics.get("onec_zero_stock_stage_buckets") if isinstance(diagnostics, Mapping) else None
-    if isinstance(zero_stock, Mapping) and zero_stock.get("stage_buckets"):
-        return []
-    coverage = status.diagnostics.get("onec_stage_bucket_coverage") if isinstance(status.diagnostics, Mapping) else None
-    if isinstance(coverage, Mapping):
-        missing = [
-            str(item).strip()
-            for item in (coverage.get("missing_stage_buckets") or [])
-            if str(item).strip()
-        ]
-        if missing:
-            return sorted(set(missing))
-    return _note_csv_values(status.note, "missing_stage_buckets")
-
-
-def _merge_onec_missing_stage_buckets_from_payload(
-    *,
-    payload: Any,
-    fallback_payload: Any,
-    missing_stage_buckets: Iterable[str],
-) -> tuple[Any | None, list[str]]:
-    missing = {str(item).strip() for item in missing_stage_buckets if str(item).strip()}
-    if not missing:
-        return None, []
-    current_items = list(getattr(payload, "items", []) or [])
-    fallback_items = list(getattr(fallback_payload, "items", []) or [])
-    existing_keys = {
-        (
-            getattr(item, "nm_id", None),
-            normalize_onec_stage_code(
-                getattr(item, "canonical_stage_code", None)
-                or getattr(item, "stage_name", None)
-            ),
-        )
-        for item in current_items
-    }
-    preserved_items: list[Any] = []
-    preserved_buckets: set[str] = set()
-    for item in fallback_items:
-        stage_key = normalize_onec_stage_code(
-            getattr(item, "canonical_stage_code", None)
-            or getattr(item, "stage_name", None)
-        )
-        if stage_key not in missing:
-            continue
-        dedupe_key = (getattr(item, "nm_id", None), stage_key)
-        if dedupe_key in existing_keys:
-            continue
-        preserved_items.append(item)
-        preserved_buckets.add(str(stage_key))
-        existing_keys.add(dedupe_key)
-    if not preserved_items:
-        return None, []
-
-    dynamic_stage_names = [
-        str(item)
-        for item in (getattr(payload, "dynamic_stage_names", []) or [])
-        if str(item).strip()
-    ]
-    seen_dynamic = set(dynamic_stage_names)
-    for item in preserved_items:
-        stage_name = str(getattr(item, "stage_name", "") or "").strip()
-        if stage_name and stage_name not in seen_dynamic:
-            dynamic_stage_names.append(stage_name)
-            seen_dynamic.add(stage_name)
-
-    merged_items = [*current_items, *preserved_items]
-    return (
-        replace(
-            payload,
-            items=merged_items,
-            stage_count=len(merged_items),
-            dynamic_stage_names=dynamic_stage_names,
-        ),
-        sorted(preserved_buckets),
-    )
-
-
-def _note_csv_values(note: str, key: str) -> list[str]:
-    prefix = f"{key}="
-    for part in str(note or "").split(";"):
-        text = part.strip()
-        if not text.startswith(prefix):
-            continue
-        raw = text[len(prefix):].strip()
-        return sorted({item.strip() for item in raw.split(",") if item.strip()})
-    return []
+    return status, payload
 
 
 def _build_temporal_gap_status(
@@ -5591,13 +5302,6 @@ def _is_valid_temporal_candidate(
     if temporal_slot == TEMPORAL_SLOT_YESTERDAY_CLOSED and not _web_source_observation_is_closed(source_key, payload, column_date):
         return False
     if status.kind != "success":
-        if not (
-            source_key == ONEC_STOCKS_SOURCE_KEY
-            and status.kind == "incomplete"
-            and status.covered_count > 0
-        ):
-            return False
-    if status.kind == "incomplete" and source_key not in {ONEC_STOCKS_SOURCE_KEY}:
         return False
     if source_key == "fin_report_daily":
         diagnostics = status.diagnostics if isinstance(status.diagnostics, Mapping) else {}
