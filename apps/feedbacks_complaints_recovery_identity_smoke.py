@@ -240,6 +240,12 @@ def observed_complaint_beyond_other_tab_limit():
         else:
             raise AssertionError("another observed complaint was discarded at the tab limit")
 
+        tabs["pending"]["collection_stats"]["overflow_feedback_ids"] = ["another-feedback"]
+        with real_status_transport(runtime, tabs):
+            unrelated = report_for(runtime, {"run_id": "fixture-unrelated-limit"})
+        assert not unrelated["errors"] and len(unrelated["updates"]) == 1
+        assert unrelated["aggregate"].get("ambiguous_targets", 0) == 0
+
 
 def exact_readback_counterexamples():
     def my(rows):

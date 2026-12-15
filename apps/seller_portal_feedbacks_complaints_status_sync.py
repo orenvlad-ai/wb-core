@@ -422,8 +422,7 @@ def _apply_status_updates(
     report["aggregate"]["answered_oldest_review_date"] = str((answered_stats or {}).get("oldest_review_date") or "")
     updates: list[dict[str, Any]] = []
     best_matches: dict[str, dict[str, Any]] = {}
-    from packages.application.feedback_complaints_readback import overflow_feedback_ids
-    ambiguous_ids = overflow_feedback_ids(my_complaints) if strict_identity else set()
+    ambiguous_ids: set[str] = set()
     matched_candidate_count = 0
     weak_matches_rejected = 0
     unmatched = 0
@@ -454,6 +453,9 @@ def _apply_status_updates(
         if previous is not None and strict_identity:ambiguous_ids.add(feedback_id)
         if previous is None or _sync_match_rank(current) > _sync_match_rank(previous):
             best_matches[feedback_id] = current
+    if strict_identity:
+        from packages.application.feedback_complaints_readback import overflow_feedback_ids
+        ambiguous_ids.update(best_matches.keys() & overflow_feedback_ids(my_complaints))
     duplicate_matches_skipped = max(0, matched_candidate_count - len(best_matches))
     for feedback_id, item in best_matches.items():
         if feedback_id in ambiguous_ids:continue
