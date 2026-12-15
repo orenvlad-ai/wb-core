@@ -29,6 +29,7 @@ VOCAB=r'x|se|iphone|pro|promax|max|mini|plus|air|e|на|для|с|со|без|и
 
 # Known non-model words only unblock BROAD exclusion; they never grant admission.
 BROAD_WORDS=r'app|one|анти|пыл[а-я]*|apple|система|размер[а-я]*|чтобы|не|видно|потел[а-я]*|грамм|электроника|мобильн[а-я]*|поверхност[а-я]*|покрыти[а-я]*|скорость|сама|товар[а-я]*|кита[а-я]*|премиальн[а-я]*|мальчик[а-я]*|подрост[а-я]*|матированн[а-я]*|под'
+BROAD_WORDS+=r'|(?:обычн|темн|чист)(?:ое|ые|ого|ых|ый|ая|ую)|как|рисун(?:ок|ком|ками)|шпион|н|х'
 
 # A glass edge is distinct from the optional installation tool. Bare "с рамкой"
 # does not prove an edge; edging, a black frame or "рамка стекла" does.
@@ -55,6 +56,24 @@ def frame_requests(q):
  # not swallow the overlapping "рамка стекла" and lose its glass ownership.
  return asserted(FRAMELESS),asserted(FRAME_GLASS_EDGE) or asserted(FRAME_EDGE)
 
+def _screen_protector_query(q):
+ # Only translate a complete product + one model, in either order. A loose
+ # substitution can turn e.g. a tool or a diagonal in inches into review,
+ # which the worker allows even if the exact query is currently excluded.
+ if 'screen' not in q:return q
+ product=r'(?:(?P<finish>privacy|anti[ -]?spy|matte|clear|glossy) )?screen[ -]?protectors?'
+ device=r'(?:(?:apple )?iphone )?(?P<model>.+?)'
+ match=re.fullmatch(product+r' (?:for )?'+device,q) or re.fullmatch(device+' '+product,q)
+ if not match:return q
+ model=norm(match['model'].replace('-',' '))
+ _,spans=models(model)
+ if spans!=[(0,len(model))]:return q
+ finish=match['finish']
+ if finish in ('clear','glossy'):return 'прозрачная защита '+model
+ if finish=='matte':return 'матовая защита '+model
+ if finish:return 'защита антишпион '+model
+ return 'защита '+model
+
 def classify(query,profile):
  try:
   query_hash(query)
@@ -62,7 +81,7 @@ def classify(query,profile):
  except CleanerError as exc:
   return dict(verdict='review',rule=exc.code,reason=str(exc),normalized='',models=[],compatible=[])
  profile=profile.as_dict()
- q=norm(query)
+ q=_screen_protector_query(norm(query))
  # Quantities/measurements are properties, not phone generations. Mask them before models.
  q=re.sub(r'(?<!\w)(?:\d+[.,]\d+|\d+)\s*(?:мм|mm|см|cm|шт(?:ук[аи]?)?|штук[а-я]*|d|h)(?!\w)', ' ', q)
  q=re.sub(r'\s+',' ',q).strip()

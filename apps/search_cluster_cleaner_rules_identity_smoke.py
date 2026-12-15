@@ -83,8 +83,9 @@ def cross_process_digest() -> None:
         for name in ('FRAMELESS','FRAME_EDGE','FRAME_GLASS_EDGE','FRAME_NEGATION','FRAME_INSTALLER_BEFORE','FRAME_INSTALLER_AFTER'):
             with patch.object(rules,name,getattr(rules,name)+'|synthetic_extra'):
                 assert executable_rules_digest()!=values[0],name
-        with patch.object(rules,'frame_requests',lambda _: (False,False)):
-            assert executable_rules_digest()!=values[0]
+        for name in ('frame_requests','_screen_protector_query'):
+            with patch.object(rules,name,lambda *_: (False,False)):
+                assert executable_rules_digest()!=values[0],name
         with patch.object(cards,'project_card',lambda *_args,**_kwargs: {}):
             assert executable_rules_digest()!=values[0]
         for name in ('_MODEL','_COMPETITOR','_OTHER_PRODUCT','_ANTI','_MATTE','_CLEAN',

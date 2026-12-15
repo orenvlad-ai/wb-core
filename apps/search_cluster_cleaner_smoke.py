@@ -298,6 +298,65 @@ class CleanerTests(unittest.TestCase):
         print(json.dumps(dict(summary_gets=100,p95_ms=round(sorted(timings)[94]*1000,3),source_wait_seconds=30,network_calls=0)))
 
 class ClassifierDevelopmentTests(unittest.TestCase):
+    def test_screen_protector_requires_product_and_compatible_model(self):
+        for model,kind in [('15','clean'),('16 promax','clean'),('17 promax','clean'),('17 promax','anti')]:
+            profile=dict(P,models=[model],kind=kind)
+            query='iphone '+model.replace('promax','pro max')+' screen protector'
+            with self.subTest(query=query,kind=kind):
+                result=classify(query,profile)
+                self.assertEqual((result['verdict'],result['rule']),('allow','COMPATIBLE'))
+        for query in ('Screen   Protector for iPhone 16 ProMax','screen-protector 16 про макс',
+                      'iPhone 16 Pro Max screen protectors','clear screen protector for Apple iPhone 16 pro max',
+                      'iphone 16-pro-max screen protector','screen protector for iphone 16 pro-max'):
+            with self.subTest(query=query):
+                self.assertEqual(classify(query,P)['verdict'],'allow')
+        for query in ('screen protector','iphone screen protector','iphone 16 pro screen protector',
+                      'iphone 16 pro max screen','iphone 16 pro max protector','на 14 про',
+                      'для 16 pro max','iphone 16 pro max sunscreen protector',
+                      'iphone 16 pro max screen protector без рамки','screen protector 16 pro max антишпион',
+                      'camera screen protector iphone 16 pro max','iphone 16 pro max screen protector case',
+                      'iphone 16 pro max privacy screen protector','iphone 16 pro max screen protector films',
+                      'apple watch screen protector','nintendo switch screen protector',
+                      'iphone 16 pro max back screen protector','iphone 16 pro max screen protector removal tool',
+                      'iphone 16 pro max matte screen protector','screen protector 16 pro max и 15 pro max',
+                      'screen protector iphone 20'):
+            with self.subTest(query=query):
+                self.assertEqual(classify(query,P)['verdict'],'exclude')
+        self.assertEqual(classify('iphone 15 screen protector',dict(P,models=['15 pro']))['rule'],'MODEL_WRONG')
+        self.assertEqual(classify('стекло 16 pro max screen protector неизвестное',P)['verdict'],'review')
+
+    def test_screen_protector_coating_in_both_word_orders(self):
+        for finish,kind in [('privacy','anti'),('anti-spy','anti'),('matte','matte'),
+                            ('clear','clean'),('glossy','clean')]:
+            for query in (finish+' screen protector for iphone 16 pro max',
+                          'iphone 16 pro max '+finish+' screen protector'):
+                for actual in ('clean','anti','matte'):
+                    with self.subTest(query=query,profile=actual):
+                        result=classify(query,dict(P,kind=actual))
+                        self.assertEqual(result['rule'],'COMPATIBLE' if kind==actual else 'COATING')
+
+    def test_english_alias_never_truncates_a_model_or_diagonal(self):
+        for model,phrases in (
+            ('16',('screen protector for iphone 16-pro','iphone 16-pro-max screen protector',
+                   'iphone 16+ screen protector','screen protector 16"')),
+            ('16 pro',('screen protector for iphone 16 pro-max','iphone 16 pro/pro max screen protector')),
+            ('15',('screen protector 15″','iphone 15 pro max screen protector')),
+        ):
+            for query in phrases:
+                with self.subTest(query=query,model=model):
+                    self.assertEqual(classify(query,dict(P,models=[model]))['verdict'],'exclude')
+
+    def test_generic_descriptors_do_not_supply_a_model(self):
+        for query in ('стекло обычное','тёмное стекло','стекло н','чистое стекло',
+                      'прозрачный телефон как стекло','защитное стекло с рисунком',
+                      'защитное стекло на х','стекло шпион','обычные защитные стекла на айфон'):
+            with self.subTest(query=query):
+                self.assertEqual(classify(query,P)['verdict'],'exclude')
+        for query in ('стекло шпион на iphone 16 pro max','чистое стекло на 16 про макс',
+                      'защитное стекло 16 pm','стекло неизвестное'):
+            with self.subTest(query=query):
+                self.assertEqual(classify(query,dict(P,kind='anti'))['verdict'],'review')
+
     def test_frameless_aliases_and_existing_black_frame(self):
         for alias in ('без рамки','без рамы','без окантовки','без черной окантовки','безрамочное','No Frame','no-frame','NoFrame'):
             with self.subTest(alias=alias):
