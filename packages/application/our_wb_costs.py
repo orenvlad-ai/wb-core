@@ -26,7 +26,6 @@ from packages.application.registry_upload_db_backed_runtime import (
     _connect,
     _ensure_schema,
 )
-from packages.application.sheet_vitrina_v1_onec_stocks import ONEC_STOCKS_WB_UNIT_COST_RUB_METRIC_KEY
 from packages.application.sheet_vitrina_v1_our_wb_costs import OUR_WB_COST_OPENING_DATE
 from packages.contracts.supplier_shipments import ORDER_STATUS_ACCEPTED_FF
 
@@ -543,6 +542,16 @@ class OurWbCostBlock:
         return count
 
     def materialize_opening_baseline(self, *, opening_date: str = OUR_WB_COST_OPENING_DATE) -> int:
+        # Freeze the whole legacy opening as in rebuild_all. Replaying just
+        # part would mix old WB components and newly computed FF prices.
+        with _connect(self.runtime.db_path) as conn:
+            _ensure_schema(conn)
+            if conn.execute(
+                "SELECT 1 FROM sheet_vitrina_v1_wb_opening_baseline "
+                "WHERE as_of_date=? AND source_status='metric11_2026_07_01_fallback' LIMIT 1",
+                (opening_date,),
+            ).fetchone():
+                return 0
         if opening_date not in set(
             self.runtime.list_sheet_vitrina_ready_snapshot_dates_any_bundle(
                 date_from=opening_date,
@@ -553,7 +562,6 @@ class OurWbCostBlock:
             return 0
         current_ff_lines_by_nm = self._load_current_supplier_ff_cost_lines_grouped_by_nm()
         opening_stock = self._load_snapshot_sku_metric(opening_date, "stock_total")
-        metric11 = self._load_snapshot_sku_metric(opening_date, ONEC_STOCKS_WB_UNIT_COST_RUB_METRIC_KEY)
         active_names = self._load_active_sku_names()
         now = self.timestamp_factory()
         count = 0
@@ -572,7 +580,6 @@ class OurWbCostBlock:
                     opening_stock_qty=stock_qty,
                     ff_line=ff_line,
                     component_estimate=component_estimate,
-                    metric11_value=metric11.get(nm_id),
                     opening_date=opening_date,
                 )
                 inputs_hash = _stable_hash({"schema": "opening_baseline_v1", **baseline})
@@ -1124,7 +1131,6 @@ class OurWbCostBlock:
         opening_stock_qty: float,
         ff_line: Mapping[str, Any] | None,
         component_estimate: float,
-        metric11_value: float | None,
         opening_date: str,
     ) -> dict[str, Any]:
         if ff_line is not None and _optional_float(ff_line.get("sku_ff_unit_cost_rub")) is not None:

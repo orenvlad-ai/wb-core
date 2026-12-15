@@ -58,8 +58,6 @@ class BacklogTests(unittest.TestCase):
                     our_sku='fixture-' + str(row['nm_id']), is_active=True, created_at=STAMP, updated_at=STAMP))
         self.counters = {argument: Source(block.source_key) for argument, block in _build_counting_blocks().items()}
         self.counters.update(promo_live_source_block=Source('promo_by_price'))
-        # Archived ONEC is deliberately unavailable, never silently excluded
-        # from the full source request or turned into a zero operand.
         self.block = live.SheetVitrinaV1LivePlanBlock(self.runtime, now_factory=lambda: NOW,
             closed_day_web_source_sync=_NoopClosedDayWebSourceSync(), **self.counters)
         self.sources = SheetVitrinaCycleSources(self.block)
@@ -79,7 +77,7 @@ class BacklogTests(unittest.TestCase):
     def seed_closed_cache(self, day, omit=('seller_funnel_snapshot',)):
         for counter in self.counters.values():
             key = counter.source_key
-            if key in omit or key == 'onec_stocks': continue
+            if key in omit: continue
             result = counter.execute(SimpleNamespace(nm_ids=self.nm_ids, date=day)).result
             role = live.TEMPORAL_ROLE_ACCEPTED_CURRENT if key in live.CURRENT_SNAPSHOT_ONLY_ROLLOVER_SOURCE_KEYS else live.TEMPORAL_ROLE_ACCEPTED_CLOSED
             self.runtime.save_temporal_source_slot_snapshot(source_key=key, snapshot_date=day,
@@ -286,6 +284,70 @@ class BacklogTests(unittest.TestCase):
         with patch.object(self.block, '_load_slot_snapshot_status', side_effect=race):
             self.assertEqual(self.backlog._valid_anchor('seller_funnel_snapshot', DAYS[0], self.nm_ids), old)
         self.assertNotEqual(self.backlog._anchor('seller_funnel_snapshot', DAYS[0]), old)
+
+    def test_retired_source_cannot_mask_a_missing_active_source(self):
+        from packages.application.sheet_vitrina_v1_cycle import CycleStageFailure
+        handle = self.main()
+        proof = self.sources.collected_source_summary(handle)
+        self.assertTrue(proof['full_scope'])
+        self.assertNotIn('onec_stocks', {s['source_key'] for s in proof['slots']})
+        collected = self.sources._owned_collection(handle).sources
+        for key in list(collected.slots):
+            if key[0] == 'stocks':
+                del collected.slots[key]
+        slots = collected.effects['collection_diagnostics']['source_slots']
+        slots[:] = [s for s in slots if s['source_key'] != 'stocks']
+        with self.assertRaisesRegex(CycleStageFailure, 'collection_full_scope_incomplete'):
+            self.sources.collected_source_summary(handle)
+
+    def test_mixed_old_receipt_preserves_other_proofs_and_attempts(self):
+        value = self.backlog.collect(CYCLE)
+        a, b = (value['dates'][day] for day in DAYS)
+        original = deepcopy(a['sources'])
+        retired = dict(anchor=None, before=None, attempt_before=None, outcome='outcome_unknown')
+        a['sources']['onec_stocks'] = retired
+        b['sources'] = {'onec_stocks': retired}
+        b['state'] = 'pending'
+        a['deferred_reason'] = 'closed_operand_unavailable:onec_stocks:' + DAYS[0]
+        for state in ('planned', 'capturing', 'pending', 'accepted', 'ready', 'acknowledged'):
+            a['state'] = state
+            self.backlog._write(value)
+            before = self.backlog.path.read_bytes()
+            normalized = self.backlog.status()['dates']
+            self.assertEqual(list(normalized), [DAYS[0]])
+            self.assertEqual(normalized[DAYS[0]]['sources'], original)
+            self.assertEqual(normalized[DAYS[0]]['state'], state)
+            self.assertNotIn('deferred_reason', normalized[DAYS[0]])
+            self.assertEqual(self.backlog.path.read_bytes(), before)
+        a.update(state='capturing', deferred_reason='closed_operand_invalid:stocks:' + DAYS[0])
+        self.backlog._write(value)
+        self.assertEqual(self.backlog.status()['dates'][DAYS[0]]['deferred_reason'], a['deferred_reason'])
+        del a['deferred_reason']
+        self.backlog._write(value)
+        with patch.object(self.block, '_load_live_sources', side_effect=AssertionError('refetch')):
+            recovered = self.backlog.collect('3' * 32)
+        self.assertEqual(recovered['dates'][DAYS[0]]['sources'], original)
+        retired['anchor'] = {'digest': 'bad'}
+        self.backlog._write(value)
+        with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_receipt_invalid'):
+            self.backlog.status()
+
+    def test_old_pending_is_preserved_without_occupying_a_slot(self):
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute("UPDATE temporal_source_closure_state SET source_key='onec_stocks' WHERE target_date=?", (DAYS[0],))
+        self.assertEqual(set(self.backlog._due()), {DAYS[1]})
+        with self.assertRaisesRegex(ValueError, '1С'):
+            self.pending(DAYS[0], key='onec_stocks')
+        value = self.backlog.collect(CYCLE)
+        self.assertEqual(self.counters['seller_funnel_block'].request_dates, [DAYS[1]])
+        value['dates'][DAYS[1]]['sources'] = {'onec_stocks': dict(anchor=None, before=None, outcome='planned')}
+        self.backlog._write(value)
+        self.assertEqual(self.backlog.status()['dates'], {})
+        self.assertFalse(self.backlog.collect('4' * 32)['dates'])
+        self.assertEqual(self.backlog.prepare_retained('4' * 32), ())
+        with readonly(self.runtime.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT state, attempt_count FROM temporal_source_closure_state WHERE source_key='onec_stocks'").fetchone()[:],
+                             (live.CLOSURE_STATE_PENDING, 0))
 
     def test_main_scope_cannot_be_partial_or_foreign(self):
         self.backlog.collect(CYCLE)

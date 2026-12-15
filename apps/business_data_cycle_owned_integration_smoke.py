@@ -122,7 +122,12 @@ class OwnedCycleIntegration(unittest.TestCase):
             self.assertEqual(entry.events, ['finance_sources','fbs_generation','warehouse','daily_projection','rolling14'])
             api = next(item for item in receipt['stages'] if item['stage']=='api_sources')
             outcomes = json.loads(api['versions']['source_capture_outcomes'])
-            self.assertEqual(len(outcomes), 28)
+            expected = {'sf_period', 'spp', 'wb_buyer_authenticated', 'promo_by_price',
+                        'prices_snapshot', 'ads_bids', 'ads_compact', 'sales_funnel_history',
+                        'seller_funnel_snapshot', 'fin_report_daily', 'card_rating', 'stocks',
+                        'web_source_snapshot'}
+            self.assertCountEqual([(slot['source_key'], slot['temporal_slot']) for slot in outcomes],
+                                  [(key, role) for key in expected for role in ('today_current', 'yesterday_closed')])
             self.assertNotIn('spp_proxy', {slot['source_key'] for slot in outcomes})
             self.assertEqual([slot['kind'] for slot in outcomes if slot['source_key']=='spp'], ['missing','error'])
             self.assertTrue(all(not slot['accepted'] and not slot['accepted_digest'] for slot in outcomes if slot['source_key']=='spp'))

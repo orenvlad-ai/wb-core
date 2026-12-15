@@ -1090,6 +1090,9 @@ def _assert_confirmed_share_partial_bucket_math() -> None:
                 unit_cost=130,
                 source_status=WB_COST_STATUS_ESTIMATED,
             )
+        original = block._load_opening_baseline("2026-07-01")
+        assert block.materialize_opening_baseline(opening_date="2026-07-01") == 0
+        assert block._load_opening_baseline("2026-07-01") == original
         daily_rows = block.materialize_daily_state(opening_date="2026-07-01")
         if daily_rows < 8:
             raise AssertionError(f"partial-share daily state must materialize fixture rows, got {daily_rows}")

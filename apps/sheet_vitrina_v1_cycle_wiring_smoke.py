@@ -189,7 +189,8 @@ class WiringTests(unittest.TestCase):
         # an admitted cache are not exclusion of that source group.
         main_summary = entry.source_adapter.collected_source_summary(full_summary.call_args.args[0])
         self.assertNotIn('spp_proxy', {slot['source_key'] for slot in main_summary['slots']})
-        self.assertTrue({'onec_stocks','wb_buyer_authenticated','web_source_snapshot','seller_funnel_snapshot',
+        self.assertNotIn('onec_stocks', {slot['source_key'] for slot in main_summary['slots']})
+        self.assertTrue({'wb_buyer_authenticated','web_source_snapshot','seller_funnel_snapshot',
             'fin_report_daily','sales_funnel_history','sf_period','stocks','ads_compact','ads_bids',
             'prices_snapshot','card_rating','spp'} <= {slot['source_key'] for slot in main_summary['slots']})
         self.assertEqual(result['status'], 'degraded')

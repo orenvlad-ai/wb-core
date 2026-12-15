@@ -139,9 +139,7 @@ from packages.application.sheet_vitrina_v1_onec_stocks import (
     ONEC_PROXY_MARGIN_2_PCT_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_PROFIT_2_RUB_METRIC_KEY,
-    ONEC_STOCKS_METRIC_KEYS,
     ONEC_STOCKS_SOURCE_GROUP_ID,
-    ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
     ONEC_STOCKS_SOURCE_KEY,
     ONEC_STOCKS_SKU_TOTAL_QTY_METRIC_KEY,
     ONEC_STOCKS_SKU_TOTAL_COST_RUB_METRIC_KEY,
@@ -522,10 +520,6 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
         "label_ru": "Остатки по складам",
         "description_ru": "История остатков и суммарный stock по складам.",
     },
-    ONEC_STOCKS_SOURCE_KEY: {
-        "label_ru": ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
-        "description_ru": "Остатки и товарный капитал по стадиям 1С.",
-    },
     "ads_compact": {
         "label_ru": "Рекламная статистика",
         "description_ru": "Просмотры, клики, заказы и расход по рекламе.",
@@ -635,7 +629,6 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY,
         SALES_WITHOUT_COST_RUB_METRIC_KEY,
     ),
-    ONEC_STOCKS_SOURCE_KEY: ONEC_STOCKS_METRIC_KEYS,
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: OWN_PRODUCT_CAPITAL_METRIC_KEYS,
     "ads_compact": (
         "ads_drr_total",
@@ -13647,6 +13640,8 @@ def _find_sheet(plan: SheetVitrinaV1Envelope, sheet_name: str) -> SheetVitrinaWr
 
 def _normalize_source_group_id(source_group_id: str) -> str:
     normalized = str(source_group_id or "").strip()
+    if normalized == ONEC_STOCKS_SOURCE_GROUP_ID:
+        raise ValueError(f"source group {normalized!r} is a technical archive and cannot refresh the active vitrina")
     if normalized not in WEB_VITRINA_SOURCE_GROUPS:
         raise ValueError(
             "unsupported source_group_id: "

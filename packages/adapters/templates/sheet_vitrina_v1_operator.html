@@ -1559,6 +1559,9 @@
       line-height: 1.5;
     }
 
+    #stockFfManualPanel[hidden],
+    #stockFfLedgerPanel[hidden],
+    #stockFfSelectionRequired[hidden],
     .dataset-current-file[hidden] {
       display: none;
     }
@@ -4452,13 +4455,6 @@
                   </span>
                 </label>
                 <label class="source-option">
-                  <input type="radio" name="stockFfSource" value="onec_ff_stock">
-                  <span>
-                    <strong>1С / Фулфилмент</strong>
-                    <span>Использовать остатки ФФ из 1С stage FF_STOCK.</span>
-                  </span>
-                </label>
-                <label class="source-option">
                   <input type="radio" name="stockFfSource" value="ff_stock_ledger">
                   <span>
                     <strong>Остатки ФФ</strong>
@@ -4478,39 +4474,9 @@
                 </div>
                 <p class="dataset-upload-hint">После выбора файла загрузка запускается автоматически.</p>
               </div>
-              <div id="stockFfOnecPanel" hidden>
-                <div class="dataset-actions">
-                  <button id="checkStockFfOnecButton" class="action-button secondary-button" type="button">Проверить данные 1С</button>
-                  <button id="downloadStockFfOnecButton" class="action-button secondary-button" type="button">Скачать Excel для проверки</button>
-                </div>
-                <dl class="summary-grid">
-                  <div>
-                    <dt>Дата данных</dt>
-                    <dd id="stockFfOnecSnapshotDate">-</dd>
-                  </div>
-                  <div>
-                    <dt>Active SKU</dt>
-                    <dd id="stockFfOnecActiveSkuCount">-</dd>
-                  </div>
-                  <div>
-                    <dt>SKU с остатком</dt>
-                    <dd id="stockFfOnecPositiveSkuCount">-</dd>
-                  </div>
-                  <div>
-                    <dt>SKU с нулём</dt>
-                    <dd id="stockFfOnecZeroSkuCount">-</dd>
-                  </div>
-                  <div>
-                    <dt>Missing SKU</dt>
-                    <dd id="stockFfOnecMissingSkuCount">-</dd>
-                  </div>
-                  <div>
-                    <dt>Всего на ФФ</dt>
-                    <dd id="stockFfOnecTotalStock">-</dd>
-                  </div>
-                </dl>
-                <p class="dataset-status" id="stockFfOnecDiagnostics">Проверка 1С ещё не выполнялась.</p>
-              </div>
+              <p id="stockFfSelectionRequired" class="dataset-status is-warning" hidden>
+                Остатки 1С доступны только в архиве. Выберите источник остатков ФФ для нового расчёта.
+              </p>
               <div id="stockFfLedgerPanel" hidden>
                 <p class="dataset-upload-hint">Источник берёт текущий computed balance из подраздела «ФФ → Остатки ФФ».</p>
               </div>
@@ -5910,16 +5876,7 @@
       const factoryInboundSourceInputs = Array.from(document.querySelectorAll("input[name='factoryInboundSource']"));
       const stockFfSourceInputs = Array.from(document.querySelectorAll("input[name='stockFfSource']"));
       const stockFfManualPanel = document.getElementById("stockFfManualPanel");
-      const stockFfOnecPanel = document.getElementById("stockFfOnecPanel");
-      const checkStockFfOnecButton = document.getElementById("checkStockFfOnecButton");
-      const downloadStockFfOnecButton = document.getElementById("downloadStockFfOnecButton");
-      const stockFfOnecSnapshotDate = document.getElementById("stockFfOnecSnapshotDate");
-      const stockFfOnecActiveSkuCount = document.getElementById("stockFfOnecActiveSkuCount");
-      const stockFfOnecPositiveSkuCount = document.getElementById("stockFfOnecPositiveSkuCount");
-      const stockFfOnecZeroSkuCount = document.getElementById("stockFfOnecZeroSkuCount");
-      const stockFfOnecMissingSkuCount = document.getElementById("stockFfOnecMissingSkuCount");
-      const stockFfOnecTotalStock = document.getElementById("stockFfOnecTotalStock");
-      const stockFfOnecDiagnostics = document.getElementById("stockFfOnecDiagnostics");
+      const stockFfSelectionRequired = document.getElementById("stockFfSelectionRequired");
       const stockFfLedgerPanel = document.getElementById("stockFfLedgerPanel");
       const wbSupplyOverlayRefreshButton = document.getElementById("wbSupplyOverlayRefreshButton");
       const wbSupplyOverlaySelectEligibleButton = document.getElementById("wbSupplyOverlaySelectEligibleButton");
@@ -6118,7 +6075,7 @@
       const DEFAULT_FACTORY_INBOUND_SOURCE = "manual_excel";
       const VALID_FACTORY_INBOUND_SOURCES = new Set(["manual_excel", "supplier_registry"]);
       const DEFAULT_STOCK_FF_SOURCE = "manual_excel";
-      const VALID_STOCK_FF_SOURCES = new Set(["manual_excel", "onec_ff_stock", "ff_stock_ledger"]);
+      const VALID_STOCK_FF_SOURCES = new Set(["manual_excel", "ff_stock_ledger"]);
       const WB_REGIONAL_DISTRICT_OPTIONS = Array.isArray(config.wb_regional_district_options)
         ? config.wb_regional_district_options
             .filter((item) => item && item.district_key)
@@ -6649,7 +6606,8 @@
 
       function normalizeStockFfSource(value) {
         const normalized = String(value || "").trim();
-        return VALID_STOCK_FF_SOURCES.has(normalized) ? normalized : DEFAULT_STOCK_FF_SOURCE;
+        if (!normalized) return DEFAULT_STOCK_FF_SOURCE;
+        return VALID_STOCK_FF_SOURCES.has(normalized) ? normalized : null;
       }
 
       function factoryInboundSourceLabel(value) {
@@ -6659,10 +6617,9 @@
       }
 
       function stockFfSourceLabel(value) {
+        if (value === "onec_ff_stock") return "1С / Фулфилмент (архив)";
+        if (!value) return "Выберите источник остатков ФФ";
         const normalized = normalizeStockFfSource(value);
-        if (normalized === "onec_ff_stock") {
-          return "1С / Фулфилмент";
-        }
         if (normalized === "ff_stock_ledger") {
           return "Остатки ФФ";
         }
@@ -6838,16 +6795,14 @@
       }
 
       function setStockFfSource(value, options) {
-        stockFfSource = normalizeStockFfSource(value);
+        stockFfSource = value === null ? null : normalizeStockFfSource(value);
         stockFfSourceInputs.forEach((input) => {
           input.checked = input.value === stockFfSource;
         });
         if (stockFfManualPanel) {
           stockFfManualPanel.hidden = stockFfSource !== "manual_excel";
         }
-        if (stockFfOnecPanel) {
-          stockFfOnecPanel.hidden = stockFfSource !== "onec_ff_stock";
-        }
+        stockFfSelectionRequired.hidden = Boolean(stockFfSource);
         if (stockFfLedgerPanel) {
           stockFfLedgerPanel.hidden = stockFfSource !== "ff_stock_ledger";
         }
@@ -7211,7 +7166,6 @@
         if (!config.independent_supplier_read && activeSectionName !== "registry" && !calculationInputsLoaded) {
           calculationInputsLoaded = true;
           // The regional response already carries the shared FF dataset.
-          // Factory history and the 1C check are only needed by their panels.
           syncFbsHistoryModeControls();
           loadRegionalStatus();
           loadWbSupplyOverlayOptions({silent: true});
@@ -7219,7 +7173,7 @@
             .catch(error => setWbWarehouseExclusionMessage("Не удалось прочитать сохранённую настройку: " + error.message, "error"))
             .finally(() => loadWbWarehouseExclusionOptions());
         }
-        if (activeSectionName === "factory" || (activeSectionName !== "registry" && stockFfSource === "onec_ff_stock")) {
+        if (activeSectionName === "factory") {
           ensureFactoryStatus();
         }
         if (!config.independent_supplier_read && activeSectionName === "registry" && !supplyCalculationRegistryLoaded) {
@@ -9275,49 +9229,6 @@
         );
       }
 
-      function renderStockFfOnecSummary(state) {
-        const summary = state && typeof state === "object" ? state : {};
-        const status = String(summary.status || "missing");
-        if (stockFfOnecSnapshotDate) {
-          stockFfOnecSnapshotDate.textContent = valueOrDash(summary.snapshot_date);
-        }
-        if (stockFfOnecActiveSkuCount) {
-          stockFfOnecActiveSkuCount.textContent = valueOrDash(summary.active_sku_count);
-        }
-        if (stockFfOnecPositiveSkuCount) {
-          stockFfOnecPositiveSkuCount.textContent = valueOrDash(summary.positive_stock_sku_count);
-        }
-        if (stockFfOnecZeroSkuCount) {
-          stockFfOnecZeroSkuCount.textContent = valueOrDash(summary.zero_stock_sku_count);
-        }
-        if (stockFfOnecMissingSkuCount) {
-          stockFfOnecMissingSkuCount.textContent = valueOrDash(summary.missing_sku_count);
-        }
-        if (stockFfOnecTotalStock) {
-          stockFfOnecTotalStock.textContent = formatNumber(Number(summary.total_stock_ff || 0));
-        }
-        if (!stockFfOnecDiagnostics) {
-          return;
-        }
-        const warnings = Array.isArray(summary.warnings) ? summary.warnings.filter(Boolean) : [];
-        const errors = Array.isArray(summary.errors) ? summary.errors.filter(Boolean) : [];
-        const statusLabel = status === "ready"
-          ? "1С FF_STOCK готов."
-          : status === "partial"
-            ? "1С FF_STOCK покрывает не все active SKU."
-            : status === "error"
-              ? "1С FF_STOCK вернул ошибку проверки."
-              : "1С FF_STOCK пока недоступен.";
-        stockFfOnecDiagnostics.textContent = [
-          statusLabel,
-          warnings.join(" "),
-          errors.join(" ")
-        ].filter(Boolean).join(" ");
-        stockFfOnecDiagnostics.className = "dataset-status" + (
-          status === "ready" ? " is-success" : status === "partial" ? " is-warning" : " is-error"
-        );
-      }
-
       function setWbSupplyOverlayMessage(text, stateClass) {
         if (!wbSupplyOverlayMessage) {
           return;
@@ -10041,7 +9952,6 @@
         factoryActiveSkuCount.textContent = valueOrDash(payload && payload.active_sku_count);
         factoryCoverageNote.textContent = valueOrDash(payload && payload.coverage_contract_note);
         renderSharedStockState(datasets.stock_ff);
-        renderStockFfOnecSummary(payload ? payload.onec_stock_ff_summary : null);
         renderFactoryDatasetStatus(inboundFactoryStatus, inboundFactoryCurrentFile, inboundFactoryCurrentFileLink, deleteInboundFactoryButton, datasets.inbound_factory_to_ff, { optional: true });
         renderInboundFactoryShipmentSummary(datasets.inbound_factory_to_ff);
         renderSupplierRegistryInboundSummary(payload ? payload.supplier_registry_inbound_summary : null);
@@ -16365,42 +16275,11 @@
         }
       }
 
-      async function loadStockFfOnecCheck() {
-        if (!config.factory_order_stock_ff_onec_check_path || !checkStockFfOnecButton) {
+      async function calculateFactoryOrder() {
+        if (!stockFfSource) {
+          setFactoryMessage("Выберите источник остатков ФФ для нового расчёта.", "error");
           return;
         }
-        checkStockFfOnecButton.disabled = true;
-        checkStockFfOnecButton.textContent = "Проверяем...";
-        setSharedStockMessage("Проверяем 1С FF_STOCK...", "");
-        try {
-          const response = await fetch(config.factory_order_stock_ff_onec_check_path, {
-            method: "GET",
-            headers: { "Accept": "application/json" }
-          });
-          const payload = await readJson(response);
-          if (!response.ok) {
-            throw new Error(valueOrDash(payload.error) + " (HTTP " + response.status + ")");
-          }
-          renderStockFfOnecSummary(payload);
-          setSharedStockMessage(
-            payload.status === "ready"
-              ? "1С FF_STOCK готов к расчёту."
-              : "1С FF_STOCK требует проверки: " + valueOrDash(payload.status),
-            payload.status === "ready" ? "success" : "warning"
-          );
-        } catch (error) {
-          renderStockFfOnecSummary({ status: "error", errors: [error instanceof Error ? error.message : String(error)] });
-          setSharedStockMessage(
-            "Не удалось проверить 1С FF_STOCK: " + (error instanceof Error ? error.message : String(error)),
-            "error"
-          );
-        } finally {
-          checkStockFfOnecButton.disabled = false;
-          checkStockFfOnecButton.textContent = "Проверить данные 1С";
-        }
-      }
-
-      async function calculateFactoryOrder() {
         calculateFactoryOrderButton.disabled = true;
         calculateFactoryOrderButton.textContent = "Считаем...";
         downloadRecommendationButton.disabled = true;
@@ -16445,6 +16324,10 @@
       }
 
       async function calculateRegionalSupply() {
+        if (!stockFfSource) {
+          setRegionalMessage("Выберите источник остатков ФФ для нового расчёта.", "error");
+          return;
+        }
         if (!regionalIncludedDistrictKeys.length) {
           setRegionalMessage("Выберите хотя бы один округ для расчёта пропорций.", "error");
           if (regionalDistrictSelectorMessage) {
@@ -16643,7 +16526,6 @@
         input.addEventListener("change", () => {
           if (input.checked) {
             setStockFfSource(input.value);
-            if (stockFfSource === "onec_ff_stock") ensureFactoryStatus();
           }
         });
       });
@@ -16696,13 +16578,6 @@
       if (refreshSupplierRegistryInboundButton) {
         refreshSupplierRegistryInboundButton.addEventListener("click", refreshSupplierRegistryInboundSummary);
       }
-      checkStockFfOnecButton.addEventListener("click", loadStockFfOnecCheck);
-      downloadStockFfOnecButton.addEventListener("click", () => downloadBinary(
-        config.factory_order_stock_ff_onec_xlsx_path,
-        "sheet-vitrina-v1-factory-order-stock-ff-onec.xlsx",
-        "Excel для проверки 1С скачан.",
-        setSharedStockMessage
-      ));
       deleteStockFfButton.addEventListener("click", () => deleteDataset(
         deleteStockFfButton.dataset.deletePath,
         deleteStockFfButton,

@@ -96,7 +96,7 @@ class ClosedBacklog:
                         raise ClosedBacklogConflict('closed_receipt_invalid')
                 count += len(item['sources'])
                 for key, source in item['sources'].items():
-                    if key not in live.SOURCE_TEMPORAL_POLICIES or key in {live.OWN_PRODUCT_CAPITAL_SOURCE_KEY, 'cost_price', live.SKU_ACTION_SOURCE_KEY}:
+                    if (key != live.ONEC_STOCKS_SOURCE_KEY and key not in live.SOURCE_TEMPORAL_POLICIES) or key in {live.OWN_PRODUCT_CAPITAL_SOURCE_KEY, 'cost_price', live.SKU_ACTION_SOURCE_KEY}:
                         raise ClosedBacklogConflict('closed_receipt_invalid')
                     if 'attempt_scope_fingerprint' in source:
                         fingerprint = source['attempt_scope_fingerprint']
@@ -117,6 +117,17 @@ class ClosedBacklog:
         except (OSError, KeyError, TypeError, AttributeError, ValueError) as exc:
             if isinstance(exc, ClosedBacklogConflict): raise
             raise ClosedBacklogConflict('closed_receipt_invalid') from exc
+        # Interpret v1 receipts from before 1C retirement only after validating
+        # every anchor. Do not mark attempts successful, rebase other anchors
+        # or reset a mixed capturing/ready obligation. Status stays read-only.
+        for day, item in list(value['dates'].items()):
+            item['sources'].pop(live.ONEC_STOCKS_SOURCE_KEY, None)
+            if not item['sources']:
+                del value['dates'][day]
+                continue
+            if item.get('deferred_reason', '').startswith((
+                    'closed_operand_unavailable:onec_stocks:', 'closed_operand_invalid:onec_stocks:')):
+                del item['deferred_reason']
         return value
 
     def _write(self, value):
