@@ -710,6 +710,11 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             if "Match status" in complaints_header_text or "ID отзыва" in complaints_header_text:
                 raise AssertionError("technical fields must be opt-in")
             assert "Доля одобрений" in page.locator("[data-feedbacks-complaints-summary]").text_content()
+            groups = page.locator("[data-complaint-groups]")
+            assert not groups.evaluate("node => node.open")
+            groups.locator("summary").click()
+            assert "Расширенный · нет решений" in groups.inner_text()
+            assert "ждут ответа 1" in groups.inner_text()
             for expected in ("Категория WB", "Текст жалобы", "Текст отзыва"):
                 if expected not in complaints_header_text:
                     raise AssertionError(f"complaints table must render {expected!r}; header={complaints_header_text!r}")
@@ -746,6 +751,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 raise AssertionError("complaints table must refresh after fake status sync completion")
             if "Отклонена" not in page.locator("[data-feedbacks-complaints-table]").inner_text():
                 raise AssertionError("complaints table must render refreshed rows after status sync")
+            assert "Расширенный · 0% · одобрено 0 из 1" in groups.text_content()
             page.locator("[data-feedbacks-subtab='reviews']").click()
             page.wait_for_selector('[data-feedbacks-subpanel="reviews"]:not([hidden])')
             try:
@@ -1260,6 +1266,7 @@ def _complaints_payload(*, status_label: str = "Ждёт ответа") -> dict[
         "summary": {
             "total": 1,
             "waiting_response": waiting_count,
+            "by_selection": {"expanded": {"waiting_response": waiting_count, "rejected": rejected_count}},
             "satisfied": 0,
             "rejected": rejected_count,
             "error": 0,

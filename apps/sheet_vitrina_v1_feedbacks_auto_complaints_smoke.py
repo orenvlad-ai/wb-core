@@ -54,6 +54,7 @@ class FakeAiBlock:
                     "category": "not_about_product",
                     "confidence": "high",
                     "evidence": "test feedback",
+                    "basis": "direct",
                 }
                 for feedback_id in ids
             ],

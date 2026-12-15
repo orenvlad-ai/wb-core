@@ -6867,7 +6867,7 @@
 	                <span class="research-result-note" data-feedbacks-auto-status>Расписания не загружены</span>
 	              </div>
 	            </div>
-	            <p class="feedbacks-source-helper">Проверяем отзывы на 1 и 2 звезды. Отправляем после повторной проверки. Время указано в часовом поясе расписания.</p>
+	            <p class="feedbacks-source-helper">Проверяем отзывы на 1 и 2 звезды. Отправляем после повторной проверки. Время в таблице указано в часовом поясе расписания.</p>
                 <details class="feedbacks-fold"><summary>Состояние службы</summary>
                   <div class="spp-test-field-grid" data-feedbacks-auto-runtime-meta></div>
                 </details>
@@ -22705,6 +22705,23 @@
           "</article>"
         ].join("");
       }).join("");
+      const groups = summary.by_selection || {};
+      const breakdown = [["standard", "Основной"], ["expanded", "Расширенный"]].map(function([key, label]) {
+        const group = groups[key] || {};
+        const wins = Number(group.satisfied || 0);
+        const decisions = wins + Number(group.rejected || 0);
+        const waiting = Number(group.waiting_response || 0);
+        const errors = Number(group.error || 0);
+        if (!decisions && !waiting && !errors) return "";
+        const rate = decisions ? (100 * wins / decisions).toLocaleString("ru-RU", {maximumFractionDigits: 1}) + "%" : "нет решений";
+        return "<p><strong>" + label + "</strong> · " + escapeHtml(rate) + " · одобрено " + wins + " из " +
+          decisions + " · ждут ответа " + waiting + " · ошибок " + errors + "</p>";
+      }).join("");
+      if (breakdown) {
+        feedbacksComplaintsSummaryNode.insertAdjacentHTML("beforeend",
+          '<details class="feedbacks-fold" data-complaint-groups style="grid-column:1/-1"><summary>Результаты отбора</summary>' +
+          breakdown + '<span class="research-result-note">Только автоподачи по новым правилам. До двух дополнительных жалоб в пределах общего лимита за запуск.</span></details>');
+      }
     }
 
     function feedbacksComplaintsAllColumns() {

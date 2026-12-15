@@ -21,6 +21,7 @@ from uuid import uuid4
 from apps.seller_portal_automation_guard import current_lock_status, busy_response_payload
 from packages.application import feedback_complaints_dispatch as dispatch
 from packages.application.feedback_complaints_readback import browser_wait_reason
+from packages.application.feedback_complaints_policy import GROUP_LABELS, POLICY_VERSION
 
 
 CONTRACT_NAME = "sheet_vitrina_v1_feedbacks_complaints"
@@ -80,6 +81,7 @@ COMPLAINT_TABLE_COLUMNS = [
     ("ai_category_label", "Категория AI"),
     ("ai_reason", "Причина AI / текст ситуации"),
     ("ai_confidence_label", "Уверенность AI"),
+    ("selection_group_label", "Отбор"),
     ("feedback_id", "ID отзыва"),
     ("match_status", "Match status"),
     ("match_score", "Match score"),
@@ -2022,6 +2024,14 @@ def _normalize_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "ai_complaint_fit_label": _safe_text(record.get("ai_complaint_fit_label"), 30),
         "ai_category_label": _safe_text(record.get("ai_category_label"), 180),
         "ai_reason": _safe_text(record.get("ai_reason"), 1000),
+        "selection_group": _safe_text(record.get("selection_group"), 20),
+        "selection_group_label": GROUP_LABELS.get(str(record.get("selection_group") or ""), ""),
+        "selection_basis": _safe_text(record.get("selection_basis"), 40),
+        "selection_policy": _safe_text(record.get("selection_policy"), 40),
+        "selection_model": _safe_text(record.get("selection_model"), 120),
+        "selection_prompt_sha256": _safe_text(record.get("selection_prompt_sha256"), 64),
+        "initial_fit": _safe_text(record.get("initial_fit"), 20),
+        "initial_confidence": _safe_text(record.get("initial_confidence"), 20),
         "ai_confidence": _safe_text(record.get("ai_confidence"), 30),
         "ai_confidence_label": _safe_text(record.get("ai_confidence_label"), 40),
         "submit_run_id": _safe_text(record.get("submit_run_id"), 120),
@@ -2070,11 +2080,16 @@ def _normalize_bool_unknown(value: Any) -> bool | str:
 
 def _summary(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     counts = {status: 0 for status in COMPLAINT_STATUS_IDS}
+    by_selection = {key: counts.copy() for key in GROUP_LABELS}
     for row in rows:
         status = str(row.get("complaint_status") or "")
         if status in counts:
             counts[status] += 1
+            group = row.get("selection_group")
+            if group in by_selection and row.get("selection_policy") == POLICY_VERSION:
+                by_selection[group][status] += 1
     return {
+        "by_selection": by_selection,
         "total": len(rows),
         "waiting_response": counts["waiting_response"],
         "satisfied": counts["satisfied"],

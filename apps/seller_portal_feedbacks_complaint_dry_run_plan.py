@@ -3071,6 +3071,8 @@ def summarize_ai_result(result: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": str(result.get("confidence") or ""),
         "confidence_label": str(result.get("confidence_label") or ""),
         "evidence": safe_text(str(result.get("evidence") or ""), 240),
+        **{key: result[key] for key in ("policy", "selection_group", "basis", "initial_fit",
+                                         "initial_confidence", "model", "prompt_sha256") if result.get(key)},
     }
 
 

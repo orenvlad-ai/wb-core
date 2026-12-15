@@ -49,8 +49,8 @@ class Provider:
             key = row["feedback_id"]
             fit = "no" if key == "negative" else ("yes" if verify and key != "uncertain" else "review")
             quote = "посторонняя цитата" if key == "invented" else "На куртке разошёлся шов"
-            results.append(dict(feedback_id=key, complaint_fit=fit, evidence=quote,
-                confidence="medium" if key == "weak" else "high",
+            results.append(dict(feedback_id=key, complaint_fit=fit, evidence=quote, basis="direct",
+                confidence="medium" if key.startswith("medium") else ("low" if key == "weak" else "high"),
                 category="spam_ad_text" if verify and key == "disagreement" else "not_about_product",
                 reason=f"На карточке стекла обсуждается одежда «{quote}»."))
         return list(reversed(results)), {"model": MODEL}
@@ -113,6 +113,111 @@ class Complaints(TestCase):
         for changes in (dict(text="Товар"), dict(nm_id=1), dict(excluded_from_rating=True), dict(review_tags=["Брак"])):
             self.assertTrue(policy.validate_selection(frozen, dict(rows[0], **changes)))
         self.assertTrue(policy.validate_selection({}, rows[0]))
+
+    def test_broader_selection_priority_and_quota(self):
+        self.source.rows = [feedback(k) for k in ("medium1", "medium2", "medium3", "verified")]
+        requests = []
+        def fake_submit(payload):
+            ids = payload["feedback_ids"]
+            requests.append(ids)
+            return {"aggregate": {"submitted_count": len(ids)}, "rows": [
+                {"feedback_id": key, "submitted": True, "submit_clicked": True} for key in ids]}
+        self.complaints.submit_runner = fake_submit
+        self.block.store.save_schedules([{"id":"daily", "enabled":True, "hard_cap_per_run": 5}])
+        schedule = self.block.store.read()["schedules"][0]
+        self.block._start_run(schedule, trigger_source="scheduled", due_at=NOW, async_run=False)
+        run = self.block.list_runs()["runs"][0]
+        self.assertEqual(requests, [["verified", "medium1", "medium2"]], run)
+        self.assertEqual(run["reason_counts"]["expanded_limit"], 1)
+        self.assertEqual(run["submitted_count"], 3)
+        self.assertEqual({r["selection_group"] for r in run["attempts"]}, {"standard", "expanded"})
+
+    def test_specific_review_grounds_and_evidence(self):
+        def evaluate(text, basis, category, product="Защитное стекло iPhone 17 Pro",
+                     first=None, second=None, changes=None):
+            row = feedback("f", product_name=product, text=text)
+            result = dict(feedback_id="f", category=category, confidence="medium", basis=basis, evidence=text,
+                          complaint_fit="review", reason=f"Просим проверить «{text}».")
+            pair = policy.paired_result(row, {**result, **(first or {})}, {**result, **(second or {})})
+            frozen = {"ai_by_id": {"f": pair}}
+            return policy.validate_selection(frozen, {**row, **(changes or {})}), pair, row
+        model = ("Заказала на 18 про", "different_model", "not_about_product")
+        empty = ("В упаковке нет стекла", "no_product", "other")
+        for case in (model, empty):
+            blocker, result, row = evaluate(*case)
+            self.assertFalse(blocker, result)
+            self.assertIn(f"«{case[0]}»", result["reason"])
+            self.assertEqual(result["selection_group"], "expanded")
+            for invalid in ({"complaint_fit":"no"}, {"confidence":"low"}, {"category":"spam_ad_text"},
+                            {"basis":"direct"}, {"reason":"Жалобу не подавать"}, {"evidence":"другая фраза"}):
+                self.assertTrue(evaluate(*case, first=invalid)[0])
+                self.assertTrue(evaluate(*case, second=invalid)[0])
+            self.assertTrue(evaluate(*case, changes=dict(excluded_from_rating=True))[0])
+        for title in ("Стекло iPhone 17 Pro/18 Pro", "Стекло iPhone 18 Pro", "Защитное стекло"):
+            self.assertTrue(evaluate(*model, product=title)[0])
+        for text in ("На 18 день треснуло", "Не подошло", "На 17 про"):
+            self.assertTrue(evaluate(text, *model[1:])[0])
+        for text in ("Пришло битое", "Не было салфеток", "Не пустая коробка", "Сломалось при установке"):
+            self.assertTrue(evaluate(text, *empty[1:])[0])
+        for text, case, quote in (
+            ("Не пустая коробка", empty, "пустая коробка"),
+            ("У стекла нет олеофобного покрытия. Упаковка хорошая.", empty, "стекла нет"),
+            ("Внутри коробки нет стекла для камеры, а стекло для экрана на месте.", empty, "нет стекла"),
+            ("В упаковке нет стекла для камеры", empty, "В упаковке нет стекла"),
+            ("В упаковке нет стекла, стекло было в чехле", empty, "В упаковке нет стекла"),
+            ("В коробке нет стекла, но второе стекло целое", empty, "нет стекла"),
+            ("Самого стекла нет, оно маленькое", empty, "стекла нет"),
+            ("Написано, что подходит на 18 про", model, "на 18 про"),
+            ("Брала на 18 про, а раньше на 17 про", model, "на 18 про"),
+            ("Выслали не на 18 про", model, "на 18 про"),
+        ):
+            partial = dict(evidence=quote)
+            self.assertTrue(evaluate(text, *case[1:], first=partial, second=partial)[0], text)
+        self.assertTrue(evaluate("На 13 про", *model[1:], product="Стекло iPhone 13/13 Pro/14/17e")[0])
+        self.assertTrue(evaluate("отлично", "direct", "other", second={"complaint_fit":"yes"})[0])
+        direct = ("На куртке шов", "direct", "not_about_product")
+        self.assertTrue(evaluate(*direct)[0])
+        self.assertFalse(evaluate(*direct, first={"complaint_fit":"yes"})[0])
+        self.assertFalse(evaluate(*direct, second={"complaint_fit":"yes"})[0])
+        self.assertTrue(evaluate(model[0], *direct[1:], first={"complaint_fit":"yes"})[0])
+        for title in ("Стекло iPhone 17 Pro / Pro Max", "Стекло iPhone 17 Pro и 17 Pro Max"):
+            self.assertTrue(evaluate("Для iPhone 17 Pro Max края отходят", *model[1:], product=title)[0])
+        final = {"complaint_fit":"yes", "confidence":"high"}
+        self.assertTrue(evaluate(*direct, first={"evidence":"Выдуманная фраза"}, second=final)[0])
+        self.assertTrue(evaluate(*direct, first={"evidence":"куртке"},
+                                 second=dict(final, evidence="шов", reason="Описание «шов»"))[0])
+        for text, quote in (("Пришла пустая коробка", "пустая коробка"), ("В упаковке нет стекла", "нет стекла")):
+            high = dict(final, evidence=quote, reason=f"Проверить «{quote}»")
+            self.assertEqual(evaluate(text, *direct[1:], first=high, second=high)[0], "no_product_basis_required")
+        abuse = dict(final, evidence="вы идиоты", reason="Оскорбление «вы идиоты».")
+        blocker, data, _ = evaluate("Пришла пустая коробка, вы идиоты!", "direct", "threats_insults",
+                                    first=abuse, second=abuse)
+        self.assertFalse(blocker)
+        self.assertEqual(data["selection_group"], "standard")
+        for text in ("Пришла пустая коробка", "В упаковке нет стекла", "Всё есть, а самого стекла нет"):
+            self.assertFalse(evaluate(text, *empty[1:])[0], text)
+
+    def test_selection_in_journal_and_measured_outcomes(self):
+        from apps.seller_portal_feedbacks_complaint_dry_run_plan import build_candidate_records
+        rows = [feedback("medium1"), feedback("verified")]
+        decisions = self.block._analyze_rows(rows, Counter())
+        indexed = {r["feedback_id"]: r for r in decisions}
+        candidates = build_candidate_records(rows, indexed, list(indexed))
+        for row, candidate in zip(rows, candidates):
+            record = submit.journal_record_for_submit(row, candidate, {}, status="waiting_response", run_id="fixture")
+            self.complaints.journal.create_or_update(record)
+        self.complaints.journal.create_or_update(_record("legacy", "старый", "Другое"))
+        self.complaints.journal.update_status("medium1", status="satisfied", status_sync_run_id="fixture")
+        data = self.complaints.journal.list_records()
+        expanded = next(x for x in data if x["feedback_id"] == "medium1")
+        self.assertEqual((expanded["selection_group"], expanded["initial_fit"], expanded["selection_model"]),
+                         ("expanded", "review", MODEL))
+        self.assertEqual(len(expanded["selection_prompt_sha256"]), 64)
+        summary = complaints._summary(data)
+        self.assertEqual(summary["total"], 3)
+        self.assertEqual(summary["by_selection"]["expanded"]["satisfied"], 1)
+        self.assertEqual(summary["by_selection"]["standard"]["waiting_response"], 1)
+        self.assertEqual(sum(sum(v.values()) for v in summary["by_selection"].values()), 2)
 
     def test_guard_failure_stops_checkpoint(self):
         self.source.rows = [feedback("verified")]

@@ -775,6 +775,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             selected_ids: list[str] = []
             retry_errors_for_selected = False
             unconfirmed_existing_count = 0
+            expanded_selected = 0
             for feedback_id in candidate_ids:
                 if not feedback_id:
                     continue
@@ -841,6 +842,12 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     attempts.append(_attempt(run_id, feedback_id, action="skipped_due_to_hard_cap", reason="skipped_due_to_hard_cap", ai=ai_by_id.get(feedback_id)))
                     diagnostic_events.append(_event("candidate_skipped", f"Skipped feedback_id={feedback_id} reason=skipped_due_to_hard_cap", status="skipped"))
                     continue
+                if ai_by_id[feedback_id]["selection_group"] == "expanded":
+                    if expanded_selected >= policy.EXPANDED_LIMIT:
+                        attempts.append(_attempt(run_id, feedback_id, action="skipped_expanded_limit",
+                                                 reason="expanded_limit", ai=ai_by_id[feedback_id]))
+                        continue
+                    expanded_selected += 1
                 selected_ids.append(feedback_id)
                 diagnostic_events.append(_event("candidate_selected", f"Selected feedback_id={feedback_id} for guarded submit", status="running"))
             if not candidate_ids:
@@ -1030,15 +1037,13 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             for row in batch:
                 identity = row["feedback_id"]
                 initial, final = first[identity], decisions[identity]
-                blocker = policy.decision_blocker(row, final)
-                if not blocker and initial.get("category") != final.get("category"):
-                    blocker = "category_disagreement"
+                paired = policy.paired_result(row, initial, final)
+                blocker = policy.decision_blocker(row, paired)
                 if blocker:
                     counts[blocker] += 1
                     continue
                 verified.append({
-                    **final, "initial_fit": initial["complaint_fit"],
-                    "policy": policy.POLICY_VERSION, "content_key": policy.content_key(row),
+                    **paired, "rating": row.get("product_valuation"),
                     "model": settings[0], "prompt_sha256": settings[1],
                 })
         return sorted(verified, key=policy.priority)
@@ -1205,6 +1210,8 @@ def _normalize_attempt(attempt: Mapping[str, Any]) -> dict[str, Any]:
         "feedback_id": _safe_text(attempt.get("feedback_id"), 160),
         "rating": _safe_int(attempt.get("rating")),
         "ai_status": _safe_text(attempt.get("ai_status"), 40),
+        "selection_group": _safe_text(attempt.get("selection_group"), 20),
+        "selection_basis": _safe_text(attempt.get("selection_basis"), 40),
         "candidate": bool(attempt.get("candidate")),
         "action": _safe_text(attempt.get("action"), 80),
         "reason": _safe_text(attempt.get("reason"), 240),
@@ -1441,6 +1448,8 @@ def _attempt(
         "feedback_id": feedback_id,
         "rating": _safe_int(ai.get("rating")),
         "ai_status": _safe_text(ai.get("complaint_fit"), 40),
+        "selection_group": _safe_text(ai.get("selection_group"), 20),
+        "selection_basis": _safe_text(ai.get("basis"), 40),
         "candidate": True,
         "action": action,
         "reason": reason,
