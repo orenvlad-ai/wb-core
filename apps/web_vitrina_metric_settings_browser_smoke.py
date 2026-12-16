@@ -10,6 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
 from apps.sheet_vitrina_v1_web_vitrina_user_config_browser_smoke import (
     FixtureServer, _build_composition, _wait_for_server_save_count,
     DEFAULT_SHEET_WEB_VITRINA_UI_PATH, DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
@@ -162,7 +163,7 @@ def check_legacy_row_round_trip(browser, server, baseline):
 def run_browser(server, evidence):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = _launch_chromium(playwright)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
