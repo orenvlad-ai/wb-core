@@ -128,6 +128,8 @@ class HttpBackedSalesFunnelHistorySource:
                     timeout_seconds=timeout_seconds,
                     request_timestamps=request_timestamps,
                 )
+                from packages.adapters.search_campaign_observation import order_batch
+                order_batch(token, batch_date_from, batch_date_to, batch_nm_ids, payload)
                 if isinstance(payload, list):
                     merged_payload.extend(payload)
         return merged_payload

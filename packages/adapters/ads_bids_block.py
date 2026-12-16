@@ -65,6 +65,8 @@ class HttpBackedAdsBidsSource:
             base_url_env_var=self._base_url_env_var,
             default_timeout_seconds=self._default_timeout_seconds,
         )
+        from packages.adapters import search_campaign_observation as observation
+        started = observation.campaign_start()
         count_payload = self._get_json(
             url=f"{runtime.base_url}/adv/v1/promotion/count",
             token=runtime.token,
@@ -86,9 +88,12 @@ class HttpBackedAdsBidsSource:
                 if offset:
                     time.sleep(self._batch_sleep_seconds)
                 page = read_campaign_batch(get, "v2", ids[offset:offset + size], statuses=[9])
+                observation.check_page(page, ids[offset:offset + size])
                 if isinstance(page.get("adverts"), list):
                     adverts.extend(page["adverts"])
         rows = self._raw_rows(adverts, snapshot_date=request.snapshot_date, nm_ids=request.nm_ids)
+        observation.campaigns(runtime.token, request.snapshot_date, self.campaign_version,
+                              count_payload, adverts, started)
         return {
             "snapshot_date": request.snapshot_date,
             "requested_nm_ids": request.nm_ids,

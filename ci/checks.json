@@ -205,6 +205,8 @@
   "groups": {
     "wb_campaign_details": {
       "patterns": [
+        "packages/adapters/search_campaign_observation.py", "packages/application/search_campaign_alerts.py",
+        "apps/search_campaign_alerts_stand_smoke.py",
         "packages/adapters/wb_campaign_details.py", "packages/adapters/ads_bids_block.py",
         "packages/adapters/wb_promotion.py", "packages/adapters/search_cluster_cleaner_wb.py",
         "packages/application/wb_terminal_campaign_archive.py", "packages/application/change_registry_source_acquisition.py",
@@ -214,6 +216,7 @@
       "commands": [
         ["python3", "apps/wb_campaign_details_smoke.py"],
         ["python3", "apps/wb_campaign_cycle_stand_smoke.py"],
+        ["python3", "apps/search_campaign_alerts_stand_smoke.py"],
         ["python3", "apps/wb_terminal_campaign_archive_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]

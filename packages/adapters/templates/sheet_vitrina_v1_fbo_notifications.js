@@ -72,33 +72,53 @@
       dot.hidden = !items.some(function(item) { return !seen.includes(marker(item)); });
       if (!panel.hidden) markSeen();
     }
-    function openProducts(item) {
-      const workspace = document.querySelector('[data-unified-tab-button="sku-management"]');
-      const tab = document.querySelector('[data-sku-management-subtab="ads"]');
-      if (!tabs.includes("ads") || !tab || tab.disabled || !workspace) return;
-      close(false);
-      workspace.click();
-      tab.click();
-      const target = document.querySelector('[data-sku-management-subpanel="ads"]');
-      if (!target) return;
-      document.getElementById("notification-products")?.remove();
-      const section = document.createElement("section");
-      section.id = "notification-products";
-      section.className = "panel";
+    function products(item, section) {
+      section.replaceChildren();
       const heading = document.createElement("h3");
       heading.textContent = item.title + " · " + item.detail;
       const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "button secondary";
       dismiss.textContent = "Закрыть список";
-      dismiss.onclick = () => section.remove();
-      const products = document.createElement("ul");
+      dismiss.onclick = () => {
+        section.remove();
+        document.querySelector('[data-sku-management-subtab="ads"]')?.click();
+      };
+      const rows = document.createElement("ul");
       for (const row of item.rows) {
         const line = document.createElement("li");
-        line.textContent = [row.nm_id, row.name, "Остаток " + number(row.stock), "Заказы " + number(row.orders)].join(" · ");
-        products.append(line);
+        line.textContent = [row.nm_id, row.article, row.name, "Остаток " + number(row.stock),
+          "Заказы " + number(row.orders)].filter(Boolean).join(" · ");
+        rows.append(line);
       }
-      section.append(heading, products, dismiss);
+      section.append(heading, rows, dismiss);
+    }
+    async function openProducts(item) {
+      const workspace = document.querySelector('[data-unified-tab-button="sku-management"]');
+      const tab = document.querySelector('[data-sku-management-subtab="ads"]');
+      const target = document.querySelector('[data-sku-management-subpanel="ads"]');
+      if (!tabs.includes("ads") || !tab || tab.disabled || !workspace || !target) return;
+      let current;
+      try {
+        const prefs = await get(WEB_VITRINA_CONFIG.notification_prefs_path);
+        current = prefs.channels.ads && prefs.values.ads !== false && prefs.ads?.find(row => row.id === item.id);
+      } catch (_) {}
+      if (!current) {
+        document.getElementById("notification-products")?.remove();
+        feedback.textContent = "Список недоступен. Обновите уведомления.";
+        return;
+      }
+      close(false);
+      document.getElementById("notification-products")?.remove();
+      const section = document.createElement("section");
+      section.id = "notification-products";
+      section.dataset.shopKey = current.id;
+      section.className = "panel";
+      products(current, section);
       target.prepend(section);
-      dismiss.focus();
+      workspace.click();
+      tab.click();
+      section.querySelector("button").focus();
       section.scrollIntoView({block: "nearest"});
     }
     let pending = false;
@@ -118,6 +138,12 @@
         const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint,
                       bots: (prefs.values.bots ?? legacyBots) && botEndpoint};
         feeds.ads = tabs.includes("ads") && prefs.values.ads !== false ? prefs.ads || [] : [];
+        const section = document.getElementById("notification-products");
+        if (section) {
+          const current = feeds.ads.find(row => row.id === section.dataset.shopKey);
+          if (current) products(current, section);
+          else section.remove();
+        }
         root.hidden = !allowed && !botEndpoint && !prefs.channels?.ads;
         let failed = false, unavailable = false;
         await Promise.all(Object.entries(urls).map(async ([key, url]) => {
@@ -135,8 +161,11 @@
         available = true;
         feedback.textContent = failed ? "Не удалось обновить часть уведомлений." :
           items.length ? "" : unavailable ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
+        if (prefs.ads_unavailable) feedback.textContent += " Не удалось прочитать проверку кампаний.";
+        else if (prefs.ads_checked_at === null) feedback.textContent += " Поиск ещё не проверен.";
         if (!pending) render();
       } catch (_) {
+        document.getElementById("notification-products")?.remove();
         feedback.textContent = "Не удалось прочитать настройки уведомлений.";
       } finally {
         loading = false;
