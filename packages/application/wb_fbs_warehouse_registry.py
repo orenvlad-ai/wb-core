@@ -20,7 +20,7 @@ from packages.adapters.wb_content import (
     HttpBackedWbContentSource,
     WbContentCatalogSnapshot,
 )
-from packages.adapters.wb_fbs_orders import HttpBackedWbFbsOrdersSource
+from packages.adapters.wb_fbs_orders import HttpBackedWbFbsOrdersSource, stock_integer
 from packages.application.ff_pool_foundation import BALANCES_TABLE, FACILITIES_TABLE
 from packages.application.wb_fbs_mapping_evidence import (
     effective_mapping_official_evidence,
@@ -1097,10 +1097,10 @@ class WbFbsWarehouseRegistry:
             chunk = requested[offset : offset + MAX_STOCK_CHUNK]
             expected = set(chunk)
             for item in self.source.list_stocks(warehouse_id=warehouse, chrt_ids=chunk):
-                chrt = int(item.chrt_id)
+                chrt = stock_integer(item.chrt_id, "stock chrt_id", minimum=1)
                 if chrt in returned or chrt not in expected:
                     raise _DuplicateStockIdentity("unexpected or duplicate chrtId across stock chunks")
-                returned[chrt] = int(item.amount)
+                returned[chrt] = stock_integer(item.amount, "stock amount", minimum=0)
         return returned
 
     def _persist(

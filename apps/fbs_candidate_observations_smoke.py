@@ -203,6 +203,30 @@ class Candidates(TestCase):
         pair = result["facilities"]["fac_moscow"]["pairs"][str(NEW[0])][str(NEW[0]*10+1)]
         self.assertEqual((pair["origin"], pair["value"]), ("unknown", None))
 
+    def test_invalid_stock_values_cannot_prove_a_zero(self):
+        import json
+        key = NEW[3]*10
+        source = registry.HttpBackedWbFbsOrdersSource(max_retries=0)
+        with patch.dict(os.environ, WB_API_TOKEN="offline"):
+            for size, amount in ((key + .5, 0), (key, False), (key, .9), (True, 0), (key, -1)):
+                raw = json.dumps({"stocks": [{"chrtId": size, "amount": amount}]}).encode()
+                with self.subTest(size=size, amount=amount), patch.object(
+                        source, "_open_with_retry", return_value=(200, "application/json", raw)):
+                    with self.assertRaises(ValueError):
+                        source.list_stocks(warehouse_id=1, chrt_ids=[key])
+            raw = json.dumps({"stocks": [{"chrtId": str(key), "amount": 0}]}).encode()
+            with patch.object(source, "_open_with_retry", return_value=(200, "application/json", raw)):
+                self.assertEqual(source.list_stocks(warehouse_id=1, chrt_ids=[key])[0].amount, 0)
+        self.mixed()
+
+        class Invalid(Transport):
+            def list_stocks(self, **kwargs):
+                rows = super().list_stocks(**kwargs)
+                return [fbs.WbFbsStock(row.chrt_id, False) if row.chrt_id == key else row for row in rows]
+
+        self.assertTrue(self.collect(Invalid())["source_generation"]["complete"])
+        self.assertFalse(self.evening(self.read())["response_complete"])
+
     def test_failed_candidate_does_not_fail_normal_accounting_chunk(self):
         self.mixed()
         transport = Transport(fail=NEW[3]*10)
