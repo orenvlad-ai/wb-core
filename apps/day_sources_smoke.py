@@ -3,7 +3,7 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, fields, MISSING, replace
 from unittest.mock import patch
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -543,6 +543,188 @@ class TransferTests(TestCase):
                 calls.clear()
 
 
+class DelayedBuyoutTests(TestCase):
+    """Real temporal tables and dated source reader, no upstream or live data."""
+    days = ("2026-12-13", "2026-12-14")
+
+    def setUp(self):
+        from packages.application.day_source_reader import read_day_evidence
+        from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+        self.rt = RegistryUploadDbBackedRuntime(Path(self.enterContext(TemporaryDirectory())))
+        self.rt.day_source_reader = read_day_evidence
+        self.calls = []
+        self.now = datetime.fromisoformat("2026-12-20T06:00:00+04:00")
+        self.returned = {day: {101:(2, 0)} for day in self.days}
+
+    def seed(self, day, counts, *, legacy=False, expected=None):
+        at = (date.fromisoformat(day) + timedelta(days=1)).isoformat() + "T01:01:00Z"
+        items = [dict(date=day, nm_id=nm, metric="orderCount", value=n) for nm,n in counts.items()]
+        payload = dict(kind="success",date_from=day,date_to=day,count=len(items),items=items)
+        if not legacy:
+            payload["diagnostics"] = dict(requested_nm_ids=expected or list(counts),
+                                          batch_count=1,source_observed_at=at)
+        self.rt.save_temporal_source_slot_snapshot(source_key=sources.FUNNEL,snapshot_date=day,
+            snapshot_role="accepted_closed_day_snapshot",captured_at=at,payload=payload)
+        self.rt.save_temporal_source_snapshot(source_key=sources.FUNNEL,snapshot_date=day,
+                                               captured_at=at,payload=payload)
+
+    def original(self):
+        with closing(sqlite3.connect(self.rt.db_path)) as conn:
+            return [conn.execute("SELECT * FROM "+table+" WHERE source_key=? ORDER BY snapshot_date",
+                                 (sources.FUNNEL,)).fetchall()
+                    for table in ("temporal_source_snapshots","temporal_source_slot_snapshots")]
+
+    def execute(self, request):
+        self.calls.append(request)
+        items = [dict(date=d,nm_id=nm,metric=key,value=value)
+                 for d,rows in self.returned.items() if request.date_from <= d <= request.date_to
+                 for nm,(qty,rate) in rows.items()
+                 for key,value in (("orderCount",qty),("buyoutPercent",rate))]
+        return NS(result=NS(kind="success",items=items))
+
+    def capture(self, ids=(101,), pinned=None, at=None):
+        return deferred.capture_mature_buyout_percent_snapshots(runtime=self.rt,
+            sales_funnel_history_block=self, enabled_nm_ids=ids, now=self.now,
+            ordered_nm_ids_by_date=pinned, independent_orders=True, captured_at_factory=at)
+
+    def read(self):
+        return deferred.load_buyout_percent_snapshot_metrics(runtime=self.rt, snapshot_dates=self.days,
+                                                            nm_ids=[101],require_mature_capture=True)
+
+    def test_legacy_observation_survives_the_window_without_becoming_confirmation(self):
+        for day in self.days:
+            self.seed(day,{101:2},legacy=True)
+        before = self.original()
+        digest = deferred.buyout_source_payload_digest(self.rt,date_from=self.days[0],date_to=DAY)
+        result = self.capture()
+        self.assertEqual(result.requested_dates,self.days)
+        self.assertEqual((self.calls[0].date_from,self.calls[0].date_to),self.days)
+        self.assertEqual(self.calls[0].nm_ids,[101])
+        self.assertEqual(result.observed_dates,self.days)
+        repeated = self.capture()
+        self.assertEqual(len(self.calls),1)
+        for run in (result,repeated):
+            self.assertEqual(run.status,"partial")
+            self.assertEqual(run.failed_dates,self.days)
+            self.assertFalse(run.saved_dates or run.proof_dates)
+            for day in self.days:
+                self.assertEqual(run.dated_orders[day]["state"],"legacy")
+                self.assertFalse(run.dated_orders[day]["buyout_complete"])
+                self.assertEqual(run.dated_orders[day]["received_nm_ids"],[101])
+                proof = sources.metric_fact({"refresh_diagnostics":{"mature_buyout_capture":run.public()}},
+                    day,"SKU:101|buyoutPercent",0,source_key=deferred.BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY,
+                    expected_nm_ids=[101])
+                self.assertFalse(proof["response_complete"])
+        for day in self.days:
+            payload, at = self.rt.load_temporal_source_snapshot(
+                source_key=deferred.BUYOUT_OBSERVATION_SOURCE_KEY,snapshot_date=day)
+            self.assertEqual({r.metric:r.value for r in payload.items},{"orderCount":2,"buyoutPercent":0})
+            self.assertEqual(payload.requested_nm_ids,[101])
+            self.assertEqual(at,"2026-12-20T02:00:00Z")
+            self.assertEqual(self.rt.load_temporal_source_snapshot(
+                source_key=deferred.BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY,snapshot_date=day),(None,None))
+        self.assertEqual(self.read(),{})
+        self.assertEqual(self.original(),before)
+        self.assertEqual(digest,deferred.buyout_source_payload_digest(self.rt,date_from=self.days[0],date_to=DAY))
+
+    def test_original_candidates_are_collected_even_if_no_longer_enabled(self):
+        self.seed(self.days[0],{101:0})
+        self.seed(DAY,{101:2},expected=[101,202])
+        self.returned[DAY][202] = (1,.5)
+        self.returned[DAY][303] = (1,.5)
+        result = self.capture(ids=(303,),pinned={DAY:[303]})
+        self.assertEqual(self.calls[0].nm_ids,[101,202,303])
+        self.assertEqual(result.requested_dates,(DAY,))
+        self.assertEqual(result.observed_dates,(DAY,))
+        self.assertFalse(result.dated_orders[DAY]["buyout_complete"])
+        self.assertEqual(result.dated_orders[DAY]["state"],"dated_roster_conflict")
+        self.assertEqual(self.read(),{})
+        self.assertEqual(self.capture(ids=(303,),pinned={DAY:[303]}).status,"partial")
+        self.assertEqual(len(self.calls),1)
+
+    def test_expired_day_cannot_be_written_if_midnight_passes_in_flight(self):
+        for day in self.days:
+            self.seed(day,{101:2})
+        result = self.capture(at=lambda:"2026-12-20T19:01:00Z")
+        self.assertEqual(result.saved_dates,(DAY,))
+        self.assertEqual(result.failed_dates,(self.days[0],))
+        self.assertFalse(result.dated_orders[self.days[0]]["buyout_complete"])
+        self.assertEqual(set(self.read()[101]),{DAY})
+
+    def test_changed_weight_is_not_proof_and_corrected_zero_is_idempotent(self):
+        for day in self.days:
+            self.seed(day,{101:2})
+        before = self.original()
+        self.returned[DAY][101] = (1,0)
+        bad = self.capture()
+        self.assertEqual(bad.status,"partial")
+        self.assertEqual(bad.failed_dates,(DAY,))
+        self.assertEqual(bad.saved_dates,(self.days[0],))
+        self.assertFalse(bad.dated_orders[DAY]["buyout_complete"])
+        self.assertEqual(bad.dated_orders[DAY]["weight_mismatch_nm_ids"],[101])
+        self.assertNotIn(DAY,self.read()[101])
+        self.assertEqual(self.capture().requested_dates,(DAY,))
+        self.returned[DAY][101] = (2,0)
+        good = self.capture()
+        self.assertEqual(good.saved_dates,(DAY,))
+        self.assertTrue(good.dated_orders[DAY]["buyout_complete"])
+        self.assertEqual(self.capture().status,"already_captured")
+        self.assertEqual(len(self.calls),3)
+        metric = self.read()[101][DAY]
+        self.assertEqual((metric.buyout_percent,metric.order_count),(0,2))
+        self.assertEqual(self.original(),before)
+
+    def test_stored_mismatch_is_rejected_even_with_matching_version_and_total(self):
+        for day in self.days:
+            self.seed(day,{101:2,102:3})
+            self.returned[day] = {101:(2,0),102:(3,1)}
+        self.assertEqual(self.capture().status,"captured")
+        before = self.original()
+        source = deferred.BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY
+        data,at = self.rt.load_temporal_source_snapshot(source_key=source,snapshot_date=DAY)
+        for item in data.items:
+            if item.metric == "orderCount":
+                item.value = 5 - item.value
+        self.rt.save_temporal_source_snapshot(source_key=source,snapshot_date=DAY,captured_at=at,payload=data)
+        self.assertNotIn(DAY,self.read()[101])
+        self.assertNotEqual(deferred.resolve_buyout_percent_snapshot(runtime=self.rt,snapshot_date=DAY)[2],source)
+        self.returned[DAY] = {101:(3,0),102:(2,1)}
+        retry = self.capture()
+        self.assertEqual(retry.requested_dates,(DAY,))
+        self.assertEqual(retry.dated_orders[DAY]["weight_mismatch_nm_ids"],[101,102])
+        self.assertNotIn(DAY,self.read()[101])
+        self.assertEqual(self.original(),before)
+
+    def test_late_extra_order_or_new_sku_cannot_supply_its_own_weight(self):
+        for day in self.days:
+            self.seed(day,{101:2,102:0})
+        for nm in (102,999):
+            self.returned[DAY] = {101:(2,0),nm:(1,.5)}
+            result = self.capture()
+            self.assertEqual(result.failed_dates,(DAY,))
+            self.assertEqual(result.dated_orders[DAY]["weight_mismatch_nm_ids"],[nm])
+            self.assertFalse(result.dated_orders[DAY]["buyout_complete"])
+            self.assertNotIn(DAY,self.read()[101])
+
+    def test_mature_original_fallback_with_wrong_weight_cannot_close_the_week(self):
+        monday = date.fromisoformat(DAY)
+        for offset in range(7):
+            day = (monday + timedelta(days=offset)).isoformat()
+            self.seed(day,{101:2})
+            items = [dict(date=day,nm_id=101,metric="orderCount",value=1 if day == DAY else 2),
+                     dict(date=day,nm_id=101,metric="buyoutPercent",value=0)]
+            self.rt.save_temporal_source_snapshot(source_key=sources.FUNNEL,snapshot_date=day,
+                captured_at="2026-12-26T02:00:00Z",payload=dict(kind="success",items=items))
+        before = self.original()
+        result = deferred.build_three_closed_week_buyout_reference(runtime=self.rt,today=date(2026,12,27))
+        self.assertEqual(result["weeks"][-1]["invalid_dates"],[DAY])
+        self.assertEqual(result["weeks"][-1]["covered_day_count"],6)
+        self.assertEqual(result["ready_week_count"],0)
+        self.assertIsNone(result["weighted_average_pct"])
+        self.assertEqual(self.read(),{})
+        self.assertEqual(self.original(),before)
+
+
 class DayTests(TestCase):
     def test_material_inputs_in_publication(self):
         from apps.ads_partial_publication_smoke import partial
@@ -1043,8 +1225,12 @@ class DayTests(TestCase):
             runtime = NS(db_path=Path(tmp)/"isolated.db")
             with closing(sqlite3.connect(runtime.db_path)) as conn, conn:
                 conn.execute("CREATE TABLE temporal_source_slot_snapshots(source_key,snapshot_date,snapshot_role,captured_at,payload_json)")
+                original = api(ids=ids)
+                for row in original["items"]:
+                    if row["metric"] == "orderCount":
+                        row["value"] = row["nm_id"]
                 conn.execute("INSERT INTO temporal_source_slot_snapshots VALUES (?,?,?,?,?)",
-                             (sources.FUNNEL, DAY, "accepted_closed_day_snapshot", CLOSED, json.dumps(api(ids=ids))))
+                             (sources.FUNNEL, DAY, "accepted_closed_day_snapshot", CLOSED, json.dumps(original)))
             scope = deferred.original_order_scope(runtime, DAY)
             self.assertTrue(scope["complete"])
             self.assertEqual(scope["ordered_nm_ids"], list(ids))
