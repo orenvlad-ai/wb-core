@@ -773,8 +773,8 @@ class WbFbsWarehouseRegistry:
         positive_nm_ids = set(query_scope["nm_ids"])
         cards_by_nm: dict[int, list[Any]] = {}
         for card in snapshot.cards:
-            if card.nm_id is not None:
-                cards_by_nm.setdefault(int(card.nm_id), []).append(card)
+            if type(card.nm_id) is int and 0 < card.nm_id < 2**63:
+                cards_by_nm.setdefault(card.nm_id, []).append(card)
         missing_nm_ids = sorted(positive_nm_ids - set(cards_by_nm))
         duplicate_nm_ids = sorted(
             nm_id for nm_id in positive_nm_ids if len(cards_by_nm.get(nm_id) or []) != 1
@@ -785,10 +785,13 @@ class WbFbsWarehouseRegistry:
             cards = cards_by_nm.get(nm_id) or []
             if len(cards) != 1:
                 continue
-            if not cards[0].chrt_ids:
+            sizes = cards[0].chrt_ids
+            if (not sizes or any(type(c) is not int or not 0 < c < 2**63 for c in sizes)
+                    or len(set(sizes)) != len(sizes)):
                 empty_size_nm_ids.append(nm_id)
-            for chrt_id in cards[0].chrt_ids:
-                chrt_candidates.setdefault(int(chrt_id), set()).add(nm_id)
+                continue
+            for chrt_id in sizes:
+                chrt_candidates.setdefault(chrt_id, set()).add(nm_id)
         ambiguous_chrt_ids = sorted(
             chrt_id for chrt_id, owners in chrt_candidates.items() if len(owners) != 1
         )

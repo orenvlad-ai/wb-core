@@ -323,10 +323,14 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
         # checked source. Do not exempt an entire future SKU or a derived row.
         evidence['later_creation_zero_cells'] = {
             f"SKU:{nm}|{spec['key']}": key for rule in policies.values()
-            for spec in [rule['levels'].get('SKU')] if spec and not spec['inputs']
+            for spec in [rule['levels'].get('SKU')] if spec
             for key, candidates in excluded.items() if tuple(spec['sources']) == (key,) and not proof.issue(key)
+            # CTR is observed for individual SKUs. Only its aggregates use views as a weight.
+            if not spec['inputs'] or (key == ev.SEARCH and spec['key'] == 'ctr_current'
+                                      and tuple(spec['inputs']) == ('views_current',))
             for nm in candidates
-            if proof.sources[key].get('facts', {}).get(str(nm), {}).get(spec['key'], {}).get('value') == 0}
+            for value in [proof.sources[key].get('facts', {}).get(str(nm), {}).get(spec['key'], {}).get('value')]
+            if type(value) in (int, float) and value == 0}
     return dict(day=day, part=part, rules_version=context['rules']['version'], required=required,
         sources=sources, coverage=coverage, cells=cells, allowed_blanks=blanks,
         incomplete_reason=(problem if problem.startswith('finance_') else ''),

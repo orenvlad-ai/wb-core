@@ -203,6 +203,26 @@ class Candidates(TestCase):
         pair = result["facilities"]["fac_moscow"]["pairs"][str(NEW[0])][str(NEW[0]*10+1)]
         self.assertEqual((pair["origin"], pair["value"]), ("unknown", None))
 
+    def test_malformed_size_cannot_shrink_the_expected_card(self):
+        from packages.adapters.wb_content import _normalize_card
+        from dataclasses import replace
+        self.mixed()
+        nm = NEW[3]
+        key = nm*10
+        raw = {"nmID": nm, "sizes": [{"chrtID": str(key)}, {"chrtId": key + 1}]}
+        self.assertEqual(_normalize_card(raw).chrt_ids, [key, key + 1])
+        self.assertIsNone(_normalize_card(dict(raw, nmID=nm+.5)).nm_id)
+        snapshot = Catalog(self.ids).fetch_catalog_snapshot()
+        for malformed in (key+.5, False, True, None, str(key)+".1", key+1):
+            raw["sizes"][0]["chrtID"] = malformed
+            bad = _normalize_card(raw)
+            self.assertEqual(bad.chrt_ids, [])
+            cards = [bad if c.nm_id == nm else c for c in snapshot.cards]
+            with patch.object(Catalog, "fetch_catalog_snapshot", return_value=replace(snapshot, cards=cards)):
+                model = self.collect(Transport())
+            self.assertTrue(model["source_generation"]["complete"])
+        self.assertFalse(self.evening(self.read())["response_complete"])
+
     def test_invalid_stock_values_cannot_prove_a_zero(self):
         import json
         key = NEW[3]*10

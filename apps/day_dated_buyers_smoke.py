@@ -361,9 +361,11 @@ class DatedFunnel(TestCase):
         t = self.t
         os.environ["WBC_SKU_CATALOG_CYCLE_MODE"] = "unified"
         loaded = self.collect()
-        t.values.update({"SKU:103|orderCount": 0, "SKU:103|orderSum": 0})
+        keys = ("orderCount", "orderSum", "open_card_count", "view_count", "cartCount",
+                "addToWishlistCount", "views_current", "orders_current", "position_avg", "ctr_current")
+        t.values.update({"SKU:103|" + key: 0 for key in keys})
         t.values = {rid: v for rid, v in t.values.items()
-                    if rid.split("|")[-1] in ("orderCount", "orderSum", "total_orderCount", "total_orderSum")}
+                    if rid.split("|")[-1] in keys + ("total_orderCount", "total_orderSum")}
         plan, _ = self.finish(loaded.statuses)
         bridge.CalculationParametersBlock(runtime=t.runtime)
         bridge.ProxyV4ParametersBlock(runtime=t.runtime)
@@ -371,8 +373,13 @@ class DatedFunnel(TestCase):
             actual = _project(t.runtime, plan, t.state, bridge.STAMP, t.now)
         accepted = t.service.observe(DAY, "main", operation_id="orders", started_at=t.now.isoformat(),
             planned_at=bridge.STAMP, prepared=t.provider.prepare(plan, t.state, bridge.STAMP))["accepted"]
-        self.assertEqual(len(accepted["cells"]), 8)
+        self.assertEqual(len(accepted["cells"]), 26)
+        self.assertEqual(accepted["evidence"]["later_creation_zero_cells"]["SKU:103|ctr_current"], ev.SEARCH)
         self.assertTrue(_result(accepted, actual)["matches"])
+        ctr = actual["SKU:103|ctr_current"]
+        ctr["fields"][0] = 1
+        self.assertFalse(_result(accepted, actual)["matches"])
+        ctr["fields"][0] = 0
         cell = actual["SKU:103|orderCount"]
         for bad in (False, 1, -1, "0"):
             cell["fields"][0] = bad
