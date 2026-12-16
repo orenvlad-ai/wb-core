@@ -1850,6 +1850,16 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/day_ad_evidence.py",
+        "packages/application/day_material_coverage.py",
+        "packages/application/day_publication.py",
+        "packages/application/day_publication_inputs.py",
+        "packages/application/day_publication_protection.py",
+        "packages/application/day_publication_readback.py",
+        "packages/application/day_source_reader.py",
+        "packages/application/fbs_candidate_observations.py",
+        "packages/application/metric_day_calculations.py",
+        "packages/application/metric_day_proxy.py",
         "packages/application/metric_completeness.py",
         "packages/application/metric_day_evidence.py",
         "packages/application/metric_directory.py",

@@ -1280,8 +1280,13 @@ class SheetVitrinaV1LivePlanBlock:
         if current_date >= EFFECTIVE_DATE and catalog_scope["catalog_version"] != cycle_catalog.version and cycle_catalog.version:
             from packages.application.ready_publication import ReadyPublicationConflict
             raise ReadyPublicationConflict("ready_collection_catalog_version_changed")
+        request_catalog = cycle_catalog
         if _collection is not None and not _collect_only:
-            cycle_catalog = cycle_catalog.with_request_facts(_collection.effects["request_facts"])
+            # Reproduce the actual request with its original independent evidence.
+            # New facts belong to the resulting coverage and the next collection.
+            initial = _collection.effects["request_facts"]
+            request_catalog = replace(cycle_catalog, retained_by_date=initial)
+            cycle_catalog = cycle_catalog.with_request_facts(initial)
             request_scope = _collection.effects["collection_diagnostics"]["sku_catalog_scopes"]
         else:
             request_scope = cycle_catalog.public()
@@ -1290,7 +1295,7 @@ class SheetVitrinaV1LivePlanBlock:
         if cycle_catalog.mode == "unified":
             enabled_config = cycle_catalog.config("full")
         if cycle_catalog.version and current_date >= EFFECTIVE_DATE:
-            enabled_config = cycle_catalog.request_config(enabled_config)
+            enabled_config = request_catalog.request_config(enabled_config)
         buyout_fetch_nm_ids, buyout_confirmation_nm_ids = _buyout_capture_scopes(
             reporting_config_items=enabled_config,
             registry_config_items=current_state.config_v2,
