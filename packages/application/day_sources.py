@@ -80,43 +80,142 @@ def buyer_times(item, day):
     return result
 
 
-def campaign_coverage(data, day, *, roster=None, outside=(), activity=None):
-    """An absent campaign needs independent dated membership, activity AND charge proofs."""
+def _ids(values):
+    return (isinstance(values, list) and all(type(i) is int and i > 0 for i in values)
+            and len(values) == len(set(values)))
+
+
+def _version(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _ad_scope(catalog, day):
+    """Only an explicit, dated decision can exempt a campaign member."""
+    scopes = catalog.get("day_scopes")
+    scope = scopes.get(day) if isinstance(scopes, dict) else None
+    if (not isinstance(scope, dict) or scope.get("business_date") != day or catalog.get("error")
+            or not _version(catalog.get("catalog_version")) or not _version(scope.get("scope_version"))
+            or not _ids(scope.get("candidate_nm_ids")) or not isinstance(scope.get("assortment_state"), dict)):
+        return None, set()
+    excluded = {nm for nm in scope["candidate_nm_ids"] if scope["assortment_state"].get(str(nm)) == "excluded"}
+    for key in ("working_nm_ids", "pending_nm_ids", "unknown_assortment_nm_ids", "unmapped_nm_ids",
+                "applicable_nm_ids", "auto_required_nm_ids", "auto_reconciliation_nm_ids"):
+        if not _ids(scope.get(key, [])):
+            return None, set()
+        excluded.difference_update(scope.get(key, []))
+    return scope["scope_version"], excluded
+
+
+def _batch_returned(batch, day):
+    if not isinstance(batch, dict):
+        return False
+    requested = batch.get("expected_campaign_ids")
+    received = batch.get("returned_campaign_ids")
+    return bool(requested and _ids(requested) and _ids(received) and set(received) <= set(requested)
+                and batch.get("source_date") == day and batch.get("status") == "returned"
+                and batch.get("response_kind", "array") == "array" and _version(batch.get("digest"))
+                and not any(batch.get(k) for k in ("duplicate_campaign_ids", "unexpected_campaign_ids",
+                    "invalid_campaign_identity_count", "noncanonical_campaign_ids", "positive_sum_empty_days_campaign_ids",
+                    "missing_metric_fields", "invalid_metric_fields"))
+                and _same_ids_if_present(batch, "missing_campaign_ids", set(requested) - set(received)))
+
+
+def _same_ids_if_present(record, key, ids):
+    return key not in record or (_ids(record[key]) and set(record[key]) == ids)
+
+
+def campaign_coverage(data, day, *, roster=None, catalog=None, activity=None):
+    """Validate the response before considering any independent omission proof."""
     expected = data.get("expected_campaign_ids")
-    batches = data.get("batches") or []
-    returned = data.get("returned_campaign_ids") or []
-    observed = set(data.get("observed_campaign_ids", [] if data.get("partial_observation_contract") else returned))
-    if (not expected or len(expected) != len(set(expected)) or len(set(returned)) != len(returned)
-            or data.get("source_date") != day or data.get("batch_count") != len(batches)
-            or set(returned) - set(expected) or observed - set(returned)
-            or any(not isinstance(b.get("expected_campaign_ids"), list) or not isinstance(b.get("returned_campaign_ids"), list) for b in batches)
+    batches = data.get("batches")
+    returned = data.get("returned_campaign_ids")
+    observed = data.get("observed_campaign_ids", None if data.get("partial_observation_contract") else returned)
+    if (not expected or not _ids(expected) or not _ids(returned) or not _ids(observed)
+            or data.get("source_date") != day or not isinstance(batches, list)
+            or type(data.get("batch_count")) is not int or data["batch_count"] != len(batches)
+            or set(returned) - set(expected) or set(observed) - set(returned)
+            or not all(_batch_returned(b, day) for b in batches)
             or Counter(i for b in batches for i in b["expected_campaign_ids"]) != Counter(expected)
             or Counter(i for b in batches for i in b["returned_campaign_ids"]) != Counter(returned)
-            or any(b.get("source_date") != day or b.get("status") != "returned" or not b.get("digest")
-                   or set(b["returned_campaign_ids"]) - set(b["expected_campaign_ids"]) for b in batches)
+            or not _same_ids_if_present(data, "attempted_campaign_ids", set(expected))
+            or not _same_ids_if_present(data, "missing_campaign_ids", set(expected) - set(returned))
+            or not _same_ids_if_present(data, "missing_from_received_batches_campaign_ids", set(expected) - set(returned))
+            or not _same_ids_if_present(data, "no_statistics_campaign_ids", set(returned) - set(observed))
+            or not _same_ids_if_present(data, "unresolved_campaign_ids", set(expected) - set(observed))
             or data.get("unclassified_platform_campaign_ids") or data.get("response_error_campaign_ids")
-            or data.get("not_attempted_campaign_ids")):
+            or data.get("not_attempted_campaign_ids") or data.get("duplicate_campaign_ids")):
         return False, []
-    omitted = sorted(set(expected) - observed)
-    binding = data.get("dated_roster") or {}
-    if (not omitted and binding.get("state") == "caller_qualified_dated_roster"
-            and binding.get("snapshot_date") == day and binding.get("evidence_digest")
-            and binding.get("account_ref") and binding.get("evidence_ref")
-            and Counter(binding.get("campaign_ids", [])) == Counter(expected)):
+    omitted = sorted(set(expected) - set(observed))
+    binding = data.get("dated_roster")
+    if binding is not None:
+        if (not isinstance(binding, dict) or binding.get("state") != "caller_qualified_dated_roster"
+                or binding.get("snapshot_date") != day or not binding.get("evidence_digest")
+                or not binding.get("account_ref") or not binding.get("evidence_ref")
+                or not _ids(binding.get("campaign_ids")) or set(binding["campaign_ids"]) != set(expected)):
+            return False, omitted
+        if not omitted and not roster:
+            return True, []
+    if (not isinstance(roster, dict) or roster.get("date") != day or not _version(roster.get("version"))
+            or roster.get("complete") is not True):
+        return False, omitted
+    members = roster.get("members")
+    if (not isinstance(members, dict) or set(members) != {str(i) for i in expected}
+            or any(not ids or not _ids(ids) for ids in members.values())):
+        return False, omitted
+    if binding and any(k in roster and roster[k] != binding[k] for k in ("account_ref", "evidence_digest")):
+        return False, omitted
+    if not omitted:
         return True, []
-    if not roster or roster.get("date") != day or not roster.get("version") or roster.get("complete") is not True:
+    if not isinstance(catalog, dict) or not isinstance(activity, dict):
         return False, omitted
-    members = roster.get("members") or {}
-    if set(members) != {str(i) for i in expected}:
-        return False, omitted
+    scope_version, excluded = _ad_scope(catalog, day)
+    # The roster, activity ledger and catalog have separate revisions. A
+    # cross-reference, when present, must identify the exact version it names.
+    versions = {"scope_version": scope_version, "catalog_version": catalog.get("catalog_version"),
+                "campaign_roster_version": roster["version"]}
     for campaign in omitted:
         ids = members[str(campaign)]
-        fact = (activity or {}).get(str(campaign), {})
-        if (not ids or not set(ids) <= set(outside) or fact.get("date") != day
-                or not fact.get("version") or fact.get("active") is not False
-                or fact.get("charges") != 0 or isinstance(fact.get("charges"), bool)):
+        fact = activity.get(str(campaign))
+        if (not set(ids) <= excluded or not isinstance(fact, dict) or fact.get("date") != day
+                or not _version(fact.get("version")) or fact.get("active") is not False
+                or fact.get("charges") != 0 or isinstance(fact.get("charges"), bool)
+                or any(key in record and record[key] != value for record in (data, roster, fact)
+                       for key, value in versions.items())):
             return False, omitted
     return True, omitted
+
+
+def _ad_response(data, diagnostics, kind, day, requested, received):
+    """A campaign exemption cannot repair missing SKU rows or a changed request."""
+    items = data.get("items")
+    if (kind not in ("success", "incomplete") or data.get("snapshot_date") != day
+            or not isinstance(items, list) or not items or len(received) != len(items)
+            or type(data.get("count")) is not int or data["count"] != len(items)
+            or not set(received) <= set(requested)):
+        return False
+    if kind == "incomplete" or data.get("kind") == "incomplete" or diagnostics.get("partial_observation_contract"):
+        missing = set(requested) - set(received)
+        return (diagnostics.get("partial_observation_contract") == "ads_partial_observed_v1"
+                and bool(diagnostics.get("observed_campaign_ids")) and diagnostics.get("zero_fill_applied") is False
+                and type(data.get("covered_count")) is int and data["covered_count"] == len(received)
+                and type(data.get("requested_count")) is int and data["requested_count"] == len(requested)
+                and all(_ids(d.get("missing_nm_ids")) and set(d["missing_nm_ids"]) == missing
+                        for d in (data, diagnostics)))
+    return True
+
+
+def _morning_observation(key, day, clock, attempt):
+    cutoff = morning(day)
+    if not clock or clock < cutoff:
+        return False
+    if key != "ads_compact":
+        return True
+    batches = attempt.get("batches") if isinstance(attempt, dict) else None
+    # The response timestamp is the end of collection. It cannot certify an
+    # earlier batch, including when the request straddles the morning boundary.
+    return bool(isinstance(batches, list) and batches and all(
+        isinstance(batch, dict) and (at := stamp(batch.get("source_observed_at"))) is not None
+        and cutoff <= at <= clock for batch in batches))
 
 
 def bid_current(receipt, changed_at):
@@ -169,7 +268,7 @@ def source_receipt(key, day, requested, status, payload, *, current=False):
         complete &= (sorted(evidence.get("requested_nm_ids", [])) == expected
                      and (evidence.get("batch_count") or 0) > 0 and set(received) <= set(expected))
     if key in (FUNNEL, IMPRESSIONS, SEARCH, "ads_compact"):
-        fresh = bool(clock and clock >= morning(day))
+        fresh = _morning_observation(key, day, clock, evidence)
     else:
         fresh = bool(clock and business_date_iso(clock) == day)
     if key == BUYER:
@@ -191,17 +290,17 @@ def source_receipt(key, day, requested, status, payload, *, current=False):
                            non_target_row_count=evidence.get("non_target_row_count"))
         fresh = bool(clock and clock.date().isoformat() >= day)
     elif key == "ads_compact":
-        complete, omitted = campaign_coverage(evidence, day, roster=evidence.get("campaign_roster"),
-                                              outside=evidence.get("outside_nm_ids", []),
-                                              activity=evidence.get("campaign_activity"))
-        complete &= status.kind in ("success", "incomplete") and actual == day and len(received) == len(raw)
+        # Transport diagnostics cannot grant an assortment exception. Only
+        # bind_material_inputs has the dated SKU scope and independent charges.
+        complete, omitted = campaign_coverage(evidence, day)
         attempt_keys = ("source_date", "expected_campaign_ids", "returned_campaign_ids", "observed_campaign_ids",
                         "batches", "batch_count", "dated_roster", "partial_observation_contract",
-                        "unclassified_platform_campaign_ids", "response_error_campaign_ids", "not_attempted_campaign_ids")
+                        "unclassified_platform_campaign_ids", "response_error_campaign_ids", "not_attempted_campaign_ids",
+                        "duplicate_campaign_ids", "catalog_version", "scope_version", "campaign_roster_version",
+                        "attempted_campaign_ids", "missing_campaign_ids", "missing_from_received_batches_campaign_ids",
+                        "no_statistics_campaign_ids", "unresolved_campaign_ids")
         details["attempt"] = {k: evidence[k] for k in attempt_keys if k in evidence}
-        details["valid_response"] = (status.kind in ("success", "incomplete") and actual == day
-                                     and len(received) == len(raw) == data.get("count", len(raw))
-                                     and set(received) <= set(expected))
+        details["valid_response"] = _ad_response(data, evidence, status.kind, day, expected, received)
         complete &= details["valid_response"]
         details.update(expected_campaign_ids=evidence.get("expected_campaign_ids"),
                        returned_campaign_ids=evidence.get("returned_campaign_ids"),
@@ -432,6 +531,10 @@ def metric_fact(metadata, day, row_id, value, *, source_key, expected_nm_ids, pr
     received = source.get("received_nm_ids")
     stamp_at = source.get("source_observed_at")
     fresh = source.get("fresh")
+    if fresh and source_key in (FUNNEL, IMPRESSIONS, SEARCH, "ads_compact"):
+        clock = stamp(stamp_at)
+        fresh = (source.get("source_as_of_date") == day
+                 and _morning_observation(source_key, day, clock, source.get("attempt")))
     origin = "missing" if value in (None, "") else "zero" if value == 0 else "value"
     details = {}
     if "orders" in source:
@@ -463,6 +566,12 @@ def metric_fact(metadata, day, row_id, value, *, source_key, expected_nm_ids, pr
                 details["pairs"] = {facility: w["pairs"].get(str(nm), {}) for facility, w
                                     in source.get("facilities", {}).items()}
             details["last_observed_at"] = source.get("last_observed_at")
+            details["quantity_complete"] = details.get("source_value") is not None
+            if source.get("facilities"):
+                from packages.application.sheet_vitrina_v1_inventory_planning import INVENTORY_FBS_FACILITY_PREFIX
+                if name.startswith(INVENTORY_FBS_FACILITY_PREFIX):
+                    facility = name.removeprefix(INVENTORY_FBS_FACILITY_PREFIX)
+                    stamp_at = source["facilities"][facility]["source_observed_at"]
     if nm is not None and source_key == BUYER:
         stamp_at = source.get("metric_times", {}).get(str(nm), {}).get(key)
         fresh = bool(stamp_at)
@@ -513,21 +622,24 @@ def _bid_changes(conn, day, receipt, independent=None):
 
 
 def _qualify_ads(receipt, catalog, day, independent):
-    if not receipt.get("valid_response"):
+    """Recompute from the original attempt and this pinned read, even after evidence loss."""
+    if not receipt.get("valid_response") or not isinstance(receipt.get("attempt"), dict):
+        receipt["response_complete"] = False
         return
-    if not independent.campaign_roster and not receipt.get("verification_version"):
-        return
-    working = catalog.get("working_nm_ids_by_date", {}).get(day)
-    unknown = catalog.get("unknown_assortment_nm_ids_by_date", {}).get(day)
-    outside = set()
-    if catalog.get("catalog_version") and not catalog.get("error") and working is not None and unknown is not None:
-        outside = (set(catalog.get("fact_nm_ids", [])) - set(working) - set(unknown)
-                   - set(catalog.get("unresolved_nm_ids_by_date", {}).get(day, [])))
-    complete, omitted = campaign_coverage(receipt["attempt"], day, roster=independent.campaign_roster,
-                                        outside=outside, activity=independent.campaign_activity)
+    if independent.date != day or not _version(independent.version):
+        independent = DatedEvidence(day, "")
+    catalog = catalog if isinstance(catalog, dict) else {}
+    roster = independent.campaign_roster
+    activity = independent.campaign_activity
+    complete, omitted = campaign_coverage(receipt["attempt"], day, roster=roster,
+                                         catalog=catalog, activity=activity)
+    scope_version, _ = _ad_scope(catalog, day) if omitted else (None, set())
     receipt.update(response_complete=complete, omitted_campaign_ids=omitted,
                    verification_version=independent.version, catalog_version=catalog.get("catalog_version"),
-                   campaign_roster_version=independent.campaign_roster.get("version"))
+                   scope_version=scope_version,
+                   campaign_roster_version=roster.get("version") if isinstance(roster, dict) else None,
+                   campaign_activity_versions={str(i): activity[str(i)].get("version") for i in omitted
+                       if isinstance(activity, dict) and isinstance(activity.get(str(i)), dict)})
     receipt.setdefault("observation_version", receipt["version"])
     receipt["version"] = digest(canonical({k: v for k, v in receipt.items() if k != "version"}))
 

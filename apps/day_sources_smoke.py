@@ -1,5 +1,6 @@
 """Offline contracts for source observations. Never load a production profile."""
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import asdict, fields, MISSING, replace
 from unittest.mock import patch
 from datetime import datetime
@@ -45,6 +46,18 @@ def api(*, ids=(NM,), at=CLOSED):
                 diagnostics=dict(source_observed_at=at, requested_nm_ids=list(ids), batch_count=1))
 
 
+def ad_catalog():
+    """Public day scope from the 0242 roster example, reduced to the input fields."""
+    scope = dict(business_date=DAY, candidate_nm_ids=[101, 102, 104],
+                 assortment_state={"101": "included", "102": "pending", "104": "excluded"},
+                 working_nm_ids=[101], pending_nm_ids=[102], unknown_assortment_nm_ids=[],
+                 unmapped_nm_ids=[], ordered_nm_ids=[102], applicable_nm_ids=[101, 102],
+                 auto_required_nm_ids=[102], auto_reconciliation_nm_ids=[101], scope_version="scope-14")
+    return dict(catalog_version="catalog-rev", mode="unified", fact_nm_ids=[101, 102, 103, 104],
+                working_nm_ids_by_date={DAY: [101]}, day_scopes={DAY: scope},
+                unknown_assortment_nm_ids_by_date={DAY: []}, unresolved_nm_ids_by_date={DAY: []})
+
+
 def metrics_for(lookup, keys, config):
     catalog = {key: MetricV2Item(key, True, scope, key, "metric", ref, True, "number", i, "WB")
                for i, (key, scope, ref) in enumerate(keys)}
@@ -56,18 +69,19 @@ class DayTests(TestCase):
     def test_material_inputs_in_publication(self):
         from apps.ads_partial_publication_smoke import partial
         from apps.sheet_vitrina_v1_order_price_cutover_smoke import plan
-        payload = asdict(partial(day=DAY))
+        catalog = ad_catalog()
+        requested = catalog["fact_nm_ids"]
+        payload = asdict(partial(day=DAY, nms=requested))
         payload["diagnostics"]["source_observed_at"] = CLOSED
-        ads = receipt("ads_compact", payload, (101, 102))
+        payload["diagnostics"]["batches"][0]["source_observed_at"] = CLOSED
+        ads = receipt("ads_compact", payload, requested)
         self.assertFalse(ads["response_complete"])
         bids = dict(requested_nm_ids=[101], response_complete=True, fresh=True,
                     source_observed_at=DAY+"T17:00:00+04:00", version="sample")
-        catalog = dict(catalog_version="x", fact_nm_ids=[101, 102], working_nm_ids_by_date={DAY: [101]},
-                       unknown_assortment_nm_ids_by_date={DAY: []})
         initial = replace(plan([0, 0, 0]), metadata=dict(sku_catalog_scopes=catalog, day_sources_v1={
             DAY: dict(ads_compact=ads, ads_bids=bids, stocks=dict(requested_nm_ids=[NM]))}))
         evidence = sources.DatedEvidence(DAY, "v", campaign_roster=dict(date=DAY, version="catalog", complete=True,
-            members={"5": [101], "6": [102]}),
+            members={"5": [101], "6": [104]}),
             campaign_activity={"6": dict(date=DAY, version="events", active=False, charges=0)},
             campaign_changes={101: EVENING})
         key = (1, NM, 3, "m")
@@ -96,6 +110,18 @@ class DayTests(TestCase):
               patch.object(stocks, "_complete_source_generation", return_value=generation)):
             verified = bind(initial, evidence)
             self.assertTrue(facts(verified)["ads_compact"]["response_complete"])
+            proof = facts(verified)["ads_compact"]
+            self.assertEqual(proof["scope_version"], "scope-14")
+            self.assertEqual(proof["campaign_activity_versions"], {"6": "events"})
+            self.assertEqual(proof["observation_version"], ads["version"])
+            self.assertEqual(proof["source_observed_at"], CLOSED)
+            revised = deepcopy(verified)
+            updated = revised.metadata["sku_catalog_scopes"]["day_scopes"][DAY]
+            updated["assortment_state"]["104"] = "pending"
+            updated["scope_version"] = "scope-changed"
+            rejected = facts(bind(revised, evidence))["ads_compact"]
+            self.assertFalse(rejected["response_complete"])
+            self.assertNotEqual(proof["version"], rejected["version"])
             self.assertEqual(pair(verified)["origin"], "verified_absence")
             self.assertEqual(facts(verified)["ads_bids"]["stale_nm_ids"], [101])
             self.assertEqual(facts(verified), facts(bind(verified, evidence)))
@@ -224,21 +250,215 @@ class DayTests(TestCase):
         self.assertEqual(rating_from_stars([0, 0, 0, 1, 3]), 4.75)
 
     def test_campaign_roster_and_independent_charges(self):
-        batch = dict(source_date=DAY, digest="b", expected_campaign_ids=[5, 6],
+        batch = dict(source_date=DAY, digest="batch", expected_campaign_ids=[5, 6],
                      returned_campaign_ids=[5], status="returned")
         stats = dict(batch, batch_count=1, batches=[batch], observed_campaign_ids=[5])
-        self.assertFalse(sources.campaign_coverage(stats, DAY)[0])
-        roster = dict(date=DAY, version="a", complete=True, members={"5": [NM], "6": [11, 12]})
-        fact = dict(date=DAY, version="b", charges=0, active=False)
-        def check(outside, **change):
-            return sources.campaign_coverage(stats, DAY, roster=roster, outside=outside,
-                                             activity={"6": dict(fact, **change)})[0]
-        self.assertTrue(check([11, 12]))
-        self.assertFalse(check([11]))
-        self.assertFalse(check([11, 12], charges=0.01))
-        self.assertFalse(check([11, 12], active=True))
-        stats["batches"] = [dict(batch, status="error")]
-        self.assertFalse(check([11, 12]))
+        def qualify(ids, *, attempt=stats, catalog=None, roster=None, fact=None, date=DAY, version="v"):
+            r = dict(version="v", valid_response=True, attempt=attempt)
+            evidence = sources.DatedEvidence(date, version, campaign_roster={
+                "date": DAY, "version": "dated", "complete": True, "members": {"5": [101], "6": ids},
+                **(roster or {})}, campaign_activity={"6": {
+                    "date": DAY, "version": "list", "charges": 0, "active": False, **(fact or {})}})
+            sources._qualify_ads(r, ad_catalog() if catalog is None else catalog, DAY, evidence)
+            return r["response_complete"]
+
+        for nm in (101, 102, 103, 104):
+            with self.subTest(nm=nm):
+                self.assertEqual(qualify([nm]), nm == 104)
+        self.assertFalse(qualify([104, 102]))
+        for ids in ([], [104, 104], [104, 103], [104, 101], [104.0]):
+            self.assertFalse(qualify(ids))
+        catalog = ad_catalog()
+        scope = catalog["day_scopes"][DAY]
+        self.assertFalse(qualify([104], catalog=dict(catalog, day_scopes={})))
+        self.assertFalse(qualify([104], catalog=dict(catalog, error="unknown")))
+        for change in (dict(business_date="2026-12-15"), dict(scope_version=None),
+                       dict(assortment_state={"104": "unknown"}), dict(assortment_state={}),
+                       dict(unmapped_nm_ids=[104]), dict(unknown_assortment_nm_ids=[104]),
+                       dict(candidate_nm_ids=[101, 102]), dict(pending_nm_ids=[104])):
+            self.assertFalse(qualify([104], catalog=dict(catalog, day_scopes={DAY: dict(scope, **change)})))
+        scope["candidate_nm_ids"].append(105)
+        scope["assortment_state"]["105"] = "excluded"
+        catalog["fact_nm_ids"].append(105)
+        self.assertTrue(qualify([104, 105], catalog=catalog))
+        for change in (dict(charges=.01), dict(charges=False), dict(charges=None), dict(active=True),
+                       dict(active=None), dict(date="2026-12-15"), dict(version=""),
+                       dict(campaign_roster_version="older"), dict(scope_version="scope-15")):
+            self.assertFalse(qualify([104], fact=change))
+        for change in (dict(date="2026-12-15"), dict(version=None), dict(complete=False),
+                       dict(members={"6": [104]}), dict(members={"5": [], "6": [104]}),
+                       dict(catalog_version="different"), dict(scope_version="different")):
+            self.assertFalse(qualify([104], roster=change))
+        self.assertTrue(qualify([104], fact=dict(campaign_roster_version="dated"),
+                                roster=dict(scope_version="scope-14", catalog_version="catalog-rev")))
+        self.assertFalse(qualify([104], date="2026-12-15"))
+        self.assertFalse(qualify([104], version=""))
+        for change in (dict(batches=[]), dict(batch_count=2), dict(batches=[dict(batch, status="error")]),
+                       dict(batches=[dict(batch, expected_campaign_ids=[5])]), dict(not_attempted_campaign_ids=[6]),
+                       dict(duplicate_campaign_ids=[5]), dict(returned_campaign_ids=None),
+                       dict(response_error_campaign_ids=[6]), dict(campaign_roster_version="different"),
+                       dict(observed_campaign_ids=[5, 6]), dict(dated_roster={"campaign_ids": [5]})):
+            self.assertFalse(qualify([104], attempt=dict(stats, **change)))
+
+    def test_campaign_omission_needs_complete_batches(self):
+        def batch(campaign, returned):
+            return dict(source_date=DAY, digest="digest", expected_campaign_ids=[campaign],
+                        returned_campaign_ids=returned, status="returned", response_kind="array")
+        full, empty = batch(5, [5]), batch(6, [])
+        stats = dict(source_date=DAY, expected_campaign_ids=[5, 6], returned_campaign_ids=[5],
+            observed_campaign_ids=[5], batch_count=2, batches=[full, empty])
+        roster = dict(date=DAY, version="dated", complete=True, members={"5": [101], "6": [104]})
+        evidence = sources.DatedEvidence(DAY, "v", campaign_roster=roster,
+            campaign_activity={"6": dict(date=DAY, version="events", active=False, charges=0)})
+        def complete(attempt, proof=evidence):
+            r = dict(version="original", valid_response=True, attempt=attempt)
+            sources._qualify_ads(r, ad_catalog(), DAY, proof)
+            return r["response_complete"]
+        self.assertTrue(complete(stats))
+        for second in (dict(empty, response_kind="null"), dict(empty, response_kind="object"),
+                       dict(empty, status="error"), dict(empty, digest=None), dict(empty, missing_campaign_ids=[])):
+            self.assertFalse(complete(dict(stats, batches=[full, second])))
+        for change in (dict(batches=[full]), dict(attempted_campaign_ids=[5]),
+                       dict(no_statistics_campaign_ids=[5]), dict(missing_from_received_batches_campaign_ids=[]),
+                       dict(unresolved_campaign_ids=[]), dict(missing_campaign_ids=[5])):
+            self.assertFalse(complete(dict(stats, **change)))
+        returned = dict(stats, returned_campaign_ids=[5, 6], batches=[full, batch(6, [6])],
+                        no_statistics_campaign_ids=[6], unresolved_campaign_ids=[6])
+        self.assertTrue(complete(returned))
+        self.assertFalse(complete(returned, sources.DatedEvidence(DAY, "")))
+        self.assertFalse(complete(dict(returned, observed_campaign_ids=[5, 6])))
+        binding = dict(state="caller_qualified_dated_roster", campaign_ids=[5, 6], snapshot_date=DAY,
+                       account_ref="account", evidence_ref="roster", evidence_digest="sha256:" + "a" * 64)
+        self.assertFalse(complete(dict(stats, dated_roster=binding), sources.DatedEvidence(DAY, "")))
+        observed = dict(stats, batches=[full, batch(6, [6])], observed_campaign_ids=[5, 6],
+                        returned_campaign_ids=[5, 6], dated_roster=binding)
+        self.assertTrue(complete(observed, sources.DatedEvidence(DAY, "")))
+
+    def test_campaign_transport_cannot_grant_exclusion(self):
+        from apps.ads_partial_publication_smoke import partial
+        data = asdict(partial(day=DAY))
+        roster = dict(date=DAY, version="r", complete=True, members={"5": [101], "6": [102]})
+        activity = {"6": dict(date=DAY, version="events", active=False, charges=0)}
+        data["diagnostics"].update(campaign_activity=activity, campaign_roster=roster, outside_nm_ids=[102],
+                                   source_observed_at=CLOSED, scope_version="scope-14")
+        r = receipt("ads_compact", data, (101, 102))
+        self.assertFalse(r["response_complete"])
+        self.assertEqual(r["omitted_campaign_ids"], [6])
+        self.assertNotIn("outside_nm_ids", r["attempt"])
+        proof = sources.DatedEvidence(DAY, "v", campaign_roster=roster, campaign_activity=activity)
+        sources._qualify_ads(r, ad_catalog(), DAY, proof)
+        self.assertFalse(r["response_complete"])
+        r.update(response_complete=True)
+        sources._qualify_ads(r, ad_catalog(), DAY, sources.DatedEvidence(DAY, ""))
+        self.assertFalse(r["response_complete"])
+        data["diagnostics"]["batches"] = []
+        roster["members"]["6"] = [104]
+        damaged = receipt("ads_compact", data, (101, 102))
+        sources._qualify_ads(damaged, ad_catalog(), DAY, proof)
+        self.assertFalse(damaged["response_complete"])
+
+    def test_partial_campaign_sku_coverage_and_empty_statistics(self):
+        from apps.ads_partial_publication_smoke import partial, campaign
+        catalog = ad_catalog()
+        ids = catalog["fact_nm_ids"]
+        roster = dict(date=DAY, version="r", complete=True, members={"5": [101], "6": [104]})
+        evidence = sources.DatedEvidence(DAY, "v", campaign_roster=roster,
+            campaign_activity={"6": dict(date=DAY, version="a", active=False, charges=0)})
+
+        def verified(payload, requested=ids):
+            proof = receipt("ads_compact", payload, requested)
+            sources._qualify_ads(proof, catalog, DAY, evidence)
+            return proof["response_complete"]
+
+        data = asdict(partial(day=DAY, nms=ids))
+        self.assertTrue(verified(data))
+        for change in (dict(items=[], count=0), dict(covered_count=2), dict(requested_count=3),
+                       dict(missing_nm_ids=[]), dict(count=0), dict(covered_count=True)):
+            self.assertFalse(verified(dict(data, **change)))
+        self.assertFalse(verified(data, ids + [105]))
+        self.assertFalse(verified(data, [101, 102, 104, 105]))
+        for change in (dict(missing_nm_ids=[]), dict(zero_fill_applied=True), dict(observed_campaign_ids=[])):
+            self.assertFalse(verified(dict(data, diagnostics=dict(data["diagnostics"], **change))))
+        empty = dict(campaign(day=DAY, zero=True), advertId=6, days=[])
+        data = asdict(partial([[campaign(day=DAY), empty]], day=DAY, nms=ids))
+        self.assertTrue(verified(data))
+        roster["members"]["6"] = [102]
+        self.assertFalse(verified(data))
+        data["diagnostics"].update(observed_campaign_ids=[5, 6], dated_roster=dict(
+            state="caller_qualified_dated_roster", account_ref="test", snapshot_date=DAY, evidence_ref="x",
+            evidence_digest="sha256:"+"a"*64, campaign_ids=[5, 6]))
+        self.assertFalse(receipt("ads_compact", data, ids)["response_complete"])
+        self.assertFalse(verified(data))
+
+    def test_real_ads_adapter_distinguishes_lost_batch_and_mixed_clocks(self):
+        from apps.ads_partial_publication_smoke import campaign
+        from packages.adapters import ads_compact_block as adapter
+        from packages.application.ads_compact_block import AdsCompactBlock
+        from packages.contracts.ads_compact_block import AdsCompactRequest
+        catalog = ad_catalog()
+        ids = catalog["fact_nm_ids"]
+        proof = sources.DatedEvidence(DAY, "v", campaign_roster=dict(date=DAY, version="roster",
+            complete=True, members={"5": [101], "6": [104]}),
+            campaign_activity={"6": dict(date=DAY, version="events", active=False, charges=0)})
+        before = "2026-12-15T04:59:59+04:00"
+        for last, first_at, complete, fresh in (([], CLOSED, True, True), (None, CLOSED, False, True),
+                                                ([], before, True, False)):
+            source = adapter.HttpBackedAdsCompactSource(complete_catalog=True, partial_from_date=DAY,
+                                                       max_ids_per_request=1, batch_sleep_seconds=0)
+            responses = [{"all": 2, "adverts": [{"status": 9, "count": 2,
+                          "advert_list": [{"advertId": 5}, {"advertId": 6}]}]}, [campaign(day=DAY)], last]
+            source._get_json = lambda **kwargs: responses.pop(0)
+            with (patch.object(adapter, "load_runtime_config", return_value=NS(
+                      base_url="fixture", token="fixture", timeout_seconds=1)),
+                  patch.object(adapter, "observed_now", side_effect=lambda: first_at if responses else CLOSED)):
+                result = AdsCompactBlock(source).execute(AdsCompactRequest("ads_compact", DAY, ids)).result
+            r = receipt("ads_compact", asdict(result), ids)
+            sources._qualify_ads(r, catalog, DAY, proof)
+            self.assertEqual(r["response_complete"], complete)
+            self.assertEqual(r["fresh"], fresh)
+            self.assertEqual(r["source_observed_at"], CLOSED)
+            self.assertEqual(r["attempt"]["batches"][0]["source_observed_at"], first_at)
+            fact = sources.metric_fact({"day_sources_v1": {DAY: {"ads_compact": dict(r, fresh=True)}}},
+                DAY, "SKU:101|ads_views", r["sku_values"]["ads_views"]["101"],
+                source_key="ads_compact", expected_nm_ids=ids)
+            self.assertEqual((fact["fresh"], fact["response_complete"]), (fresh, complete))
+
+    def test_actual_source_and_fresh_producer(self):
+        from apps.ads_partial_publication_smoke import partial
+        expected = "sha256:b898675220abd06a57ef307189611ef49cdc30bba5cbed3a99ff59dbef61b917"
+        def project(key, source, metric, nm, value):
+            metadata = {"day_sources_v1": {DAY: {key: source}}}
+            return sources.metric_fact(metadata, DAY, f"SKU:{nm}|{metric}", value,
+                                       source_key=key, expected_nm_ids=[nm])
+        r = receipt(sources.FUNNEL, api())
+        actual = project(sources.FUNNEL, r, "orderCount", NM, 2)
+        self.assertEqual(actual, dict(metric_key="orderCount", source_key=sources.FUNNEL, scope_key=f"SKU:{NM}",
+            nm_id=NM, column_date=DAY, source_as_of_date=DAY, source_observed_at=CLOSED, expected_nm_ids=[NM],
+            requested_nm_ids=[NM], received_nm_ids=[NM], response_complete=True, fresh=True, version=expected,
+            value=2, origin="value", source_value=2, evidence={}, reason=None))
+        ad = asdict(partial(day=DAY))
+        for at, fresh in (("02:00:00", False), ("04:59:59", False), ("05:00:00", True)):
+            observed = "2026-12-15T" + at + "+04:00"
+            ad["diagnostics"]["source_observed_at"] = observed
+            ad["diagnostics"]["batches"][0]["source_observed_at"] = observed
+            for key, metric, nm, payload, ids in (
+                (sources.FUNNEL, "orderCount", NM, api(at=observed), [NM]),
+                (sources.SEARCH, "views_current", NM, dict(date=DAY, source_fetched_at=observed,
+                    items=[dict(nm_id=NM, views_current=2)]), [NM]),
+                (sources.IMPRESSIONS, "view_count", NM, dict(date=DAY, source_fetched_at=observed,
+                    items=[dict(nm_id=NM, view_count=2)]), [NM]),
+                ("ads_compact", "ads_views", 101, ad, [101, 102])):
+                proof = receipt(key, payload, ids)
+                with self.subTest(key=key, at=at):
+                    self.assertEqual(proof["fresh"], fresh)
+                    value = proof["sku_values"][metric][str(nm)]
+                    fact = project(key, proof, metric, nm, value)
+                    self.assertEqual((fact["fresh"], fact["source_observed_at"], fact["source_as_of_date"]),
+                                     (fresh, observed, DAY))
+                    self.assertEqual(fact["source_value"], value)
+                    self.assertEqual(fact["version"], proof["version"])
+                    self.assertEqual(fact["response_complete"], proof["response_complete"])
+                    self.assertEqual(project(key, dict(proof, fresh=True), metric, nm, value)["fresh"], fresh)
 
     def test_bid_before_evening_and_change(self):
         early = DAY + "T16:30:00+04:00"
@@ -380,6 +600,58 @@ class DayTests(TestCase):
         self.assertTrue(stocks.evening(DAY, EVENING))
         for wrong in (CLOSED, DAY+"T19:59:59+04:00", DAY+"T23:00:00+04:00"):
             self.assertFalse(stocks.evening(DAY, wrong))
+
+    def test_fbs_two_sizes_and_explicit_warehouse_resets(self):
+        from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE as fbs
+        from packages.application.sheet_vitrina_v1_inventory_planning import (
+            INVENTORY_FBS_TOTAL_KEY as total, INVENTORY_FBS_FACILITY_PREFIX as facility)
+        warehouses = [dict(seller_warehouse_id=w, facility_id=name, mapping_id=f"m{w}", source_digest=str(w))
+                      for w, name in [(1, "bykovo"), (2, "orenburg")]]
+        generation = dict(complete=True, warehouse_scope=dict(complete=True, warehouse_count=2),
+            catalog_scope=dict(complete=True, requested_nm_ids=[NM], requested_chrt_count=2),
+            generation_id="g", generation_digest="v", warehouses=warehouses)
+        runs = [(dict(registry_run_id="g", run_id=str(w), seller_warehouse_id=w, snapshot_at=when,
+                      source_digest=str(w), complete=True),
+                 [dict(seller_warehouse_id=w, nm_id=NM, chrt_id=i, amount=0, provenance="explicit_wb_row")
+                  for i in (7, 8)]) for w, when in [(1, EVENING), (2, DAY+"T21:00:00+04:00")]]
+        identity = (1, NM, 8, "m1")
+        absence = {identity: dict(identity=identity, version="v", basis="explicit_zero",
+            observed_at=DAY+"T15:00:00+04:00", checked_through=EVENING, continuous_mapping=True, contradiction=False)}
+
+        def read(absences=None):
+            snapshot = stocks.fbs_snapshot(DAY, [NM], generation, runs, absences=absences)
+            return stocks.stock_receipts(DAY, [NM], None, snapshot, {}, {}, datetime.fromisoformat(CLOSED))[fbs]
+
+        def fact(source, key, value):
+            return sources.metric_fact({"day_sources_v1": {DAY: {fbs: source}}}, DAY,
+                f"SKU:{NM}|{key}", value, source_key=fbs, expected_nm_ids=[NM])
+
+        zero = read()
+        for i, name in enumerate(("bykovo", "orenburg")):
+            value = fact(zero, facility + name, 0)
+            self.assertTrue(value["response_complete"] and value["fresh"] and value["quantity_complete"])
+            self.assertEqual((value["source_value"], value["origin"]), (0, "zero"))
+            self.assertEqual(value["source_observed_at"], runs[i][0]["snapshot_at"])
+        self.assertEqual(fact(zero, total, 0)["source_value"], 0)
+        runs[0][1][0]["amount"] = 5
+        runs[0][1][1]["provenance"] = "omitted_requested_zero"
+        partial = read(absence)
+        self.assertEqual(partial["positive_nm_ids"], [NM])
+        self.assertEqual(partial["missing_nm_ids"], [NM])
+        self.assertNotEqual(zero["version"], partial["version"])
+        for published in (None, 0, 5):
+            result = fact(partial, total, published)
+            self.assertTrue(result["response_complete"])
+            self.assertFalse(result["quantity_complete"])
+            self.assertEqual((result["value"], result["source_value"], result["origin"]), (None, None, "missing"))
+            self.assertEqual(result["published_value"], published)
+            pair = result["pairs"]["bykovo"]
+            self.assertEqual((pair["7"]["value"], pair["7"]["activity_absent"]), (5, False))
+            self.assertEqual((pair["8"]["value"], pair["8"]["origin"], pair["8"]["activity_absent"]),
+                             (None, "verified_absence", True))
+        self.assertEqual(fact(read(), total, None)["pairs"]["bykovo"]["8"]["origin"], "unknown")
+        runs[0][1][1]["provenance"] = "explicit_wb_row"
+        self.assertEqual(fact(read(), total, 5)["source_value"], 5)
 
     def test_both_warehouses_and_sizes(self):
         warehouses = [dict(seller_warehouse_id=w, facility_id=str(w), mapping_id="m"+str(w), source_digest=str(w))

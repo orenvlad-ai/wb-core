@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:7cb90c1302c9dae4d9dc8dcd062251597a234a055fb5fb7550e8c40477742ea7",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:6d33b1da87e4d5b5bcc8dabc6af20e6ae966c03a6dc101adbbaa774d6b7e17b0",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "66f1868b2078f4e488a8aa05f9c95a6b0909a2a05c9f3c8cc61607d805439aed",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "72926d302ceff7bbd520849350056254d5f32b7bfaa2f81948d630a4e7be50f1",
@@ -83,8 +83,8 @@
     "packages/application/fulfillment_capital.py": "5aefd6a83567d5c3b40da83fd84adf5e4e98f4a218d08d4a1351dd3ad5f7e0f8",
     "packages/application/fulfillment_history.py": "b321bf4bd252f681533d0d5c0ed9e2b467fe5a609fc05127400fc79e825ee654",
     "packages/application/owned_history_native_ack.py": "83598f87747b96c7d09070072678a6f16b072976dbc5d99e2ea02905a0a2123a",
-    "packages/application/day_sources.py": "646f0961c1e476238aab66adddaaba366ca953e84345fdd9619124735f273e61",
-    "packages/application/day_stock_sources.py": "60c3fb167ad3c786e2ff36a2599c0ebd9623ddaea7dbd4e0f8497d0b7f9d89e3",
+    "packages/application/day_sources.py": "da9dfa7e94b36f18e89528eb14919e73e6681cd3647a784a9559a75cea34f512",
+    "packages/application/day_stock_sources.py": "d92b6b206006f2a330ef64ff17824cee0721dbdda1687f6776d50c105faf5d75",
     "packages/application/day_capital_sources.py": "ca4f5f6ef1f41e68da5cd364d2d39ff6d9e6a6c91c63978e9b8601e8a3c39cad",
     "packages/domain/finance_daily_report.py": "e0c50a66c9bf3ee9d92817a6ad4df59deb99acd91059f7bc03a90c36d1976d5b"
   },
@@ -162,7 +162,7 @@
   },
   "day_sources_transition": {
     "from": "wbc0069k16-reviewed-native-v1:cfe94bf82bfd4550d2b186d52a0dc09c8e7662783392526ed660ba6a9f207803",
-    "to": "wbc0069k16-reviewed-native-v1:7cb90c1302c9dae4d9dc8dcd062251597a234a055fb5fb7550e8c40477742ea7",
+    "to": "wbc0069k16-reviewed-native-v1:6d33b1da87e4d5b5bcc8dabc6af20e6ae966c03a6dc101adbbaa774d6b7e17b0",
     "previous_hashes": {
       "packages/application/sheet_vitrina_v1_web_vitrina.py": "af70420bf9badea2af51918c631f7abc93d9769c360ca818e64b20d9a7c5113f",
       "packages/application/vitrina_economics.py": "4cf564a552c955a9b238dbdf30130b04fa108ffc210bd4ff47e2172078b84653",

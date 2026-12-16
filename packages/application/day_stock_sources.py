@@ -147,6 +147,11 @@ def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now):
     right = receipt(OFFICIAL_STOCK_SOURCE, fbs, fbs_day,
                     min((f["source_observed_at"] for f in warehouses.values()), key=stamp, default=None), available)
     left.update(snapshot_id=wb["snapshot_id"] if wb else None, metrics={INVENTORY_WB_TOTAL_KEY: physical})
+    # Even when a second size has no quantity, an explicit positive row
+    # proves activity. Never add a numeric amount for the missing size.
+    observed_positive = {int(nm) for facility in warehouses.values() for nm, pairs in facility["pairs"].items()
+                         if any(pair["value"] is not None and pair["value"] > 0 for pair in pairs.values())}
+    right["positive_nm_ids"] = sorted(set(right["positive_nm_ids"]) | observed_positive.intersection(requested))
     right.update(facilities=warehouses, generation_id=fbs["generation_id"] if fbs else None,
                  metrics={INVENTORY_FBS_TOTAL_KEY: available, **{
                      INVENTORY_FBS_FACILITY_PREFIX + k: v["skus"] for k, v in warehouses.items()}})
