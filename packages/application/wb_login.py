@@ -25,6 +25,11 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
+def check_order():
+    """Fixed-width attempt order captured before the probe, not during persistence."""
+    return str(time.time_ns()).zfill(20)
+
+
 def fingerprint(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
 
@@ -85,8 +90,19 @@ def read(root, key):
         return {"unavailable": True}
 
 
-def fold(old, access, checked, generation, source):
-    """Keep notification and latest check watermarks separate. Ties favour an explicit request."""
+def _later(instant, order, old, prefix, *, tie=False):
+    previous = _time(old.get(prefix + "_at"))
+    if instant != previous:
+        return instant > previous
+    then = old.get(prefix + "_order", "")
+    # Only the order of the checks is meaningful, never that of their delivery.
+    if order and then and order != then:
+        return order > then
+    return tie
+
+
+def fold(old, access, checked, generation, source, *, order="", current=False):
+    """Keep separate decision and check times. Unproved ties never clear a request."""
     state = dict(old)
     state.pop("unavailable", None)
     instant = _time(checked)
@@ -94,19 +110,24 @@ def fold(old, access, checked, generation, source):
         return state
     if access == "valid" and not generation:
         access = "unknown"
-    if access in HUMAN and instant >= max(_time(old.get("confirmed_at")), _time(old.get("requested_at"))):
-        state.update(requested_at=checked, incident=old.get("incident") or checked)
-    if access == "valid" and instant > _time(old.get("confirmed_at")):
-        state.update(confirmed_at=checked, confirmed_profile=generation)
-        if instant > _time(old.get("requested_at")):
+    if (access == "valid" and old.get("incident") and old.get("requested_profile")
+            and old["requested_profile"] != generation and not current):
+        return state
+    if (access in HUMAN and _later(instant, order, old, "confirmed", tie=True)
+            and _later(instant, order, old, "requested", tie=not old.get("requested_order"))):
+        state.update(requested_at=checked, requested_order=order, requested_profile=generation,
+                     incident=old.get("incident") or checked)
+    if access == "valid" and _later(instant, order, old, "confirmed"):
+        state.update(confirmed_at=checked, confirmed_order=order, confirmed_profile=generation)
+        if _later(instant, order, old, "requested"):
             state.pop("incident", None)
     rank = lambda value: 2 if value in HUMAN else int(value == "valid")
-    if (instant, rank(access)) >= (_time(old.get("checked_at")), rank(old.get("access"))):
-        state.update(checked_at=checked, access=access, profile=generation, source=source)
+    if _later(instant, order, old, "checked", tie=rank(access) > rank(old.get("access"))):
+        state.update(checked_at=checked, checked_order=order, access=access, profile=generation, source=source)
     return state
 
 
-def record(root, key, access, checked, generation, source):
+def record(root, key, access, checked, generation, source, *, order="", current=False):
     target = _path(root, key)
     if target.parent.name == "wb-login":
         target.parent.mkdir(mode=0o700, exist_ok=True)
@@ -126,7 +147,7 @@ def record(root, key, access, checked, generation, source):
         old = read(root, key)
         if old.get("unavailable") and access == "unknown":
             return
-        data = fold(old, access, checked, generation, source)
+        data = fold(old, access, checked, generation, source, order=order, current=current)
         if not data or old == data:
             return
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
@@ -144,9 +165,9 @@ def record(root, key, access, checked, generation, source):
         os.close(directory)
 
 
-def observe(*args):
+def observe(*args, **kwargs):
     try:
-        record(*args)
+        record(*args, **kwargs)
     except (OSError, ValueError):
         # The observation must not change or repeat the external operation.
         LOG.warning("WB login persistence unavailable for %s", args[1])
@@ -159,7 +180,7 @@ _CHROME = ContextVar("wb_chrome_login_reader", default=None)
 def chrome_scope(root, references=None):
     """Bind evidence to the original generation, before opening any browser."""
     from apps.wb_buyer_chrome_price import _generation_without_probe
-    token = _CHROME.set((root, references or _generation_without_probe()))
+    token = _CHROME.set((root, references or _generation_without_probe(), check_order()))
     try:
         yield
     finally:
@@ -171,14 +192,14 @@ def chrome_observation(access, checked, source):
     active = _CHROME.get()
     if not active:
         return
-    root, refs = active
+    root, refs, order = active
     try:
         if refs != _generation_without_probe():
             return
     except (OSError, ValueError):
         return
     generation = buyer_profile(refs["auth_run_reference"], refs["profile_reference"])
-    observe(root, "buyer", access, checked, generation, source)
+    observe(root, "buyer", access, checked, generation, source, order=order, current=True)
 
 
 def fresh(state, generation, now):
@@ -190,8 +211,22 @@ def fresh(state, generation, now):
 def alerts(root):
     rows = {key: read(root, key) for key in LABELS}
     unavailable = [key for key, state in rows.items() if state.get("unavailable")]
-    result = {"notifications": [_login_alert(key, event) for key, state in rows.items()
-                                if (event := state.get("incident"))]}
+    # An absent list entry is never a resolution. Only send the last proved
+    # decision for each bot, even if a more recent check was inconclusive.
+    result = {"notifications": [], "decisions": {}}
+    for key, state in rows.items():
+        incident = state.get("incident")
+        prefix = "requested" if incident else "confirmed"
+        if incident:
+            result["notifications"].append(_login_alert(key, incident))
+        elif not state.get("confirmed_profile"):
+            continue
+        at = _time(state.get(prefix + "_at"))
+        if at:
+            result["decisions"][key] = {
+                "status": "required" if incident else "confirmed",
+                "at": round(at * 1_000_000), "order": state.get(prefix + "_order", ""),
+            }
     if unavailable:
         result["unavailable"] = unavailable
     return result
@@ -270,6 +305,7 @@ def refresh_one(entry, key, source):
             status = heavy_admission_status(root)
             if (status["ready"] and not status["idle"]) or _reserved_cycle_slot(root, _time(entry.now_factory()), 120):
                 return
+        order = check_order()
         try:
             fact = _probe(entry, key, generation, source)
         except SellerPortalAutomationBusy:
@@ -278,7 +314,7 @@ def refresh_one(entry, key, source):
             LOG.warning("WB login check unavailable for %s", key)
             fact = ("unknown", entry.now_factory().isoformat())
         if fact:
-            record(root, key, *fact, generation, source)
+            record(root, key, *fact, generation, source, order=order, current=True)
 
 
 def _refresh_settings(entry, keys):

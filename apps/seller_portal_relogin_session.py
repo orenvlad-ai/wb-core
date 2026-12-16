@@ -722,6 +722,7 @@ def run_login_capture(
                             staged.chmod(0o600)
                             _write_status(config, {"status": "validating_session",
                                                    "message": "checking saved seller session"})
+                            order = wb_login.check_order()
                             validated_payload = probe(staged)
                             _write_status(config, {"status": "checking_canonical_supplier",
                                 "message": "checking the active organization", "last_probe": validated_payload})
@@ -737,7 +738,7 @@ def run_login_capture(
                             if config.storage_state_path.exists():
                                 shutil.copy2(config.storage_state_path, config.backup_state_path)
                             staged.replace(config.storage_state_path)
-                            _publish_probe(config, validated_payload)
+                            _publish_probe(config, validated_payload, order)
                         finally:
                             staged.unlink(missing_ok=True)
                         return {
@@ -809,7 +810,7 @@ def run_login_capture(
     }
 
 
-def _publish_probe(config, result):
+def _publish_probe(config, result, order):
     checked = result.setdefault("checked_at", wb_login.utc())
     profile = wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id)
     reason = result.get("reason")
@@ -825,7 +826,8 @@ def _publish_probe(config, result):
         access = reason
     else:
         access = "unknown"
-    wb_login.observe(config.state_dir.parent, "seller", access, checked, profile, "saved_session")
+    wb_login.observe(config.state_dir.parent, "seller", access, checked, profile, "saved_session",
+                     order=order, current=True)
 
 
 def _saved_probe(config):
@@ -834,11 +836,12 @@ def _saved_probe(config):
         with seller_portal_automation_lock(runtime_dir=config.state_dir.parent, owner="wb_login",
                 purpose="saved_session", run_id=uuid4().hex, expected_max_seconds=62, inherit_operation=True):
             profile = wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id)
+            order = wb_login.check_order()
             result = probe_storage_state(config.storage_state_path, wb_bot_python=config.wb_bot_python,
                                          expected=str(config.canonical_supplier_id or ""))
             if profile != wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id):
                 return {"ok": False, "reason": "profile_changed"}
-            _publish_probe(config, result)
+            _publish_probe(config, result, order)
             return result
     except SellerPortalAutomationBusy:
         return {"ok": False, "reason": "seller_portal_automation_busy"}

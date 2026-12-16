@@ -41,20 +41,26 @@ def check_alerts(browser, server):
     history = [event(1, key="seller", access="login_required"), event(1, access="login_required")]
     items = bot.project(history)["alerts"]
     context.route("**/offline", lambda r: r.fulfill(content_type="text/html; charset=utf-8", body=html))
-    context.route("**/sources-sessions?scope=alerts", lambda r: r.fulfill(json={"notifications": items + items}))
+    def reply(route):
+        required = {item["bot"] for item in items}
+        decisions = {key: {"at": len(history), "status": "required" if key in required else "confirmed"}
+                     for key in ("seller", "buyer")}
+        route.fulfill(json={"notifications": items + items, "decisions": decisions})
+    context.route("**/sources-sessions?scope=alerts", reply)
     first, second = context.new_page(), context.new_page()
     for page in (first, second):
         page.goto(server.base_url + "/offline")
         expect(page.locator(".notification-item")).to_have_count(2)
         page.wait_for_function("!document.querySelector('[data-notification-dot]').hidden")
     first.locator("[data-notification-bell]").click()
-    second.wait_for_function("document.querySelector('[data-notification-dot]').hidden")
+    expect(second.locator("[data-notification-dot]")).to_have_js_property("hidden", False)
     first.keyboard.press("Escape")
+    expect(first.locator("[data-notification-dot]")).to_have_js_property("hidden", False)
     history.append(event(2, access="two_factor_required"))
     items[:] = bot.project(history)["alerts"]
     second.reload()
     expect(second.locator(".notification-item")).to_have_count(2)
-    assert second.locator("[data-notification-dot]").get_attribute("hidden") is not None
+    expect(second.locator("[data-notification-dot]")).to_have_js_property("hidden", False)
     second.locator("[data-notification-bell]").click()
     state = _sources_payload("2026-12-16T18:00:00Z")
     state["bots"]["buyer"].update(access="login_required", needs_login=True)
@@ -73,7 +79,7 @@ def check_alerts(browser, server):
     items[:] = bot.project(history)["alerts"]
     first.reload()
     expect(first.locator(".notification-item")).to_have_count(1)
-    assert first.locator("[data-notification-dot]").get_attribute("hidden") is not None
+    expect(first.locator("[data-notification-dot]")).to_have_js_property("hidden", False)
     history.append(event(4, access="login_required"))
     items[:] = bot.project(history)["alerts"]
     first.reload()
@@ -307,11 +313,12 @@ def polling(browser, base, destination):
         page.locator("[data-notification-bell]").click()
         expect(dot).to_have_js_property("hidden", True)
         page.keyboard.press("Escape")
+        expect(dot).to_have_js_property("hidden", False)
         wb_login.record(root, "seller", "two_factor_required", at(2), "s", "source")
         wb_login.record(root, "seller", "unknown", at(3), "s", "source")
         page.reload()
         expect(count).to_have_text("Требуют действия · 1")
-        expect(dot).to_have_js_property("hidden", True)
+        expect(dot).to_have_js_property("hidden", False)
         error = True
         page.clock.fast_forward(30001)
         expect(page.locator("[data-notification-feedback]")).to_contain_text("Не удалось")
@@ -339,6 +346,213 @@ def polling(browser, base, destination):
         print("Bell: 30000ms virtual worst phase, one status GET, read/code/error/reconnect/hidden/tab return OK")
 
 
+def mixed_bell(browser, base, destination=None):
+    """A slow FBO or ads response must not occupy the WB poll or hide its dot."""
+    from datetime import datetime, timedelta, timezone
+    from packages.application import wb_login
+    from tempfile import TemporaryDirectory
+    import sqlite3
+
+    markup, path = alerts_path(["settings", "supply", "ads"])
+    body = markup[markup.index('<div class="operational-notifications"'):].split("</header>")[0]
+    style = "".join(re.findall(r"<style>.*?</style>", markup, re.S))
+    code = (Path(http.__file__).parent / "templates/sheet_vitrina_v1_fbo_notifications.js").read_text()
+    config = dict(user_config_key="test-owner", notification_prefs_path="/prefs", wb_bot_notifications_path=path,
+                  allowed_tabs=["ads", "factory-order"], fbo_notifications_path="/fbo",
+                  wb_bot_preferences_path="/prefs?scope=bots", settings_path=DEFAULT_SETTINGS_UI_PATH)
+    html = style + body + "<script>const WEB_VITRINA_CONFIG=" + json.dumps(config) + ";" + code + "</script>"
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        db = sqlite3.connect(root / "warehouse.sqlite")
+        db.execute("CREATE TABLE stock(id)")
+        db.execute("BEGIN EXCLUSIVE")
+        db.execute("INSERT INTO stock VALUES (1)")
+        blocked, requests, errors = {}, [], []
+        enabled, permitted = True, True
+        bad_preference = None
+        override = None
+        slow = True
+        fbo, ads = [], []
+        def respond(route):
+            url = route.request.url
+            if url.startswith(base + "/view"):
+                return route.fulfill(body=html, content_type="text/html; charset=utf-8")
+            requests.append(url)
+            if url == base + path:
+                return route.fulfill(json=override if override is not None else wb_login.alerts(root))
+            if url == base + "/prefs?scope=bots":
+                if bad_preference is not None:
+                    return route.fulfill(status=bad_preference, json={"channels":{}, "values":{}})
+                return route.fulfill(json={"channels":{"bots":permitted},"values":{"bots":enabled}})
+            if url == base + "/prefs":
+                if slow and "ads" in route.request.frame.url:
+                    blocked["ads"] = route
+                    return
+                return route.fulfill(json={"channels":{"ads":True}, "values":{"fbo":True}, "ads":ads})
+            if url == base + "/fbo":
+                if slow:
+                    blocked["fbo"] = route
+                    return
+                return route.fulfill(json={"notifications": fbo})
+            return route.abort()
+
+        def check(page, number, visible):
+            expect(page.locator("[data-notification-panel]")).to_be_hidden()
+            expect(page.locator(".notification-item")).to_have_count(number)
+            expect(page.locator("[data-notification-dot]")).to_have_js_property("hidden", not visible)
+            if visible:
+                expect(page.locator("[data-notification-dot]")).to_be_visible()
+
+        def pulse(page):
+            with page.expect_response(base + path) as result:
+                page.clock.fast_forward(30001)
+            result.value.body()
+
+        def record(key, access, hour):
+            wb_login.record(root, key, access, at(hour), key, "source")
+
+        pages = []
+        for kind in ("ads", "fbo"):
+            page = browser.new_page(viewport={"width":900, "height":550})
+            pages.append(page)
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.set_default_timeout(4000)
+            page.clock.install()
+            page.clock.pause_at(datetime.now(timezone.utc) + timedelta(seconds=1))
+            page.route("**/*", respond)
+            with page.expect_response(base + path):
+                page.goto(base + "/view-" + kind, wait_until="domcontentloaded")
+            check(page, 0, False)
+        assert set(blocked) == {"ads", "fbo"}
+        before = len(requests)
+        record("seller", "login_required", 1)
+        record("buyer", "login_required", 1)
+        original = wb_login.alerts(root)
+        for page in pages:
+            pulse(page)
+            check(page, 2, True)
+        assert requests[before:] == [base + path] * 2, requests[before:]
+        assert db.in_transaction and not errors
+        db.rollback()
+        db.close()
+        print("Closed bell, slow ads and FBO simultaneously, exclusive warehouse lock, 2 active pages, 30s + response")
+        slow = False
+        for route in blocked.values():
+            respond(route)
+        page, other = pages
+        other.close()
+        bell = page.locator("[data-notification-bell]")
+        bell.click()
+        page.keyboard.press("Escape")
+        check(page, 2, True)
+        if destination:
+            bell.screenshot(path=destination / "07-closed-two.png")
+
+        def reload():
+            with page.expect_response(base + path):
+                page.reload(wait_until="domcontentloaded")
+
+        bad_preference = 200
+        with page.expect_response(base + path):
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+        check(page, 2, True)
+        bad_preference = 503
+        override = {"notifications":[]}
+        reload()
+        check(page, 2, True)
+        bad_preference = override = None
+        record("seller", "two_factor_required", 2)
+        record("seller", "unknown", 3)
+        record("buyer", "unknown", 3)
+        reload()
+        check(page, 2, True)
+        for override in ({}, {"notifications":[]}, {"notifications":original["notifications"][:1]},
+                         {"notifications":[], "unavailable":["buyer"],
+                          "decisions":{"buyer":{"status":"confirmed","at":1}, "seller":{"status":"unknown"}}}):
+            pulse(page)
+            check(page, 2, True)
+        reload()
+        check(page, 2, True)
+        override = None
+        record("buyer", "valid", 4)
+        record("buyer", "two_factor_required", 2)
+        with page.expect_response(base + path):
+            page.evaluate("window.dispatchEvent(new Event('online'))")
+        check(page, 1, True)
+        expect(page.locator(".notification-item")).to_contain_text("Продавец WB")
+        if destination:
+            bell.screenshot(path=destination / "08-closed-one.png")
+        override = original
+        pulse(page)
+        check(page, 1, True)
+        override = None
+        record("seller", "valid", 5)
+        confirmed = wb_login.alerts(root)
+        pulse(page)
+        check(page, 0, False)
+        if destination:
+            bell.screenshot(path=destination / "09-closed-zero.png")
+        record("seller", "login_required", 6)
+        pulse(page)
+        check(page, 1, True)
+        override = confirmed
+        pulse(page)
+        check(page, 1, True)
+        override = None
+        fbo.append(dict(id="supply", type="shortage", reason_revision="1"))
+        ads.append(dict(id="ads", type="ads", reason_revision="1", title="Кампания", detail="Проверить"))
+        reload()
+        check(page, 3, True)
+        bell.click()
+        page.keyboard.press("Escape")
+        check(page, 3, True)
+        record("seller", "valid", 7)
+        pulse(page)
+        check(page, 2, False)
+        for row in (fbo[0], ads[0]):
+            row["reason_revision"] = "2"
+            reload()
+            check(page, 2, True)
+            bell.click()
+            page.keyboard.press("Escape")
+            check(page, 2, False)
+        record("buyer", "login_required", 8)
+        pulse(page)
+        check(page, 3, True)
+        ads[0]["reason_revision"] = "3"
+        reload()
+        expect(page.locator("[data-notification-id=ads]")).to_have_count(1)
+        record("buyer", "valid", 9)
+        pulse(page)
+        check(page, 2, True)
+        bell.click()
+        page.keyboard.press("Escape")
+        check(page, 2, False)
+        record("seller", "login_required", 10)
+        pulse(page)
+        check(page, 3, True)
+        for enabled, permitted in ((False, True), (True, False)):
+            previous = requests.count(base + path)
+            with page.expect_response(base + "/prefs?scope=bots"):
+                page.reload(wait_until="domcontentloaded")
+            check(page, 2, False)
+            page.clock.fast_forward(61000)
+            assert requests.count(base + path) == previous
+        enabled = permitted = True
+        reload()
+        check(page, 3, True)
+        for bad_preference in (403, 503):
+            with page.expect_response(base + "/prefs?scope=bots"):
+                page.reload(wait_until="domcontentloaded")
+            check(page, 2, False)
+        bad_preference = None
+        reload()
+        check(page, 3, True)
+        assert not errors, errors
+        page.close()
+        print("Two requests, read, F5, OTP, uncertain, partial responses, reconnect, stale snapshots, 2/1/0, FBO+ads, off/no rights: OK")
+
+
 def main(destination=None):
     with _SettingsServer() as server, sync_playwright() as playwright:
         browser = _launch_chromium(playwright)
@@ -347,6 +561,7 @@ def main(destination=None):
             screens(browser, server, destination)
             check_alerts(browser, server)
             polling(browser, server.base_url, destination)
+            mixed_bell(browser, server.base_url, destination)
         finally:
             browser.close()
     print("WB settings, permissions, notification ownership, revision, deep link and read state: OK")

@@ -94,6 +94,30 @@ class LoginEvidence(unittest.TestCase):
             resolved = login.fold(state, "valid", self.at(8), "same", "test")
             self.assertFalse(login.fold(resolved, "login_required", self.at(6), "same", "late").get("incident"))
 
+    def test_explicit_decisions_survive_reordering_and_incomplete_reads(self):
+        from itertools import permutations
+        for bot in ("seller", "buyer"):
+            for latest in ("valid", "login_required"):
+                other = "valid" if latest == "login_required" else "login_required"
+                for events in permutations([(other, 1), (latest, 2), ("unknown", 3)]):
+                    state = {}
+                    for status, order in events:
+                        state = login.fold(state, status, self.at(5), bot, "source", order=str(order).zfill(20))
+                    self.assertEqual(bool(state.get("incident")), latest == "login_required")
+            self.save(bot, "login_required", 5, bot)
+            self.save(bot, "valid", 5, bot)
+            self.save(bot, "valid", 6, "unrelated")
+            self.save(bot, "unknown", 7, bot)
+            self.assertEqual(login.alerts(self.root)["decisions"][bot]["status"], "required")
+            self.save(bot, "valid", 8, bot)
+            self.save(bot, "login_required", 6, bot)
+            self.save(bot, "unknown", 9, bot)
+            data = login.alerts(self.root)
+            self.assertEqual(data["decisions"][bot]["status"], "confirmed")
+            self.assertNotIn("profile", json.dumps(data))
+            login._path(self.root, bot).unlink()
+            self.assertNotIn(bot, login.alerts(self.root)["decisions"])
+
     def test_same_stage_and_distinct_bots(self):
         from packages.application import wb_bot_status as status
         from datetime import datetime

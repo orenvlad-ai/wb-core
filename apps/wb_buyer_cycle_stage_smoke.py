@@ -338,7 +338,7 @@ class StageSmoke(unittest.TestCase):
                 profile_reference="profile", auth_run_reference="auth2", confirmed_run="auth2")):
             from packages.application import wb_login
             wb_login.record(self.root, "buyer", "valid", self.clock.now().isoformat(),
-                            wb_login.buyer_profile("auth2", "profile"), "recovery")
+                            wb_login.buyer_profile("auth2", "profile"), "recovery", current=True)
             self.assertEqual(self.run_stage(auth_run_reference=None)["status"], "complete")
         self.assertEqual(len(self.calls), 2)
 
