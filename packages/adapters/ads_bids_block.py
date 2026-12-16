@@ -9,7 +9,7 @@ from urllib import error, request as urllib_request
 
 from packages.adapters.official_api_runtime import DEFAULT_WB_API_TOKEN_ENV, load_runtime_config
 from packages.adapters.wb_campaign_details import (
-    campaign_details_version, count_statuses, read_campaign_batch, read_campaign_list,
+    CampaignDetailsError, campaign_details_version, count_statuses, read_campaign_batch, read_campaign_list,
 )
 from packages.contracts.ads_bids_block import AdsBidsRequest
 
@@ -96,8 +96,10 @@ class HttpBackedAdsBidsSource:
         rows = self._raw_rows(adverts, snapshot_date=request.snapshot_date, nm_ids=request.nm_ids,
                               fetched_at=observed)
         try:
-            members = sorted(observation.search_members(count_payload, adverts))
-        except (KeyError, AttributeError, ValueError, TypeError):
+            # Validate the entire campaign first, then project the requested SKU.
+            # Other products still participate in the independent full scan below.
+            members = sorted(observation.search_members(count_payload, adverts).intersection(request.nm_ids))
+        except (KeyError, AttributeError, ValueError, TypeError, CampaignDetailsError):
             members = None
         search = {(r["advertId"], r["nmId"]) for r in rows
                   if r["placement"] == "search" and r["bid_kopecks"] > 0}

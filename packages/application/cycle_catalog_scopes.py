@@ -90,7 +90,10 @@ class CycleCatalogScopes:
             current = self.retained_by_date.get(day, {})
             combined[day] = {**current, **{
                 nm: _merge_observations(facts, current.get(nm, {})) for nm, facts in previous.items()}}
-        return replace(self, retained_by_date={**self.retained_by_date, **combined})
+        result = _RetainedFacts({**self.retained_by_date, **combined})
+        result.observer_unavailable = any(getattr(f, 'observer_unavailable', False)
+                                          for f in (self.retained_by_date, initial))
+        return replace(self, retained_by_date=result)
 
     def day_scope(self, day, observations=None):
         """Dated operands for consumers. A response can extend, never shrink, the roster.
@@ -160,6 +163,8 @@ class CycleCatalogScopes:
         days = {day: self.day_scope(day, (observations_by_date or {}).get(day)) for day in self.settings_by_date}
         return {
             'catalog_version': self.version, 'mode': self.mode,
+            **({'fbs_observer_unavailable': True}
+               if getattr(self.retained_by_date, 'observer_unavailable', False) else {}),
             'fact_nm_ids': list(self.facts), 'visible_nm_ids': list(self.visible),
             'working_nm_ids_by_date': {day: data['working_nm_ids'] for day, data in days.items()},
             'group_membership_by_date': {day: data['group_membership'] for day, data in days.items()},
@@ -362,13 +367,17 @@ def confirmed_wb_quantities(payload, day, now):
     return values
 
 
+class _RetainedFacts(dict):
+    observer_unavailable = False
+
+
 def _retained_facts(conn, dates, now, runtime_dir=None):
     """Query existing accepted operands. Never infer a complete day from these rows."""
     from packages.application.wb_fbs_warehouse_registry import dated_stock_observations
     from packages.application.official_wb_physical_read import read_official_wb_day_observations
 
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    result = {day: {} for day in dates}
+    result = _RetainedFacts({day: {} for day in dates})
     for day, facts in result.items():
         # Requests can predate a directory update. Do not restrict the integrity-
         # checked observation readers to the identities that survived the update.
@@ -419,9 +428,23 @@ def _retained_facts(conn, dates, now, runtime_dir=None):
     if runtime_dir is not None:
         path = Path(runtime_dir) / 'fbs_observer' / 'observations.sqlite3'
         if path.is_file():
-            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.2)) as observer:
-                observer.execute('PRAGMA query_only=ON')
-                _add_fbs_orders(observer, result, now)
+            # The optional observer has its own writer. Never keep the main
+            # writer waiting for it, or admit half of a failed observer scan.
+            for attempt in range(2):
+                captured = {d: {} for d in result}
+                try:
+                    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro',
+                                                 uri=True, timeout=0.025)) as observer:
+                        observer.execute('PRAGMA query_only=ON')
+                        _add_fbs_orders(observer, captured, now)
+                except (sqlite3.Error, OSError):
+                    if attempt:
+                        result.observer_unavailable = True
+                    continue
+                for day, rows in captured.items():
+                    for nm, incoming in rows.items():
+                        result[day][nm] = _merge_observations(result[day].get(nm, {}), incoming)
+                break
     return result
 
 

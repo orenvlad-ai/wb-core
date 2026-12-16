@@ -408,6 +408,20 @@ class NativeScopeTests(unittest.TestCase):
         self.assertEqual(self.runtime.load_sheet_vitrina_ready_snapshot(DAY).metadata['sku_catalog_scopes'],
                          plan.metadata['sku_catalog_scopes'])
 
+    def test_observer_lock_degrades_evidence_without_aborting_collection(self):
+        self.seed()
+        observer = self.runtime.runtime_dir / 'fbs_observer' / 'observations.sqlite3'
+        observer.parent.mkdir(exist_ok=True)
+        with closing(sqlite3.connect(observer)) as conn:
+            conn.execute('CREATE TABLE facts(row INTEGER)')
+            conn.execute('BEGIN EXCLUSIVE')
+            sources, handle, calls = self.collect(None)
+            plan = sources.derive_collected(handle)
+            self.assertTrue(calls)
+            self.assertIs(plan.metadata['sku_catalog_scopes']['fbs_observer_unavailable'], True)
+            conn.rollback()
+            self.assertFalse(self.scopes().public().get('fbs_observer_unavailable'))
+
     def test_single_day_projection_survives_later_group_and_visibility(self):
         from packages.application.day_publication_inputs import _project
         from packages.application.web_vitrina_window_read_context import window_read_context

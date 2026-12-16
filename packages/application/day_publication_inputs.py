@@ -293,6 +293,8 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
             expected[key].update(context['fact_nm_ids'])
         coverage[key], sources[key] = _source(conn, key, day, expected[key], raw.get(key, {}),
                                                 proof, now, missing_fields[key])
+    if part == 'main' and common.get('fbs_observer_unavailable') and ev.FBS in sources:
+        sources[ev.FBS].update(complete=False, reason='fbs_observer_unavailable')
     verdict = decision['parts'][part]
     reasons = verdict['reasons']
     problem = _reason(part, verdict, raw, proof, now)
@@ -367,6 +369,8 @@ class DayPublicationInputs:
             scopes, current = _roster(conn, self.runtime, day, now, common)
             if current != scope or context['members'] != ev._roster(public, scopes, day)['members']:
                 raise DayChanged('day_catalog_changed')
+            common['fbs_observer_unavailable'] = bool(public.get('fbs_observer_unavailable') or
+                getattr(scopes.retained_by_date, 'observer_unavailable', False))
             rows = _project(self.runtime, plan, state, refreshed_at, now)
             from packages.application.metric_day_proxy import recheck_proxy
             context = recheck_proxy(conn, context, meta)
@@ -421,6 +425,9 @@ class DayPublicationInputs:
         if row[2] != common['plan_id'] or (inputs['day'], inputs['part']) != (day, part):
             raise DayChanged('day_plan_changed')
         scopes, scope = _roster(conn, self.runtime, day, now, common)
+        if (part == 'main' and getattr(scopes.retained_by_date, 'observer_unavailable', False)
+                and not common.get('fbs_observer_unavailable')):
+            raise DayChanged('day_observer_unavailable')
         if scope != inputs['day_scopes'][day]:
             raise DayChanged('day_catalog_changed')
         evidence = inputs['evidence']

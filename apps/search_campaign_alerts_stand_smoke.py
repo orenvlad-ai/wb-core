@@ -185,6 +185,22 @@ class Evidence(unittest.TestCase):
             with self.assertRaises((ValueError, KeyError)):
                 search_members(count([1]), invalid)
 
+    def test_mixed_campaign_projects_only_requested_products(self):
+        from packages.contracts.ads_bids_block import AdsBidsRequest
+        with patch.dict(os.environ, WB_CAMPAIGN_DETAILS_VERSION="v2",
+                        SELLER_PORTAL_CANONICAL_SUPPLIER_ID="stand", WB_API_TOKEN=TOKEN):
+            source = stand.HttpBackedAdsBidsSource()
+            count = dict(all=1, adverts=[dict(status=9, type=9, count=1, advert_list=[dict(advertId=1)])])
+            ad = dict(id=1, status=9, settings=dict(placements=dict(search=True, recommendations=False)),
+                      nm_settings=[dict(nm_id=n, bids_kopecks=dict(search=1500)) for n in (101, 202)])
+            with patch.object(source, "_get_json", side_effect=[count, dict(adverts=[ad])]):
+                payload = source.fetch(AdsBidsRequest("ads_bids", DAY, [101]))
+            proof = payload["observation"]
+            self.assertIs(proof["campaign_roster_complete"], True)
+            self.assertEqual(proof["active_search_nm_ids"], [101])
+            self.assertEqual(proof["search_pairs"], [[1, 101]])
+            self.assertEqual([row["nmId"] for row in payload["data"]["rows"]], [101])
+
     def test_bad_count_does_not_break_bids(self):
         from packages.adapters.search_campaign_observation import observe
         from packages.contracts.ads_bids_block import AdsBidsRequest
