@@ -142,6 +142,16 @@ def preserve_history(runtime, unit, *, store=None, old=None, business_day=None, 
         else:
             provenance[rid] = rows[rid]['provenance']
     result = dict(unit, cells=cells)
+    hidden = dict(unit.get('verification_rows', {}))
+    if old and unit['date'] in old['days'] and set(rows).difference(unit['members']):
+        from packages.application.owned_history_native_ack import _object
+        d = unit['date']
+        previous = _object(store, d, old['days'][d], store.day_catalogs(old)[d], deadline)
+        for rid in set(rows).difference(unit['members']):
+            if rid in hidden or rid in previous.get('verification_rows', {}):
+                hidden[rid] = rows[rid]
+    if hidden:
+        result['verification_rows'] = hidden
     if provenance or 'source_metric_provenance' in unit:
         result['source_metric_provenance'] = provenance
     return result
@@ -164,7 +174,7 @@ def check_ready(conn, day, encoded, previous=None):
 
 def check_history(runtime, store, edition, current_id, deadline):
     """Under the existing writer lock, also covers reused pending objects."""
-    from packages.application.day_publication_readback import projection
+    from packages.application.day_publication_readback import history_projection
     from packages.application.owned_history_native_ack import _object
     from packages.application.owned_history_worker_capability import HistoryDelegationError
     before = store.edition(current_id) if current_id else {}
@@ -176,8 +186,8 @@ def check_history(runtime, store, edition, current_id, deadline):
     catalog = store.read_catalog(edition['catalog'])
     for day, seals in protected.items():
         unit = _object(store, day, edition['days'][day], store.day_catalogs(edition)[day], deadline)
-        cells = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}), unit['members'])
+        cells = history_projection(catalog, unit)
         for seal in seals:
-            if (not unit['accepted_ready_available'] or not set(seal['rows']) <= set(catalog['order'])
+            if (not unit['accepted_ready_available'] or not set(seal['rows']) <= cells.keys()
                     or digest({rid: cells.get(rid) for rid in seal['rows']}) != seal['content']):
                 raise HistoryDelegationError('history_dated_object_corrupt')

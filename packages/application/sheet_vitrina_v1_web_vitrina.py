@@ -321,6 +321,7 @@ class SheetVitrinaV1WebVitrinaBlock:
         date_from: str | None = None,
         date_to: str | None = None,
         output_row_ids: frozenset[str] | None = None,
+        _verification_rows: bool = False,
     ) -> WebVitrinaContractV1:
         now = self.now_factory()
         fbs_lifecycle_fallback = load_owner_paused_fallback(
@@ -792,7 +793,8 @@ class SheetVitrinaV1WebVitrinaBlock:
             rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),
                                       compact_operands=window_operands, buyout_by_date=buyout_weights)
         from packages.application.vitrina_catalog import filter_visible_rows
-        rows = filter_visible_rows(self.runtime.db_path, rows)
+        if not _verification_rows:
+            rows = filter_visible_rows(self.runtime.db_path, rows)
         if requested is not None:
             rows = [row for row in rows if row.row_id in requested]
         if capital_proofs:

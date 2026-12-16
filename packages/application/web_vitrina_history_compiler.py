@@ -172,9 +172,11 @@ class NativeDatedCompiler:
                 self.catalog["group_identity_contract"] = "current_nomenclature_group_key_v1"
 
     @staticmethod
-    def _table(block, start: str, end: str, *, members: set[str] | None = None) -> dict:
+    def _table(block, start: str, end: str, *, members: set[str] | None = None,
+               verification=False) -> dict:
         contract = block.build(page_route="/sheet-vitrina-v1/vitrina",
-            read_route="/v1/sheet-vitrina-v1/web-vitrina", date_from=start, date_to=end)
+            read_route="/v1/sheet-vitrina-v1/web-vitrina", date_from=start, date_to=end,
+            **({"_verification_rows": True} if verification else {}))
         if members is not None:
             from dataclasses import replace
             contract = replace(contract, rows=[row for row in contract.rows if row.row_id in members])
@@ -230,7 +232,18 @@ class NativeDatedCompiler:
                 self.runtime, day, dated_cells, self.source_scope_reader(day))
         provenance = {row_id: dated[day] for row_id, dated in table.get("source_metric_provenance", {}).items()
                       if row_id in dated_cells and day in dated}
+        # Keep completeness independent of display settings. Suppressed
+        # rows are only part of the signed day object, never the page catalog.
+        hidden = {}
+        from packages.application.sku_catalog import catalog_read_mode
+        if (self.group_blocks and self.availability[day] and catalog_read_mode() == "unified"
+                and day == default_business_as_of_date(self.now)):
+            from packages.application.day_publication_readback import read_visible
+            visible = set(membership)
+            hidden = {rid: cell for rid, cell in read_visible(self.runtime, day, self.now).items()
+                      if rid not in visible and cell["row_kind"] in ("sku", "group")}
         return {"contract": CONTRACT, "date": day,
+            **({"verification_rows": hidden} if hidden else {}),
             "context_epoch": self.context_epoch,
             "accepted_ready_available": self.availability[day],
             **({"fulfillment": table["fulfillment"][day]} if day in table.get("fulfillment", {}) else {}),

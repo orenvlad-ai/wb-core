@@ -99,11 +99,20 @@ def projection(rows, cells, provenance, members):
 def read_visible(runtime, day, now):
     from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock
     block = SheetVitrinaV1WebVitrinaBlock(runtime=runtime, now_factory=lambda: now, group_blocks=True)
-    table = NativeDatedCompiler._table(block, day, day)
+    table = NativeDatedCompiler._table(block, day, day, verification=True)
     catalog, dated = unpack_table(table)
     return projection(catalog['rows'], {rid: values[day] for rid, values in dated.items()},
         {rid: values[day] for rid, values in table.get('source_metric_provenance', {}).items() if day in values},
         [row['row_id'] for row in table['rows']])
+
+
+def history_projection(catalog, unit):
+    rows = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}), unit['members'])
+    hidden = unit.get('verification_rows', {})
+    if (not isinstance(hidden, dict) or hidden.keys() & rows.keys()
+            or any(v.get('row_kind') not in ('sku','group') for v in hidden.values())):
+        raise DayChanged('day_hidden_identity_changed')
+    return {**rows, **hidden}
 
 
 def _result(accepted, actual):
@@ -166,7 +175,7 @@ def compare(runtime, root, accepted, versions, now):
     if (not unit['accepted_ready_available'] or not set(members) <= set(catalog['order'])
             or len(set(catalog['order'])) != len(catalog['order'])):
         raise DayChanged('day_history_members_unproven')
-    history = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}), members)
+    history = history_projection(catalog, unit)
     return dict(day=day, part=accepted['part'], revision=accepted['revision'], fence=fence, raw=raw,
                 catalog_revisions=counters,
                 auxiliary=_auxiliary(stamp, runtime.db_path), database=stamp[str(runtime.db_path.resolve())][:2],
