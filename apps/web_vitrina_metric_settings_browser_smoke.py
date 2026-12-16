@@ -160,6 +160,46 @@ def check_legacy_row_round_trip(browser, server, baseline):
     page.close()
 
 
+def check_retired_regional_preferences(browser, server, baseline):
+    saved = deepcopy(baseline)
+    keys = ["stock_ru_central", "ctr", "localizationPercent"]
+    saved["sku_metric_selection"] = {"mode": "manual", "preset_id": "", "all": False, "metric_keys": keys}
+    saved["sku_highlight_metric_keys"] = keys
+    saved["row_metric_allowlists"] = {"sku": keys, "group": ["total_stock_ru_central", "avg_localizationPercent"]}
+    saved["presentation"]["order"].insert(1, "sku::stock_ru_central")
+    saved["presentation"]["display"]["sku::stock_ru_central"] = "shown"
+    server.user_config = {"status": "ok", "revision": 90, "config": deepcopy(saved)}
+    count = server.save_count
+    page = browser.new_page()
+    page.goto(server.base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH)
+
+    def check(expected, edits):
+        page.wait_for_selector('[data-table-shell]:not(.is-hidden)')
+        page.wait_for_function("state.metricPresentation.serverConfig.loaded && !state.metricPresentation.serverConfig.dirty")
+        assert page.evaluate("Array.from(state.filters.selectedMetricKeys)") == ["ctr"]
+        assert page.evaluate("sanitizeSkuMetricHighlightKeys(state.metricPresentation.highlightMetricKeys)") == ["ctr"]
+        assert page.evaluate("['stock_ru_central','localizationPercent'].every(metricExcluded)")
+        assert server.save_count == count + edits and server.user_config["revision"] == 90 + edits
+        assert server.user_config["config"] == expected
+        assert page.evaluate("JSON.parse(localStorage.getItem(state.metricPresentation.storageKey))") == expected
+
+    check(saved, 0)
+    page.reload()
+    check(saved, 0)
+    page.locator('[data-metrics-settings-open]').click()
+    page.locator('[data-metric-list-filter]').select_option("all")
+    page.locator('[data-metric-level-checkbox="group"][data-metric-level-key="total_orderSum"]').check()
+    with page.expect_response(lambda r: r.request.method == "POST"
+                              and r.url.endswith(DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH) and r.ok):
+        page.locator('[data-metrics-settings-save]').click()
+    page.wait_for_function("!state.metricPresentation.serverConfig.dirty")
+    edited = deepcopy(saved)
+    edited["row_metric_allowlists"]["group"].append("total_orderSum")
+    page.reload()
+    check(edited, 1)
+    page.close()
+
+
 def run_browser(server, evidence):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as playwright:
@@ -316,6 +356,7 @@ def run_browser(server, evidence):
         if evidence: page.screenshot(path=str(evidence / 'metric-settings-mobile.png'))
         assert not errors,errors
         check_legacy_row_round_trip(browser, server, baseline)
+        check_retired_regional_preferences(browser, server, baseline)
         browser.close()
     print(json.dumps({'status':'pass','synthetic_localhost_only':True,'draft_cancel_escape_backdrop':True,'filter_only_modal':True,'independent_group_sku_allowlists':True,'overall_total_preserved':True,'empty_means_all':True,'hidden_not_unchecked':True,'column_clear_including_filtered_rows':True,'server_save_reload':True,'reset_confirmation_cancel_accept_save':True,'sku_picker_preferences_preserved':True,'desktop_mobile_geometry':True,'filtered_collapse_toggle_prune':True,'catalog_evolution_absent_keys':True,'concurrent_per_level_rebase':True,'legacy_full_document_round_trip_and_conflict':True}))
 

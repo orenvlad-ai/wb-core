@@ -50,6 +50,8 @@ update_note: "Общий Seller Analytics CSV transport сохраняет `STOC
 - `status_checkpoint`: рабочий checkpoint подтверждён
 - `status_main`: модуль смёржен в `main`
 
+Поля `stock_ru_*` остаются в техническом снимке для складских процессов. Витрина и отчёты не публикуют региональные остатки и их итоги. При `warehouse_granularity_complete=false` распределение по округам неизвестно, включая смешанный снимок. Общий остаток WB остаётся доступен.
+
 # 2. Current checkpoint и bounded semantics
 
 - Исторический repo-checkpoint до этого fix использовал `POST /api/v2/stocks-report/products/sizes` per `nmId`; на bundle с десятками enabled SKU такой fan-out мог приходить в `429`.

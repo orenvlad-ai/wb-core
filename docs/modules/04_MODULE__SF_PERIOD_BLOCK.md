@@ -40,7 +40,7 @@ update_note: "Добавлен как канонический модульны�
 - Legacy-source фиксируется как `POST /api/analytics/v3/sales-funnel/products` + current RAW/APPLY semantics.
 - Результат задаётся на уровне `snapshot_date + nmId`.
 - Ключевая semantics:
-  - `localization_percent` берётся из `statistic.selected.localizationPercent`
+  - `statistic.selected.localizationPercent` игнорируется, его наличие и тип не влияют на рейтинг
   - `feedback_rating` берётся из `product.feedbackRating`
   - apply выбирает latest `fetched_at` для пары `date|nmId`
 
@@ -50,9 +50,9 @@ update_note: "Добавлен как канонический модульны�
   - `kind = "success"`
   - `snapshot_date`
   - `count`
-  - `items[]` с `nm_id`, `localization_percent`, `feedback_rating`
+  - `items[]` с `nm_id`, `feedback_rating`
 - Честный domain-level empty/not-found в checkpoint отдельно не фиксируется.
-- Целевой смысл блока: bounded period snapshot для downstream полей `localizationPercent` и `feedbackRating`.
+- Целевой смысл блока: bounded period snapshot для рейтинга `feedbackRating`.
 
 # 4. Артефакты по модулю
 
@@ -71,17 +71,17 @@ update_note: "Добавлен как канонический модульны�
 - adapters: `packages/adapters/sf_period_block.py`
 - application: `packages/application/sf_period_block.py`
 - artifact-backed smoke: `apps/sf_period_block_smoke.py`
-- authoritative server-side smoke: `apps/sf_period_block_http_smoke.py`
+- `apps/sf_period_block_http_smoke.py` проверяет HTTP-адаптер на локальном имитаторе.
 
 # 6. Какой smoke подтверждён
 
 - Artifact-backed smoke подтверждён через `apps/sf_period_block_smoke.py`.
-- Authoritative server-side smoke подтверждён через `apps/sf_period_block_http_smoke.py`.
+- Локальный HTTP-тест проверяет запрос, нулевой и ненулевой рейтинг при отсутствующей и некорректной локализации. Он не обращается к WB и не проверяет доступность внешнего API.
 
 # 7. Что уже доказано по модулю
 
 - Normal-case parity подтверждена на bootstrap sample set.
-- Server-side checkpoint подтверждён как реально рабочий: `normal -> success`, `count -> 2`.
+- [Первоначальная серверная проверка](../../artifacts/sf_period_block/evidence/initial__sf-period__evidence.md) зафиксировала `normal -> success` и `count -> 2` на прежней версии.
 - Честный empty/not-found case остаётся вне checkpoint, потому что upstream не дал безопасный domain-level empty response.
 
 # 8. Что пока не является частью финальной production-сборки

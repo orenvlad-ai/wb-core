@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import time
 import json
 
+from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
 from packages.business_time import current_business_date_iso
 from packages.application.web_vitrina_compact_table import CELL_DEFAULTS, CELL_FIELDS
 from packages.application.web_vitrina_history_store import HistoryUnavailable, _json
@@ -37,6 +38,7 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
     deadline = time.monotonic() + 10
     page = store.read(date_from=date_from, date_to=date_to, scope=scope,
         edition_id=edition_id, offset=offset, limit=limit, group_id=group_id,
+        exclude_metrics=RETIRED_REGIONAL_METRIC_KEYS,
         deadline_monotonic=deadline, business_today=today)
     edition = store.edition(page["edition_id"])
     catalog = store.read_catalog(edition["catalog"])
@@ -164,6 +166,8 @@ def history_metric_options(catalog, *, split_scopes=False):
     # before any lazy SKU cells are requested.
     metric_rows = []
     for row in catalog["rows"].values():
+        if row["values"]["metric_key"][0] in RETIRED_REGIONAL_METRIC_KEYS:
+            continue
         values = {}
         for key in ("metric_key", "metric_label", "section"):
             cell = _history_metric_label(row) if key == "metric_label" else row.get("values", {}).get(key, [])

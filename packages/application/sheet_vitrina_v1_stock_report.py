@@ -60,13 +60,6 @@ SUPPLIER_SHIPMENT_LINE_MATCH_STATUSES = {
     MATCH_STATUS_MATCHED_BY_BARCODE,
     MATCH_STATUS_MATCHED_BY_COMPATIBILITY,
 }
-STOCK_REPORT_DISTRICTS = (
-    ("stock_ru_central", "Центральный"),
-    ("stock_ru_northwest", "Северо-Западный"),
-    ("stock_ru_volga", "Приволжский"),
-    ("stock_ru_ural", "Уральский"),
-    ("stock_ru_south_caucasus", "Юг/СКФО"),
-)
 REPORT_NOTES = (
     "По умолчанию отчёт использует previous closed business day через persisted ready snapshot и slot yesterday_closed.",
     "При explicit as_of_date route остаётся server-owned и читает именно requested closed business day, без upstream fetch.",
@@ -78,8 +71,6 @@ REPORT_NOTES = (
     "Ост. ФФ читается из server-owned ФФ stock ledger current balances по active SKU.",
     "Ост. ВБ = прежний stock_total из WB stocks ready snapshot; semantics данных не меняется.",
     "Строка Итого агрегирует количественные остатки/поставки суммой, продажи/день — суммой SKU daily demand, дни — как aggregate stock / aggregate burn.",
-    "Дней по округам считается по positive stock depletion между consecutive persisted ready snapshots; restock/increase и gaps не превращаются в расход.",
-    "Merged bucket `ДВ и Сибирь` целиком исключён из текущего report contour: current truth не делит его на отдельный Дальний Восток и Сибирь.",
 )
 
 
@@ -101,20 +92,6 @@ class SalesSamplesWindow:
     coverage_earliest_date: str | None
     coverage_latest_date: str | None
     coverage_snapshot_count: int
-
-
-@dataclass(frozen=True)
-class DistrictBurnEstimate:
-    avg_daily_burn: float | None
-    valid_day_count: int
-    missing_day_count: int
-    restock_day_count: int
-    zero_depletion_day_count: int
-    gap_day_count: int
-    lookup_pair_count: int
-    earliest_used_date: str
-    latest_used_date: str
-    warning: str
 
 
 class SheetVitrinaV1StockReportBlock:
@@ -157,13 +134,6 @@ class SheetVitrinaV1StockReportBlock:
             "notes": list(REPORT_NOTES),
             "warnings": [],
             "available_as_of_dates": [],
-            "districts": [
-                {
-                    "metric_key": metric_key,
-                    "label": label,
-                }
-                for metric_key, label in STOCK_REPORT_DISTRICTS
-            ],
             "source_of_truth": {
                 "read_model": "persisted_ready_snapshot",
                 "sheet_name": "DATA_VITRINA",
@@ -194,7 +164,6 @@ class SheetVitrinaV1StockReportBlock:
                     WB_SUPPLY_STATUS_LABELS_RU[5],
                 ],
                 "stock_ff_source": "ff_stock_ledger current balances",
-                "district_burn_source": "persisted_ready_snapshot_consecutive_depletion",
             },
         }
 
@@ -269,17 +238,8 @@ class SheetVitrinaV1StockReportBlock:
             date_to=closed_view.slot_date,
             nm_ids=active_nm_ids,
         )
-        district_burn_by_key = _build_district_burn_lookup(
-            runtime=self.runtime,
-            report_date=closed_view.slot_date,
-            nm_ids=active_nm_ids,
-            sales_avg_period_days=parsed_sales_avg_period_days,
-            sales_lookup_days=parsed_sales_lookup_days,
-        )
-
         rows: list[dict[str, Any]] = []
         insufficient_sales_rows = 0
-        insufficient_district_rows = 0
         for active_order, config_item in enumerate(active_items):
             nm_id = int(config_item.nm_id)
             sku_values = closed_view.sku_values.get(nm_id, {})
@@ -298,36 +258,6 @@ class SheetVitrinaV1StockReportBlock:
                 else None
             )
             days_left_total = _days_left(stock_total, avg_sales_per_day)
-
-            districts: list[dict[str, Any]] = []
-            zero_district_count = 0
-            row_has_insufficient_district = False
-            for metric_key, label in STOCK_REPORT_DISTRICTS:
-                stock_value = sku_values.get(metric_key)
-                if stock_value is not None and abs(float(stock_value)) <= EPS:
-                    zero_district_count += 1
-                burn_estimate = district_burn_by_key.get((nm_id, metric_key)) or _empty_district_burn_estimate(
-                    sales_avg_period_days=parsed_sales_avg_period_days,
-                )
-                if burn_estimate.valid_day_count < parsed_sales_avg_period_days:
-                    row_has_insufficient_district = True
-                avg_daily_burn = (
-                    burn_estimate.avg_daily_burn
-                    if burn_estimate.avg_daily_burn and burn_estimate.avg_daily_burn > 0
-                    else None
-                )
-                districts.append(
-                    {
-                        "metric_key": metric_key,
-                        "label": label,
-                        "stock": None if stock_value is None else float(stock_value),
-                        "avg_daily_burn": None if avg_daily_burn is None else float(avg_daily_burn),
-                        "days_left": _days_left(stock_value, avg_daily_burn),
-                        "diagnostics": asdict(burn_estimate),
-                    }
-                )
-            if row_has_insufficient_district:
-                insufficient_district_rows += 1
 
             nomenclature_item = nomenclature_by_nm.get(nm_id, {})
             display_name = str(getattr(config_item, "display_name"))
@@ -354,10 +284,8 @@ class SheetVitrinaV1StockReportBlock:
                     "stock_ff": float(ff_stock_by_nm.get(nm_id, 0.0)),
                     "stock_wb": None if stock_total is None else float(stock_total),
                     "stock_total": None if stock_total is None else float(stock_total),
-                    "zero_district_count": zero_district_count,
                     "avg_sales_per_day": avg_sales_per_day,
                     "days_left_total": days_left_total,
-                    "districts": districts,
                     "diagnostics": {
                         "sales": {
                             **asdict(demand_estimate),
@@ -397,7 +325,6 @@ class SheetVitrinaV1StockReportBlock:
             sales_window=sales_window,
             active_row_count=len(rows),
             insufficient_sales_rows=insufficient_sales_rows,
-            insufficient_district_rows=insufficient_district_rows,
             sales_avg_period_days=parsed_sales_avg_period_days,
         )
         summary_row = _build_stock_report_summary_row(rows)
@@ -710,26 +637,6 @@ def _build_stock_report_summary_row(rows: list[dict[str, Any]]) -> dict[str, Any
         return None
     total_avg_sales_per_day = _sum_row_numbers(rows, "avg_sales_per_day")
     total_stock_wb = _sum_row_numbers(rows, "stock_wb")
-    districts: list[dict[str, Any]] = []
-    for metric_key, label in STOCK_REPORT_DISTRICTS:
-        district_rows = [_stock_report_row_district(row, metric_key) for row in rows]
-        stock_sum = _sum_mapping_numbers(district_rows, "stock")
-        burn_sum = _sum_mapping_numbers(district_rows, "avg_daily_burn")
-        districts.append(
-            {
-                "metric_key": metric_key,
-                "label": label,
-                "stock": stock_sum,
-                "avg_daily_burn": burn_sum,
-                "days_left": _days_left(stock_sum, burn_sum),
-                "diagnostics": {
-                    "source": "summary_row_aggregate",
-                    "row_count": len(rows),
-                    "aggregation": "sum stock and burn, then stock / burn",
-                },
-            }
-        )
-
     return {
         "is_summary": True,
         "nm_id": None,
@@ -745,26 +652,14 @@ def _build_stock_report_summary_row(rows: list[dict[str, Any]]) -> dict[str, Any
         "stock_ff": _sum_row_numbers(rows, "stock_ff"),
         "stock_wb": total_stock_wb,
         "stock_total": total_stock_wb,
-        "zero_district_count": _sum_row_numbers(rows, "zero_district_count"),
         "avg_sales_per_day": total_avg_sales_per_day,
         "days_left_total": _days_left(total_stock_wb, total_avg_sales_per_day),
-        "districts": districts,
         "diagnostics": {
             "source": "stock_report_summary_row",
             "row_count": len(rows),
             "days_left_total_formula": "sum(stock_wb) / sum(avg_sales_per_day)",
         },
     }
-
-
-def _stock_report_row_district(row: Mapping[str, Any], metric_key: str) -> Mapping[str, Any]:
-    districts = row.get("districts")
-    if not isinstance(districts, list):
-        return {}
-    for district in districts:
-        if isinstance(district, Mapping) and str(district.get("metric_key") or "") == metric_key:
-            return district
-    return {}
 
 
 def _sum_row_numbers(rows: list[Mapping[str, Any]], key: str) -> float | None:
@@ -881,136 +776,6 @@ def _collect_order_count_map(payload: Any) -> dict[int, float]:
     return out
 
 
-def _build_district_burn_lookup(
-    *,
-    runtime: RegistryUploadDbBackedRuntime,
-    report_date: str,
-    nm_ids: list[int],
-    sales_avg_period_days: int,
-    sales_lookup_days: int,
-) -> dict[tuple[int, str], DistrictBurnEstimate]:
-    if not nm_ids:
-        return {}
-    report_date_obj = date.fromisoformat(report_date)
-    views = _load_historical_closed_slot_views(
-        runtime=runtime,
-        date_from=(report_date_obj - timedelta(days=sales_lookup_days + 1)).isoformat(),
-        date_to=report_date,
-    )
-    pair_payloads: list[tuple[SnapshotSlotView, SnapshotSlotView]] = []
-    gap_day_count = 0
-    for previous, current in zip(views, views[1:]):
-        previous_date = date.fromisoformat(previous.slot_date)
-        current_date = date.fromisoformat(current.slot_date)
-        if current_date != previous_date + timedelta(days=1):
-            gap_day_count += max((current_date - previous_date).days - 1, 1)
-            continue
-        pair_payloads.append((previous, current))
-
-    out: dict[tuple[int, str], DistrictBurnEstimate] = {}
-    for nm_id in nm_ids:
-        for metric_key, _ in STOCK_REPORT_DISTRICTS:
-            out[(nm_id, metric_key)] = _estimate_district_burn(
-                pair_payloads=pair_payloads,
-                nm_id=nm_id,
-                metric_key=metric_key,
-                sales_avg_period_days=sales_avg_period_days,
-                gap_day_count=gap_day_count,
-            )
-    return out
-
-
-def _load_historical_closed_slot_views(
-    *,
-    runtime: RegistryUploadDbBackedRuntime,
-    date_from: str,
-    date_to: str,
-) -> list[SnapshotSlotView]:
-    views: list[SnapshotSlotView] = []
-    for snapshot_date in runtime.list_sheet_vitrina_ready_snapshot_dates(
-        date_from=date_from,
-        date_to=date_to,
-        descending=False,
-    ):
-        try:
-            snapshot = runtime.load_sheet_vitrina_ready_snapshot(as_of_date=snapshot_date)
-            views.append(_extract_closed_slot_view(snapshot, expected_closed_date=snapshot_date))
-        except ValueError:
-            continue
-    return sorted(views, key=lambda item: item.slot_date)
-
-
-def _estimate_district_burn(
-    *,
-    pair_payloads: list[tuple[SnapshotSlotView, SnapshotSlotView]],
-    nm_id: int,
-    metric_key: str,
-    sales_avg_period_days: int,
-    gap_day_count: int,
-) -> DistrictBurnEstimate:
-    valid_samples: list[tuple[str, float]] = []
-    missing_day_count = 0
-    restock_day_count = 0
-    zero_depletion_day_count = 0
-    lookup_pair_count = 0
-    for previous, current in reversed(pair_payloads):
-        if len(valid_samples) >= sales_avg_period_days:
-            break
-        lookup_pair_count += 1
-        previous_stock = previous.sku_values.get(nm_id, {}).get(metric_key)
-        current_stock = current.sku_values.get(nm_id, {}).get(metric_key)
-        if previous_stock is None or current_stock is None:
-            missing_day_count += 1
-            continue
-        depletion = float(previous_stock) - float(current_stock)
-        if depletion > EPS:
-            valid_samples.append((current.slot_date, depletion))
-        elif depletion < -EPS:
-            restock_day_count += 1
-        else:
-            zero_depletion_day_count += 1
-
-    values = [value for _, value in valid_samples]
-    avg_daily_burn = sum(values) / len(values) if values else None
-    used_dates = sorted(snapshot_date for snapshot_date, _ in valid_samples)
-    warning = ""
-    if len(valid_samples) < sales_avg_period_days:
-        warning = (
-            f"Собрано {len(valid_samples)} district depletion days из {sales_avg_period_days}; "
-            "дней хватит по округу считается только при positive depletion history."
-        )
-    return DistrictBurnEstimate(
-        avg_daily_burn=avg_daily_burn,
-        valid_day_count=len(valid_samples),
-        missing_day_count=missing_day_count,
-        restock_day_count=restock_day_count,
-        zero_depletion_day_count=zero_depletion_day_count,
-        gap_day_count=gap_day_count,
-        lookup_pair_count=lookup_pair_count,
-        earliest_used_date=used_dates[0] if used_dates else "",
-        latest_used_date=used_dates[-1] if used_dates else "",
-        warning=warning,
-    )
-
-
-def _empty_district_burn_estimate(*, sales_avg_period_days: int) -> DistrictBurnEstimate:
-    return DistrictBurnEstimate(
-        avg_daily_burn=None,
-        valid_day_count=0,
-        missing_day_count=0,
-        restock_day_count=0,
-        zero_depletion_day_count=0,
-        gap_day_count=0,
-        lookup_pair_count=0,
-        earliest_used_date="",
-        latest_used_date="",
-        warning=(
-            f"Собрано 0 district depletion days из {sales_avg_period_days}; "
-            "дней хватит по округу считается только при positive depletion history."
-        ),
-    )
-
-
 def _promotion_participation_payload(value: float | None) -> dict[str, Any]:
     if value is None:
         return {
@@ -1048,7 +813,6 @@ def _build_report_warnings(
     sales_window: SalesSamplesWindow,
     active_row_count: int,
     insufficient_sales_rows: int,
-    insufficient_district_rows: int,
     sales_avg_period_days: int,
 ) -> list[str]:
     warnings: list[str] = []
@@ -1061,11 +825,6 @@ def _build_report_warnings(
         warnings.append(
             f"Сред. продаж/день рассчитан по неполному valid-day покрытию для {insufficient_sales_rows} из {active_row_count} SKU "
             f"(target={sales_avg_period_days})."
-        )
-    if active_row_count and insufficient_district_rows:
-        warnings.append(
-            f"District days-left имеет неполное positive depletion покрытие для {insufficient_district_rows} из {active_row_count} SKU "
-            f"(target={sales_avg_period_days}); missing/restock/zero-depletion дни не фальсифицируются как расход."
         )
     return warnings
 

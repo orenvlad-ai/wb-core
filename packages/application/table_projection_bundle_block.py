@@ -112,7 +112,7 @@ def transform_input_bundle(payload: Mapping[str, Any]) -> TableProjectionBundleE
                         sf_period_lookup.get(nm_id),
                         "snapshot_date",
                         None,
-                        ["localization_percent", "feedback_rating"],
+                        ["feedback_rating"],
                     ),
                     "spp": _build_source_item_summary(
                         source_results.get("spp"),

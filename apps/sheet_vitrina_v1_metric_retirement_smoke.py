@@ -160,7 +160,9 @@ def _assert_public_catalog_retirement() -> None:
         for item in filter_archived_public_metrics(full_catalog)
         if item.enabled and item.show_in_data
     }
+    from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
     retired = {
+        *RETIRED_REGIONAL_METRIC_KEYS,
         *INCIDENT_STOCK_METRIC_KEYS,
         *INVENTORY_PLANNING_LEGACY_METRIC_KEYS,
         *LEGACY_COST_PROXY_1_ARCHIVED_METRIC_KEYS,
@@ -183,8 +185,6 @@ def _assert_public_catalog_retirement() -> None:
     required = {
         "stock_total",
         "total_stock_total",
-        "stock_ru_central",
-        "total_stock_ru_central",
         OUR_WB_UNIT_COST_RUB_METRIC_KEY,
         OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
         OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,

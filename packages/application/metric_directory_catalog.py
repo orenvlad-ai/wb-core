@@ -10,7 +10,7 @@ from packages.application.sheet_vitrina_v1_inventory_planning import INVENTORY_F
 
 GROUPS = {
     "funnel": "Заказы и воронка", "search": "Поиск", "ads": "Реклама", "prices": "Цены и СПП",
-    "promo": "Акции", "stock": "Остатки и локализация", "capital": "Товарный капитал и себестоимость",
+    "promo": "Акции", "stock": "Остатки", "capital": "Товарный капитал и себестоимость",
     "finance": "Финансы WB", "economy": "Экономика", "rating": "Рейтинги",
 }
 # Before 0275 the published history can still carry the older hidden price rows.
@@ -45,7 +45,6 @@ DESCRIPTIONS = {
     "ads_bid_search": ("ads", "API рекламы WB · замер ставки в поиске. В итоге среднее по замерам."),
     "feedbackRating": ("rating", "Периодная аналитика WB · рейтинг по отзывам."),
     "card_rating": ("rating", "Карточка WB · рейтинг товара. Итог учитывает оценки товаров."),
-    "localizationPercent": ("stock", "Периодная аналитика WB · локализация по SKU. В итоге среднее."),
     "stock_total": ("stock", "Физический остаток на складах WB + доступный остаток FBS."),
     "inventory_wb_total_qty_v1": ("stock", "Снимок остатков складов WB за дату."),
     "inventory_fbs_total_qty_v1": ("stock", "Сумма доступных остатков складов FBS за дату."),

@@ -6097,13 +6097,6 @@
       const WB_SUPPLIES_DEFAULT_LIMIT = 20;
       const WB_SUPPLIES_OFFICIAL_STATUS_IDS = [1, 2, 3, 4, 5, 6];
       const WB_SUPPLIES_ACTIVE_STATUS_IDS = [2, 3, 4, 5, 6];
-      const STOCK_REPORT_DISTRICT_COLUMNS = [
-        { metric_key: "stock_ru_central", label: "Центр", title: "Центральный" },
-        { metric_key: "stock_ru_northwest", label: "СЗ", title: "Северо-Западный" },
-        { metric_key: "stock_ru_volga", label: "Прив.", title: "Приволжский" },
-        { metric_key: "stock_ru_ural", label: "Урал", title: "Уральский" },
-        { metric_key: "stock_ru_south_caucasus", label: "Юг", title: "Юг/СКФО" }
-      ];
       const STOCK_REPORT_TABLE_COLUMNS = [
         { key: "identity_label", label: "SKU", title: "SKU", kind: "string", required: true, defaultVisible: true },
         { key: "promotion_participation", label: "Акция", title: "Участие в акции", kind: "promo", defaultVisible: true },
@@ -6112,27 +6105,8 @@
         { key: "stock_ff", label: "ост. ФФ", title: "Остаток ФФ", kind: "number", format: "stock", defaultVisible: true },
         { key: "wb_supplies_inbound_qty", label: "поставки ВБ", title: "Поставки ВБ", kind: "number", format: "stock", defaultVisible: true },
         { key: "stock_wb", label: "ост. ВБ", title: "Остаток ВБ", kind: "number", format: "stock", defaultVisible: true },
-        { key: "zero_district_count", label: "Ноль", title: "Ноль в округах", kind: "number", format: "integer", defaultVisible: true },
-        ...STOCK_REPORT_DISTRICT_COLUMNS.map((item) => ({
-          key: "stock:" + item.metric_key,
-          label: item.label,
-          title: item.title,
-          kind: "number",
-          format: "stock",
-          metric_key: item.metric_key,
-          defaultVisible: true
-        })),
         { key: "avg_sales_per_day", label: "Прод./дн.", title: "Сред. продаж/день", kind: "number", format: "avg", defaultVisible: true },
         { key: "days_left_total", label: "Дн. всего", title: "Дней всего", kind: "number", format: "days", defaultVisible: true },
-        ...STOCK_REPORT_DISTRICT_COLUMNS.map((item) => ({
-          key: "days:" + item.metric_key,
-          label: "Дн. " + item.label,
-          title: "Дней: " + item.title,
-          kind: "number",
-          format: "days",
-          metric_key: item.metric_key,
-          defaultVisible: false
-        }))
       ];
       const STOCK_REPORT_REQUIRED_COLUMN_KEYS = new Set(
         STOCK_REPORT_TABLE_COLUMNS.filter((item) => item.required).map((item) => item.key)
@@ -8138,11 +8112,6 @@
         return url.toString();
       }
 
-      function getStockReportDistrict(item, metricKey) {
-        const districts = Array.isArray(item && item.districts) ? item.districts : [];
-        return districts.find((district) => String(district && district.metric_key) === String(metricKey)) || {};
-      }
-
       function stockReportNumericValue(value) {
         if (value === null || value === undefined || value === "") {
           return null;
@@ -8154,12 +8123,6 @@
       function stockReportSortValue(item, column) {
         if (!column || column.key === "active_order") {
           return stockReportNumericValue(item && item.active_order);
-        }
-        if (column.key.indexOf("stock:") === 0) {
-          return stockReportNumericValue(getStockReportDistrict(item, column.metric_key).stock);
-        }
-        if (column.key.indexOf("days:") === 0) {
-          return stockReportNumericValue(getStockReportDistrict(item, column.metric_key).days_left);
         }
         if (column.kind === "promo") {
           if (item && item.promotion_participation === true) {
@@ -8242,17 +8205,6 @@
         }
         const totalAvgSalesPerDay = sumStockReportNumber(items, (item) => item.avg_sales_per_day);
         const totalStockWb = sumStockReportNumber(items, (item) => item.stock_wb);
-        const districts = STOCK_REPORT_DISTRICT_COLUMNS.map((districtColumn) => {
-          const stock = sumStockReportNumber(items, (item) => getStockReportDistrict(item, districtColumn.metric_key).stock);
-          const burn = sumStockReportNumber(items, (item) => getStockReportDistrict(item, districtColumn.metric_key).avg_daily_burn);
-          return {
-            metric_key: districtColumn.metric_key,
-            label: districtColumn.title,
-            stock,
-            avg_daily_burn: burn,
-            days_left: stockReportDaysLeft(stock, burn)
-          };
-        });
         const fallback = fallbackSummaryRow && typeof fallbackSummaryRow === "object" ? fallbackSummaryRow : {};
         return {
           ...fallback,
@@ -8270,10 +8222,8 @@
           wb_supplies_inbound_qty: sumStockReportNumber(items, (item) => item.wb_supplies_inbound_qty),
           stock_wb: totalStockWb,
           stock_total: totalStockWb,
-          zero_district_count: sumStockReportNumber(items, (item) => item.zero_district_count),
           avg_sales_per_day: totalAvgSalesPerDay,
           days_left_total: stockReportDaysLeft(totalStockWb, totalAvgSalesPerDay),
-          districts
         };
       }
 
@@ -8301,12 +8251,6 @@
             ? "stock-report-promo is-yes"
             : (item && item.promotion_participation === false ? "stock-report-promo is-no" : "stock-report-promo");
           return "<span class=\"" + className + "\">" + escapeHtml(label) + "</span>";
-        }
-        if (column.key.indexOf("stock:") === 0) {
-          return escapeHtml(formatStockReportNumber(getStockReportDistrict(item, column.metric_key).stock, column.format));
-        }
-        if (column.key.indexOf("days:") === 0) {
-          return escapeHtml(formatStockReportNumber(getStockReportDistrict(item, column.metric_key).days_left, column.format));
         }
         return escapeHtml(formatStockReportNumber(item && item[column.key], column.format));
       }

@@ -7957,6 +7957,8 @@
     const METRIC_DISPLAY_STATUSES = new Set(["shown", "collapsed", "hidden"]);
     const METRIC_PRESENTATION_VERSION = 5;
     const retiredMetricKeys = new Set(WEB_VITRINA_CONFIG.retired_metric_keys || []);
+    // Keep dormant choices in the personal document without exposing the rows.
+    const preservedRetiredPreferences = new Set(WEB_VITRINA_CONFIG.preserved_retired_preferences || []);
     let archiveUnavailable = false;
     let archivedMetricKeys = new Set(WEB_VITRINA_CONFIG.archived_metric_keys || []);
     function metricExcluded(key) {
@@ -12986,7 +12988,7 @@
       const selection = state.metricPresentation.skuMetricSelection;
       const preset = selection.mode === "preset" ? skuMetricPresetById(selection.presetId) : null;
       const next = previous.filter(function(key) {
-        if (visible.has(key)) return true;
+        if (visible.has(key) || preservedRetiredPreferences.has(key)) return true;
         const onPage = state.metricPresentation.logicalIdByScopedKey.has(scopedMetricLookupKey("sku", key));
         return !onPage && !retiredMetricKeys.has(key)
           && (preset ? preset.metricKeys.includes(key) : selection.all || selection.metricKeys.includes(key));
@@ -14528,7 +14530,8 @@
     function savedMetricsOutsidePage(model, saved) {
       if (!saved) return null;
       // Permanent retirements are distinct from a reversible directory archive.
-      const retained = id => !id.split("::").slice(1).some(key => retiredMetricKeys.has(key));
+      const retained = id => !id.split("::").slice(1).some(key =>
+        retiredMetricKeys.has(key) && !preservedRetiredPreferences.has(key));
       const absent = id => !model.logicalById.has(id) && retained(id);
       const {order = [], display = {}} = saved.presentation || {};
       const outside = {
@@ -18751,7 +18754,8 @@
         return -1;
       }
       const metricKey = String(cellValue(row, "metric_key") || "");
-      const highlightIndex = (state.metricPresentation.highlightMetricKeys || []).indexOf(metricKey);
+      const highlightIndex = (state.metricPresentation.highlightMetricKeys || [])
+        .filter(key => !preservedRetiredPreferences.has(key)).indexOf(metricKey);
       if (highlightIndex < 0 || highlightIndex >= SKU_METRIC_HIGHLIGHT_PALETTE.length) {
         return -1;
       }

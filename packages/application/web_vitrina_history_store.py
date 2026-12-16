@@ -661,6 +661,7 @@ class HistoryStore:
 
     def read(self, *, date_from: str, date_to: str, scope: str = "summary",
              row_ids: list[str] | None = None, group_id: str | None = None,
+             exclude_metrics: frozenset[str] = frozenset(),
              offset: int = 0, limit: int = 128, edition_id: str | None = None,
              deadline_monotonic: float | None = None, business_today: str | None = None) -> dict:
         days = dates_between(date_from, date_to, limit=self.max_days)
@@ -707,6 +708,10 @@ class HistoryStore:
             availability[day] = meta["accepted_ready_available"]
             source_provenance_by_day[day] = meta.get("source_metric_provenance", {})
         selected = [rid for rid in catalog["order"] if rid in members]
+        if exclude_metrics:
+            # Apply before pagination so archived rows leave no holes or inflated totals.
+            selected = [rid for rid in selected if
+                        catalog["rows"][rid]["values"]["metric_key"][0] not in exclude_metrics]
         order_by_id = {rid: i for i, rid in enumerate(selected, 1)}
         scope_totals = {"summary": 0, "sku": 0, "total": 0, "group": 0}
         sku_group_totals = {}

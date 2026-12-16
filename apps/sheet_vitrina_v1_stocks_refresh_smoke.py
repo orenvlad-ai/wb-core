@@ -50,6 +50,11 @@ def main() -> None:
         _ingest_bundle(runtime=runtime, bundle=bundle)
         current_state = runtime.load_current_state()
         requested_nm_ids = [int(item.nm_id) for item in current_state.config_v2 if item.enabled]
+        for nm_id in requested_nm_ids:
+            runtime.save_nomenclature_item(dict(
+                item_id=f"fixture-{nm_id}", nm_id=nm_id, our_sku=str(nm_id),
+                is_active=True, created_at=ACTIVATED_AT, updated_at=ACTIVATED_AT,
+            ))
         runtime.save_temporal_source_snapshot(
             source_key="stocks",
             snapshot_date=AS_OF_DATE,
@@ -134,6 +139,10 @@ def main() -> None:
             if "текущий день для этого источника не требуется" not in str(stocks_outcome["reason"]):
                 raise AssertionError(f"stocks source outcome must explain yesterday-only policy, got {stocks_outcome}")
 
+            from packages.application.sheet_vitrina_v1_archived_metrics import REGIONAL_STOCK_KEYS
+            for key in REGIONAL_STOCK_KEYS:
+                if _find_data_rows(plan_payload, key) or _find_data_rows(plan_payload, "total_" + key):
+                    raise AssertionError(f"retired field returned with detailed historical stocks: {key}")
             stock_rows = _find_data_rows(plan_payload, "stock_total")
             if not stock_rows:
                 raise AssertionError("plan must contain stock_total rows")
@@ -146,10 +155,6 @@ def main() -> None:
                 raise AssertionError("TOTAL stock_total must aggregate historical closed-day values")
             if not all(_row_today_value(row) in {"", None} for row in total_stock_rows):
                 raise AssertionError("TOTAL stock_total must stay blank for today_current under yesterday-only policy")
-            if not any(_row_yesterday_value(row) == 5.0 for row in _find_data_rows(plan_payload, "stock_ru_south_caucasus")):
-                raise AssertionError("south/caucasus district must materialize from cached historical stocks")
-            if not any(_row_yesterday_value(row) == 2.0 for row in _find_data_rows(plan_payload, "stock_ru_far_siberia")):
-                raise AssertionError("far/siberia district must materialize from cached historical stocks")
 
             if status_payload["snapshot_id"] != refresh_payload["snapshot_id"]:
                 raise AssertionError("status snapshot_id must match refreshed snapshot")

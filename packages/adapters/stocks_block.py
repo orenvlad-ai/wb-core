@@ -1359,7 +1359,7 @@ class HistoricalCsvBackedStocksSource:
             unique_nm_ids.add(nm_id)
             office_name = str(csv_row.get("OfficeName") or "").strip()
             is_aggregate_office = (
-                office_name.casefold() == WB_AGGREGATE_WAREHOUSE_NAME
+                office_name.casefold() in {WB_AGGREGATE_WAREHOUSE_NAME, WB_RF_AGGREGATE_WAREHOUSE_NAME}
             )
             region_name = (
                 office_name

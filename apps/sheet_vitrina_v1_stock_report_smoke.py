@@ -20,7 +20,6 @@ from packages.application.ff_stock_ledger import (
     FF_STOCK_SOURCE_MANUAL_EXCEL,
 )
 from packages.application.sheet_vitrina_v1_stock_report import (
-    STOCK_REPORT_DISTRICTS,
     SheetVitrinaV1StockReportBlock,
     list_active_sku_options,
 )
@@ -123,21 +122,17 @@ def main() -> None:
         if [item.get("code") for item in supplier_statuses] != ["production", "in_transit"]:
             raise AssertionError(f"stock report must map supplier statuses production/in_transit, got {supplier_statuses}")
 
-        district_map = {
-            item["metric_key"]: item["label"]
-            for item in payload.get("districts") or []
-        }
-        expected_district_map = dict(STOCK_REPORT_DISTRICTS)
-        if district_map != expected_district_map:
-            raise AssertionError(f"stock report must expose the supported compact district set, got {district_map}")
-        if "stock_ru_far_siberia" in district_map:
-            raise AssertionError(f"whole merged far-east bucket must stay excluded, got {district_map}")
 
         rows = payload.get("rows") or []
         if payload.get("row_count") != active_sku_count or len(rows) != active_sku_count:
             raise AssertionError(f"stock report must return all active SKU rows, got row_count={payload.get('row_count')}")
         if [int(item["nm_id"]) for item in rows[:4]] != nm_ids:
             raise AssertionError(f"stock report must preserve active config_v2 order by default, got {rows[:4]}")
+        if "districts" in payload or any(
+            "districts" in item or "zero_district_count" in item
+            for item in [*rows, payload["summary_row"]]
+        ):
+            raise AssertionError("retired district columns leaked from a legacy snapshot")
         if any("breached_districts" in item for item in rows):
             raise AssertionError(f"old breached-list row contract must be removed, got {rows[:2]}")
 
@@ -157,8 +152,6 @@ def main() -> None:
             )
         if first_row["stock_ff"] != 33.0:
             raise AssertionError(f"stock_ff must come from current ФФ ledger balance, got {first_row}")
-        if first_row["zero_district_count"] != 1:
-            raise AssertionError(f"zero_district_count must count numeric zero only, got {first_row}")
         if first_row["promotion_participation"] is not True or first_row["promotion_participation_label"] != "Да":
             raise AssertionError(f"promo_participation >0 must map to Да, got {first_row}")
         if round(float(first_row["avg_sales_per_day"]), 2) != 13.33:
@@ -168,24 +161,10 @@ def main() -> None:
         if round(float(first_row["days_left_total"]), 2) != 11.25:
             raise AssertionError(f"days_left_total must be stock_total / avg_sales_per_day, got {first_row}")
 
-        first_districts = {item["metric_key"]: item for item in first_row["districts"]}
-        central = first_districts["stock_ru_central"]
-        if central["stock"] != 70.0 or round(float(central["avg_daily_burn"]), 2) != 10.0:
-            raise AssertionError(f"district stock/burn must come from historical depletion, got {central}")
-        if round(float(central["days_left"]), 2) != 7.0:
-            raise AssertionError(f"district days_left must be district_stock / avg_daily_burn, got {central}")
-        northwest = first_districts["stock_ru_northwest"]
-        if northwest["stock"] != 0.0 or northwest["days_left"] != 0.0:
-            raise AssertionError(f"district zero stock must stay numeric zero and days_left zero when burn exists, got {northwest}")
-        volga = first_districts["stock_ru_volga"]
-        if volga["stock"] is not None or volga["days_left"] is not None:
-            raise AssertionError(f"missing district stock must stay null/blank, got {volga}")
 
         second_row = rows[1]
         if second_row["promotion_participation"] is not False or second_row["promotion_participation_label"] != "Нет":
             raise AssertionError(f"promo_participation 0 must map to Нет, got {second_row}")
-        if second_row["zero_district_count"] != 1:
-            raise AssertionError(f"numeric zero in one district must be counted once, got {second_row}")
         if second_row["supplier_production_qty"] != 4.0 or second_row["supplier_in_transit_qty"] != 0.0:
             raise AssertionError(f"matched_by_compatibility production line must be included by nmId, got {second_row}")
         if second_row["wb_supplies_inbound_qty"] != 5.0 or second_row["stock_ff"] != -4.0:
@@ -278,7 +257,6 @@ def main() -> None:
         print("stock_report_stock_ff: ok -> ledger qty", first_row["stock_ff"])
         print("stock_report_summary_row: ok ->", summary_row["identity_label"], summary_row["stock_wb"])
         print("stock_report_demand: ok -> period 3 avg", first_row["avg_sales_per_day"])
-        print("stock_report_district_days: ok -> central", central["days_left"])
         print("stock_report_override: ok ->", override_payload["report_date"])
 
 
