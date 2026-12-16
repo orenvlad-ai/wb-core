@@ -252,6 +252,8 @@ def _evaluate(runtime, part, old, now, check, prior_check=None):
         prior = old if old and old["as_of_date"] == prior_day else _new(part, prior_day, previous)
         try:
             restored = _evaluate(runtime, part, prior, end, prior_check)
+            if prior_check and (restored.get("pending") or restored.get("journal_unknown")):
+                state["prior_check_pending"] = True
             if rollover or restored["check"]:
                 state["previous"] = restored["display"]
         except CheckMismatch:
@@ -294,7 +296,8 @@ def _update(runtime, part, now, check=None, *, wait=False, publisher=None):
             # projection. Restore the prior display and today's clock atomically.
             from packages.application.day_indicator_delivery import load_check
             try:
-                prior_check = load_check(publisher, part, _slot(day) - timedelta(hours=6, microseconds=1))
+                prior_check = load_check(publisher, part, _slot(day) - timedelta(hours=6, microseconds=1),
+                                         restoring=True)
                 retry = False
             except Exception as exc:
                 if not retry:
@@ -303,6 +306,7 @@ def _update(runtime, part, now, check=None, *, wait=False, publisher=None):
         state = _evaluate(runtime, part, old, now, check, prior_check)
         if state["as_of_date"] == day:
             display = state["display"]
+            retry = retry or bool(prior_check and state.pop("prior_check_pending", False))
             if (retry and (display["displayed_date"] != day or display["color"] == "gray"
                            and (part == "main" or now < _slot(day)))):
                 state["prior_unavailable"] = True

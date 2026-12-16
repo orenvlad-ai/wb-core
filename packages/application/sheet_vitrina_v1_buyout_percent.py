@@ -1007,7 +1007,9 @@ def _confirmed_capture(payload, at, day, orders, legacy):
     if not mature_buyout_capture_proof(payload=payload, captured_at=at, snapshot_date=day,
                                       enabled_nm_ids=needed, require_positive_orders=strict):
         return False
-    return not strict or not _weight_mismatches(orders, _snapshot_metrics_by_nm_id(
+    # A legacy roster may be incomplete, but its known per-SKU counts
+    # still rule out a conflicting late weight in a new calculation.
+    return not orders or not _weight_mismatches(orders, _snapshot_metrics_by_nm_id(
         _successful_snapshot_items(payload), snapshot_date=day))
 
 
@@ -1065,7 +1067,10 @@ def original_order_scope(runtime, day):
                                (SALES_FUNNEL_HISTORY_SOURCE_KEY, day, role)).fetchone()
             record_source(source_key=SALES_FUNNEL_HISTORY_SOURCE_KEY, snapshot_date=day, snapshot_role=role, row=row)
         reader = getattr(runtime, "day_source_reader", None)
-        reading = reader(conn, day=day) if reader else None
+        # The default reader contributes only ad and stock evidence. Avoid
+        # scanning the campaign ledger for each historical buyout operand.
+        from packages.application.day_source_reader import read_day_evidence
+        reading = reader(conn, day=day) if reader and reader is not read_day_evidence else None
         independent = reading.order_scope if reading and reading.date == day and reading.version else {}
         if not row and not independent and "temporal_source_snapshots" in tables:
             # Earlier, manually accepted overlays carry no order_scope_version.

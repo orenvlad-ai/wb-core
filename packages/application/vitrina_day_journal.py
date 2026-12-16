@@ -8,7 +8,7 @@ from pathlib import Path
 from packages.application import business_data_cycle_dispatch as dispatch
 from packages.application.business_data_cycle_wakeup import instant, slot_receipt
 from packages.application.business_data_schedule_profile import read_private
-from packages.application.ready_publication import digest
+from packages.application.ready_publication import canonical, digest
 from packages.application.sheet_vitrina_v1_cycle import ACTIVE, CycleReceiptStore, STAGES
 from packages.business_time import current_business_date_iso
 
@@ -51,6 +51,7 @@ def _receipt_run(receipt, slot, now):
     if status in FINISHED and not (started and finished):
         raise ValueError("incomplete cycle result")
     return dict(cycle_id=receipt["cycle_id"], status=status, first_stage_at=started,
+                admitted_at=receipt["started_at"],
                 finished_at=finished, failed_stage=receipt.get("current_stage") if status in FAILED else None)
 
 
@@ -100,11 +101,47 @@ def _eligible(run, slot, morning):
     entered = instant(run["first_stage_at"])
     if morning.get("finished_at"):
         return entered >= instant(morning["finished_at"])
-    if status in FAILED | {"refused"}:
+    if status in FAILED:
+        # A dead owner may leave no finish time and no first stage. An earlier
+        # manual run cannot recover a scheduled admission that came after it.
+        lower = morning.get("first_stage_at") or morning.get("admitted_at")
+        return bool(lower and entered > instant(lower))
+    if status == "refused":
         return entered >= slot
     if status in ACTIVE and morning.get("first_stage_at"):
         return False
     return entered > slot + timedelta(minutes=15)
+
+
+def _manual_index(store, marker):
+    # A lookup hint only. The full terminal receipt must still validate.
+    identity = [marker[k] for k in ("day", "operation_id", "revision", "sequence", "confirmed_at")]
+    return store.root / ("manual-confirmation-" + digest(canonical(identity)).removeprefix("sha256:") + ".index")
+
+
+def index_manual_receipt(store, receipt):
+    """Keep a bounded lookup per exact confirmation even when latest.json advances."""
+    if receipt.get("trigger_kind") != "manual" or receipt.get("status") not in FINISHED:
+        return
+    marker = (receipt.get("day_publication") or {}).get("main")
+    if not marker or not marker.get("confirmed_at") or marker.get("reason") != "":
+        return
+    from packages.application.web_vitrina_snapshot_admission import _atomic
+    path = _manual_index(store, marker)
+    # Written before the terminal receipt. A crash must not displace the
+    # previous valid receipt. An unfinished receipt can never grant green.
+    previous = []
+    try:
+        index = read_private(path, optional=True) or {}
+        for identity in index.get("cycles", [])[:2]:
+            prior = store.read(identity)
+            if (prior and prior["status"] in FINISHED and prior["cycle_id"] != receipt["cycle_id"]
+                    and _manual_index(store, prior["day_publication"]["main"]) == path):
+                previous.append(identity)
+                break
+    except JOURNAL_ERRORS:
+        pass
+    _atomic(path, {"cycles": [receipt["cycle_id"], *previous]})
 
 
 def _completed_recovery(runtime, row, slot, now, owner_end, morning):
@@ -113,9 +150,20 @@ def _completed_recovery(runtime, row, slot, now, owner_end, morning):
     if not proof or instant(proof["confirmed_at"]) < owner_end:
         return None
     store = CycleReceiptStore(runtime, lambda: "")
-    # Only this business day's scheduled slots and the last manual request.
-    # No unbounded scan, dispatch preparation, or replay of an interrupted job.
+    # Read bounded pointers only. Never dispatch or replay an interrupted job.
     candidates = []
+    try:
+        index = read_private(_manual_index(store, {**row, "confirmed_at": proof["confirmed_at"]}),
+                             optional=True) or {}
+        for identity in index.get("cycles", [])[:2]:
+            try:
+                record = store.read(identity)
+                if record and identity == record["cycle_id"] and record["trigger_kind"] == "manual":
+                    candidates.append(record)
+            except JOURNAL_ERRORS:
+                continue
+    except JOURNAL_ERRORS:
+        pass
     try:
         latest = read_private(store.root / "latest.json", optional=True)
         if latest:

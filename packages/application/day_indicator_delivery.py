@@ -89,7 +89,7 @@ def _publication(row, cycle_id):
         pin["snapshot_id"], versions["history_edition_id"], True)
 
 
-def load_check(runtime, part, now):
+def load_check(runtime, part, now, *, restoring=False):
     """Only the publisher's conditional commit can supply a verification."""
     day = default_business_as_of_date(now)
     row = day_publication.committed_result(runtime, day, part, timeout=.1)
@@ -112,6 +112,10 @@ def load_check(runtime, part, now):
         origin = row["recovery_origin"] or row
         run = publication_run(runtime.runtime_dir, row, indicator._slot(day), now)
         if not run:
+            if restoring and row.get("confirmation"):
+                # A sealed publisher row exists. The journal may only be
+                # temporarily unreadable, so do not forget this recovery.
+                raise LookupError("confirmation awaits cycle receipt")
             return None
         cycle_id = run["cycle_id"]
         finished = instant(run["finished_at"])

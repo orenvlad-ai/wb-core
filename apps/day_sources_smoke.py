@@ -707,12 +707,18 @@ class DelayedBuyoutTests(TestCase):
             self.assertNotIn(DAY,self.read()[101])
 
     def test_mature_original_fallback_with_wrong_weight_cannot_close_the_week(self):
+        self._wrong_weight_week(legacy=False)
+
+    def test_legacy_known_weight_still_binding_for_new_week(self):
+        self._wrong_weight_week(legacy=True)
+
+    def _wrong_weight_week(self, *, legacy):
         monday = date.fromisoformat(DAY)
         for offset in range(7):
             day = (monday + timedelta(days=offset)).isoformat()
-            self.seed(day,{101:2})
+            self.seed(day,{101:2},legacy=legacy)
             items = [dict(date=day,nm_id=101,metric="orderCount",value=1 if day == DAY else 2),
-                     dict(date=day,nm_id=101,metric="buyoutPercent",value=0)]
+                     dict(date=day,nm_id=101,metric="buyoutPercent",value=100 if legacy and day == DAY else 0)]
             self.rt.save_temporal_source_snapshot(source_key=sources.FUNNEL,snapshot_date=day,
                 captured_at="2026-12-26T02:00:00Z",payload=dict(kind="success",items=items))
         before = self.original()

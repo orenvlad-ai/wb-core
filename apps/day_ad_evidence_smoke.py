@@ -131,6 +131,23 @@ class AdsTests(TestCase):
         db.execute("BEGIN")
         return db
 
+    def test_partial_registry_shape_keeps_positive_veto(self):
+        from packages.application import day_ad_evidence
+        root = Path(self.enterContext(TemporaryDirectory()))
+        runtime = RegistryUploadDbBackedRuntime(root)
+        self.scan(root, 10)
+        observed = day_ad_evidence._observations
+
+        def with_unbound_campaigns(*args):
+            for row in observed(*args):
+                yield (*row[:4], row[4] + 34, *row[5:])
+
+        with patch.object(day_ad_evidence, "_observations", with_unbound_campaigns):
+            partial = read_day_evidence(self.reader(runtime), day=DAY)
+        self.assertFalse(partial.campaign_roster['complete'])
+        self.assertTrue(partial.campaign_activity['201']['active'])
+        self.assertTrue(partial.version)
+
     def test_real_reader_retained_dated_roster_and_current_unqualified_transport(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         runtime = RegistryUploadDbBackedRuntime(root)

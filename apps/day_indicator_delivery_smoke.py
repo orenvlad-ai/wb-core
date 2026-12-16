@@ -305,6 +305,21 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(restart(self.runtime, at("04:59", 15)), late)
         self.assertEqual(restart(self.runtime, at("05:15", 15))["main"]["color"], "red")
 
+    def test_temporary_prior_journal_failure_is_retried_until_morning(self):
+        run = self.start()
+        finish(self.root, run, at("05:50"))
+        self.verify("main", "05:55")
+        for fault in (patch("packages.application.vitrina_day_journal.slot_receipt", side_effect=OSError),
+                      patch.object(CycleReceiptStore, "read", return_value=None)):
+            with self.subTest(fault=fault):
+                remove_projection(self.runtime)
+                with fault:
+                    restart(self.runtime, at("23:01"))
+                recovered = restart(self.runtime, at("23:02"))["main"]
+                self.assertEqual((recovered["displayed_date"], recovered["color"]), (DAY, "green"))
+                self.assertEqual(restart(self.runtime, at("04:59", 15))["main"], recovered)
+                self.assertEqual(restart(self.runtime, at("05:15", 15))["main"]["color"], "red")
+
     def test_manual_successor_must_start_strictly_after_missed_slot(self):
         manual = cycle(self.root, at("05:00"), first=at("05:01"), manual=True)
         self.case.now = at("05:05")
@@ -318,6 +333,51 @@ class DeliveryTests(unittest.TestCase):
                 self.entry, later, SimpleNamespace(candidate_root=self.case.root))
             finish(self.root, later, at(first))
             self.assertEqual(self.deliver(first)["main"]["color"], expected)
+
+    def _dead_owner_after_manual(self, first):
+        owner = cycle(self.root, at("05:00"), first=at("05:01"), manual=True)
+        self.case.now = at("05:05")
+        self.case.service.observe(DAY, "main", operation_id=owner["cycle_id"],
+                                  planned_at=owner["slot_utc"], started_at=owner["started_at"])
+        finish(self.root, owner, at("05:10"))
+        self.verify("main", "05:11")
+        scheduled = cycle(self.root, at("05:00"), accepted=at("05:12"), first=first)
+        with patch("packages.application.sheet_vitrina_v1_cycle.process_identity", return_value=None):
+            self.assertEqual(self.store.read(scheduled["cycle_id"])["status"], "interrupted")
+            for when in ("05:13", "05:15", "05:35"):
+                self.assertEqual(self.deliver(when)["main"]["color"], "red")
+            remove_projection(self.runtime)
+            self.assertEqual(restart(self.runtime, at("05:36"))["main"]["color"], "red")
+
+    def test_dead_owner_after_early_manual_admitted(self):
+        self._dead_owner_after_manual(None)
+
+    def test_dead_owner_after_early_manual_started(self):
+        self._dead_owner_after_manual(at("05:12"))
+
+    def test_lost_delivery_and_later_failure_keep_manual_successor_after_restart(self):
+        owner = cycle(self.root, at("05:00"), first=at("05:01"), manual=True)
+        self.case.now = at("05:05")
+        self.case.service.observe(DAY, "main", operation_id=owner["cycle_id"],
+                                  planned_at=owner["slot_utc"], started_at=owner["started_at"])
+        finish(self.root, owner, at("05:10"))
+        self.verify("main", "05:11")
+        self.assertEqual(self.deliver("05:15")["main"]["color"], "red")
+        recovery = cycle(self.root, at("05:00"), first=at("05:17"), accepted=at("05:17"),
+                         manual=True, key="recovery")
+        recovery["day_publication"] = publication.cycle_evidence(
+            self.entry, recovery, SimpleNamespace(candidate_root=self.case.root))
+        finish(self.root, recovery, at("05:47"))
+        # No callback, no observer in between. latest.json now points to a failure.
+        later = cycle(self.root, at("08:00"), first=at("08:01"))
+        finish(self.root, later, at("08:05"), "failed")
+        self.assertEqual(restart(self.runtime, at("08:07"))["main"]["color"], "green")
+        remove_projection(self.runtime)
+        self.assertEqual(restart(self.runtime, at("08:08"))["main"]["color"], "green")
+        # The index is never accepted as proof by itself.
+        remove_projection(self.runtime)
+        (self.store.root / (recovery["cycle_id"] + ".json")).unlink()
+        self.assertEqual(restart(self.runtime, at("08:09"))["main"]["color"], "red")
 
     def test_partial_delivery_bounds_identifiers_and_never_copies_raw_errors(self):
         self.case.data["main"] = replace(self.case.data["main"], evidence=dict(

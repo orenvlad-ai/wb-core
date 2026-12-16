@@ -318,6 +318,12 @@ class CycleReceiptStore:
                 fields.update(diagnostic_truncated=True, diagnostic_omitted_count=1)
         if len(raw.encode()) > 256 * 1024:
             raise CycleConflict('cycle_receipt_size')
+        if receipt.get('trigger_kind') == 'manual' and receipt.get('day_publication'):
+            from packages.application.vitrina_day_journal import JOURNAL_ERRORS, index_manual_receipt
+            try:
+                index_manual_receipt(self, receipt)
+            except JOURNAL_ERRORS:
+                pass  # Auxiliary pointer failure must not replace the cycle outcome.
         _atomic(self.root / (receipt['cycle_id'] + '.json'), receipt)
         if evidence is not None:
             try:

@@ -120,8 +120,9 @@ def read_campaign_evidence(conn, seller, account, local):
             # A complete source manifest can still contain a historical
             # count-only campaign or an unresolved SKU mapping.
             if len(records) != records[0][4] or len({r[5] for r in records}) != len(records):
+                # Count-only or archived campaigns block an absence proof,
+                # never throw away a positive observation of another campaign.
                 consistent = False
-                continue
             scans.append(digest(canonical(records)))
             for checkpoint, _, _, _, _, campaign, nm, state, evidence in records:
                 members[str(campaign)].add(nm)
