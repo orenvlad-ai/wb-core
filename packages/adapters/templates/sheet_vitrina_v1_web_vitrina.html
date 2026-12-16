@@ -3907,6 +3907,28 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .daily-sales-cell {
+      font: inherit; font-variant-numeric: tabular-nums; color: inherit;
+      background: none; cursor: pointer; border: 0; padding: 3px 4px; border-radius: 4px;
+    }
+    .daily-sales-cell:hover, .daily-sales-cell:focus-visible { background: var(--accent-soft); }
+    .daily-sales-cell[data-sales-state="missing_cost"] { color: var(--error-text); background: var(--error-bg); font-weight: 700; }
+    .daily-sales-cell[data-sales-state="partial"], .daily-sales-cell[data-sales-state="error"],
+    .daily-sales-cell[data-sales-state="stale"], .daily-sales-cell[data-sales-state="scope"],
+    .daily-sales-cell[data-sales-state="preliminary"] { color: var(--warning-text); }
+    #daily-sales-dialog {
+      background: var(--panel-bg); color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 14px; padding: 22px; width: min(510px, 94vw); max-height: 80vh; box-shadow: var(--shadow);
+    }
+    #daily-sales-dialog::backdrop { background: rgba(0,0,0,.58); }
+    #daily-sales-dialog h3 { margin: 0; font-size: 17px; }
+    #daily-sales-dialog p { font-size: 13px; line-height: 1.5; color: var(--muted-strong); }
+    #daily-sales-dialog strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+    #daily-sales-dialog article { border-top: 1px solid var(--border); padding: 14px 0; font-size: 14px; }
+    #daily-sales-dialog article b { display: flex; justify-content: space-between; gap: 15px; overflow-wrap: anywhere; }
+    #daily-sales-dialog article small { display: block; margin-top: 6px; color: var(--muted); font-size: 13px; }
+    #daily-sales-dialog form { text-align: right; margin-top: 12px; }
+
     .card-rating-value {
       display: inline-flex;
       align-items: center;
@@ -5965,6 +5987,11 @@
 <!-- OPERATOR_POLICY_ASSET -->
 </head>
 <body>
+  <dialog id="daily-sales-dialog" aria-labelledby="daily-sales-heading">
+    <h3 id="daily-sales-heading">Продажи без себестоимости</h3>
+    <div id="daily-sales-content"></div>
+    <form method="dialog"><button class="button ghost">Закрыть</button></form>
+  </dialog>
   <main class="page" data-web-vitrina-page="web_vitrina_page_composition">
     <header class="shell-header">
       <nav class="unified-tab-strip" role="tablist" aria-label="Разделы WebCore">
@@ -9018,6 +9045,11 @@
     }
     if (tableBodyNode) {
       tableBodyNode.addEventListener("click", function(event) {
+        const salesButton = event.target.closest(".daily-sales-cell");
+        if (salesButton) {
+          openDailySales(salesButton.closest("td"));
+          return;
+        }
         const skuButton = event.target.closest("[data-open-vitrina-sku]");
         if (skuButton) {
           event.preventDefault();
@@ -18703,6 +18735,16 @@
         title += " · " + label + " по сравнению с предыдущим днём";
         content = '<span class="card-rating-value">' + content + '<span data-rating-trend="' + trend + '" aria-hidden="true"></span></span>';
       }
+      if (cellDate && (metricKey === "sales_without_cost_rub" || metricKey === "total_sales_without_cost_rub")
+          && !cell.ui_load_state) {
+        const info = dailySalesInfo(row, cell, cellDate);
+        const symbol = {missing_cost:"! ", stale:"! ", error:"! ", scope:"? ", partial:"? ", preliminary:"≈ ", waiting:"… "}[info.status] || "";
+        const shown = cell.value == null || cell.value === "" ? "—" : dailySalesRub(cell.value);
+        title = [shown, cell.presentation_reason, info.note, "Открыть расшифровку"].filter(Boolean)
+          .filter(function(v, i, all) { return all.indexOf(v) === i; }).join(" · ");
+        content = '<button type="button" class="daily-sales-cell" data-sales-state="' + escapeHtml(info.status)
+          + '" aria-haspopup="dialog" aria-label="' + escapeHtml(title) + '">' + escapeHtml(symbol + shown) + '</button>';
+      }
       const ariaLabel = title || formatCellValue(cell, row);
       return (
         '<td class="' +
@@ -18733,6 +18775,87 @@
         content +
         "</td>"
       );
+    }
+
+    function dailySalesRub(value) {
+      return Number(value).toLocaleString("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " ₽";
+    }
+
+    function dailySalesInfo(row, cell, day) {
+      const proof = cell.dailySales || (row.source_provenance_by_date || {})[day];
+      if (proof && proof.contract === "wb_daily_sales_coverage_v1" && proof.day === day) return proof;
+      return {status:"legacy", note:"Сохранённая ячейка прежней версии. Дневная расшифровка недоступна."};
+    }
+
+    function openDailySales(td) {
+      const day = td.dataset.cellDate;
+      const windowed = state.windowV3.manifest;
+      const rows = windowed ? state.windowV3.catalogRows : state.composition.table_surface.rows;
+      const index = rows.findIndex(function(row) { return row.row_id === td.dataset.rowId; });
+      if (index < 0) return;
+      const row = rows[index];
+      const cell = windowed ? windowV3CellForPaint(index, windowed.dates.findIndex(function(d) { return d.date === day; }))
+        : row.values["date:" + day];
+      const info = dailySalesInfo(row, cell, day);
+      const body = document.getElementById("daily-sales-content");
+      body.replaceChildren();
+      function add(parent, tag, text) {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        parent.appendChild(el);
+        return el;
+      }
+      const scope = row.row_kind === "total" ? "Весь магазин" : windowed ? scopeKindLabel(row.row_kind) : cellDisplay(row, "scope_label");
+      add(body, "p", day.split("-").reverse().join(".") + " · " + scope);
+      if (info.amount != null) add(body, "strong", dailySalesRub(info.amount) + " · " + info.units + " шт.");
+      if (info.note) add(body, "p", info.note);
+      if (info.preliminary) add(body, "p", "Дневной отчёт WB предварительный.");
+      if (info.estimated) add(body, "p", "Есть предварительно оценённые продажи. Их сумма сюда не входит.");
+      if (info.units === 0 && !info.note) add(body, "p", "Продаж без оценки нет.");
+      const list = add(body, "div", "");
+      function showIssue(item) {
+        const line = add(list, "article", "");
+        const name = item.nm_id ? "WB " + item.nm_id : "Артикул не распознан";
+        const label = add(line, "b", item.sku && item.sku !== item.nm_id ? item.sku + " · " + name : name);
+        add(label, "span", item.units + " шт." + (item.rub == null ? "" : " · " + dailySalesRub(item.rub)));
+        add(line, "small", item.reason);
+      }
+      (info.issues || []).forEach(showIssue);
+      if (info.issue_count) {
+        const edition = historySnapshotState.edition;
+        const more = add(body, "button", "Загрузка…");
+        more.type = "button";
+        more.className = "button ghost";
+        let offset = 0;
+        async function loadIssues() {
+          more.disabled = true;
+          const url = new URL(WEB_VITRINA_CONFIG.read_path, window.location.origin);
+          url.search = new URLSearchParams({
+            surface: WEB_VITRINA_CONFIG.page_composition_surface, history_snapshot:"1", scope:"daily_sales",
+            date_from:day, date_to:day, edition_id:edition, sales_row_id:row.row_id, offset:String(offset), limit:"100"
+          });
+          try {
+            const response = await fetch(url, {cache:"no-store", headers:{Accept:"application/json"}});
+            const result = await response.json();
+            if (!response.ok || result.edition_id !== edition || result.row_id !== row.row_id ||
+                result.day !== day || result.version !== info.version || result.offset !== offset ||
+                result.count !== info.issue_count || !Array.isArray(result.issues) || !result.issues.length) {
+              throw new Error("Не удалось подтвердить версию расшифровки.");
+            }
+            result.issues.forEach(showIssue);
+            offset += result.issues.length;
+            more.hidden = offset >= result.count;
+            more.disabled = false;
+            more.textContent = "Показать ещё · " + offset + " из " + result.count;
+          } catch (error) {
+            more.replaceWith("Расшифровка этой версии недоступна. Обновите витрину.");
+          }
+        }
+        more.addEventListener("click", loadIssues);
+        loadIssues();
+      }
+      add(body, "p", "Сумма продаж по дневному отчёту WB без возвратов. На закрытие дня не влияет.");
+      document.getElementById("daily-sales-dialog").showModal();
     }
 
     function cardRatingTrend(row, day, cell) {
@@ -26250,7 +26373,9 @@
                 if (!Array.isArray(entry) || !Number.isInteger(entry[0]) || entry[0] < 0 || entry[0] >= dates.length || byDate.has(entry[0])) {
                   throw new Error("Некорректный индекс ячейки окна.");
                 }
-                byDate.set(entry[0], windowV3CompactCell(fields, defaults, entry));
+                const decoded = windowV3CompactCell(fields, defaults, entry);
+                if (packedRow.daily_sales) decoded.dailySales = packedRow.daily_sales[dates[entry[0]]];
+                byDate.set(entry[0], decoded);
               });
               coveredIndexes.forEach(function(dateIndex, index) {
                 if (currentPair.includes(dateIndex)) {

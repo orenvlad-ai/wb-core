@@ -1616,6 +1616,10 @@ def _assert_proxy_profit_3_evaluator() -> None:
     uncovered_lookup.our_wb_cost_lookup[497413001][
         "sales_without_cost_rub"
     ] = "500"
+    uncovered_lookup.daily_sales_roster = frozenset(item.nm_id for item in config)
+    uncovered_lookup.daily_sales = dict(status="accepted", amount="500", units=1, estimated="0",
+        version="daily", batch="batch", report_preliminary=False,
+        items=[["497413001", "B", "missing", 1, "500"]])
     uncovered_evaluator = _MetricEvaluator(
         enabled_config=config,
         metrics_by_key=metrics_by_key,
@@ -1664,6 +1668,7 @@ def _assert_proxy_profit_3_evaluator() -> None:
     uncovered_lookup.our_wb_cost_lookup[497413001].pop(
         "sales_without_cost_rub"
     )
+    uncovered_lookup.daily_sales = {"status": "stale"}
     missing_uncovered_total = _MetricEvaluator(
         enabled_config=config,
         metrics_by_key=metrics_by_key,
@@ -1679,7 +1684,7 @@ def _assert_proxy_profit_3_evaluator() -> None:
         TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY,
         "missing-uncovered",
     ) is not None:
-        raise AssertionError("TOTAL uncovered sales must fail closed on missing SKU coverage")
+        raise AssertionError("TOTAL uncovered sales must reject a stale daily projection")
 
     partial_lookup = _slot_lookup(column_date="2026-07-02", onec_cost=100.0, our_cost=80.0)
     partial_lookup.our_wb_cost_lookup.pop(497413001)

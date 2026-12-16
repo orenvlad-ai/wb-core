@@ -960,11 +960,20 @@
         "packages/application/canonical_wb_cost_resolver.py",
         "packages/application/sheet_vitrina_v1_live_plan.py",
         "apps/finance_daily_absence_smoke.py",
+        "apps/vitrina_daily_sales_smoke.py",
+        "apps/vitrina_daily_sales_history_smoke.py",
+        "packages/application/vitrina_daily_sales.py",
+        "packages/application/vitrina_daily_sales_history.py",
+        "packages/application/vitrina_daily_sales_receipt.py",
+        "packages/application/wb_finance_daily.py",
+        "packages/application/wb_finance_weekly.py",
         "apps/finance_absence_publication.py",
         "apps/finance_absence_publication_smoke.py"
       ],
       "commands": [
         ["python3", "apps/finance_daily_absence_smoke.py"],
+        ["python3", "apps/vitrina_daily_sales_smoke.py"],
+        ["python3", "apps/vitrina_daily_sales_history_smoke.py"],
         ["python3", "apps/finance_absence_publication_smoke.py"],
         ["python3", "apps/our_wb_costs_smoke.py"]
       ],
@@ -1770,6 +1779,12 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/vitrina_daily_sales_receipt.py",
+        "packages/application/vitrina_daily_sales.py",
+        "packages/application/vitrina_daily_sales_history.py",
+        "packages/application/wb_finance_daily.py",
+        "packages/application/wb_finance_weekly.py",
+        "packages/application/web_vitrina_history_store.py",
         "packages/application/fbo_intake_evidence.py",
         "packages/application/fbo_intake_reporting.py",
         "packages/application/fbo_intake_sales.py",

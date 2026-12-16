@@ -4,6 +4,7 @@ No provider calls, no proportionate allocation of account-only values. The
 caller pins the native read context; membership is today's reporting registry.
 """
 from dataclasses import replace
+from packages.application import vitrina_daily_sales as daily_sales
 from datetime import date
 from types import SimpleNamespace
 import math
@@ -437,6 +438,12 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                                 live_sources=base_evaluators[day].live_sources,
                                 proxy_parameters_resolver=parameters3, proxy_v4_parameters_resolver=parameters4)
                         evaluator = working_evaluators[day]
+                if metric == daily_sales.TOTAL:
+                    value, details = daily_sales.ready_group(day, None if unknown_group_scope else selected_ids, group_rows)
+                    values[day] = "" if value is None else value
+                    presentation[day] = {**details, "source": "native_reporting_group_v1", "group_key": key,
+                        "calculation_scope": [f"SKU:{x.nm_id}" for x in selected]}
+                    continue
                 if not unknown_group_scope and metric == RATING_TOTAL and day in (rating_results or {}):
                     from packages.application.rating_star_history import rating_presentation
                     proof = rating_results[day].get(key)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from packages.application import promo_observations as promo
+from packages.application import promo_observations as promo, vitrina_daily_sales as daily_sales
 
 import ast
 from copy import deepcopy
@@ -462,7 +462,8 @@ class SlotLookups:
     rating_requested_groups: dict[str, list[int]] = field(default_factory=dict)
     authenticated_buyer_lookup: dict[int, Any] = field(default_factory=dict)
     our_wb_cost_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
-    finance_no_operation_skus: set[int] = field(default_factory=set)
+    daily_sales: dict = field(default_factory=dict)
+    daily_sales_roster: frozenset[int] = frozenset()
     own_product_capital_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
     own_product_capital_cutover_date: str = ""
     sku_action_lookup: dict[int, dict[str, float]] = field(default_factory=dict)
@@ -1493,6 +1494,7 @@ class SheetVitrinaV1LivePlanBlock:
             diagnostics["finished_at"] = self._diagnostic_timestamp()
             _collection.effects["collection_diagnostics"] = deepcopy(diagnostics)
             return None
+        daily_sales.bind_slots(self.runtime, live_sources, temporal_slots, enabled_config)
         from packages.application.cycle_catalog_scopes import shadow_completeness
         diagnostics["sku_catalog_completeness_shadow"] = shadow_completeness(cycle_catalog, live_sources, db_path=self.runtime.db_path)
         evaluator = _MetricEvaluator(
@@ -1653,6 +1655,7 @@ class SheetVitrinaV1LivePlanBlock:
                     authenticated_buyer_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, evaluator=evaluator),
                     promo.offer_evidence(data_rows, temporal_slots, evaluator),
+                    daily_sales.plan_presentation(data_rows, temporal_slots, evaluator),
                     _promo_composite_cell_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     _finance_daily_cell_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, nm_ids=[item.nm_id for item in enabled_config]),
@@ -2165,11 +2168,6 @@ class SheetVitrinaV1LivePlanBlock:
                 )
             except Exception:
                 current_lookups.own_product_capital_lookup = {}
-            from packages.application.canonical_wb_cost_resolver import proven_finance_no_operation_skus
-            from packages.application.ready_publication import readonly as finance_readonly
-            with finance_readonly(self.runtime.db_path) as finance_conn:
-                current_lookups.finance_no_operation_skus = proven_finance_no_operation_skus(
-                    finance_conn, as_of_date=date.fromisoformat(slot.column_date))
             current_lookups.our_wb_cost_lookup = build_inventory_cost_blend_lookup(
                 as_of_date=slot.column_date,
                 wb_compat_lookup=current_lookups.our_wb_cost_lookup,
@@ -3537,6 +3535,14 @@ class _MetricEvaluator:
                 proxy_v4_parameters_resolver=self.proxy_v4_parameters_resolver)
         return self._working_evaluators[temporal_slot]
 
+    def sales_cell(self, slot, members=None):
+        lookup = self._slot_lookups(slot)
+        if members is None:
+            ids = {item.nm_id for item in self.enabled_config}
+            if ids != getattr(lookup, "daily_sales_roster", frozenset()):
+                members = ids
+        return daily_sales.cell(getattr(lookup, "daily_sales", {}), lookup.column_date, members)
+
     def resolve_total(self, metric_key: str, temporal_slot: str) -> float | None:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
@@ -3587,11 +3593,7 @@ class _MetricEvaluator:
                     expected_revenue,
                 )
             elif metric.metric_key == TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY:
-                value = self._aggregate_complete_sum(
-                    SALES_WITHOUT_COST_RUB_METRIC_KEY,
-                    self.enabled_config,
-                    temporal_slot,
-                )
+                value = self.sales_cell(temporal_slot)[0]
             elif metric.metric_key in {
                 PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY,
                 PROXY_V4_TOTAL_MARGIN_PCT_METRIC_KEY,
@@ -3803,11 +3805,7 @@ class _MetricEvaluator:
                     temporal_slot,
                 )
             elif metric.metric_key == SALES_WITHOUT_COST_RUB_METRIC_KEY:
-                value = self._aggregate_complete_sum(
-                    metric.metric_key,
-                    group_items,
-                    temporal_slot,
-                )
+                value = self.sales_cell(temporal_slot, [x.nm_id for x in group_items])[0]
             elif metric.metric_key in {
                 OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
                 PROXY_V4_MARGIN_PCT_METRIC_KEY,
@@ -4407,14 +4405,7 @@ class _MetricEvaluator:
                 self._slot_lookups(temporal_slot).our_wb_cost_lookup.get(nm_id, {}).get("confirmed_share_pct")
             )
         if metric_key == SALES_WITHOUT_COST_RUB_METRIC_KEY:
-            observed = _optional_float(
-                self._slot_lookups(temporal_slot)
-                .our_wb_cost_lookup.get(nm_id, {})
-                .get("sales_without_cost_rub")
-            )
-            if observed is not None:
-                return observed
-            return 0.0 if nm_id in self._slot_lookups(temporal_slot).finance_no_operation_skus else None
+            return self.sales_cell(temporal_slot, [nm_id])[0]
         if metric_key == OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY:
             inputs = self._proxy_inputs(nm_id, temporal_slot)
             if inputs is None:

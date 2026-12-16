@@ -248,12 +248,28 @@ def _ready_dependency(epoch, contract):
     hashes = contract["formula_code_hashes"]
     if epoch != contract["formula_epoch"] or epoch != prefix + digest(hashes):
         return epoch
-    # The installed buyer reader already used its predecessor for immutable
-    # READY proofs. Verify both exact edges before reusing that dependency.
+    # Unwind only the reviewed changes to immutable READY inputs. The daily
+    # diagnostic uses separate receipts, never a new native history epoch.
+    sales = contract.get("daily_sales_transition", {})
     regional = contract.get("regional_ready_transition", {})
     reader = contract.get("buyer_history_reader_transition", {})
     revision = epoch
-    if epoch == regional.get("to"):
+    if revision == sales.get("to"):
+        prior = sales.get("previous_hashes", {})
+        added = ["packages/application/" + name + ".py" for name in (
+            "vitrina_daily_sales", "vitrina_daily_sales_history", "vitrina_daily_sales_receipt",
+            "wb_finance_daily", "wb_finance_weekly", "web_vitrina_history_store")]
+        if (sales.get("added") != added or not hashes.keys() >= set(added)
+                or set(prior) != {"packages/application/" + name + ".py" for name in (
+                    "sheet_vitrina_v1_live_plan", "web_vitrina_group_blocks", "web_vitrina_history_live_adapter")}):
+            return epoch
+        hashes = {**hashes, **prior}
+        for key in added:
+            del hashes[key]
+        revision = prefix + digest(hashes)
+        if revision != sales.get("from") or revision != regional.get("to"):
+            return epoch
+    if revision == regional.get("to"):
         prior = regional.get("previous_hashes", {})
         if set(prior) != {"packages/application/sheet_vitrina_v1_live_plan.py",
                           "packages/application/web_vitrina_history_live_adapter.py"}:
@@ -973,6 +989,10 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
     old = store.edition() if pointer else None
     rolling_status = store.rolling_status(vector, business_day, backfill_dates or []) if rolling14 else None
     writable_days = store.rolling_scope(vector, business_day, backfill_dates or []) if rolling14 else set(adapter.days)
+    if rolling14:
+        from packages.application.vitrina_daily_sales_history import prepare_writer
+        store.daily_sales_writer = prepare_writer(runtime, adapter.now, old,
+                                                  writable_days, rolling_status["dirty_dates"], store=store)
     if old:
         for day, available in adapter.availability.items():
             if not available and day in writable_days and day in old["days"]:

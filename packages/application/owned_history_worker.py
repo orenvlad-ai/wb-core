@@ -288,6 +288,10 @@ class _OwnedHistoryWorker:
         self._completion_used = True
         self._source_dates, self._backfill_dates = dates, backfill_dates
         self._completion_deadline = time.monotonic() + total_seconds
+        # The capture and verify children are separate processes. A clean
+        # native vector alone cannot confirm a still-current valuation.
+        from packages.application.vitrina_daily_sales import source_stamp
+        sales_stamp = source_stamp(self.runtime.runtime_dir)
         captured = self.capture(now)
         if captured.get("status") != "complete" or captured["result"].get("status") != "captured":
             raise history_result_error("history_completion_capture_unproven", captured, mode="capture")
@@ -295,7 +299,8 @@ class _OwnedHistoryWorker:
         # Source warming is not dated progress. No new capture/adoption occurs.
         previous = self._verified_state(anchor)
         progress = previous["completed"]
-        if previous["terminal"]:
+        if (previous["terminal"] and not anchor.get("refresh_daily_sales")
+                and sales_stamp and sales_stamp == source_stamp(self.runtime.runtime_dir)):
             return self._finish_completion(previous, closed_receipt, portions=0)
         for number in range(1, max_portions + 1):
             if time.monotonic() + PARENT_GRACE_SECONDS >= self._completion_deadline:
@@ -513,7 +518,9 @@ class _OwnedHistoryWorker:
             binding = source_binding(runtime.runtime_dir)
             if binding["path"] != str(Path(runtime.db_path).resolve()):
                 raise HistoryDelegationError("history_noncanonical_source")
+            from packages.application.vitrina_daily_sales import current_admission
             cap = {"contract": CONTRACT, "mode": mode, "invocation": invocation,
+                "daily_sales_admission": current_admission(),
                 "parent_pid": self.pid, "parent_generation": process_generation(self.pid),
                 "runtime_dir": str(Path(runtime.runtime_dir).resolve()), "candidate_root": str(Path(config.candidate_root)),
                 "runtime_contract": str(Path(config.runtime_contract).resolve()),
