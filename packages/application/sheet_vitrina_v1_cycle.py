@@ -962,3 +962,8 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             journal_log.event("history_failure", history_failure["reason_code"], history_failure["outcome"],
                               cycle_id=receipt["cycle_id"], job_id=receipt.get("job_id"))
         raise
+    finally:
+        if (recovery_day is None and receipt['status'] not in ACTIVE
+                and getattr(entrypoint, 'day_publication_inputs', None)):
+            from packages.application.day_indicator_delivery import after_publication
+            after_publication(entrypoint, terminal=True)
