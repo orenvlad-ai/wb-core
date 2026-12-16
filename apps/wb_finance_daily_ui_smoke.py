@@ -32,6 +32,9 @@ def _period(day: str, value: str) -> dict:
 def main() -> None:
     weekly = _period("2026-09-21", "7.0000")
     daily = _period("2026-09-28", "12.5000")
+    daily["metrics"].update(profit_after_cogs="20", management_tax="6", profit_after_tax="14",
+                            final_margin_pct="20", margin_after_tax_pct="14")
+    daily.update(tax_status="calculated", tax_breakdown=[{"rate_pct": "6", "base_rub": "100", "tax_rub": "6"}])
     source = """
       window.__financeCalls = {weekly: 0, daily: 0};
       const originalFetch = window.fetch.bind(window);
@@ -65,6 +68,12 @@ def main() -> None:
             assert page.locator("#wbFinanceDailyPanel").is_visible()
             assert not page.locator("#wbFinanceWeeklyPanel").is_visible()
             assert "12,50%" in page.locator("#wbFinanceDailyTableWrap").inner_text()
+            daily_table = page.locator("#wbFinanceDailyTableWrap")
+            tax = daily_table.locator('[data-finance-row="management_tax"] td').last
+            assert "6,00" in tax.inner_text() and "× 6%" in tax.get_attribute("title")
+            assert "14,00" in daily_table.locator('[data-finance-row="profit_after_tax"]').inner_text()
+            assert "14,00%" in daily_table.locator('[data-finance-row="margin_after_tax_pct"]').inner_text()
+            assert "20,00%" in daily_table.locator('[data-finance-row="final_margin_pct"]').inner_text()
             assert "Показаны последние 14 закрытых дней" in page.locator("#wbFinanceDailyPeriod").inner_text()
             page.locator("#wbFinanceWeeklyTab").click()
             assert page.locator("#wbFinanceWeeklyPanel").is_visible()

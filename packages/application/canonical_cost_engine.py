@@ -1515,45 +1515,26 @@ class CanonicalCostEngine:
         result: dict[int, dict[str, Any]] = {}
         if not missing:
             return result
+        from packages.application.onec_archive import historical_prices
         with _connect(self.runtime.db_path) as conn:
-            rows = conn.execute(
-                """
-                SELECT bundle_version,as_of_date,plan_json
-                FROM sheet_vitrina_v1_ready_snapshots
-                WHERE as_of_date <= ?
-                ORDER BY as_of_date DESC,activated_at DESC,refreshed_at DESC,bundle_version DESC
-                """,
-                (ONEC_FALLBACK_LAST_DATE,),
-            ).fetchall()
-        seen_dates: set[str] = set()
-        for row in rows:
-            day = str(row["as_of_date"])
-            # Only the newest persisted bundle for a given date participates.
-            if day in seen_dates:
-                continue
-            seen_dates.add(day)
-            try:
-                snapshot = self.runtime.load_sheet_vitrina_ready_snapshot_any_bundle(as_of_date=day)
-            except Exception:
-                continue
-            values = _extract_snapshot_sku_metric(
-                snapshot, column_date=day, metric_key=ONEC_FF_UNIT_COST_METRIC
-            )
-            for nm_id in sorted(missing):
-                value = _decimal(values.get(nm_id))
-                if value <= ZERO:
-                    continue
-                result[nm_id] = {
-                    "nm_id": nm_id,
-                    "unit_cost_rub": _text(value),
-                    "as_of_date": day,
-                    "bundle_version": str(row["bundle_version"]),
-                    "metric_key": ONEC_FF_UNIT_COST_METRIC,
-                    "source_type": BASELINE_ONEC,
-                }
-            missing -= set(result)
-            if not missing:
-                break
+            for day, bundle, values in historical_prices(
+                conn, first="", last=ONEC_FALLBACK_LAST_DATE, metric=ONEC_FF_UNIT_COST_METRIC
+            ):
+                for nm_id in sorted(missing):
+                    value = _decimal(values.get(nm_id))
+                    if value <= ZERO:
+                        continue
+                    result[nm_id] = {
+                        "nm_id": nm_id,
+                        "unit_cost_rub": _text(value),
+                        "as_of_date": day,
+                        "bundle_version": bundle,
+                        "metric_key": ONEC_FF_UNIT_COST_METRIC,
+                        "source_type": BASELINE_ONEC,
+                    }
+                missing -= set(result)
+                if not missing:
+                    break
         return result
 
     def _snapshot_metric(self, as_of_date: str, metric_key: str) -> dict[int, float]:

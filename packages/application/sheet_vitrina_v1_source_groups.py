@@ -5,11 +5,7 @@ from __future__ import annotations
 from typing import Any
 from packages.application.sheet_vitrina_v1_authenticated_buyer import SOURCE_KEY as AUTHENTICATED_BUYER_SOURCE_KEY
 
-from packages.application.sheet_vitrina_v1_onec_stocks import (
-    ONEC_STOCKS_SOURCE_GROUP_ID,
-    ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
-    ONEC_STOCKS_SOURCE_KEY,
-)
+from packages.application.sheet_vitrina_v1_onec_stocks import ONEC_STOCKS_SOURCE_KEY
 from packages.application.sheet_vitrina_v1_own_product_capital import (
     OWN_PRODUCT_CAPITAL_SOURCE_GROUP_ID,
     OWN_PRODUCT_CAPITAL_SOURCE_GROUP_LABEL_RU,
@@ -48,10 +44,6 @@ WEB_VITRINA_SOURCE_GROUPS: dict[str, dict[str, Any]] = {
         "label_ru": "Прочие источники",
         "source_keys": ("cost_price", "sku_action_events"),
     },
-    ONEC_STOCKS_SOURCE_GROUP_ID: {
-        "label_ru": ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
-        "source_keys": (ONEC_STOCKS_SOURCE_KEY,),
-    },
     OWN_PRODUCT_CAPITAL_SOURCE_GROUP_ID: {
         "label_ru": OWN_PRODUCT_CAPITAL_SOURCE_GROUP_LABEL_RU,
         "source_keys": (OWN_PRODUCT_CAPITAL_SOURCE_KEY,),
@@ -60,7 +52,6 @@ WEB_VITRINA_SOURCE_GROUPS: dict[str, dict[str, Any]] = {
 
 WEB_VITRINA_SOURCE_GROUP_ORDER = (
     "wb_api",
-    ONEC_STOCKS_SOURCE_GROUP_ID,
     OWN_PRODUCT_CAPITAL_SOURCE_GROUP_ID,
     "seller_portal_bot",
     "wb_buyer_authenticated",
@@ -93,7 +84,7 @@ def active_source_expectations(source_keys: set[str] | None = None) -> list[dict
             )
     if restricted:
         known = {row["source_key"] for row in rows}
-        for source_key in sorted(restricted - known - {"spp_proxy"}):
+        for source_key in sorted(restricted - known - {"spp_proxy", ONEC_STOCKS_SOURCE_KEY}):
             rows.append(
                 {
                     "source_group_id": "unclassified",

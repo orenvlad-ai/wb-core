@@ -19,15 +19,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apps.sheet_vitrina_v1_onec_zero_stock_empty_bucket_smoke import (
-    _runtime, _OnecZeroStockSource, _build_bundle, _data_rows, FF_QTY, FF_COST, TARGET_DATE,
+    _runtime, _build_bundle, _data_rows, TARGET_DATE,
 )
 from apps.ready_publication_fixture import save_ready_fixture
 from apps.sheet_vitrina_v1_refresh_read_split_smoke import CountingBlock
 from apps import ready_publication_smoke as active_fixture
 from apps import sheet_vitrina_v1_refresh_read_split_smoke as source_fixture
 from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
-from packages.application.onec_stocks_block import OnecStocksBlock
-from packages.application.sheet_vitrina_v1_onec_stocks import DEFAULT_ONEC_STAGE_MAPPING
 from packages.application.sheet_vitrina_v1_live_plan import (
     SheetVitrinaV1LivePlanBlock, bind_local_derive_publication,
 )
@@ -39,23 +37,45 @@ FBS_TABLE = "sheet_vitrina_v1_wb_fbs_stock_snapshot_rows"
 NOW = datetime(2026, 5, 20, 8, tzinfo=timezone.utc)
 
 
+TOTAL = "total_ads_sum"
+SKU = "ads_sum"
+
+
+class AdsFixture:
+    mode = "success"
+
+    def fetch(self, request):
+        if self.mode == "error":
+            raise ValueError("source_error_for_derive_smoke")
+        return SimpleNamespace(kind="success", snapshot_date=request.snapshot_date,
+            detail="synthetic ads", items=[SimpleNamespace(nm_id=n, ads_sum=6) for n in request.nm_ids])
+
+    def execute(self, request):
+        return SimpleNamespace(result=self.fetch(request))
+
+
 class LocalDeriveTests(unittest.TestCase):
     def setUp(self):
         self.ctx = _runtime()
         self.runtime = self.ctx.__enter__()
         self.addCleanup(self.ctx.__exit__, None, None, None)
-        self.source = _OnecZeroStockSource()
+        bundle = _build_bundle()
+        bundle["bundle_version"] = "derive-ads"
+        bundle["metrics_v2"] = [dict(bundle["metrics_v2"][0], metric_key=key, scope=scope,
+            calc_ref=SKU, display_order=i) for i, (key,scope) in enumerate(((TOTAL,"TOTAL"),(SKU,"SKU")), 1)]
+        self.assertEqual(self.runtime.ingest_bundle(bundle, activated_at="2026-05-19T08:00:01Z").status, "accepted")
+        self.source = AdsFixture()
         self.block = SheetVitrinaV1LivePlanBlock(self.runtime,
-            onec_stocks_block=OnecStocksBlock(self.source, stage_mapping=DEFAULT_ONEC_STAGE_MAPPING),
+            ads_compact_block=self.source,
             now_factory=lambda: NOW)
         with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
             # The real immutable source table and its production revision triggers.
             publication.ensure_material_revisions(conn)
             conn.execute(f"INSERT INTO {FBS_TABLE}(run_id,seller_warehouse_id,chrt_id,nm_id,amount,evidence_digest) VALUES('generation-7',1,1,920001,7,'fixture')")
         self.sources = SheetVitrinaCycleSources(self.block)
-        self.kwargs = dict(as_of_date=TARGET_DATE, source_keys=["onec_stocks"],
-            execution_mode="manual_operator", _include_archived_metrics_for_audit=True,
-            metric_keys=[FF_QTY, FF_COST])
+        self.kwargs = dict(as_of_date=TARGET_DATE, source_keys=["ads_compact"],
+            execution_mode="manual_operator",
+            metric_keys=[TOTAL, SKU])
 
     def change_fbs(self):
         with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
@@ -92,18 +112,18 @@ class LocalDeriveTests(unittest.TestCase):
         visited = []
         def source_keys():
             visited.append('source')
-            yield 'onec_stocks'
+            yield 'ads_compact'
         def metric_keys():
-            for key in (FF_QTY, FF_COST):
+            for key in (TOTAL, SKU):
                 visited.append(key)
                 yield key
         captured = self.sources.collect_sources(TARGET_DATE, None, 'manual_operator',
-            source_keys(), metric_keys(), True)
+            source_keys(), metric_keys())
         with patch.object(self.source, "fetch", side_effect=AssertionError("derive refetched")):
             plan = self.sources.derive_collected(captured)
             self.sources.derive_collected(captured)
-        self.assertEqual(visited, ['source', FF_QTY, FF_COST])
-        self.assertIn('TOTAL|' + FF_QTY, _data_rows(plan))
+        self.assertEqual(visited, ['source', TOTAL, SKU])
+        self.assertIn('TOTAL|' + TOTAL, _data_rows(plan))
         with self.assertRaises(TypeError):
             self.sources.derive_collected(captured, as_of_date='2026-05-18')
 
@@ -134,7 +154,7 @@ class LocalDeriveTests(unittest.TestCase):
         self.kwargs['metric_keys'].clear()
         with patch.object(self.source, 'fetch', side_effect=AssertionError('derive refetched')):
             plan = self.sources.derive_collected(captured)
-        self.assertIn('TOTAL|' + FF_QTY, _data_rows(plan))
+        self.assertIn('TOTAL|' + TOTAL, _data_rows(plan))
 
     def test_public_material_is_fresh_between_phases_without_recollection(self):
         observed = []
@@ -162,8 +182,8 @@ class LocalDeriveTests(unittest.TestCase):
                 with self.assertRaisesRegex(publication.ReadyPublicationConflict, 'ready_collection_scope_or_date_changed'):
                     self.sources.derive_collected(captured)
             with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
-                conn.execute("UPDATE temporal_source_slot_snapshots SET captured_at='2026-05-20T09:00:00Z' WHERE source_key='onec_stocks'")
-            with self.assertRaisesRegex(publication.ReadyPublicationConflict, 'ready_source_changed:onec_stocks'):
+                conn.execute("UPDATE temporal_source_slot_snapshots SET captured_at='2026-05-20T09:00:00Z' WHERE source_key='ads_compact'")
+            with self.assertRaisesRegex(publication.ReadyPublicationConflict, 'ready_source_changed:ads_compact'):
                 self.sources.derive_collected(captured)
 
     def test_adapter_fresh_pin_retry_budget_and_authority_fail_closed(self):
@@ -197,7 +217,7 @@ class LocalDeriveTests(unittest.TestCase):
     def test_adapter_changed_registry_scope_is_not_relabelled(self):
         captured=self.sources.collect_sources(**self.kwargs)
         with closing(sqlite3.connect(self.runtime.db_path)) as conn,conn:
-            conn.execute('UPDATE registry_upload_config_v2 SET enabled=0 WHERE rowid=(SELECT min(rowid) FROM registry_upload_config_v2)')
+            conn.execute('UPDATE registry_upload_config_v2 SET enabled=0 WHERE nm_id=920001')
         with patch.object(self.source,'fetch',side_effect=AssertionError('scope change refetched')):
             with self.assertRaisesRegex(publication.ReadyPublicationConflict,'ready_collection_scope_or_date_changed'):
                 self.sources.derive_collected(captured)
@@ -208,33 +228,33 @@ class LocalDeriveTests(unittest.TestCase):
             captured = self.sources.collect_sources(**self.kwargs)
             plan = self.sources.derive_collected(captured)
             self.assertEqual(fetch.call_count, 2)
-        self.assertEqual(_data_rows(plan)['TOTAL|' + FF_QTY][-1], '')
+        self.assertEqual(_data_rows(plan)['TOTAL|' + TOTAL][-1], '')
         slots = plan.metadata['refresh_diagnostics']['source_slots']
         self.assertTrue(all(item['status'] == 'error' for item in slots))
         errors = [row for sheet in plan.sheets if sheet.sheet_name == 'STATUS'
-            for row in sheet.rows if str(row[0]).startswith('onec_stocks[')]
+            for row in sheet.rows if str(row[0]).startswith('ads_compact[')]
         self.assertEqual(len(errors), 2)
-        self.assertTrue(all(row[1] == 'error' and row[-1] == 'source_error_for_zero_stock_smoke'
+        self.assertTrue(all(row[1] == 'error' and row[-1].startswith('ads_compact_source_failed;')
             for row in errors))
 
     def test_public_mutable_results_and_plan_metadata_do_not_mutate_retained_sources(self):
         returned = []
-        original = self.block.onec_stocks_block.execute
+        original = self.block.ads_compact_block.execute
         def execute(request):
             envelope = original(request)
             returned.append(envelope)
             return envelope
-        with patch.object(self.block.onec_stocks_block, 'execute', side_effect=execute):
+        with patch.object(self.block.ads_compact_block, 'execute', side_effect=execute):
             captured = self.sources.collect_sources(**self.kwargs)
         for envelope in returned:
             envelope.result.items.clear()
         with patch.object(self.source, 'fetch', side_effect=AssertionError('derive refetched')):
             before = self.sources.derive_collected(captured)
-            self.assertEqual(_data_rows(before)['TOTAL|' + FF_QTY][-1], 12)
+            self.assertEqual(_data_rows(before)['TOTAL|' + TOTAL][-1], 12)
             before.metadata['refresh_diagnostics']['source_slots'].clear()
             before.metadata['publication_inputs']['consumed'].clear()
             after = self.sources.derive_collected(captured)
-        self.assertEqual(_data_rows(after)['TOTAL|' + FF_QTY][-1], 12)
+        self.assertEqual(_data_rows(after)['TOTAL|' + TOTAL][-1], 12)
         self.assertEqual(len(after.metadata['refresh_diagnostics']['source_slots']), 2)
         self.assertTrue(after.metadata['publication_inputs']['consumed'])
 
@@ -292,11 +312,11 @@ class LocalDeriveTests(unittest.TestCase):
             result = original(*args, **kwargs)
             if kwargs.get("_collect_only"):
                 with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
-                    conn.execute("UPDATE temporal_source_slot_snapshots SET captured_at='2026-05-20T09:00:00Z' WHERE source_key='onec_stocks'")
+                    conn.execute("UPDATE temporal_source_slot_snapshots SET captured_at='2026-05-20T09:00:00Z' WHERE source_key='ads_compact'")
             return result
         with patch.object(self.block, "_load_live_sources", side_effect=phases), \
              patch.object(self.source, "fetch", wraps=self.source.fetch) as fetch:
-            with self.assertRaisesRegex(publication.ReadyPublicationConflict, "ready_source_changed:onec_stocks"):
+            with self.assertRaisesRegex(publication.ReadyPublicationConflict, "ready_source_changed:ads_compact"):
                 self.block.build_plan(**self.kwargs)
         self.assertEqual(fetch.call_count, 2)
 
@@ -312,7 +332,7 @@ class LocalDeriveTests(unittest.TestCase):
                 "dataset_version": "cost-" + str(value), "uploaded_at": "2026-05-19T08:00:00Z",
                 "cost_price_rows": [{"group": "Zero", "cost_price_rub": value, "effective_from": "2026-05-01"}],
             }, activated_at="2026-05-19T08:00:00Z").status, "accepted")
-        kwargs = {**self.kwargs, "source_keys": ["cost_price"], "metric_keys": ["cost_price_rub"]}
+        kwargs = {**self.kwargs, "_include_archived_metrics_for_audit": True, "source_keys": ["cost_price"], "metric_keys": ["cost_price_rub"]}
         cost(10)
         before = self.block.build_plan(**kwargs)
         self.assertEqual(_data_rows(before)["SKU:920001|cost_price_rub"][-1], 10)
@@ -367,7 +387,7 @@ class LocalDeriveTests(unittest.TestCase):
                         self.block.now_factory = lambda: NOW + timedelta(days=1)
                     else:
                         with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
-                            conn.execute("UPDATE registry_upload_config_v2 SET enabled=0 WHERE rowid=(SELECT min(rowid) FROM registry_upload_config_v2)")
+                            conn.execute("UPDATE registry_upload_config_v2 SET enabled=0 WHERE nm_id=920001")
                 return result
             self.block.now_factory = lambda: NOW
             with patch.object(self.block, "_load_live_sources", side_effect=phases):

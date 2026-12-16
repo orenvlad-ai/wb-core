@@ -6045,6 +6045,16 @@ def _test_functional_economics_backfill(*, runtime: RegistryUploadDbBackedRuntim
         "penalties_adjustments_rate": "0",
         "other_expense_rate": "0",
     }
+    # The migrated runtime must never preview a private 10% rate and
+    # then silently publish a different profit with the shared 6% rate.
+    try:
+        parameters.preview_version(changed_payload)
+    except ValueError as exc:
+        _assert("Ставка изменилась" in str(exc), "stale rate rejected before publishing")
+    else:
+        raise AssertionError("V3 accepted a tax rate different from the shared calendar")
+    # Keep the original 40% expense total and the exact expected profit.
+    changed_payload.update(tax_rate="0.06", wb_agent_and_other_rate="0.34")
     preview = parameters.preview_version(changed_payload)
     saved = parameters.create_version(
         changed_payload,

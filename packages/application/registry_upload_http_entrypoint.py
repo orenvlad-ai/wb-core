@@ -139,9 +139,7 @@ from packages.application.sheet_vitrina_v1_onec_stocks import (
     ONEC_PROXY_MARGIN_2_PCT_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_PROFIT_2_RUB_METRIC_KEY,
-    ONEC_STOCKS_METRIC_KEYS,
     ONEC_STOCKS_SOURCE_GROUP_ID,
-    ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
     ONEC_STOCKS_SOURCE_KEY,
     ONEC_STOCKS_SKU_TOTAL_QTY_METRIC_KEY,
     ONEC_STOCKS_SKU_TOTAL_COST_RUB_METRIC_KEY,
@@ -522,10 +520,6 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
         "label_ru": "Остатки по складам",
         "description_ru": "История остатков и суммарный stock по складам.",
     },
-    ONEC_STOCKS_SOURCE_KEY: {
-        "label_ru": ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
-        "description_ru": "Остатки и товарный капитал по стадиям 1С.",
-    },
     "ads_compact": {
         "label_ru": "Рекламная статистика",
         "description_ru": "Просмотры, клики, заказы и расход по рекламе.",
@@ -635,7 +629,6 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY,
         SALES_WITHOUT_COST_RUB_METRIC_KEY,
     ),
-    ONEC_STOCKS_SOURCE_KEY: ONEC_STOCKS_METRIC_KEYS,
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: OWN_PRODUCT_CAPITAL_METRIC_KEYS,
     "ads_compact": (
         "ads_drr_total",
@@ -1362,6 +1355,8 @@ class RegistryUploadHttpEntrypoint:
             now_factory=self.now_factory,
             timestamp_factory=self.activated_at_factory,
         )
+        from packages.application.management_tax import initialize as initialize_tax
+        initialize_tax(self.runtime)
         self.calculation_parameters_block = CalculationParametersBlock(runtime=self.runtime)
         self.proxy_v4_parameters_block = ProxyV4ParametersBlock(
             runtime=self.runtime,
@@ -3044,13 +3039,11 @@ class RegistryUploadHttpEntrypoint:
         normalized_config_key = _normalize_web_vitrina_user_config_key(
             str(payload.get("config_key") or WEB_VITRINA_METRIC_PRESENTATION_CONFIG_KEY)
         )
-        config = _sanitize_web_vitrina_metric_presentation_config(payload.get("config"))
         expected_revision = _optional_int(payload.get("base_revision"))
-        saved = self.runtime.save_sheet_vitrina_user_config(
+        saved = self.runtime.edit_sheet_vitrina_metric_config(
             user_key=user_key,
-            config_key=normalized_config_key,
             schema_version=WEB_VITRINA_USER_CONFIG_SCHEMA_VERSION,
-            payload=config,
+            edit=lambda current: _merge_web_vitrina_metric_config(current, payload.get("config")),
             updated_at=_default_activated_at_factory(),
             expected_revision=expected_revision,
         )
@@ -8568,18 +8561,42 @@ class RegistryUploadHttpEntrypoint:
             "use the repo-owned reviewed-plan runner and its status/readback flow"
         )
 
+    def handle_management_tax_request(self):
+        from contextlib import closing
+        from packages.application import management_tax, operator_policy
+        from packages.business_time import current_business_date_iso
+        with closing(operator_policy.readonly(self.runtime.db_path)) as conn:
+            return management_tax.require_calendar(conn).public(current_business_date_iso(self.now_factory()))
+
+    def handle_management_tax_save_request(self, payload, *, actor):
+        from packages.application.management_tax import KIND
+        if not payload.get("_operator_request_id"):
+            raise ValueError("Для сохранения ставки нужен идентификатор операции.")
+        return self._accept_policy_command(KIND, payload, actor=actor)
+
     def handle_calculation_parameters_request(self) -> dict[str, Any]:
         return self.calculation_parameters_block.get_payload()
 
     def handle_calculation_parameters_preview_request(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return self.calculation_parameters_block.preview_version(payload)
+        return self.calculation_parameters_block.preview_version(self._with_shared_tax(payload))
+
+    def _with_shared_tax(self, payload):
+        from decimal import Decimal, InvalidOperation
+        day = str(payload.get("effective_date") or "")[:10]
+        rate = self.calculation_parameters_block.parameters_for_date(day).tax_rate
+        try:
+            if Decimal(str(payload.get("tax_rate", rate))) != rate:
+                raise ValueError("Ставка изменилась. Обновите параметры расчёта.")
+        except InvalidOperation as exc:
+            raise ValueError("Некорректная ставка.") from exc
+        return {**payload, "tax_rate": str(rate)}
 
     def handle_calculation_parameters_save_request(
         self, payload: Mapping[str, Any], *, actor: str
     ) -> dict[str, Any]:
-        return self._accept_policy_command('legacy_proxy',payload,actor=actor)
+        return self._accept_policy_command('legacy_proxy', self._with_shared_tax(payload), actor=actor)
 
     def handle_proxy_v4_parameters_request(self) -> dict[str, Any]:
         return self.proxy_v4_parameters_block.get_payload()
@@ -8587,12 +8604,12 @@ class RegistryUploadHttpEntrypoint:
     def handle_proxy_v4_parameters_preview_request(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return self.proxy_v4_parameters_block.preview_tax_version(payload)
+        raise ValueError("Налог настраивается в разделе «Настройки → Расчёты → Налоги».")
 
     def handle_proxy_v4_parameters_save_request(
         self, payload: Mapping[str, Any], *, actor: str
     ) -> dict[str, Any]:
-        return self._accept_policy_command('proxy_v4_tax',payload,actor=actor)
+        raise ValueError("Налог настраивается в разделе «Настройки → Расчёты → Налоги».")
 
     def _accept_policy_command(self,kind,payload,*,actor):
         from uuid import uuid4
@@ -11077,6 +11094,31 @@ def _optional_int(value: Any) -> int | None:
         raise ValueError("base_revision must be an integer") from exc
 
 
+def _merge_web_vitrina_metric_config(current: Mapping[str, Any], submitted: Any) -> dict[str, Any]:
+    if not isinstance(submitted, Mapping):
+        raise ValueError("metric config must be an object")
+    # Older clients can omit a section or one row level. Only a supplied list
+    # replaces that level, including an explicit empty list.
+    merged = {**current, **submitted}
+    if "scopes" not in submitted and "presentation" not in submitted:
+        # A partial edit carries no representation to migrate or downgrade.
+        merged["version"] = current.get("version", WEB_VITRINA_METRIC_PRESENTATION_PAYLOAD_VERSION)
+    if not current and "scopes" not in submitted:
+        merged.setdefault("version", WEB_VITRINA_METRIC_PRESENTATION_PAYLOAD_VERSION)
+    for section in ("presentation", "sku_metric_selection", "migrations"):
+        if isinstance(current.get(section), Mapping) and isinstance(submitted.get(section), Mapping):
+            merged[section] = {**current[section], **submitted[section]}
+    if "row_metric_allowlists" in current or "row_metric_allowlists" in submitted:
+        previous = current.get("row_metric_allowlists", {})
+        changes = submitted.get("row_metric_allowlists", {})
+        if not isinstance(changes, Mapping) or any(
+            level in changes and not isinstance(changes[level], list) for level in ("group", "sku")
+        ):
+            raise ValueError("row_metric_allowlists must contain lists")
+        merged["row_metric_allowlists"] = {**(previous if isinstance(previous, Mapping) else {}), **changes}
+    return _sanitize_web_vitrina_metric_presentation_config(merged)
+
+
 def _sanitize_web_vitrina_metric_presentation_config(value: Any) -> dict[str, Any]:
     source = value if isinstance(value, Mapping) else {}
     try:
@@ -11325,6 +11367,7 @@ def _sanitize_web_vitrina_metric_presentation_config(value: Any) -> dict[str, An
 
     return {
         "version": WEB_VITRINA_METRIC_PRESENTATION_LEGACY_PAYLOAD_VERSION,
+        **({"row_metric_allowlists": row_metric_allowlists} if raw_allowlists is not None else {}),
         "scopes": scopes,
         "expanded_anchors": expanded_anchors,
         "sku_presets": sku_presets,
@@ -13647,6 +13690,8 @@ def _find_sheet(plan: SheetVitrinaV1Envelope, sheet_name: str) -> SheetVitrinaWr
 
 def _normalize_source_group_id(source_group_id: str) -> str:
     normalized = str(source_group_id or "").strip()
+    if normalized == ONEC_STOCKS_SOURCE_GROUP_ID:
+        raise ValueError(f"source group {normalized!r} is a technical archive and cannot refresh the active vitrina")
     if normalized not in WEB_VITRINA_SOURCE_GROUPS:
         raise ValueError(
             "unsupported source_group_id: "

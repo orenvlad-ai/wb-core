@@ -2,7 +2,7 @@
 (function(){
   'use strict';
   const ID=/^oppolicy_[a-f0-9]{32}$/;
-  const DOMAINS=['legacy_proxy','proxy_v4_tax','wb_incident_policy'];
+  const DOMAINS=['management_tax','legacy_proxy','proxy_v4_tax','wb_incident_policy'];
   function create(config,container,kinds){
     const scope=String(config.operator_policy_actor_scope||config.user_config_key||'');
     const refs=new Map(),unknown=new Set(),known=new Map();let busy=false,generation=0;

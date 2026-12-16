@@ -93,39 +93,6 @@ class CountingBlock:
         return SimpleNamespace(result=payload)
 
 
-class OnecCountingBlock:
-    source_key = "onec_stocks"
-
-    def __init__(self) -> None:
-        self.request_dates: list[str] = []
-
-    def execute(self, request: object) -> SimpleNamespace:
-        request_date = _request_date(request)
-        self.request_dates.append(request_date)
-        payload = SimpleNamespace(
-            kind="success",
-            items=[
-                SimpleNamespace(
-                    nm_id=PROBE_NM_ID,
-                    stage_name=stage_key,
-                    canonical_stage_code=stage_key,
-                    qty=1.0,
-                    unit_cost_rub=1.0,
-                    cost_total_rub=1.0,
-                )
-                for stage_key in ("CHINA_TO_FF", "FF_STOCK", "FF_TO_WB", "WB_STOCK")
-            ],
-            snapshot_date=request_date,
-            date=request_date,
-            date_from=request_date,
-            date_to=request_date,
-            detail=f"onec_stocks synthetic success for refresh/read split smoke {request_date}",
-            item_count=1,
-            stage_count=1,
-        )
-        return SimpleNamespace(result=payload)
-
-
 class _NoopClosedDayWebSourceSync:
     def ensure_closed_day_snapshot(self, *, source_key: str, snapshot_date: str) -> None:
         return
@@ -396,14 +363,8 @@ def main() -> None:
                 raise AssertionError("ads_bids yesterday_closed must explain accepted-current rollover semantics")
             if status_rows["ads_bids[today_current]"][1] != "success":
                 raise AssertionError("ads_bids today_current must materialize current data")
-            if status_rows["onec_stocks[yesterday_closed]"][1] != "success":
-                raise AssertionError("1C yesterday_closed must materialize from a date-specific 1C request")
-            if status_rows["onec_stocks[yesterday_closed]"][3] != AS_OF_DATE:
-                raise AssertionError("1C yesterday_closed must keep matching date lineage")
-            if status_rows["onec_stocks[today_current]"][1] != "success":
-                raise AssertionError("1C today_current must materialize current stock-capital snapshot")
-            if status_rows["onec_stocks[today_current]"][3] != TODAY_CURRENT_DATE:
-                raise AssertionError("1C today_current must keep matching date lineage")
+            if any(key.startswith("onec_stocks[") for key in status_rows):
+                raise AssertionError("1C must not be captured for either date")
             if status_rows["seller_funnel_snapshot[yesterday_closed]"][1] != "success":
                 raise AssertionError("dual-day source must materialize yesterday_closed")
             if status_rows["seller_funnel_snapshot[today_current]"][1] != "success":
@@ -454,7 +415,6 @@ def _build_counting_blocks() -> dict[str, CountingBlock]:
         "spp_block": CountingBlock("spp"),
         "ads_bids_block": CountingBlock("ads_bids"),
         "stocks_block": CountingBlock("stocks"),
-        "onec_stocks_block": OnecCountingBlock(),
         "ads_compact_block": CountingBlock("ads_compact"),
         "fin_report_daily_block": CountingBlock("fin_report_daily"),
     }
@@ -504,7 +464,6 @@ def _assert_counting_calls(counters: dict[str, CountingBlock]) -> None:
         "spp": [TODAY_CURRENT_DATE],
         "ads_bids": [TODAY_CURRENT_DATE],
         "stocks": [AS_OF_DATE],
-        "onec_stocks": [AS_OF_DATE, TODAY_CURRENT_DATE],
         "ads_compact": [AS_OF_DATE, TODAY_CURRENT_DATE],
         "fin_report_daily": [AS_OF_DATE, TODAY_CURRENT_DATE],
     }
