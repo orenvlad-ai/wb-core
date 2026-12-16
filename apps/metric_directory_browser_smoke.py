@@ -29,6 +29,7 @@ def current_user(handler, config):
                 display_name="Test", manage_users=admin)
 
 
+@patch.dict(os.environ, {"SELLER_PORTAL_CANONICAL_SUPPLIER_ID": ""})
 def run():
     fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=True, ready_days=2)
     with fixture as base, sync_playwright() as pw, \
@@ -97,11 +98,25 @@ def run():
         page.locator("#mt-group").select_option("search")
         page.locator("#mt-find").fill("views_current")
         expect(page.locator("#mt-body .name")).to_have_count(1)
-        page.locator("[data-pick]").check()
-        page.locator("#mt-body .name").focus()
-        expect(page.locator("#mt-tip")).to_be_visible()
+        pick = page.locator("[data-pick]")
+        name = page.locator("#mt-body .name")
+        tip = page.locator("#mt-tip")
+        name.hover()
+        expect(tip).to_be_visible()
+        page.locator("#mt-list").hover()
+        expect(tip).to_be_hidden()
+        pick.check()
+        # The batch bar moves the checkbox. Deliver its mouseout after keyboard focus.
+        pick.hover()
+        pick.press("Tab")
+        expect(name).to_be_focused()
+        expect(tip).to_be_visible()
+        page.locator("#mt-list").hover()
+        expect(tip).to_be_visible()
+        expect(tip).to_have_text("Поисковая аналитика · данные WB за дату.")
         page.keyboard.press("Enter")
         expect(page.locator("#mt-box")).to_be_visible()
+        expect(tip).to_be_hidden()
         shot(page, "03-card")
         page.keyboard.press("Escape")
         expect(page.locator("[data-pick]")).to_be_checked()
@@ -350,8 +365,8 @@ def run():
             login.clear()
             table.reload()
             expect(table.locator("[data-notification-feedback]")).to_contain_text("Нет уведомлений")
-        feed = SearchCampaignAlerts("test")
-        fixture.entrypoint.search_campaign_alerts = feed
+        os.environ["SELLER_PORTAL_CANONICAL_SUPPLIER_ID"] = "test"
+        feed = SearchCampaignAlerts("test", fixture.entrypoint.runtime.runtime_dir)
         feed.accept(checked_at="2026-12-14T16:00:00+04:00", complete=True, expected_ids=[123],
                     rows=[dict(nm_id=123, name="Clean", wb=4, fbs=0, orders=0, active_search=False, in_assortment=True)])
         table.reload()
@@ -362,9 +377,11 @@ def run():
         table.get_by_text("Показать товары", exact=True).click()
         expect(table.locator("#notification-products")).to_contain_text("123 · Clean")
         expect(table.locator("#notification-products")).to_be_visible()
+        expect(table.locator("[data-ads-panel]")).to_be_hidden()
+        shot(table, "08-ads-fixture")
+        table.get_by_text("Закрыть список", exact=True).click()
         expect(table.locator('[data-ads-open-sku="123"]')).to_contain_text("нет кампаний")
         expect(table.locator("[data-ads-error]")).to_have_text("")
-        shot(table, "08-ads-fixture")
         notifications.states["42000001"] = "reserved"
         notifications.states["42000002"] = "shortage"
         with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):

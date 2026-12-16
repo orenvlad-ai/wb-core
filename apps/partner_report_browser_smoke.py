@@ -157,7 +157,6 @@ def main() -> None:
                     "#partnerReportCapital",
                     "#partnerReportReserve",
                     "#partnerReportOffice",
-                    "#partnerReportTax",
                 )
             ):
                 raise AssertionError("unsaved business parameters received hidden defaults")
@@ -166,9 +165,9 @@ def main() -> None:
                 "#partnerReportCapital": "500000",
                 "#partnerReportReserve": "20",
                 "#partnerReportOffice": "10000",
-                "#partnerReportTax": "6",
             }.items():
                 page.locator(selector).fill(value)
+            assert not page.locator("#partnerReportTax, #partnerTaxNewRate").count()
             page.locator("#partnerReportSaveSettings").click()
             page.wait_for_function("document.getElementById('partnerReportStatus').innerText.includes('Настройки сохранены')")
             page.locator('#operatorSourceReceipt .ff-operation-check').wait_for(state='attached')

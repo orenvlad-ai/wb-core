@@ -506,6 +506,7 @@ DEFAULT_TRADE_DOCUMENTS_PATH = "/v1/sheet-vitrina-v1/settings/documents"
 METRIC_DIRECTORY_PATH = "/v1/sheet-vitrina-v1/settings/metrics"
 NOTIFICATION_PREFS_PATH = "/v1/sheet-vitrina-v1/settings/notifications"
 DEFAULT_SETTINGS_USERS_PATH = "/v1/sheet-vitrina-v1/settings/users"
+DEFAULT_MANAGEMENT_TAX_PATH = "/v1/sheet-vitrina-v1/settings/management-tax"
 DEFAULT_CALCULATION_PARAMETERS_PATH = "/v1/sheet-vitrina-v1/settings/calculation-parameters"
 DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH = f"{DEFAULT_CALCULATION_PARAMETERS_PATH}/preview"
 DEFAULT_POLICY_OPERATIONS_PATH = '/v1/sheet-vitrina-v1/settings/policy-operations/'
@@ -1042,6 +1043,7 @@ def _build_handler(
                 _handle_settings_user_create(self, entrypoint)
                 return
             if parsed.path in {
+                DEFAULT_MANAGEMENT_TAX_PATH,
                 DEFAULT_CALCULATION_PARAMETERS_PATH,
                 DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH,
                 DEFAULT_PROXY_V4_PARAMETERS_PATH,
@@ -1053,7 +1055,11 @@ def _build_handler(
                 try:
                     body = _load_request_payload(self)
                     _bind_policy_request_identity(self,body)
-                    if parsed.path == DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH:
+                    if parsed.path == DEFAULT_MANAGEMENT_TAX_PATH:
+                        payload = entrypoint.handle_management_tax_save_request(
+                            body, actor=_current_web_user_actor(self),
+                        )
+                    elif parsed.path == DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH:
                         payload = entrypoint.handle_calculation_parameters_preview_request(body)
                     elif parsed.path == DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH:
                         payload = entrypoint.handle_proxy_v4_parameters_preview_request(body)
@@ -3843,7 +3849,7 @@ def _build_handler(
 
             if parsed.path.startswith(DEFAULT_POLICY_OPERATIONS_PATH):
                 parts=parsed.path[len(DEFAULT_POLICY_OPERATIONS_PATH):].split('/')
-                if len(parts)!=2 or parts[0] not in {'legacy_proxy','proxy_v4_tax','wb_incident_policy'}:
+                if len(parts)!=2 or parts[0] not in {'legacy_proxy','proxy_v4_tax','wb_incident_policy','management_tax'}:
                     _write_json_response(self,HTTPStatus.NOT_FOUND,{'status':'unknown'});return
                 kind,identity=parts
                 guard=_ensure_supply_operator_role if kind=='wb_incident_policy' else _ensure_operator_role
@@ -3854,11 +3860,12 @@ def _build_handler(
                 if payload is None or payload['operation']['domain']!=kind:
                     _write_json_response(self,HTTPStatus.NOT_FOUND,{'status':'unknown'});return
                 _write_json_response(self,HTTPStatus.OK,payload);return
-            if parsed.path == DEFAULT_CALCULATION_PARAMETERS_PATH:
+            if parsed.path in {DEFAULT_CALCULATION_PARAMETERS_PATH, DEFAULT_MANAGEMENT_TAX_PATH}:
                 if not _ensure_operator_role(self, parsed.path):
                     return
                 try:
-                    payload = entrypoint.handle_calculation_parameters_request()
+                    payload = (entrypoint.handle_management_tax_request() if parsed.path == DEFAULT_MANAGEMENT_TAX_PATH
+                               else entrypoint.handle_calculation_parameters_request())
                 except Exception as exc:  # pragma: no cover - bounded fallback
                     _write_json_response(
                         self,
@@ -7242,14 +7249,20 @@ def _handle_directory_preferences(handler, parsed, entrypoint, history_root):
                 channels["fbo"] = True
             if WEB_AUTH_SECTION_SETTINGS in sections and find_spec("packages.application.wb_bot_status"):
                 channels["bots"] = True
-            provider = getattr(entrypoint, "search_campaign_alerts", None)
             if WEB_AUTH_SECTION_ADS in sections:
-                channels["ads"] = provider is not None
+                from packages.adapters.search_campaign_observation import shop_id
+                shop = shop_id()
+                channels["ads"] = bool(shop)
             if command is not None and WEB_AUTH_SECTION_SETTINGS not in sections:
                 raise PermissionError
             result = directory.notifications(entrypoint.runtime, user, channels, command)
             if channels.get("ads") and result["values"].get("ads", True):
-                result["ads"] = provider.notifications()
+                try:
+                    from packages.application.search_campaign_alerts import SearchCampaignAlerts
+                    provider = SearchCampaignAlerts(shop, entrypoint.runtime.runtime_dir)
+                    result["ads_checked_at"], result["ads"] = provider.snapshot()
+                except Exception:
+                    result["ads_unavailable"] = True
     except PermissionError:
         status, result = HTTPStatus.FORBIDDEN, {"error": "Недостаточно прав для изменения."}
     except directory.Conflict as exc:
@@ -11556,6 +11569,7 @@ def _required_section_for_path(path: str) -> str:
         or normalized == DEFAULT_NOMENCLATURE_IMPORT_PATH
         or normalized == DEFAULT_TRADE_DOCUMENTS_PATH
         or normalized.startswith(DEFAULT_TRADE_DOCUMENTS_PATH + "/")
+        or normalized == DEFAULT_MANAGEMENT_TAX_PATH
         or normalized == DEFAULT_CALCULATION_PARAMETERS_PATH
         or normalized == DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH
         or normalized == DEFAULT_PROXY_V4_PARAMETERS_PATH
@@ -12273,6 +12287,7 @@ def _render_sheet_vitrina_settings_ui(*, embedded: bool = False, can_view_metric
         "settings_users_path": DEFAULT_SETTINGS_USERS_PATH,
         "policy_operations_path": DEFAULT_POLICY_OPERATIONS_PATH,
         "operator_policy_actor_scope": operator_actor_scope,
+        "management_tax_path": DEFAULT_MANAGEMENT_TAX_PATH,
         "calculation_parameters_path": DEFAULT_CALCULATION_PARAMETERS_PATH,
         "proxy_v4_parameters_path": DEFAULT_PROXY_V4_PARAMETERS_PATH,
         "auto_updates_path": DEFAULT_AUTO_UPDATES_PATH,

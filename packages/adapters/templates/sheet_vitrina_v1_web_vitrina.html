@@ -4460,6 +4460,7 @@
       color: var(--success-text);
     }
 
+    #notification-products ~ * { display: none !important; }
     .ads-panel {
       display: grid;
       gap: 14px;
@@ -8469,6 +8470,7 @@
           pendingBaseRevision: null,
           pendingBaseConfig: null,
           desiredConfig: null,
+          pendingMetricEdits: null,
           materializedConfig: null,
           dirty: false,
           retryCount: 0,
@@ -12980,9 +12982,17 @@
         state.metricPresentation.highlightMetricKeys,
         SKU_METRIC_HIGHLIGHT_PALETTE.length
       );
-      const next = sanitizeSkuMetricHighlightKeys(previous);
+      const visible = new Set(sanitizeSkuMetricHighlightKeys(previous));
+      const selection = state.metricPresentation.skuMetricSelection;
+      const preset = selection.mode === "preset" ? skuMetricPresetById(selection.presetId) : null;
+      const next = previous.filter(function(key) {
+        if (visible.has(key)) return true;
+        const onPage = state.metricPresentation.logicalIdByScopedKey.has(scopedMetricLookupKey("sku", key));
+        return !onPage && !retiredMetricKeys.has(key)
+          && (preset ? preset.metricKeys.includes(key) : selection.all || selection.metricKeys.includes(key));
+      });
       state.metricPresentation.highlightMetricKeys = next;
-      return !sameMetricKeyList(previous, next);
+      return sameMetricKeyList(previous, next) ? null : {highlights: {before: previous, after: next}};
     }
 
     function reconcileDraftSkuMetricHighlightKeys() {
@@ -13042,19 +13052,13 @@
         ? new Set()
         : new Set(selectedKeys);
       state.filters.metric = ALL_VALUE;
-      state.metricPresentation.skuMetricSelection = {
-        mode: selectionMode,
-        presetId: presetId,
-        all: selectedKeys.length >= metricKeys.length,
-        metricKeys: selectionMode === "manual" ? selectedKeys.slice() : []
-      };
+      // selectedKeys is the visible subset. The saved selection changes only on Apply.
       state.filters.draftHighlightMetricKeys = uniqueMetricKeys(
         state.metricPresentation.highlightMetricKeys,
         SKU_METRIC_HIGHLIGHT_PALETTE.length
       );
-      if (reconcileSkuMetricHighlightKeys()) {
-        persistMetricPresentation();
-      }
+      const highlightEdit = reconcileSkuMetricHighlightKeys();
+      if (highlightEdit) persistMetricPresentation({metricEdits: [highlightEdit]});
       syncDraftMetricHighlightsFromApplied();
     }
 
@@ -13079,7 +13083,7 @@
       };
     }
 
-    function refreshSkuMetricFilterState(payload) {
+    function refreshSkuMetricFilterState(payload, persistHighlights = true) {
       const nextMetricKeys = metricFilterKeys(payload);
       const previousMetricKeys = state.filters.metricKeys || [];
       const previousSelected = state.filters.selectedMetricKeys || new Set(previousMetricKeys);
@@ -13134,9 +13138,7 @@
       reconcileDraftSkuMetricHighlightKeys();
       state.filters.metric = ALL_VALUE;
       renderSkuMetricOptions(payload);
-      if (highlightChanged) {
-        persistMetricPresentation();
-      }
+      if (highlightChanged && persistHighlights) persistMetricPresentation({metricEdits: [highlightChanged]});
     }
 
     function buildMetricPresentationStorageKey(payload) {
@@ -14199,6 +14201,7 @@
         serverConfig.updatedAt = String((payload && payload.updated_at) || "");
         serverConfig.config = normalizedConfig;
         serverConfig.desiredConfig = null;
+        serverConfig.pendingMetricEdits = null;
         serverConfig.pendingBaseConfig = null;
         serverConfig.materializedConfig = null;
         serverConfig.dirty = false;
@@ -14491,22 +14494,24 @@
       return result;
     }
 
+    function metricIdOnPage(model, id) {
+      if (model.logicalById.has(id)) return id;
+      const [kind, first, second] = String(id).split("::");
+      const lookup = (scope, key) => model.logicalIdByScopedKey.get(scopedMetricLookupKey(scope, key));
+      if (kind === "pair") {
+        const total = lookup("total", first), sku = lookup("sku", second);
+        if (total && !sku && total === "total::" + first) return total;
+        if (sku && !total && sku === "sku::" + second) return sku;
+      } else if (kind === "sku" || kind === "total") {
+        return lookup(kind, first) || id;
+      }
+      return id;
+    }
+
     function alignPersistedMetricScopes(model, saved) {
       // The directory sees the complete catalog. A bounded initial page may have only one side.
       if (!saved || !saved.presentation || saved.version < 4) return saved;
-      const current = id => {
-        if (model.logicalById.has(id)) return id;
-        const [kind, first, second] = String(id).split("::");
-        const lookup = (scope, key) => model.logicalIdByScopedKey.get(scopedMetricLookupKey(scope, key));
-        if (kind === "pair") {
-          const total = lookup("total", first), sku = lookup("sku", second);
-          if (total && !sku && total === "total::" + first) return total;
-          if (sku && !total && sku === "sku::" + second) return sku;
-        } else if (kind === "sku" || kind === "total") {
-          return lookup(kind, first) || id;
-        }
-        return id;
-      };
+      const current = id => metricIdOnPage(model, id);
       const prior = saved.presentation;
       const display = {};
       for (const [id, value] of Object.entries(prior.display || {})) {
@@ -14753,7 +14758,7 @@
           groupKeys.push("weighted_search_position");
         }
       }
-      pruneExpandedMetricPresentationAnchors();
+      // A saved anchor can temporarily have no children in this page or row filter.
       if (options?.projectConfig) return metricPresentationStoragePayload();
       persistMetricPresentation({skipServer: true});
       if (
@@ -14884,8 +14889,27 @@
     function persistMetricPresentation(options) {
       const normalizedOptions = options || {};
       const storageKey = state.metricPresentation.storageKey;
-      const payload = metricPresentationStoragePayload();
-      writeMetricPresentationLocalCache(storageKey, payload);
+      const serverConfig = state.metricPresentation.serverConfig;
+      // Replay explicit edits on the complete document, including after a 409.
+      // Page defaults and partial SKU selections are only used to render the table.
+      if (!normalizedOptions.skipServer) {
+        const canEditStored = normalizedOptions.metricEdits
+          && serverConfig.config?.version === METRIC_PRESENTATION_VERSION
+          && (!serverConfig.dirty || serverConfig.pendingMetricEdits);
+        serverConfig.pendingMetricEdits = canEditStored
+          ? (serverConfig.pendingMetricEdits || []).concat(normalizedOptions.metricEdits)
+          : null;
+      }
+      const payload = serverConfig.pendingMetricEdits
+        ? applyStoredMetricEdits(serverConfig.config, serverConfig.pendingMetricEdits)
+        : metricPresentationStoragePayload();
+      // A render may add page-only defaults. Keep the last complete document for offline reads.
+      let cache = payload;
+      if (normalizedOptions.skipServer && !serverConfig.dirty) {
+        const stored = serverConfig.config || (!serverConfig.available && readPersistedMetricPresentation(storageKey));
+        if (stored?.version === METRIC_PRESENTATION_VERSION) cache = serializeMetricPresentationConfig(stored);
+      }
+      writeMetricPresentationLocalCache(storageKey, cache);
       if (normalizedOptions.skipServer) {
         if (!state.metricPresentation.serverConfig.dirty) {
           state.metricPresentation.serverConfig.materializedConfig = payload;
@@ -14894,7 +14918,6 @@
         }
         return;
       }
-      const serverConfig = state.metricPresentation.serverConfig || {};
       if (!serverConfig.dirty) {
         serverConfig.pendingBaseConfig = serverConfig.materializedConfig
           || serverConfig.config
@@ -15028,6 +15051,7 @@
         : null;
       serverConfig.pendingBaseRevision = null;
       const baseRevision = explicitBaseRevision === null ? (Number(serverConfig.revision) || 0) : explicitBaseRevision;
+      const sentMetricEdits = serverConfig.pendingMetricEdits;
       const configPayloadNormalized = metricPresentationConfigOrEmpty(serverConfig.desiredConfig);
       const configPayload = serializeMetricPresentationConfig(configPayloadNormalized);
       const baseConfigPayload = metricPresentationConfigOrEmpty(
@@ -15060,14 +15084,15 @@
           const project = config => state.composition && config
             ? initializeMetricPresentation(state.composition, {projectConfig: config})
             : config;
-          const base = project(baseConfigPayload);
-          const remote = project(serverConfig.config);
-          serverConfig.desiredConfig = rebaseMetricPresentationConfig(
-            base,
-            latestLocalPayload,
-            remote
-          );
-          serverConfig.pendingBaseConfig = remote;
+          if (serverConfig.pendingMetricEdits && serverConfig.config) {
+            serverConfig.desiredConfig = applyStoredMetricEdits(serverConfig.config, serverConfig.pendingMetricEdits);
+            serverConfig.pendingBaseConfig = serverConfig.config;
+          } else {
+            const base = project(baseConfigPayload);
+            const remote = project(serverConfig.config);
+            serverConfig.desiredConfig = rebaseMetricPresentationConfig(base, latestLocalPayload, remote);
+            serverConfig.pendingBaseConfig = remote;
+          }
           serverConfig.pendingBaseRevision = Number(serverConfig.revision) || 0;
           serverConfig.dirty = true;
           if (state.composition && serverConfig.config) {
@@ -15085,9 +15110,14 @@
         serverConfig.config = normalizePersistedMetricPresentation(payload && payload.config) || configPayloadNormalized;
         serverConfig.status = "ok";
         serverConfig.lastError = "";
+        if (sentMetricEdits && serverConfig.pendingMetricEdits) {
+          // Edits made after dispatch still belong to the next revision.
+          serverConfig.pendingMetricEdits = serverConfig.pendingMetricEdits.slice(sentMetricEdits.length);
+        }
         const latestLocalPayload = metricPresentationConfigOrEmpty(serverConfig.desiredConfig || configPayloadNormalized);
         if (metricPresentationJsonEqual(latestLocalPayload, configPayloadNormalized)) {
           serverConfig.desiredConfig = null;
+          serverConfig.pendingMetricEdits = null;
           serverConfig.pendingBaseConfig = null;
           serverConfig.materializedConfig = serverConfig.config;
           serverConfig.dirty = false;
@@ -15096,11 +15126,9 @@
           serverConfig.retryExhausted = false;
           serverConfig.saveStatus = "saved";
         } else {
-          serverConfig.desiredConfig = rebaseMetricPresentationConfig(
-            configPayloadNormalized,
-            latestLocalPayload,
-            serverConfig.config
-          );
+          serverConfig.desiredConfig = serverConfig.pendingMetricEdits
+            ? applyStoredMetricEdits(serverConfig.config, serverConfig.pendingMetricEdits)
+            : rebaseMetricPresentationConfig(configPayloadNormalized, latestLocalPayload, serverConfig.config);
           serverConfig.pendingBaseConfig = serverConfig.config;
           serverConfig.pendingBaseRevision = Number(serverConfig.revision) || 0;
           serverConfig.savePending = true;
@@ -15125,6 +15153,64 @@
     function normalizeRowMetricAllowlists(candidate) {
       const source = candidate && typeof candidate === "object" ? candidate : {};
       return {group: uniqueMetricKeys(source.group, 500), sku: uniqueMetricKeys(source.sku, 500)};
+    }
+
+    function metricRowEdits(draft) {
+      const edits = [];
+      for (const level of ["group", "sku"]) {
+        const before = draft.base.row_metric_allowlists[level];
+        const after = draft.rowMetricAllowlists[level];
+        const clear = draft.clearedLevels.has(level);
+        const add = clear ? after.slice() : after.filter(key => !before.includes(key));
+        const remove = clear ? [] : before.filter(key => !after.includes(key));
+        if (clear || add.length || remove.length) edits.push({level, clear, add, remove});
+      }
+      return edits;
+    }
+
+    function applyStoredMetricEdits(stored, edits) {
+      const payload = serializeMetricPresentationConfig(stored);
+      for (const edit of edits) {
+        if (edit.presentation) {
+          applyStoredPresentationEdit(payload.presentation, edit.presentation);
+        } else if (edit.highlights) {
+          payload.sku_highlight_metric_keys = mergeMetricPresentationOrderedValues(
+            edit.highlights.before, edit.highlights.after, payload.sku_highlight_metric_keys,
+            SKU_METRIC_HIGHLIGHT_PALETTE.length
+          );
+        } else if (edit.anchors) {
+          payload.expanded_anchors = mergeMetricPresentationOrderedValues(
+            edit.anchors.before, edit.anchors.after, payload.expanded_anchors, 500
+          );
+        } else {
+          const keys = new Set(edit.clear ? [] : payload.row_metric_allowlists[edit.level]);
+          for (const key of edit.remove) keys.delete(key);
+          for (const key of edit.add) keys.add(key);
+          payload.row_metric_allowlists[edit.level] = Array.from(keys);
+        }
+      }
+      return payload;
+    }
+
+    function applyStoredPresentationEdit(stored, {before, after}) {
+      // A single visible scope may stand for a stored pair. Touch only the IDs
+      // represented by an edited row, preserving other slots and absent settings.
+      const aliases = new Map();
+      for (const id of new Set(stored.order.concat(Object.keys(stored.display)))) {
+        const visible = metricIdOnPage(state.metricPresentation, id);
+        if (!aliases.has(visible)) aliases.set(visible, []);
+        aliases.get(visible).push(id);
+      }
+      for (const [id, status] of Object.entries(after.display)) {
+        if (status !== before.display[id]) {
+          for (const target of aliases.get(id) || [id]) stored.display[target] = status;
+        }
+      }
+      if (!metricPresentationJsonEqual(before.order, after.order)) {
+        const storedOrder = ids => ids.flatMap(id => aliases.get(id) || [id]);
+        stored.order = mergeMetricPresentationOrderedValues(storedOrder(before.order), storedOrder(after.order), stored.order, 500);
+      }
+      if (before.manual !== after.manual) stored.manual = after.manual;
     }
 
     function metricPresentationEditingState() {
@@ -15200,6 +15286,7 @@
         unifiedDisplay: Object.assign({}, base.presentation.display),
         unifiedManual: base.presentation.manual,
         rowMetricAllowlists: normalizeRowMetricAllowlists(base.row_metric_allowlists),
+        clearedLevels: new Set(),
         reset: false
       };
       state.metricPresentation.listFilter = "except_hidden";
@@ -15255,6 +15342,11 @@
         local.expanded_anchors = [];
         local.sku_highlight_metric_keys = [];
       }
+      const metricEdits = metricRowEdits(draft);
+      const presentationChanged = !metricPresentationJsonEqual(draft.base.presentation, local.presentation);
+      if (presentationChanged) {
+        metricEdits.push({presentation: {before: draft.base.presentation, after: local.presentation}});
+      }
       const merged = rebaseMetricPresentationConfig(draft.base, local, buildMetricPresentationPersistedPayload());
       state.metricPresentation.unifiedOrder = merged.presentation.order;
       state.metricPresentation.unifiedDisplay = merged.presentation.display;
@@ -15263,9 +15355,17 @@
       state.metricPresentation.expandedAnchors = new Set(merged.expanded_anchors);
       state.metricPresentation.highlightMetricKeys = merged.sku_highlight_metric_keys;
       closeMetricPresentationModal();
-      pruneExpandedMetricPresentationAnchors();
-      if (state.composition) { refreshSkuMetricFilterState(state.composition); }
-      persistMetricPresentation();
+      if (presentationChanged || draft.reset) pruneExpandedMetricPresentationAnchors();
+      if (state.composition) { refreshSkuMetricFilterState(state.composition, false); }
+      if (presentationChanged) {
+        const applied = buildMetricPresentationPersistedPayload();
+        for (const [edit, field] of [["anchors", "expanded_anchors"], ["highlights", "sku_highlight_metric_keys"]]) {
+          if (!metricPresentationJsonEqual(draft.base[field], applied[field])) {
+            metricEdits.push({[edit]: {before: draft.base[field], after: applied[field]}});
+          }
+        }
+      }
+      persistMetricPresentation({metricEdits: draft.reset ? null : metricEdits});
       renderTable();
     }
 
@@ -15437,7 +15537,9 @@
       const clear = event.target.closest("[data-metric-level-clear]");
       if (clear && state.metricPresentation.draft) {
         event.preventDefault();
-        state.metricPresentation.draft.rowMetricAllowlists[clear.getAttribute("data-metric-level-clear")] = [];
+        const level = clear.getAttribute("data-metric-level-clear");
+        state.metricPresentation.draft.rowMetricAllowlists[level] = [];
+        state.metricPresentation.draft.clearedLevels.add(level);
         renderMetricPresentationPanel(state.composition);
         return;
       }
@@ -28792,7 +28894,7 @@
       skuManagementSubtabButtons.forEach(function(button){const active=button.getAttribute("data-sku-management-subtab")===normalized;button.classList.toggle("is-active",active);button.setAttribute("aria-selected",active?"true":"false");});
       skuManagementSubpanels.forEach(function(panel){panel.hidden=panel.getAttribute("data-sku-management-subpanel")!==normalized;});
       const url=new URL(window.location.href);url.searchParams.set("sku_tab",normalized);window.history.replaceState({},"",url);
-      if(normalized==="inventory-balance")loadInventoryBalance({force:true});else if(normalized==="change-registry")loadChangeRegistry();else if(normalized==="prices")ensurePricesLoaded();else if(normalized==="ads")activateAdsSection(new URL(window.location.href).searchParams.get("ads_tab"));
+      if(normalized==="inventory-balance")loadInventoryBalance({force:true});else if(normalized==="change-registry")loadChangeRegistry();else if(normalized==="prices")ensurePricesLoaded();else if(normalized==="ads"&&!document.getElementById("notification-products"))activateAdsSection(new URL(window.location.href).searchParams.get("ads_tab"));
     }
 
 

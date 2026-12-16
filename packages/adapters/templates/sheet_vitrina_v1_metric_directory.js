@@ -137,7 +137,7 @@ window.WbcMetricDirectory = (() => {
     feedback();
   }
   function dialog(title, body, actions) {
-    el("tip").hidden = true;
+    hideTooltip();
     el("title").textContent = title;
     el("edit").innerHTML = body;
     el("actions").replaceChildren(...actions);
@@ -274,9 +274,15 @@ window.WbcMetricDirectory = (() => {
         box.close(); tab(false); el("rule").value = key; el("group").value = el("find").value = el("view").value = ""; filtered();
       })]);
   });
+  let tooltipOwner = null;
+  function hideTooltip() {
+    tooltipOwner = null;
+    el("tip").hidden = true;
+  }
   function tooltip(event) {
     const node = event.target.closest("[data-tooltip]");
     if (!node || box.open) return;
+    tooltipOwner = node;
     const tip = el("tip"), rect = node.getBoundingClientRect();
     tip.textContent = node.dataset.tooltip;
     tip.hidden = false;
@@ -284,7 +290,13 @@ window.WbcMetricDirectory = (() => {
     tip.style.top = (rect.bottom + tip.offsetHeight + 12 < innerHeight ? rect.bottom + 5 : rect.top - tip.offsetHeight - 5) + "px";
   }
   for (const key of ["mouseover", "focusin"]) root.addEventListener(key, tooltip);
-  for (const key of ["mouseout", "focusout", "keydown", "scroll"]) root.addEventListener(key, () => el("tip").hidden = true, true);
+  root.addEventListener("mouseout", event => {
+    // A layout change can deliver a sibling's mouseout after keyboard focus moved.
+    if (!tooltipOwner?.contains(event.target) || tooltipOwner.contains(event.relatedTarget) ||
+        tooltipOwner.contains(document.activeElement)) return;
+    hideTooltip();
+  }, true);
+  for (const key of ["focusout", "keydown", "scroll"]) root.addEventListener(key, hideTooltip, true);
   document.querySelector('[data-settings-tab-button="metrics"]').hidden = !config.metric_directory_path;
 
   const descriptions = {

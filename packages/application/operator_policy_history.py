@@ -69,7 +69,8 @@ def parameters_for_date(conn,day):
     result=[]
     for table,block,parse in ((op.NATIVE['legacy_proxy'],PROXY_BLOCK_KEY,parse3),(op.NATIVE['proxy_v4_tax'],PROXY_V4_BLOCK_KEY,parse4)):
         row=conn.execute('SELECT * FROM '+table+' WHERE block_key=? AND effective_date<=? ORDER BY effective_date DESC,revision DESC,created_at DESC LIMIT 1',(block,day)).fetchone()
-        result.append(parse(row) if row else None)
+        from packages.application.management_tax import for_proxy
+        result.append(for_proxy(conn, day, parse(row) if row else None))
     return tuple(result)
 
 def transform(conn,command,encoded,dates):

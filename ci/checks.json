@@ -205,6 +205,8 @@
   "groups": {
     "wb_campaign_details": {
       "patterns": [
+        "packages/adapters/search_campaign_observation.py", "packages/application/search_campaign_alerts.py",
+        "apps/search_campaign_alerts_stand_smoke.py",
         "packages/adapters/wb_campaign_details.py", "packages/adapters/ads_bids_block.py",
         "packages/adapters/wb_promotion.py", "packages/adapters/search_cluster_cleaner_wb.py",
         "packages/application/wb_terminal_campaign_archive.py", "packages/application/change_registry_source_acquisition.py",
@@ -214,6 +216,7 @@
       "commands": [
         ["python3", "apps/wb_campaign_details_smoke.py"],
         ["python3", "apps/wb_campaign_cycle_stand_smoke.py"],
+        ["python3", "apps/search_campaign_alerts_stand_smoke.py"],
         ["python3", "apps/wb_terminal_campaign_archive_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
@@ -1247,8 +1250,10 @@
     },
     "operator_policy": {
       "patterns": [
+        "apps/management_tax_smoke.py",
         "packages/application/operator_policy.py",
         "packages/application/operator_policy_history.py",
+        "packages/application/management_tax.py",
         "packages/application/operator_operations.py",
         "packages/adapters/registry_upload_http_entrypoint.py",
         "packages/application/calculation_parameters.py",
@@ -1273,6 +1278,10 @@
         [
           "python3",
           "apps/operator_policy_history_smoke.py"
+        ],
+        [
+          "python3",
+          "apps/management_tax_smoke.py"
         ],
         [
           "python3",
@@ -1836,6 +1845,7 @@
         "packages/application/promo_historical_recovery.py",
         "packages/application/historical_dated_inputs.py",
         "packages/application/operator_policy_history.py",
+        "packages/application/management_tax.py",
         "packages/application/vitrina_incident_rematerialization.py",
         "packages/application/wb_incident_policy.py"
       ],
