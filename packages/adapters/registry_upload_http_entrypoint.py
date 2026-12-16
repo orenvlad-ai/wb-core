@@ -179,6 +179,7 @@ DEFAULT_SHEET_WEB_VITRINA_BUSINESS_PROJECTION_STATUS_PATH = (
 DEFAULT_SHEET_WEB_VITRINA_PAGE_COMPOSITION_SURFACE = "page_composition"
 WEB_VITRINA_HISTORY_MODE_EXPLICIT = "explicit"
 DEFAULT_SHEET_WEB_VITRINA_GROUP_REFRESH_PATH = "/v1/sheet-vitrina-v1/web-vitrina/group-refresh"
+DEFAULT_VITRINA_DAY_INDICATOR_PATH = DEFAULT_SHEET_WEB_VITRINA_READ_PATH + "/day-indicator"
 DEFAULT_SHEET_WEB_VITRINA_HEALTH_PATH = "/v1/sheet-vitrina-v1/web-vitrina/health"
 DEFAULT_SHEET_WEB_VITRINA_HEALTH_RECOVERY_START_PATH = (
     "/v1/sheet-vitrina-v1/web-vitrina/health/recovery/start"
@@ -552,7 +553,8 @@ def _web_vitrina_ui_base_template() -> str:
     """Cache source text only; request-owned config and barriers stay dynamic."""
 
     template = WEB_VITRINA_UI_TEMPLATE_PATH.read_text(encoding="utf-8")
-    for marker, filename in (("/* FBO_NOTIFICATIONS_SCRIPT */", "sheet_vitrina_v1_fbo_notifications.js"),
+    for marker, filename in (("/* VITRINA_DAY_INDICATOR */", "vitrina_day_indicator.js"),
+                             ("/* FBO_NOTIFICATIONS_SCRIPT */", "sheet_vitrina_v1_fbo_notifications.js"),
                              ("{{STOCK_MONITOR_PANEL}}", "stock_monitor.html"),
                              ("<!-- BIDDER_PANEL -->", "bidder_monitor.html"),
                              ("/* BIDDER_SCRIPT */", "bidder_monitor.js"),
@@ -4545,6 +4547,12 @@ def _build_handler(
                 )
                 return
 
+            if parsed.path == DEFAULT_VITRINA_DAY_INDICATOR_PATH:
+                from packages.application.vitrina_day_indicator import read_indicator
+                payload = read_indicator(entrypoint.runtime.runtime_dir)
+                _write_json_response(self, HTTPStatus.OK if any(payload.values()) else HTTPStatus.SERVICE_UNAVAILABLE,
+                                     payload, extra_headers={"Cache-Control": "private, no-store"})
+                return
             if parsed.path == DEFAULT_SHEET_WEB_VITRINA_HEALTH_PATH:
                 try:
                     payload = entrypoint.handle_sheet_web_vitrina_health_request()
@@ -7547,6 +7555,7 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         self._reads = {
             "/v1/sheet-vitrina-v1/operations": threading.Lock(),
             DEFAULT_FBO_NOTIFICATIONS_PATH: threading.Lock(),
+            DEFAULT_VITRINA_DAY_INDICATOR_PATH: threading.Lock(),
             # Manual SHA verification uses a request-local, read-only registry.
             # Bound it to one scan without making ordinary pages wait for disk I/O.
             DEFAULT_WAREHOUSES_RECOVERY_PATH: threading.Lock(),
@@ -7555,6 +7564,17 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
             DEFAULT_PARTNER_REPORT_OPTIONS_PATH: finance,
         }
         super().__init__(*args, **kwargs)
+
+    def serve_forever(self, poll_interval=0.5):
+        # Only the main dashboard owns the clock, never an auxiliary listener.
+        from packages.application.vitrina_day_indicator import DayObserver
+        entrypoint = self.RequestHandlerClass.runtime_entrypoint
+        observer = DayObserver(entrypoint.runtime.runtime_dir, entrypoint.now_factory)
+        observer.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            observer.close()
 
     def request_lock(self, method, target):
         if method != "GET":
@@ -11567,6 +11587,7 @@ def _required_section_for_path(path: str) -> str:
         return WEB_AUTH_SECTION_SUPPLY if kind=='wb_incident_policy' else WEB_AUTH_SECTION_SETTINGS
     if normalized in {
         DEFAULT_SHEET_WEB_VITRINA_READ_PATH,
+        DEFAULT_VITRINA_DAY_INDICATOR_PATH,
         DEFAULT_SHEET_WEB_VITRINA_PERFORMANCE_PATH,
         DEFAULT_SHEET_WEB_VITRINA_BUSINESS_PROJECTION_STATUS_PATH,
         DEFAULT_SHEET_WEB_VITRINA_GROUP_REFRESH_PATH,
@@ -12668,6 +12689,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
         "operator_policy_actor_scope": user_config_key,
         "refresh_path": refresh_path,
         "group_refresh_path": DEFAULT_SHEET_WEB_VITRINA_GROUP_REFRESH_PATH,
+        "day_indicator_path": DEFAULT_VITRINA_DAY_INDICATOR_PATH,
         "health_path": DEFAULT_SHEET_WEB_VITRINA_HEALTH_PATH,
         "health_recovery_start_path": DEFAULT_SHEET_WEB_VITRINA_HEALTH_RECOVERY_START_PATH,
         "user_config_path": DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
