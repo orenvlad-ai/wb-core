@@ -269,6 +269,60 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.runtime.list_sheet_vitrina_ready_snapshot_dates_any_bundle(), [])
 
     @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
+
+    def test_gap_keeps_last_value_then_accepts_fresh_zero(self):
+        from datetime import timezone
+        os.environ['WBC_SKU_CATALOG_CYCLE_MODE'] = 'unified'
+        CalculationParametersBlock(runtime=self.runtime)
+        ProxyV4ParametersBlock(runtime=self.runtime)
+        self.values = dict(sorted(self.values.items(), key=lambda p: p[0].endswith('|ctr')))
+        del self.receipts[ev.FINANCE]
+        entry = SimpleNamespace(day_publication_inputs=self.provider, runtime=self.runtime,
+                                now_factory=lambda: self.now)
+        config = SimpleNamespace(candidate_root=self.runtime.runtime_dir, fingerprint=lambda: 'bound')
+        seller = self.receipts[ev.SELLER]
+        rid = 'SKU:101|view_count'
+        initial = self.now
+
+        def renew(item):
+            if isinstance(item, dict):
+                if ev.SELLER in item.get('source_versions', {}):
+                    item['source_versions'][ev.SELLER] = 'fixture-2'
+                for value in item.values():
+                    renew(value)
+            elif isinstance(item, list):
+                for value in item:
+                    renew(value)
+
+        for index, (value, retained) in enumerate(((1, 1), (None, 1), (0, 0), (0, 0))):
+            self.now = initial + timedelta(hours=3 * index)
+            self.values[rid] = value
+            if value is None:
+                del seller['facts']['101']['view_count']
+                del seller['sku_values']['view_count']['101']
+            elif index == 2:
+                seller['facts']['101']['view_count'] = dict(value=0, origin='observed')
+                seller['sku_values']['view_count']['101'] = 0
+                seller.update(source_observed_at=self.now.isoformat(), version='fixture-2')
+                renew(self.receipts)
+            owner = 'abcd'[index] * 32
+            receipt = dict(business_date=TODAY, slot_utc=self.now.isoformat(), started_at=self.now.isoformat(),
+                           cycle_id=owner, history_config_fingerprint='bound')
+            with pub.reserve_ready(DAY, owner, entry, receipt, config):
+                save_ready_fixture(self.runtime, current_state=self.state, plan=self.plan(),
+                    refreshed_at=self.now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+            row = pub.status(self.runtime, DAY, 'main')
+            self.assertFalse(row.get('confirmed_at'))
+            self.assertEqual(row['retained'][rid]['cell']['fields'][0], retained)
+            self.assertEqual(row['accepted']['cells'].get(rid, {}).get('fields', [None])[0], value)
+            self.assertEqual(ev.SELLER in row['accepted']['gaps'], value is None)
+            sheet = self.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY).sheets[0]
+            self.assertEqual(next(r[sheet.header.index(DAY)] for r in sheet.rows if r[1] == rid), retained)
+            with readonly(self.runtime.db_path) as conn:
+                self.assertEqual(conn.execute(
+                    'SELECT state FROM sheet_vitrina_v1_ready_publications WHERE operation_id=?',
+                    (owner,)).fetchone()[0], 'complete')
+
     def test_real_writer_binds_only_after_materialization(self):
         CalculationParametersBlock(runtime=self.runtime)
         ProxyV4ParametersBlock(runtime=self.runtime)

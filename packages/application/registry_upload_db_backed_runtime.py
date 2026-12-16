@@ -603,11 +603,26 @@ class RegistryUploadDbBackedRuntime:
                 plan, management_history_donor = retain_management_cost_history(
                     conn, plan=plan, expected=expected, cutoff=management_cutoff)
             from packages.application.day_publication_protection import preserve_ready
-            plan = preserve_ready(conn, expected, plan)
+            # A previous gap must not mask this cycle's fresh value, including zero.
+            # Freeze sealed dates now and evaluate the incoming evidence on its own.
+            plan = preserve_ready(conn, expected, plan, sealed_only=True)
             if not _retained_closed_replay:
                 from packages.application.day_material_coverage import attach_final_coverage
                 plan = attach_final_coverage(plan, runtime=self, state=current_state,
                                              business_day=publication_date)
+        # The acceptance transaction must start after the material reader is released.
+        from packages.application.day_publication import finish_candidate
+        plan = finish_candidate(plan, current_state, refreshed_at)
+        # Retention is determined by the new acceptance. Do not carry a lost
+        # cell forward until its absence has been recorded. All downstream
+        # projections, including the ready-only writer, see the protected plan.
+        with readonly(self.db_path) as conn:
+            check_expected(conn, expected)
+            check_build_inputs(conn, build_inputs)
+            check_material(conn, material_inputs)
+            if capture_history(conn) != history_inputs:
+                raise ReadyPublicationConflict("ready_history_changed")
+            plan = preserve_ready(conn, expected, plan)
             rollover = [] if _retained_closed_replay else ready_rollover.prepare(
                 conn, plan=plan, expected=expected,
                 default_date=default_business_as_of_date(publication_now), degraded=degraded)
@@ -627,9 +642,6 @@ class RegistryUploadDbBackedRuntime:
                     bundle_version=current_state.bundle_version, refreshed_at=refreshed_at,
                     generation_identity=current_state.bundle_version, runtime_dir=self.runtime_dir, prepared_book=book,
                     ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
-        # The acceptance transaction must start after the material reader is released.
-        from packages.application.day_publication import finish_candidate
-        plan = finish_candidate(plan, current_state, refreshed_at)
         plan = replace(plan, metadata={**dict(plan.metadata or {}), "ready_publication_target": {
             "bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date}})
         serialized_plan = _serialize_sheet_vitrina_plan(plan)

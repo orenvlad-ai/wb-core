@@ -60,7 +60,7 @@ def raw_signature(plan, day, row_ids):
                           if day in presentation.get(rid, {})}])
 
 
-def _protected(conn, day, *, losses_only=False):
+def _protected(conn, day, *, losses_only=False, sealed_only=False):
     """Closed rows and the last accepted rows lost by a partial observation."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
         return {}
@@ -70,16 +70,16 @@ def _protected(conn, day, *, losses_only=False):
         if closed:
             if not losses_only:
                 result.update(body['accepted']['cells'])
-        else:
+        elif not sealed_only:
             result.update({rid: item['cell'] for rid, item in body['retained'].items()
                            if rid not in body['accepted']['cells']})
     return result
 
 
-def preserve_ready(conn, expected, plan):
+def preserve_ready(conn, expected, plan, *, sealed_only=False):
     """Carry forward only protected fields of the exact previous dated Ready."""
     day = expected.as_of_date
-    rows = _protected(conn, day)
+    rows = _protected(conn, day, sealed_only=sealed_only)
     if not rows or not expected.plan_json:
         return plan
     previous = json.loads(expected.plan_json)

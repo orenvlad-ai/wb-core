@@ -11,7 +11,7 @@ from packages.application.ready_publication import canonical, digest
 from packages.business_time import business_date_iso
 from packages.contracts.source_attempt_diagnostics import source_digest
 from packages.domain.finance_daily_report import (
-    DAY_MONEY_FIELDS, finite_money, reconciled_day_totals, validate_finance_daily_projection,
+    DAY_MONEY_FIELDS, finite_money, day_totals_verdict, validate_finance_daily_projection,
 )
 
 TBILISI = ZoneInfo("Asia/Tbilisi")
@@ -149,6 +149,7 @@ def _finance_receipt(source, data, report):
     day = source["column_date"]
     ids = source["requested_nm_ids"]
     check = source.get("day_reconciliation")
+    verdict = "unproven"
     source.update(facts={}, calculations={}, reconciled=False)
     if (report and source["response_complete"] and _returned(data["diagnostics"], "fin_report_daily", day)
             and isinstance(check, dict) and isinstance(check.get("all"), dict)):
@@ -159,13 +160,17 @@ def _finance_receipt(source, data, report):
                 for nm, op in outside.items()):
             excluded = set(map(int, outside))
             seller = sorted(excluded | set(report["observed_activity_nm_ids"]))
-            source["reconciled"] = (not excluded.intersection(ids)
+            identity_ok = (not excluded.intersection(ids)
                 and len(seller) == report["seller_sku_count"] and digest(canonical(seller)) == report["seller_sku_digest"]
                 and report["source_observed_at"] == source["source_observed_at"]
-                and report["snapshot_date"] == day and reconciled_day_totals(data, report))
+                and report["snapshot_date"] == day)
+            if identity_ok:
+                verdict = day_totals_verdict(data, report)
+                source["reconciled"] = verdict == "ok"
     source["response_complete"] = source["reconciled"]
     if not source["reconciled"]:
-        source["reason"] = "finance_reconciliation_unproven"
+        source["reason"] = ("finance_amount_mismatch" if verdict == "mismatch"
+                            else "finance_reconciliation_unproven")
         return
     source.update(contract_digest=report["contract_digest"], values_digest=report["values_digest"],
                   seller_sku_digest=report["seller_sku_digest"], seller_sku_count=report["seller_sku_count"])

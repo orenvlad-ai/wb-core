@@ -537,7 +537,10 @@ class TransferTests(TestCase):
                     self.assertEqual(data["stocks"]["fbs_version"], data[FBS]["version"])
                     self.assertTrue(data[FBS]["facts"][str(NM)][FBS_QTY]["latest_complete"])
                 self.assertTrue(all(sources._intact(v, k, DAY) for k, v in data.items() if k != sources.FUNNEL))
-            self.assertEqual(calls, [DAY, DAY])
+                # Bound once in the read snapshot, then checked again in
+                # the commit transaction. Both reads must refer to D.
+                self.assertEqual(calls, [DAY, DAY])
+                calls.clear()
 
 
 class DayTests(TestCase):
@@ -1171,6 +1174,15 @@ class DayTests(TestCase):
                 explanation.pop("digest")
                 explanation["digest"] = _digest(explanation)
                 self.assertFalse(reconciled_day_totals(altered, altered["diagnostics"]["finance_report"]))
+                mismatch = sources.source_receipt("fin_report_daily", date, [NM], result, altered)
+                self.assertEqual(mismatch["reason"], "finance_amount_mismatch")
+                invalid = deepcopy(altered)
+                ledger = invalid["diagnostics"]["day_reconciliation"]
+                del ledger["digest"]
+                del ledger["all"]["fin_storage_fee_total"]
+                ledger["digest"] = _digest(ledger)
+                missing = sources.source_receipt("fin_report_daily", date, [NM], result, invalid)
+                self.assertEqual(missing["reason"], "finance_reconciliation_unproven")
                 altered["diagnostics"]["source_digest"] = "different"
                 self.assertFalse(sources.source_receipt("fin_report_daily", date, [NM], result, altered)["response_complete"])
             self.assertEqual(len(run.requests), 6)

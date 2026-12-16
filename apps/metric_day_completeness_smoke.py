@@ -132,13 +132,13 @@ class DayChecks(unittest.TestCase):
             if missing:
                 del self.sources[evidence.ORDERS]["facts"][str(nm)][key]
 
-    def test_catalog_81_and_all_levels(self):
+    def test_active_catalog_and_all_levels(self):
         legacy = [day_policy(k, "", "stock") for k in RETIRED_REGIONAL_METRIC_KEYS
                   if k.startswith("stock_ru_") or k == "localizationPercent"]
         policies = list(self.rules["policies"].values())
-        self.assertEqual(len(policies + legacy), 81)
+        self.assertEqual(len(policies + legacy), 78)
         self.assertEqual(Counter(p["role"] for p in policies + legacy),
-                         dict(main=59, finance=6, reference=6, retired=9, deferred=1))
+                         dict(main=59, finance=6, reference=5, retired=7, deferred=1))
         self.assertEqual(len({p["group"] for p in policies}), 10)
         result = self.run_day()
         for part in result["parts"].values():
@@ -274,7 +274,8 @@ class DayChecks(unittest.TestCase):
             self.assertEqual(self.run_day()["cells"]["TOTAL|avg_effective_nonwallet_discount"]["missing_sku_count"], amount)
 
     def test_independent_roles_and_stock_window(self):
-        for name in ("card_rating", "promo_by_price", "sf_period"):
+        self.assertNotIn("sf_period", self.sources)
+        for name in ("card_rating", "promo_by_price"):
             del self.sources[name]
         del self.values["TOTAL|total_sales_without_cost_rub"]
         self.assertTrue(all(p["coverage_complete"] for p in self.run_day()["parts"].values()))
@@ -290,7 +291,7 @@ class DayChecks(unittest.TestCase):
 
     def test_pinned_catalog_and_legacy_rule_ignored(self):
         facts = (A, B, CTR)
-        settings = {n: dict(in_assortment=True) for n in facts}
+        settings = {n: dict(in_assortment=True, assortment_state="included", product_type=self.ctx["groups"][str(n)]) for n in facts}
         scopes = CycleCatalogScopes("fixture", "unified", facts, (A,), {DAY: facts}, (), (),
                                     {DAY: settings}, {DAY: facts},
                                     tuple(dict(nm_id=n, product_type=self.ctx["groups"][str(n)]) for n in facts))

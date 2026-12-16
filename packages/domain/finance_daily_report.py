@@ -633,7 +633,7 @@ def explain_day_totals(rows, *, projection, snapshot_date, nm_ids, source, basis
     return {**evidence, "digest": _digest(evidence)}
 
 
-def reconciled_day_totals(data, report):
+def day_totals_verdict(data, report):
     """All six amounts must tie to the same operation set, including seller-level storage."""
     from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
@@ -641,16 +641,26 @@ def reconciled_day_totals(data, report):
     checksum = evidence.pop("digest", None)
     if (not checksum or checksum != _digest(evidence) or report["source_digest"] != evidence.get("source_digest")
             or report["contract_digest"] != evidence.get("contract_digest")):
-        return False
+        return "unproven"
     try:
         outside = list(evidence["outside"].values())
         if sum(row["operations"] for row in outside) != data["diagnostics"]["non_target_row_count"]:
-            return False
+            return "unproven"
         actual = {key: sum(Decimal(str(row[key])) for row in data["items"])
                   + sum(Decimal(row["amounts"][key]) for row in outside) for key in DAY_MONEY_FIELDS}
         actual["fin_storage_fee_total"] = Decimal(str(data["storage_total"]["fin_storage_fee_total"]))
-        return all(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) ==
-                   Decimal(evidence["all"][key]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                   for key, value in actual.items())
+        # Compare the full set before calling a difference critical. A malformed
+        # later amount must not be hidden by an earlier mismatch.
+        pairs = [(value, Decimal(evidence["all"][key])) for key, value in actual.items()]
+        if not all(left.is_finite() and right.is_finite() for left, right in pairs):
+            return "unproven"
+        cents = Decimal("0.01")
+        differences = [left.quantize(cents, rounding=ROUND_HALF_UP) !=
+                       right.quantize(cents, rounding=ROUND_HALF_UP) for left, right in pairs]
+        return "mismatch" if any(differences) else "ok"
     except (KeyError, TypeError, ValueError, InvalidOperation):
-        return False
+        return "unproven"
+
+
+def reconciled_day_totals(data, report):
+    return day_totals_verdict(data, report) == "ok"
