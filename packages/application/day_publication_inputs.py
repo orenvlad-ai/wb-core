@@ -316,6 +316,14 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
     excluded = {k: sorted(proof.projected_zeros[k]) for k in keys if proof.projected_zeros.get(k)}
     if excluded:
         evidence['later_creation_zero_rows'] = excluded
+        # Bind only individual zero-valued inputs supplied by the matching
+        # checked source. Do not exempt an entire future SKU or a derived row.
+        evidence['later_creation_zero_cells'] = {
+            f"SKU:{nm}|{spec['key']}": key for rule in policies.values()
+            for spec in [rule['levels'].get('SKU')] if spec and not spec['inputs']
+            for key, candidates in excluded.items() if tuple(spec['sources']) == (key,) and not proof.issue(key)
+            for nm in candidates
+            if proof.sources[key].get('facts', {}).get(str(nm), {}).get(spec['key'], {}).get('value') == 0}
     return dict(day=day, part=part, rules_version=context['rules']['version'], required=required,
         sources=sources, coverage=coverage, cells=cells, allowed_blanks=blanks,
         incomplete_reason=(problem if problem.startswith('finance_') else ''),

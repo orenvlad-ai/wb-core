@@ -208,9 +208,15 @@ def _result(accepted, actual):
     expected = accepted['cells']
     metrics = {cell['metric_key'] for cell in expected.values()}
     facts = set(accepted['catalog']['facts'])
+    evidence = accepted.get('evidence', {})
+    def later_zero(rid, cell):
+        source = evidence.get('later_creation_zero_cells', {}).get(rid)
+        return (source and type(cell['fields'][0]) in (int, float) and cell['fields'][0] == 0
+                and cell['nm_id'] in evidence['later_creation_zero_rows'][source]
+                and rid == f"SKU:{cell['nm_id']}|{cell['metric_key']}")
     unexpected = {rid for rid, cell in actual.items() if cell['row_kind'] == 'sku'
                   and cell['metric_key'] in metrics and cell['nm_id'] not in facts
-                  and cell['fields'][0] not in (None, '')}
+                  and cell['fields'][0] not in (None, '') and not later_zero(rid, cell)}
     differences = sorted(unexpected | {rid for rid, cell in expected.items()
                          if rid not in actual or digest(cell) != digest(actual[rid])})
     return dict(matches=not differences, different_count=len(differences), rows=differences[:32],

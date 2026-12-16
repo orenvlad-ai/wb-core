@@ -242,6 +242,33 @@ class DatedFunnel(TestCase):
             for key in ("orderCount", "orderSum"):
                 self.assertEqual(body["cells"][prefix+key]["fields"][0], self.t.values[prefix+key])
 
+    def test_real_publication_later_zeros_match_but_wrong_key_and_positive_block(self):
+        import os
+        from packages.application.day_publication_inputs import _project
+        from packages.application.day_publication_readback import _result
+        t = self.t
+        os.environ["WBC_SKU_CATALOG_CYCLE_MODE"] = "unified"
+        loaded = self.collect()
+        t.values.update({"SKU:103|orderCount": 0, "SKU:103|orderSum": 0})
+        t.values = {rid: v for rid, v in t.values.items()
+                    if rid.split("|")[-1] in ("orderCount", "orderSum", "total_orderCount", "total_orderSum")}
+        plan, _ = self.finish(loaded.statuses)
+        bridge.CalculationParametersBlock(runtime=t.runtime)
+        bridge.ProxyV4ParametersBlock(runtime=t.runtime)
+        with bridge.window_read_context(t.runtime.db_path, runtime_dir=t.runtime.runtime_dir):
+            actual = _project(t.runtime, plan, t.state, bridge.STAMP, t.now)
+        accepted = t.service.observe(DAY, "main", operation_id="orders", started_at=t.now.isoformat(),
+            planned_at=bridge.STAMP, prepared=t.provider.prepare(plan, t.state, bridge.STAMP))["accepted"]
+        self.assertEqual(len(accepted["cells"]), 8)
+        self.assertTrue(_result(accepted, actual)["matches"])
+        cell = actual["SKU:103|orderCount"]
+        for bad in (False, 1, -1, "0"):
+            cell["fields"][0] = bad
+            self.assertFalse(_result(accepted, actual)["matches"])
+        cell["fields"][0] = 0
+        cell["metric_key"] = "orderSum"
+        self.assertFalse(_result(accepted, actual)["matches"])
+
     def test_actual_order_is_never_removed_even_for_a_later_creation(self):
         loaded = self.collect(future=dict(orderCount=1, orderSum=700))
         self.assertEqual(self.t.receipts[ev.ORDERS]["sku_values"]["orderSum"]["103"], 700)

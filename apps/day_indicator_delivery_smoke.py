@@ -306,9 +306,17 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(restart(self.runtime, at("05:15", 15))["main"]["color"], "red")
 
     def test_temporary_prior_journal_failure_is_retried_until_morning(self):
+        self._prior_unreadable("green")
+
+    def test_partial_and_temporary_missing_receipt_restores_yellow(self):
+        self.case.data["main"] = replace(self.case.data["main"], incomplete_reason="metric_coverage_incomplete")
+        self._prior_unreadable("yellow")
+
+    def _prior_unreadable(self, color):
         run = self.start()
-        finish(self.root, run, at("05:50"))
-        self.verify("main", "05:55")
+        finish(self.root, run, at("05:50"), "complete" if color == "green" else "degraded")
+        if color == "green":
+            self.verify("main", "05:55")
         for fault in (patch("packages.application.vitrina_day_journal.slot_receipt", side_effect=OSError),
                       patch.object(CycleReceiptStore, "read", return_value=None)):
             with self.subTest(fault=fault):
@@ -316,7 +324,7 @@ class DeliveryTests(unittest.TestCase):
                 with fault:
                     restart(self.runtime, at("23:01"))
                 recovered = restart(self.runtime, at("23:02"))["main"]
-                self.assertEqual((recovered["displayed_date"], recovered["color"]), (DAY, "green"))
+                self.assertEqual((recovered["displayed_date"], recovered["color"]), (DAY, color))
                 self.assertEqual(restart(self.runtime, at("04:59", 15))["main"], recovered)
                 self.assertEqual(restart(self.runtime, at("05:15", 15))["main"]["color"], "red")
 

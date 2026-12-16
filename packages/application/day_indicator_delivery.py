@@ -112,8 +112,8 @@ def load_check(runtime, part, now, *, restoring=False):
         origin = row["recovery_origin"] or row
         run = publication_run(runtime.runtime_dir, row, indicator._slot(day), now)
         if not run:
-            if restoring and row.get("confirmation"):
-                # A sealed publisher row exists. The journal may only be
+            if restoring:
+                # A complete or partial publisher row exists. The journal may be
                 # temporarily unreadable, so do not forget this recovery.
                 raise LookupError("confirmation awaits cycle receipt")
             return None
