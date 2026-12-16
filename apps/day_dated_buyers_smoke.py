@@ -24,7 +24,7 @@ from packages.contracts.web_source_snapshot_block import WebSourceSnapshotItem, 
 IDS = [101, 102]
 CONFIG = [ConfigV2Item(n, True, str(n), "other", i) for i, n in enumerate(IDS)]
 SLOT = bridge.SheetVitrinaV1TemporalSlot("yesterday_closed", DAY, DAY)
-WALLET, DISCOUNT = "buyer_wallet_price_rub", "effective_nonwallet_discount"
+SALE_PRICE, WALLET, DISCOUNT = "price_seller_discounted", "buyer_wallet_price_rub", "effective_nonwallet_discount"
 AVG = "avg_" + DISCOUNT
 TOTAL, GROUP = "TOTAL|" + AVG, "GROUP:other|" + AVG
 
@@ -44,11 +44,16 @@ class BuyerCoverage(TestCase):
         t.now = prod.PIN + timedelta(minutes=1)
         self.membership(False)
         self.block = live.SheetVitrinaV1LivePlanBlock(t.runtime, now_factory=lambda: t.now)
-        prices = ObservedPricesSnapshotSuccess("success", DAY, 2, [PricesSnapshotItem(n, 600, 500) for n in IDS],
-            dict(source_observed_at=prod.EVENING, requested_nm_ids=IDS, batch_count=1))
-        self.seller_status, t.receipts[ev.PRICE] = capture(ev.PRICE, prices)
+        self.seller([PricesSnapshotItem(n, 600, 500) for n in IDS])
         t.values.update({"SKU:101|"+WALLET: 360, "SKU:101|"+DISCOUNT: .2, "SKU:102|"+WALLET: "",
                          "SKU:102|"+DISCOUNT: "", TOTAL: .2, GROUP: .2})
+
+    def seller(self, rows, ids=IDS, **diagnostics):
+        evidence = dict(source_observed_at=prod.EVENING, requested_nm_ids=ids, batch_count=1)
+        payload = ObservedPricesSnapshotSuccess("success", DAY, len(rows), rows, {**evidence, **diagnostics})
+        self.seller_status, self.t.receipts[ev.PRICE] = capture(ev.PRICE, payload, ids)
+        self.t.values.update({"SKU:101|"+SALE_PRICE: 500, "SKU:102|"+SALE_PRICE: ""})
+        return payload
 
     def membership(self, included):
         self.t.execute_sql("UPDATE sheet_vitrina_v1_nomenclature_items SET catalog_settings_json=? WHERE nm_id=102",
@@ -151,6 +156,113 @@ class BuyerCoverage(TestCase):
         _, cells = self.finish(status)
         self.assertFalse(cells["SKU:101|"+WALLET]["reasons"])
         self.assertTrue(cells["SKU:101|"+DISCOUNT]["reasons"] and cells[TOTAL]["reasons"])
+
+    def test_both_prices_omit_only_the_excluded_sku(self):
+        self.seller([PricesSnapshotItem(101, 600, 500)])
+        early = self.t.receipts[ev.PRICE]
+        self.assertFalse(early["response_complete"])
+        plan, cells = self.finish(self.collect(age=300))
+        bound = prod.output(plan)[ev.PRICE]
+        self.assertTrue(bound["response_complete"])
+        self.assertEqual(bound["observation_version"], early["observation_version"])
+        self.assertNotEqual(bound["version"], early["version"])
+        self.assertEqual((bound["received_nm_ids"], bound["missing_nm_ids"]), ([101], [102]))
+        self.assertNotIn("102", bound["facts"])
+        self.assertFalse(cells["SKU:102|"+SALE_PRICE]["required"])
+        keys = ["SKU:101|"+SALE_PRICE, "SKU:101|"+WALLET, "SKU:101|"+DISCOUNT, GROUP, TOTAL]
+        for key in keys:
+            self.assertEqual(cells[key]["completeness_state"], "complete", cells[key])
+        self.t.observe(plan=plan)
+        body = bridge.pub.status(self.t.runtime, DAY, "main")["accepted"]
+        for source in (ev.BUYER, ev.PRICE):
+            self.assertNotIn(source, body["gaps"])
+            self.assertEqual(body["coverage"][source], ["report:"+DAY, "sku:101"])
+            self.assertEqual(body["sources"][source]["requested"], ["report:"+DAY, "sku:101", "sku:102"])
+            self.assertEqual(body["sources"][source]["received"], ["report:"+DAY, "sku:101"])
+        self.assertEqual([body["cells"][key]["fields"][0] for key in keys], [500, 360, .2, .2, .2])
+
+    def test_saved_seller_snapshot_counts_closure_without_shrinking_the_original_request(self):
+        payload = self.seller([PricesSnapshotItem(101, 600, 500)])
+        self.t.runtime.save_temporal_source_slot_snapshot(source_key=ev.PRICE, snapshot_date=DAY,
+            snapshot_role=live.TEMPORAL_ROLE_ACCEPTED_CURRENT, captured_at=DAY+"T16:00:10Z", payload=payload)
+        status, stored = self.block._capture_current_snapshot_closed_day_from_accepted_current(
+            source_key=ev.PRICE, temporal_slot=SLOT.slot_key, temporal_policy=live.SOURCE_TEMPORAL_POLICIES[ev.PRICE],
+            column_date=DAY, requested_nm_ids=[101])
+        self.assertEqual((status.requested_count, status.covered_count, status.missing_nm_ids), (1, 1, []))
+        self.seller_status = status
+        self.t.receipts[ev.PRICE] = sources.source_receipt(ev.PRICE, DAY, IDS, status, stored)
+        plan, cells = self.finish(self.collect())
+        self.assertFalse(cells[TOTAL]["reasons"])
+        self.assertEqual(prod.output(plan)[ev.PRICE]["requested_nm_ids"], IDS)
+        self.assertEqual(prod.output(plan)[ev.PRICE]["source_observed_at"], prod.EVENING)
+
+    def test_omitted_seller_requires_full_request_and_exclusion_on_that_date(self):
+        status = self.collect(both=True, state="completed")
+        row = PricesSnapshotItem(101, 600, 500)
+        payload = self.seller([row])
+        for change in (dict(covered_count=2), dict(requested_count=1), dict(missing_nm_ids=[101]),
+                       dict(kind="error")):
+            receipt = sources.source_receipt(ev.PRICE, DAY, IDS, replace(self.seller_status, **change), payload)
+            self.assertFalse(receipt["valid_response"], change)
+        for change in (dict(requested_nm_ids=[101]), dict(requested_nm_ids=[101, 101]),
+                       dict(batch_count=0), dict(batch_count=True), dict(batch_count="1"),
+                       dict(batch_count=2), dict(source_observed_at=prod.CLOSED), dict(zero_fill_applied=True)):
+            self.seller([row], **change)
+            self.assertFalse(self.t.receipts[ev.PRICE]["fresh"], change)
+        for other in (101, 999):
+            self.seller([row, PricesSnapshotItem(other, 600, 500)])
+            self.assertFalse(self.t.receipts[ev.PRICE]["valid_response"])
+        self.seller([row], ids=[101])
+        self.assertTrue(self.finish(status)[1][TOTAL]["reasons"])
+        self.seller([row])
+        for change in (dict(unknown_assortment_nm_ids=[102]), dict(applicable_nm_ids=IDS)):
+            self.assertFalse(prod.output(self.finish(status, lambda s: s.update(change))[0])[ev.PRICE]["response_complete"])
+        self.membership(True)
+        self.t.values.update({"SKU:102|"+DISCOUNT: .4, "SKU:102|"+WALLET: 360, TOTAL: .3, GROUP: .3})
+        plan, cells = self.finish(status)
+        self.assertFalse(prod.output(plan)[ev.PRICE]["response_complete"])
+        self.assertFalse(cells["SKU:102|"+WALLET]["reasons"])
+        for key in ("SKU:102|"+DISCOUNT, TOTAL, GROUP):
+            self.assertTrue(cells[key]["reasons"])
+
+    def test_unconfirmed_active_seller_price_cannot_borrow_excluded_price(self):
+        status = self.collect()
+        for amount in (None, 0):
+            self.seller([PricesSnapshotItem(101, 600, amount), PricesSnapshotItem(102, 600, 500)])
+            plan, cells = self.finish(status)
+            self.assertFalse(cells["SKU:101|"+WALLET]["reasons"])
+            for key in ("SKU:101|"+SALE_PRICE, "SKU:101|"+DISCOUNT, GROUP, TOTAL):
+                self.assertEqual(cells[key]["missing_nm_ids"], [101], cells[key])
+        self.t.observe(plan=plan)
+        body = bridge.pub.status(self.t.runtime, DAY, "main")["accepted"]
+        self.assertIn("sku:101", body["gaps"][ev.PRICE]["missing"])
+        self.assertEqual(body["cells"]["SKU:101|"+WALLET]["fields"][0], 360)
+        for key in ("SKU:101|"+SALE_PRICE, "SKU:101|"+DISCOUNT, GROUP, TOTAL):
+            self.assertNotIn(key, body["cells"])
+
+    def test_rebinding_does_not_inherit_an_exemption_or_accept_a_changed_receipt(self):
+        self.seller([PricesSnapshotItem(101, 600, 500)])
+        plan, _ = self.finish(self.collect())
+        bound = prod.output(plan)[ev.PRICE]
+        self.assertEqual(prod.output(prod.read_plan(plan))[ev.PRICE], bound)
+        damaged = deepcopy(plan)
+        prod.output(damaged)[ev.PRICE]["missing_nm_ids"] = []
+        self.assertFalse(prod.output(prod.read_plan(damaged))[ev.PRICE]["response_complete"])
+        self.membership(True)
+        plan.metadata["sku_catalog_scopes"] = self.t.plan().metadata["sku_catalog_scopes"]
+        rebound = prod.output(prod.read_plan(plan))[ev.PRICE]
+        self.assertFalse(rebound["response_complete"])
+        self.assertEqual(rebound["observation_version"], bound["observation_version"])
+
+    def test_invalid_price_on_one_active_sku_keeps_valid_peer_and_wallet(self):
+        self.membership(True)
+        self.seller([PricesSnapshotItem(101, 600, 500), PricesSnapshotItem(102, 600, 0)])
+        self.t.values.update({"SKU:102|"+DISCOUNT: .4, "SKU:102|"+WALLET: 360, GROUP: .3, TOTAL: .3})
+        _, cells = self.finish(self.collect(both=True, state="completed"))
+        for key in ("SKU:101|"+SALE_PRICE, "SKU:101|"+DISCOUNT, "SKU:102|"+WALLET):
+            self.assertEqual(cells[key]["completeness_state"], "complete", cells[key])
+        for key in ("SKU:102|"+SALE_PRICE, "SKU:102|"+DISCOUNT, GROUP, TOTAL):
+            self.assertEqual(cells[key]["missing_nm_ids"], [102], cells[key])
 
 
 FAMILIES = {ev.ORDERS, ev.SELLER, ev.SEARCH}

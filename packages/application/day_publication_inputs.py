@@ -268,7 +268,10 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
         # simply because the calculation or presentation dropped its value.
         if kind == 'SKU' and metric in originals and check['required'] and check['reasons']:
             nm, source = int(identity), deps[0]
-            if (not proof.issue(source, nm) and any(i['code'] in (
+            issue = proof.issue(source, nm)
+            if source == ev.PRICE and issue == 'price_stale':
+                missing_fields[source].add(nm)
+            elif (not issue and any(i['code'] in (
                     'order_pair', 'fact_missing', 'not_published') for i in check['reasons'])
                     and not ev.number(proof.fact(source, nm, metric).get('value'))):
                 missing_fields[source].add(nm)
