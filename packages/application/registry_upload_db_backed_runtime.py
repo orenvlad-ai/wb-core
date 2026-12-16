@@ -16,7 +16,7 @@ import sqlite3
 import threading
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from types import SimpleNamespace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from packages.business_time import business_date_from_timestamp
 
@@ -1984,6 +1984,18 @@ class RegistryUploadDbBackedRuntime:
                     "config": None,
                 }
             return _sheet_vitrina_user_config_row_to_dict(row)
+
+    def edit_sheet_vitrina_metric_config(
+        self, *, user_key: str, schema_version: int, updated_at: str, expected_revision: int | None,
+        edit: Callable[[Mapping[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        user = _normalize_required_storage_key(user_key, field_name="user_key")
+        if schema_version < 1:
+            raise ValueError("schema_version must be a positive integer")
+        _validate_timestamp(updated_at, field_name="updated_at")
+        with personal_ui_store.session(self) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return personal_ui_store.edit_metric_view(db, user, schema_version, edit, updated_at, expected_revision)
 
     def save_sheet_vitrina_user_config(
         self,
