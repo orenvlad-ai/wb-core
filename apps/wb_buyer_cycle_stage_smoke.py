@@ -270,6 +270,56 @@ class StageSmoke(unittest.TestCase):
         self.assertFalse(result["operator_attention"]["required"])
         self.assertEqual(len(self.calls), 2)
 
+    def test_late_or_invalid_access_proof_cannot_take_price_time(self):
+        from packages.application import wb_login
+        generation = wb_login.buyer_profile("auth", "profile")
+        def delayed(ids, **kwargs):
+            now = self.clock.now()
+            invalid = [(now - timedelta(seconds=1)).isoformat(), "bad", (now + timedelta(minutes=5)).isoformat()]
+            wb_login.record(self.root, "buyer", "login_required", now.isoformat(), generation, "fixture")
+            self.clock.advance(1)
+            return [dict(row, session_checked_at=at) for row, at in zip(self.read(ids), invalid)]
+        result = self.run_stage(buyer_read=delayed)
+        self.assertEqual(result["session_checked_at"], "")
+        self.assertEqual(len(wb_login.alerts(self.root)["notifications"]), 1)
+        self.clock.advance(10800)
+        wb_login.record(self.root, "buyer", "valid", self.clock.now().isoformat(), generation, "fixture")
+        def old_sms(ids, **kwargs):
+            now = self.clock.now()
+            self.clock.advance(.05)
+            return [dict(nm_id=nm, reason="buyer_two_factor_required", session_checked_at=at,
+                         measured_at=self.clock.now().isoformat()) for nm, at in
+                    zip(ids, [(now - timedelta(seconds=2)).isoformat(), "bad", (now + timedelta(hours=1)).isoformat()])]
+        result = self.run_stage(buyer_read=old_sms)
+        self.assertFalse(result["operator_attention"]["required"])
+        self.assertEqual(wb_login.alerts(self.root)["notifications"], [])
+        self.assertEqual(stage.queue_readback(self.runtime)["human_attention"], [])
+
+    def test_same_profile_recheck_releases_pause_only_after_new_proof(self):
+        from packages.application import wb_login
+        def sms(ids, **kwargs):
+            self.calls.append(ids)
+            return [dict(nm_id=nm, measured_at=self.clock.now().isoformat(), reason="buyer_two_factor_required")
+                    for nm in ids]
+        result = self.run_stage(buyer_read=sms)
+        self.assertTrue(result["operator_attention"]["required"])
+        self.assertEqual(len(wb_login.alerts(self.root)["notifications"]), 1)
+        generation = wb_login.buyer_profile("auth", "profile")
+        earlier = self.clock.now() - timedelta(seconds=1)
+        wb_login.record(self.root, "buyer", "valid", earlier.isoformat(), generation, "settings")
+        self.clock.advance(10800)
+        self.assertTrue(self.run_stage()["operator_attention"]["required"])
+        self.assertEqual(len(self.calls), 1)
+        self.clock.advance(1)
+        wb_login.record(self.root, "buyer", "valid", self.clock.now().isoformat(), generation, "settings")
+        self.assertFalse(wb_login.alerts(self.root)["notifications"])
+        self.clock.advance(10799)
+        resumed = self.run_stage()
+        self.assertEqual(resumed["status"], "complete")
+        self.assertEqual(self.run_stage(), resumed)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(stage.queue_readback(self.runtime)["human_attention"], [])
+
     def test_login_stays_paused_until_completed_new_run_same_profile(self):
         def phone(ids, **kwargs):
             self.calls.append(ids)
@@ -286,6 +336,9 @@ class StageSmoke(unittest.TestCase):
         self.clock.advance(10800)
         with patch("apps.wb_buyer_chrome_price.read_cycle_context", return_value=dict(
                 profile_reference="profile", auth_run_reference="auth2", confirmed_run="auth2")):
+            from packages.application import wb_login
+            wb_login.record(self.root, "buyer", "valid", self.clock.now().isoformat(),
+                            wb_login.buyer_profile("auth2", "profile"), "recovery", current=True)
             self.assertEqual(self.run_stage(auth_run_reference=None)["status"], "complete")
         self.assertEqual(len(self.calls), 2)
 
@@ -447,7 +500,8 @@ class StageSmoke(unittest.TestCase):
 
     def test_verified_new_auth_closes_only_its_profile_notice(self):
         def sms(ids, **kwargs):
-            return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat()) for nm in ids]
+            return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat(),
+                         session_checked_at=self.clock.now().isoformat()) for nm in ids]
         self.run_stage(buyer_read=sms)
         self.clock.advance(3 * 3600)
         self.run_stage(buyer_read=sms, profile_reference='other-profile')
@@ -463,7 +517,8 @@ class StageSmoke(unittest.TestCase):
 
     def test_new_human_incident_notifies_once_again(self):
         def sms(ids, **kwargs):
-            return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat()) for nm in ids]
+            return [dict(chrome._session_failure(nm, 'sms'), measured_at=self.clock.now().isoformat(),
+                         session_checked_at=self.clock.now().isoformat()) for nm in ids]
         self.assertTrue(self.run_stage(buyer_read=sms)['notification_required'])
         with heavy_admitted(self.root, operation='confirm'):
             stage.confirm_session(self.runtime, auth_run_reference='auth', profile_reference='profile', now=self.clock.now)
@@ -650,7 +705,8 @@ class StageSmoke(unittest.TestCase):
             self.assertEqual(con.execute('SELECT COUNT(*) FROM wb_buyer_authenticated_observations').fetchone()[0], 0)
         self.clock.advance(3 * 3600)
         def phone(ids, **kwargs):
-            return [dict(chrome._session_failure(nm, 'phone'), measured_at=self.clock.now().isoformat()) for nm in ids]
+            return [dict(chrome._session_failure(nm, 'phone'), measured_at=self.clock.now().isoformat(),
+                         session_checked_at=self.clock.now().isoformat()) for nm in ids]
         result = self.run_stage(buyer_read=phone)
         self.assertTrue(result['notification_required'])
         self.assertEqual(stage.queue_readback(self.runtime)['human_attention'][0]['notification_count'], 1)

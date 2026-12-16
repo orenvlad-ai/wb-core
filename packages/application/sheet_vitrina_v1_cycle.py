@@ -668,6 +668,8 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
     finance = None
     fbs = None
     def closed_sources():
+        from packages.application.wb_login import cycle_start
+        cycle_start(entrypoint, receipt)
         if recovery_day is not None:
             return StageProof({'closed_backlog_policy': 'preserved_for_regular_cycle'})
         value = closed.collect(receipt['cycle_id'], include_retained=False)
@@ -694,7 +696,7 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             bot_status.record_received(entrypoint.runtime, receipt, buyer)
             store.write(receipt)
         capture = nullcontext() if recovery_day else observe(receipt['business_date'], entrypoint.now_factory)
-        with scope, bot_status.capture_seller(receipt, entrypoint.now_factory), capture as observation:
+        with scope, capture as observation:
             handle = source_adapter.collect_sources(as_of_date=recovery_day or entrypoint._cycle_as_of_date(),
                 log=log, execution_mode='manual_operator' if recovery_day else 'auto_daily')
         # The signed dated manual request changes only the closed date/retry
@@ -847,7 +849,8 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
                 item.update(status='running', started_at=store.timestamp_factory())
                 store.write(receipt)  # Before effects: a crash is uncertain, never pending replay.
                 from packages.application.fbs_accounting_degraded import degraded_accounting_scope
-                with degraded_accounting_scope(entrypoint.runtime, receipt['final_versions']):
+                with (degraded_accounting_scope(entrypoint.runtime, receipt['final_versions']),
+                      bot_status.capture_seller(receipt, entrypoint.now_factory, entrypoint.runtime.runtime_dir)):
                     proof = action()
                 if not isinstance(proof, StageProof) or not proof.versions or not all(isinstance(v,str) and v for v in proof.versions.values()):
                     raise CycleStageFailure('cycle_stage_proof_missing:' + item['stage'])

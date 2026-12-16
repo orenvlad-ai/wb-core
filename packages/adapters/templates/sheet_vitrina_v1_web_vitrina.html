@@ -10053,6 +10053,7 @@
     function initialUnifiedTab() {
       const params = new URLSearchParams(window.location.search);
       const tab = params.get("tab") || window.location.hash.slice(1);
+      if (tab === "sources-sessions") return normalizeUnifiedTab(SETTINGS_UNIFIED_TAB);
       if (tab) return normalizeUnifiedTab(tab);
       if (WEB_VITRINA_CONFIG.initial_tab_is_route_explicit === true) return defaultAllowedUnifiedTab();
       return normalizeUnifiedTab(readPersistedUnifiedTab() || defaultAllowedUnifiedTab());
@@ -12468,6 +12469,7 @@
     function ensureSettingsEmbed() {
       if (settingsEmbedFrame?.getAttribute("src")) {
         settingsEmbedFrame.contentWindow?.postMessage({type: "wbc_refresh_directory"}, location.origin);
+        settingsEmbedFrame.contentWindow?.postMessage({type: "wbc_refresh_login"}, location.origin);
       }
       if (!settingsEmbedFrame || settingsEmbedFrame.getAttribute("src")) {
         return;
@@ -12476,6 +12478,11 @@
       url.searchParams.set("wbc_diagnostics", canOpenWorkspace("vitrina") ? "1" : "0");
       url.searchParams.set("wbc_fbs_archive", canOpenWorkspace("warehouses") ? "1" : "0");
       url.searchParams.set("embedded", "1");
+      const bot = new URLSearchParams(location.search).get("bot");
+      if (location.hash === "#sources-sessions" || ["buyer", "seller"].includes(bot)) {
+        url.hash = "sources-sessions";
+        if (["buyer", "seller"].includes(bot)) url.searchParams.set("bot", bot);
+      }
       settingsEmbedFrame.setAttribute("src", url.toString());
     }
 

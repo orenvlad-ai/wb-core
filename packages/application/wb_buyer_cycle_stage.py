@@ -514,6 +514,12 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             context = chrome.read_cycle_context(runtime_dir=root, budget_seconds=context_budget)
         profile_reference = context['profile_reference'] if profile_reference is None else profile_reference
         auth_run_reference = context['auth_run_reference'] if auth_run_reference is None else auth_run_reference
+    from packages.application import wb_login
+    generation = wb_login.buyer_profile(auth_run_reference, profile_reference)
+    access = wb_login.read(root, "buyer")
+    confirmed = (generation and generation == access.get("confirmed_profile") and not access.get("incident")
+                 and access.get("confirmed_at"))
+    requested_at = access.get("requested_at", "") if access.get("incident") else ""
     context_key = json.dumps([auth_run_reference, profile_reference])
     with connect(runtime, True) as con:
         if prior is None:
@@ -529,9 +535,13 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                         (auth_run_reference, profile_reference, slot_key))
         _credit_legacy_progress(con, slot_key, slot_utc, business_date, auth_run_reference, profile_reference)
         con.execute('INSERT OR IGNORE INTO wb_buyer_cycle_sessions(context_key) VALUES(?)', (context_key,))
-        # Only a completed NEW manual login for the same durable profile can
-        # settle its previous pause. No new Chrome operation is started here.
-        if (auth_run_reference and profile_reference and context.get('confirmed_run') == auth_run_reference
+        # Same-profile revalidation can also settle a pause. Only the cycle
+        # owner mutates the queue, and a terminal slot is never reopened.
+        if confirmed:
+            con.execute("""UPDATE wb_buyer_cycle_sessions SET paused=0,confirmed_at=?,resolved_by_context=?
+                WHERE paused=1 AND json_extract(context_key,'$[1]')=?""",
+                (confirmed, context_key, profile_reference))
+        elif (not access.get("incident") and auth_run_reference and profile_reference and context.get('confirmed_run') == auth_run_reference
                 and context.get('profile_reference') == profile_reference):
             con.execute("""UPDATE wb_buyer_cycle_sessions SET paused=0,confirmed_at=?,resolved_by_context=?
                 WHERE paused=1 AND context_key<>? AND json_extract(context_key,'$[1]')=?""",
@@ -611,6 +621,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             rows = []
         by_nm = {r['nm_id']: r for r in rows if isinstance(r, dict) and r.get('nm_id') in ids}
         batch_session = ''
+        checks = set()
         batch_contexts = {(str(row.get('auth_run_reference', auth_run_reference)), str(row.get('profile_reference', profile_reference))) for row in by_nm.values()}
         context_changed = bool(batch_contexts and batch_contexts != {(auth_run_reference, profile_reference)})
         observations = []
@@ -637,22 +648,36 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             if row.get('status') == 'observed' and not generation_proved:
                 row.update(status='price_unavailable', reason='buyer_generation_unconfirmed')
                 unbound_pair = True
+            # A delayed access check cannot borrow the timestamp of a later
+            # price. Older readers without a separate field report one instant.
+            try:
+                checked_time = stamp(row.get("session_checked_at", observed_at))
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                checked_time = None
+                row.pop("session_checked_at", None)
             observation = classify_observation(nm_id=nm, buyer=row, seller=seller.get(nm))
-            why = observation['reason']
-            if (generation_proved and not context_changed and not outside_window
-                    and row.get('authenticated_session_proof') is True and row.get('session_status') == 'authenticated_surface'):
-                verified_at = row.get('session_checked_at') or observed_at.isoformat()
-            if 'two_factor' in why:
-                batch_session = 'two_factor_required'
-            elif 'security_challenge' in why or 'captcha' in why:
-                batch_session = 'security_challenge'
-            elif why == 'buyer_human_login_required':
-                batch_session = 'login_required'
-            elif (why in {'buyer_recovery_in_progress', 'buyer_session_automation_busy'} and not batch_session):
-                batch_session = 'operator_busy'
-            elif (any(word in why for word in ('login_required', 'login_redirect', 'session_expired', 'session_probe_failed'))
-                    and not batch_session):
-                batch_session = 'session_unavailable'
+            why = observation["reason"]
+            usable = (generation_proved and not context_changed and not outside_window
+                      and checked_time is not None and started <= checked_time <= stamp(now()))
+            requested = {"buyer_human_login_required": "login_required", "buyer_two_factor_required": "two_factor_required",
+                         "buyer_security_challenge": "security_challenge"}.get(why)
+            if requested and usable:
+                checked = checked_time.isoformat()
+                if not requested_at or checked_time >= stamp(requested_at):
+                    requested_at = checked
+                checks.add((checked, requested))
+            elif requested:
+                batch_session = batch_session or "session_unavailable"
+            elif (usable and row.get("authenticated_session_proof") is True
+                    and row.get("session_status") == "authenticated_surface"):
+                checked = checked_time.isoformat()
+                if not verified_at or checked_time > stamp(verified_at):
+                    verified_at = checked
+                checks.add((checked, "valid"))
+            elif why in {"buyer_recovery_in_progress", "buyer_session_automation_busy"}:
+                batch_session = batch_session or "operator_busy"
+            elif any(word in why for word in ("login_required", "login_redirect", "session_expired", "session_probe_failed")):
+                batch_session = batch_session or "session_unavailable"
             real_card = (row.get('card_attempted') is True or observation['status'] == 'observed') and not outside_window
             terminal = observation['status'] == 'observed' or (real_card and generation_proved and why == 'authenticated_price_unavailable')
             discount_reason = (observation['effective_discount_reason'] if observation['status'] == 'observed'
@@ -660,6 +685,18 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             queue_updates.append((nm, observation['status'], terminal, why, discount_reason, observed_at.isoformat() if real_card else ''))
             if real_card and generation_proved:
                 observations.append(observation)
+        # The reader emits explicit requests immediately. Fold batch evidence
+        # by check time too, including test/legacy transports and partial batches.
+        for checked, access_state in sorted(checks, key=lambda item: (stamp(item[0]), item[1] in HUMAN_STEPS, item[1])):
+            wb_login.observe(root, "buyer", access_state, checked, generation, "source")
+            if access_state in HUMAN_STEPS:
+                batch_session = access_state
+            elif batch_session in HUMAN_STEPS:
+                batch_session = ""
+        if batch_session in HUMAN_STEPS:
+            latest = wb_login.read(root, "buyer")
+            if latest.get("confirmed_at") and stamp(latest["confirmed_at"]) > stamp(requested_at):
+                batch_session = "session_unavailable"
         with connect(runtime, True) as con:
             for obs in observations:
                 raw = json.dumps(obs, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -745,6 +782,7 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
               'priority_evidence': priorities, 'item_states': item_states, 'auth_run_reference': auth_run_reference,
               'profile_reference': profile_reference,
               'session_checked_at': verified_at if reason != 'context_changed' else '',
+              'session_requested_at': requested_at,
               'session_probe_failures': session_retries,
               'operator_attention': {'required': bool(paused or reason in HUMAN_STEPS),
                                      'reason': pause_row[0] if paused else reason if reason in HUMAN_STEPS else '',

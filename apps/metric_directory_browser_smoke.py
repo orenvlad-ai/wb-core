@@ -57,7 +57,8 @@ def run():
                 if "/v1/sheet-vitrina-v1/ads/" in url:
                     return route.fulfill(json={"items": []})
                 if role == "admin" and test_alerts is not None and url.endswith("/sources-sessions?scope=alerts"):
-                    return route.fulfill(json={"notifications": test_alerts * 2})
+                    decision = {"status": "required", "at": 1} if test_alerts else {"status": "confirmed", "at": 3}
+                    return route.fulfill(json={"notifications": test_alerts * 2, "decisions": {"buyer": decision}})
                 if role == "admin" and interruptions and url.endswith(http.DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH):
                     return route.fulfill(status=503, json={"error": interruptions.pop()})
                 return route.continue_()
@@ -346,11 +347,12 @@ def run():
             table.reload()
             expect(table.locator("[data-notification-id]")).to_have_count(1)
             table.locator("[data-notification-bell]").click()
-            expect(table.locator("[data-notification-dot]")).to_be_hidden()
+            table.keyboard.press("Escape")
+            expect(table.locator("[data-notification-dot]")).to_be_visible()
             login[:] = project([event(1, access="login_required"), event(2, access="two_factor_required")])["alerts"]
             table.reload()
             expect(table.locator("[data-notification-id]")).to_have_count(1)
-            expect(table.locator("[data-notification-dot]")).to_be_hidden()
+            expect(table.locator("[data-notification-dot]")).to_be_visible()
             with page.expect_response(lambda r: r.url.endswith(http.NOTIFICATION_PREFS_PATH) and r.request.method == "POST"):
                 bot.uncheck()
             page.reload()

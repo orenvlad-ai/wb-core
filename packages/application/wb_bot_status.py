@@ -31,8 +31,8 @@ PROBE = ContextVar("seller_probe", default=None)
 
 
 @contextmanager
-def capture_seller(receipt, now):
-    token = PROBE.set((receipt, now))
+def capture_seller(receipt, now, root=None):
+    token = PROBE.set((receipt, now, root))
     try:
         yield
     finally:
@@ -45,17 +45,19 @@ def _decision(access):
     return "login_required" if access in HUMAN else "no_login_request"
 
 
-def seller_evidence(access, *, retry=False):
+def seller_evidence(access, *, retry=False, generation="", checked=""):
     context = PROBE.get()
     if context is None:
         return
-    receipt, now = context
+    receipt, now, root = context
     row = receipt.setdefault("wb_bots", {}).setdefault("seller", {})
-    at = now().isoformat()
+    at = checked or now().isoformat()
+    if root:
+        from packages.application.wb_login import observe
+        observe(root, "seller", access, at, generation, "source")
     row.update(access=access, checked_at=at, notification_policy=_decision(access))
     checks = row.setdefault("checks", [])
     checks.append(dict(at=at, result=access, retry_scheduled=retry))
-    del checks[:-8]
     if retry:
         row["retried"] = True
 
@@ -84,7 +86,7 @@ def buyer_evidence(result):
     missing = expected - observed
     last = max((r["last_observation_at"] for r in items), key=_time, default="")
     access = (step if step in HUMAN else "unknown" if reason in {"session_unavailable", "context_changed"}
-              else "valid" if _time(verified) or last else "unknown")
+              else "valid" if _time(verified) else "unknown")
     # A later login request can stop the remaining queue. It cannot erase a
     # failed card attempt already recorded for another SKU in the same batch.
     failed_cards = [r for r in rows if r.get("nm_id") in missing and current(r.get("attempted_at"))
@@ -97,7 +99,9 @@ def buyer_evidence(result):
     if unavailable and reason.startswith("buyer_source_"):
         reason = "buyer_source_failure"
     failures = result.get("session_probe_failures") or 0
-    checked = max((verified, last), key=_time) if access == "valid" else result.get("finished_at", "")
+    checked = verified if access == "valid" else result.get("finished_at", "")
+    if access in HUMAN:
+        checked = result.get("session_requested_at", checked)
     return dict(access=access, checked_at=checked,
                 verified_at=verified, retried=bool(failures), probe_failures=failures, result=status,
                 notification_policy=_decision(access),
@@ -463,7 +467,6 @@ def manual_evidence(key, source):
         evidence = source.get("probe_evidence") or source.get("reason")
         state = ("valid" if status == "session_valid_canonical" and source.get("organization_confirmed") else
                  "wrong_org" if status == "session_valid_wrong_org" else
-                 "login_required" if status == "session_missing" and source.get("checked_at") else
                  evidence if evidence in {"two_factor_required", "security_challenge"} else
                  "login_required" if status == "session_invalid" and evidence in {"login_page", "login_redirect"}
                  else "unknown")
@@ -515,6 +518,8 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
         proofs = []
         for event in history:
             row = event.get("bots", {}).get(key) or {}
+            proofs.extend((check["at"], check["result"]) for check in row.get("checks", [])
+                          if _time(check.get("at")) and check.get("result") in HUMAN | {"unknown", "valid"})
             if row.get("access") and _time(row.get("checked_at")):
                 proofs.append((row["checked_at"], row["access"]))
             if _time(row.get("verified_at")):
@@ -551,10 +556,8 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
         # timestamps, explicit human evidence wins over that earlier proof.
         for checked, state in sorted(proofs, key=lambda item: (_time(item[0]), item[1] in HUMAN)):
             if state == "read":
-                incident = ""
-                awaiting_read = False
-                if card["access"] in HUMAN:
-                    card.update(access="valid", checked_at=checked, verified_at=checked)
+                if not incident:
+                    awaiting_read = False
                 continue
             card.update(access=state, checked_at=checked)
             if state in HUMAN:

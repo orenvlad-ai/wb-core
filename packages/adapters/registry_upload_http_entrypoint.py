@@ -2234,6 +2234,18 @@ def _build_handler(
                 _write_json_response(self, HTTPStatus.ACCEPTED, result)
                 return
 
+            if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH and parsed.query == "scope=login":
+                if not _ensure_operator_role(self, parsed.path) or not _ensure_seller_viewer_same_origin(self):
+                    return
+                from packages.application.wb_login import request_refresh
+                try:
+                    payload = request_refresh(entrypoint, opening=self.headers.get("X-WB-Opening", ""))
+                except (OSError, ValueError, RuntimeError):
+                    _write_json_response(self, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "login_status_unavailable"})
+                    return
+                _write_json_response(self, HTTPStatus.ACCEPTED, payload, extra_headers={"Cache-Control": "private, no-store"})
+                return
+
             if parsed.path == DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH:
                 try:
                     job_payload = entrypoint.start_seller_portal_session_check_job(
@@ -3910,6 +3922,10 @@ def _build_handler(
                 if not _ensure_operator_role(self, parsed.path):
                     return
                 try:
+                    if parsed.query == "scope=login":
+                        from packages.application.wb_login import cards
+                        _write_json_response(self, HTTPStatus.OK, cards(entrypoint), extra_headers={"Cache-Control": "private, no-store"})
+                        return
                     payload = entrypoint.handle_sources_sessions_status_request(
                         seller_launcher_download_path=DEFAULT_SELLER_PORTAL_RECOVERY_LAUNCHER_PATH,
                         buyer_launcher_download_path=DEFAULT_WB_BUYER_RECOVERY_LAUNCHER_PATH,
@@ -7228,7 +7244,9 @@ def _handle_directory_preferences(handler, parsed, entrypoint, history_root):
         user = _current_web_user_config_key(handler)
         sections = set(_current_web_user_allowed_sections(handler))
         command = None
-        if parsed.query:
+        bots_only = (parsed.path == NOTIFICATION_PREFS_PATH and handler.command == "GET"
+                     and parsed.query == "scope=bots")
+        if parsed.query and not bots_only:
             raise ValueError("Параметры адреса не поддерживаются.")
         if handler.command == "POST":
             if handler.headers.get("X-WebCore-User-Config-Key") != user:
@@ -7249,7 +7267,11 @@ def _handle_directory_preferences(handler, parsed, entrypoint, history_root):
                 channels["fbo"] = True
             if WEB_AUTH_SECTION_SETTINGS in sections and find_spec("packages.application.wb_bot_status"):
                 channels["bots"] = True
-            if WEB_AUTH_SECTION_ADS in sections:
+            if bots_only:
+                if "bots" not in channels:
+                    raise PermissionError
+                channels = {"bots": True}
+            elif WEB_AUTH_SECTION_ADS in sections:
                 from packages.adapters.search_campaign_observation import shop_id
                 shop = shop_id()
                 channels["ads"] = bool(shop)
@@ -7519,6 +7541,8 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         self._available = threading.BoundedSemaphore(self.max_connections)
         self._serial = threading.Lock()
         self._history = threading.Lock()
+        self._login_reads = threading.Lock()
+        self._login_preferences = threading.Lock()
         finance = threading.Lock()
         self._reads = {
             "/v1/sheet-vitrina-v1/operations": threading.Lock(),
@@ -7536,6 +7560,10 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         if method != "GET":
             return self._serial
         parsed = urllib_parse.urlparse(target)
+        if parsed.path == NOTIFICATION_PREFS_PATH and parsed.query == "scope=bots":
+            return self._login_preferences
+        if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH and parsed.query in {"scope=alerts", "scope=login"}:
+            return self._login_reads
         if parsed.path == DEFAULT_SHEET_WEB_VITRINA_READ_PATH and "history_snapshot" in urllib_parse.parse_qs(
             parsed.query, keep_blank_values=True
         ):
@@ -12630,6 +12658,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
         "operator_path": operator_path,
         "fbo_notifications_path": DEFAULT_FBO_NOTIFICATIONS_PATH,
         "wb_bot_notifications_path": DEFAULT_SOURCES_SESSIONS_PATH + "?scope=alerts" if WEB_AUTH_SECTION_SETTINGS in normalized_sections else "",
+        "wb_bot_preferences_path": NOTIFICATION_PREFS_PATH + "?scope=bots" if WEB_AUTH_SECTION_SETTINGS in normalized_sections else "",
         "supplier_view_path": "/sheet-vitrina-v1/supply-view" if os.environ.get("SUPPLIER_VIEW_ENABLED") == "1" else "",
         "auto_updates_path": DEFAULT_AUTO_UPDATES_MONITORING_PATH,
         "warehouses_path": DEFAULT_WAREHOUSES_PATH,

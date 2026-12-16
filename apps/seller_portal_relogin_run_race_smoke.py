@@ -18,7 +18,8 @@ from apps import seller_portal_relogin_session as recovery  # noqa: E402
 
 def main() -> None:
     with TemporaryDirectory(prefix="seller-relogin-race-") as raw:
-        root = Path(raw)
+        root = Path(raw) / "recovery"
+        root.mkdir()
         canonical = root / "storage_state.json"
         canonical.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
         before = canonical.read_bytes()
@@ -79,7 +80,8 @@ def main() -> None:
     # Start can spend up to a minute probing before it has a supervisor PID.
     # Its run must still be visible and cancellable during that interval.
     with TemporaryDirectory(prefix="seller-relogin-pending-start-") as raw:
-        root = Path(raw)
+        root = Path(raw) / "recovery"
+        root.mkdir()
         canonical = root / "storage_state.json"
         canonical.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
         before = canonical.read_bytes()
@@ -126,7 +128,8 @@ def main() -> None:
     # Exercise the real supervisor status sequence with fixture processes:
     # each write must retain the nonce through a capture failure.
     with TemporaryDirectory(prefix="seller-relogin-supervisor-nonce-") as raw:
-        root = Path(raw)
+        root = Path(raw) / "recovery"
+        root.mkdir()
         canonical = root / "storage_state.json"
         canonical.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
         config = recovery.ReloginSessionConfig(
@@ -158,7 +161,8 @@ def main() -> None:
     # There is another small window after the preflight but before Popen/PID.
     # The second starting status must still be visible as pending there.
     with TemporaryDirectory(prefix="seller-relogin-before-popen-") as raw:
-        root = Path(raw)
+        root = Path(raw) / "recovery"
+        root.mkdir()
         canonical = root / "storage_state.json"
         canonical.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
         before = canonical.read_bytes()

@@ -772,12 +772,6 @@ class SellerPortalRecoveryController:
                 request_id=request_id,
             )
         )
-        if not bool(raw.get("running")) and raw.get("run_failure_code") != "cancelled_before_start":
-            raw = (
-                self._status_reader(config, True)
-                if self._status_reader is not None
-                else self._tool().read_session_status(config, with_probe=True)
-            )
         return _build_seller_portal_recovery_payload(
             raw,
             config=config,
@@ -808,19 +802,6 @@ class SellerPortalRecoveryController:
             )
             or {}
         )
-        probe_payload = (
-            self._status_reader(config, True)
-            if self._status_reader is not None
-            else self._tool().read_session_status(config, with_probe=True)
-        )
-        if isinstance(probe_payload, Mapping):
-            raw["current_storage_probe"] = (
-                dict(probe_payload.get("current_storage_probe") or {})
-                if isinstance(probe_payload.get("current_storage_probe"), Mapping)
-                else probe_payload.get("current_storage_probe")
-            )
-            if isinstance(probe_payload.get("supplier_context"), Mapping):
-                raw["supplier_context"] = dict(probe_payload.get("supplier_context") or {})
         return _build_seller_portal_recovery_payload(
             raw,
             config=config,
@@ -4277,7 +4258,10 @@ class RegistryUploadHttpEntrypoint:
                 cached = self.runtime.load_source_health_status("seller_portal_auth") or {}
                 same_probe_observed = (
                     str(cached.get("checked_at") or "") == checked_at
-                    and all(cached.get(key) == value for key, value in health_payload.items())
+                    # Older health rows lack the optional diagnostic reason. Absence
+                    # matches an empty reason only, never a positive login signal.
+                    and all(cached.get(key, "" if key == "probe_evidence" else None) == value
+                            for key, value in health_payload.items())
                 )
             except Exception:
                 pass
@@ -4301,6 +4285,9 @@ class RegistryUploadHttpEntrypoint:
     ) -> dict[str, Any]:
         """Return cached server-side source/session truth without live probes."""
 
+        if alerts_only:
+            from packages.application.wb_login import alerts
+            return alerts(self.runtime.runtime_dir)
         seller_run = self.handle_seller_portal_recovery_status_request(
             launcher_download_path=seller_launcher_download_path,
             with_probe=False,
@@ -4430,8 +4417,6 @@ class RegistryUploadHttpEntrypoint:
         now = self.activated_at_factory()
         bots = project(history, seller=seller, buyer={**buyer, "capability": buyer_capability, "access": access},
                        now=now, schedule=schedule_state(self.runtime, history, now))
-        if alerts_only:
-            return {"notifications": bots["alerts"]}
         transit = self.wb_supplies_block.get_transit_cost_enrichment_status({})
         # The settings panel needs counters and classified statuses only. Run
         # records and collector exceptions can contain private upstream data.
@@ -10756,7 +10741,7 @@ def _seller_portal_session_check_status(
         return "session_probe_error"
     if not isinstance(current_probe, Mapping):
         return "session_probe_error"
-    if not bool(current_probe.get("ok")):
+    if current_probe.get("ok") is not True:
         normalized = str(current_probe.get("status") or "").strip()
         if normalized == "seller_portal_session_missing":
             return "session_missing"
@@ -10767,7 +10752,8 @@ def _seller_portal_session_check_status(
         return "session_probe_error"
     if not organization_confirmed:
         context = current_probe.get("supplier_context") or {}
-        if not any(context.get(key) for key in ("current_supplier_id", "analytics_supplier_id", "unique_supplier_ids")):
+        if not isinstance(context, Mapping) or not any(
+                context.get(key) for key in ("current_supplier_id", "current_supplier_external_id", "analytics_supplier_id")):
             return "session_probe_error"
         return "session_valid_wrong_org"
     return "session_valid_canonical"

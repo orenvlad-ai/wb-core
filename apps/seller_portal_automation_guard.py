@@ -156,6 +156,8 @@ def acquire_seller_portal_automation_lock(
         run_id = inherited[2]
     deadline = time.monotonic() + max(0, float(wait_seconds))
     complaint = "complaint" in (owner + " " + purpose).lower()
+    # A non-waiting login check has no queued collector to take a reservation.
+    background_check = owner == "wb_login"
     ticket_path = lock_path.with_suffix(".waiters.json")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     ticket_id = f"{os.getpid()}:{run_id}"
@@ -183,7 +185,7 @@ def acquire_seller_portal_automation_lock(
                 if time.monotonic() >= deadline:
                     # Keep a short source reservation: existing zero-wait cycle
                     # readers get priority over the next complaint portion.
-                    if complaint:
+                    if complaint or background_check:
                         tickets.pop(ticket_id, None)
                         _write_lock_payload(ticket_path, tickets)
                     raise exc

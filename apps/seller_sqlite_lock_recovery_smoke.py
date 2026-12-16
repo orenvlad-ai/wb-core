@@ -140,6 +140,11 @@ def _probe_survives_health_cache_lock() -> None:
     confirmed = entry.handle_seller_portal_session_check_request(launcher_download_path="/fixture")
     assert confirmed["health_persistence_status"] == "saved_observed"
     assert "health_persistence_warning" not in confirmed
+    recovery = entry.seller_portal_recovery.check_session()
+    recovery["current_storage_probe"]["reason"] = "report_open"
+    entry.seller_portal_recovery.check_session = lambda **kwargs: recovery
+    mismatch = entry.handle_seller_portal_session_check_request(launcher_download_path="/fixture")
+    assert mismatch["health_persistence_status"] == "unconfirmed"
 
 
 def _orphaned_admission_is_not_reported_running_after_restart() -> None:

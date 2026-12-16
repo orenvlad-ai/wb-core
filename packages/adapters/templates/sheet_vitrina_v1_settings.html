@@ -247,56 +247,15 @@
     #sourcesSessionsTitle { font-size:17px; font-weight:650; letter-spacing:-.02em; margin:0 0 13px; }
     .sources-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
     .source-card { position:relative; min-width:0; padding:13px 15px 15px; border:1px solid #31323b; border-radius:12px; background:#18191f; }
-    .wb-heading, .wb-last, .wb-dialog-top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:5px 8px; }
-    .wb-info, .wb-login, .wb-close { appearance:none; width:auto; border:0; background:transparent; color:inherit; padding:0; min-height:34px; border-radius:8px; }
-    .wb-info { font-size:15px; font-weight:620; letter-spacing:-.015em; }
-    .wb-info::after { content:""; position:absolute; inset:0; border-radius:12px; }
-    .source-card:has(.wb-info:hover) { border-color:#606373; }
-    .source-card svg { width:15px; height:15px; flex:none; }
-    .wb-info svg, .wb-close { color:#a8abba; }
-    .wb-info:hover svg, .wb-close:hover { color:#f4f4f7; }
-    .wb-login { position:relative; z-index:1; background:#ffda66; color:#392600; font-size:13px; font-weight:600; padding:6px 11px; }
+    .source-card { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:15px; min-height:64px; }
+    .source-card strong { font-weight:600; }
+    .wb-login { width:auto; min-height:34px; background:#ffda66; color:#392600; font-size:14px; font-weight:600; padding:6px 15px; border-radius:8px; border:none; cursor:pointer; }
     .wb-login:hover { background:#ffe38b; }
-    .wb-valid, .wb-error { display:flex; align-items:center; gap:5px; color:#78e0a4; font-size:12.5px; font-weight:500; white-space:nowrap; }
-    .wb-last { margin-top:8px; font-size:12.5px; color:#a8abba; gap:2px 7px; }
-    .wb-last time { white-space:nowrap; font-variant-numeric:tabular-nums; color:#f4f4f7; }
-    .wb-error { margin-top:7px; color:#f6bd69; }
-    #sourceDetails { width:min(480px,calc(100% - 24px)); max-width:calc(100% - 24px); max-height:calc(100dvh - 24px); overflow:auto;
-      margin:auto; padding:14px 18px 18px; border:1px solid #31323b; border-radius:15px; background:#18191f; color:#f4f4f7; box-shadow:0 10px 35px #0005; }
-    #sourceDetails::backdrop { background:rgb(0 0 0 / 55%); }
-    .wb-dialog-top { flex-wrap:nowrap; margin-bottom:10px; }
-    .wb-dialog-top h3 { margin:0; font-size:16px; letter-spacing:-.02em; }
-    .wb-close { width:34px; flex:none; }
-    .source-health { display:grid; grid-template-columns:minmax(120px,.8fr) minmax(0,1.2fr); gap:8px 10px; margin:0; font-size:13px; line-height:1.4; }
-    .source-health dt { color:#a8abba; }
-    .source-health dd { min-width:0; margin:0; overflow-wrap:anywhere; }
-    #sourceDetails .compact-actions { margin-top:14px; gap:6px; }
-    #sourceDetails .compact-actions button { font-size:12px; font-weight:550; min-height:32px; padding:7px 10px; }
-    .source-error:empty, #sourcesSessionsMessage:empty { display:none; }
-    #buyerCoverage:empty { display:none; }
-    #botDay, #buyerCoverage { margin:12px 0; font-size:12.5px; color:#a8abba; line-height:1.45; overflow-wrap:anywhere; }
-    .bot-preference { border-top:1px solid #31323b; padding-top:12px; font-size:13px; display:flex; align-items:center; gap:6px; }
-    .bot-preference input { width:auto; min-height:unset; }
-    @container (max-width:654px) {
-      .sources-grid { grid-template-columns:minmax(0,1fr); gap:9px; }
-    }
-    @container (max-width:342px) {
-      .source-card { padding:10px 11px 13px; }
-      .wb-heading { row-gap:2px; }
-      .wb-info { font-size:14px; }
-      .wb-login { font-size:12px; padding-inline:9px; }
-      .wb-valid, .wb-last { font-size:12px; }
-    }
-    @media (pointer:coarse) {
-      .wb-info, .wb-login, .wb-close { min-height:44px; }
-      .wb-close { width:44px; }
-    }
-    .recovery-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
-    .recovery-step { min-width: 0; padding: 7px 5px; border: 1px solid rgba(177, 139, 255, .18); border-radius: 7px; color: var(--muted); font-size: 10px; text-align: center; }
-    .recovery-step.is-active { border-color: var(--warning); color: var(--warning); background: rgba(250, 204, 21, .08); }
-    .recovery-step.is-done { border-color: var(--success); color: var(--success); background: rgba(52, 211, 153, .08); }
-    .source-error { min-height: 18px; margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
-    .source-error.buyer-auth-note { color: var(--muted); }
+    .wb-valid { color:#78e0a4; font-size:13px; font-weight:500; }
+    #sourcesSessionsMessage:empty { display:none; }
+    #sourcesSessionsGroupPanel [hidden] { display:none !important; }
+    @container (max-width:654px) { .sources-grid { grid-template-columns:minmax(0,1fr); gap:9px; } }
+    @media (pointer:coarse) { .wb-login { min-height:44px; } }
     .buyer-viewer-dialog { width: min(96vw, 1600px); max-width: none; max-height: 96vh; padding: 16px; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--panel); }
     .buyer-viewer-dialog::backdrop { background: rgba(0, 0, 0, .78); }
     .buyer-viewer-dialog iframe { display: block; width: 100%; height: min(76vh, 900px); margin-top: 12px; border: 1px solid var(--border); background: #fff; }
@@ -312,9 +271,6 @@
       .auto-update-card-header { display: grid; }
       .auto-update-meta { grid-template-columns: 1fr; }
       .vitrina-schedule-toolbar, .vitrina-schedule-actions { display: grid; grid-template-columns: 1fr; }
-      .source-health { grid-template-columns:1fr; gap:4px; }
-      .source-health dd { margin-bottom:6px; }
-      .recovery-steps { grid-template-columns: 1fr; }
     }
 
     #skuChildTabs { margin: 10px 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; }
@@ -643,6 +599,7 @@
 
       <section id="notificationsGroupPanel" class="block settings-group-panel" data-settings-group-panel="notifications" hidden>
         <h2>Уведомления</h2>
+        <label class="bot-preference" hidden><input type="checkbox" id="botAlertsEnabled" checked>Боты WB</label>
         <div id="mt-channels"></div>
         <p id="mt-channel-state" role="status"></p>
         <button id="mt-channel-retry" type="button" hidden>Обновить</button>
@@ -801,71 +758,30 @@
         <h2 id="sourcesSessionsTitle">Источники и сессии</h2>
         <p id="sourcesSessionsMessage" class="message" role="status"></p>
         <div class="sources-grid">
-          <article id="sellerSourceCard" class="source-card" data-source-card="seller">
-            <div class="wb-heading">
-              <button type="button" class="wb-info" aria-haspopup="dialog" aria-controls="sourceDetails" aria-label="Продавец, подробнее">Продавец<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 11v5m0-9h.01"/></svg></button>
-              <div aria-live="polite">
-                <span id="sellerSourceBadge" class="wb-valid" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/></svg>Вход подтверждён</span>
-                <button type="button" id="sellerAction" class="wb-login" aria-haspopup="dialog" aria-controls="sellerViewerDialog" hidden>Требуется вход<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
-              </div>
-            </div>
-            <div class="wb-last"><span>Последний успешный сеанс</span><time id="sellerLast">—</time></div>
-            <div id="sellerResult" class="wb-error" role="status" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.27 3.86 1.82 18a2 2 0 0 0 1.72 3h16.92a2 2 0 0 0 1.72-3L13.73 3.86a2 2 0 0 0-3.46 0ZM12 9v4m0 4h.01"/></svg>Сбой получения данных</div>
+          <article id="sellerSourceCard" class="source-card" data-source-card="seller" aria-live="polite">
+            <strong>Продавец</strong>
+            <span id="sellerSourceBadge" class="wb-valid" hidden>Вход подтверждён</span>
+            <button type="button" id="sellerAction" class="wb-login" aria-haspopup="dialog" aria-controls="sellerViewerDialog" hidden>Войти</button>
           </article>
-          <article id="buyerSourceCard" class="source-card" data-source-card="buyer">
-            <div class="wb-heading">
-              <button type="button" class="wb-info" aria-haspopup="dialog" aria-controls="sourceDetails" aria-label="Покупатель, подробнее">Покупатель<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 11v5m0-9h.01"/></svg></button>
-              <div aria-live="polite">
-                <span id="buyerSourceBadge" class="wb-valid" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/></svg>Вход подтверждён</span>
-                <button type="button" id="buyerAction" class="wb-login" aria-haspopup="dialog" aria-controls="buyerViewerDialog" hidden>Требуется вход<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></button>
-              </div>
-            </div>
-            <div class="wb-last"><span>Последний успешный сеанс</span><time id="buyerLast">—</time></div>
-            <div id="buyerResult" class="wb-error" role="status" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.27 3.86 1.82 18a2 2 0 0 0 1.72 3h16.92a2 2 0 0 0 1.72-3L13.73 3.86a2 2 0 0 0-3.46 0ZM12 9v4m0 4h.01"/></svg>Сбой получения данных</div>
+          <article id="buyerSourceCard" class="source-card" data-source-card="buyer" aria-live="polite">
+            <strong>Покупатель</strong>
+            <span id="buyerSourceBadge" class="wb-valid" hidden>Вход подтверждён</span>
+            <button type="button" id="buyerAction" class="wb-login" aria-haspopup="dialog" aria-controls="buyerViewerDialog" hidden>Войти</button>
           </article>
         </div>
-        <dialog id="sourceDetails" aria-labelledby="sourceDetailsTitle">
-          <div class="wb-dialog-top">
-            <h3 id="sourceDetailsTitle"></h3>
-            <button class="wb-close" type="button" aria-label="Закрыть подробности" autofocus><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
-          </div>
-          <div id="sellerDetails" hidden>
-            <dl id="sellerSourceHealth" class="source-health"></dl>
-            <div id="sellerRecoverySteps" class="recovery-steps" hidden></div>
-            <div class="compact-actions">
-              <button type="button" data-source-check="seller">Проверить вход</button>
-              <button type="button" data-source-check="transit">Проверить транзит</button>
-              <button type="button" data-source-recover="seller">Войти в WB</button>
-              <button type="button" id="sellerStop" hidden>Остановить вход</button>
-              <button type="button" data-status-reload>Обновить статус</button>
-              <a id="sellerLauncherLink" class="button-link" hidden></a>
-            </div>
-            <p id="sellerSourceError" class="source-error" role="status"></p>
-          </div>
-          <div id="buyerDetails" hidden>
-            <dl id="buyerSourceHealth" class="source-health"></dl>
-            <p id="buyerCoverage"></p>
-            <div id="buyerRecoverySteps" class="recovery-steps" hidden></div>
-            <div class="compact-actions">
-              <button type="button" data-source-check="access">Проверить вход</button>
-              <button type="button" data-source-check="buyer">Проверить цену</button>
-              <button type="button" data-source-recover="buyer">Войти в WB</button>
-              <button type="button" id="buyerStop" hidden>Остановить вход</button>
-              <button type="button" data-status-reload>Обновить статус</button>
-              <a id="buyerLauncherLink" class="button-link" hidden></a>
-            </div>
-            <p id="buyerSourceError" class="source-error" role="status"></p>
-          </div>
-          <p id="botDay"></p>
-          <label class="bot-preference"><input type="checkbox" id="botAlertsEnabled" checked>Сообщать в колокольчике, когда нужен вход в WB</label>
-        </dialog>
         <dialog id="sellerViewerDialog" class="buyer-viewer-dialog" aria-labelledby="sellerViewerTitle">
-          <div class="toolbar" style="justify-content: space-between;"><div><h2 id="sellerViewerTitle">Вход в Seller Portal</h2><p id="sellerViewerStatus">Открываем серверный браузер…</p></div><div class="compact-actions"><button id="sellerViewerFinish" class="primary" type="button" hidden>Я вошёл</button><button id="sellerViewerReconnect" type="button" hidden>Переподключить экран</button><button id="sellerViewerCancel" class="danger" type="button">Отменить вход</button><button id="sellerViewerClose" type="button">Закрыть окно</button></div></div>
-          <iframe id="sellerViewerFrame" title="Страница Seller Portal в серверном браузере" referrerpolicy="same-origin" hidden></iframe>
+          <div class="toolbar" style="justify-content:space-between">
+            <div><h2 id="sellerViewerTitle">Продавец WB</h2><p id="sellerViewerStatus" role="status"></p></div>
+            <button type="button" class="secondary" id="sellerViewerCancel">Отменить вход</button>
+          </div>
+          <iframe id="sellerViewerFrame" title="Вход в WB · Продавец" referrerpolicy="same-origin" hidden></iframe>
         </dialog>
         <dialog id="buyerViewerDialog" class="buyer-viewer-dialog" aria-labelledby="buyerViewerTitle">
-          <div class="toolbar" style="justify-content: space-between;"><div><h2 id="buyerViewerTitle">Вход в Wildberries</h2><p id="buyerViewerStatus">Открываем браузер Wildberries…</p></div><div class="compact-actions"><button id="buyerViewerFinish" class="primary" type="button" hidden>Я вошёл</button><button id="buyerViewerReconnect" type="button" hidden>Переподключить экран</button><button id="buyerViewerCancel" class="danger" type="button">Отменить вход</button><button id="buyerViewerClose" type="button">Закрыть окно</button></div></div>
-          <iframe id="buyerViewerFrame" title="Настоящая страница Wildberries в серверном браузере" referrerpolicy="same-origin" hidden></iframe>
+          <div class="toolbar" style="justify-content:space-between">
+            <div><h2 id="buyerViewerTitle">Покупатель WB</h2><p id="buyerViewerStatus" role="status"></p></div>
+            <button type="button" class="secondary" id="buyerViewerCancel">Отменить вход</button>
+          </div>
+          <iframe id="buyerViewerFrame" title="Вход в WB · Покупатель" referrerpolicy="same-origin" hidden></iframe>
         </dialog>
       </section>
 
@@ -958,39 +874,11 @@
       const ffPoolFacilitiesPath = config.ff_pool_facilities_path;
       const ffPoolFbsOrdersPath = config.ff_pool_fbs_orders_path;
       const sourceRoutes = {
-        seller: {
-          check: config.seller_session_check_path,
-          status: config.seller_recovery_status_path,
-          start: config.seller_recovery_start_path,
-          stop: config.seller_recovery_stop_path,
-          finish: config.seller_recovery_finish_path,
-          viewer: config.seller_recovery_viewer_path,
-          launcher: config.seller_recovery_launcher_path
-        },
-        buyer: {
-          check: config.wb_buyer_session_check_path,
-          status: config.wb_buyer_recovery_status_path,
-          start: config.wb_buyer_recovery_start_path,
-          stop: config.wb_buyer_recovery_stop_path,
-          finish: config.wb_buyer_recovery_finish_path,
-          launcher: config.wb_buyer_recovery_launcher_path,
-          viewer: config.wb_buyer_recovery_viewer_path
-        },
-        access: {check: config.wb_buyer_session_check_path + "?scope=access"},
-        transit: {
-          check: config.wb_supplies_transit_cost_check_path,
-          status: config.wb_supplies_transit_cost_status_path
-        }
+        seller: {status:config.seller_recovery_status_path, start:config.seller_recovery_start_path,
+                 stop:config.seller_recovery_stop_path, viewer:config.seller_recovery_viewer_path},
+        buyer: {status:config.wb_buyer_recovery_status_path, start:config.wb_buyer_recovery_start_path,
+                stop:config.wb_buyer_recovery_stop_path, viewer:config.wb_buyer_recovery_viewer_path}
       };
-      let buyerViewerStarting = false;
-      let buyerViewerRunId = "";
-      let buyerViewerStartPromise = null;
-      let buyerViewerCancelRequested = false;
-      let sellerViewerStarting = false;
-      let sellerViewerRunId = "";
-      let sellerViewerRequestId = "";
-      let sellerViewerStartPromise = null;
-      let sellerViewerCancelRequested = false;
       const vitrinaAutoSchedulesPath = config.auto_schedules_path;
       const vitrinaAutoSchedulesRunNowPath = config.auto_schedules_run_now_path;
       const sheetJobPath = config.job_path;
@@ -1130,11 +1018,6 @@
       policyOperator.restore({background:true});
       let calculationPreviewFingerprint = "";
       let autoUpdatesState = null;
-      let sourcesSessionsState = null;
-      let buyerSourceRevision = 0;
-      const sourceCheckPromises = new Map();
-      const recoveryPollTimers = new Map();
-      const recoveryPollGenerations = new Map();
       let vitrinaScheduleState = {
         loading: false,
         saving: false,
@@ -1289,12 +1172,7 @@
           loadCleanerDaily();
         }
         if (requested === "diagnostics") showFbsFreshness();
-        if (requested === "sources-sessions") {
-          loadSourcesSessions().then(() => {
-            const target = new URLSearchParams(location.search).get("bot");
-            if (["buyer","seller"].includes(target)) document.querySelector("#" + target + "SourceCard .wb-info").focus();
-          });
-        }
+        if (requested === "sources-sessions") void loadSourcesSessions();
         if (requested === "warehouses") {
           settingsTabButtons.forEach(button => {
             button.classList.remove("is-active");
@@ -1510,156 +1388,6 @@
         fbsShadowMessage.className = 'message ' + (plan.last_error ? 'error' : 'success');
       }
 
-      function sourceTimestamp(...values) {
-        for (const value of values) {
-          const text = String(value || "");
-          const parsed = Date.parse(text);
-          if (text && Number.isFinite(parsed)) return {text, parsed};
-        }
-        return {text: "", parsed: 0};
-      }
-
-      function formatSourceTime(value) {
-        const parsed = Date.parse(String(value || ""));
-        return Number.isFinite(parsed) ? new Date(parsed).toLocaleString("ru-RU", {day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:"Asia/Tbilisi"}) : (String(value || "") || "—");
-      }
-
-      function sourceIsStale(value, ttlSeconds) {
-        const parsed = Date.parse(String(value || ""));
-        return !Number.isFinite(parsed) || (Date.now() - parsed) > Math.max(Number(ttlSeconds || 180), 60) * 1000;
-      }
-
-      function renderHealthRows(targetId, rows) {
-        const target = document.getElementById(targetId);
-        target.innerHTML = rows.map((row) => (
-          "<dt>" + escapeHtml(row[0]) + "</dt><dd>" + escapeHtml(row[1] == null || row[1] === "" ? "—" : row[1]) + "</dd>"
-        )).join("");
-      }
-
-      const sourceDetails = document.getElementById("sourceDetails");
-      function showSourceDetails(source) {
-        document.getElementById("sourceDetailsTitle").textContent = source === "buyer" ? "Покупатель" : "Продавец";
-        for (const key of ["seller", "buyer"]) document.getElementById(key + "Details").hidden = key !== source;
-        if (!sourceDetails.open) sourceDetails.showModal();
-      }
-      sourceDetails.querySelector(".wb-close").addEventListener("click", () => sourceDetails.close());
-      sourceDetails.addEventListener("click", event => {
-        if (event.target !== sourceDetails) return;
-        const bounds = sourceDetails.getBoundingClientRect();
-        if (event.clientX < bounds.left || event.clientX > bounds.right ||
-            event.clientY < bounds.top || event.clientY > bounds.bottom) sourceDetails.close();
-      });
-      document.querySelectorAll("[data-source-card]").forEach(tile => {
-        const source = tile.dataset.sourceCard;
-        tile.querySelector(".wb-info").addEventListener("click", () => showSourceDetails(source));
-        tile.querySelector(".wb-login").addEventListener("click", () => startRecovery(source));
-      });
-
-      function showAccess(source, confirmed, required) {
-        document.getElementById(source + "SourceBadge").hidden = !confirmed || required;
-        document.getElementById(source + "Action").hidden = !required;
-      }
-
-      function buyerPriceLabel(capability) {
-        const wallet = Number(capability && capability.wallet_price);
-        const nonwallet = Number(capability && capability.nonwallet_price);
-        if (capability && capability.status === "observed" && wallet > 0 && nonwallet > 0) {
-          return wallet + " ₽ с WB Кошельком · " + nonwallet + " ₽ без WB Кошелька";
-        }
-        return capability && capability.status && capability.status !== "not_checked" ? "Цена недоступна" : "Не проверена";
-      }
-
-      function recoveryStepIndex(source, status) {
-        const value = String(status || "idle");
-        if (["completed", "not_needed"].includes(value)) return 4;
-        if (["saving_session", "validating_session", "checking_canonical_supplier", "validating_account", "restarting_profile"].includes(value)) return 3;
-        if (["awaiting_login", "awaiting_human"].includes(value)) return 2;
-        if (["automatic_login", "automatic_recovery", "starting", "launching"].includes(value)) return 1;
-        if (["error", "timeout", "stopped"].includes(value)) return -2;
-        return 0;
-      }
-
-      function renderRecoverySteps(source, recovery) {
-        if (source === "seller") {
-          if (sellerViewerStarting) return;
-          const dialog = document.getElementById("sellerViewerDialog");
-          if (dialog.open && sellerViewerRunId && (!recovery || recovery.run_id !== sellerViewerRunId)) return;
-        }
-        if (source === "buyer") {
-          // A slow sources response or earlier poll can arrive after the user
-          // opened a new run. Never close or replace that run's viewer.
-          if (buyerViewerStarting) return;
-          const dialog = document.getElementById("buyerViewerDialog");
-          if (dialog.open && buyerViewerRunId && (!recovery || recovery.run_id !== buyerViewerRunId)) return;
-        }
-        const labels = source === "buyer" ? ["Проверка", "Автовход", "Вход вручную", "Сохранение и проверка", "Готово"] : ["Проверка", "Автовход", "Человек", "Валидация", "Готово"];
-        const index = recoveryStepIndex(source, recovery && (recovery.run_status || recovery.status));
-        document.getElementById(source + "RecoverySteps").innerHTML = labels.map((label, step) => {
-          const className = index === -2 ? (step === 0 ? " is-active" : "") : source === "buyer" && index === 4 ? " is-done" : step < index ? " is-done" : step === index ? " is-active" : "";
-          return '<div class="recovery-step' + className + '">' + escapeHtml(label) + "</div>";
-        }).join("");
-        const launcher = document.getElementById(source + "LauncherLink");
-        const route = sourceRoutes[source] || {};
-        const ready = false;
-        launcher.hidden = !ready;
-        launcher.href = ready ? (recovery.launcher_download_path || recovery.launcher_url || route.launcher || "") : "";
-        if (source === "seller") {
-          const button = document.querySelector('[data-source-recover="seller"]');
-          button.textContent = recovery && recovery.running ? "Продолжить вход" : "Войти в Seller Portal";
-          const dialog = document.getElementById("sellerViewerDialog");
-          const frame = document.getElementById("sellerViewerFrame");
-          const viewerReady = Boolean(recovery && recovery.running && recovery.run_status === "awaiting_login" && recovery.viewer_available);
-          if (dialog.open) {
-            document.getElementById("sellerViewerStatus").textContent = viewerReady
-              ? "Войдите в Seller Portal. Когда увидите кабинет, нажмите «Я вошёл» — система проверит сессию."
-              : recovery && recovery.running ? "Проверяем вход и сохраняем сессию…"
-              : recovery && recovery.run_status === "not_needed" ? "Сессия Seller Portal уже активна. Повторный вход не требуется."
-              : recovery && recovery.run_status === "completed" ? "Вход подтверждён и сохранён."
-              : recovery && recovery.run_status === "error" ? (recovery.summary || "Не удалось подтвердить вход. Действующая сессия сохранена.")
-              : recovery && recovery.run_status === "stopped" ? "Вход отменён."
-              : "Готовим серверный браузер…";
-            document.getElementById("sellerViewerReconnect").hidden = !viewerReady;
-            document.getElementById("sellerViewerFinish").hidden = !viewerReady;
-            document.getElementById("sellerViewerCancel").hidden = !Boolean(recovery && recovery.running);
-            if (viewerReady && frame.hidden) {
-              const runId = encodeURIComponent(String(recovery.run_id || ""));
-              const websocketPath = (route.viewer + "websockify?run_id=" + runId).replace(/^\/+/, "");
-              frame.src = route.viewer + "vnc.html?run_id=" + runId + "&autoconnect=1&resize=scale&reconnect=1&path=" + encodeURIComponent(websocketPath);
-              frame.hidden = false;
-            } else if (!viewerReady) {
-              frame.hidden = true;
-              frame.removeAttribute("src");
-            }
-          }
-        }
-        if (source === "buyer") {
-          const button = document.querySelector('[data-source-recover="buyer"]');
-          button.textContent = recovery && recovery.running ? "Продолжить вход" : "Войти в Wildberries";
-          const dialog = document.getElementById("buyerViewerDialog");
-          const frame = document.getElementById("buyerViewerFrame");
-          const viewerReady = Boolean(recovery && recovery.running && recovery.status === "awaiting_human");
-          if (dialog.open) {
-            document.getElementById("buyerViewerStatus").textContent = viewerReady
-              ? (recovery.human_action || "Завершите вход на странице Wildberries.")
-              : recovery && recovery.running ? "Проверяем сохранение входа…" : "Вход завершён.";
-            document.getElementById("buyerViewerReconnect").hidden = !viewerReady;
-            document.getElementById("buyerViewerFinish").hidden = !viewerReady;
-            if (viewerReady && frame.hidden) {
-              const runId = encodeURIComponent(String(recovery.run_id || ""));
-              // noVNC prepends '/' when it builds the WebSocket URL.
-              const websocketPath = (route.viewer + "websockify?run_id=" + runId).replace(/^\/+/, "");
-              frame.src = route.viewer + "vnc.html?run_id=" + runId + "&autoconnect=1&resize=scale&reconnect=1&path=" + encodeURIComponent(websocketPath);
-              frame.hidden = false;
-            } else if (!viewerReady) {
-              frame.hidden = true;
-              frame.removeAttribute("src");
-            }
-            if (recovery && recovery.run_is_final) dialog.close();
-          }
-        }
-      }
-
-      const resultLabels = {success:"Данные получены",partial:"Есть пропуски",retained:"Предыдущие данные",failed:"Сбой сбора",waiting:"Ожидаем вход",unknown:"Нет сведений о сборе"};
       const botPreference = "wbc:bot-notifications:" + String(config.user_config_key || "local_operator");
       const toggleBots = document.getElementById("botAlertsEnabled");
       try { toggleBots.checked = localStorage.getItem(botPreference) !== "off"; } catch (_) {}
@@ -1667,501 +1395,212 @@
         try { localStorage.setItem(botPreference, toggleBots.checked ? "on" : "off"); }
         catch (_) { sourcesSessionsMessage.textContent = "Не удалось сохранить настройку браузера."; }
       });
-      function botTime(value) { return value ? formatSourceTime(value) : "—"; }
-      function botCoverage(task) {
-        return task.covered != null && task.expected != null ? " · " + task.covered + " из " + task.expected : "";
+      const loginPath = sourcesSessionsPath + "?scope=login";
+      const sourcePanel = document.getElementById("sourcesSessionsGroupPanel");
+      const viewers = {};
+      let revision = 0, refreshTimer, nextCheck = 0, watchUntil = 0;
+      function activeSources() {
+        return !sourcePanel.hidden && !document.hidden && !window.frameElement?.closest("[hidden]");
       }
-      function renderBot(source, auth, card, extra) {
-        const el = id => document.getElementById(source + id);
-        const running = Boolean(auth.running);
-        const access = card.access || "unknown";
-        const confirmed = access === "valid" && Boolean(sourceTimestamp(card.checked_at).parsed);
-        const required = Boolean(card.needs_login);
-        showAccess(source, confirmed && !running, required);
-        el("Result").hidden = !card.collection_failed;
-        el("Last").textContent = botTime(card.last_success);
-        el("Last").dateTime = card.last_success || "";
-        const reasons = {closure_retrying:"Ждём повторной попытки", closure_rate_limited:"Лимит WB",
-          rate_limited:"Лимит WB", closure_exhausted:"Попытки исчерпаны", timeout:"Нет ответа WB",
-          session_unavailable:"Проверка входа недоступна"};
-        const tasks = (card.tasks || []).map(task => [
-          [task.name, String(task.date || "").split("-").reverse().join(".")].filter(Boolean).join(" · "),
-          (reasons[task.reason] || resultLabels[task.result] || "Нет сведений") + botCoverage(task)
-          + (task.last_success ? " · " + botTime(task.last_success) : "")
-          + (task.next_retry_at ? " · повтор " + botTime(task.next_retry_at) : "")
-          + ((task.missing || []).length ? " · Пропуски по SKU " + task.missing.join(", ") : "")
-        ]);
-        renderHealthRows(source + "SourceHealth", [
-          ["Источник", source === "seller" ? "Кабинет продавца WB" : "Сайт покупателя WB"],
-          ["Вход", running ? "Вход выполняется" : required ? "Требуется вход" :
-            confirmed ? "Вход подтверждён" : "Нет подтверждения"],
-          ["Проверка входа", botTime(card.checked_at) + (card.retried ? " · с повтором" : "")],
-          ...(!confirmed && card.verified_at ? [["Последнее подтверждение", botTime(card.verified_at)]] : []),
-          ...(tasks.length ? [] : [["Сбор", resultLabels[card.result] || resultLabels.unknown]]),
-          ["Последний успешный сеанс", botTime(card.last_success)],
-          ...tasks, ...extra,
-          ...(card.awaiting_read ? [["После входа", "Ждём рабочие данные"]] : []),
-          ...(card.next_retry_at ? [["Следующий сбор", botTime(card.next_retry_at)]] : []),
-          ...(card.incident_since ? [["Проблема с", botTime(card.incident_since)]] : [])
-        ]);
-        renderRunControls(source, auth);
-        renderRecoverySteps(source, auth);
-        if (running) scheduleRecoveryPoll(source);
+      function showCards(bots) {
+        for (const key of ["seller", "buyer"]) {
+          const card = bots[key];
+          const action = document.getElementById(key + "Action");
+          if (card && !card.unavailable) action.hidden = !card.needs_login;
+          document.getElementById(key + "SourceBadge").hidden =
+            !card || card.access !== "valid" || !card.fresh || card.needs_login || Boolean(viewers[key]);
+        }
       }
-
-      function renderSourcesSessions(payload) {
-        sourcesSessionsState = payload || {};
-        const bots = payload.bots || {};
-        const seller = payload.seller_portal || {}, buyer = payload.wb_buyer || {};
-        const sellerAuth = seller.authorization || {}, buyerAuth = buyer.authorization || {};
-        const coverage = (seller.transit_cost || {}).coverage || {};
-        const cap = buyer.capability || {};
-        const transitErrors = {route_unavailable:"Маршрут недоступен", response_missing:"Нет ответа WB",
-          search_failed:"Поиск не завершён", invalid_payload:"Ответ WB не распознан",
-          collector_unavailable:"Сборщик недоступен", collector_outcome_unknown:"Результат сбора неизвестен"};
-        if (!sellerViewerStarting && !document.getElementById("sellerViewerDialog").open) {
-          renderBot("seller", sellerAuth, bots.seller || {}, [
-            ["Кабинет", sellerAuth.expected_supplier_label || "—"],
-            ["Транзит", coverage.overall_status === "healthy" ? "Работает" : coverage.overall_status === "checking" ?
-              "Идёт проверка" : transitErrors[coverage.last_error_status] || "Требует проверки"],
-            ["Маршрут", coverage.route_status === "available" ? "Работает" : "Нет подтверждения"],
-            ["Сборщик транзита", coverage.collector_status === "healthy" ? "Работает" : "Нет подтверждения"],
-            ["Охват транзита", coverage.eligible == null ? "—" : (coverage.confirmed ?? "—") + " из " + coverage.eligible + " · ожидает " + (coverage.pending ?? "—")],
-            ["Успех транзита", botTime(coverage.last_success_at)],
-            ["Источники", (seller.collectors || []).join(", ")]
-          ]);
-          document.getElementById("sellerSourceError").textContent = sellerAuth.health_persistence_warning || "";
-        }
-        if (!buyerViewerStarting && !document.getElementById("buyerViewerDialog").open) {
-          renderBot("buyer", buyerAuth, bots.buyer || {}, [
-            ["Контрольная цена", buyerPriceLabel(cap)],
-            ["Проверка цены", botTime(cap.price_measured_at || cap.checked_at)],
-            ["Личность владельца", cap.account_confirmed ? "Подтверждена" : "Нет подтверждения"]
-          ]);
-          document.getElementById("buyerSourceError").textContent = "";
-        }
-        const published = {confirmed:"Опубликовано", unconfirmed:"Публикация не подтверждена", pending:"Идёт цикл"};
-        const parts = [published[bots.publication] || "Публикация не проверена"];
-        const formatDay = value => String(value || "").split("-").reverse().join(".");
-        const pastGaps = (bots.publication_gap_days || []).filter(date => date !== bots.day || bots.publication !== "unconfirmed");
-        if (pastGaps.length) parts.push("Не подтверждена публикация за " + pastGaps.map(formatDay).join(", "));
-        const schedule = bots.schedule || {};
-        if (schedule.paused) parts.unshift("Плановый сбор на паузе");
-        else if (schedule.disabled) parts.unshift("Плановый сбор выключен");
-        else if (schedule.missed) parts.unshift("Пропущен плановый запуск");
-        else if (schedule.occupied) parts.unshift("Предыдущий цикл ещё работает");
-        const details = [];
-        const collected = bots.received?.required, visible = bots.coverage?.required;
-        const rule = collected || visible;
-        const counts = data => "цена " + data.wallet.covered + "/" + data.population + ", СПП " + data.discount.covered + "/" + data.population;
-        if (bots.day) parts.push("За " + formatDay(bots.day));
-        if ((bots.evidence_errors || []).length) parts.push("Дневной охват не удалось подтвердить");
-        if (!rule) parts.push("Нет сведений о полноте дня");
-        else if (rule.unresolved) {
-          parts.push("Полнота дня неизвестна · уточнить состав по " + rule.unresolved + " SKU");
-          details.push("Требуют сверки · " + rule.unresolved_ids.join(", ") + (rule.unresolved_ids.length < rule.unresolved ? " и другие" : ""));
-        } else if (!rule.population) parts.push("Обязательных SKU нет");
-        else if (collected?.complete && visible?.complete) parts.push("Цена и СПП · " + rule.population + "/" + rule.population + " обязательных SKU");
-        else {
-          parts.push("Собрано · " + (collected ? counts(collected) : "нет подтверждения"));
-          parts.push("В витрине · " + (visible ? counts(visible) : "нет подтверждения"));
-        }
-        for (const [label, day] of [["Собрано", bots.received], ["В витрине", bots.coverage]]) {
-          if (!day?.population) continue;
-          const required = day.required;
-          if (day.population !== required?.population) details.push(label + " по списку для замера · " + counts(day));
-          if (!required?.population) continue;
-          for (const key of ["wallet","discount"]) {
-            const ids = required[key].missing || [];
-            if (ids.length) details.push((key === "wallet" ? "Нет цены" : "Нет СПП") + " по SKU " + ids.join(", ") + (ids.length < required.population - required[key].covered ? " и другие" : ""));
-          }
-        }
-        document.getElementById("buyerCoverage").textContent = details.join(" · ");
-        document.getElementById("botDay").textContent = parts.join(" · ");
-        sourcesSessionsMessage.textContent = "";
+      function scheduleCards(delay, check, token) {
+        refreshTimer = setTimeout(() => {
+          if (activeSources() && token === revision) void loadSourcesSessions(check);
+        }, delay);
       }
-
-      async function loadSourcesSessions(options) {
-        if (!sourcesSessionsPath) return null;
-        const requestedBuyerRevision = ++buyerSourceRevision;
-        sourcesSessionsMessage.textContent = "";
-        sourcesSessionsMessage.className = "message";
+      async function loadSourcesSessions(check = true) {
+        if (!activeSources()) return;
+        const token = ++revision;
+        clearTimeout(refreshTimer);
+        // Only opening/returning can start verification. One delayed retry
+        // covers a busy profile or transient outage. Later polls are GET only.
+        if (check === true) {
+          // A prepared buyer reader has a 55 s limit. Let it release its lease first.
+          nextCheck = Date.now() + 60000;
+          watchUntil = Date.now() + 125000;
+        } else if (check === "retry") nextCheck = 0;
+        const headers = {Accept:"application/json", "Content-Type":"application/json", "X-Seller-Viewer-CSRF":"1"};
+        const requestedBot = new URLSearchParams(location.search).get("bot");
         try {
-          const payload = await fetchJson(sourcesSessionsPath, {headers: {Accept: "application/json"}});
-          // An older summary may finish after a manual price check. Its
-          // cached pre-check buyer price must not replace the newer result.
-          if (requestedBuyerRevision !== buyerSourceRevision) return payload;
-          renderSourcesSessions(payload);
-          return payload;
-        } catch (error) {
-          if (requestedBuyerRevision !== buyerSourceRevision) return null;
-          for (const source of ["seller", "buyer"]) {
-            document.getElementById(source + "SourceBadge").hidden = true;
-            const required = !document.getElementById(source + "Action").hidden;
-            renderHealthRows(source + "SourceHealth", [["Вход", required ? "Требуется вход" : "Нет подтверждения"]]);
-            document.getElementById(source + "SourceError").textContent = "Не удалось обновить сведения о входе.";
-          }
-          sourcesSessionsMessage.textContent = "Не удалось обновить сведения об источниках.";
-          sourcesSessionsMessage.className = "message error";
-          return null;
-        }
-      }
-
-      async function pollTransitRun(runId) {
-        if (!runId || !sourceRoutes.transit.status) return;
-        for (let attempt = 0; attempt < 180; attempt += 1) {
-          const payload = await fetchJson(sourceRoutes.transit.status + "?run_id=" + encodeURIComponent(runId), {headers: {Accept: "application/json"}});
-          const run = payload.run || payload.active_run || {};
-          if (!["queued", "running"].includes(String(run.status || ""))) return payload;
-          await new Promise((resolve) => window.setTimeout(resolve, 1000));
-        }
-        throw new Error("Проверка supply/cost не завершилась за bounded wait.");
-      }
-
-      async function performSourceCheck(source) {
-        const route = sourceRoutes[source] || {};
-        if (!route.check) return;
-        if (["seller","buyer","access"].includes(source)) {
-          return fetchJson(route.check, {headers: {Accept: "application/json"}});
-        } else if (source === "transit") {
-          const accepted = await fetchJson(route.check, {method: "POST", headers: {Accept: "application/json", "Content-Type": "application/json"}, body: "{}"});
-          await pollTransitRun(accepted.run_id);
-        } else {
-          await fetchJson(route.check, {method: "POST", headers: {Accept: "application/json", "Content-Type": "application/json"}, body: "{}"});
-        }
-      }
-
-      function checkSource(source) {
-        const key = source === "access" ? "buyer" : source === "transit" ? "seller" : source;
-        if (sourceCheckPromises.has(key)) return sourceCheckPromises.get(key);
-        const promise = (async () => {
-          const errorTarget = document.getElementById(key + "SourceError");
-          if (errorTarget) errorTarget.textContent = "Проверяем…";
-          try {
-            const result = await performSourceCheck(source);
-            if (source === "buyer" || source === "access") buyerSourceRevision += 1;
-            await loadSourcesSessions();
-            const reason = (result || {}).reason || ((result || {}).price || {}).reason;
-            if (result && result.health_persistence_warning) errorTarget.textContent = result.health_persistence_warning;
-            else if (reason === "cycle_managed") errorTarget.textContent = "Цены собирает плановый цикл. Вне цикла проверка цены недоступна.";
-            else if (["heavy_producer_running","buyer_session_automation_busy"].includes(reason)) errorTarget.textContent = "Профиль занят. Дождитесь завершения текущей операции.";
-          } catch (error) {
-            if (errorTarget) errorTarget.textContent = "Проверка не завершилась. Обновите статус.";
-          } finally {
-            sourceCheckPromises.delete(key);
-          }
-        })();
-        sourceCheckPromises.set(key, promise);
-        return promise;
-      }
-
-      function renderRunControls(source, auth) {
-        const el = id => document.getElementById(source + id);
-        const running = Boolean(auth.running);
-        const buyer = source === "buyer";
-        el("RecoverySteps").hidden = !running;
-        el("Stop").hidden = !running || !auth.run_id;
-        el("Stop").onclick = async () => {
-          const active = await currentRun(source, auth.run_id);
-          if (!active) return;
-          if (buyer) { buyerViewerRunId = active.run_id; return cancelBuyerRecovery(); }
-          sellerViewerRunId = active.run_id;
-          return cancelSellerRecovery();
-        };
-        el("Details").querySelectorAll("[data-source-check]").forEach(button => { button.disabled = running; });
-      }
-
-      function renderRun(source, recovery) {
-        renderRunControls(source, recovery);
-        if (!sourcesSessionsState) sourcesSessionsState = {};
-        const name = source === "buyer" ? "wb_buyer" : "seller_portal";
-        const old = sourcesSessionsState[name] || {};
-        sourcesSessionsState[name] = {...old, authorization: recovery};
-        const status = recovery.run_status || recovery.status;
-        const confirmed = !recovery.running && (source === "buyer"
-          ? status === "completed" && recovery.login_confirmed
-          : ["not_needed", "completed"].includes(status) && recovery.organization_confirmed);
-        const card = sourcesSessionsState.bots?.[source];
-        showAccess(source, confirmed, !confirmed && Boolean(card?.needs_login));
-        if (source === "buyer" && recovery.running) {
-          renderHealthRows("buyerSourceHealth", [["Вход", "Вход выполняется"]]);
-        }
-        document.getElementById(source + "SourceError").textContent = recovery.running ? "" :
-          (recovery.status === "error" || recovery.run_status === "error" ? "Вход не завершён. Проверьте статус." : "");
-      }
-      function renderBuyerRunCard(recovery) { renderRun("buyer", recovery); }
-      function renderSellerRunCard(recovery) { renderRun("seller", recovery); }
-
-      async function currentRun(source, runId) {
-        try {
-          const state = await fetchJson(sourceRoutes[source].status + "?probe=0&run_id=" + encodeURIComponent(runId), {headers:{Accept:"application/json"}});
-          if (state.running && state.run_id === runId && (source === "seller" ? state.viewer_owned === true : state.viewer_available === true)) return state;
+          if (["seller", "buyer"].includes(requestedBot) && sessionStorage.getItem("wbc:open-wb-login") === requestedBot)
+            headers["X-WB-Opening"] = requestedBot;
         } catch (_) {}
-        showSourceDetails(source);
-        document.getElementById(source+"SourceError").textContent = "Запуск изменился или открыт другим оператором. Обновите статус.";
-        return null;
-      }
-
-      async function startSellerRecovery() {
-        const route = sourceRoutes.seller;
-        const dialog = document.getElementById("sellerViewerDialog");
-        sellerViewerStarting = true;
-        sellerViewerRunId = "";
-        sellerViewerRequestId = crypto.randomUUID().replace(/-/g, "");
-        sellerViewerCancelRequested = false;
-        if (!dialog.open) dialog.showModal();
-        document.getElementById("sellerViewerCancel").hidden = false;
-        document.getElementById("sellerViewerFinish").hidden = true;
-        document.getElementById("sellerViewerReconnect").hidden = true;
-        document.getElementById("sellerViewerStatus").textContent = "Открываем серверный браузер Seller Portal…";
         try {
-          const request = fetchJson(route.start, {
-            method: "POST",
-            headers: {Accept: "application/json", "Content-Type": "application/json", "X-Seller-Viewer-CSRF": "1"},
-            body: JSON.stringify({replace: false, request_id: sellerViewerRequestId})
+          const payload = await fetchJson(loginPath, {
+            method: check ? "POST" : "GET", headers, cache:"no-store", signal:AbortSignal.timeout(8000)
           });
-          sellerViewerStartPromise = request.then((result) => {
-            sellerViewerRunId = String(result.run_id || "");
-            return result;
-          });
-          const payload = await sellerViewerStartPromise;
-          sellerViewerStarting = false;
-          if (sellerViewerCancelRequested) return;
-          renderSellerRunCard(payload);
-          renderRecoverySteps("seller", payload);
-          if (payload.running) scheduleRecoveryPoll("seller", true, true);
-        } catch (error) {
-          if (sellerViewerCancelRequested) return;
-          sellerViewerStarting = false;
-          document.getElementById("sellerViewerStatus").textContent = "Проверяем, открылось ли окно входа…";
-          try {
-            const readback = await fetchJson(route.status + "?probe=0", {headers: {Accept: "application/json"}});
-            if (sellerViewerCancelRequested) return;
-            if (readback.running && readback.viewer_owned && readback.request_id === sellerViewerRequestId) {
-              sellerViewerRunId = String(readback.run_id || "");
-              renderSellerRunCard(readback);
-              renderRecoverySteps("seller", readback);
-              scheduleRecoveryPoll("seller", true, true);
-            } else {
-              document.getElementById("sellerViewerStatus").textContent = readback.running
-                ? "Вход открыт другим оператором. Попробуйте позже."
-                : (error.message || "Не удалось открыть вход.");
+          if (token !== revision || !activeSources()) return;
+          showCards(payload.bots);
+          const target = new URLSearchParams(location.search).get("bot");
+          if (["seller", "buyer"].includes(target)) {
+            const button = document.getElementById(target + "Action");
+            try { sessionStorage.removeItem("wbc:open-wb-login"); } catch (_) {}
+            if (!button.hidden && payload.bots[target]?.needs_login) {
+              button.focus();
+              if (headers["X-WB-Opening"] === target) void startRecovery(target);
             }
-          } catch (_readbackError) {
-            document.getElementById("sellerViewerStatus").textContent = "Не удалось проверить вход. Обновите страницу и повторите попытку.";
+            const url = new URL(location.href);
+            url.searchParams.delete("bot");
+            history.replaceState(null, "", url);
           }
-        } finally {
-          sellerViewerStarting = false;
-          sellerViewerStartPromise = null;
+          const pending = Object.entries(payload.bots).filter(([key, card]) =>
+            !viewers[key] && (!card.fresh || (!card.needs_login && card.access === "unknown")));
+          if (!pending.length) nextCheck = 0;
+          if (pending.length && nextCheck && Date.now() >= nextCheck && Date.now() < watchUntil)
+            scheduleCards(100, "retry", token);
+          else if (pending.some(([,card]) => !card.fresh) && Date.now() < watchUntil)
+            scheduleCards(1500, false, token);
+          else scheduleCards(30000, false, token);
+        } catch (_) {
+          if (token !== revision) return;
+          showCards({});
+          scheduleCards(10000, false, token);
         }
       }
-
-      async function cancelSellerRecovery() {
-        sellerViewerCancelRequested = true;
-        const cancelPayload = sellerViewerRunId ? {run_id: sellerViewerRunId} : {request_id: sellerViewerRequestId};
+      function viewerElement(key, name) { return document.getElementById(key + "Viewer" + name); }
+      function viewerPost(key, action, data) {
+        const csrf = key === "seller" ? "X-Seller-Viewer-CSRF" : "X-WB-Buyer-Viewer-CSRF";
+        return fetchJson(sourceRoutes[key][action], {
+          method:"POST", headers:{Accept:"application/json", "Content-Type":"application/json", [csrf]:"1"},
+          body:JSON.stringify(data), signal:AbortSignal.timeout(75000)
+        });
+      }
+      function viewerRead(key, id) {
+        return fetchJson(sourceRoutes[key].status + "?probe=0" + (id ? "&run_id=" + encodeURIComponent(id) : ""),
+          {cache:"no-store", signal:AbortSignal.timeout(8000)});
+      }
+      function ownsViewer(key, state) {
+        return state.running && state.run_id && (key === "seller" ? state.viewer_owned : state.viewer_available);
+      }
+      function hideFrame(key) {
+        const frame = viewerElement(key, "Frame");
+        frame.hidden = true;
+        frame.removeAttribute("src");
+      }
+      function finishWindow(key, run, message) {
+        if (viewers[key] !== run) return;
+        clearTimeout(run.timer);
+        hideFrame(key);
+        delete viewers[key];
+        viewerElement(key, "Dialog").close();
+        document.getElementById(key + "Action").disabled = false;
+        sourcesSessionsMessage.textContent = message || "";
+        parent.postMessage({type:"wbc_login_finished"}, location.origin);
+        void loadSourcesSessions(false);
+      }
+      async function pollViewer(key, run) {
+        if (viewers[key] !== run || run.cancelling) return;
+        const status = viewerElement(key, "Status");
         try {
-          const payload = await fetchJson(sourceRoutes.seller.stop, {
-            method: "POST",
-            headers: {Accept: "application/json", "Content-Type": "application/json", "X-Seller-Viewer-CSRF": "1"},
-            body: JSON.stringify(cancelPayload)
-          });
-          if (payload.run_failure_code === "cancel_pending_start") {
-            document.getElementById("sellerViewerStatus").textContent = "Отмена входа запрошена.";
-            document.getElementById("sellerViewerDialog").close();
+          const state = await viewerRead(key, run.id);
+          if (viewers[key] !== run || run.cancelling) return;
+          if (state.reason === "buyer_recovery_status_failed") throw new Error();
+          const phase = state.run_status || state.status;
+          if (!state.running || state.run_is_final) {
+            const done = ["completed","not_needed"].includes(phase);
+            finishWindow(key, run, done || phase === "stopped" ? "" :
+              phase === "timeout" ? "Время входа истекло." : "Не удалось подтвердить вход. Попробуйте позже.");
             return;
           }
-          renderSellerRunCard(payload);
-          renderRecoverySteps("seller", payload);
-          void loadSourcesSessions({refreshStale: false});
-        } catch (_error) {
-          document.getElementById("sellerViewerStatus").textContent = "Не удалось отменить вход. Проверьте статус и попробуйте снова.";
-        }
-      }
-
-      async function finishSellerRecovery() {
-        const runId = sellerViewerRunId;
-        if (!runId) return;
-        const button = document.getElementById("sellerViewerFinish");
-        button.disabled = true;
-        document.getElementById("sellerViewerStatus").textContent = "Проверяем вход и кабинет Seller Portal…";
-        try {
-          const payload = await fetchJson(sourceRoutes.seller.finish, {
-            method: "POST",
-            headers: {Accept: "application/json", "Content-Type": "application/json", "X-Seller-Viewer-CSRF": "1"},
-            body: JSON.stringify({run_id: runId})
-          });
-          renderRecoverySteps("seller", {...payload, viewer_available: true});
-          scheduleRecoveryPoll("seller", true, true);
-        } catch (_error) {
-          document.getElementById("sellerViewerStatus").textContent = "Вход пока не подтверждён. Проверьте страницу и нажмите «Я вошёл» ещё раз.";
-        } finally {
-          button.disabled = false;
-        }
-      }
-
-      async function startRecovery(source) {
-        if (sourceCheckPromises.has(source) || (source === "seller" ? sellerViewerStarting : buyerViewerStarting)) return;
-        const info = ((sourcesSessionsState || {})[source === "seller" ? "seller_portal" : "wb_buyer"] || {}).authorization || {};
-        if (info.running) {
-          if (!info.run_id) return;
-          const active = await currentRun(source, info.run_id);
-          if (!active) return;
-          if (source === "seller") sellerViewerRunId = active.run_id;
-          else buyerViewerRunId = active.run_id;
-          const dialog = document.getElementById(source + "ViewerDialog");
-          if (!dialog.open) dialog.showModal();
-          renderRecoverySteps(source, active);
-          scheduleRecoveryPoll(source, true, true);
-          return;
-        }
-        buyerSourceRevision += 1;
-        if (source === "seller") return startSellerRecovery();
-        const route = sourceRoutes[source] || {};
-        if (!route.start) return;
-        const errorTarget = document.getElementById(source + "SourceError");
-        if (source === "buyer") {
-          const dialog = document.getElementById("buyerViewerDialog");
-          buyerViewerStarting = true;
-          buyerViewerRunId = "";
-          buyerViewerCancelRequested = false;
-          if (!dialog.open) dialog.showModal();
-          document.getElementById("buyerViewerStatus").textContent = "Открываем браузер…";
-        }
-        try {
-          const headers = {Accept: "application/json", "Content-Type": "application/json"};
-          if (source === "buyer") headers["X-WB-Buyer-Viewer-CSRF"] = "1";
-          const request = fetchJson(route.start, {method: "POST", headers, body: JSON.stringify({replace: false})});
-          if (source === "buyer") {
-            buyerViewerStartPromise = request.then((result) => {
-              buyerViewerRunId = String(result.run_id || "");
-              return result;
-            });
-          }
-          const payload = await (source === "buyer" ? buyerViewerStartPromise : request);
-          if (source === "buyer") {
-            buyerViewerStarting = false;
-            if (buyerViewerCancelRequested) return;
-            renderBuyerRunCard(payload);
-          }
-          renderRecoverySteps(source, payload);
-          scheduleRecoveryPoll(source, true, true);
-        } catch (error) {
-          if (source !== "buyer") {
-            errorTarget.textContent = error.message || String(error);
+          if (state.run_id !== run.id || !ownsViewer(key, state)) {
+            finishWindow(key, run, "Вход открыт в другом окне.");
             return;
           }
-          if (buyerViewerCancelRequested) return;
-          const message = "Сайт не успел открыть окно. Проверяем, запущен ли вход…";
-          errorTarget.textContent = message;
-          document.getElementById("buyerViewerStatus").textContent = message;
-          try {
-            const readback = await fetchJson(route.status + "?probe=false", {headers: {Accept: "application/json"}});
-            if (buyerViewerCancelRequested) return;
-            buyerViewerStarting = false;
-            if (readback.running && readback.viewer_available) {
-              buyerViewerRunId = String(readback.run_id || "");
-              renderBuyerRunCard(readback);
-              renderRecoverySteps("buyer", readback);
-              scheduleRecoveryPoll("buyer", true, true);
-            } else {
-              document.getElementById("buyerViewerStatus").textContent = readback.running
-                ? "Вход уже открыт другим оператором. Обновите страницу позже."
-                : "Не удалось открыть вход. Повторите попытку.";
-            }
-          } catch (_readbackError) {
-            document.getElementById("buyerViewerStatus").textContent = "Не удалось проверить вход. Обновите страницу и попробуйте снова.";
-          }
-        } finally {
-          if (source === "buyer") {
-            buyerViewerStarting = false;
-            buyerViewerStartPromise = null;
-          }
+          const ready = state.viewer_available && ["awaiting_login","awaiting_human"].includes(phase);
+          status.textContent = ready ? "Выполните действия на странице WB." : "Проверяем вход…";
+          const frame = viewerElement(key, "Frame");
+          if (ready && frame.hidden) {
+            const viewer = sourceRoutes[key].viewer, id = encodeURIComponent(run.id);
+            const path = (viewer + "websockify?run_id=" + id).replace(/^\/+/, "");
+            frame.src = viewer + "vnc.html?run_id=" + id + "&autoconnect=1&resize=scale&reconnect=1&path=" + encodeURIComponent(path);
+            frame.hidden = false;
+          } else if (!ready && !frame.hidden) hideFrame(key);
+        } catch (_) {
+          if (viewers[key] !== run || run.cancelling) return;
+          status.textContent = "Связь прервалась. Проверяем вход…";
         }
+        if (Date.now() > run.deadline) return finishWindow(key, run, "Время входа истекло.");
+        run.timer = setTimeout(() => pollViewer(key, run), 1500);
       }
-
-      async function cancelBuyerRecovery() {
-        buyerViewerCancelRequested = true;
-        const startWasPending = Boolean(buyerViewerStartPromise);
-        if (startWasPending) {
-          try { await buyerViewerStartPromise; } catch (_error) { /* Read back the owned run with stop. */ }
-        }
-        const auth = ((sourcesSessionsState || {}).wb_buyer || {}).authorization || {};
+      async function startRecovery(key) {
+        if (viewers[key]) return;
+        const run = {id:"", request:crypto.randomUUID().replace(/-/g,""), deadline:Date.now() + 31*60000};
+        viewers[key] = run;
+        const dialog = viewerElement(key, "Dialog");
+        sourcesSessionsMessage.textContent = "";
+        document.getElementById(key + "Action").disabled = true;
+        viewerElement(key, "Status").textContent = "Открываем WB…";
+        dialog.showModal();
         try {
-          const payload = await fetchJson(sourceRoutes.buyer.stop, {
-            method: "POST",
-            headers: {Accept: "application/json", "Content-Type": "application/json", "X-WB-Buyer-Viewer-CSRF": "1"},
-            body: JSON.stringify({run_id: buyerViewerRunId || (startWasPending ? "" : auth.run_id || "")})
-          });
-          renderBuyerRunCard(payload);
-          renderRecoverySteps("buyer", payload);
-          void loadSourcesSessions({refreshStale: false});
-        } catch (error) {
-          document.getElementById("buyerViewerStatus").textContent = "Не удалось отменить вход. Проверьте статус и попробуйте снова.";
-        }
-      }
-
-      async function finishBuyerRecovery() {
-        const runId = buyerViewerRunId;
-        if (!runId) return;
-        const button = document.getElementById("buyerViewerFinish");
-        button.disabled = true;
-        document.getElementById("buyerViewerStatus").textContent = "Сохраняем вход и проверяем его после перезапуска браузера…";
-        try {
-          const payload = await fetchJson(sourceRoutes.buyer.finish, {
-            method: "POST",
-            headers: {Accept: "application/json", "Content-Type": "application/json", "X-WB-Buyer-Viewer-CSRF": "1"},
-            body: JSON.stringify({run_id: runId})
-          });
-          renderBuyerRunCard(payload);
-          renderRecoverySteps("buyer", payload);
-          scheduleRecoveryPoll("buyer", true, true);
-        } catch (_error) {
-          document.getElementById("buyerViewerStatus").textContent = "Не удалось начать проверку. Вход остаётся открытым — попробуйте ещё раз.";
-        } finally {
-          button.disabled = false;
-        }
-      }
-
-      function scheduleRecoveryPoll(source, immediate, restart) {
-        if (recoveryPollTimers.has(source) && !restart) return;
-        if (restart && recoveryPollTimers.has(source)) window.clearTimeout(recoveryPollTimers.get(source));
-        const generation = (recoveryPollGenerations.get(source) || 0) + 1;
-        recoveryPollGenerations.set(source, generation);
-        const poll = async () => {
-          try {
-            const statusUrl = sourceRoutes[source].status + "?probe=0" + (source === "seller" && sellerViewerRunId ? "&run_id=" + encodeURIComponent(sellerViewerRunId) : "");
-            const payload = await fetchJson(statusUrl, {headers: {Accept: "application/json"}});
-            if (recoveryPollGenerations.get(source) !== generation) return;
-            if (source === "buyer" && !buyerViewerStarting && (!buyerViewerRunId || payload.run_id === buyerViewerRunId)) renderBuyerRunCard(payload);
-            if (source === "seller" && !sellerViewerStarting && (!sellerViewerRunId || payload.run_id === sellerViewerRunId)) renderSellerRunCard(payload);
-            renderRecoverySteps(source, payload);
-            if (payload.running) {
-              recoveryPollTimers.set(source, window.setTimeout(poll, 2000));
-            } else {
-              recoveryPollTimers.delete(source);
-              // The summary endpoint also computes expensive transit coverage.
-              // Release the poll slot before waiting for that slow request.
-              await loadSourcesSessions({refreshStale: false});
-            }
-          } catch (error) {
-            if (recoveryPollGenerations.get(source) !== generation) return;
-            if (source === "seller") {
-              document.getElementById("sellerViewerStatus").textContent = "Связь с окном прервалась. Проверяем состояние входа…";
-              recoveryPollTimers.set(source, window.setTimeout(poll, 3000));
-              return;
-            }
-            if (source === "buyer") {
-              document.getElementById("buyerViewerStatus").textContent = "Связь с окном прервалась. Проверяем состояние входа…";
-              recoveryPollTimers.set(source, window.setTimeout(poll, 3000));
-              return;
-            }
-            recoveryPollTimers.delete(source);
-            document.getElementById(source + "SourceError").textContent = error.message || String(error);
+          const payload = key === "seller" ? {replace:false, request_id:run.request} : {replace:false};
+          run.start = viewerPost(key, "start", payload);
+          const state = await run.start;
+          if (viewers[key] !== run || run.cancelling) return;
+          run.id = state.run_id;
+          if (!state.running || !run.id) {
+            return finishWindow(key, run, ["not_needed","completed"].includes(state.run_status || state.status) ?
+              "" : "Сейчас вход недоступен. Попробуйте позже.");
           }
+        } catch (_) {
+          // A lost response is read back. Never repeat a start on timeout.
+          if (run.cancelling) return;
+          try {
+            const state = await viewerRead(key, "");
+            if (viewers[key] !== run || run.cancelling) return;
+            if (ownsViewer(key, state) && (key !== "seller" || state.request_id === run.request)) run.id = state.run_id;
+          } catch (_) {}
+          if (!run.id) return finishWindow(key, run, "Не удалось открыть WB. Попробуйте позже.");
+        }
+        void pollViewer(key, run);
+      }
+      async function cancelRecovery(key) {
+        const run = viewers[key];
+        if (!run || run.cancelling) return;
+        run.cancelling = true;
+        clearTimeout(run.timer);
+        hideFrame(key);
+        viewerElement(key, "Status").textContent = "Закрываем вход…";
+        try {
+          if (key === "buyer" && !run.id) {
+            try { run.id = (await run.start).run_id; } catch (_) {
+              const state = await viewerRead(key, "");
+              if (ownsViewer(key, state)) run.id = state.run_id;
+            }
+          }
+          if (run.id || key === "seller") {
+            await viewerPost(key, "stop", run.id ? {run_id:run.id} : {request_id:run.request});
+          }
+          finishWindow(key, run, "");
+        } catch (_) {
+          finishWindow(key, run, "Не удалось подтвердить остановку. Откройте вход повторно.");
+        }
+      }
+      for (const key of ["seller", "buyer"]) {
+        document.getElementById(key + "Action").onclick = () => startRecovery(key);
+        viewerElement(key, "Cancel").onclick = () => cancelRecovery(key);
+        viewerElement(key, "Dialog").oncancel = event => { event.preventDefault(); void cancelRecovery(key); };
+        viewerElement(key, "Dialog").onclose = () => {
+          if (viewers[key]) void cancelRecovery(key);
         };
-        recoveryPollTimers.set(source, window.setTimeout(poll, immediate ? 0 : 2000));
       }
-
+      window.addEventListener("message", event => {
+        if (event.source === parent && event.origin === location.origin && event.data?.type === "wbc_refresh_login")
+          void loadSourcesSessions();
+      });
+      function onSourcesReturn(event) {
+        if (event.type === "pageshow" && !event.persisted) return;
+        if (activeSources() && !Object.keys(viewers).length) void loadSourcesSessions();
+      }
+      for (const event of ["focus","online","pageshow"]) window.addEventListener(event, onSourcesReturn);
+      document.addEventListener("visibilitychange", onSourcesReturn);
       function showCatalogCycleMode(mode) {
         const pending = mode === "shadow" || mode === "legacy";
         const text = pending ? 'Настройки сохранены. Фильтр «В таблице» начнёт применяться на витрине после включения unified.'
@@ -4799,10 +4238,6 @@
         loadVitrinaSchedules();
         loadCleanerDaily();
       });
-      document.querySelectorAll("[data-status-reload]").forEach(button => button.addEventListener("click", () => loadSourcesSessions()));
-      window.addEventListener("focus", () => {
-        if (!document.getElementById("sourcesSessionsGroupPanel").hidden && !document.querySelector(".buyer-viewer-dialog[open]")) void loadSourcesSessions();
-      });
       reloadWarehousesButton.addEventListener("click", loadWarehouses);
       createWarehouseButton.addEventListener("click", createWarehouse);
       editWarehouseDraftButton.addEventListener("click", () => {
@@ -4810,36 +4245,6 @@
         warehousePreview = null; createWarehouseButton.textContent = "Проверить создание";
         warehousesActivationMessage.textContent = "Черновик можно изменить. Склад ещё не создан.";
         warehousesActivationMessage.className = "message"; lockWarehouseForms(warehouseOperator.isPending());
-      });
-      Array.from(document.querySelectorAll("[data-source-check]")).forEach((button) => {
-        button.addEventListener("click", () => checkSource(button.dataset.sourceCheck || ""));
-      });
-      Array.from(document.querySelectorAll("[data-source-recover]")).forEach((button) => {
-        button.addEventListener("click", () => startRecovery(button.dataset.sourceRecover || ""));
-      });
-      document.getElementById("buyerViewerClose").addEventListener("click", () => document.getElementById("buyerViewerDialog").close());
-      document.getElementById("buyerViewerCancel").addEventListener("click", cancelBuyerRecovery);
-      document.getElementById("buyerViewerFinish").addEventListener("click", finishBuyerRecovery);
-      document.getElementById("buyerViewerReconnect").addEventListener("click", () => {
-        const frame = document.getElementById("buyerViewerFrame");
-        if (frame.src) frame.src = frame.src;
-      });
-      document.getElementById("buyerViewerDialog").addEventListener("close", () => {
-        const frame = document.getElementById("buyerViewerFrame");
-        frame.hidden = true;
-        frame.removeAttribute("src");
-      });
-      document.getElementById("sellerViewerClose").addEventListener("click", () => document.getElementById("sellerViewerDialog").close());
-      document.getElementById("sellerViewerCancel").addEventListener("click", cancelSellerRecovery);
-      document.getElementById("sellerViewerFinish").addEventListener("click", finishSellerRecovery);
-      document.getElementById("sellerViewerReconnect").addEventListener("click", () => {
-        const frame = document.getElementById("sellerViewerFrame");
-        if (frame.src) frame.src = frame.src;
-      });
-      document.getElementById("sellerViewerDialog").addEventListener("close", () => {
-        const frame = document.getElementById("sellerViewerFrame");
-        frame.hidden = true;
-        frame.removeAttribute("src");
       });
       autoUpdatesMasterButton.addEventListener("click", updateAutoUpdatesMaster);
       document.addEventListener("click", () => closeAccessPickers());

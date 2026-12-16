@@ -20,12 +20,15 @@
     try { const saved = JSON.parse(localStorage.getItem(readKey) || "[]"); if (Array.isArray(saved)) seen = saved; } catch (_) {}
     function marker(item) { return JSON.stringify([String(item.id || ""), String(item.reason_revision || "")]); }
     function markSeen() {
-      seen = Array.from(new Set(seen.concat(items.map(marker)))).slice(-1000);
+      seen = Array.from(new Set(seen.concat(items.filter(item => item.type !== "wb_bot").map(marker)))).slice(-1000);
       try { localStorage.setItem(readKey, JSON.stringify(seen)); } catch (_) {}
-      dot.hidden = true;
+    }
+    function showDot() {
+      dot.hidden = !panel.hidden || !(feeds.bots.length || items.some(item => !seen.includes(marker(item))));
     }
     function close(restoreFocus) {
       panel.hidden = true; bell.setAttribute("aria-expanded", "false");
+      showDot();
       if (restoreFocus) bell.focus();
     }
     function number(value) { return value === null || value === undefined ? "—" : Number(value).toLocaleString("ru-RU"); }
@@ -52,12 +55,13 @@
           detail.textContent = item.detail;
           const action = document.createElement("button");
           action.type = "button";
-          action.textContent = kind === "ads" ? "Показать товары" : "Открыть";
+          action.textContent = kind === "ads" ? "Показать товары" : "Войти";
           action.onclick = () => {
             if (kind === "ads") { openProducts(item); return; }
             const url = new URL(WEB_VITRINA_CONFIG.settings_path, location.origin);
             url.hash = "sources-sessions";
             url.searchParams.set("bot", item.bot);
+            try { sessionStorage.setItem("wbc:open-wb-login", item.bot); } catch (_) {}
             location.assign(url.toString());
           };
           article.appendChild(action);
@@ -69,8 +73,8 @@
         }
         list.appendChild(article);
       });
-      dot.hidden = !items.some(function(item) { return !seen.includes(marker(item)); });
       if (!panel.hidden) markSeen();
+      showDot();
     }
     function products(item, section) {
       section.replaceChildren();
@@ -123,20 +127,134 @@
     }
     let pending = false;
     async function get(url) {
-      const response = await fetch(url, {headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
-      if (!response.ok) throw new Error("unavailable");
+      const response = await fetch(url, {signal:AbortSignal.timeout(9000), headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
+      if (!response.ok) throw Object.assign(new Error("unavailable"), {status:response.status});
       return response.json();
     }
+    function reconcile() {
+      const unique = new Map();
+      for (const row of Object.values(feeds).flat()) if (row && row.id) unique.set(String(row.id), row);
+      items = Array.from(unique.values());
+      available = true;
+    }
+    // WB requires an explicit recovery. Acknowledgement is only an unread
+    // marker for FBO and advertising. Keep the last decision for each bot
+    // across reloads and partial responses, scoped to this operator.
+    const botNames = ["seller", "buyer"];
+    const botState = {};
+    const cacheKey = key => "wbc:login:v1:" + principal + ":" + key;
+    let botsEnabled = null, botRequest = null, prefsRequest = null, refreshPrefs = false;
+    function mergeDecision(key, next) {
+      if (!next || !Number.isSafeInteger(next.at) || next.at < 0 ||
+          !["required","confirmed"].includes(next.status) ||
+          !/^(?:[0-9]{20})?$/.test(next.order || "")) return;
+      if (next.status === "required" && (next.item?.type !== "wb_bot" ||
+          next.item.bot !== key || !next.item.id)) return;
+      if (next.status === "confirmed" && (!next.at || next.item)) return;
+      const old = botState[key];
+      if (old) {
+        if (next.at < old.at) return;
+        if (next.at === old.at) {
+          if (next.order && old.order && next.order !== old.order) {
+            if (next.order < old.order) return;
+          } else if (next.status !== "required" || old.status === "required") return;
+        }
+      }
+      botState[key] = next;
+    }
+    function restoreBots() {
+      for (const key of botNames) {
+        try { mergeDecision(key, JSON.parse(localStorage.getItem(cacheKey(key)))); } catch (_) {}
+      }
+    }
+    function renderBots() {
+      const rows = botsEnabled ? botNames.map(k => botState[k]?.item).filter(Boolean) : [];
+      if (available && JSON.stringify(feeds.bots) === JSON.stringify(rows)) return;
+      feeds.bots = rows;
+      reconcile();
+      render();
+      if (!items.length) feedback.textContent = "Нет уведомлений, требующих действия.";
+      else if (feedback.textContent === "Нет уведомлений, требующих действия.") feedback.textContent = "";
+    }
+    function acceptBots(data) {
+      if (!Array.isArray(data?.notifications) ||
+          (data.unavailable !== undefined && !Array.isArray(data.unavailable))) throw new Error();
+      restoreBots();
+      for (const key of botNames) {
+        if (data.unavailable?.includes(key)) continue;
+        const item = data.notifications.find(row => row?.type === "wb_bot" && row.bot === key && row.id);
+        const proof = data.decisions?.[key];
+        const old = botState[key];
+        // A legacy feed can raise a signal but cannot prove its resolution.
+        if (item && (!proof || proof.status === "required")) {
+          mergeDecision(key, {...(proof || {status:"required", at:0}), item});
+        } else if (!item && proof?.status === "confirmed") mergeDecision(key, proof);
+        if (botState[key] !== old) {
+          try { localStorage.setItem(cacheKey(key), JSON.stringify(botState[key])); } catch (_) {}
+        }
+      }
+      renderBots();
+    }
+    function setBotChannel(enabled) {
+      botsEnabled = enabled;
+      try { sessionStorage.setItem(cacheKey("enabled"), enabled ? "on" : "off"); } catch (_) {}
+      if (enabled) restoreBots();
+      renderBots();
+    }
+    function denied(error) { return [401, 403, 412].includes(error.status); }
+    async function pollBots() {
+      if (!botEndpoint || document.hidden || botRequest) return;
+      if (botsEnabled === null) { void loadBotPreference(); return; }
+      if (!botsEnabled) return;
+      botRequest = get(botEndpoint);
+      try {
+        const data = await botRequest;
+        if (botsEnabled) acceptBots(data);
+      } catch (error) {
+        if (denied(error)) setBotChannel(false);
+        else if (botsEnabled) feedback.textContent = "Не удалось обновить уведомления WB.";
+      } finally { botRequest = null; }
+    }
+    async function loadBotPreference() {
+      if (!botEndpoint || document.hidden) return;
+      if (prefsRequest) { refreshPrefs = true; return; }
+      const path = WEB_VITRINA_CONFIG.wb_bot_preferences_path || WEB_VITRINA_CONFIG.notification_prefs_path;
+      try {
+        let legacy = true;
+        try { legacy = localStorage.getItem(botKey) !== "off"; } catch (_) {}
+        prefsRequest = path ? get(path) : Promise.resolve({channels:{bots:true}, values:{}});
+        const prefs = await prefsRequest;
+        if (refreshPrefs) return;
+        if (prefs?.channels?.bots === false || prefs?.values?.bots === false) return setBotChannel(false);
+        if (prefs?.channels?.bots !== true || !prefs.values || typeof prefs.values !== "object" ||
+            Array.isArray(prefs.values) || ("bots" in prefs.values && prefs.values.bots !== true)) throw new Error();
+        setBotChannel(prefs.values.bots ?? legacy);
+        void pollBots();
+      } catch (error) {
+        if (denied(error)) return setBotChannel(false);
+        // Reuse only this tab's last verified permission for this principal,
+        // and only if the shell still exposes the authorized WB endpoint.
+        if (botsEnabled === null) {
+          try {
+            if (sessionStorage.getItem(cacheKey("enabled")) === "on" && localStorage.getItem(botKey) !== "off")
+              setBotChannel(true);
+          } catch (_) {}
+        }
+        feedback.textContent = "Не удалось прочитать настройки уведомлений WB.";
+        if (botsEnabled) void pollBots();
+      } finally {
+        prefsRequest = null;
+        if (refreshPrefs) { refreshPrefs = false; void loadBotPreference(); }
+      }
+    }
     async function load() {
+      void loadBotPreference();
       if (loading) { pending = true; return; }
       loading = true;
       feedback.textContent = "Читаем уведомления…";
       try {
         const prefs = WEB_VITRINA_CONFIG.notification_prefs_path ? await get(WEB_VITRINA_CONFIG.notification_prefs_path) : {values:{}};
-        let legacyBots = true;
-        try { legacyBots = localStorage.getItem(botKey) !== "off"; } catch (_) {}
-        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint,
-                      bots: (prefs.values.bots ?? legacyBots) && botEndpoint};
+        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint};
         feeds.ads = tabs.includes("ads") && prefs.values.ads !== false ? prefs.ads || [] : [];
         const section = document.getElementById("notification-products");
         if (section) {
@@ -155,10 +273,7 @@
             feeds[key] = payload.notifications;
           } catch (_) { failed = true; } // Keep known unresolved work from this feed on transient failure.
         }));
-        const unique = new Map();
-        for (const row of Object.values(feeds).flat()) if (row && row.id) unique.set(String(row.id), row);
-        items = Array.from(unique.values());
-        available = true;
+        reconcile();
         feedback.textContent = failed ? "Не удалось обновить часть уведомлений." :
           items.length ? "" : unavailable ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
         if (prefs.ads_unavailable) feedback.textContent += " Не удалось прочитать проверку кампаний.";
@@ -198,12 +313,17 @@
     }
     bell.addEventListener("click", function() {
       if (!panel.hidden) { close(false); return; }
-      panel.hidden = false; bell.setAttribute("aria-expanded", "true"); markSeen(); render(); void load();
+      panel.hidden = false; bell.setAttribute("aria-expanded", "true"); render(); void load();
     });
     root.querySelector("[data-notification-close]").addEventListener("click", function() { close(true); });
     document.addEventListener("pointerdown", function(event) { if (!root.contains(event.target)) close(false); });
     document.addEventListener("keydown", function(event) { if (event.key === "Escape" && !panel.hidden) { close(true); event.preventDefault(); } });
     window.addEventListener("message", function(event) {
+      if (event.origin === location.origin && event.data?.type === "wbc_login_finished" &&
+          event.source === document.querySelector("[data-settings-embed-frame]")?.contentWindow) {
+        void pollBots();
+        return;
+      }
       if (event.origin === location.origin && event.data?.type === "wbc_notification_preferences" &&
           event.data.user === principal) { void load(); return; }
       const frame = document.querySelector('[data-operator-embed-frame="factory-order"]');
@@ -216,10 +336,21 @@
     });
     window.addEventListener("storage", function(event) {
       if (event.key === preferenceKey || event.key === botKey) { void load(); return; }
+      if (botsEnabled && botNames.some(key => event.key === cacheKey(key))) {
+        restoreBots();
+        renderBots();
+        return;
+      }
       if (event.key !== readKey) return;
       try { const value = JSON.parse(event.newValue || "[]"); if (Array.isArray(value)) seen = value; } catch (_) {}
       render();
     });
     window.addEventListener("focus", function() { void load(); });
+    if (botEndpoint) {
+      window.setInterval(pollBots, 30000);
+      window.addEventListener("online", () => { if (!document.hidden) void load(); });
+      window.addEventListener("pageshow", event => { if (event.persisted) void load(); });
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) void load(); });
+    }
     void load();
   }());
