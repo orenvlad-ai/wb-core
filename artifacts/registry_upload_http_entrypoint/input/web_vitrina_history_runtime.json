@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:ada11e9c2934d15c59a3faf9d12026e83f5a8c5f02d03189ba9ed759f673c2a4",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:47283cf3e30cdc20e39342e033d6d2fcc3b70e7eadbf83435beb67334e771caf",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "9ee13a1f666471a4a6a95355cf726ef5061c42806c68c14b0518226f928e1824",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "df2aa49655de6ec1557df7953b6227eef581b67affc4876a02fdbb6a5ab2f45c",
@@ -88,7 +88,7 @@
     "packages/application/day_publication.py": "c0e9748e0a585ffeeb9c092144f59b15d5183da538d1af24023a5fbcb516626f",
     "packages/application/day_publication_inputs.py": "0a8b983584809c4cf2d5fb9ca0a08be32bfeed153ed7d59ac572a6e47cf5ce5e",
     "packages/application/day_publication_protection.py": "22abd7b8a91b941f49e7b74e02bc2e4bdb3d48be29ab673d48bdbc24cdcdd646",
-    "packages/application/day_publication_readback.py": "e1be236453b359d826255ae44fac27905335918139c8ed4f7e5cf7aac89edf48",
+    "packages/application/day_publication_readback.py": "108215d6cad1be705989bc509c7d21a8ac148d608f1884c79841a1efbe02abb2",
     "packages/application/day_source_reader.py": "98e8cc6f8060d8bcc24fa28ebee3a0031b74fa984ceb89f227ce774921c33f37",
     "packages/application/day_sources.py": "0aec751581c8975093d68b0f35e1de4b91cb678248e743a3432059707d51274c",
     "packages/application/day_stock_sources.py": "dc8066900f7e0fd2e054b2df931433c51221b8293bd02cc0081121d7a96bbd6e",
@@ -174,7 +174,7 @@
   },
   "day_closure_transition": {
     "from": "wbc0069k16-reviewed-native-v1:cfe94bf82bfd4550d2b186d52a0dc09c8e7662783392526ed660ba6a9f207803",
-    "to": "wbc0069k16-reviewed-native-v1:ada11e9c2934d15c59a3faf9d12026e83f5a8c5f02d03189ba9ed759f673c2a4",
+    "to": "wbc0069k16-reviewed-native-v1:47283cf3e30cdc20e39342e033d6d2fcc3b70e7eadbf83435beb67334e771caf",
     "previous_hashes": {
       "packages/application/web_vitrina_history_compiler.py": "66f1868b2078f4e488a8aa05f9c95a6b0909a2a05c9f3c8cc61607d805439aed",
       "packages/application/sheet_vitrina_v1_web_vitrina.py": "af70420bf9badea2af51918c631f7abc93d9769c360ca818e64b20d9a7c5113f",

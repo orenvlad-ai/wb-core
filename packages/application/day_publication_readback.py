@@ -215,7 +215,12 @@ def _result(accepted, actual):
 def _pointer(root):
     path = root / 'CURRENT.json'
     stat = path.stat()
-    return dict(pointer=read_json(path), identity=[stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns])
+    # Prefer a true inode creation stamp where the filesystem exports one.
+    # APFS may change ctime after an atomic move, even on an immutable CURRENT.
+    # Linux retains the ctime fence. All systems also compare inode, mtime and
+    # both edition hashes, and re-read under the original publication lock.
+    created = getattr(stat, "st_birthtime_ns", stat.st_ctime_ns)
+    return dict(pointer=read_json(path), identity=[stat.st_dev, stat.st_ino, stat.st_mtime_ns, created])
 
 
 def compare(runtime, root, accepted, versions, now):
