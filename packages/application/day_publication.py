@@ -21,6 +21,7 @@ from packages.business_time import default_business_as_of_date
 
 TABLE = 'sheet_vitrina_v1_day_publication'
 PARTS = ('main', 'finance')
+FINANCE_CRITICAL = ('finance_amount_mismatch', 'finance_critical_failure')
 READY_FIELDS = ('as_of_date', 'bundle_version', 'snapshot_id', 'publication_operation_id',
                 'publication_attempt_id', 'refreshed_at')
 DELIVERY_FIELDS = (*READY_FIELDS, 'history_edition_id', 'history_day_binding', 'history_day_catalog_revisions')
@@ -286,30 +287,43 @@ def status(runtime, day, part):
         return _read(conn, day, part)
 
 
-def committed_result(runtime, day, part):
+def committed_result(runtime, day, part, *, timeout=5):
     """Read the last committed receipt on a fresh connection, including after a crash.
 
     The consumer can deduplicate by (day, part, sequence) and ignore older
     sequences. No in-transaction notification or second status store.
     """
     from packages.application.fbs_current_snapshot_policy import open_current_snapshot_readonly
-    with closing(open_current_snapshot_readonly(runtime.db_path)) as conn:
+    with closing(open_current_snapshot_readonly(runtime.db_path, timeout=timeout)) as conn:
         conn.execute('BEGIN')
         body = _read(conn, day, part)
+        if body and body.get('confirmed_at'):
+            seal = conn.execute(f'SELECT seal FROM {TABLE} WHERE day=? AND part=?', (day, part)).fetchone()[0]
+            if not seal or seal != _seal(body):
+                raise DayChanged('day_receipt_unsealed')
     if body is None:
         return None
     accepted = body['accepted']
+    if (accepted['day'], accepted['part']) != (day, part):
+        raise DayChanged('day_receipt_identity_changed')
     delivery = body.get('delivery') or {}
     versions = body.get('versions') or {}
     proof = None
     if body.get('confirmed_at'):
+        from packages.application.web_vitrina_history_compiler import digest as content_digest
+        material = {k: v for k, v in accepted.items() if k not in ('revision', 'catalog_version')}
         if (delivery.get('revision') != accepted['revision'] or delivery.get('day') != day
-                or delivery.get('part') != part or not delivery['ready']['matches']
-                or not delivery['history']['matches'] or body['reason']):
+                or delivery.get('part') != part or delivery['ready']['matches'] is not True
+                or delivery['history']['matches'] is not True or body['reason']
+                or accepted['reason'] or accepted['gaps'] or body.get('pending')
+                or content_digest(material) != accepted['revision']
+                or content_digest(accepted['cells']) != delivery['history']['content']):
             raise DayChanged('day_receipt_unproven')
         proof = dict(confirmed_at=body['confirmed_at'], ready=delivery['ready'], history=delivery['history'])
     return dict(day=day, part=part, operation_id=body['operation_id'], sequence=body.get('sequence', 0),
         generation=body['generation'], planned_at=body['planned_at'], started_at=body['started_at'],
+        accepted_at=body['accepted_at'], recovery_origin=body.get('recovery_origin'),
+        finance_failure=None if proof else body.get('finance_failure'),
         reason=body['reason'], revision=accepted['revision'], rules_version=accepted['rules_version'],
         scope_version=accepted['catalog'].get('day_scope', {}).get('scope_version'),
         source_versions={k: v['version'] for k, v in accepted['sources'].items()},
@@ -329,15 +343,17 @@ def _write(runtime):
         yield conn
 
 
+def _seal(body):
+    return canonical(dict(rows=sorted(body['accepted']['cells']), sources=sorted(body['accepted']['sources']),
+        raw=body['delivery']['raw'], content=body['delivery']['history']['content']))
+
+
 def _save(conn, body):
     body['sequence'] = body.get('sequence', 0) + 1
     raw = canonical(body)
     if len(raw.encode()) > 16 * 1024**2:
         raise DayChanged('day_receipt_limit')
-    seal = None
-    if body.get('confirmed_at'):
-        seal = canonical(dict(rows=sorted(body['accepted']['cells']), sources=sorted(body['accepted']['sources']),
-            raw=body['delivery']['raw'], content=body['delivery']['history']['content']))
+    seal = _seal(body) if body.get('confirmed_at') else None
     changed = conn.execute(f'''INSERT INTO {TABLE}(day,part,body,seal) VALUES(?,?,?,?)
         ON CONFLICT(day,part) DO UPDATE SET body=excluded.body,seal=excluded.seal WHERE seal IS NULL''',
         (body['day'], body['part'], raw, seal))
@@ -368,7 +384,7 @@ class DayPublication:
             raise DayChanged('day_inputs_unavailable')
         return _assessment(inputs, retained)
 
-    def observe(self, day, part, *, operation_id, planned_at, started_at):
+    def observe(self, day, part, *, operation_id, planned_at, started_at, recovery_of=None):
         """Capture acceptance *before* looking at delivery. No blind reuse."""
         self._today(day, part)
         _date_matches(day, part, _timestamp(planned_at))
@@ -379,6 +395,8 @@ class DayPublication:
             old = _read(conn, day, part)
             if old and old.get('confirmed_at'):
                 return old
+            if recovery_of is not None and (not old or old['generation'] != recovery_of):
+                raise DayChanged('day_recovery_superseded')
             started = _timestamp(started_at)
             if old:
                 if old['operation_id'] == operation_id:
@@ -403,6 +421,19 @@ class DayPublication:
                 accepted=current, retained=retained, reason=current['reason'] or 'delivery_unverified',
                 attempts=old['attempts'] if old and old['accepted']['revision'] == current['revision'] else {},
                 generation=uuid4().hex)
+            if recovery_of is not None:
+                # A retry gets its own operation, never a fabricated full-cycle
+                # receipt. Carry the original admission through successive retries.
+                body['recovery_origin'] = old.get('recovery_origin') or dict(
+                    operation_id=old['operation_id'], planned_at=old['planned_at'],
+                    started_at=old['started_at'], revision=old['accepted']['revision'])
+            # An ordinary wait cannot resolve a critical finance finding.
+            # Keep its original time even if the projection missed both events.
+            if part == 'finance' and old and body['reason'] not in FINANCE_CRITICAL:
+                if old['reason'] in FINANCE_CRITICAL:
+                    body['finance_failure'] = {k: old[k] for k in ('operation_id', 'accepted_at', 'reason')}
+                elif old.get('finance_failure'):
+                    body['finance_failure'] = old['finance_failure']
             _save(conn, body)
             return body
 
@@ -777,7 +808,7 @@ def resume_day(entrypoint, day, *, before_cycle=False):
                         continue
                 now = service._today(day, part).isoformat()
                 body = service.observe(day, part, operation_id=uuid4().hex,
-                    planned_at=now, started_at=now)
+                    planned_at=now, started_at=now, recovery_of=body['generation'])
                 if not body['accepted']['reason']:
                     # This revision was first calculated here, before either
                     # writer was started. Reserve only the first destination.
@@ -792,6 +823,9 @@ def resume_day(entrypoint, day, *, before_cycle=False):
             result[part] = 'confirmed' if body.get('confirmed_at') else body['reason']
         except Exception as exc:
             result[part] = type(exc).__name__[:80]
+    if result:
+        from packages.application.day_indicator_delivery import after_publication
+        after_publication(entrypoint)
     return result
 
 

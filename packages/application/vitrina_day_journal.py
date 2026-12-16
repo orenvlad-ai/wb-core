@@ -27,6 +27,7 @@ def _receipt_run(receipt, slot, now):
     if (receipt["business_date"] != current_business_date_iso(slot)
             or receipt["cycle_id"] != digest(receipt["request_key"]).removeprefix("sha256:")[:32]
             or receipt["trigger_kind"] not in {"manual", "scheduled"}
+            or (receipt["trigger_kind"] == "manual") != receipt["request_key"].startswith("manual-cycle:")
             or instant(receipt["slot_utc"]) < slot
             or receipt.get("rollover") or receipt.get("recovery_as_of_date")):
         raise CheckMismatch("wrong cycle epoch")
@@ -82,11 +83,81 @@ def morning_run(runtime: Path, slot: datetime, now: datetime) -> dict:
         receipt = slot_receipt(runtime, slot_utc)
         if receipt is None:
             return _missing_slot(runtime, slot_utc)
-        if receipt["trigger_kind"] != "scheduled" or receipt["request_key"].startswith("manual-cycle:"):
+        if receipt["trigger_kind"] != "scheduled":
             raise ValueError("wrong scheduled index")
         return _receipt_run(receipt, slot, now)
     except JOURNAL_ERRORS:
         return {"status": "unknown"}
+
+
+def _completed_recovery(runtime, row, slot, now, failed_at):
+    """A failed owner cannot go green. Require a successor covering its exact seal."""
+    proof = row["confirmation"]
+    if not proof or instant(proof["confirmed_at"]) < failed_at:
+        return None
+    store = CycleReceiptStore(runtime, lambda: "")
+    # Only this business day's scheduled slots and the last manual request.
+    # No unbounded scan, dispatch preparation, or replay of an interrupted job.
+    candidates = []
+    try:
+        latest = read_private(store.root / "latest.json", optional=True)
+        if latest:
+            candidates.append(store.read(latest["cycle_id"]))
+    except JOURNAL_ERRORS:
+        pass
+    tick = slot
+    while tick <= now:
+        try:
+            candidates.append(slot_receipt(runtime, tick.astimezone(timezone.utc).isoformat()))
+        except JOURNAL_ERRORS:
+            pass
+        tick += timedelta(hours=3)
+    runs = []
+    for receipt in candidates:
+        try:
+            if not receipt or receipt["status"] not in FINISHED:
+                continue
+            marker = receipt["day_publication"]["main"]
+            if (marker["reason"] or any(marker[k] != row[k] for k in
+                    ("day", "operation_id", "revision", "sequence"))
+                    or marker["confirmed_at"] != proof["confirmed_at"]):
+                continue
+            run = _receipt_run(receipt, slot, now)
+            if (instant(run["first_stage_at"]) >= failed_at
+                    and instant(run["finished_at"]) >= instant(proof["confirmed_at"])):
+                runs.append(run)
+        except JOURNAL_ERRORS:
+            continue
+    return min(runs, key=lambda run: instant(run["finished_at"]), default=None)
+
+
+def publication_run(runtime, row, slot, now):
+    """Bind the original publisher admission, including after a source retry."""
+    origin = row["recovery_origin"] or row
+    receipt = CycleReceiptStore(runtime, lambda: "").read(origin["operation_id"])
+    if not receipt or receipt["status"] not in FINISHED | FAILED:
+        return None
+    run = _receipt_run(receipt, slot, now)
+    if (run["cycle_id"] != origin["operation_id"]
+            or instant(receipt["slot_utc"]) != instant(origin["planned_at"])
+            or instant(receipt["started_at"]) != instant(origin["started_at"])):
+        raise CheckMismatch("wrong publication admission")
+    # A lost post-commit receipt write can leave the pre-History marker.
+    # Its revision must agree, but its sequence may legitimately be older.
+    marker = receipt.get("day_publication", {}).get("main", {})
+    if marker.get("operation_id"):
+        sequence = marker["sequence"]
+        if (marker.get("day") != row["day"] or marker["operation_id"] != run["cycle_id"]
+                or marker.get("revision") != origin["revision"] or type(sequence) is not int
+                or not 0 < sequence <= row["sequence"]):
+            raise CheckMismatch("wrong publication revision")
+        if sequence == row["sequence"] and (marker["reason"] != row["reason"]
+                or marker["confirmed_at"] != (row["confirmation"] or {}).get("confirmed_at")):
+            raise CheckMismatch("conflicting publication outcome")
+    if run["status"] in FAILED:
+        failed_at = run["finished_at"] or run["first_stage_at"]
+        return _completed_recovery(runtime, row, slot, now, instant(failed_at)) if failed_at else None
+    return run
 
 
 def completed_check_run(runtime: Path, cycle_id: str, slot: datetime, checked: datetime, morning: dict):

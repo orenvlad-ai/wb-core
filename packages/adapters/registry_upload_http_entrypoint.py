@@ -7569,7 +7569,8 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         # Only the main dashboard owns the clock, never an auxiliary listener.
         from packages.application.vitrina_day_indicator import DayObserver
         entrypoint = self.RequestHandlerClass.runtime_entrypoint
-        observer = DayObserver(entrypoint.runtime.runtime_dir, entrypoint.now_factory)
+        observer = DayObserver(entrypoint.runtime.runtime_dir, entrypoint.now_factory,
+                               publisher=entrypoint.runtime)
         observer.start()
         try:
             super().serve_forever(poll_interval)

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import threading
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from packages.application.business_data_cycle_wakeup import instant
@@ -236,19 +237,23 @@ def _confirm_run(runtime, state, submitted):
         state["check"] = state.pop("pending")
 
 
-def _evaluate(runtime, part, old, now, check):
+def _evaluate(runtime, part, old, now, check, prior_check=None):
     day = default_business_as_of_date(now)
     if old and old["as_of_date"] > day:
         return old
     if not old or old["as_of_date"] != day:
         previous = None
-        if old:
+        if old or prior_check:
             # On restart reconstruct only the last display, never write a past
             # date or run a historical collection. Skip unobserved intervening days.
             end = _slot(day) - timedelta(hours=6, microseconds=1)
             prior_day = default_business_as_of_date(end)
-            prior = old if old["as_of_date"] == prior_day else _new(part, prior_day, old["display"])
-            previous = _evaluate(runtime, part, prior, end, None)["display"]
+            prior = old if old and old["as_of_date"] == prior_day else _new(part, prior_day, old and old["display"])
+            try:
+                previous = _evaluate(runtime, part, prior, end, prior_check)["display"]
+            except CheckMismatch:
+                # An ineligible prior recovery cannot block the new date.
+                previous = _evaluate(runtime, part, prior, end, None)["display"] if old else None
         state = _new(part, day, previous)
     else:
         state = dict(old)
@@ -266,21 +271,31 @@ def _path(runtime, part):
     return Path(runtime) / (".vitrina-day-" + part + ".json")
 
 
-def _update(runtime, part, now, check=None):
+def _update(runtime, part, now, check=None, *, wait=False, publisher=None):
     # Each part is independent. The clock and a publisher callback may run
     # in different processes. Re-read *under* the lock, write only on change.
     runtime = Path(runtime)
     path = _path(runtime, part)
     with path.with_suffix(".lock").open("a+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if check else fcntl.LOCK_NB))
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             # A publisher holds this part. Never stall the other calendar.
             old = read_private(path, optional=True)
             return _public(old) if old else None
         now = now or datetime.now(timezone.utc)
         old = read_private(path, optional=True)
-        state = _evaluate(runtime, part, old, now, check)
+        prior_check = None
+        day = default_business_as_of_date(now)
+        if publisher and (not old or old["as_of_date"] < day):
+            # A crash may have happened after SQLite COMMIT but before this
+            # projection. Restore the prior display and today's clock atomically.
+            from packages.application.day_indicator_delivery import load_check
+            try:
+                prior_check = load_check(publisher, part, _slot(day) - timedelta(hours=6, microseconds=1))
+            except Exception as exc:
+                LOG.warning("Prior day %s unavailable (%s)", part, type(exc).__name__)
+        state = _evaluate(runtime, part, old, now, check, prior_check)
         if state != old:
             _atomic(path, state)
             fd = os.open(runtime, os.O_RDONLY)
@@ -291,17 +306,17 @@ def _update(runtime, part, now, check=None):
         return _public(state)
 
 
-def record_check(runtime, check: DayCheck, *, now=None):
+def record_check(runtime, check: DayCheck, *, now=None, wait=True, publisher=None):
     """Project a committed, ordered publisher fact. No HTTP write endpoint."""
     check.validate()
-    return _update(runtime, check.part, now, check)
+    return _update(runtime, check.part, now, check, wait=wait, publisher=publisher)
 
 
-def observe(runtime, now=None):
+def observe(runtime, now=None, *, publisher=None):
     result = {}
     for part in PARTS:
         try:
-            result[part] = _update(runtime, part, now)
+            result[part] = _update(runtime, part, now, publisher=publisher)
         except Exception:
             LOG.exception("Could not update vitrina day %s", part)
     return result
@@ -343,9 +358,10 @@ def _public(state):
 
 class DayObserver:
     """One bounded observer on the main HTTP listener, independent of timer holds."""
-    def __init__(self, runtime, clock):
+    def __init__(self, runtime, clock, *, publisher=None):
         self.runtime = runtime
         self.clock = clock
+        self.publisher = publisher
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, name="vitrina-day", daemon=True)
 
@@ -357,11 +373,21 @@ class DayObserver:
             LOG.exception("Could not start vitrina day observer")
 
     def run(self):
+        next_read = 0
+        read_day = None
         while not self.stop.is_set():
             delay = 2.0
             try:
                 now = self.clock().astimezone(TBILISI)
-                observe(self.runtime, now)
+                day = default_business_as_of_date(now)
+                if self.publisher and (read_day != day or monotonic() >= next_read):
+                    # Cycle and retry callbacks normally deliver immediately.
+                    # Pick up a lost callback even if only their worker crashed.
+                    from packages.application.day_indicator_delivery import deliver_committed
+                    deliver_committed(self.publisher, now)
+                    next_read = monotonic() + 60
+                    read_day = day
+                observe(self.runtime, now, publisher=self.publisher)
                 for hour, minute in ((5, 0), (5, 15), (18, 0), (23, 0)):
                     deadline = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
                     if deadline > now:
