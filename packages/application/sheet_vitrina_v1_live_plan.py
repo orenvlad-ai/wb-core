@@ -2187,7 +2187,8 @@ class SheetVitrinaV1LivePlanBlock:
                     current_lookups.day_sources[source_key] = day_sources.source_receipt(
                         source_key, slot.column_date,
                         source_nm_ids if source_key in ("stocks", AUTHENTICATED_BUYER_SOURCE_KEY) else requested_nm_ids,
-                        status, payload, current=slot.column_date == current_business_date_iso(self.now_factory()))
+                        status, payload, current=slot.column_date == current_business_date_iso(self.now_factory()),
+                        catalog=catalog)
                 if source_key == "seller_funnel_snapshot":
                     current_lookups.seller_funnel_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "sales_funnel_history":
