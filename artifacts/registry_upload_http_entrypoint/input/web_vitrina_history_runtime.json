@@ -104,7 +104,7 @@
   },
   "group_migration_root": "/mnt/wb-core-extra100/web-vitrina-history-groups-candidate",
   "repair_code_hashes": {
-    "apps/web_vitrina_history_group_repair.py": "a11da087ee9ef6287c3e29456215395f0bba6b36dea5b6fb485f1e21210407c0",
+    "apps/web_vitrina_history_group_repair.py": "a05b342d4ff51b57ab982cffb370d63bbc3edce2142416f8ff605ef447954708",
     "packages/application/web_vitrina_history_group_repair.py": "55980d00f189b7adb210bafa94f29be4fd77d7dc1831111fe00bfb7ebd4ffab4",
     "packages/application/web_vitrina_group_repair_inputs.py": "493ffb5ec2ec96861027071ef0d1a71c180aabaffe93511359abb82e7394c161",
     "packages/application/web_vitrina_group_blocks.py": "46c967f96d09ad0fe4849a88cfe79c1be61131039a5706a4d88c67b418bb734e",
