@@ -827,7 +827,9 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             from datetime import datetime,timedelta
             yesterday=(datetime.fromisoformat(receipt['business_date'])-timedelta(days=1)).date().isoformat()
             kwargs.update(historical_receipt=historical,backfill_dates=tuple(sorted(set(backfill_dates)|{d for d in historical.publication_dates() if d<yesterday})))
-        proof = entrypoint._cycle_history(history_config, receipt, ready, **kwargs)
+        from packages.application.day_publication import reserve_history
+        with reserve_history(receipt):
+            proof = entrypoint._cycle_history(history_config, receipt, ready, **kwargs)
         if backfill_dates:
             value = closed.status()
             if not value or any(value['dates'][day]['state'] != 'acknowledged' for day in backfill_dates):

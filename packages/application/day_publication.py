@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from packages.application.cycle_catalog_scopes import CycleCatalogScopes
+from packages.application.owned_history_worker_capability import fingerprint
 from packages.application.ready_publication import canonical, readonly
 from packages.business_time import default_business_as_of_date
 
@@ -26,6 +27,29 @@ READY_FIELDS = ('as_of_date', 'bundle_version', 'snapshot_id', 'publication_oper
                 'publication_attempt_id', 'refreshed_at')
 DELIVERY_FIELDS = (*READY_FIELDS, 'history_edition_id', 'history_day_binding', 'history_day_catalog_revisions')
 _READY_OPERATION = ContextVar('day_ready_operation', default=None)
+_HISTORY_OPERATION = ContextVar('day_history_operation', default=None)
+
+
+@contextmanager
+def reserve_history(receipt, recovery=None):
+    """Pass only exact pending identities through the admitted worker's capture."""
+    if recovery:
+        claims = {recovery['part']: fingerprint(recovery)}
+    else:
+        claims = {part: row['history_intent'] for part, row in receipt.get('day_publication', {}).items()
+                  if part in PARTS and row.get('history_intent')}
+    value = dict(cycle_id=receipt['cycle_id'], business_date=receipt['business_date'], claims=claims)
+    token = _HISTORY_OPERATION.set((receipt.get('job_id'), value) if claims else None)
+    try:
+        yield
+    finally:
+        _HISTORY_OPERATION.reset(token)
+
+
+def history_operation(owner):
+    bound = _HISTORY_OPERATION.get()
+    if bound and owner and owner.get('job_id') and owner['job_id'] == bound[0]:
+        return bound[1]
 
 
 @contextmanager
@@ -720,11 +744,19 @@ class DayPublication:
     def _record_readback(self, body, result):
         operation = body['pending']
         day, part, target = body['day'], body['part'], operation['target']
-        with _write(self.runtime) as conn:
+        from packages.application.day_publication_readback import destination, hold
+        prepared = result.get('prepared_ready') is True
+        with hold(self.runtime, self.root) if prepared else nullcontext(), _write(self.runtime) as conn:
             current = _read(conn, day, part)
             self._today(day, part)
             if current != body:
                 raise DayChanged('day_readback_superseded')
+            if prepared:
+                from packages.application.day_publication_readback import prepared_ready_absent
+                if (target != 'ready' or result['outcome'] != 'absent'
+                        or destination(conn, self.runtime, self.root, day) != operation['before']
+                        or not prepared_ready_absent(conn, self.runtime, operation)):
+                    raise DayChanged('day_prepared_ready_changed')
             current.pop('pending')
             failed = result['outcome'] == 'absent'
             exhausted = failed and not operation.get('initial') and operation['count'] >= operation['limit']
@@ -740,7 +772,7 @@ class DayPublication:
                 current.pop('delivery', None)
                 if target == 'ready' and not result['versions'].get('history_day_binding'):
                     ready = {k: result['versions'][k] for k in READY_FIELDS}
-                    from packages.application.day_publication_readback import _ready, destination
+                    from packages.application.day_publication_readback import _ready
                     pin, _ = _ready(conn, day, ready['publication_operation_id'], ready['publication_attempt_id'],
                                     accepted=current['accepted'])
                     if any(pin[k] != ready[k] for k in ('bundle_version', 'snapshot_id', 'refreshed_at')):
@@ -810,6 +842,8 @@ def cycle_evidence(entrypoint, receipt, history_config, *, ready_id=None, histor
             result[part] = dict(day=day, operation_id=saved['operation_id'], revision=saved['revision'],
                 sequence=saved['sequence'], reason=saved['reason'],
                 confirmed_at=(saved['confirmation'] or {}).get('confirmed_at'))
+            if history and body.get('pending', {}).get('target') == 'history':
+                result[part]['history_intent'] = fingerprint(body['pending'])
         except Exception as exc:
             # Preserve the cycle's own terminal state and the other part. No
             # provider payload, exception text or raw cells in the cycle log.

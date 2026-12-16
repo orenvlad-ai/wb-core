@@ -541,6 +541,11 @@ class _OwnedHistoryWorker:
                 "formula_epoch": config.formula_epoch,
                 "inner_seconds": min(float(config.budget_seconds), seconds - PARENT_GRACE_SECONDS),
                 "max_recomputes": config.max_recomputes, "anchor": anchor}
+            if self.operation == "cycle" and mode == "capture":
+                from packages.application.day_publication import history_operation
+                claim = history_operation(self.cycle_owner)
+                if claim:
+                    cap["day_operation"] = claim
             if self.operation == "cycle" and self._supplier_receipt is not None:
                 cap["supplier_phase_protocol"] = SUPPLIER_PHASE_PROTOCOL
             pass_fds = (child.fileno(), *self.lock_fds)
