@@ -12603,6 +12603,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
         allowed_tabs.append("finance")
     initial_tab = active_tab if active_tab in allowed_tabs else (allowed_tabs[0] if allowed_tabs else "vitrina")
     from packages.application.metric_directory_catalog import RETIRED
+    from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
     config_payload = {
         "page_title": "Web-витрина",
         "finished_snapshots_enabled": finished_snapshots_enabled,
@@ -12633,6 +12634,7 @@ def _render_sheet_vitrina_web_vitrina_ui(
         "health_recovery_start_path": DEFAULT_SHEET_WEB_VITRINA_HEALTH_RECOVERY_START_PATH,
         "user_config_path": DEFAULT_SHEET_WEB_VITRINA_USER_CONFIG_PATH,
         "retired_metric_keys": sorted(RETIRED),
+        "preserved_retired_preferences": sorted(RETIRED_REGIONAL_METRIC_KEYS),
         "archived_metric_keys": archived_metric_keys,
         "notification_prefs_path": NOTIFICATION_PREFS_PATH,
         "research_options_path": DEFAULT_SHEET_RESEARCH_SKU_GROUP_COMPARISON_OPTIONS_PATH,
