@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window
 from apps.search_cluster_cleaner_separation_smoke import split
 from packages.application import operator_operations as journal
 from packages.application import operator_cleaner_operations as requests
@@ -106,6 +106,7 @@ class ModuleHistoryTests(unittest.TestCase):
             fact = self.fact_id(conn, 'new-cleaner-id')
         note = self.scope.annotate(dict(subject_kind='fact', subject_id=fact, comment='verified'), actor='manager', now=STAMP)
         self.assertEqual(note['subject_id'], fact)
+        hold_fixture_rollback_window(self.f.store.registry.runtime_dir)
         rollback(self.f.store, self.f.guard, evidence='return journal fixture')
         self.assertEqual(self.page()['items'], page['items'])
         self.assertTrue(self.scope._owns_subject('fact', fact))
