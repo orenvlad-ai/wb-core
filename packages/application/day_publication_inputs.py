@@ -313,6 +313,9 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
         missing_nm_ids=verdict['missing_nm_ids'], unknown_scope=verdict['unknown_scope'],
         rules=rules, inputs=_pins(conn, runtime, day, part, keys),
         receipts=digest({key: raw.get(key) for key in sorted(keys)}))
+    excluded = {k: sorted(proof.projected_zeros[k]) for k in keys if proof.projected_zeros.get(k)}
+    if excluded:
+        evidence['later_creation_zero_rows'] = excluded
     return dict(day=day, part=part, rules_version=context['rules']['version'], required=required,
         sources=sources, coverage=coverage, cells=cells, allowed_blanks=blanks,
         incomplete_reason=(problem if problem.startswith('finance_') else ''),
@@ -371,6 +374,8 @@ class DayPublicationInputs:
                 raise DayChanged('day_catalog_changed')
             common['fbs_observer_unavailable'] = bool(public.get('fbs_observer_unavailable') or
                 getattr(scopes.retained_by_date, 'observer_unavailable', False))
+            if context.get('later_creations') and context['later_creations'] != scopes.later_creations(day):
+                context = dict(context, later_creations=[])
             rows = _project(self.runtime, plan, state, refreshed_at, now)
             from packages.application.metric_day_proxy import recheck_proxy
             context = recheck_proxy(conn, context, meta)
