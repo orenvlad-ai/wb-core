@@ -2023,6 +2023,7 @@ class WbFinanceWeeklyBlock:
         week_start: date,
         *,
         coverage_override: Mapping[str, Any] | None = None,
+        daily_sales=None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
         values: dict[str, Decimal] = {
             key: ZERO
@@ -2153,6 +2154,7 @@ class WbFinanceWeeklyBlock:
                 conn,
                 rows,
                 week_start,
+                daily_sales=daily_sales,
             )
         )
         covered_net_revenue = _decimal(coverage["covered_net_revenue_rub"])
@@ -3176,6 +3178,7 @@ class WbFinanceWeeklyBlock:
         week_start: date,
         *,
         include_details: bool = False,
+        daily_sales=None,
     ) -> dict[str, Any]:
         """Calculate signed COGS only through the shared canonical resolver."""
 
@@ -3381,6 +3384,8 @@ class WbFinanceWeeklyBlock:
                     )
                 }
             )
+            if daily_sales is not None and sign > 0:
+                daily_sales.observe(row, nm_id, resolution, revenue, gross_qty)
             if resolution.get("status") != "resolved":
                 unmatched_units += gross_qty
                 sku = nm_id or str(

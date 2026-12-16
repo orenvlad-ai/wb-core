@@ -583,7 +583,9 @@ def run_cycle(entrypoint, store, receipt, history_config, log):
         try:
             with journal_log.span("cycle", "epoch", cycle_id=receipt["cycle_id"],
                                   job_id=receipt.get("job_id"), day=receipt["business_date"]) as observed:
-                result = _run_cycle_epoch(entrypoint, store, receipt, history_config, log)
+                from packages.application.vitrina_daily_sales import publication_scope
+                with publication_scope():
+                    result = _run_cycle_epoch(entrypoint, store, receipt, history_config, log)
                 observed["state"] = result["status"]
                 return result
         except CycleDateRollover as exc:

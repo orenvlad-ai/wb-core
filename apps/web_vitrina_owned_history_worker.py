@@ -171,7 +171,12 @@ def execute(cap, channel=None):
         pointer = store._current()
         old = store.edition() if pointer else None
         catalog = store.day_catalogs(old)[max(old["days"])] if old and old["days"] else None
+        from packages.application.vitrina_daily_sales_history import needs_refresh
+        # A native write already includes the diagnostic. Check a possible
+        # sales-only change only when the worker could otherwise exit early.
+        clean = old and not store.rolling_status(vector, today, backfill_dates)["dirty_dates"]
         value = {"now": cap["now"], "window_from": first, "window_to": today,
+                 "refresh_daily_sales": bool(clean and needs_refresh(store, old, runtime, now)),
                  "vector": vector, "fence": adapter.fence, "capture_diagnostics": adapter.capture_diagnostics, "base": pointer["current"] if pointer else None,
                  "existing_catalog": catalog, "catalog_context": digest({**adapter.context, "group_blocks": True}),
                  "source": cap["source"], "runtime_contract_digest": cap["runtime_contract_digest"],
@@ -319,7 +324,9 @@ def main():
             from packages.procedure_journal import child_scope
             with child_scope(cap.get("journal_parent"), cap["mode"], cap["invocation"]):
                 try:
-                    result = execute(cap, channel=channel)
+                    from packages.application.vitrina_daily_sales import publication_scope
+                    with publication_scope(cap.get("daily_sales_admission")):
+                        result = execute(cap, channel=channel)
                 finally:
                     import resource
                     from packages.procedure_journal import event

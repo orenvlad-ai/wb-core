@@ -7292,15 +7292,24 @@ def _handle_web_vitrina_history_snapshot_request(handler, query_string, store):
         query = dict(pairs)
         if len(query) != len(pairs) or set(query) - {
             "surface", "history_snapshot", "scope", "date_from", "date_to", "edition_id",
-            "offset", "limit", "group_id"
+            "offset", "limit", "group_id", "sales_row_id"
         } or query.get("history_snapshot") != "1" or query.get("surface") != DEFAULT_SHEET_WEB_VITRINA_PAGE_COMPOSITION_SURFACE:
             raise ValueError("history_invalid_query")
         if query.get("scope") in {"sku", "group"} and not query.get("edition_id"):
             raise ValueError("history_edition_required")
-        payload = read_history_page(HistoryStore(store, read_cache=HTTP_HISTORY_READ_CACHE), date_from=query.get("date_from", ""),
-            date_to=query.get("date_to", ""), scope=query.get("scope", "summary"),
-            edition_id=query.get("edition_id"), offset=int(query.get("offset", "0")),
-            limit=int(query.get("limit", "64")), group_id=query.get("group_id") or None)
+        reader = HistoryStore(store, read_cache=HTTP_HISTORY_READ_CACHE)
+        if "sales_row_id" in query:
+            from packages.application.vitrina_daily_sales_history import read_issues
+            if (query.get("scope") != "daily_sales" or "group_id" in query
+                    or query["date_from"] != query["date_to"]):
+                raise ValueError("history_invalid_query")
+            payload = read_issues(reader, day=query["date_from"], edition_id=query["edition_id"],
+                row_id=query["sales_row_id"], offset=int(query.get("offset", "0")), limit=int(query.get("limit", "64")))
+        else:
+            payload = read_history_page(reader, date_from=query.get("date_from", ""),
+                date_to=query.get("date_to", ""), scope=query.get("scope", "summary"),
+                edition_id=query.get("edition_id"), offset=int(query.get("offset", "0")),
+                limit=int(query.get("limit", "64")), group_id=query.get("group_id") or None)
     except HistoryUnavailable as exc:
         error = {"error": str(exc)}
         if str(exc) == "history_date_unavailable":
