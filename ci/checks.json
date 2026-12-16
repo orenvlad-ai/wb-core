@@ -612,6 +612,42 @@
       "commands": [["python3", "apps/cycle_memory_smoke.py"]],
       "pip": ["openpyxl==3.1.5"]
     },
+    "day_closure_integration": {
+      "patterns": [
+        "apps/day_*_smoke.py",
+        "apps/vitrina_day_indicator*_smoke.py",
+        "apps/fbs_candidate_observations_smoke.py",
+        "packages/application/day_*.py",
+        "packages/application/vitrina_day_*.py",
+        "packages/application/metric_day_*.py",
+        "packages/application/wb_fbs_warehouse_registry.py",
+        "packages/application/fbs_candidate_observations.py",
+        "packages/application/cycle_catalog_scopes.py",
+        "packages/application/sheet_vitrina_v1_buyout_percent.py"
+      ],
+      "commands": [
+        ["python3", "apps/day_bundle_cycle_smoke.py"],
+        ["python3", "apps/day_source_reader_smoke.py"],
+        ["python3", "apps/day_ad_evidence_smoke.py"],
+        ["python3", "apps/day_publication_inputs_smoke.py"],
+        ["python3", "apps/day_dated_buyers_smoke.py"],
+        ["python3", "apps/day_totals_link_smoke.py"],
+        ["python3", "apps/day_cycle_recovery_smoke.py"],
+        ["python3", "apps/day_indicator_delivery_smoke.py"],
+        ["python3", "apps/vitrina_day_indicator_smoke.py"],
+        ["python3", "apps/fbs_candidate_observations_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "day_closure_browser": {
+      "patterns": [
+        "apps/vitrina_day_indicator_browser_smoke.py",
+        "packages/application/vitrina_day_indicator.py",
+        "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"
+      ],
+      "commands": [["python3", "apps/vitrina_day_indicator_browser_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
+    },
     "day_publication": {
       "patterns": [
         "apps/day_publication_smoke.py",
