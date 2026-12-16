@@ -58,6 +58,13 @@ def ad_catalog():
                 unknown_assortment_nm_ids_by_date={DAY: []}, unresolved_nm_ids_by_date={DAY: []})
 
 
+def requested_sizes(*sizes):
+    # The catalog request precedes every warehouse response.
+    mapping = [dict(nm_id=NM, chrt_id=i) for i in sorted(sizes)]
+    return dict(complete=True, requested_nm_ids=[NM], requested_chrt_count=len(sizes),
+                mapping_digest=sources.digest(sources.canonical(mapping)))
+
+
 def metrics_for(lookup, keys, config):
     catalog = {key: MetricV2Item(key, True, scope, key, "metric", ref, True, "number", i, "WB")
                for i, (key, scope, ref) in enumerate(keys)}
@@ -65,12 +72,480 @@ def metrics_for(lookup, keys, config):
                             live_sources=TemporalLiveSources([], [], {DAY: lookup}, {}))
 
 
+TOMORROW = "2026-12-15"
+PIN = datetime.fromisoformat(TOMORROW + "T12:00:00+04:00")
+FIN = "fin_report_daily"
+ADS = "ads_compact"
+SELLER = "prices_snapshot"
+FBS = "official_fbs_stock_snapshot_v1"
+WB_QTY = "inventory_wb_total_qty_v1"
+FBS_QTY = "inventory_fbs_total_qty_v1"
+FBS_PREFIX = "inventory_fbs_facility_available_qty_v1:"
+WALLET, DISCOUNT = "buyer_wallet_price_rub", "effective_nonwallet_discount"
+
+
+def financial_response(tmp, *, outside=False, only_outside=False):
+    from apps.finance_daily_report_contract_smoke import Fixtures, row
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return PIN.astimezone(tz)
+
+    rows = [] if only_outside else [row(1, NM, rrDate=DAY)]
+    if outside or only_outside:
+        rows.append(row(2, 99866376, rrDate=DAY, retailPriceWithDisc="255"))
+    with TemporaryDirectory(dir=tmp) as root, patch("packages.adapters.wb_finance_api.datetime", Clock):
+        return asdict(Fixtures(Path(root)).run(rows, snapshot_date=DAY, roster=[NM]))
+
+
+def price_responses():
+    item = dict(nm_id=NM, price_measured_at=EVENING, buyer_wallet_price_rub=360, buyer_nonwallet_price_rub=370,
+        discount_measured_at=DAY+"T09:00:00+04:00", discount_nonwallet_price_rub=400,
+        discount_seller_measured_at=DAY+"T09:05:00+04:00", discount_seller_discounted_price_rub=500,
+        effective_nonwallet_discount=.2, price_observation_reference="one", discount_observation_reference="two",
+        auth_run_reference="current", profile_reference="current")
+    return {SELLER: dict(snapshot_date=DAY, items=[dict(nm_id=NM, price_seller_discounted=500)],
+                diagnostics=dict(requested_nm_ids=[NM], source_observed_at=EVENING, batch_count=1)),
+            sources.BUYER: dict(snapshot_date=DAY, items=[item],
+                diagnostics=dict(source_observed_at=EVENING, projection_policy="authenticated_daily_independent_v2"))}
+
+
+def campaign_response(ids=(101, 104)):
+    from apps import ads_partial_publication_smoke as ads
+    with patch.object(ads, "OBS", CLOSED):
+        data = asdict(ads.partial(day=DAY, nms=ids))
+    proof = sources.DatedEvidence(DAY, "v", campaign_roster=dict(date=DAY, version="r",
+        complete=True, members={"5": [101], "6": [104]}),
+        campaign_activity={"6": dict(date=DAY, version="v", active=False, charges=0)})
+    return data, proof
+
+
+def stock_inputs(*, mixed=False, both=False):
+    warehouses = [dict(seller_warehouse_id=1, facility_id="bykovo", mapping_id="mx", source_digest="r")]
+    if both:
+        warehouses.append(dict(seller_warehouse_id=2, facility_id="orenburg", mapping_id="m2", source_digest="r2"))
+    generation = dict(complete=True, warehouse_scope=dict(complete=True, warehouse_count=len(warehouses)),
+        catalog_scope=requested_sizes(7, 8), generation_id="g", generation_digest="v", warehouses=warehouses)
+    runs = []
+    for w in warehouses:
+        wh = w["seller_warehouse_id"]
+        run = dict(registry_run_id="g", run_id="run" if wh == 1 else "run2", seller_warehouse_id=wh,
+            snapshot_at=EVENING if wh == 1 else DAY+"T21:00:00+04:00", source_digest=w["source_digest"], complete=True)
+        rows = [dict(seller_warehouse_id=wh, nm_id=NM, chrt_id=i, amount=0, provenance="explicit_wb_row") for i in (7, 8)]
+        if mixed and wh == 1:
+            rows[0]["amount"] = 5
+            rows[1]["provenance"] = "omitted_requested_zero"
+        runs.append((run, rows))
+    ident = (1, NM, 8, "mx")
+    proof = sources.DatedEvidence(DAY, "v", absences={ident: dict(identity=ident, version="v",
+        basis="explicit_zero", observed_at=DAY+"T15:00:00+04:00", checked_through=EVENING,
+        continuous_mapping=True, contradiction=False)})
+    wb = dict(skus={str(NM): 12}, requested_nm_ids=[NM], explicit_nm_ids=[NM], observed_at=EVENING, snapshot_id="wb1")
+    return (wb, generation, runs), proof
+
+
+def physical_read(inputs):
+    from contextlib import ExitStack
+    wb, generation, runs = inputs
+
+    def wb_read(*args, verified_runs, **kw):
+        if wb is None:
+            return {}
+        verified_runs.append(wb)
+        return {NM: [dict(observed_at=wb["observed_at"], value=wb["skus"][str(NM)])]}
+
+    def fbs_read(*args, verified_runs, **kw):
+        verified_runs.extend(runs)
+        # Like dated_stock_observations, deliver separately retained daytime
+        # observations even when the final generation has entirely reset.
+        return {NM: [dict(observed_at=run["snapshot_at"], seller_warehouse_id=run["seller_warehouse_id"],
+                          value=sum(row["amount"] for row in rows))
+                     for run, rows in runs if run["snapshot_at"] < EVENING]}
+
+    stack = ExitStack()
+    stack.enter_context(patch.object(stocks, "read_official_wb_day_observations", side_effect=wb_read))
+    stack.enter_context(patch.object(stocks, "dated_stock_observations", side_effect=fbs_read))
+    stack.enter_context(patch.object(stocks, "_complete_source_generation", return_value=generation))
+    return stack
+
+
+def collect_plan(runtime, payloads, catalog, ids):
+    """Only the remote loaders and independent scope are synthetic. Keep the
+    real status capture, source-specific collection and plan metadata."""
+    from apps.ready_publication_smoke import make_plan
+    from apps.sheet_vitrina_v1_business_time_smoke import _build_live_plan
+    from apps.finance_daily_report_contract_smoke import namespace
+    from packages.application import sheet_vitrina_v1_live_plan as live
+    from packages.contracts.sheet_vitrina_v1 import SheetVitrinaV1TemporalSlot
+
+    def capture(source_key, execution_mode, current_web_source_sync_note, **kw):
+        data = payloads[source_key]
+        kw["loader"] = lambda: namespace({"kind": "success", **data})
+        return live._capture_live_source(source_key=source_key, **kw)
+
+    slot = SheetVitrinaV1TemporalSlot("yesterday_closed", "closed", DAY)
+    block = _build_live_plan(runtime)
+    block.now_factory = lambda: PIN
+    config = [ConfigV2Item(nm, True, str(nm), "Clean", i) for i, nm in enumerate(ids)]
+    with (patch.object(block, "_capture_slot_source", side_effect=capture),
+          patch.object(live, "require_stock_catalog_scope", return_value=dict(policy="test", scope_digest="x", nm_ids=ids)),
+          patch.object(live, "load_authenticated_buyer_source_scope", return_value=(ids, "test"))):
+        loaded = block._load_live_sources(config, [slot], None, source_keys=set(payloads))
+    return replace(make_plan(DAY, TOMORROW), metadata=dict(sku_catalog_scopes=catalog,
+        day_sources_v1=sources.receipts([slot], loaded)))
+
+
+def read_plan(plan, proof=None):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        return sources.bind_material_inputs(plan, conn, now=PIN, book={}, business_day=TOMORROW,
+                                           evidence_reader=lambda c, day: proof)
+
+
+def output(plan):
+    return plan.metadata["day_sources_v1"][DAY]
+
+
+class TransferTests(TestCase):
+    @staticmethod
+    def plan(payloads, catalog=None, ids=(NM,)):
+        from apps.ready_publication_smoke import make_plan
+        initial = {k: receipt(k, data, ids) for k, data in payloads.items()}
+        return replace(make_plan(DAY, TOMORROW), metadata=dict(sku_catalog_scopes=catalog or {},
+            day_sources_v1={DAY: initial}))
+
+    def test_financial_operations_and_six_totals(self):
+        from packages.domain.finance_daily_report import _digest
+        with TemporaryDirectory() as tmp:
+            for outside in (False, True):
+                data = financial_response(tmp, outside=outside)
+                plan = self.plan({FIN: data})
+                result = output(read_plan(plan))[FIN]
+                self.assertTrue(result["reconciled"] and result["pagination"]["complete"])
+                self.assertEqual(result["source_digest"], result["day_reconciliation"]["source_digest"])
+                self.assertEqual(result["contract_digest"], result["day_reconciliation"]["contract_digest"])
+                self.assertEqual(result["facts"][str(NM)]["fin_buyout_rub"]["source_value"], 100)
+                totals = result["calculations"]
+                self.assertEqual(len(totals), 6)
+                self.assertEqual(totals["TOTAL|total_fin_buyout_rub"]["value"], 100)
+                self.assertEqual(totals["TOTAL|fin_storage_fee_total"]["value"], 4 if outside else 2)
+                if outside:
+                    self.assertEqual(result["day_reconciliation"]["outside"]["99866376"]["amounts"]["fin_buyout_rub"], "255.0")
+                for field in ("fin_buyout_rub", "fin_storage_fee_total"):
+                    changed = deepcopy(data)
+                    check = changed["diagnostics"]["day_reconciliation"]
+                    check["all"][field] = str(Decimal(check["all"][field]) + Decimal("0.01"))
+                    del check["digest"]
+                    check["digest"] = _digest(check)
+                    invalid = receipt(FIN, changed)
+                    self.assertFalse(invalid["reconciled"] or invalid["response_complete"] or invalid["facts"])
+                for field in ("day_reconciliation", "pagination", "finance_report"):
+                    lost = deepcopy(data)
+                    del lost["diagnostics"][field]
+                    self.assertFalse(receipt(FIN, lost)["reconciled"])
+                self.assertFalse(receipt(FIN, dict(data, items=[]))["reconciled"])
+            quiet = receipt(FIN, financial_response(tmp, only_outside=True))
+            fact = quiet["facts"][str(NM)]["fin_buyout_rub"]
+            self.assertEqual((fact["value"], fact["origin"]), (0, "complete_report_no_matching_operation"))
+
+    def test_cached_proof_loss_and_replacement(self):
+        with TemporaryDirectory() as tmp:
+            data = {FIN: financial_response(tmp), **price_responses()}
+        saved = read_plan(self.plan(data))
+        self.assertEqual(output(read_plan(saved)), output(saved))
+        for key, field in ((FIN, "day_reconciliation"), (FIN, "pagination"), (FIN, "observation_version"),
+                           (SELLER, "facts"), (sources.BUYER, "version")):
+            damaged = deepcopy(saved)
+            del output(damaged)[key][field]
+            invalid = output(read_plan(damaged))[key]
+            self.assertFalse(invalid["response_complete"] or invalid["fresh"] or invalid.get("reconciled"))
+            self.assertEqual(invalid["facts"], {})
+            self.assertEqual(invalid["calculations"], {})
+        altered = deepcopy(saved)
+        output(altered)[sources.BUYER]["facts"][str(NM)][WALLET]["value"] = 0
+        self.assertFalse(output(read_plan(altered))[sources.BUYER]["response_complete"])
+        self.assertTrue(output(read_plan(altered))[FIN]["reconciled"])
+        legacy = deepcopy(saved)
+        legacy.metadata["day_sources_v1"]["2025-01-01"] = {"stocks": {"version": "closed"}}
+        self.assertEqual(read_plan(legacy).metadata["day_sources_v1"]["2025-01-01"], {"stocks": {"version": "closed"}})
+
+    def test_three_price_clocks_and_independent_failures(self):
+        def read(**changes):
+            data = price_responses()
+            data[sources.BUYER]["items"][0].update(changes)
+            return output(read_plan(self.plan(data)))
+        result = read()
+        seller = result[SELLER]["facts"][str(NM)]["price_seller_discounted"]
+        facts = result[sources.BUYER]["facts"][str(NM)]
+        self.assertEqual((seller["value"], seller["latest_valid"], seller["observed_at"]), (500, True, EVENING))
+        self.assertEqual((facts[WALLET]["value"], facts[WALLET]["observed_at"]), (360, EVENING))
+        self.assertTrue(facts[WALLET]["authenticated"] and facts[WALLET]["same_pair"])
+        self.assertEqual((facts[DISCOUNT]["value"], facts[DISCOUNT]["observed_at"], facts[DISCOUNT]["seller_at"]),
+                         (.2, DAY+"T09:00:00+04:00", DAY+"T09:05:00+04:00"))
+        self.assertEqual(result[sources.BUYER]["source_observed_at"], EVENING)
+        self.assertEqual(result[sources.BUYER]["calculations"]["TOTAL|avg_effective_nonwallet_discount"]["value"], .2)
+        for change in (dict(discount_seller_measured_at=DAY+"T09:05:00.001+04:00"),
+                       dict(discount_observation_reference=""), dict(discount_nonwallet_price_rub=401)):
+            bad = read(**change)[sources.BUYER]
+            self.assertFalse(bad["facts"][str(NM)][DISCOUNT]["latest_valid"])
+            self.assertEqual(bad["facts"][str(NM)][WALLET]["value"], 360)
+            self.assertFalse(bad["calculations"])
+        stale = read(price_measured_at=CLOSED)[sources.BUYER]["facts"][str(NM)]
+        self.assertFalse(stale[WALLET]["latest_valid"])
+        self.assertTrue(stale[DISCOUNT]["latest_valid"])
+        missing = read(auth_run_reference="")[sources.BUYER]["facts"][str(NM)]
+        self.assertFalse(any(f["authenticated"] or f["latest_valid"] for f in missing.values()))
+        zero = read(discount_nonwallet_price_rub=500, effective_nonwallet_discount=0)[sources.BUYER]
+        self.assertEqual(zero["facts"][str(NM)][DISCOUNT]["origin"], "zero")
+        for val, origin in ((0, "inferred_zero"), (None, "missing")):
+            r = read(effective_nonwallet_discount=val)[sources.BUYER]["facts"][str(NM)][DISCOUNT]
+            self.assertEqual((r["origin"], r["value"]), (origin, None))
+
+    def test_auth_projection_and_missing_rows(self):
+        buyer = price_responses()[sources.BUYER]
+        del buyer["diagnostics"]["source_observed_at"]
+        item = buyer["items"][0]
+        item["metric_observations"] = {
+            WALLET: dict(measured_at=EVENING, observation_reference="one"),
+            "buyer_nonwallet_price_rub": dict(measured_at=EVENING, observation_reference="one"),
+            DISCOUNT: dict(measured_at=item["discount_measured_at"], observation_reference="two"),
+        }
+        def facts():
+            return receipt(sources.BUYER, buyer)["facts"][str(NM)]
+        self.assertTrue(facts()[WALLET]["same_pair"])
+        item["metric_observations"]["buyer_nonwallet_price_rub"]["observation_reference"] = "other"
+        self.assertFalse(facts()[WALLET]["same_pair"])
+        self.assertTrue(facts()[DISCOUNT]["latest_valid"])
+        buyer["diagnostics"]["current_profile_reference"] = "changed"
+        self.assertFalse(facts()[DISCOUNT]["authenticated"])
+        seller = price_responses()[SELLER]
+        seller["items"][0]["price_seller_discounted"] = 0
+        self.assertEqual(receipt(SELLER, seller)["facts"][str(NM)]["price_seller_discounted"]["origin"], "inferred_zero")
+        seller["items"].clear()
+        self.assertFalse(receipt(SELLER, seller)["response_complete"])
+        self.assertFalse(receipt(sources.BUYER, dict(buyer, items=[]))["response_complete"])
+        partial = dict(price_responses()[sources.BUYER], kind="incomplete", missing_nm_ids=[102],
+                       requested_count=2, covered_count=1)
+        result = receipt(sources.BUYER, partial, [102, NM])
+        self.assertFalse(result["response_complete"])
+        self.assertTrue(result["facts"][str(NM)][WALLET]["latest_valid"])
+
+    def test_wb_activity_and_fbs_version_are_independent(self):
+        plan = self.plan({"stocks": dict(snapshot_date=DAY, items=[])})
+        inputs, proof = stock_inputs()
+        wb, _, runs = inputs
+        wb["skus"][str(NM)] = 0
+        with physical_read(inputs):
+            first = output(read_plan(plan, proof))
+            runs[0][1][0]["amount"] = 5
+            second = output(read_plan(plan, proof))
+            self.assertEqual(second["stocks"]["positive_nm_ids"], [])
+            self.assertEqual(second[FBS]["positive_nm_ids"], [NM])
+            self.assertEqual(second["stocks"]["metrics"]["stock_total"][str(NM)], 5)
+            self.assertEqual(first["stocks"]["observation_version"], second["stocks"]["observation_version"])
+            self.assertNotEqual(first["stocks"]["version"], second["stocks"]["version"])
+            self.assertEqual(second["stocks"]["fbs_version"], second[FBS]["version"])
+            runs[0][1][0]["amount"] = 0
+            runs.append((dict(runs[0][0], snapshot_at=DAY+"T12:00:00+04:00", run_id="early"),
+                         [dict(r, amount=1) for r in runs[0][1]]))
+            after = output(read_plan(plan, proof))[FBS]
+            self.assertEqual(after["positive_nm_ids"], [NM])
+            self.assertEqual(after["facts"][str(NM)][FBS_QTY]["day_max"], 2)
+            self.assertEqual(after["facts"][str(NM)][FBS_QTY]["value"], 0)
+            wb["explicit_nm_ids"] = []
+            lost = output(read_plan(plan, proof))
+            self.assertFalse(lost["stocks"]["response_complete"])
+            self.assertTrue(lost[FBS]["response_complete"])
+
+    def test_full_warehouse_plan_and_version_links(self):
+        plan = self.plan({"stocks": dict(snapshot_date=DAY, items=[])})
+        for mixed in (True, False):
+            inputs, proof = stock_inputs(mixed=mixed, both=True)
+            with physical_read(inputs):
+                saved = read_plan(plan, proof)
+                data = output(saved)
+                self.assertEqual(output(read_plan(saved, proof)), data)
+                fbs, wb = data[FBS], data["stocks"]
+                self.assertEqual(wb["fbs_version"], fbs["version"])
+                facts = fbs["facts"][str(NM)]
+                self.assertEqual(wb["facts"][str(NM)][WB_QTY]["value"], 12)
+                self.assertTrue(wb["facts"][str(NM)][WB_QTY]["latest_complete"])
+                self.assertEqual(facts[FBS_PREFIX+"orenburg"]["observed_at"], DAY+"T21:00:00+04:00")
+                self.assertEqual(facts[FBS_PREFIX+"orenburg"]["value"], 0)
+                total = facts[FBS_QTY]
+                self.assertTrue(total["latest_complete"])
+                self.assertEqual(total["day_coverage"], "observations_only")
+                self.assertEqual(len(total["pairs"]), 4)
+                self.assertEqual(total["value"], None if mixed else 0)
+                self.assertEqual(total["day_max"], 5 if mixed else 0)
+                self.assertEqual(wb["metrics"]["stock_total"][str(NM)], None if mixed else 12)
+                if mixed:
+                    self.assertEqual(fbs["verification_version"], proof.version)
+                    pair = facts[FBS_PREFIX+"bykovo"]["pairs"]["8"]
+                    self.assertEqual((pair["origin"], pair["value"]), ("verified_absence", None))
+                    self.assertTrue(pair["binding_unchanged"] and pair["no_contradiction"] and pair["complete"])
+                    self.assertFalse(output(read_plan(saved))[FBS]["response_complete"])
+                else:
+                    versions = wb["calculations"]["TOTAL|total_stock_total"]["input_versions"]
+                    self.assertEqual(versions[FBS], fbs["version"])
+        for change in ("size", "warehouse", "version", "missing", "plan", "late"):
+            inputs, proof = stock_inputs(both=True)
+            wb, generation, runs = inputs
+            if change == "size":
+                runs[0][1][1]["chrt_id"] = 99
+            elif change == "warehouse":
+                runs.pop()
+            elif change == "version":
+                runs[0][0]["generation_digest"] = "different"
+            elif change == "missing":
+                runs[0][1].pop()
+            elif change == "plan":
+                del generation["catalog_scope"]["mapping_digest"]
+            else:
+                runs[0][0]["snapshot_at"] = DAY+"T23:00:00+04:00"
+            with physical_read(inputs):
+                data = output(read_plan(plan, proof))
+                self.assertFalse(data[FBS]["response_complete"])
+                self.assertIsNone(data["stocks"]["metrics"]["stock_total"][str(NM)])
+                self.assertEqual(data["stocks"]["facts"][str(NM)][WB_QTY]["source_value"], 12)
+
+    def test_qualified_partial_campaign_keeps_transport_and_clicks(self):
+        data, proof = campaign_response()
+        initial = self.plan({ADS: data}, ad_catalog(), [101, 104])
+        result = read_plan(initial, proof)
+        ad = output(result)[ADS]
+        self.assertEqual(ad["kind"], "incomplete")
+        self.assertFalse(ad["transport_complete"])
+        self.assertTrue(ad["qualified_partial"] and ad["fresh"])
+        self.assertEqual(ad["missing_nm_ids"], [104])
+        self.assertEqual(ad["qualified_missing_nm_ids"], [104])
+        self.assertEqual(ad["facts"]["101"]["ads_clicks"]["source_value"], 3)
+        self.assertEqual(ad["calculations"]["TOTAL|total_ads_clicks"]["value"], 3)
+        proof104 = ad["facts"]["104"]["campaign"]
+        self.assertEqual(proof104["campaign_ids"], [6])
+        self.assertTrue(proof104["reconciled"] and proof104["all_outside"] and not proof104["active"])
+        self.assertEqual(proof104["spend"], 0)
+        self.assertEqual(proof104["scope_version"], "scope-14")
+        self.assertEqual(output(read_plan(result, proof)), output(result))
+        old = deepcopy(result)
+        output(old)[ADS]["attempt"]["batches"] = []
+        for invalid in (read_plan(old, proof), read_plan(result), read_plan(result, replace(proof, campaign_activity={})),
+                        read_plan(result, replace(proof, campaign_roster=dict(proof.campaign_roster,
+                            members={"5": [101, 104], "6": [104]})))):
+            packet = output(invalid)[ADS]
+            self.assertFalse(packet["response_complete"] or packet["qualified_partial"])
+            self.assertNotIn("campaign", packet["facts"].get("104", {}))
+        for change in (dict(active=True), dict(charges=.01), dict(campaign_roster_version="stale")):
+            negative = replace(proof, campaign_activity={"6": dict(proof.campaign_activity["6"], **change)})
+            self.assertFalse(output(read_plan(result, negative))[ADS]["qualified_partial"])
+        damaged = deepcopy(data)
+        del damaged["items"][0]["ads_clicks"]
+        self.assertFalse(output(read_plan(self.plan({ADS: damaged}, ad_catalog(), [101, 104]), proof))[ADS]["response_complete"])
+        data["diagnostics"]["batches"][0]["source_observed_at"] = TOMORROW+"T04:59:59+04:00"
+        stale = output(read_plan(self.plan({ADS: data}, ad_catalog(), [101, 104]), proof))[ADS]
+        self.assertFalse(stale["fresh"] or stale["qualified_partial"] or stale["qualified_missing_nm_ids"])
+        self.assertNotIn("campaign", stale["facts"].get("104", {}))
+
+    def test_review_ad_transport_and_numeric_types(self):
+        raw, proof = campaign_response()
+        for failure in ("batch", "list", "transport", "error", "fraction", "missing_digest"):
+            data = deepcopy(raw)
+            diagnostics = data["diagnostics"]
+            if failure == "batch":
+                diagnostics["batches"][0]["digest"] = "sha256:" + "0" * 64
+            elif failure == "list":
+                diagnostics["campaign_list_digest"] = "sha256:" + "0" * 64
+            elif failure == "transport":
+                diagnostics["attempt_status"] = "rejected"
+            elif failure == "error":
+                diagnostics["error_code"] = "ads_transport_error"
+            elif failure == "fraction":
+                data["items"][0]["ads_clicks"] = .5
+            else:
+                del diagnostics["source_digest"]
+            result = output(read_plan(self.plan({ADS: data}, ad_catalog(), [101, 104]), proof))[ADS]
+            with self.subTest(failure=failure):
+                self.assertFalse(result["response_complete"] or result.get("qualified_partial") or result["calculations"])
+                self.assertNotIn("104", result["facts"])
+        with TemporaryDirectory() as tmp:
+            report = financial_response(tmp)
+        report["items"][0]["fin_buyout_rub"] = "100.0"
+        report["storage_total"]["fin_storage_fee_total"] = "2.0"
+        receipt_fin = receipt(FIN, report)
+        self.assertEqual(receipt_fin["calculations"]["TOTAL|total_fin_buyout_rub"]["source_value"], 100.0)
+        self.assertEqual(receipt_fin["calculations"]["TOTAL|fin_storage_fee_total"]["source_value"], 2.0)
+        report["diagnostics"]["attempt_status"] = "rejected"
+        self.assertFalse(receipt(FIN, report)["reconciled"])
+
+    def test_review_inconsistent_measurements(self):
+        response = price_responses()
+        seller, buyer = response[SELLER], response[sources.BUYER]
+        seller["diagnostics"]["source_observed_at"] = "2026-12-13T20:00:00+04:00"
+        seller["source_fetched_at"] = EVENING
+        cached = receipt(SELLER, seller)
+        self.assertFalse(cached["fresh"] or cached["facts"][str(NM)]["price_seller_discounted"]["latest_valid"])
+        self.assertEqual(cached["source_observed_at"], seller["diagnostics"]["source_observed_at"])
+
+        def valid(**changes):
+            item = dict(buyer["items"][0], **changes)
+            result = receipt(sources.BUYER, dict(buyer, items=[item]))
+            return [result["facts"][str(NM)][k]["latest_valid"] for k in (WALLET, DISCOUNT)]
+
+        self.assertEqual(valid(discount_observation_reference="one"), [False, False])
+        self.assertEqual(valid(price_observation_reference="run:999"), [False, True])
+        self.assertEqual(valid(discount_observation_reference="run:999"), [True, False])
+        self.assertEqual(valid(measured_at="2026-12-13T20:00:00+04:00"), [False, True])
+        self.assertEqual(valid(price_observation_reference=f"r1:{NM}", discount_observation_reference=f"r2:{NM}"),
+                         [True, True])
+        self.assertEqual(valid(discount_observation_reference="one", price_measured_at=DAY+"T09:00:00+04:00",
+                               buyer_nonwallet_price_rub=400), [True, True])
+        buyer["diagnostics"]["cutoff_at"] = DAY+"T07:00:00+04:00"
+        self.assertEqual(valid(), [False, False])
+        buyer["diagnostics"]["cutoff_at"] = DAY+"T10:00:00+04:00"
+        self.assertEqual(valid(), [False, True])
+
+    def test_real_ready_reload_after_pinned_read(self):
+        from apps.ready_publication_smoke import save, seed
+        from datetime import timezone
+        from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = seed(root)
+            stock, evidence = stock_inputs(mixed=True)
+            ad, independent = campaign_response()
+            calls = []
+            def reader(conn, day):
+                self.assertTrue(conn.in_transaction)
+                calls.append(day)
+                return independent if ADS in payloads else evidence
+
+            runtime.day_source_reader = reader
+            values = {FIN: financial_response(tmp, outside=True), **price_responses(), sources.FUNNEL: api(),
+                      "stocks": dict(snapshot_date=DAY, items=[])}
+            for payloads, ids in ((values, [NM]), ({ADS: ad}, [101, 104])):
+                plan = collect_plan(runtime, payloads, ad_catalog(), ids)
+                with physical_read(stock):
+                    save(runtime, plan, now=PIN.astimezone(timezone.utc))
+                reloaded = RegistryUploadDbBackedRuntime(runtime_dir=root).load_sheet_vitrina_ready_snapshot(DAY)
+                data = output(reloaded)
+                if ADS in payloads:
+                    self.assertFalse(output(plan)[ADS]["response_complete"])
+                    self.assertTrue(data[ADS]["facts"]["104"]["campaign"]["reconciled"])
+                else:
+                    self.assertEqual(data[FIN]["facts"][str(NM)]["fin_buyout_rub"]["value"], 100)
+                    self.assertEqual(data[sources.BUYER]["facts"][str(NM)][WALLET]["value"], 360)
+                    self.assertEqual(data["stocks"]["fbs_version"], data[FBS]["version"])
+                    self.assertTrue(data[FBS]["facts"][str(NM)][FBS_QTY]["latest_complete"])
+                self.assertTrue(all(sources._intact(v, k, DAY) for k, v in data.items() if k != sources.FUNNEL))
+            self.assertEqual(calls, [DAY, DAY])
+
+
 class DayTests(TestCase):
     def test_material_inputs_in_publication(self):
         from apps.ads_partial_publication_smoke import partial
         from apps.sheet_vitrina_v1_order_price_cutover_smoke import plan
         catalog = ad_catalog()
-        requested = catalog["fact_nm_ids"]
+        requested = [101, 104]
         payload = asdict(partial(day=DAY, nms=requested))
         payload["diagnostics"]["source_observed_at"] = CLOSED
         payload["diagnostics"]["batches"][0]["source_observed_at"] = CLOSED
@@ -89,7 +564,7 @@ class DayTests(TestCase):
             contradiction=False, observed_at=DAY+"T15:00:00+04:00", checked_through=EVENING)
         wh = dict(seller_warehouse_id=1, mapping_id="m", facility_id="f", source_digest="d")
         generation = dict(complete=True, warehouse_scope=dict(complete=True, warehouse_count=1),
-            catalog_scope=dict(complete=True, requested_nm_ids=[NM], requested_chrt_count=1),
+            catalog_scope=requested_sizes(3),
             generation_id="g", generation_digest="complete", warehouses=[wh])
         row = dict(seller_warehouse_id=1, nm_id=NM, chrt_id=3, amount=0, provenance="omitted_requested_zero")
         run = dict(registry_run_id="g", run_id="r", snapshot_at=EVENING, complete=True, **wh)
@@ -113,7 +588,8 @@ class DayTests(TestCase):
             proof = facts(verified)["ads_compact"]
             self.assertEqual(proof["scope_version"], "scope-14")
             self.assertEqual(proof["campaign_activity_versions"], {"6": "events"})
-            self.assertEqual(proof["observation_version"], ads["version"])
+            self.assertEqual(proof["observation_version"], ads["observation_version"])
+            self.assertEqual(proof["transport_version"], ads["version"])
             self.assertEqual(proof["source_observed_at"], CLOSED)
             revised = deepcopy(verified)
             updated = revised.metadata["sku_catalog_scopes"]["day_scopes"][DAY]
@@ -360,7 +836,7 @@ class DayTests(TestCase):
     def test_partial_campaign_sku_coverage_and_empty_statistics(self):
         from apps.ads_partial_publication_smoke import partial, campaign
         catalog = ad_catalog()
-        ids = catalog["fact_nm_ids"]
+        ids = [101, 104]
         roster = dict(date=DAY, version="r", complete=True, members={"5": [101], "6": [104]})
         evidence = sources.DatedEvidence(DAY, "v", campaign_roster=roster,
             campaign_activity={"6": dict(date=DAY, version="a", active=False, charges=0)})
@@ -372,6 +848,8 @@ class DayTests(TestCase):
 
         data = asdict(partial(day=DAY, nms=ids))
         self.assertTrue(verified(data))
+        extra = catalog["fact_nm_ids"]
+        self.assertFalse(verified(asdict(partial(day=DAY, nms=extra)), extra))
         for change in (dict(items=[], count=0), dict(covered_count=2), dict(requested_count=3),
                        dict(missing_nm_ids=[]), dict(count=0), dict(covered_count=True)):
             self.assertFalse(verified(dict(data, **change)))
@@ -396,7 +874,7 @@ class DayTests(TestCase):
         from packages.application.ads_compact_block import AdsCompactBlock
         from packages.contracts.ads_compact_block import AdsCompactRequest
         catalog = ad_catalog()
-        ids = catalog["fact_nm_ids"]
+        ids = [101, 104]
         proof = sources.DatedEvidence(DAY, "v", campaign_roster=dict(date=DAY, version="roster",
             complete=True, members={"5": [101], "6": [104]}),
             campaign_activity={"6": dict(date=DAY, version="events", active=False, charges=0)})
@@ -608,7 +1086,7 @@ class DayTests(TestCase):
         warehouses = [dict(seller_warehouse_id=w, facility_id=name, mapping_id=f"m{w}", source_digest=str(w))
                       for w, name in [(1, "bykovo"), (2, "orenburg")]]
         generation = dict(complete=True, warehouse_scope=dict(complete=True, warehouse_count=2),
-            catalog_scope=dict(complete=True, requested_nm_ids=[NM], requested_chrt_count=2),
+            catalog_scope=requested_sizes(7, 8),
             generation_id="g", generation_digest="v", warehouses=warehouses)
         runs = [(dict(registry_run_id="g", run_id=str(w), seller_warehouse_id=w, snapshot_at=when,
                       source_digest=str(w), complete=True),
@@ -657,12 +1135,12 @@ class DayTests(TestCase):
         warehouses = [dict(seller_warehouse_id=w, facility_id=str(w), mapping_id="m"+str(w), source_digest=str(w))
                       for w in [1, 2]]
         generation = dict(complete=True, warehouse_scope=dict(complete=True, warehouse_count=2),
-                          catalog_scope=dict(complete=True, requested_nm_ids=[NM], requested_chrt_count=2),
+                          catalog_scope=requested_sizes(7, 8),
                           generation_id="g", generation_digest="d", warehouses=warehouses)
         runs = [(dict(registry_run_id="g", run_id=str(w), seller_warehouse_id=w, snapshot_at=EVENING,
                      source_digest=str(w), complete=True),
-                 [dict(seller_warehouse_id=w, nm_id=NM, chrt_id=i, amount=w*i, provenance="explicit_wb_row")
-                  for i in (0, 1)]) for w in (1, 2)]
+                 [dict(seller_warehouse_id=w, nm_id=NM, chrt_id=i, amount=w*(i-7), provenance="explicit_wb_row")
+                  for i in (7, 8)]) for w in (1, 2)]
         snapshot = stocks.fbs_snapshot(DAY, [NM], generation, runs)
         self.assertEqual(snapshot["skus"][str(NM)], 3)
         self.assertIsNone(stocks.fbs_snapshot(DAY, [NM], generation, runs[:1]))
