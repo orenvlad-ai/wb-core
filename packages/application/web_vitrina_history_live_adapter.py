@@ -287,6 +287,7 @@ def _ready_dependency(epoch, contract):
             "packages/application/web_vitrina_weighted_position.py",
         }
         added = [
+            "packages/application/day_ad_evidence.py",
             "packages/application/day_capital_sources.py",
             "packages/application/day_material_coverage.py",
             "packages/application/day_publication.py",

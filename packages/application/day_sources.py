@@ -391,11 +391,11 @@ def campaign_coverage(data, day, *, roster=None, catalog=None, activity=None):
     binding = data.get("dated_roster")
     if binding is not None:
         if (not isinstance(binding, dict) or binding.get("state") != "caller_qualified_dated_roster"
-                or binding.get("snapshot_date") != day or not binding.get("evidence_digest")
-                or not binding.get("account_ref") or not binding.get("evidence_ref")
+                or binding.get("snapshot_date") != day or not _hash(binding.get("evidence_digest"))
+                or not _version(binding.get("account_ref")) or not _version(binding.get("evidence_ref"))
                 or not _ids(binding.get("campaign_ids")) or set(binding["campaign_ids"]) != set(expected)):
             return False, omitted
-        if not omitted and not roster:
+        if not omitted and not roster and not data.get("partial_observation_contract"):
             return True, []
     if (not isinstance(roster, dict) or roster.get("date") != day or not _version(roster.get("version"))
             or roster.get("complete") is not True):
@@ -405,6 +405,10 @@ def campaign_coverage(data, day, *, roster=None, catalog=None, activity=None):
             or any(not ids or not _ids(ids) for ids in members.values())):
         return False, omitted
     if binding and any(k in roster and roster[k] != binding[k] for k in ("account_ref", "evidence_digest")):
+        return False, omitted
+    if ("campaign_roster_version" in data and data["campaign_roster_version"] != roster["version"]
+            or isinstance(catalog, dict) and any("catalog_version" in record
+                and record["catalog_version"] != catalog.get("catalog_version") for record in (roster, data))):
         return False, omitted
     if not omitted:
         return True, []
@@ -421,6 +425,7 @@ def campaign_coverage(data, day, *, roster=None, catalog=None, activity=None):
         if (not set(ids) <= excluded or not isinstance(fact, dict) or fact.get("date") != day
                 or not _version(fact.get("version")) or fact.get("active") is not False
                 or fact.get("charges") != 0 or isinstance(fact.get("charges"), bool)
+                or fact.get("has_charges") is True
                 or any(key in record and record[key] != value for record in (data, roster, fact)
                        for key, value in versions.items())):
             return False, omitted
@@ -947,13 +952,14 @@ def _campaign_facts(receipt, roster, activity):
     omitted = set(receipt["omitted_campaign_ids"])
     receipts = receipt["facts"]
     qualified = {}
-    if receipt["response_complete"] and omitted:
+    if receipt["response_complete"] and roster:
         by_sku = {}
         for campaign, members in roster["members"].items():
             for nm in members:
                 by_sku.setdefault(nm, set()).add(int(campaign))
-        if any(not by_sku.get(nm, set()) - omitted for nm in receipt["received_nm_ids"]
-               if nm not in (receipt["zero_fill_nm_ids"] or [])):
+        if (not by_sku.keys() <= set(receipt["requested_nm_ids"])
+                or any(not by_sku.get(nm, set()) - omitted for nm in receipt["received_nm_ids"]
+                       if nm not in (receipt["zero_fill_nm_ids"] or []))):
             receipt["response_complete"] = False
         for nm in sorted(missing):
             ids = by_sku.get(nm, set())
@@ -995,6 +1001,9 @@ def _qualify_ads(receipt, catalog, day, independent):
     activity = independent.campaign_activity
     complete, omitted = campaign_coverage(receipt["attempt"], day, roster=roster,
                                          catalog=catalog, activity=activity)
+    receipt.pop("campaign_roster_reason", None)
+    if not complete and (not isinstance(roster, dict) or roster.get("complete") is not True):
+        receipt["campaign_roster_reason"] = "campaign_day_roster_unproven"
     scope_version, _ = _ad_scope(catalog, day) if omitted else (None, set())
     receipt.update(response_complete=complete, omitted_campaign_ids=omitted,
                    verification_version=independent.version, catalog_version=catalog.get("catalog_version"),

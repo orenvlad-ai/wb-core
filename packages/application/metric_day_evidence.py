@@ -562,6 +562,17 @@ def _same_ad_attempt(status, r):
     """The raw transport must not report losses hidden by the qualified receipt."""
     diagnostics = _mapping(status.diagnostics)
     attempt = _mapping(r.get("attempt"))
+    # A partial transport may describe a fully observed response. In this
+    # case an empty status is not evidence that the transport and the receipt
+    # refer to the same request. These fields survive keep_source_outcomes.
+    if r.get("sealed_observation") and not r.get("omitted_campaign_ids"):
+        if (any(not hasattr(status, key) for key in ("requested_count", "covered_count", "missing_nm_ids"))
+                or not {"source_observed_at", "source_date", "expected_campaign_ids",
+                        "returned_campaign_ids", "observed_campaign_ids", "attempted_campaign_ids",
+                        "missing_campaign_ids", "missing_from_received_batches_campaign_ids",
+                        "unresolved_campaign_ids", "batch_count", "batches"} <= diagnostics.keys()
+                or diagnostics.get("zero_fill_applied") is not False):
+            return False
     # AdsCompactPartial counts requested and returned SKU, not campaigns.
     for count_field, id_field in (("requested_count", "requested_nm_ids"), ("covered_count", "received_nm_ids")):
         members = ids(r.get(id_field))
@@ -577,7 +588,9 @@ def _same_ad_attempt(status, r):
                 "source_date", "expected_campaign_ids", "returned_campaign_ids",
                 "observed_campaign_ids", "attempted_campaign_ids", "missing_campaign_ids",
                 "missing_from_received_batches_campaign_ids", "unresolved_campaign_ids",
-                "batch_count", "batches") if key in diagnostics)
+                "batch_count", "batches", "source_digest", "campaign_list_digest",
+                "partial_observation_contract", "no_statistics_campaign_ids",
+                "unclassified_platform_campaign_ids") if key in diagnostics)
             and not any(diagnostics.get(k) for k in ("response_error_campaign_ids",
                 "not_attempted_campaign_ids", "duplicate_campaign_ids", "zero_fill_applied")))
 
@@ -589,7 +602,7 @@ def _omitted_campaigns(r):
     returned = ids(r.get("returned_campaign_ids"))
     omitted = ids(r.get("omitted_campaign_ids"))
     batches = attempt.get("batches")
-    if (not expected or not omitted or returned is None or returned & omitted
+    if (not expected or omitted is None or returned is None or returned & omitted
             or returned | omitted != expected or r.get("valid_response") is not True
             or r.get("zero_fill_nm_ids") or attempt.get("source_date") != r["column_date"]
             or not isinstance(batches, list) or not batches or attempt.get("batch_count") != len(batches)
@@ -620,6 +633,21 @@ def _omitted_campaigns(r):
             return None
         seen.update(planned)
     return omitted if seen == expected else None
+
+
+def _all_campaigns_observed(r, context):
+    """A complete, independently verified response needs no SKU exception."""
+    requested = ids(context["fact_nm_ids"])
+    attempt = _mapping(r.get("attempt"))
+    return (r.get("sealed_observation") is True and r.get("transport_kind") == "incomplete"
+            and r.get("response_complete") is True and r.get("zero_fill_applied") is False
+            and r.get("catalog_version") == context["catalog_version"]
+            and bool(r.get("campaign_roster_version") and r.get("verification_version"))
+            and attempt.get("partial_observation_contract") == "ads_partial_observed_v1"
+            and ids(attempt.get("no_statistics_campaign_ids")) == set()
+            and _omitted_campaigns(r) == set() and ids(r.get("missing_nm_ids")) == set()
+            and requested == ids(r.get("requested_nm_ids")) == ids(r.get("received_nm_ids"))
+            and set(r["facts"]) == {str(n) for n in requested})
 
 
 def _campaign_exclusions(r, context):
@@ -697,7 +725,7 @@ class Evidence:
                 ad.get("status_kind") == "incomplete" or ad.get("omitted_campaign_ids")
                 or ad.get("missing_nm_ids") or _mapping(ad.get("attempt")).get("unresolved_campaign_ids")):
             self.ad_exclusions = _campaign_exclusions(ad, context) if self.known else set()
-            if not self.ad_exclusions:
+            if not self.ad_exclusions and not (self.known and _all_campaigns_observed(ad, context)):
                 self.header[ADS] = "campaign_unknown"
         self.orders = _mapping(context["orders"])
         complete = context.get("orders_complete")
