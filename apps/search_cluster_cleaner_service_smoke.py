@@ -263,6 +263,7 @@ class ServiceChecks(unittest.TestCase):
         from packages.application.search_cluster_cleaner_migration import shadow_import, cutover, rollback
         from packages.application.search_cluster_cleaner_admission import process_identity
         from packages.application import search_cluster_cleaner_web as web_module
+        from packages.application import search_cluster_cleaner_audit_transport as transport
 
         with fixture() as f:
             f.start()
@@ -276,7 +277,12 @@ class ServiceChecks(unittest.TestCase):
             shadow = shadow_import(f.store, f.guard, evidence="fixture")
             cutover(f.store, f.guard, evidence="fixture", expected_shadow_digest=shadow["digest"])
             hold_fixture_rollback_window(f.store.registry.runtime_dir)
-            result = rollback(f.store, f.guard, evidence="fixture")
+            # This case checks owner, seals and service liveness. Isolate only the
+            # audit SQL clock from runner stalls. RollbackConcurrencyTests drives
+            # the actual SQLite deadline on both sides of its 200 ms boundary.
+            with patch.object(transport, "time", f.clock):
+                result = rollback(f.store, f.guard, evidence="fixture")
+            self.assertEqual(result["state"], "rollback")
             keys = dict(transition_id=result["transition_id"], request_id=req, evidence="fixture")
 
             def rejected(code=None):
