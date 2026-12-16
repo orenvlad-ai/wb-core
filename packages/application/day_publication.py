@@ -6,7 +6,7 @@ An incomplete result never authorizes replay of either publication.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone, timedelta
@@ -28,8 +28,8 @@ _READY_OPERATION = ContextVar('day_ready_operation', default=None)
 
 
 @contextmanager
-def reserve_ready(day, operation_id):
-    token = _READY_OPERATION.set((day, operation_id))
+def reserve_ready(day, operation_id, entrypoint=None, receipt=None, history_config=None):
+    token = _READY_OPERATION.set((day, operation_id, entrypoint, receipt, history_config))
     try:
         yield
     finally:
@@ -39,6 +39,27 @@ def reserve_ready(day, operation_id):
 def ready_operation(day):
     bound = _READY_OPERATION.get()
     return bound[1] if bound and bound[0] == day else None
+
+
+def finish_candidate(plan, current_state, refreshed_at):
+    """Only the reserved cycle can accept a fully materialized, unpublished plan."""
+    bound = _READY_OPERATION.get()
+    if not bound or bound[0] != plan.as_of_date:
+        return plan
+    day, operation_id, entrypoint, receipt, history_config = bound
+    reader = getattr(entrypoint, 'day_publication_inputs', None)
+    if not hasattr(reader, 'prepare'):
+        return plan
+    try:
+        prepared = reader.prepare(plan, current_state, refreshed_at)
+    except Exception as exc:
+        # Failure to prove inputs must not replace the normal cycle outcome.
+        receipt['day_publication'] = {part: dict(day=day, reason='day_inputs_unavailable',
+            error=type(exc).__name__[:80]) for part in PARTS}
+        return plan
+    receipt['day_publication'] = cycle_evidence(entrypoint, receipt, history_config,
+        ready_id=operation_id, prepared=prepared)
+    return bind_day_inputs(plan, receipt)
 
 
 def _same_writer(operation, versions):
@@ -117,6 +138,8 @@ class DayInputs:
     # 0307 scope.public(facts_by_day)['day_scopes'], from this same read.
     # The legacy catalogue alone cannot prove activity or auto obligations.
     day_scopes: dict[str, dict] | None = None
+    # Source fingerprints and the dated metric decision, including omissions.
+    evidence: dict | None = None
 
 
 def _catalog(scopes, day):
@@ -181,9 +204,10 @@ def _bind_scope(inputs, catalog):
                     else scope[mapping][str(n)]['state']) == state]
         if scope[key] != expected:
             return False
-    if (not set(scope['ordered_nm_ids'] + scope['applicable_nm_ids']) <= set(catalog['facts'])
+    if (not set(scope['ordered_nm_ids']) <= set(catalog['facts'])
+            or set(scope['applicable_nm_ids']) != set(scope['working_nm_ids'] + scope['auto_required_nm_ids'])
             or not set(scope['auto_required_nm_ids'] + scope['auto_reconciliation_nm_ids'])
-            <= set(scope['applicable_nm_ids'])):
+            <= set(scope['working_nm_ids'] + scope['pending_nm_ids'])):
         return False
     catalog['day_scope'] = scope
     return True
@@ -256,6 +280,8 @@ def _assessment(inputs, retained=None):
         accepted[row_id] = asdict(cell)
     if gaps:
         reason = reason or 'sources_incomplete'
+    if inputs.evidence:
+        reason = reason or inputs.evidence.get('reason', '')
     if set(accepted) != set(inputs.required):
         reason = reason or 'calculation_incomplete'
     # Keep the exact input, including observed times and evidence for allowed
@@ -264,6 +290,8 @@ def _assessment(inputs, retained=None):
         catalog=catalog, required=inputs.required, coverage=inputs.coverage,
         sources={k: asdict(v) for k, v in inputs.sources.items() if k in inputs.coverage},
         allowed_blanks=inputs.allowed_blanks, cells=accepted, gaps=gaps, reason=reason)
+    if inputs.evidence:
+        data['evidence'] = inputs.evidence
     revision = content_digest(data)
     return json.loads(canonical(dict(data, revision=revision, catalog_version=scopes.version)))
 
@@ -368,7 +396,7 @@ class DayPublication:
             raise DayChanged('day_inputs_unavailable')
         return _assessment(inputs, retained)
 
-    def observe(self, day, part, *, operation_id, planned_at, started_at):
+    def observe(self, day, part, *, operation_id, planned_at, started_at, prepared=None):
         """Capture acceptance *before* looking at delivery. No blind reuse."""
         self._today(day, part)
         _date_matches(day, part, _timestamp(planned_at))
@@ -387,6 +415,8 @@ class DayPublication:
                     raise DayChanged('day_late_observation')
                 if old.get('pending'):
                     raise DayChanged('day_readback_required')
+            if prepared is not None:
+                self.read_inputs.stage(conn, day, part, operation_id, prepared)
             retained = dict(old['retained'] if old else {})
             current = self._current(conn, day, part, retained)
             for rid, cell in current['cells'].items():
@@ -470,7 +500,8 @@ class DayPublication:
     def _commit_comparison(self, body, versions, resolved, evidence):
         from packages.application.day_publication_readback import hold, revalidate
         day, part = body['day'], body['part']
-        with hold(self.runtime, self.root), _write(self.runtime) as conn:
+        guard = getattr(self.read_inputs, 'hold_rules', nullcontext)
+        with guard(), hold(self.runtime, self.root), _write(self.runtime) as conn:
             current = self._guard(conn, body)
             revalidate(conn, self.runtime, self.root, day, evidence)
             current.pop('pending', None)
@@ -696,20 +727,24 @@ def bind_day_inputs(plan, receipt):
         dict(day=plan.as_of_date, parts=parts)})
 
 
-def cycle_evidence(entrypoint, receipt, history_config, *, ready_id=None, history=False):
+def cycle_evidence(entrypoint, receipt, history_config, *, ready_id=None, history=False, prepared=None):
     """Journal each target before its own writer, verify after durable completion."""
     day = (datetime.fromisoformat(receipt['business_date']).date() - timedelta(days=1)).isoformat()
     reader = getattr(entrypoint, 'day_publication_inputs', None)
     result = {}
     if not reader:
         return {part: {'day': day, 'reason': 'day_inputs_unavailable'} for part in PARTS}
+    if ready_id and prepared is None and hasattr(reader, 'prepare'):
+        # Inventory bindings and the final closed-day economics are attached
+        # by the Ready owner. An early live-plan freeze cannot attest them.
+        return {part: {'day': day, 'reason': 'day_inputs_pending'} for part in PARTS}
     service = DayPublication(entrypoint.runtime, history_config.candidate_root / 'history',
         now=entrypoint.now_factory, read_inputs=reader)
     for part in PARTS:
         try:
             if ready_id:
                 body = service.observe(day, part, operation_id=receipt['cycle_id'],
-                    started_at=receipt['started_at'], planned_at=receipt['slot_utc'])
+                    started_at=receipt['started_at'], planned_at=receipt['slot_utc'], prepared=prepared)
                 if not body.get('confirmed_at') and not body['accepted']['reason']:
                     body = service.intent(body, 'ready', operation_id=ready_id)
             elif history:
