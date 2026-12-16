@@ -294,6 +294,78 @@ def _same_ids_if_present(record, key, ids):
     return key not in record or (_ids(record[key]) and set(record[key]) == ids)
 
 
+def buyer_selection(scope, day):
+    """An omitted price can be excused only by an independent dated decision."""
+    if (not isinstance(scope, dict) or scope.get("business_date") != day or not _version(scope.get("scope_version"))
+            or not _ids(scope.get("candidate_nm_ids")) or not scope["candidate_nm_ids"]
+            or scope.get("unknown_assortment_nm_ids") or scope.get("unmapped_nm_ids")):
+        return None
+    candidates = set(scope["candidate_nm_ids"])
+    states = scope.get("assortment_state")
+    if (not isinstance(states, dict) or set(states) != set(map(str, candidates))
+            or any(s not in ("included", "excluded", "pending") for s in states.values())):
+        return None
+    working = {n for n in candidates if states[str(n)] == "included"}
+    excluded = {n for n in candidates if states[str(n)] == "excluded"}
+    required = scope.get("auto_required_nm_ids", [])
+    if (not _ids(required) or not set(required) <= candidates - excluded
+            or not _same_ids_if_present(scope, "working_nm_ids", working)
+            or not _same_ids_if_present(scope, "pending_nm_ids", candidates - working - excluded)
+            or not _same_ids_if_present(scope, "applicable_nm_ids", working | set(required))):
+        return None
+    return working | set(required), excluded
+
+
+def buyer_status_matches(status, receipt):
+    """Compare the retained transport verdict independently of SKU applicability."""
+    requested, received = receipt["requested_nm_ids"], receipt["received_nm_ids"]
+    missing = getattr(status, "missing_nm_ids", None)
+    return (status.kind == receipt.get("transport_kind") and type(getattr(status, "requested_count", None)) is int
+            and status.requested_count == len(requested) and type(getattr(status, "covered_count", None)) is int
+            and status.covered_count == len(received) and _ids(missing)
+            and set(missing) == set(requested) - set(received) == set(receipt["missing_nm_ids"]))
+
+
+def _buyer_projection_counts(evidence, rows, expected):
+    # The daily reader emits one independent count for each metric, possibly
+    # from different runs. A missing metric cannot be hidden by a good SKU count.
+    coverage = evidence.get("metric_coverage")
+    if coverage is None:
+        return "metric_coverage" not in evidence
+    if not isinstance(coverage, dict):
+        return False
+    for key in ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub", "effective_nonwallet_discount"):
+        item = coverage.get(key)
+        if (not isinstance(item, dict) or type(item.get("requested_count")) is not int
+                or item["requested_count"] != len(expected) or type(item.get("covered_count")) is not int
+                or item["covered_count"] != sum(row.get(key) is not None for row in rows)
+                or type(item.get("fresh_count", 0)) is not int
+                or not 0 <= item.get("fresh_count", 0) <= item["covered_count"]):
+            return False
+    return True
+
+
+def _qualify_buyer(source, catalog, day):
+    scopes = catalog.get("day_scopes") if isinstance(catalog, dict) else None
+    scope = scopes.get(day) if isinstance(scopes, dict) else None
+    selected = buyer_selection(scope, day)
+    if not source.get("valid_response") or not source.get("fresh"):
+        return
+    if not selected or not _version(catalog.get("catalog_version")) or catalog.get("error"):
+        if scope or source.get("transport_kind") == "incomplete":
+            source["response_complete"] = False
+        return
+    applicable, excluded = selected
+    requested, received = set(source["requested_nm_ids"]), set(source["received_nm_ids"])
+    candidates = set(scope["candidate_nm_ids"])
+    source.update(catalog_version=catalog["catalog_version"], scope_version=scope["scope_version"],
+                  buyer_applicable_nm_ids=sorted(applicable))
+    # Never add exempt cards to received_nm_ids or replace a lost price by zero.
+    source["response_complete"] = (candidates - excluded <= received <= requested <= candidates
+                                   and set(source["missing_nm_ids"]) == requested - received
+                                   and (source["transport_kind"] == "success" or source.get("partial_verified") is True))
+
+
 def campaign_coverage(data, day, *, roster=None, catalog=None, activity=None):
     """Validate the response before considering any independent omission proof."""
     expected = data.get("expected_campaign_ids")
@@ -473,11 +545,22 @@ def source_receipt(key, day, requested, status, payload, *, current=False):
         details["metric_times"] = {str(row["nm_id"]): buyer_times(row, day) for row in rows}
         fresh = bool(rows and all(details["metric_times"].values()))
         complete = (not clock_conflict and actual == day and len(received) == len(rows) == len(raw) > 0
+                    and _ids(list(requested)) and data.get("kind", status.kind) == status.kind
                     and (status.kind == "incomplete" or (status.kind == "success" and expected == received))
                     and set(received) <= set(expected) and data.get("requested_count", len(expected)) == len(expected)
                     and data.get("covered_count", len(rows)) == len(rows)
                     and _same_ids_if_present(data, "missing_nm_ids", set(expected) - set(received))
+                    and _same_ids_if_present(evidence, "requested_nm_ids", set(expected))
+                    and _buyer_projection_counts(evidence, rows, expected)
                     and evidence.get("projection_policy") == "authenticated_daily_independent_v2")
+        details.update(transport_kind=status.kind, valid_response=complete)
+        if status.kind == "incomplete":
+            details["partial_verified"] = bool(complete and data.get("kind") == "incomplete"
+                and type(data.get("requested_count")) is int and type(data.get("covered_count")) is int
+                and "missing_nm_ids" in data and evidence.get("eligible_scope_source") != "unknown_historical_roster"
+                and evidence.get("latest_run_status") not in ("busy", "error", "auth_unavailable")
+                and buyer_status_matches(status, dict(requested_nm_ids=expected, received_nm_ids=received,
+                    missing_nm_ids=data["missing_nm_ids"], transport_kind=status.kind)))
     elif key == "fin_report_daily":
         try:
             proof = validate_finance_daily_projection(payload, expected_date=day, expected_nm_ids=expected)
@@ -556,7 +639,7 @@ def source_receipt(key, day, requested, status, payload, *, current=False):
             _price_receipt(result, rows, evidence)
             # A valid measurement can survive a partial projection for a
             # different SKU, but the missing row still blocks full coverage.
-            result["response_complete"] &= not result["missing_nm_ids"]
+            result["response_complete"] &= not result["missing_nm_ids"] and status.kind == "success"
         _seal(result)
     return result
 
@@ -941,12 +1024,15 @@ def _scoped_calculations(source, catalog, day):
         return _seal(source)
     requested = set(source["requested_nm_ids"])
     members = requested - set(source.get("qualified_missing_nm_ids", []))
+    if key == BUYER:
+        members = set(source.get("buyer_applicable_nm_ids", requested))
     groups = {}
     version, _ = _ad_scope(catalog if isinstance(catalog, dict) else {}, day)
     if version:
         scope = catalog["day_scopes"][day]
         membership = scope.get("group_membership") or {}
-        if (set(scope["candidate_nm_ids"]) == requested and isinstance(membership, dict)
+        if ((set(scope["candidate_nm_ids"]) == requested or key == BUYER and members <= requested)
+                and isinstance(membership, dict)
                 and all(_version(membership.get(str(n))) for n in members)):
             for n in sorted(members):
                 groups.setdefault("GROUP:" + membership[str(n)], []).append(n)
@@ -964,7 +1050,7 @@ def _scoped_calculations(source, catalog, day):
                                       f.get("latest_complete", True) is False for f in facts)):
                 continue
             versions = dict(facts[0].get("input_versions", {key: source["observation_version"]}))
-            if name.startswith("GROUP:"):
+            if name.startswith("GROUP:") or key == BUYER and "buyer_applicable_nm_ids" in source:
                 versions["scope_version"] = version
             if key == "ads_compact" and source.get("verification_version"):
                 versions["verification_version"] = source["verification_version"]
@@ -999,6 +1085,8 @@ def bind_material_inputs(plan, conn, *, now, business_day, book, evidence_reader
                 _invalid(sources[key])
         if "ads_compact" in sources and sources["ads_compact"].get("version"):
             _qualify_ads(sources["ads_compact"], plan.metadata.get("sku_catalog_scopes", {}), day, independent)
+        if BUYER in sources and sources[BUYER].get("version"):
+            _qualify_buyer(sources[BUYER], plan.metadata.get("sku_catalog_scopes") or {}, day)
         for key in ("fin_report_daily", BUYER, "ads_compact"):
             if key in sources:
                 _scoped_calculations(sources[key], plan.metadata.get("sku_catalog_scopes") or {}, day)

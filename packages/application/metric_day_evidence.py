@@ -7,7 +7,7 @@ import math
 from zoneinfo import ZoneInfo
 
 from packages.application import metric_directory
-from packages.application.day_sources import _hash, _intact, bid_current
+from packages.application.day_sources import _hash, _intact, bid_current, buyer_selection, buyer_status_matches
 from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE as FBS
 from packages.application.personal_ui_store import digest
 from packages.application.sheet_vitrina_v1_inventory_planning import (
@@ -301,7 +301,7 @@ def _inputs(scopes, day, statuses, metadata):
     # The completed plan is authoritative. Some collectors expose the same
     # envelope via diagnostics on one or several LiveSourceStatus objects.
     envelopes = [metadata, _mapping(metadata.get("refresh_diagnostics"))]
-    previous, failed, partial_ads = {}, {}, []
+    previous, failed, partial_ads, buyer_statuses = {}, {}, [], []
     for status in statuses:
         if (status.column_date != day or getattr(status, "temporal_slot", "yesterday_closed") != "yesterday_closed"):
             continue
@@ -314,6 +314,8 @@ def _inputs(scopes, day, statuses, metadata):
             failed[key] = getattr(status, "kind", "unknown")
         if key == ADS and getattr(status, "kind", None) == "incomplete":
             partial_ads.append(status)
+        if key == BUYER:
+            buyer_statuses.append(status)
         if "metric_coverage_v1" in diagnostics:
             proof = _mapping(diagnostics["metric_coverage_v1"])
             previous[key] = proof if key not in previous and proof.get("source_key") == key else {}
@@ -352,6 +354,10 @@ def _inputs(scopes, day, statuses, metadata):
             # omission against the final catalog and every attempted batch.
             may_qualify = (key == ADS and status == "incomplete" and "response_complete" in r
                            and all(_same_ad_attempt(s, r) for s in partial_ads))
+            if key == BUYER and status == "incomplete":
+                may_qualify = (r.get("partial_verified") is True and r.get("sealed_observation") is True
+                               and "buyer_applicable_nm_ids" in r
+                               and all(buyer_status_matches(s, r) for s in buyer_statuses))
             sources[key] = dict(r, complete=may_qualify and r.get("complete") is True, status_kind=status)
     return public, sources, bool(dated or previous or "day_scopes" in public)
 
@@ -705,6 +711,19 @@ class Evidence:
             self.orders_known = full and set(self.orders) <= members and all(
                 number(qty) and qty >= 0 and int(qty) == qty for qty in self.orders.values())
         self.activity = {n: self._activity(n) for n in self.catalog}
+        buyer = self.sources.get(BUYER, {})
+        self.buyer_applicable = None
+        if not self.issue(BUYER) and buyer.get("sealed_observation") and self.scope is not None:
+            selection = buyer_selection(self.scope, self.day)
+            legacy_full = ("transport_kind" not in buyer and "buyer_applicable_nm_ids" not in buyer
+                           and selection and selection[0] == self.catalog == self.covered[BUYER])
+            if (not selection or not self.known
+                    or not legacy_full and ids(buyer.get("buyer_applicable_nm_ids")) != selection[0]
+                    or not self.catalog - selection[1] <= self.covered[BUYER]
+                    or (buyer.get("transport_kind") == "incomplete" and not buyer.get("partial_verified"))):
+                self.header[BUYER] = "coverage_unknown"
+            elif not legacy_full:
+                self.buyer_applicable = selection[0]
         self.dated_economics = bool(self.sources.get(ORDERS, {}).get("scalar_observation")
                                     or self.sources.get(ADS, {}).get("sealed_observation")
                                     or "expected_sku" in self.sources.get(CAPITAL, {}))

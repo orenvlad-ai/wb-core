@@ -21,7 +21,7 @@ APPROVED_CLOSURE_FAMILIES: tuple[str, ...] = ()
 WORKING_FUNNEL_METRICS = frozenset({
     'total_view_count', 'total_open_card_count', 'total_openCount',
     'avg_addToCartConversion', 'total_cartCount', 'avg_cartToOrderConversion',
-    'total_addToWishlistCount',
+    'total_addToWishlistCount', 'avg_effective_nonwallet_discount',
 })
 
 

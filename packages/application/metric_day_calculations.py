@@ -121,12 +121,14 @@ def _bound_observation(proof, source, row_id, members, result):
     sku = scope.startswith("SKU:")
     field = key if sku else key.removeprefix("total_").removeprefix("avg_")
     selected = set(members) - (proof.ad_exclusions if source == ADS else set())
+    if source == BUYER and not sku and proof.buyer_applicable is not None:
+        selected &= proof.buyer_applicable
     if not selected or not isinstance(result, dict) or not selected <= proof.covered[source]:
         return None
     versions = {source: receipt["observation_version"]}
     if field == "stock_total":
         versions[FBS] = receipt.get("fbs_version")
-    if scope.startswith("GROUP:"):
+    if scope.startswith("GROUP:") or source == BUYER and not sku and proof.buyer_applicable is not None:
         versions["scope_version"] = proof.scope_version
     if source == ADS and receipt.get("verification_version"):
         versions["verification_version"] = receipt["verification_version"]
