@@ -2,13 +2,15 @@
 from contextlib import contextmanager
 import json
 from dataclasses import asdict
+from datetime import date, timedelta
 import fcntl
 import time
 
 from packages.application.day_publication import Cell, DayChanged
 from packages.application.owned_history_native_ack import _object, source_stamp
-from packages.application.owned_history_worker_capability import read_json
-from packages.application.ready_publication import capture_authority, digest as ready_digest, TABLE
+from packages.application.owned_history_worker_capability import fingerprint, read_json
+from packages.application.ready_publication import (canonical, capture_authority, capture_expected, capture_history,
+    digest as ready_digest, readonly, TABLE)
 from packages.application.web_vitrina_history_compiler import NativeDatedCompiler, digest, unpack_table
 from packages.application.web_vitrina_history_store import HistoryStore
 from packages.application.web_vitrina_window_read_context import window_read_context
@@ -55,6 +57,84 @@ def _native_fence(conn, runtime, catalog=None):
         ORDER BY s.activated_at DESC,s.refreshed_at DESC,s.as_of_date DESC,s.bundle_version DESC''')]
     authority = capture_authority(runtime.runtime_dir, db_path=runtime.db_path)
     return digest(dict(alarms=alarms, ready=ready, authority=authority))
+
+
+def bind_history_operation(runtime, store, edition, base, anchor):
+    """Inside the native History writer. The edition hash commits to the exact intents.
+
+    No second lock, SQLite writer, or post-CURRENT side file. The witnessed
+    binding is still subject to both full reads and revalidation on recovery.
+    """
+    claim = anchor.get('day_operation')
+    if not claim:
+        return
+    day = (date.fromisoformat(anchor['window_to']) - timedelta(days=1)).isoformat()
+    vector = anchor['vector']
+    proof = store.day_proofs(edition).get(day)
+    if (base != anchor['base'] or claim['business_date'] != anchor['window_to']
+            or edition['consumed']['coverage'] != 'complete_live_native_v1'
+            or proof != dict(epoch=vector['epoch'], token=vector['dates'][day])):
+        raise DayChanged('day_history_anchor_changed')
+    with readonly(runtime.db_path) as conn:
+        if _native_fence(conn, runtime) != anchor['fence']:
+            raise DayChanged('day_history_fence_changed')
+        catalog = catalog_revisions(conn)
+        stamp = source_stamp(runtime.runtime_dir, runtime.db_path)
+    edition['day_delivery'] = dict(claim=claim, base=base, day=day, catalog=catalog,
+        binding=native_binding(day, proof, edition['days'][day], anchor['fence'], stamp, runtime.db_path))
+
+
+def history_operation_versions(root, op, owner, current):
+    """Recognize a switched CURRENT even if the worker never returned its proof."""
+    if not current:
+        return None
+    pointer = current['pointer']
+    before = op['before']['current']
+    base = before['pointer']['current'] if before else None
+    if pointer['current'] == base or pointer.get('previous') != base:
+        return None
+    edition = HistoryStore(root).edition(pointer['current'])  # checks the entire immutable digest
+    marker = edition.get('day_delivery')
+    if not isinstance(marker, dict) or not isinstance(marker.get('claim'), dict):
+        return None
+    claim = marker['claim']
+    if (marker.get('day') != op['day'] or marker.get('base') != base
+            or claim.get('cycle_id') != owner
+            or claim.get('business_date') != (date.fromisoformat(op['day']) + timedelta(days=1)).isoformat()
+            or not isinstance(claim.get('claims'), dict) or claim['claims'].get(op['part']) != fingerprint(op)
+            or not marker.get('binding') or not isinstance(marker.get('catalog'), dict)):
+        return None
+    return dict(op['ready'], history_edition_id=pointer['current'],
+                history_day_binding=marker['binding'], history_day_catalog_revisions=canonical(marker['catalog']))
+
+
+def prepared_ready_absent(conn, runtime, op):
+    """The Ready-only writer replaces the row and completes the intent in one transaction.
+
+    Under the same writer lock, a terminal owner's still-prepared intent
+    proves rollback only against its exact before-image. A separate book
+    transaction, a different attempt or an advanced target cannot use this.
+    """
+    rows = conn.execute('''SELECT attempt_id,kind,bundle_version,as_of_date,expected_digest,inputs_json,
+        book_operation_id,book_required,ready_required,state,book_version,after_digest,finished_at
+        FROM sheet_vitrina_v1_ready_publications WHERE operation_id=? LIMIT 2''',
+        (op['operation_id'],)).fetchall()
+    if len(rows) != 1:
+        return False
+    row = rows[0]
+    if (row['attempt_id'] != '1' or row['kind'] != 'ready' or row['as_of_date'] != op['day']
+            or row['state'] != 'prepared' or row['ready_required'] != 1 or row['book_required'] != 0
+            or any(row[k] is not None for k in ('book_operation_id','book_version','after_digest','finished_at'))):
+        return False
+    inputs = json.loads(row['inputs_json'])
+    authority = capture_authority(runtime.runtime_dir, db_path=runtime.db_path)
+    current = conn.execute("SELECT bundle_version FROM registry_upload_current_state WHERE slot=1").fetchone()
+    if (not current or row['bundle_version'] != current[0]
+            or not isinstance(inputs, dict) or inputs.get('authority') != authority
+            or inputs.get('prepared_book') is not None or inputs.get('history') != capture_history(conn)):
+        return False
+    expected = capture_expected(conn, bundle_version=row['bundle_version'], as_of_date=op['day'], authority=authority)
+    return expected.fingerprint == row['expected_digest']
 
 
 def _ready(conn, day, operation_id, attempt_id, *, accepted=None):

@@ -9,8 +9,10 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from packages.application.day_publication import (DayChanged, DayPublication, PARTS,
-    READY_FIELDS, reserve_ready, status)
-from packages.application.day_publication_readback import _ready, destination, hold
+    READY_FIELDS, reserve_history, reserve_ready, status)
+from packages.application.day_publication_readback import (
+    _ready, destination, history_operation_versions, hold, prepared_ready_absent)
+from packages.application.owned_history_worker_capability import fingerprint
 from packages.application.ready_publication import readonly
 
 
@@ -40,18 +42,29 @@ class CycleRecovery:
                 or receipt.get('business_date') != (date.fromisoformat(day) + timedelta(days=1)).isoformat()
                 or receipt.get('history_config_fingerprint') != self.config.fingerprint()):
             return None
+        unissued = False
         if op.get('initial'):
             if receipt['status'] not in {'failed', 'interrupted', 'degraded', 'complete'}:
                 return None
             versions = receipt.get('final_versions', {})
             stage = {s['stage']: s for s in receipt['stages']}
             last = stage.get('rolling14', {})
-            if op['target'] == 'history' and op['operation_id'] != owner:
-                return None
+            if op['target'] == 'history':
+                marker = receipt.get('day_publication', {}).get(part, {}).get('history_intent')
+                if op['operation_id'] != owner or (marker is not None and marker != fingerprint(op)):
+                    return None
             history_not_started = last.get('status') == 'pending' and not last.get('started_at')
         else:
-            result = receipt.get('day_recovery', {}).get(op['operation_id'], {})
-            if result.get('target') != op['target'] or result.get('revision') != op['revision']:
+            result = receipt.get('day_recovery', {}).get(op['operation_id'])
+            if result is None:
+                # The pending CAS precedes deliver(). That method durably
+                # records the operation before invoking either writer.
+                if receipt.get('day_recovery') or receipt['status'] not in {'failed', 'interrupted'}:
+                    return None
+                unissued = True
+                result = {}
+            elif (result.get('target') != op['target'] or result.get('revision') != op['revision']
+                    or ('intent' in result and result['intent'] != fingerprint(op))):
                 return None
             if not result.get('finished') and receipt['status'] not in {'failed', 'interrupted', 'degraded', 'complete'}:
                 return None
@@ -65,9 +78,15 @@ class CycleRecovery:
             if op['target'] == 'ready':
                 operation = op['operation_id']
                 rows = conn.execute('''SELECT attempt_id,state,ready_required FROM
-                    sheet_vitrina_v1_ready_publications WHERE operation_id=?''', (operation,)).fetchall()
+                    sheet_vitrina_v1_ready_publications WHERE operation_id=? LIMIT 2''', (operation,)).fetchall()
                 if not rows and dest == op['before']:
                     return dict(response, outcome='absent')
+                if unissued:
+                    return None
+                if (len(rows) == 1 and rows[0][1] == 'prepared' and dest == op['before']
+                        and receipt['status'] in {'failed', 'interrupted'}
+                        and prepared_ready_absent(conn, self.runtime, op)):
+                    return dict(response, outcome='absent', prepared_ready=True)
                 if len(rows) != 1 or tuple(rows[0][1:]) != ('complete', 1):
                     return None
                 attempt = rows[0][0]
@@ -78,9 +97,24 @@ class CycleRecovery:
                     versions = ready
                 return dict(response, outcome='applied', versions=versions,
                             history_not_started=history_not_started)
-            if (_matches(versions, op.get('ready')) and versions.get('history_edition_id')
-                    and versions.get('history_day_binding')):
-                return dict(response, outcome='applied', versions=versions)
+            if any(versions.get(k, v) != v for k, v in op['ready'].items()):
+                return None
+            current, before = dest['current'], op['before']['current']
+            edition_id = current['pointer']['current'] if current else None
+            base = before['pointer']['current'] if before else None
+            if (not unissued and edition_id and edition_id != base
+                    and versions.get('history_edition_id', edition_id) == edition_id):
+                # A newly switched edition must name our operation even when
+                # a receipt contains an otherwise identical set of versions.
+                observed = history_operation_versions(self.root, op, owner, current)
+                if observed and all(versions.get(k, v) == v for k, v in observed.items()):
+                    return dict(response, outcome='applied', versions=observed)
+                return None
+            if versions.get('history_edition_id') or versions.get('history_day_binding'):
+                if (_matches(versions, op['ready']) and versions.get('history_edition_id')
+                        and versions.get('history_day_binding')):
+                    return dict(response, outcome='applied', versions=versions)
+                return None
             # Only the matching terminal owner with an unchanged destination
             # can prove that no active pointer was moved. In-progress portions
             # are recovered by the native worker under its own pending proof.
@@ -88,10 +122,13 @@ class CycleRecovery:
                 return dict(response, outcome='absent')
         return None
 
+    def _owner(self):
+        from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
+        return RegistryUploadHttpEntrypoint._cycle_owned_worker_identity(self.entry, self.receipt)
+
     def deliver(self, op, accepted):
         from apps.web_vitrina_history_candidate_build import build_owned_cycle_history
-        from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
-        owner = RegistryUploadHttpEntrypoint._cycle_owned_worker_identity(self.entry, self.receipt)
+        owner = self._owner()
         day, part = op['day'], op['part']
         self.service._today(day, part)
         b = status(self.runtime, day, part)
@@ -110,7 +147,7 @@ class CycleRecovery:
                                 accepted=accepted)
                 if any(pin[k] != ready[k] for k in ('bundle_version','snapshot_id','refreshed_at')):
                     raise DayChanged('day_ready_changed')
-        data = dict(target=op['target'], revision=op['revision'])
+        data = dict(target=op['target'], revision=op['revision'], intent=fingerprint(op))
         self.receipt.setdefault('day_recovery', {})[op['operation_id']] = data
         self.store.write(self.receipt)
         if op['target'] == 'ready':
@@ -118,8 +155,9 @@ class CycleRecovery:
                 versions, _ = self.entry._cycle_publish_dated_ready(plan,
                     expected_business_date=self.receipt['business_date'])
         else:
-            proof = build_owned_cycle_history(runtime=self.runtime, config=self.config, cycle_owner=owner,
-                                              now=self.entry.now_factory())
+            with reserve_history(self.receipt, op):
+                proof = build_owned_cycle_history(runtime=self.runtime, config=self.config, cycle_owner=owner,
+                                                  now=self.entry.now_factory())
             versions = dict(ready, **{'history_' + k: str(v) for k,v in proof.items()})
         data.update(versions=versions, finished=True)
         self.store.write(self.receipt)
@@ -150,6 +188,11 @@ class CycleRecovery:
                 if actions and actions[0]['action'] == 'verify' and versions.get('history_day_binding'):
                     body = self.service.verify(day, part, operation_id=body['operation_id'], versions=versions)
                 elif actions and actions[0]['action'] == 'deliver':
+                    try:
+                        self._owner()  # Do not reserve a delivery without an admitted sender.
+                    except RuntimeError:
+                        result[part] = body['reason']
+                        break
                     body = self.service.recover(day, part, versions=versions, readback=self.readback,
                         deliver=self.deliver, limit=2, cycle_owner=self.receipt['cycle_id'])
                     result[part] = body['reason'] or 'confirmed'

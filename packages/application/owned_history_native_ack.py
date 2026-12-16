@@ -121,10 +121,17 @@ def verified_derived_state(store, anchor, target, deadline, *, first_baseline=Fa
     # Canonical status-only publication preserves every immutable day/catalog
     # and all other edition fields; it needs no compiler intent or resend.
     metadata_only = False
+    metadata = {'rolling14'}
+    if current_id != anchor['base'] and anchor.get('day_operation'):
+        delivery = (old or {}).get('day_delivery')
+        if (not isinstance(delivery, dict) or delivery.get('claim') != anchor['day_operation']
+                or delivery.get('base') != anchor['base']):
+            raise HistoryDelegationError('history_readback_current_superseded')
+        metadata.add('day_delivery')  # Only this exact owner's additional commitment.
     if current_id != anchor['base'] and anchor['base'] is not None:
         base = store.edition(anchor['base'])
-        metadata_only = ({key: value for key, value in old.items() if key != 'rolling14'} ==
-                         {key: value for key, value in base.items() if key != 'rolling14'}
+        metadata_only = ({key: value for key, value in old.items() if key not in metadata} ==
+                         {key: value for key, value in base.items() if key not in metadata}
                          and old.get('rolling14') == rolling)
     # A changed CURRENT must be this exact target, not a newly adopted base.
     if current_id != anchor['base']:

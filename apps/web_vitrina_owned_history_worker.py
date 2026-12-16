@@ -252,6 +252,8 @@ def execute(cap, channel=None):
                  "source": cap["source"], "runtime_contract_digest": cap["runtime_contract_digest"],
                  "formula_epoch": cap["formula_epoch"], "source_dates": source_dates,
                  "scope_dates": scope_dates, "backfill_dates": backfill_dates}
+        if cap.get("day_operation") and cap["owner_kind"] == "cycle":
+            value["day_operation"] = cap["day_operation"]
         _bound(cap)
         return {"status": "captured", "anchor": value}
     if (not isinstance(anchor, dict) or anchor["now"] != cap["now"]
@@ -345,7 +347,9 @@ def execute(cap, channel=None):
     class AnchoredStore(HistoryStore):
         def _commit_rolling(self, edition, current_id, deadline_monotonic, approval, writer_fd):
             from packages.application.day_publication_protection import check_history
+            from packages.application.day_publication_readback import bind_history_operation
             check_history(runtime, self, edition, current_id, deadline_monotonic or deadline)
+            bind_history_operation(runtime, self, edition, current_id, anchor)
             return super()._commit_rolling(edition, current_id, deadline_monotonic, approval, writer_fd)
 
         def update(self, **args):
