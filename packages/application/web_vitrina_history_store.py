@@ -151,6 +151,22 @@ class HistoryStore:
             raise HistoryUnavailable("history_edition_corrupt")
         return edition
 
+    def _write_checked_day(self, unit, catalog_id, deadline):
+        if "fulfillment" not in unit:
+            return self._write_day(unit)
+        from packages.application.fulfillment_history import verify
+        verify(unit)
+        expected = digest(unit)
+        ref = self._write_day(unit)
+        if ref != expected:
+            raise ValueError("fulfillment_history_object_mismatch")
+        self._check_checkpoint(unit["date"], ref, catalog_id, deadline)
+        return ref
+
+    def _check_checkpoint(self, day, ref, catalog_id, deadline):
+        from packages.application.owned_history_native_ack import _object
+        _object(self, day, ref, catalog_id, deadline or float("inf"))
+
     def _write_day(self, unit: dict) -> str:
         if unit.get("contract") != CONTRACT or not unit.get("cells"):
             raise ValueError("invalid compiler day")
@@ -239,6 +255,8 @@ class HistoryStore:
             recomputes = 0
             for day in sorted(vector["dates"]):
                 if day in pending["refs"]:
+                    if not current or pending["refs"][day] != current["days"].get(day):
+                        self._check_checkpoint(day, pending["refs"][day], catalog_id, deadline_monotonic)
                     continue
                 if recomputes >= max_recomputes or (
                     deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
@@ -253,7 +271,7 @@ class HistoryStore:
                     raise ValueError("compiler context mismatch")
                 if set(unit["cells"]) != set(catalog["rows"]):
                     raise ValueError("compiler row set mismatch")
-                pending["refs"][day] = self._write_day(unit)
+                pending["refs"][day] = self._write_checked_day(unit, catalog_id, deadline_monotonic)
                 recomputes += 1
                 _atomic(pending_path, pending)
                 journal_log.event("history_day", "checkpoint", "written", day=day)
@@ -456,6 +474,8 @@ class HistoryStore:
                     proof = {"epoch": vector["epoch"], "token": vector["dates"][day]}
                     if (previous.get("day_proofs", {}).get(day) == proof and
                             previous.get("day_catalogs", {}).get(day) == fresh_id):
+                        if previous["refs"][day] != refs.get(day):
+                            self._check_checkpoint(day, previous["refs"][day], fresh_id, deadline_monotonic)
                         refs[day] = previous["refs"][day]
                         proofs[day] = proof
                         day_catalogs[day] = fresh_id
@@ -486,7 +506,7 @@ class HistoryStore:
                     raise ValueError("compiler context mismatch")
                 if set(unit["cells"]) != set(catalog["rows"]):
                     raise ValueError("compiler row set mismatch")
-                refs[day] = self._write_day(unit)
+                refs[day] = self._write_checked_day(unit, fresh_id, deadline_monotonic)
                 proofs[day] = proof
                 day_catalogs[day] = fresh_id
                 recomputes += 1
@@ -723,6 +743,8 @@ class HistoryStore:
         check_deadline()
         members, availability = set(), {}
         source_provenance_by_day = {}
+        from packages.application.fulfillment_history import has_capital
+        fulfillment = {}
         day_catalogs = self.day_catalogs(edition)
         catalogs = {edition["catalog"]: catalog}
         def day_catalog(day):
@@ -743,6 +765,13 @@ class HistoryStore:
                 raise HistoryUnavailable("history_day_members_invalid")
             members.update(meta["members"])
             availability[day] = meta["accepted_ready_available"]
+            if "fulfillment" in meta:
+                fulfillment[day] = deepcopy(meta["fulfillment"])
+            elif has_capital(meta):
+                # Legacy objects are immutable. This is a read-time notice,
+                # not a proof of the new method or permission to recompile.
+                fulfillment[day] = dict(date=day, state="retained", reason="legacy_requires_review",
+                                        retained_object=edition["days"][day])
             source_provenance_by_day[day] = meta.get("source_metric_provenance", {})
         selected = [rid for rid in catalog["order"] if rid in members]
         if exclude_metrics:
@@ -852,6 +881,8 @@ class HistoryStore:
             "offset": offset, "rows": list(rows.values()), "next_offset": (
                 offset + len(selected) if offset + len(selected) < total else None),
             "archive_status": {k: v for k, v in edition.get("rolling14", {}).items() if k != "daily_sales"}}
+        if fulfillment:
+            result["fulfillment_by_date"] = fulfillment
         if len(_json(result)) > self.max_reply_bytes:
             raise HistoryUnavailable("history_reply_limit")
         return result

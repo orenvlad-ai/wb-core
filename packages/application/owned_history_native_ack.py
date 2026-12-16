@@ -95,6 +95,12 @@ def _object(store, day, ref, catalog_id, deadline):
     if (unit['date'] != day or unit['context_epoch'] != catalog['context_epoch']
             or set(cells) != set(catalog['rows']) or digest(unit) != ref):
         raise HistoryDelegationError('history_dated_object_corrupt')
+    from packages.application.fulfillment_history import verify
+    try:
+        verify(unit)
+    except ValueError as exc:
+        raise HistoryDelegationError('history_dated_object_corrupt') from exc
+    return unit
 
 
 def verified_derived_state(store, anchor, target, deadline, *, first_baseline=False):

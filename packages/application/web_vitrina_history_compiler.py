@@ -187,6 +187,7 @@ class NativeDatedCompiler:
                 for cell in row.cells]) for row in model.rows],
                 groups=[replace(g, label=labels.get(g.group_id, g.label)) for g in model.groups])
         table = compact_adapter_payload(build_web_vitrina_gravity_table_adapter(model))
+        table["fulfillment"] = contract.meta.warehouse_business_projection.get("fulfillment", {})
         # Source-owned, dated evidence stays outside the fixed 16-field cell
         # encoding. Legacy objects with no evidence retain their exact hash.
         provenance = {row.row_id: {day: details["source_provenance"]
@@ -226,6 +227,7 @@ class NativeDatedCompiler:
         return {"contract": CONTRACT, "date": day,
             "context_epoch": self.context_epoch,
             "accepted_ready_available": self.availability[day],
+            **({"fulfillment": table["fulfillment"][day]} if day in table.get("fulfillment", {}) else {}),
             "members": membership,
             **({'source_metric_quality': source_quality} if source_quality is not None else {}),
             **({'source_metric_provenance': provenance} if provenance else {}),

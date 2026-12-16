@@ -159,7 +159,8 @@ def execute(cap, channel=None):
             return vector
 
     adapter = AnchoredAdapter(db_path=runtime.db_path, runtime_dir=runtime_dir,
-        cache_dir=root / "proofs", now=now, date_from=source_dates[0], date_to=source_dates[-1], formula_epoch=cap["formula_epoch"])
+        cache_dir=root / "proofs", now=now, date_from=source_dates[0], date_to=source_dates[-1], formula_epoch=cap["formula_epoch"],
+        historical_receipt=historical)
     # Canonical contiguous source context. Only rolling_scope may be written;
     # intervening archive dates are read without enrollment or re-evaluation.
     store = HistoryStore(root / "history")
@@ -217,7 +218,7 @@ def execute(cap, channel=None):
                     raise HistoryDelegationError("history_closed_receipt_changed")
                 canonical_adapter = LiveNativeAdapter(db_path=runtime.db_path, runtime_dir=runtime_dir,
                     cache_dir=root / "proofs", now=now, date_from=source_dates[0], date_to=source_dates[-1],
-                    formula_epoch=cap["formula_epoch"])
+                    formula_epoch=cap["formula_epoch"], historical_receipt=historical)
                 native = closed.validate_native_readonly(value=value, adapter=canonical_adapter, store=store,
                     backfill_dates=tuple(binding["dates"]))
                 if (native["vector"] != anchor["vector"] or native["fence"] != anchor["fence"]
@@ -226,7 +227,8 @@ def execute(cap, channel=None):
                 observed["closed"] = {key: native[key] for key in ("receipt_digest", "native")}
             if observed['terminal'] and historical is not None:
                 canonical_adapter=LiveNativeAdapter(db_path=runtime.db_path,runtime_dir=runtime_dir,cache_dir=root/'proofs',
-                    now=now,date_from=source_dates[0],date_to=source_dates[-1],formula_epoch=cap['formula_epoch'])
+                    now=now,date_from=source_dates[0],date_to=source_dates[-1],formula_epoch=cap['formula_epoch'],
+                    historical_receipt=historical)
                 native=historical.validate_native_readonly(adapter=canonical_adapter,store=store,now=now)
                 if native['vector']!=anchor['vector'] or native['fence']!=anchor['fence'] or native['current']!=observed['current']:
                     raise HistoryDelegationError('historical_history_native_anchor_changed')

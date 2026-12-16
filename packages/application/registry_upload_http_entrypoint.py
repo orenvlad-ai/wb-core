@@ -7384,7 +7384,9 @@ class RegistryUploadHttpEntrypoint:
 
     def handle_warehouses_overview_request(self) -> dict[str, Any]:
         functional = self.warehouse_functional_block.overview()
-        return functional if functional.get("status") == "ready" else self.warehouse_stocks_block.overview()
+        from packages.application.fulfillment_capital import warehouse_overview
+        overview = functional if functional.get("status") == "ready" else self.warehouse_stocks_block.overview()
+        return warehouse_overview(overview, self._http_fbs_inventory_snapshot())
 
     def _http_fbs_inventory_snapshot(self):
         block = self.web_vitrina_block
