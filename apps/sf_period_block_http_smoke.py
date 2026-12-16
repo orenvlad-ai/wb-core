@@ -60,7 +60,7 @@ def main() -> None:
         {"nm_id": 210183919, "feedback_rating": 4.8},
         {"nm_id": 210184534, "feedback_rating": 0},
     ]
-    print("http-smoke-check passed")
+    print("sf_period HTTP smoke passed (loopback only, no WB request)")
 
 
 if __name__ == "__main__":
