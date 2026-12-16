@@ -209,11 +209,13 @@ class ShellBackedWebSourceCurrentSync:
         raise ValueError(f"unsupported closed-day web-source source_key: {source_key}")
 
     def _collector_command(self, source_key: str, snapshot_date: str) -> list[str]:
+        context = PROBE.get()
+        scope = ["--runtime-dir", str(context[2])] if context and context[2] else []
         return [str(self.config.wb_web_bot_dir / "venv" / "bin" / "python"),
                 str(Path(__file__).resolve().parents[2] / "apps" / "seller_portal_web_source_collect.py"),
                 "--source-key", source_key, "--date", snapshot_date,
                 "--canonical-env", str(self.config.wb_ai_dir / ".env"),
-                "--bot-dir", str(self.config.wb_web_bot_dir), "--write-source"]
+                "--bot-dir", str(self.config.wb_web_bot_dir), *scope, "--write-source"]
 
     def _is_enabled(self) -> bool:
         if self.config.mode == "off":
@@ -406,6 +408,26 @@ class ShellBackedWebSourceCurrentSync:
 
     def _ensure_seller_portal_session_ready(self) -> None:
         context = PROBE.get()
+        if context and context[2]:
+            from apps.seller_portal_automation_guard import seller_portal_automation_lock
+            from packages.application import wb_login
+            from uuid import uuid4
+            root = context[2]
+            with seller_portal_automation_lock(runtime_dir=root, owner="wb_login", purpose="source",
+                    run_id=uuid4().hex, expected_max_seconds=50, inherit_operation=True):
+                generation = wb_login.seller_profile(self.config.wb_web_bot_dir / "storage_state.json",
+                                                     self.config.canonical_supplier_id)
+                state = wb_login.read(root, "seller")
+                if wb_login.fresh(state, generation, context[1]()) and state.get("access") != "unknown":
+                    access = state["access"]
+                    seller_evidence(access, generation=generation, checked=state["checked_at"])
+                    if access == "valid":
+                        return
+                    raise RuntimeError("seller_portal_session_invalid: " + access)
+                return self._check_seller(context)
+        self._check_seller(context)
+
+    def _check_seller(self, context):
         deadline = monotonic() + min(self.config.timeout_sec, 45)
         for attempt in range(2):
             try:
@@ -413,7 +435,7 @@ class ShellBackedWebSourceCurrentSync:
                 return
             except (subprocess.TimeoutExpired, OSError, RuntimeError) as error:
                 if str(error).startswith("seller_portal_session_missing"):
-                    seller_evidence("login_required")
+                    seller_evidence("unknown")
                     raise
                 if not str(error).startswith("seller_portal_session_probe_failed"):
                     if not isinstance(error, (subprocess.TimeoutExpired, OSError)):
@@ -433,6 +455,8 @@ class ShellBackedWebSourceCurrentSync:
                 "storage_state.json is missing; manual seller portal login is required"
             )
 
+        from packages.application.wb_login import seller_profile
+        generation = seller_profile(storage_state_path, self.config.canonical_supplier_id)
         bot_python = self.config.wb_web_bot_dir / "venv" / "bin" / "python"
         bot_env = _build_env(self.config.wb_web_bot_dir / ".env")
         probe = subprocess.run(
@@ -440,7 +464,7 @@ class ShellBackedWebSourceCurrentSync:
                 str(bot_python),
                 "-c",
                 _SELLER_PORTAL_SESSION_PROBE_SCRIPT,
-                str(storage_state_path),
+                str(storage_state_path), str(self.config.canonical_supplier_id or ""),
             ],
             cwd=str(self.config.wb_web_bot_dir),
             env=bot_env,
@@ -472,48 +496,51 @@ class ShellBackedWebSourceCurrentSync:
                 "seller_portal_session_probe_failed: invalid probe JSON output"
             ) from exc
 
-        if bool(payload.get("ok")):
+        if generation != seller_profile(storage_state_path, self.config.canonical_supplier_id):
+            raise RuntimeError("seller_portal_session_probe_failed: profile_changed")
+        if payload.get("ok") is True:
             expected_supplier_id = str(self.config.canonical_supplier_id or "").strip()
-            if expected_supplier_id:
-                supplier_context = payload.get("supplier_context")
-                current_supplier_id = ""
-                if isinstance(supplier_context, dict):
-                    current_supplier_id = (
-                        str(supplier_context.get("current_supplier_id") or "").strip()
-                        or str(supplier_context.get("analytics_supplier_id") or "").strip()
+            if not expected_supplier_id:
+                raise RuntimeError("seller_portal_session_probe_failed: supplier_not_configured")
+            supplier_context = payload.get("supplier_context")
+            current_supplier_id = ""
+            if isinstance(supplier_context, dict):
+                current_supplier_id = (
+                    str(supplier_context.get("current_supplier_id") or "").strip()
+                    or str(supplier_context.get("analytics_supplier_id") or "").strip()
+                )
+                unique_supplier_ids = {
+                    str(value or "").strip()
+                    for value in (
+                        supplier_context.get("current_supplier_id"),
+                        supplier_context.get("current_supplier_external_id"),
+                        supplier_context.get("analytics_supplier_id"),
                     )
-                    unique_supplier_ids = {
-                        str(value or "").strip()
-                        for value in (
-                            supplier_context.get("current_supplier_id"),
-                            supplier_context.get("current_supplier_external_id"),
-                            supplier_context.get("analytics_supplier_id"),
-                        )
-                        if str(value or "").strip()
-                    }
-                else:
-                    unique_supplier_ids = set()
-                if not unique_supplier_ids:
-                    raise RuntimeError("seller_portal_session_probe_failed: supplier_unknown")
-                if unique_supplier_ids != {expected_supplier_id}:
-                    seller_evidence("wrong_org" if expected_supplier_id not in unique_supplier_ids else "unknown")
-                    expected_label = str(self.config.canonical_supplier_label or "").strip()
-                    details = "; ".join(
-                        part
-                        for part in [
-                            f"expected_supplier_id={expected_supplier_id}",
-                            f"expected_supplier_label={expected_label}" if expected_label else "",
-                            f"current_supplier_id={current_supplier_id}" if current_supplier_id else "",
-                        ]
-                        if part
-                    )
-                    raise RuntimeError(f"seller_portal_wrong_supplier: {details}")
-                seller_evidence("valid")
+                    if str(value or "").strip()
+                }
+            else:
+                unique_supplier_ids = set()
+            if not unique_supplier_ids:
+                raise RuntimeError("seller_portal_session_probe_failed: supplier_unknown")
+            if unique_supplier_ids != {expected_supplier_id}:
+                seller_evidence("wrong_org" if expected_supplier_id not in unique_supplier_ids else "unknown", generation=generation)
+                expected_label = str(self.config.canonical_supplier_label or "").strip()
+                details = "; ".join(
+                    part
+                    for part in [
+                        f"expected_supplier_id={expected_supplier_id}",
+                        f"expected_supplier_label={expected_label}" if expected_label else "",
+                        f"current_supplier_id={current_supplier_id}" if current_supplier_id else "",
+                    ]
+                    if part
+                )
+                raise RuntimeError(f"seller_portal_wrong_supplier: {details}")
+            seller_evidence("valid", generation=generation)
             return
 
         reason = str(payload.get("reason") or "")
         if reason in {"login_page", "login_redirect", "two_factor_required", "security_challenge"}:
-            seller_evidence("login_required" if reason.startswith("login_") else reason)
+            seller_evidence("login_required" if reason.startswith("login_") else reason, generation=generation)
             raise RuntimeError(f"seller_portal_session_invalid: {reason}")
         raise RuntimeError("seller_portal_session_probe_failed: unconfirmed")
 
@@ -648,13 +675,16 @@ for target in (False,True):
 print(json.dumps(qualified_serving_state(source_key,snapshot_date,*rows)))
 """
 
-_SELLER_PORTAL_SESSION_PROBE_SCRIPT = r"""
+_SELLER_PORTAL_SESSION_PROBE_SCRIPT = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from packages.adapters.seller_portal_login_surface import surface
+""" + r"""
+import time
 import json
 import sys
 import base64
 from pathlib import Path
-from urllib.parse import urlparse
-
 from playwright.sync_api import sync_playwright
 
 
@@ -664,7 +694,6 @@ if not storage_state_path.exists():
     raise SystemExit(0)
 
 auth_validate_statuses = []
-body_text = ""
 final_url = ""
 title = ""
 current_supplier_id = ""
@@ -691,88 +720,42 @@ with sync_playwright() as playwright:
         wait_until="domcontentloaded",
         timeout=30000,
     )
-    page.wait_for_timeout(3000)
-    final_url = page.url
-    title = page.title()
-    try:
-        body_text = " ".join(page.locator("body").inner_text().split()).lower()
-    except Exception:
-        body_text = ""
-    try:
-        cookies = context.cookies(["https://seller.wildberries.ru"])
-    except Exception:
-        cookies = []
-    for cookie in cookies:
-        name = str(cookie.get("name") or "").strip()
-        if name == "x-supplier-id":
-            current_supplier_id = str(cookie.get("value") or "").strip()
-        if name == "x-supplier-id-external":
-            current_supplier_external_id = str(cookie.get("value") or "").strip()
-    try:
-        raw_analytics = page.evaluate("() => window.localStorage.getItem('analytics-external-data') || ''")
-    except Exception:
-        raw_analytics = ""
-    if raw_analytics:
+    expected = sys.argv[2] if len(sys.argv) > 2 else ""
+    deadline = time.monotonic() + 18
+    while True:
+        final_url = page.url
+        reason = surface(page)
         try:
-            decoded = json.loads(base64.b64decode(raw_analytics).decode("utf-8"))
+            supplier_cookies = [(item["name"], item.get("value", "").strip())
+                for item in context.cookies(["https://seller.wildberries.ru"])
+                if item.get("name") in {"x-supplier-id", "x-supplier-id-external"}]
+            cookies = dict(supplier_cookies)
+            raw = page.evaluate("() => window.localStorage.getItem('analytics-external-data') || ''")
+            analytics = json.loads(base64.b64decode(raw).decode("utf-8")) if raw else {}
+            current_supplier_id = cookies.get("x-supplier-id", "")
+            current_supplier_external_id = cookies.get("x-supplier-id-external", "")
+            analytics_supplier_id = str(analytics.get("idSupplier") or "").strip()
+            analytics_user_id = str(analytics.get("idUser") or "").strip()
         except Exception:
-            decoded = {}
-        analytics_supplier_id = str(decoded.get("idSupplier") or "").strip()
-        analytics_user_id = str(decoded.get("idUser") or "").strip()
+            current_supplier_id = current_supplier_external_id = analytics_supplier_id = analytics_user_id = ""
+        ids = {current_supplier_id, current_supplier_external_id, analytics_supplier_id} - {""}
+        if ids:
+            ids.update(value for _, value in supplier_cookies if value)
+        body_markers = {"login_page": reason == "login_page", "captcha_or_challenge": reason == "security_challenge",
+                        "access_denied": reason == "access_denied"}
+        has_validate_401 = 401 in auth_validate_statuses
+        if reason in {"report", "unverified_page"} and has_validate_401:
+            reason = "validate_401"
+        if reason == "report":
+            reason = "valid" if len(ids) == 1 and page.url == final_url else "unverified_page"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (reason == "valid" and (not expected or ids == {expected})) or reason in {
+                "login_page", "login_redirect", "two_factor_required", "security_challenge", "access_denied"}:
+            break
+        page.wait_for_timeout(min(500, max(1, int(remaining * 1000))))
+    title = page.title()
     browser.close()
 
-host = urlparse(final_url).hostname
-login_redirect = host == "seller-auth.wildberries.ru"
-has_validate_401 = 401 in auth_validate_statuses
-body_markers = {
-    "login_page": any(
-        marker in body_text
-        for marker in (
-            "вход в wb партнёры",
-            "вход на портал",
-            "введите номер телефона",
-            "введите телефон для входа",
-        )
-    ),
-    "captcha_or_challenge": any(
-        marker in body_text
-        for marker in (
-            "captcha",
-            "капча",
-            "подтвердите, что вы не робот",
-            "checking your browser",
-            "security check",
-            "challenge",
-        )
-    ),
-    "access_denied": any(
-        marker in body_text
-        for marker in (
-            "доступ запрещ",
-            "access denied",
-            "forbidden",
-        )
-    ),
-}
-seller_page = host == "seller.wildberries.ru"
-if not (seller_page or login_redirect):
-    reason = "unexpected_page"
-elif body_markers["captcha_or_challenge"]:
-    reason = "security_challenge"
-elif body_markers["access_denied"]:
-    reason = "access_denied"
-elif any(marker in body_text for marker in ("введите код", "код из смс", "отправили код")):
-    reason = "two_factor_required"
-elif login_redirect or body_markers["login_page"]:
-    reason = "login_redirect" if login_redirect else "login_page"
-elif has_validate_401:
-    reason = "validate_401"
-elif any(200 <= status < 300 for status in auth_validate_statuses) or (
-        (current_supplier_id or analytics_supplier_id)
-        and any(marker in body_text for marker in ("мои поисковые запросы", "поисковые запросы", "аналитика продавца"))):
-    reason = "valid"
-else:
-    reason = "unverified_page"
 ok = reason == "valid"
 explicit = reason in {"login_redirect", "login_page", "two_factor_required", "security_challenge"}
 print(
@@ -784,7 +767,7 @@ print(
             "final_url": final_url,
             "title": title,
             "body_markers": body_markers,
-            "body_excerpt": body_text[:360] if not ok else "",
+            "body_excerpt": "",
             "auth_validate_statuses": auth_validate_statuses[-10:],
             "has_validate_401": has_validate_401,
             "supplier_context": {

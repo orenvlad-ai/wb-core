@@ -192,7 +192,7 @@ def _sources_payload(now: str) -> dict[str, object]:
             "collectors": ["Контрольная цена WB Buyer"],
         },
         "bots": {
-            key: {"access": "valid", "result": "success", "verified_at": LOGIN_CHECKED_AT,
+            key: {"access": "valid", "fresh": True, "result": "success", "verified_at": LOGIN_CHECKED_AT,
                   "last_success": PRICE_MEASURED_AT, "checked_at": now}
             for key in ("buyer", "seller")
         },
@@ -239,52 +239,17 @@ def main() -> None:
             page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
             page.wait_for_function("() => !document.querySelector('#sellerSourceBadge').hidden")
             panel = page.locator('[data-settings-group-panel="sources-sessions"]')
-            assert panel.is_visible() and panel.locator("[data-source-card]").count() == 2
-            assert panel.locator(".wb-info:visible").count() == 2
-            assert not panel.locator(".wb-login:visible").count()
-            assert not any("spp-proxy" in path for _, path in server.calls)
-            page.locator("#sellerSourceCard .wb-info").click()
-            assert "7 из 7" in page.locator("#sellerSourceHealth").inner_text()
-            with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_SOURCES_SESSIONS_PATH):
-                page.locator("#sellerDetails [data-status-reload]").click()
-            for path in (DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH, DEFAULT_WB_BUYER_SESSION_CHECK_PATH,
-                         DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH):
-                assert not any(route == path for _, route in server.calls)
-            server.seller_health_warning = True
-            page.locator('[data-source-check="seller"]').click()
-            page.wait_for_function("() => document.querySelector('#sellerSourceError').textContent.includes('кеш')")
-            assert not server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH))
-            with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH):
-                page.locator('[data-source-check="transit"]').click()
-            assert server.calls.get(("POST", DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH)) == 1
-            page.keyboard.press("Escape")
-            page.locator("#buyerSourceCard .wb-info").click()
-            with page.expect_response(lambda res: urlparse(res.url).path == DEFAULT_WB_BUYER_SESSION_CHECK_PATH):
-                page.locator('[data-source-check="buyer"]').click()
-            page.wait_for_function("() => document.querySelector('#buyerSourceHealth').textContent.includes('139 ₽')")
-            assert "144 ₽ без WB Кошелька" in page.locator("#buyerSourceHealth").inner_text()
-            assert not any("spp-proxy" in path for _, path in server.calls)
-            assert not server.calls.get(("POST", DEFAULT_WB_BUYER_RECOVERY_START_PATH))
-            assert not server.calls.get(("POST", DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH))
-
-            page.locator("#sourceDetails .wb-close").click()
-            for width in (760, 560, 360):
-                page.set_viewport_size({"width": width, "height": 900})
-                page.wait_for_timeout(100)
-                geometry = page.evaluate(
-                    """() => ({
-                      viewport: document.documentElement.clientWidth,
-                      documentWidth: document.documentElement.scrollWidth,
-                      cardOverflow: Array.from(document.querySelectorAll('[data-source-card]')).some((node) => node.scrollWidth > node.clientWidth + 1)
-                    })"""
-                )
-                if geometry["documentWidth"] > geometry["viewport"] + 1 or geometry["cardOverflow"]:
-                    raise AssertionError(f"sources/session cards overflow at {width}px: {geometry}")
-            page.screenshot(path=str(Path(tmp) / "settings-sources-sessions.png"), full_page=True)
-            if page_errors or console_errors:
-                raise AssertionError(f"browser errors: page={page_errors} console={console_errors}")
+            assert panel.locator("[data-source-card]").count() == 2
+            assert panel.locator("button:visible").count() == 0
+            assert panel.inner_text().count("Вход подтверждён") == 2
+            assert server.calls.get(("POST", DEFAULT_SOURCES_SESSIONS_PATH))
+            for method, path in server.calls:
+                assert "transit" not in path and "spp-proxy" not in path
+                if method == "POST":
+                    assert path == DEFAULT_SOURCES_SESSIONS_PATH, path
+            assert not page_errors, page_errors
             browser.close()
-    print("sheet_vitrina_v1_settings_sources_sessions_browser_smoke: OK")
+    print("Settings automatic access request, no transit or price on open: OK")
 
 
 if __name__ == "__main__":

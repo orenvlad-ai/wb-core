@@ -363,7 +363,9 @@ def _assert_storage_state_rollback_on_post_save_probe_failure() -> None:
 
         def fake_probe(path: Path) -> dict[str, object]:
             probe_calls.append(path)
-            if path == config.storage_state_path and len(probe_calls) == 2:
+            if len(probe_calls) == 2:
+                assert path != config.storage_state_path
+                assert json.loads(config.storage_state_path.read_text()) == original_payload
                 return {"ok": False, "status": "seller_portal_session_invalid", "reason": "post_save_probe_failed"}
             return {
                 "ok": True,
@@ -371,25 +373,15 @@ def _assert_storage_state_rollback_on_post_save_probe_failure() -> None:
                 "supplier_context": MODULE.read_storage_state_supplier_context(path),
             }
 
-        try:
-            MODULE.run_login_capture(
-                config,
-                probe_fn=fake_probe,
-                playwright_factory=lambda: _FakePlaywright(),
-                sleep_fn=lambda _seconds: None,
-                visual_ready_fn=lambda _display: True,
-            )
-        except RuntimeError as exc:
-            if "previous storage_state restored from backup" not in str(exc):
-                raise AssertionError(f"rollback error must be explicit, got {exc}") from exc
-        else:
-            raise AssertionError("run_login_capture must fail when post-save storage_state validation fails")
+        result = MODULE.run_login_capture(
+            config, probe_fn=fake_probe, playwright_factory=lambda: _FakePlaywright(),
+            sleep_fn=lambda _seconds: None, visual_ready_fn=lambda _display: True)
+        assert result["run_failure_code"] == "reopen_unconfirmed"
+        assert not list(config.storage_state_path.parent.glob(".seller-*.json"))
 
         restored = json.loads(config.storage_state_path.read_text(encoding="utf-8"))
         if restored != original_payload:
             raise AssertionError(f"storage_state.json must be restored from backup, got {restored}")
-        if not list(config.state_dir.glob("storage_state.backup.*.json")):
-            raise AssertionError("safe-write path must leave a backup for failed post-save validation")
 
 
 def _start_refresh_server() -> tuple[ThreadingHTTPServer, dict[str, int]]:

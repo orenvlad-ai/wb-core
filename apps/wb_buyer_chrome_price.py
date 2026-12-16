@@ -222,19 +222,21 @@ def _read_in_runner(nm_id: int, *, access_only: bool = False) -> dict[str, Any]:
         while time.monotonic() < deadline:
             surface = pipe.visible_surface()
             if surface in {"phone", "sms", "challenge"}:
-                return _session_failure(nm_id, surface)
+                return _observed_failure(nm_id, surface)
             if surface == "account":
                 result.update(session_status="authenticated_surface", authenticated_session_proof=True, session_checked_at=datetime.now(timezone.utc).isoformat())
                 break
             time.sleep(1)
         else:
-            return _session_failure(nm_id, surface)
+            return _observed_failure(nm_id, surface)
         targets = pipe.call("Target.getTargets").get("targetInfos") or []
         account = next((target for target in targets[:30] if target.get("type") == "page" and
                         urlparse(str(target.get("url") or "")).hostname == "www.wildberries.ru" and
                         urlparse(str(target.get("url") or "")).path.startswith("/lk")), None)
         if not account:
-            return _session_failure(nm_id, "unknown")
+            return _observed_failure(nm_id, "unknown")
+        from packages.application.wb_login import chrome_observation
+        chrome_observation("valid", result["session_checked_at"], "access" if access_only else "source")
         if access_only:
             return dict(result, status="access_confirmed", reason="", card_attempted=False)
         session = str(pipe.call("Target.attachToTarget", {"targetId": account["targetId"], "flatten": True}).get("sessionId") or "")
@@ -290,13 +292,22 @@ def _read_in_runner(nm_id: int, *, access_only: bool = False) -> dict[str, Any]:
             raise RuntimeError("buyer price browser cleanup failed")
 
 
+def _observed_failure(nm_id, surface):
+    from packages.application.wb_login import chrome_observation
+    row = _session_failure(nm_id, surface)
+    access = {"sms": "two_factor_required", "challenge": "security_challenge", "phone": "login_required"}
+    chrome_observation(access.get(surface, "unknown"), row["session_checked_at"], "source")
+    return row
+
+
 def _session_failure(nm_id: int, surface: str) -> dict[str, Any]:
     # Only the existing visible DOM classifier establishes a human challenge.
     # An unknown/loading surface permits a bounded recheck; it is not OTP proof.
     reason = {'sms': 'buyer_two_factor_required', 'challenge': 'buyer_security_challenge',
               'phone': 'buyer_human_login_required'}.get(surface, 'buyer_session_probe_failed')
     explicit = surface in {'sms', 'phone', 'challenge'}
-    return dict(_unknown(nm_id, reason), status='price_unavailable' if explicit else 'probe_error',
+    checked = datetime.now(timezone.utc).isoformat()
+    return dict(_unknown(nm_id, reason), session_checked_at=checked, status='price_unavailable' if explicit else 'probe_error',
                 session_status='login_redirect' if explicit else 'probe_error',
                 session_surface=surface, card_attempted=False)
 
@@ -328,7 +339,7 @@ def _probe_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id
                 break
             time.sleep(0.5)
         if not proved:
-            return _session_failure(nm_id, pipe.visible_surface())
+            return _observed_failure(nm_id, pipe.visible_surface())
         result.update(session_status="authenticated_surface", authenticated_session_proof=True,
                       session_checked_at=datetime.now(timezone.utc).isoformat())
         result['card_attempted'] = True
@@ -400,16 +411,20 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None, budget_se
             if surface == "account":
                 break
             if surface in {'phone', 'sms', 'challenge'}:
-                return emit([_session_failure(nm_id, surface) for nm_id in nm_ids])
+                failure = _observed_failure(nm_ids[0], surface)
+                return emit([dict(failure, nm_id=nm) for nm in nm_ids])
             time.sleep(1)
         else:
-            return emit([_session_failure(nm_id, surface) for nm_id in nm_ids])
+            failure = _observed_failure(nm_ids[0], surface)
+            return emit([dict(failure, nm_id=nm) for nm in nm_ids])
         targets = pipe.call("Target.getTargets").get("targetInfos") or []
         account = next((target for target in targets[:30] if target.get("type") == "page" and
                         urlparse(str(target.get("url") or "")).hostname == "www.wildberries.ru" and
                         urlparse(str(target.get("url") or "")).path.startswith("/lk")), None)
         if not account:
             return emit([_session_failure(nm_id, "unknown") for nm_id in nm_ids])
+        from packages.application.wb_login import chrome_observation
+        chrome_observation("valid", datetime.now(timezone.utc).isoformat(), "source")
         account_target_id = str(account.get("targetId") or "")
         results: list[dict[str, Any]] = []
         consecutive_failures = 0
@@ -434,7 +449,7 @@ def _read_batch_in_runner(nm_ids: list[int], *, on_result: Any = None, budget_se
                 on_result(row)
             consecutive_failures = 0 if row.get("status") == "observed" else consecutive_failures + 1
             if row.get("session_status") == "login_redirect" or row.get("reason") == "buyer_session_probe_failed":
-                rest = [_session_failure(item, str(row.get('session_surface') or 'unknown')) for item in nm_ids[position + 1:]]
+                rest = [dict(row, nm_id=item) for item in nm_ids[position + 1:]]
                 results.extend(rest)
                 if on_result is not None:
                     for remaining in rest:
@@ -595,7 +610,7 @@ def _generation_without_probe():
             'profile_reference': hashlib.sha256(f'{value.st_dev}:{value.st_ino}'.encode()).hexdigest()[:24]}
 
 
-def _read_cycle_in_runner(nm_ids: list[int], *, budget_seconds: float) -> None:
+def _read_cycle_in_runner(nm_ids: list[int], *, runtime_dir: Path, budget_seconds: float, access_only=False) -> None:
     """One bounded child owns preflight, profile lock, UID drop and cleanup.
 
     Its native inherited heavy/procedure descriptions were authenticated by
@@ -653,8 +668,13 @@ def _read_cycle_in_runner(nm_ids: list[int], *, budget_seconds: float) -> None:
                            authenticated_session_proof=False, wallet_price=None, normal_price=None,
                            card_attempted=False)
             print(json.dumps({**row, **(actual if actual != refs else refs)}, separators=(',', ':')), flush=True)
+        from packages.application.wb_login import chrome_scope
         try:
-            _read_batch_in_runner(nm_ids, budget_seconds=left, on_result=emit)
+            with chrome_scope(runtime_dir, refs):
+                if access_only:
+                    emit(_read_in_runner(nm_ids[0], access_only=True))
+                else:
+                    _read_batch_in_runner(nm_ids, budget_seconds=left, on_result=emit)
         finally:
             verify_generation(final=True)
 
@@ -683,19 +703,26 @@ def read_price(nm_id: int, *, runtime_dir: Path | None = None) -> dict[str, Any]
 
 
 def read_access(*, runtime_dir: Path) -> dict[str, Any]:
-    """Human-initiated account check. Same admission, no product navigation or batch."""
+    """One prepared reader under the existing heavy owner. No product page or installation."""
     root = _collection_runtime(runtime_dir)
+    command = [sys.executable, str(Path(__file__).resolve()), "check-login", "--nm-ids", "1",
+               "--budget-seconds", "40"]
     try:
         with heavy_admitted(root, operation="buyer-authenticated-collect"):
-            for attempt in range(2):
-                result = _read_price(1, runtime_dir=root, access_only=True)
-                if result.get("reason") != "buyer_session_probe_failed" or attempt:
-                    return dict(result, probe_attempts=1 + attempt)
-                time.sleep(1)
+            output, code = run_inherited_reader(root, command, budget_seconds=55)
+            events = [json.loads(line) for line in output.splitlines() if line]
+            row = next((item for item in events if item.get("nm_id") == 1), {})
+            if row.get("reason") in {"buyer_recovery_in_progress", "buyer_session_automation_busy"}:
+                return _unknown(1, "buyer_session_automation_busy")
+            if code == 0 and row and not any(e.get("event") == "cycle_context_changed" for e in events):
+                if (row.get("status") != "access_confirmed" or
+                        any(e.get("event") == "cycle_context_final" for e in events)):
+                    return row
     except HeavyAdmissionBusy:
         return _unknown(1, "heavy_producer_running")
-    except (OSError, RuntimeError, ValueError):
-        return _unknown(1, "buyer_session_probe_failed")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        pass
+    return _unknown(1, "buyer_session_probe_failed")
 
 
 def _read_price(nm_id: int, *, runtime_dir: Path, access_only: bool = False) -> dict[str, Any]:
@@ -849,7 +876,7 @@ def current_context_references() -> dict[str, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("read", "access", "read-batch", "cycle-read", "cycle-context"))
+    parser.add_argument("command", choices=("read", "access", "read-batch", "cycle-read", "cycle-context", "check-login"))
     parser.add_argument("--nm-id", type=int)
     parser.add_argument("--nm-ids", default="")
     parser.add_argument("--budget-seconds", type=float, default=300)
@@ -868,11 +895,13 @@ def main() -> None:
             refs["confirmed_run"] = status.get("run_id")
         print(json.dumps(refs))
         return
+    from packages.application.wb_login import chrome_scope
     if arguments.command in {"read", "access"}:
         if arguments.nm_id is None:
             parser.error("--nm-id is required for read")
         try:
-            result: Any = _read_in_runner(arguments.nm_id, access_only=arguments.command == "access")
+            with chrome_scope(arguments.runtime_dir):
+                result: Any = _read_in_runner(arguments.nm_id, access_only=arguments.command == "access")
         except Exception:
             result = _unknown(arguments.nm_id, "authenticated_price_probe_failed")
     else:
@@ -884,10 +913,17 @@ def main() -> None:
             def interrupt_batch(_signum: int, _frame: Any) -> None:
                 raise BatchInterrupted()
             signal.signal(signal.SIGTERM, interrupt_batch)
-            if arguments.command == 'cycle-read':
-                _read_cycle_in_runner(nm_ids, budget_seconds=arguments.budget_seconds)
+            if arguments.command in {'cycle-read', 'check-login'}:
+                try:
+                    _read_cycle_in_runner(nm_ids, runtime_dir=arguments.runtime_dir, budget_seconds=arguments.budget_seconds,
+                                          access_only=arguments.command == 'check-login')
+                except BlockingIOError:
+                    if arguments.command != 'check-login':
+                        raise
+                    print(json.dumps(_unknown(1, 'buyer_session_automation_busy')))
             else:
-                _read_batch_in_runner(nm_ids, budget_seconds=arguments.budget_seconds, on_result=lambda row: print(json.dumps(row, separators=(",", ":")), flush=True))
+                with chrome_scope(arguments.runtime_dir):
+                    _read_batch_in_runner(nm_ids, budget_seconds=arguments.budget_seconds, on_result=lambda row: print(json.dumps(row, separators=(",", ":")), flush=True))
         except BatchInterrupted:
             raise SystemExit(75)  # Gracefully unwound through staged cleanup.
         except Exception:

@@ -2234,6 +2234,18 @@ def _build_handler(
                 _write_json_response(self, HTTPStatus.ACCEPTED, result)
                 return
 
+            if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH and parsed.query == "scope=login":
+                if not _ensure_operator_role(self, parsed.path) or not _ensure_seller_viewer_same_origin(self):
+                    return
+                from packages.application.wb_login import request_refresh
+                try:
+                    payload = request_refresh(entrypoint, opening=self.headers.get("X-WB-Opening", ""))
+                except (OSError, ValueError, RuntimeError):
+                    _write_json_response(self, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "login_status_unavailable"})
+                    return
+                _write_json_response(self, HTTPStatus.ACCEPTED, payload, extra_headers={"Cache-Control": "private, no-store"})
+                return
+
             if parsed.path == DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH:
                 try:
                     job_payload = entrypoint.start_seller_portal_session_check_job(
@@ -3910,6 +3922,10 @@ def _build_handler(
                 if not _ensure_operator_role(self, parsed.path):
                     return
                 try:
+                    if parsed.query == "scope=login":
+                        from packages.application.wb_login import cards
+                        _write_json_response(self, HTTPStatus.OK, cards(entrypoint), extra_headers={"Cache-Control": "private, no-store"})
+                        return
                     payload = entrypoint.handle_sources_sessions_status_request(
                         seller_launcher_download_path=DEFAULT_SELLER_PORTAL_RECOVERY_LAUNCHER_PATH,
                         buyer_launcher_download_path=DEFAULT_WB_BUYER_RECOVERY_LAUNCHER_PATH,
@@ -7519,6 +7535,7 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         self._available = threading.BoundedSemaphore(self.max_connections)
         self._serial = threading.Lock()
         self._history = threading.Lock()
+        self._login_reads = threading.Lock()
         finance = threading.Lock()
         self._reads = {
             "/v1/sheet-vitrina-v1/operations": threading.Lock(),
@@ -7536,6 +7553,8 @@ class DashboardHttpServer(socketserver.ThreadingMixIn, RegistryUploadHttpServer)
         if method != "GET":
             return self._serial
         parsed = urllib_parse.urlparse(target)
+        if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH and parsed.query in {"scope=alerts", "scope=login"}:
+            return self._login_reads
         if parsed.path == DEFAULT_SHEET_WEB_VITRINA_READ_PATH and "history_snapshot" in urllib_parse.parse_qs(
             parsed.query, keep_blank_values=True
         ):

@@ -52,12 +52,13 @@
           detail.textContent = item.detail;
           const action = document.createElement("button");
           action.type = "button";
-          action.textContent = kind === "ads" ? "Показать товары" : "Открыть";
+          action.textContent = kind === "ads" ? "Показать товары" : "Войти";
           action.onclick = () => {
             if (kind === "ads") { openProducts(item); return; }
             const url = new URL(WEB_VITRINA_CONFIG.settings_path, location.origin);
             url.hash = "sources-sessions";
             url.searchParams.set("bot", item.bot);
+            try { sessionStorage.setItem("wbc:open-wb-login", item.bot); } catch (_) {}
             location.assign(url.toString());
           };
           article.appendChild(action);
@@ -123,9 +124,42 @@
     }
     let pending = false;
     async function get(url) {
-      const response = await fetch(url, {headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
+      const response = await fetch(url, {signal:AbortSignal.timeout(9000), headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
       if (!response.ok) throw new Error("unavailable");
       return response.json();
+    }
+    function reconcile() {
+      const unique = new Map();
+      for (const row of Object.values(feeds).flat()) if (row && row.id) unique.set(String(row.id), row);
+      items = Array.from(unique.values());
+      available = true;
+    }
+    let botsEnabled = false, botRequest = null;
+    async function readBots() {
+      if (!botsEnabled) { feeds.bots = []; return; }
+      if (botRequest) return botRequest;
+      botRequest = (async () => {
+        const data = await get(botEndpoint);
+        if (!Array.isArray(data.notifications)) throw new Error();
+        if (botsEnabled) feeds.bots = data.notifications.concat(
+          feeds.bots.filter(item => data.unavailable?.includes(item.bot)));
+      })();
+      try { await botRequest; } finally { botRequest = null; }
+    }
+    async function pollBots() {
+      if (!botEndpoint || document.hidden || loading || botRequest) return;
+      if (!available) { void load(); return; }
+      if (!botsEnabled) return;
+      try {
+        await readBots();
+        if (loading) return;
+        reconcile();
+        render();
+        if (!items.length) feedback.textContent = "Нет уведомлений, требующих действия.";
+        else if (feedback.textContent === "Нет уведомлений, требующих действия.") feedback.textContent = "";
+      } catch (_) {
+        feedback.textContent = "Не удалось обновить уведомления WB.";
+      }
     }
     async function load() {
       if (loading) { pending = true; return; }
@@ -135,8 +169,8 @@
         const prefs = WEB_VITRINA_CONFIG.notification_prefs_path ? await get(WEB_VITRINA_CONFIG.notification_prefs_path) : {values:{}};
         let legacyBots = true;
         try { legacyBots = localStorage.getItem(botKey) !== "off"; } catch (_) {}
-        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint,
-                      bots: (prefs.values.bots ?? legacyBots) && botEndpoint};
+        botsEnabled = Boolean((prefs.values.bots ?? legacyBots) && botEndpoint);
+        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint, bots: botsEnabled};
         feeds.ads = tabs.includes("ads") && prefs.values.ads !== false ? prefs.ads || [] : [];
         const section = document.getElementById("notification-products");
         if (section) {
@@ -149,16 +183,14 @@
         await Promise.all(Object.entries(urls).map(async ([key, url]) => {
           if (!url) { feeds[key] = []; return; }
           try {
+            if (key === "bots") { await readBots(); return; }
             const payload = await get(url);
             if (!Array.isArray(payload.notifications)) throw new Error("missing feed");
             if (key === "fbo") unavailable = ["disabled", "schema_absent"].includes(payload.status);
             feeds[key] = payload.notifications;
           } catch (_) { failed = true; } // Keep known unresolved work from this feed on transient failure.
         }));
-        const unique = new Map();
-        for (const row of Object.values(feeds).flat()) if (row && row.id) unique.set(String(row.id), row);
-        items = Array.from(unique.values());
-        available = true;
+        reconcile();
         feedback.textContent = failed ? "Не удалось обновить часть уведомлений." :
           items.length ? "" : unavailable ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
         if (prefs.ads_unavailable) feedback.textContent += " Не удалось прочитать проверку кампаний.";
@@ -204,6 +236,11 @@
     document.addEventListener("pointerdown", function(event) { if (!root.contains(event.target)) close(false); });
     document.addEventListener("keydown", function(event) { if (event.key === "Escape" && !panel.hidden) { close(true); event.preventDefault(); } });
     window.addEventListener("message", function(event) {
+      if (event.origin === location.origin && event.data?.type === "wbc_login_finished" &&
+          event.source === document.querySelector("[data-settings-embed-frame]")?.contentWindow) {
+        void pollBots();
+        return;
+      }
       if (event.origin === location.origin && event.data?.type === "wbc_notification_preferences" &&
           event.data.user === principal) { void load(); return; }
       const frame = document.querySelector('[data-operator-embed-frame="factory-order"]');
@@ -221,5 +258,11 @@
       render();
     });
     window.addEventListener("focus", function() { void load(); });
+    if (botEndpoint) {
+      window.setInterval(pollBots, 30000);
+      window.addEventListener("online", () => { if (!document.hidden) void load(); });
+      window.addEventListener("pageshow", event => { if (event.persisted) void load(); });
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) void load(); });
+    }
     void load();
   }());

@@ -56,9 +56,19 @@ def check_alerts(browser, server):
     expect(second.locator(".notification-item")).to_have_count(2)
     assert second.locator("[data-notification-dot]").get_attribute("hidden") is not None
     second.locator("[data-notification-bell]").click()
+    state = _sources_payload("2026-12-16T18:00:00Z")
+    state["bots"]["buyer"].update(access="login_required", needs_login=True)
+    second.route("**/sources-sessions?scope=login", lambda r: r.fulfill(json=state))
+    viewer = dict(status="awaiting_human", running=True, viewer_available=True, run_id="buyer-current")
+    launches = []
+    def opened(route):
+        launches.append(route.request.url)
+        route.fulfill(json=viewer)
+    second.route("**" + http.DEFAULT_WB_BUYER_RECOVERY_START_PATH, opened)
+    second.route("**" + http.DEFAULT_WB_BUYER_RECOVERY_STATUS_PATH + "*", lambda r: r.fulfill(json=viewer))
     second.locator('[data-notification-id="' + items[1]["id"] + '"] button').click()
-    second.wait_for_url("**/*?bot=buyer#sources-sessions")
-    expect(second.locator("#buyerSourceCard .wb-info")).to_be_focused()
+    expect(second.locator("#buyerViewerFrame")).to_be_visible()
+    assert len(launches) == 1 and not second.locator("#sellerViewerDialog").is_visible()
     history.append(dict(event(3, access="valid"), manual=True))
     items[:] = bot.project(history)["alerts"]
     first.reload()
@@ -93,158 +103,250 @@ RETRIES = (("web_source_snapshot", "yesterday_closed", "closure_retrying"),
            ("promo_by_price", "today_current", "closure_rate_limited"))
 
 
-def screens(browser, server, destination=None):
-    page = browser.new_page(viewport={"width": 1080, "height": 840})
-    page.set_default_timeout(6000)
-    errors = []
-    page.on("pageerror", lambda error: errors.append(str(error)))
-    state = _sources_payload("2026-12-07T12:10:00Z")
-    state["wb_buyer"]["capability"]["checked_at"] = ""
-    page.route("**/sources-sessions", lambda r: r.fulfill(json=state))
-    day = dict(date="2026-12-07", population=66, wallet=dict(covered=66), discount=dict(covered=66))
-    day["required"] = dict(day, complete=True, unresolved=0)
-    panel = page.locator("#sourcesSessionsGroupPanel")
-    dialog = page.locator("#sourceDetails")
-    info = page.locator("#buyerSourceCard .wb-info")
+def seller_surfaces(browser):
+    from packages.adapters.seller_portal_login_surface import surface
+    from types import SimpleNamespace
+    page = browser.new_page()
+    page.route("**/*", lambda route: route.abort())
+    offline = SimpleNamespace(url="https://seller.wildberries.ru/search-analytics/my-search-queries", locator=page.locator)
+    menu = "<nav>Поисковые запросы Период Артикул Переходы</nav>"
+    report = "<main><h1>Мои поисковые запросы</h1> Период Артикул Переходы</main>"
+    table = "<input type=search><table><tr><td>Введите код из СМС</td></tr></table>"
+    cases = [
+        (menu, "unverified_page"), (menu + report, "report"), (menu + report + table, "report"),
+        (menu + table, "unverified_page"), ("<div hidden>" + report + "</div>", "unverified_page"),
+        (report + "<form>Введите код<input inputmode=numeric></form>", "two_factor_required"),
+        ("<form>Введите номер телефона<input type=tel></form>", "login_page"),
+        ("<div role=dialog>Подтвердите, что вы не робот <button>ОК</button></div>", "security_challenge"),
+        ("<div>Доступ запрещён</div>", "access_denied"),
+    ]
+    for html, expected in cases:
+        page.set_content(html)
+        result = surface(offline)
+        assert result == expected, (html, result, expected)
+    page.close()
+    print("Seller surfaces in isolated Chromium", len(cases))
 
-    def capture(name, modal=False):
-        if destination:
-            if modal:
-                page.screenshot(path=destination / (name + ".png"))
-            else:
+
+def screens(browser, server, destination=None):
+    from apps import seller_portal_relogin_session as seller, wb_buyer_chrome_price as chrome
+    from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
+    from packages.application.registry_upload_http_entrypoint import SellerPortalRecoveryController
+    from packages.application import wb_login as login
+    from datetime import datetime, timedelta, timezone
+    import threading
+    from unittest.mock import patch
+    fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=False, now=datetime.now(timezone.utc))
+    from apps.metric_directory_browser_smoke import current_user
+    with fixture as base, patch.object(http, "_web_auth_config", return_value={"configured": True, "enabled": True}), \
+         patch.object(http, "_authenticated_web_user", side_effect=current_user):
+        entry, root = fixture.entrypoint, fixture.runtime_dir
+        state = root / "seller"
+        state.mkdir()
+        config = seller.ReloginSessionConfig(state_dir=state, storage_state_path=state / "saved.json",
+                                             canonical_supplier_id="correct")
+        config.storage_state_path.write_text('{"cookies":[]}')
+        seller._write_status(config, {"run_id": "previous", "status": "stopped"})
+        entry.seller_portal_recovery = SellerPortalRecoveryController(config_factory=lambda: config)
+        calls = []
+        errors = []
+        ready = threading.Event()
+        page = browser.new_page(viewport={"width": 1150, "height": 800}, extra_http_headers={"X-Test-Role":"admin"})
+        page.set_default_timeout(7500)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort())
+        path = base + DEFAULT_SETTINGS_UI_PATH + "#sources-sessions"
+        frame = page.frame_locator("[data-settings-embed-frame]")
+        panel = frame.locator("#sourcesSessionsGroupPanel")
+
+        def save(name):
+            if destination:
                 panel.screenshot(path=destination / (name + ".png"))
 
-    def load(events, check="66/66"):
-        state["bots"] = dict(bot.project(events), coverage=day, received=day)
-        if page.url == "about:blank":
-            page.goto(server.base_url + DEFAULT_SETTINGS_UI_PATH + "#sources-sessions")
-        else:
-            page.reload()
-        page.wait_for_function("s => document.querySelector('#botDay').textContent.includes(s)", arg=check)
-        expect(panel.locator("[data-source-card]")).to_have_count(2)
-        expect(panel.locator(".wb-login:visible")).to_have_count(len(state["bots"]["alerts"]))
-        assert not dialog.is_visible()
-        for key in ("seller", "buyer"):
-            tile = page.locator("#" + key + "SourceCard")
-            card = state["bots"][key]
-            assert tile.locator(".wb-valid").is_visible() == (card["access"] == "valid")
-            assert tile.locator(".wb-error").is_visible() == card["collection_failed"]
-            assert tile.locator(".wb-login").is_visible() == card["needs_login"]
-            assert tile.locator("button:visible").count() == 1 + int(card["needs_login"])
-            assert "Последний успешный сеанс" in tile.inner_text()
-            assert all(text not in tile.inner_text() for text in ("Проверить", "Подробнее", "код", "66", "SKU", "Опубликовано"))
+        def read_seller(*args, **kwargs):
+            calls.append("seller")
+            assert ready.wait(timeout=6)
+            return dict(ok=True, status="ok", reason="valid", checked_at=fixture.now.isoformat(),
+                        supplier_context={"current_supplier_id":"correct"})
 
-    history = [event(10, key="seller", access="valid", success=at(10)), event(11, access="valid", success=at(11))]
-    for e in history:
-        for row in e["bots"].values():
-            row.update(result="success")
-    load(history)
-    expect(page.locator("#buyerLast")).to_have_text("07.12, 15:00")
-    capture("Норма")
-    for source, role, retry in RETRIES:
-        steps = history.copy()
-        for hour, kind in ((12, retry), (13, "success"), (14, "closure_exhausted")):
-            steps.append(seller_attempt(hour, source, role, kind))
-            load(steps)
-            assert not state["bots"]["alerts"]
-            assert page.locator("#sellerResult").is_visible() == (kind != "success")
-            assert page.locator("#sellerSourceBadge").is_visible()
-            if kind == retry:
-                capture("Сбой")
-    unknown = dict(event(12), bots={"buyer": bot.buyer_evidence({
-        "status": "unavailable", "reason": "buyer_source_RuntimeError", "finished_at": at(12)})})
-    load([*history, unknown])
-    assert not page.locator("#buyerAction").is_visible()
-    assert not page.locator("#buyerSourceBadge").is_visible()
-    capture("Не удалось проверить")
-    history.append(event(12, access="login_required"))
-    load(history)
-    capture("Требуется вход")
-    load([*history, buyer_code_prompt(13, with_error=True)])
-    expect(page.locator("#buyerResult")).to_be_visible()
-    expect(page.locator("#buyerAction")).to_be_visible()
-    capture("Вход и сбой")
-    history.append(buyer_code_prompt(13, with_error=False))
-    load(history)
-    expect(page.locator("#buyerResult")).to_be_hidden()
-    expect(page.locator("#buyerAction")).to_have_text("Требуется вход")
-    expect(page.locator("#buyerLast")).to_have_text("07.12, 15:00")
-    info.focus()
-    page.keyboard.press("Enter")
-    expect(dialog).to_be_visible()
-    expect(dialog.locator(".wb-close")).to_be_focused()
-    expect(dialog.locator("#buyerDetails")).to_be_visible()
-    expect(dialog.locator("#sellerDetails")).to_be_hidden()
-    capture("Подробности", True)
-    page.keyboard.press("Escape")
-    expect(dialog).to_be_hidden()
-    expect(info).to_be_focused()
-    page.keyboard.press("Space")
-    dialog.locator(".wb-close").click()
-    expect(info).to_be_focused()
-    info.locator("svg").click()
-    expect(dialog).to_be_visible()
-    page.mouse.click(4, 4)
-    expect(dialog).to_be_hidden()
-    page.set_viewport_size({"width": 360, "height": 740})
-    capture("Узкий экран")
-    page.locator("#buyerSourceCard").click(position={"x": 15, "y": 65})
-    expect(dialog).to_be_visible()
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth + 1 && d.getBoundingClientRect().right <= innerWidth")
-    page.keyboard.press("Escape")
-    page.set_viewport_size({"width": 1080, "height": 840})
-    state["seller_portal"]["transit_cost"]["coverage"].update(
-        overall_status="degraded", last_error_status="response_missing", last_error="private_fixture_value")
-    load(history)
-    # Synthetic siblings only in this test. No demonstration data is shipped.
-    page.evaluate("""() => {
-      const grid = document.querySelector(".sources-grid");
-      for (let i=3; i<=5; i++) {
-        const tile = grid.firstElementChild.cloneNode(true);
-        tile.removeAttribute("id");
-        tile.querySelectorAll("[id]").forEach(node => node.removeAttribute("id"));
-        tile.querySelector(".wb-info").firstChild.textContent = "Тестовый источник " + i;
-        grid.appendChild(tile);
-      }
-    }""")
-    cards = panel.locator("[data-source-card]")
-    expect(cards).to_have_count(5)
-    before = cards.evaluate_all("tiles => tiles.map(t => t.getBoundingClientRect().toJSON())")
-    capture("Пять плиток")
-    page.locator("#sellerSourceCard").click(position={"x": 16, "y": 66})
-    expect(dialog).to_be_visible()
-    expect(dialog.locator("#sellerDetails")).to_be_visible()
-    assert "private_fixture_value" not in dialog.text_content()
-    assert "Нет ответа WB" in dialog.inner_text()
-    assert before == cards.evaluate_all("tiles => tiles.map(t => t.getBoundingClientRect().toJSON())")
-    capture("Пять плиток с окном", True)
-    page.keyboard.press("Escape")
-    history.append(event(14, access="valid", success=at(14)))
-    load(history)
-    expect(page.locator("#buyerLast")).to_have_text("07.12, 18:00")
-    assert not state["bots"]["alerts"]
-    day["required"].update(complete=None, unresolved=1, unresolved_ids=[11])
-    load(history, "Полнота дня неизвестна")
-    assert "66/66" not in page.locator("#botDay").text_content()
-    info.click()
-    page.route("**/sources-sessions", lambda r: r.fulfill(status=503, json={"error": "private_fixture_value"}))
-    page.locator("#buyerDetails [data-status-reload]").click()
-    expect(page.locator("#buyerSourceError")).to_contain_text("Не удалось обновить")
-    assert "private_fixture_value" not in panel.text_content()
-    expect(page.locator("#buyerLast")).to_have_text("07.12, 18:00")
-    expect(panel.locator(".wb-valid:visible, .wb-login:visible")).to_have_count(0)
-    assert not errors, errors
-    page.close()
+        def reader(_root, command, **kwargs):
+            assert "check-login" in command and "read-batch" not in command
+            calls.append("buyer")
+            row = dict(nm_id=1, authenticated_session_proof=True, session_checked_at=fixture.now.isoformat(),
+                       status="access_confirmed")
+            return json.dumps(row) + "\n" + json.dumps({"event":"cycle_context_final"}), 0
+
+        def record(key, access, *, delta=0):
+            login.record(root, key, access, (fixture.now + timedelta(seconds=delta)).isoformat(),
+                         login.profile(entry, key), "fixture")
+
+        with patch.object(seller, "probe_storage_state", side_effect=read_seller), \
+             patch.object(chrome, "run_inherited_reader", side_effect=reader), \
+             patch.object(chrome, "_generation_without_probe", return_value={"auth_run_reference":"a","profile_reference":"b"}):
+            record("seller", "unknown", delta=-100)
+            record("buyer", "valid", delta=-400)
+            page.goto(path, wait_until="domcontentloaded")
+            expect(panel).to_be_visible()
+            expect(panel.locator("#sellerSourceBadge")).to_be_hidden()
+            panel.evaluate("() => window.dispatchEvent(new Event('focus'))")
+            assert seller._read_status(config.status_path)["status"] == "stopped"
+            ready.set()
+            try:
+                expect(panel.locator(".wb-valid:visible")).to_have_count(2, timeout=10000)
+            except AssertionError:
+                print("Fixture requests", calls, login.cards(entry), errors)
+                raise
+            assert sorted(calls) == ["buyer","seller"], calls
+            save("01-confirmed")
+            page.reload(wait_until="domcontentloaded")
+            expect(panel.locator(".wb-valid:visible")).to_have_count(2)
+            frame.locator('[data-settings-group-button="notifications"]').click()
+            frame.locator("[data-system-group]").click()
+            frame.locator('[data-settings-group-button="sources-sessions"]').click()
+            expect(panel.locator(".wb-valid:visible")).to_have_count(2)
+            assert sorted(calls) == ["buyer","seller"], calls
+            assert not panel.locator("button:visible").count()
+            # New interpreter reads durable facts, without copying state into memory.
+            import subprocess
+            recovered = subprocess.check_output([sys.executable, "-c",
+                "import sys;from packages.application.wb_login import read;print(read(sys.argv[1],'seller')['access'])", str(root)])
+            assert recovered.strip() == b"valid"
+            fixture.now += timedelta(seconds=2)
+            record("seller","login_required")
+            record("buyer","two_factor_required")
+            page.reload(wait_until="domcontentloaded")
+            expect(panel.locator(".wb-login:visible")).to_have_count(2)
+            assert not panel.locator(".wb-valid:visible").count()
+            save("02-login")
+            # Go through the complete shell and embedded settings page.
+            # Trap all viewer traffic. No real start, browser or SMS.
+            viewer = dict(run_id="seller-test", running=True, viewer_owned=True,
+                          viewer_available=True, status="awaiting_login")
+            starts = []
+            def open_fixture(route):
+                starts.append(route.request.url)
+                route.fulfill(json=viewer)
+            page.route("**" + http.DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH, open_fixture)
+            page.route("**" + http.DEFAULT_WB_BUYER_RECOVERY_START_PATH, lambda r: r.abort())
+            page.route("**" + http.DEFAULT_SELLER_PORTAL_RECOVERY_STATUS_PATH + "*", lambda r: r.fulfill(json=viewer))
+            page.route("**" + http.DEFAULT_SELLER_PORTAL_VIEWER_PREFIX + "*", lambda r: r.fulfill(body="WB fixture"))
+            alert_id = next(item["id"] for item in login.alerts(root)["notifications"] if item["bot"] == "seller")
+            page.locator("[data-notification-bell]").click()
+            page.locator('[data-notification-id="' + alert_id + '"] button').click()
+            expect(frame.locator("#sellerViewerFrame")).to_be_visible()
+            assert len(starts) == 1 and not frame.locator("#buyerViewerDialog").is_visible()
+            fixture.now += timedelta(seconds=2)
+            record("seller","valid")
+            record("seller","login_required", delta=-1)
+            record("buyer","unknown")
+            viewer.update(status="completed", running=False)
+            expect(frame.locator("#sellerViewerDialog")).to_be_hidden()
+            expect(panel.locator("#sellerSourceBadge")).to_be_visible()
+            expect(page.locator('[data-notification-id="' + alert_id + '"]')).to_have_count(0)
+            expect(page.locator(".notification-item")).to_have_count(1)
+            print("Seller bell -> nested settings -> viewer -> automatic close -> only buyer incident retained")
+            expect(panel.locator("#buyerAction")).to_be_visible()
+            save("03-recovered")
+            page.set_viewport_size({"width":375,"height":750})
+            assert panel.evaluate("el=>el.scrollWidth <= el.clientWidth")
+            save("04-mobile")
+            fixture.now += timedelta(seconds=2)
+            record("seller","unknown")
+            page.reload(wait_until="domcontentloaded")
+            expect(panel.locator("#buyerAction")).to_be_visible()
+            expect(panel.locator("#sellerSourceBadge")).to_be_hidden()
+            expect(panel.locator("#sellerAction")).to_be_hidden()
+            save("05-unknown")
+            assert not errors, errors
+            page.close()
+            print("Stopped run -> background access -> automatic screen update -> F5 -> return -> new process", calls)
+
+
+def polling(browser, base, destination):
+    from packages.application import wb_login
+    from tempfile import TemporaryDirectory
+    from datetime import datetime, timezone, timedelta
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        markup, path = alerts_path(["settings"])
+        body = markup[markup.index('<div class="operational-notifications"'):].split("</header>")[0]
+        js = (Path(http.__file__).parent / "templates/sheet_vitrina_v1_fbo_notifications.js").read_text()
+        prefs = "/fixture-prefs"
+        config = dict(user_config_key="polling", notification_prefs_path=prefs, wb_bot_notifications_path=path,
+                      settings_path=DEFAULT_SETTINGS_UI_PATH)
+        style = "".join(re.findall(r"<style>.*?</style>", markup, re.S))
+        html = style + body + "<script>const WEB_VITRINA_CONFIG=" + json.dumps(config) + ";" + js + "</script>"
+        page = browser.new_page()
+        page.clock.install()
+        page.clock.pause_at(datetime.now(timezone.utc) + timedelta(seconds=1))
+        calls = []
+        error = False
+        def route(request):
+            url = request.request.url
+            if url == base + "/bell":
+                return request.fulfill(content_type="text/html; charset=utf-8", body=html)
+            calls.append(url)
+            if url == base + prefs:
+                return request.fulfill(json={"channels":{"bots":True}, "values":{"bots":True}})
+            if url == base + path:
+                if error:
+                    return request.fulfill(status=503, json={})
+                return request.fulfill(json=wb_login.alerts(root))
+            return request.abort()
+        page.route("**/*", route)
+        page.goto(base + "/bell")
+        count = page.locator("[data-notification-count]")
+        dot = page.locator("[data-notification-dot]")
+        expect(count).to_have_text("Требуют действия · 0")
+        initial = len(calls)
+        wb_login.record(root, "seller", "login_required", at(1), "s", "source")
+        page.clock.fast_forward(30001)
+        expect(count).to_have_text("Требуют действия · 1")
+        expect(dot).to_have_js_property("hidden", False)
+        assert calls[initial:] == [base + path], calls
+        page.locator("[data-notification-bell]").click()
+        expect(dot).to_have_js_property("hidden", True)
+        page.keyboard.press("Escape")
+        wb_login.record(root, "seller", "two_factor_required", at(2), "s", "source")
+        wb_login.record(root, "seller", "unknown", at(3), "s", "source")
+        page.reload()
+        expect(count).to_have_text("Требуют действия · 1")
+        expect(dot).to_have_js_property("hidden", True)
+        error = True
+        page.clock.fast_forward(30001)
+        expect(page.locator("[data-notification-feedback]")).to_contain_text("Не удалось")
+        expect(count).to_have_text("Требуют действия · 1")
+        error = False
+        wb_login.record(root, "buyer", "security_challenge", at(4), "b", "source")
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        expect(count).to_have_text("Требуют действия · 2")
+        if destination:
+            page.locator("[data-notification-bell]").click()
+            page.locator("[data-notification-panel]").screenshot(path=destination / "06-bell.png")
+            page.keyboard.press("Escape")
+        else:
+            expect(dot).to_have_js_property("hidden", False)
+        page.evaluate("Object.defineProperty(document, 'hidden', {value:true, configurable:true})")
+        before = len(calls)
+        page.clock.fast_forward(90000)
+        assert len(calls) == before
+        wb_login.record(root, "seller", "valid", at(5), "s", "recovery")
+        wb_login.record(root, "seller", "login_required", at(4), "s", "late")
+        page.evaluate("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))")
+        expect(count).to_have_text("Требуют действия · 1")
+        expect(page.locator(".notification-item")).to_contain_text("Покупатель")
+        page.close()
+        print("Bell: 30000ms virtual worst phase, one status GET, read/code/error/reconnect/hidden/tab return OK")
 
 
 def main(destination=None):
     with _SettingsServer() as server, sync_playwright() as playwright:
         browser = _launch_chromium(playwright)
         try:
+            seller_surfaces(browser)
             screens(browser, server, destination)
             check_alerts(browser, server)
-            assert not any(method == "POST" for method, _ in server.calls)
+            polling(browser, server.base_url, destination)
         finally:
             browser.close()
     print("WB settings, permissions, notification ownership, revision, deep link and read state: OK")

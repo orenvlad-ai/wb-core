@@ -278,6 +278,10 @@ class BotTests(unittest.TestCase):
             self.assertNotEqual(alert["id"], bot.project(history)["alerts"][0]["id"])
 
     def test_unproven_or_stale_observations_do_not_establish_login(self):
+        row = bot.buyer_evidence(dict(stage(4, ids=(11,)), session_checked_at=""))
+        self.assertEqual((row["last_success"], row["access"]), (at(4), "unknown"))
+        request = dict(stage(4), reason="two_factor_required", finished_at=at(6), session_requested_at=at(5))
+        self.assertEqual(bot.buyer_evidence(request)["checked_at"], at(5))
         for update in ({"state": "pending"}, {"run_id": ""}, {"last_observation_at": "2026-12-01T05:00:00Z"}):
             buyer = dict(stage(4, ids=(11,)), session_checked_at="")
             buyer["item_states"][0].update(update)
@@ -304,7 +308,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(bot.seller_results([dict(slot, policy="accepted_retained",
                                                   latest_attempt_kind="closure_rate_limited")])["result"], "failed")
         for status, expected in (("session_probe_error", "unknown"), ("session_valid_wrong_org", "wrong_org"),
-                                 ("session_valid_canonical", "unknown"), ("session_missing", "login_required")):
+                                 ("session_valid_canonical", "unknown"), ("session_missing", "unknown")):
             self.assertEqual(bot.manual_evidence("seller", dict(session_status=status, checked_at=at(4)))[0], expected)
 
     def test_publication_gap_is_by_day_even_during_another_missed_slot(self):

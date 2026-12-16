@@ -110,9 +110,15 @@ def main():
     if not canonical_supplier:raise ValueError('canonical_supplier_not_configured')
     with seller_portal_automation_lock(runtime_dir=Path(args.runtime_dir), owner='web_source_collector', purpose='dated_report', run_id=str(uuid4()), expected_max_seconds=600, wait_seconds=120):
         known=search_candidate_nm_ids(args.date,canonical_env=canonical_env,runtime_dir=Path(args.runtime_dir)) if args.source_key=='web_source_snapshot' else None
+        from packages.application import wb_login
+        generation = wb_login.seller_profile(bot / "storage_state.json", canonical_supplier)
+        def report_access(state):
+            if generation == wb_login.seller_profile(bot / "storage_state.json", canonical_supplier):
+                wb_login.observe(Path(args.runtime_dir), "seller", state, wb_login.utc(), generation, args.source_key)
         candidate = collect_web_source(source_key=args.source_key, snapshot_date=args.date,
             storage_state_path=str(bot/'storage_state.json'), canonical_supplier_id=canonical_supplier,
-            search_candidate_nm_ids=known, search_completeness_mode=args.search_completeness)
+            search_candidate_nm_ids=known, search_completeness_mode=args.search_completeness,
+            on_access=report_access if args.write_source else None)
         if args.write_source:
             write_source(candidate, env=env)
         if args.output:

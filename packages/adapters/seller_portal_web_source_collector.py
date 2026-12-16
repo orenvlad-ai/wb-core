@@ -304,9 +304,35 @@ def _search_complete_items(client, url, headers, body, report, candidate_nm_ids)
     return [all_items[nm] for nm in sorted(all_items)], batches
 
 
+def _report_template(page, portal_path, endpoint, on_access):
+    from time import monotonic
+    from packages.adapters.seller_portal_login_surface import surface, access_request
+    templates = []
+    def receive(response):
+        if endpoint in response.url and "/details" not in response.url and response.request.method == "POST":
+            templates.append(response)
+    page.on("response", receive)
+    deadline = monotonic() + 35
+    try:
+        page.goto(PORTAL + portal_path, wait_until="domcontentloaded", timeout=35000)
+        while True:
+            requested = access_request(surface(page))
+            if requested:
+                if on_access:
+                    on_access(requested)
+                raise CollectorError("seller_portal_session_invalid:" + requested)
+            if templates:
+                return templates[0]
+            if monotonic() >= deadline:
+                raise CollectorError("seller_portal_collection_error:TimeoutError")
+            page.wait_for_timeout(500)
+    finally:
+        page.remove_listener("response", receive)
+
+
 def collect_web_source(*, source_key: str, snapshot_date: str, storage_state_path: str,
                        canonical_supplier_id: str, search_candidate_nm_ids=None,
-                       search_completeness_mode: str = 'strict') -> dict:
+                       search_completeness_mode: str = 'strict', on_access=None) -> dict:
     """Read one exact date; callers own the shared browser lock and any writes."""
     from playwright.sync_api import sync_playwright
     if search_completeness_mode not in ('strict', SEARCH_SCOPED_MODE):
@@ -321,16 +347,15 @@ def collect_web_source(*, source_key: str, snapshot_date: str, storage_state_pat
         try:
             context = browser.new_context(storage_state=storage_state_path)
             page = context.new_page()
-            with page.expect_response(lambda r: endpoint in r.url and '/details' not in r.url
-                                      and r.request.method == 'POST', timeout=35000) as info:
-                page.goto(PORTAL + portal_path, wait_until='domcontentloaded', timeout=35000)
-            template = info.value
+            template = _report_template(page, portal_path, endpoint, on_access)
             _response_json(template)
             parsed = urlsplit(template.url)
             if parsed.scheme != 'https' or parsed.hostname != 'seller-content.wildberries.ru' or parsed.query:
                 raise CollectorError('seller_report_unexpected_endpoint')
             supplier_hash = _supplier_identity(context, page, canonical_supplier_id)
             headers = replay_headers(template.request.all_headers())
+            if on_access:
+                on_access("valid")
             body = deepcopy(template.request.post_data_json)
             previous_key = 'prevPeriod' if source_key == 'seller_funnel_snapshot' else 'pastPeriod'
             if not isinstance(body, dict) or not isinstance(body.get('currentPeriod'), dict) or not isinstance(body.get(previous_key), dict):
