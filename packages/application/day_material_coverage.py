@@ -30,7 +30,7 @@ def keep_source_outcomes(plan, statuses, day, today):
     return replace(plan, metadata={**plan.metadata, 'day_transport': {day: verdicts}})
 
 
-def attach_final_coverage(plan, *, runtime, state, business_day):
+def attach_final_coverage(plan, *, runtime, state, business_day, connection=None):
     # An old, partial or replayed plan is not a new complete observation.
     day = plan.as_of_date
     meta = plan.metadata or {}
@@ -43,4 +43,4 @@ def attach_final_coverage(plan, *, runtime, state, business_day):
                              error=public.get('error'), settings_by_date={})
     verdicts = [SimpleNamespace(**row) for row in meta['day_transport'][day]]
     return finalize_day_coverage(plan, runtime=runtime, state=state, scopes=scopes,
-                                 day=day, current_date=business_day, statuses=verdicts)
+                                 day=day, current_date=business_day, statuses=verdicts, connection=connection)

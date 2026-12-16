@@ -1,23 +1,30 @@
 """Offline checks from actual day_sources_v1 receipts through final cell coverage."""
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps import day_sources_smoke as prod, fbs_accounting_historical_revision_smoke as inventory
+from apps import ads_daily_report_contract_smoke as ads, sheet_vitrina_v1_proxy_v4_smoke as v4
 from apps.metric_day_inputs_smoke import DAY, TODAY, ev, metrics, fixture, roster_scopes
 from apps.metric_day_transfer_smoke import catalog
 from packages.application import day_capital_sources as capital, day_stock_sources as warehouse
+from packages.application import management_tax, metric_day_proxy, vitrina_economics as econ
+from packages.application.fbs_inventory_presentation import FbsInventorySnapshot
 from packages.application.fbs_snapshot_cost import fingerprint
+from packages.application.web_vitrina_group_blocks import AcceptedGroupEvaluator
+from packages.contracts.web_vitrina_contract import WebVitrinaContractRow
 
 
 N = prod.NM
@@ -51,6 +58,94 @@ def stock_plan(meta, both=True):
         catalog_version=public["catalog_version"], column_date=DAY)}
 
 
+def intake_balance(conn, book):
+    from apps import vitrina_fbo_intake_cost_smoke as intake
+    from packages.application.warehouse_functional import ensure_warehouse_functional_schema
+    # One dispatch covers all 500 units. Only its original 100-ruble price is usable.
+    wb, shared = book["wb_days"][DAY], book["shared_days"][DAY]
+    stamp = DAY + "T18:00:00Z"
+    capture = intake.footprint()
+    capture["ff_lines"][0].update(nm_id=101, quantity_delta=-500)
+    capture["ff_lines"][0]["raw"]["cost_snapshot"].update(capital_delta_rub="-50000")
+    capture["wb_supplies"][0]["raw_goods_json"] = json.dumps([dict(nmID=101, quantity=500, acceptedQuantity=500)])
+    witness = intake.intake.intake_witness(101, capture, {("12", 101): Decimal(100)})
+    src = dict(version_id=wb["version_id"], snapshot_date=DAY, source_snapshot_id="snap", fetched_at=stamp)
+    wb["rows"][0].update(source=src, quantity=500, reason="wb_cost_coverage_incomplete", capital_rub=None)
+    shared["rows"]["101"].update(status="missing", reason="wb_cost_coverage_incomplete", unit_cost_rub=None)
+    book["presentations"][DAY]["rows"]["101"]["stages"]["WB"].update(capital_rub=None, wac_rub=None)
+    native = dict(intake.prior(witness)["source_records"][0], source="official_wb_snapshot",
+                  snapshot_id="snap", snapshot_date=DAY, fetched_at=stamp)
+    ensure_warehouse_functional_schema(conn)
+    conn.execute(f"""INSERT INTO {intake.intake.BALANCES}
+        VALUES(?,'wb',101,'500',NULL,'0','0','wb_cost_unavailable',0,'500','0','0',?)""",
+        (wb["version_id"], json.dumps(dict(source_records=[native]))))
+
+
+def group_projection(conn, values):
+    parameters = metric_day_proxy.dated_parameters(conn, DAY)[1]
+    engine = SimpleNamespace(aggregation_evidence={}, enabled_config=[SimpleNamespace(nm_id=n) for n in (101, 102)],
+        _proxy_v4_parameters=lambda slot: parameters if slot == DAY else None,
+        resolve_sku=lambda key, n, slot: values[f"SKU:{n}|{key}"] if slot == DAY else None)
+    amounts = AcceptedGroupEvaluator._accepted_proxy(engine, 4, DAY)
+    values.update({GROUP+k: amounts[field] for k, field in zip(econ.TOTALS, ("profit", "margin", "per_unit"))})
+    return engine.aggregation_evidence[DAY, 4]
+
+
+def proxy_plan(conn, *, intake=False, orders=True):
+    conn.row_factory = sqlite3.Row
+    v4.ensure_proxy_v4_schema(conn)
+    item = v4._unit_margin_parameters()
+    conn.execute("""INSERT INTO sheet_vitrina_v1_proxy_v4_parameter_versions(
+        version_id,block_key,revision,effective_date,source_window_from,source_window_to,source_window_fingerprint,
+        parameters_json,fingerprint,version_kind,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (item.version_id, "proxy_profit_margin_v4", item.revision, item.effective_date, item.source_window_from,
+         item.source_window_to, item.source_window_fingerprint, json.dumps(item.public()), "test-fingerprint",
+         "historical_initialization", "fixture", item.effective_date+"T00:00:00Z"))
+    members = (101, 102)
+    with patch.object(ads, "DAY", DAY), patch.object(ads, "roster", return_value=ads.roster((5, 6), DAY)), \
+            patch("packages.adapters.ads_compact_block.observed_now", return_value=prod.CLOSED):
+        report, _ = ads.run_source([[ads.campaign(n, i, day=DAY) for i, n in enumerate(members, 5)]],
+                                   ids=(5, 6), nms=members)
+    public = catalog(members)
+    public["day_scopes"][DAY]["ordered_nm_ids"] = list(members) if orders else [102]
+    order_api = prod.api(ids=members)
+    for row in order_api["items"]:
+        if not orders and row["nm_id"] == 101 and row["metric"] in ("orderCount", "orderSum"):
+            row["value"] = 0
+    payload = {ev.ORDERS: order_api, ev.ADS: asdict(report)}
+    plan = prod.read_plan(prod.TransferTests.plan(payload, public, list(members)))
+    with patch.object(inventory, "BASE", "2026-12-13"):
+        book, _ = inventory.saved_book(end=DAY, basis=[
+            ("A", 101, 1000, "100"), ("B", 101, 1000, "200"), ("A", 102, 1000, "200"), ("B", 102, 1000, "200")])
+    if intake:
+        intake_balance(conn, book)
+    display = book["presentations"][DAY]
+    binding = dict(source=capital.SOURCE, date=DAY, book_version=fingerprint(book),
+                   presentation_version=display["version_id"], effective_date=book["effective_date"],
+                   quality=display["quality"])
+    meta = plan.metadata
+    meta["day_sources_v1"][DAY][ev.CAPITAL] = capital.bound_capital(
+        conn, DAY, dict(requested_nm_ids=list(members)), binding, book)
+    meta["fbs_accounting_bindings"] = {DAY: dict(binding)}
+    cells = meta["server_cell_presentation"] = {}
+    values = {TOTAL+k: "" for k in econ.TOTALS}
+    for n, cost in zip(members, (None if intake else 160, 200)):
+        prefix = f"SKU:{n}|"
+        cell = FbsInventorySnapshot.cell_presentation(cost, data=display, nm=n, metric_key=econ.COST)
+        cells[prefix+econ.COST] = {DAY: dict(cell, candidate_only=False)}
+        qty = 2 if n == 102 or orders else 0
+        values.update({prefix+"orderCount": qty, prefix+"orderSum": 400*qty, prefix+"ads_sum": 7,
+                       prefix+"stock_total": 0, prefix+econ.COST: cost})
+    sheet = dict(sheet_name="DATA_VITRINA", header=["", "", DAY], rows=[["", k, v] for k, v in values.items()])
+    projected = econ.project_catalog_economics({"sheets": [sheet], "metadata": meta}, day=DAY,
+                                               parameters=metric_day_proxy.dated_parameters(conn, DAY))
+    values = {k: v for _, k, v in projected["sheets"][0]["rows"]}
+    if intake:
+        values["SKU:101|"+econ.COST] = 140  # (500 × 100 + 2,000 × 150) / 2,500
+    group_projection(conn, values)
+    return replace(plan, metadata=projected["metadata"]), values
+
+
 class LinkTests(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,6 +165,109 @@ class LinkTests(TestCase):
         for rid in ids:
             cell = result["cells"][rid]
             self.assertEqual(cell["completeness_state"], "complete", (rid, cell["reasons"]))
+
+    def proxy(self, conn, plan):
+        final = ev.finalize_day_coverage(plan, runtime=self.runtime, state=self.state,
+            scopes=roster_scopes(plan.metadata["sku_catalog_scopes"]), day=DAY, current_date=TODAY,
+            statuses=[], connection=conn)
+        return final.metadata["metric_completeness_by_date"][DAY]
+
+    def test_proxy_4_orders_even_without_closing_stock_and_intake(self):
+        for intake in (False, True):
+            with self.subTest(intake=intake), closing(sqlite3.connect(":memory:")) as conn:
+                plan, values = proxy_plan(conn, intake=intake)
+                conn.execute("PRAGMA query_only=ON")
+                ctx = self.proxy(conn, plan)
+                self.assertEqual(ctx, metric_day_proxy.recheck_proxy(conn, ctx, plan.metadata))
+                ids = [k for k in values if "proxy" in k]
+                self.assertEqual(len(ids), 12)
+                total = (1600 - 2 * ((140 if intake else 160) + 200)) * .91 - 14
+                for k, expected in zip(econ.TOTALS, (total, total/1456, total/3.64)):
+                    self.assertAlmostEqual(values[TOTAL+k], expected)
+                result = metrics.evaluate_day(ctx, values=values, today=TODAY)
+                self.accepted(result, *ids)
+                self.assertEqual(ctx["proxy_v4"]["scopes"]["TOTAL"]["preliminary"], intake)
+                operands = metrics.coverage_operands({DAY: ctx}, [TOTAL+econ.TOTALS[2]])
+                self.assertIn("SKU:101|"+econ.COST, operands)
+                for key in ("SKU:101|"+econ.COST, "SKU:101|orderSum", "SKU:101|ads_sum", "SKU:101|"+econ.METRICS[0]):
+                    edited = dict(values, **{key: values[key]+1})
+                    cells = metrics.evaluate_day(ctx, values=edited, today=TODAY)["cells"]
+                    self.assertTrue(all(cells[p+k]["reasons"] for p in (TOTAL, GROUP) for k in econ.TOTALS), key)
+                for key in (GROUP+econ.TOTALS[1], TOTAL+econ.TOTALS[2]):
+                    edited = dict(values, **{key: values[key]+.01})
+                    self.assertTrue(metrics.evaluate_day(ctx, values=edited, today=TODAY)["cells"][key]["reasons"])
+
+    def test_proxy_4_missing_version_wrong_date_and_unmarked_estimate(self):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            plan, values = proxy_plan(conn, intake=True)
+            ctx = self.proxy(conn, plan)
+            self.assertNotIn("proxy_v4", self.proxy(None, plan))
+            tampered = deepcopy(ctx)
+            tampered["proxy_v4"]["scopes"]["TOTAL"]["values"][econ.TOTALS[1]] += .01
+            self.assertTrue(metrics.evaluate_day(tampered, values=values, today=TODAY)["cells"][
+                "SKU:101|"+econ.METRICS[0]]["reasons"])
+            for section in ("fbs_accounting_bindings", "server_cell_presentation", "catalog_economics_coverage"):
+                meta = {k: v for k, v in plan.metadata.items() if k != section}
+                self.assertFalse(metric_day_proxy.recheck_proxy(conn, ctx, meta)["proxy_v4"])
+                bad = self.proxy(conn, replace(plan, metadata=meta))
+                result = metrics.evaluate_day(bad, values=values, today=TODAY)
+                self.assertTrue(result["cells"][TOTAL+econ.TOTALS[0]]["reasons"])
+                self.accepted(result, "SKU:101|orderSum", "SKU:101|ads_sum")
+            for item in ("operand_date", "parameter_version", "cost", "intake_cost", "label", "value", "coverage"):
+                meta = deepcopy(plan.metadata)
+                cell = meta["server_cell_presentation"]["SKU:101|"+econ.METRICS[0]][DAY]
+                if item == "coverage":
+                    meta["catalog_economics_coverage"][DAY]["4"]["eligible_scope"].remove("SKU:101")
+                elif item == "label":
+                    cell["quality_label"] = ""
+                elif item == "value":
+                    cell["management_value"] = "1"
+                elif item == "cost":
+                    cell["evidence"]["operands"]["cost"] = 160
+                else:
+                    cell["evidence"][item] = TODAY
+                bad = self.proxy(conn, replace(plan, metadata=meta))
+                result = metrics.evaluate_day(bad, values=values, today=TODAY)
+                self.assertTrue(result["cells"][TOTAL+econ.TOTALS[0]]["reasons"], item)
+                self.accepted(result, "SKU:102|"+econ.METRICS[0])
+                self.assertFalse(metric_day_proxy.recheck_proxy(conn, ctx, meta)["proxy_v4"])
+            # A tax change keeps the parameter version ID and changes the arithmetic.
+            management_tax.ensure_schema(conn)
+            self.assertFalse(metric_day_proxy.recheck_proxy(conn, ctx, plan.metadata)["proxy_v4"])
+            self.assertNotIn("proxy_v4", self.proxy(conn, plan))
+            conn.execute("UPDATE sheet_vitrina_v1_proxy_v4_parameter_versions SET effective_date=?", (TODAY,))
+            self.assertIsNone(metric_day_proxy.dated_parameters(conn, DAY))
+            self.assertNotIn("proxy_v4", self.proxy(conn, plan))
+
+    def test_proxy_4_spend_without_orders_has_no_margin_denominator(self):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            plan, values = proxy_plan(conn, orders=False)
+            ctx = self.proxy(conn, plan)
+            self.assertEqual([values["SKU:101|"+k] for k in econ.METRICS], [-7, "", ""])
+            self.assertEqual(values[TOTAL+econ.TOTALS[0]], 350)
+            self.accepted(metrics.evaluate_day(ctx, values=values, today=TODAY), *(k for k in values if "proxy" in k))
+            values["SKU:101|"+econ.METRICS[1]] = 0
+            failed = metrics.evaluate_day(ctx, values=values, today=TODAY)
+            self.assertTrue(failed["cells"][TOTAL+econ.TOTALS[1]]["reasons"])
+
+    def test_proxy_4_rendered_group_requires_same_dated_cohort_and_rate(self):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            plan, values = proxy_plan(conn, intake=True)
+            ctx = self.proxy(conn, plan)
+            proof = group_projection(conn, values)
+        rid = GROUP + econ.TOTALS[0]
+        raw = {k: dict(values_by_date={DAY: v}) for k, v in values.items() if k.startswith("SKU:")}
+        def render(**changes):
+            cell = dict(source="native_reporting_group_v1", source_as_of_date=DAY,
+                        aggregation_evidence={**proof, **changes})
+            row = WebVitrinaContractRow(rid, 1, "GROUP", "GROUP:Clean", "", econ.TOTALS[0], "", "", "", "Clean",
+                                        None, "number", {DAY: values[rid]}, {DAY: cell})
+            projected, = metrics.apply_day_coverage([row], by_date={DAY: ctx}, today=TODAY, compact_operands=raw)
+            return projected.presentation_by_date[DAY]
+        info = render()
+        self.assertEqual((info["completeness_state"], info["quality_label"]), ("complete", "Предварительно"))
+        for change in (dict(eligible_nm_ids=[101]), dict(parameter_version="stale"), dict(buyout_rate=.90)):
+            self.assertEqual(render(**change)["completeness_state"], "unknown_scope")
 
     if os.environ.get("WBC_DAY_SOURCE_PLANS"):
         def test_exported_plans(self):

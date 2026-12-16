@@ -403,7 +403,7 @@ def plan_coverage(*, runtime, state, scopes, day, current_date, statuses, metada
     return {day: _freeze(runtime, state, scopes, day, public, sources)}
 
 
-def finalize_day_coverage(plan, *, runtime, state, scopes, day, current_date, statuses):
+def finalize_day_coverage(plan, *, runtime, state, scopes, day, current_date, statuses, connection=None):
     """Run after the final attachments. Replace only this open day's earlier freeze."""
     metadata = dict(plan.metadata or {})
     coverage = dict(metadata.get("metric_completeness_by_date", {}))
@@ -423,6 +423,11 @@ def finalize_day_coverage(plan, *, runtime, state, scopes, day, current_date, st
                 and any(before.get(k) != receipt.get(k) for k in before.keys() | receipt.keys()
                         if k not in ("complete", "status_kind"))):
             receipt.update(complete=False, reason="version_conflict")
+    if connection is not None:
+        from packages.application.metric_day_proxy import proxy_evidence
+        proxy = proxy_evidence(connection, final[day], metadata)
+        if proxy:
+            final[day]["proxy_v4"] = proxy
     metadata["metric_completeness_by_date"] = {**coverage, **final}
     return replace(plan, metadata=metadata)
 
@@ -700,6 +705,13 @@ class Evidence:
             self.orders_known = full and set(self.orders) <= members and all(
                 number(qty) and qty >= 0 and int(qty) == qty for qty in self.orders.values())
         self.activity = {n: self._activity(n) for n in self.catalog}
+        self.dated_economics = bool(self.sources.get(ORDERS, {}).get("scalar_observation")
+                                    or self.sources.get(ADS, {}).get("sealed_observation")
+                                    or "expected_sku" in self.sources.get(CAPITAL, {}))
+        self.proxy_v4 = {}
+        if context.get("proxy_v4"):
+            from packages.application.metric_day_proxy import checked_scopes
+            self.proxy_v4 = checked_scopes(self, context["proxy_v4"])
 
     def _fbs_issue(self, context):
         wb, fbs = self.sources.get(STOCK, {}), self.sources[FBS]
@@ -769,6 +781,9 @@ class Evidence:
         """A source-owned result on the exact input versions and candidate set."""
         from packages.application.metric_day_calculations import dated_calculation
         source = self.value_source(spec)
+        if spec["scope"] == "economic" and self.dated_economics:
+            from packages.application.metric_day_proxy import calculation
+            return calculation(self, row_id, members)
         if row_id.startswith("SKU:"):
             result = self.fact(source, members[0], spec["key"])
         else:

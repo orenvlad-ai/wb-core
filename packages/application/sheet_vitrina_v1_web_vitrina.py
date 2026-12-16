@@ -793,6 +793,14 @@ class SheetVitrinaV1WebVitrinaBlock:
         with readonly(self.runtime.db_path) as spend_conn:
             proofs = verified_days(spend_conn, canonical_seller_id(), snapshot.date_columns)
         rows = verified_presentation(rows, proofs)
+        from packages.application.vitrina_fbo_intake_cost import apply_rows as apply_intake_cost
+        intake_dates = [
+            day for day in snapshot.date_columns
+            if day != current_business_date_iso(now) or (management_book_mode and inventory_snapshot is not None)
+        ]
+        if management_book_mode:
+            rows = apply_intake_cost(rows, runtime=self.runtime, metadata=snapshot.metadata or {},
+                                     dates=intake_dates)
         if day_coverage:
             from packages.application.metric_completeness import apply_day_coverage
             rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),
@@ -807,14 +815,6 @@ class SheetVitrinaV1WebVitrinaBlock:
             for day, proof in capital_proofs.items():
                 expected = proof.pop("expected")
                 capital_proofs[day] = seal(proof, {k: v for k, v in expected.items() if k in visible})
-        from packages.application.vitrina_fbo_intake_cost import apply_rows as apply_intake_cost
-        intake_dates = [
-            day for day in snapshot.date_columns
-            if day != current_business_date_iso(now) or (management_book_mode and inventory_snapshot is not None)
-        ]
-        if management_book_mode:
-            rows = apply_intake_cost(rows, runtime=self.runtime, metadata=snapshot.metadata or {},
-                                     dates=intake_dates)
         source_temporal_policies = effective_source_temporal_policies(snapshot.source_temporal_policies)
         current_incident_policy = get_policy_state(
             self.runtime,

@@ -608,7 +608,7 @@ class RegistryUploadDbBackedRuntime:
             plan = preserve_ready(conn, expected, plan, sealed_only=True)
             if not _retained_closed_replay:
                 from packages.application.day_material_coverage import attach_final_coverage
-                plan = attach_final_coverage(plan, runtime=self, state=current_state,
+                plan = attach_final_coverage(plan, runtime=self, state=current_state, connection=conn,
                                              business_day=publication_date)
         # The acceptance transaction must start after the material reader is released.
         from packages.application.day_publication import finish_candidate

@@ -347,6 +347,8 @@ class DayPublicationInputs:
             if current != scope or context['members'] != ev._roster(public, scopes, day)['members']:
                 raise DayChanged('day_catalog_changed')
             rows = _project(self.runtime, plan, state, refreshed_at, now)
+            from packages.application.metric_day_proxy import recheck_proxy
+            context = recheck_proxy(conn, context, meta)
             decision = evaluate_day(context, values={rid: row['fields'][0] for rid, row in rows.items()},
                                     today=current_business_date_iso(now))
             proof = ev.Evidence(context)

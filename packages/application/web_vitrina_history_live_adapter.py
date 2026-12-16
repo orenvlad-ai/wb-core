@@ -299,6 +299,7 @@ def _ready_dependency(epoch, contract):
             "packages/application/metric_completeness.py",
             "packages/application/metric_day_calculations.py",
             "packages/application/metric_day_evidence.py",
+            "packages/application/metric_day_proxy.py",
             "packages/application/metric_directory.py",
             "packages/application/metric_directory_catalog.py",
             "packages/domain/finance_daily_report.py",
