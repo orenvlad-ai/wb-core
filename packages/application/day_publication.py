@@ -503,7 +503,7 @@ class DayPublication:
 
     def verify(self, day, part, *, operation_id, versions, resolved=None):
         """Read both visible projections, then validate their identities while committing."""
-        from packages.application.day_publication_readback import compare, VisibleCatalogChanged
+        from packages.application.day_publication_readback import compare, VisibleCatalogChanged, PointerMetadataChanged
         body = status(self.runtime, day, part)
         if body and body.get('confirmed_at'):
             return body
@@ -522,7 +522,7 @@ class DayPublication:
             evidence = compare(self.runtime, self.root, body['accepted'], versions, self.now())
             try:
                 return self._commit_comparison(body, versions, resolved, evidence)
-            except VisibleCatalogChanged:
+            except (VisibleCatalogChanged, PointerMetadataChanged):
                 if attempt:
                     raise
                 # A current-only edit during the read can still change what

@@ -163,6 +163,9 @@ class OwnedCycleIntegration(unittest.TestCase):
             accounting_unavailable=True)
 
     def test_manual_dispatch_actual_operator_thread_ready_owned_child_and_exact_readback(self):
+        self.manual_dispatch(OwnedEntry)
+
+    def manual_dispatch(self, entry_factory):
         case = wiring.WiringTests()
         # Seed disposable sources without retaining setup's main-thread heavy
         # lease. The actual operator thread must acquire and own the real lease.
@@ -172,7 +175,7 @@ class OwnedCycleIntegration(unittest.TestCase):
         case.identity.stop()  # Linux uses the actual kernel process generation.
         for name in ('.web-vitrina-finished-builder.lock', '.wb-finance-daily-worker.lock'):
             (case.case.runtime.runtime_dir / name).touch(mode=0o600)
-        entry = OwnedEntry(case.case)
+        entry = entry_factory(case.case)
         config = replace(case.config, max_recomputes=2, budget_seconds=60)
         with patch('apps.web_vitrina_history_candidate_build.runtime_storage_admission'), \
              patch('apps.web_vitrina_finished_snapshot_build.systemd_admission', return_value='idle'), \
@@ -215,6 +218,7 @@ class OwnedCycleIntegration(unittest.TestCase):
             self.assertEqual(entry.events, before)
         self.assertTrue(heavy_admission_status(entry.runtime.runtime_dir)['idle'])
         self.assertTrue(admission_idle(entry.runtime.runtime_dir)['idle'])
+        return receipt
 
 
 if __name__ == '__main__':

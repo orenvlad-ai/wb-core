@@ -214,7 +214,13 @@ class LinkTests(TestCase):
         values = published(meta)
         self.assertEqual(values[GROUP+"total_"+prod.FBS_QTY], 0)
         self.assertEqual(values[TOTAL+"total_stock_total"], 12)
-        self.assertTrue(self.check(meta, values)["cells"][TOTAL+"total_stock_total"]["reasons"])
+        # 0308 now attaches the pre-request warehouse and size digest itself.
+        self.accepted(self.check(meta, values), *values)
+        unbound = deepcopy(meta)
+        for receipt in unbound["day_sources_v1"][DAY].values():
+            receipt.pop("request", None)
+            prod.sources._seal(receipt)
+        self.assertTrue(self.check(unbound, values)["cells"][TOTAL+"total_stock_total"]["reasons"])
         stock_plan(meta)
         self.accepted(self.check(meta, values), *values)
         wb = meta["day_sources_v1"][DAY][ev.STOCK]

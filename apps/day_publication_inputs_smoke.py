@@ -269,10 +269,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.runtime.list_sheet_vitrina_ready_snapshot_dates_any_bundle(), [])
 
     @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
-
     def test_gap_keeps_last_value_then_accepts_fresh_zero(self):
         from datetime import timezone
-        os.environ['WBC_SKU_CATALOG_CYCLE_MODE'] = 'unified'
         CalculationParametersBlock(runtime=self.runtime)
         ProxyV4ParametersBlock(runtime=self.runtime)
         self.values = dict(sorted(self.values.items(), key=lambda p: p[0].endswith('|ctr')))
@@ -323,6 +321,7 @@ class BridgeTests(unittest.TestCase):
                     'SELECT state FROM sheet_vitrina_v1_ready_publications WHERE operation_id=?',
                     (owner,)).fetchone()[0], 'complete')
 
+    @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
     def test_real_writer_binds_only_after_materialization(self):
         CalculationParametersBlock(runtime=self.runtime)
         ProxyV4ParametersBlock(runtime=self.runtime)

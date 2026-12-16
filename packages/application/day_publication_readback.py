@@ -26,6 +26,10 @@ def native_binding(day, proof, ref, fence, stamp, db_path):
     return digest([day, proof, ref, fence, _auxiliary(stamp, db_path)])
 
 
+class PointerMetadataChanged(DayChanged):
+    """Same pointer and inode, changed ctime. Repeat the entire observation once."""
+
+
 class VisibleCatalogChanged(DayChanged):
     """The live projection must be read again before the day can be confirmed."""
 
@@ -198,7 +202,14 @@ def hold(runtime, root, *, create=False):
 def revalidate(conn, runtime, root, day, evidence):
     pin = evidence['ready']['pin']
     stamp = source_stamp(runtime.runtime_dir, runtime.db_path)
-    if (day != evidence['day'] or _pointer(root) != evidence['history']['pin']
+    after = _pointer(root)
+    before = evidence['history']['pin']
+    if (before != after and before['pointer'] == after['pointer']
+            and before['identity'][:-1] == after['identity'][:-1]):
+        # APFS can update inode metadata just after an atomic write. Never
+        # confirm on this read, even when the JSON and mtime are unchanged.
+        raise PointerMetadataChanged('day_history_pointer_metadata_changed')
+    if (day != evidence['day'] or after != before
             or stamp[str(runtime.db_path.resolve())][:2] != evidence['database']
             or _auxiliary(stamp, runtime.db_path) != evidence['auxiliary']
             or _ready(conn, day, pin['operation_id'], pin['attempt_id']) != pin):

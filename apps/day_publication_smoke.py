@@ -999,7 +999,31 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(case.sources.collected_source_summary(case.main())['full_scope'])
 
 
+def dated_impressions(case):
+    # Same 33 cards as the April fixture, with explicit dated assortment and
+    # an independent, timestamped seller observation (119 views per SKU).
+    with closing(sqlite3.connect(case.runtime.db_path)) as conn, conn:
+        conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET product_type='clean',catalog_settings_json=?",
+            (json.dumps(dict(assortment_history=[dict(effective_date='2026-04-19', in_assortment=True)])),))
+    counter = case.counters['seller_funnel_block']
+    execute = counter.execute
+
+    def measured(request):
+        response = execute(request)
+        response.result.source_fetched_at = old.STAMP
+        response.result.count = len(response.result.items)
+        return response
+
+    counter.execute = measured
+
+
 class DeliveryEntry(wiring.FixedDomainEntry):
+    def __init__(self, case):
+        super().__init__(case)
+        if not getattr(case, 'dated_impressions', False):
+            dated_impressions(case)
+            case.dated_impressions = True
+
     def _cycle_publish_ready(self, plan):
         if getattr(self, 'later', False):
             sheet = next(sheet for sheet in plan.sheets if sheet.sheet_name == 'DATA_VITRINA')
@@ -1046,9 +1070,11 @@ class DeliveryEntry(wiring.FixedDomainEntry):
         ids = tuple(map(str, self.case.nm_ids))
         # Independent result of the fixture source (119 views per SKU).
         rid = 'TOTAL|total_view_count'
+        views = number(float(119 * len(ids)), 'total_view_count')
+        views.fields[11:13] = ['complete', 0]
         return DayInputs(day, part, scopes, 'main-fixture', {rid: (key,)}, {key: ids},
             {key: Source(day, ready_digest(wiring.canonical(list(row))), row[0], ids, ids, True, True)},
-            {rid: number(float(119 * len(ids)), 'total_view_count')}, {}, day_scopes=dated)
+            {rid: views}, {}, day_scopes=dated)
 
 
 class CycleTests(unittest.TestCase):

@@ -307,6 +307,7 @@ class DayChecks(unittest.TestCase):
             self.assertEqual(ctx, capture())
         self.assertEqual(set(ctx["members"]), set(map(str, facts)))
         self.assertFalse(metrics.evaluate_day(ctx, values=self.values, today=TODAY)["parts"]["main"]["coverage_complete"])
+        settings[CTR].update(in_assortment=None, assortment_state="pending")
         public = dict(scopes.public(), stock_request_by_date={DAY: dict(
             facility_ids=FACILITIES, sizes_by_nm_id=self.ctx["sizes"])},
             orders_by_date={DAY: self.ctx["orders"]}, new_nm_ids_by_date={DAY: [CTR]})
