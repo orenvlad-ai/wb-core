@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:f4613c8bc23e5f04e486e8cd9c703cf92c72d0591e270645d7e66b2b958ced05",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:6d831d6db2b6dc542ea33434705e3c664c88271b953bdc1891d37e2fe905e59c",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "eeb1459cccea4237263a13a3489d8ec5b9060833409bca00ac1cba227a156944",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "703fde7634b7e461b9e38f5ddf08c4d096ec4f95e745a2f18556c3786dd4a75a",
@@ -50,7 +50,7 @@
     "packages/application/ads_spend_presentation.py": "e4fdbb8b9d32d73bc6726d19fd7e3c01819b22ab007fdf826815aed305d3e60e",
     "packages/application/ads_spend_verification.py": "611949532c756637d5e35a6a22623c071821461713007c73868e9b37f4aff35a",
     "packages/application/ads_snapshot_payload.py": "d1d570b4f4d9dfa768f65616438fb56071891081cabb494026f7edb0d60ebbb3",
-    "packages/application/web_vitrina_history_live_adapter.py": "1c5d4156f80d43b0428db702893d54719cf5ce5d5a601fe034420afb1f6a0109",
+    "packages/application/web_vitrina_history_live_adapter.py": "e0da9e9f5726992835d70bcbf949b7bb9fe92817638faf929bbf86b156c89187",
     "packages/application/web_vitrina_dated_source_quality.py": "efd9d2d3a295b30429bba28910f11aa800aa1b39e4ceb54cf033ba61f0bee2ee",
     "packages/application/web_vitrina_history_frozen_adapter.py": "1c9536a1b0ec0466efc6cfb2204c0a2872c719dd90fa1c7ad2be17d3e1f025db",
     "packages/application/web_vitrina_source_history_repair.py": "b2b7770c9f4ab1395d11c816a12dab6c98a369eb5c23db964c1039df38811307",
@@ -63,7 +63,7 @@
     "packages/application/stock_catalog_scope.py": "b42a63f3749cac3c1a23052baa98af1c3a7e85c25df21b7a302a80f3d3ff85f1",
     "packages/application/wb_buyer_authenticated_observations.py": "767c2fc67b5bd8f15c617d75b8a5f87b89198e20ecb01a41f66c019927431690",
     "packages/application/sheet_vitrina_v1_authenticated_buyer.py": "bac367b07d4b05876e4286a5941fd43564eaaaef44d202b8b5ad72b90854e0a1",
-    "packages/application/wb_buyer_projection_history.py": "e7ea511e232cb20f323743d75412be004ad754ccef3c8d22734397629f759cb4",
+    "packages/application/wb_buyer_projection_history.py": "4bb5787a5a961a2cadec2f30ebe72fc06445c96c6dfc4da9235f36234f527c2e",
     "packages/application/vitrina_fbo_intake_cost.py": "e963c7996ccbe4be680e6659870b8f54968ef63827b443fa3bfc307c316d1c8b",
     "packages/application/web_vitrina_weighted_position.py": "560c3cd8df96fe5968a2be644380b60c4946c1024c75583924709857c66495e1",
     "packages/application/promo_observations.py": "4bb2f8dbcd9fc88996f64fc7b3a69d19d5d6a4d58d51561af10af4c4cb831f1c",
@@ -81,7 +81,7 @@
     "packages/application/web_vitrina_history_group_repair.py": "55980d00f189b7adb210bafa94f29be4fd77d7dc1831111fe00bfb7ebd4ffab4",
     "packages/application/web_vitrina_group_repair_inputs.py": "493ffb5ec2ec96861027071ef0d1a71c180aabaffe93511359abb82e7394c161",
     "packages/application/web_vitrina_group_blocks.py": "adbc1ad8ad0249a658b0432efd79f2ce72c65f33fc506ae7ecfbe09e4b3d1136",
-    "packages/application/web_vitrina_history_live_adapter.py": "1c5d4156f80d43b0428db702893d54719cf5ce5d5a601fe034420afb1f6a0109",
+    "packages/application/web_vitrina_history_live_adapter.py": "e0da9e9f5726992835d70bcbf949b7bb9fe92817638faf929bbf86b156c89187",
     "packages/application/owned_history_mismatch_diagnostics.py": "ddbc72d7928e40afcb11778218dac86b7919f2de6396e9ccf92308b9294b529f"
   },
   "promo_ready_transition": {
@@ -91,6 +91,14 @@
       "packages/application/sheet_vitrina_v1_live_plan.py": "c8dbac56c7e18d7088f463791beffc8d6c75441434cc155e9368b7aec305e354",
       "packages/application/web_vitrina_group_blocks.py": "7e9cf97c65b5702dd2750c46b0ec6a99fc9a7346ee77be9dff7e5e5dbf4e90ae",
       "packages/application/web_vitrina_history_live_adapter.py": "b873d9eb422b686c42f2a40df3a744985e0043dc8dfa9d46affeac99244dedd5"
+    }
+  },
+  "buyer_history_reader_transition": {
+    "from": "wbc0069k16-reviewed-native-v1:f4613c8bc23e5f04e486e8cd9c703cf92c72d0591e270645d7e66b2b958ced05",
+    "to": "wbc0069k16-reviewed-native-v1:6d831d6db2b6dc542ea33434705e3c664c88271b953bdc1891d37e2fe905e59c",
+    "previous_hashes": {
+      "packages/application/web_vitrina_history_live_adapter.py": "1c5d4156f80d43b0428db702893d54719cf5ce5d5a601fe034420afb1f6a0109",
+      "packages/application/wb_buyer_projection_history.py": "e7ea511e232cb20f323743d75412be004ad754ccef3c8d22734397629f759cb4"
     }
   }
 }

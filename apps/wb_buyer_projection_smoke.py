@@ -10,6 +10,7 @@ import json
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -21,11 +22,13 @@ from packages.application.wb_buyer_authenticated_observations import (
     append_observation, begin_run, buyer_projection_scope, classify_observation,
     current_buyer_projection_scope, finish_run, freeze_daily_projection, load_daily_projection, _same_price_variant,
 )
+from packages.application.wb_buyer_cycle_priority import load_priority
+from packages.application.wb_buyer_projection_history import KEYS
 
 DAY = "2026-12-06"
 
 
-def record(runtime, run, at, *, nm=1, seller_at=None, auth="a", profile="p", status="observed", size=1):
+def record(runtime, run, at, *, nm=1, seller_at=None, auth="a", profile="p", status="observed", size=1, roster=(1, 2)):
     buyer = {"measured_at": at, "status": status, "session_status": "authenticated_surface",
              "authenticated_session_proof": status == "observed", "wallet_price": 399,
              "normal_price": 412, "auth_run_reference": auth, "profile_reference": profile,
@@ -34,14 +37,106 @@ def record(runtime, run, at, *, nm=1, seller_at=None, auth="a", profile="p", sta
               "sizes": [{"sizeID": item_size, "price": 509, "discountedPrice": 509}
                         for item_size in (size if isinstance(size, list) else [size])]}
     observation = classify_observation(nm_id=nm, buyer=buyer, seller=seller)
-    begin_run(runtime, run_id=run, started_at=at, requested_nm_ids=[1, 2])
+    begin_run(runtime, run_id=run, started_at=at, requested_nm_ids=list(roster))
     append_observation(runtime, run_id=run, observation=observation)
     finish_run(runtime, run_id=run, finished_at=at, status="completed" if status == "observed" else "auth_unavailable")
     return observation
 
 
+def check_published_priority_history(directory):
+    db = Path(directory) / "published.sqlite"
+    runtime = SimpleNamespace(db_path=db, runtime_dir=db.parent)
+    stamp = DAY + "T12:00:00Z"
+    roster = [9, 10, 10001, 987654321]
+    sqlite3.connect(db).close()
+    for nm in roster:
+        record(runtime, str(nm), stamp, nm=nm, roster=roster)
+    priority = load_priority(runtime, DAY, datetime.fromisoformat(stamp.replace("Z", "+00:00")), roster)
+
+    def freeze(version, evidence):
+        return freeze_daily_projection(runtime, publication_key=version, business_date=DAY, requested_nm_ids=roster,
+            cutoff_at=stamp, slot_started_at=stamp, stage_result={"priority_evidence": evidence})
+
+    def plan_for(projection):
+        binding = projection["diagnostics"]["frozen_input_digest"]
+        rows = [[key, f"SKU:{item['nm_id']}|{key}", item[key]] for item in projection["items"] for key in KEYS]
+        return {"date_columns": [DAY], "sheets": [{"sheet_name": "DATA_VITRINA", "rows": rows}],
+                "metadata": {"server_cell_presentation": {row[1]: {DAY: {"frozen_input_digest": binding,
+                    "source_provenance": {"frozen_input_digest": binding}}} for row in rows}}}
+
+    def read():
+        return load_daily_projection(SimpleNamespace(db_path=db), DAY, roster, preserve_historical=True)
+
+    textual = freeze("textual", json.loads(json.dumps(priority)))
+    numeric = freeze("numeric", priority)
+    numeric_plan = plan_for(numeric)
+    table = "wb_buyer_authenticated_projection_inputs"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE sheet_vitrina_v1_ready_snapshots (plan_json,refreshed_at,activated_at,as_of_date,bundle_version)")
+        def publish(plan, activated, refreshed, version):
+            conn.execute("INSERT INTO sheet_vitrina_v1_ready_snapshots VALUES(?,?,?,?,?)",
+                         (json.dumps(plan), refreshed, activated, DAY, version))
+            conn.commit()
+
+        # A previous ready version can be re-encoded without changing its string-key digest.
+        unordered = json.dumps(dict(reversed(list(textual.items()))))
+        conn.execute(f"UPDATE {table} SET payload_json=? WHERE publication_key='textual'", (unordered,))
+        publish(plan_for(textual), "1", "9", "old")
+        assert read()["diagnostics"]["publication_key"] == "textual"
+        publish(numeric_plan, "2", "2", "current")
+        publish({"date_columns": ["2026-12-07"]}, "3", "3", "other-day")
+        raw, digest = conn.execute(f"SELECT payload_json,payload_digest FROM {table} WHERE publication_key='numeric'").fetchone()
+        for _ in range(2):
+            result = read()
+            assert result["items"] == numeric["items"]
+            assert result["diagnostics"] == {**numeric["diagnostics"], "historical_policy": "preserve_exact_published_frozen_input"}
+        assert json.loads(raw) == numeric
+        assert conn.execute(f"SELECT payload_json,payload_digest FROM {table} WHERE publication_key='numeric'").fetchone() == (raw, digest)
+
+        def replace_input(value):
+            conn.execute(f"UPDATE {table} SET payload_json=? WHERE publication_key='numeric'", (value,))
+            conn.commit()
+
+        check = TestCase()
+        for original, replacement, message in (
+            ('"by_nm_id":{', '"by_nm_id":{"9":"duplicate",', "duplicate JSON keys"),
+            ('"by_nm_id":{"9":', '"by_nm_id":{"8":', "corrupt"),
+            ('"frozen_input_digest":"' + digest, '"frozen_input_digest":"0', "corrupt"),
+            ('"snapshot_date":"' + DAY, '"snapshot_date":"2026-12-05', "identity mismatch"),
+            ('"publication_key":"numeric"', '"publication_key":"textual"', "identity mismatch"),
+            ('"projection_policy":"authenticated_daily_independent_v2"', '"projection_policy":"unknown"', "identity mismatch"),
+        ):
+            assert original in raw
+            replace_input(raw.replace(original, replacement, 1))
+            with check.assertRaisesRegex(ValueError, message):
+                read()
+        replace_input(raw)
+        conn.execute(f"INSERT INTO {table} SELECT 'duplicate',business_date,cutoff_at,slot_started_at,requested_nm_ids_json,"
+                     f"payload_json,payload_digest FROM {table} WHERE publication_key='numeric'")
+        conn.commit()
+        with check.assertRaisesRegex(ValueError, "conflicting frozen inputs"):
+            read()
+        conn.execute(f"DELETE FROM {table} WHERE publication_key='duplicate'")
+        conn.execute(f"UPDATE {table} SET business_date='2026-12-05' WHERE publication_key='numeric'")
+        conn.commit()
+        with check.assertRaisesRegex(ValueError, "frozen input missing"):
+            read()
+        conn.execute(f"UPDATE {table} SET business_date=? WHERE publication_key='numeric'", (DAY,))
+        bad_plan = plan_for(numeric)
+        bad_plan["sheets"][0]["rows"][0][2] += 1
+        publish(bad_plan, "4", "4", "damaged-cell")
+        with check.assertRaisesRegex(ValueError, "value mismatch"):
+            read()
+        cell = next(iter(numeric_plan["metadata"]["server_cell_presentation"].values()))[DAY]
+        cell["source_provenance"]["frozen_input_digest"] = textual["diagnostics"]["frozen_input_digest"]
+        publish(numeric_plan, "5", "5", "conflicting-cell")
+        with check.assertRaisesRegex(ValueError, "conflicting frozen inputs"):
+            read()
+
+
 def main():
     with TemporaryDirectory(prefix="buyer-projection-") as directory:
+        check_published_priority_history(directory)
         db = Path(directory) / "local.sqlite"
         sqlite3.connect(db).close()
         runtime = SimpleNamespace(db_path=db)

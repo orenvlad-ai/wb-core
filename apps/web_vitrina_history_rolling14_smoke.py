@@ -342,14 +342,14 @@ def native_bridge(root):
             assert not status["compiler_constructed"] and status["recomputes"] == 0
             assert store.edition()["days"] == unchanged_refs
             assert store.read(date_from="2026-04-01", date_to="2026-04-01")["archive_status"]["backfill_required"] == ["2026-04-01"]
-            check_promo_ready_transition(root, runtime, now)
+            check_ready_transition(root, runtime, now)
             return {"native_recomputes": len(calls), "nochange_compiler_constructed": False,
                     "adapter_metadata_without_compiler": True,
                     "archive_refs_preserved": len(baseline_days) - len(calls)}
 
 
 
-def check_promo_ready_transition(root, runtime, now):
+def check_ready_transition(root, runtime, now):
     """The reviewed READY-only change preserves accepted dates; one fresh input changes one day."""
     from dataclasses import replace
     from apps.ready_publication_fixture import save_ready_fixture
@@ -358,10 +358,12 @@ def check_promo_ready_transition(root, runtime, now):
     repo = Path(__file__).resolve().parents[1]
     contract = json.loads((repo / "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
     epoch = contract["formula_epoch"]
-    transition = contract.get("promo_ready_transition", {})
-    if epoch != transition.get("to"):
+    transitions = [contract.get(key, {}) for key in ("promo_ready_transition", "buyer_history_reader_transition")]
+    active = [transition for transition in transitions if epoch == transition.get("to")]
+    if not active:
         # A later formula release must get its own ordinary invalidation.
         return
+    transition, = active
     def source(revision):
         return LiveNativeAdapter(db_path=runtime.db_path, runtime_dir=runtime.runtime_dir, cache_dir=root/"promo-proofs",
             now=now, date_from="2026-04-18", date_to="2026-04-20", formula_epoch=revision)

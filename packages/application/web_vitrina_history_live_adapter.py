@@ -140,7 +140,7 @@ def _verify_revision_triggers(conn, tables: set[str]) -> None:
 
 
 def accepted_ready_dependency(epoch):
-    """One forward-only change of READY inputs, never a backfill of accepted dates.
+    """Preserve accepted READY objects across a reviewed, forward-only change.
 
     The current code epoch still protects activation, capture caches and leases. Only the
     dependency shared by immutable READY objects stays stable for this reviewed pair.
@@ -148,11 +148,23 @@ def accepted_ready_dependency(epoch):
     """
     contract = json.loads((Path(__file__).resolve().parents[2] /
         "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
-    transition = contract.get("promo_ready_transition", {})
     prefix = "wbc0069k16-reviewed-native-v1:"
     hashes = contract["formula_code_hashes"]
-    if (epoch != transition.get("to") or epoch != contract["formula_epoch"]
-            or epoch != prefix + digest(hashes)):
+    if epoch != contract["formula_epoch"] or epoch != prefix + digest(hashes):
+        return epoch
+    # The reader changes how it verifies the same signed payload. Only its
+    # revision and this dependency check may differ from the previous epoch.
+    reader = contract.get("buyer_history_reader_transition", {})
+    if epoch == reader.get("to"):
+        prior = reader.get("previous_hashes", {})
+        if set(prior) == {"packages/application/wb_buyer_projection_history.py",
+                          "packages/application/web_vitrina_history_live_adapter.py"}:
+            old = prefix + digest({**hashes, **prior})
+            if old == reader.get("from"):
+                return old
+        return epoch
+    transition = contract.get("promo_ready_transition", {})
+    if epoch != transition.get("to"):
         return epoch
     prior = transition.get("previous_hashes", {})
     if set(prior) != {"packages/application/" + name + ".py" for name in (
