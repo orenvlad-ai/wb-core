@@ -23,6 +23,7 @@ TABLE = 'sheet_vitrina_v1_day_publication'
 PARTS = ('main', 'finance')
 READY_FIELDS = ('as_of_date', 'bundle_version', 'snapshot_id', 'publication_operation_id',
                 'publication_attempt_id', 'refreshed_at')
+DELIVERY_FIELDS = (*READY_FIELDS, 'history_edition_id', 'history_day_binding', 'history_day_catalog_revisions')
 _READY_OPERATION = ContextVar('day_ready_operation', default=None)
 
 
@@ -113,16 +114,79 @@ class DayInputs:
     # A qualified dash is different from an omitted result.
     allowed_blanks: dict[str, str]
     incomplete_reason: str = ''
+    # 0307 scope.public(facts_by_day)['day_scopes'], from this same read.
+    # The legacy catalogue alone cannot prove activity or auto obligations.
+    day_scopes: dict[str, dict] | None = None
 
 
 def _catalog(scopes, day):
-    # The full catalogue version is retained for audit. Only the effective
-    # date projection participates in comparison (no prices, filters or SKU rule).
-    return dict(facts=sorted(scopes.facts), working=sorted(scopes.working_by_date.get(day, ())),
-        groups={str(r['nm_id']): r.get('product_type') or 'other'
-                for r in scopes.rows if r.get('nm_id') in scopes.facts},
-        assortment={str(nm): value.get('in_assortment')
-                    for nm, value in scopes.settings_by_date.get(day, {}).items()})
+    # rows, visible and facts are current/all-date projections. In particular
+    # they may already contain tomorrow's SKU or tomorrow's product group.
+    settings = scopes.settings_by_date.get(day, {})
+    return dict(facts=sorted(settings), working=sorted(scopes.working_by_date.get(day, ())),
+        groups={str(nm): row.get('product_type') for nm, row in settings.items()},
+        assortment={str(nm): row.get('in_assortment') for nm, row in settings.items()})
+
+
+def _bind_scope(inputs, catalog):
+    """Bind the independent, dated 0307 result, never derive rules from deliveries."""
+    day, scopes = inputs.day, inputs.scopes
+    dated = (inputs.day_scopes or {}).get(day)
+    if (not scopes.version or scopes.error or day not in scopes.working_by_date
+            or day not in scopes.settings_by_date or not isinstance(dated, dict)
+            or dated.get('business_date') != day or not isinstance(dated.get('scope_version'), str)
+            or not dated['scope_version'].strip()):
+        return False
+    # Keep the evaluated evidence as well as the producer's opaque version.
+    # A changed assignment must invalidate a pin even if a version is reused.
+    scope = dict(business_date=day, scope_version=dated['scope_version'])
+    for key in ('candidate_nm_ids', 'working_nm_ids', 'pending_nm_ids', 'unknown_assortment_nm_ids',
+                'unmapped_nm_ids', 'ordered_nm_ids', 'applicable_nm_ids', 'auto_required_nm_ids',
+                'auto_reconciliation_nm_ids'):
+        ids = dated.get(key)
+        if (not isinstance(ids, (list, tuple)) or any(type(n) is not int or n <= 0 for n in ids)
+                or len(ids) != len(set(ids))):
+            return False
+        scope[key] = sorted(ids)
+    if (scope['candidate_nm_ids'] != catalog['facts'] or scope['working_nm_ids'] != catalog['working']
+            or scope['unknown_assortment_nm_ids'] or scope['unmapped_nm_ids']):
+        return False
+    candidates = {str(n) for n in catalog['facts']}
+    for key in ('item_ids', 'group_membership', 'assortment_state', 'auto_obligation'):
+        values = dated.get(key)
+        if not isinstance(values, dict) or len(values) != len(candidates):
+            return False
+        scope[key] = {str(n): value for n, value in values.items()}
+        if set(scope[key]) != candidates:
+            return False
+    if (scope['group_membership'] != catalog['groups']
+            or not all(isinstance(s, str) and s for s in (*catalog['groups'].values(), *scope['item_ids'].values()))
+            or len(set(scope['item_ids'].values())) != len(candidates)):
+        return False
+    states = {'included': True, 'excluded': False, 'pending': None}
+    for nm, setting in scopes.settings_by_date[day].items():
+        state = scope['assortment_state'][str(nm)]
+        obligation = scope['auto_obligation'][str(nm)]
+        if (state not in states or setting.get('assortment_state', state) != state
+                or 'in_assortment' not in setting or setting['in_assortment'] is not states[state]
+                or not isinstance(obligation, dict) or not obligation.get('reason')
+                or obligation.get('state') not in ('required', 'not_required', 'requires_reconciliation')):
+            return False
+    for key, mapping, state in (
+            ('working_nm_ids', 'assortment_state', 'included'),
+            ('pending_nm_ids', 'assortment_state', 'pending'),
+            ('auto_required_nm_ids', 'auto_obligation', 'required'),
+            ('auto_reconciliation_nm_ids', 'auto_obligation', 'requires_reconciliation')):
+        expected = [n for n in catalog['facts'] if (scope[mapping][str(n)] if mapping == 'assortment_state'
+                    else scope[mapping][str(n)]['state']) == state]
+        if scope[key] != expected:
+            return False
+    if (not set(scope['ordered_nm_ids'] + scope['applicable_nm_ids']) <= set(catalog['facts'])
+            or not set(scope['auto_required_nm_ids'] + scope['auto_reconciliation_nm_ids'])
+            <= set(scope['applicable_nm_ids'])):
+        return False
+    catalog['day_scope'] = scope
+    return True
 
 
 def _timestamp(value):
@@ -143,13 +207,11 @@ def _date_matches(day, part, at):
 def _assessment(inputs, retained=None):
     from packages.application.web_vitrina_compact_table import CELL_FIELDS
     from packages.application.web_vitrina_history_compiler import digest as content_digest
+    from packages.application.web_vitrina_view_model import _group_id
     day, scopes = inputs.day, inputs.scopes
     catalog = _catalog(scopes, day)
     reason = inputs.incomplete_reason
-    if (not scopes.version or scopes.error or day not in scopes.working_by_date
-            or day not in scopes.settings_by_date or len(set(scopes.facts)) != len(scopes.facts)
-            or not set(catalog['working']) <= set(scopes.facts)
-            or set(catalog['groups']) != set(catalog['assortment']) or len(catalog['groups']) != len(scopes.facts)):
+    if not _bind_scope(inputs, catalog):
         reason = reason or 'day_catalog_unproven'
     dependencies = {key for keys in inputs.required.values() for key in keys}
     if (not inputs.rules_version or not inputs.required or not dependencies or not all(inputs.required.values())
@@ -181,7 +243,8 @@ def _assessment(inputs, retained=None):
         if not scope_proven or not cell or not required or any(key in gaps or key not in inputs.coverage for key in required):
             continue
         if (not row_id or not cell.metric_key or cell.row_kind not in {'sku', 'group', 'total'}
-                or (cell.row_kind == 'sku' and (type(cell.nm_id) is not int or cell.nm_id not in scopes.facts
+                or (cell.row_kind == 'sku' and (type(cell.nm_id) is not int or str(cell.nm_id) not in catalog['groups']
+                    or cell.group_id != _group_id(catalog['groups'][str(cell.nm_id)])
                     or row_id != f'SKU:{cell.nm_id}|{cell.metric_key}'))
                 or len(cell.fields) != len(CELL_FIELDS)
                 or (cell.fields[0] in (None, '') and not inputs.allowed_blanks.get(row_id))):
@@ -223,6 +286,36 @@ def status(runtime, day, part):
         return _read(conn, day, part)
 
 
+def committed_result(runtime, day, part):
+    """Read the last committed receipt on a fresh connection, including after a crash.
+
+    The consumer can deduplicate by (day, part, sequence) and ignore older
+    sequences. No in-transaction notification or second status store.
+    """
+    from packages.application.fbs_current_snapshot_policy import open_current_snapshot_readonly
+    with closing(open_current_snapshot_readonly(runtime.db_path)) as conn:
+        conn.execute('BEGIN')
+        body = _read(conn, day, part)
+    if body is None:
+        return None
+    accepted = body['accepted']
+    delivery = body.get('delivery') or {}
+    versions = body.get('versions') or {}
+    proof = None
+    if body.get('confirmed_at'):
+        if (delivery.get('revision') != accepted['revision'] or delivery.get('day') != day
+                or delivery.get('part') != part or not delivery['ready']['matches']
+                or not delivery['history']['matches'] or body['reason']):
+            raise DayChanged('day_receipt_unproven')
+        proof = dict(confirmed_at=body['confirmed_at'], ready=delivery['ready'], history=delivery['history'])
+    return dict(day=day, part=part, operation_id=body['operation_id'], sequence=body.get('sequence', 0),
+        generation=body['generation'], planned_at=body['planned_at'], started_at=body['started_at'],
+        reason=body['reason'], revision=accepted['revision'], rules_version=accepted['rules_version'],
+        scope_version=accepted['catalog'].get('day_scope', {}).get('scope_version'),
+        source_versions={k: v['version'] for k, v in accepted['sources'].items()},
+        versions=versions, confirmation=proof)
+
+
 @contextmanager
 def _write(runtime):
     from packages.application.registry_upload_db_backed_runtime import _connect
@@ -237,6 +330,7 @@ def _write(runtime):
 
 
 def _save(conn, body):
+    body['sequence'] = body.get('sequence', 0) + 1
     raw = canonical(body)
     if len(raw.encode()) > 16 * 1024**2:
         raise DayChanged('day_receipt_limit')
@@ -255,15 +349,13 @@ class DayPublication:
     """Single writer under the cycle owner. Work is always confined to one part.
 
     read_inputs(conn, day, part) reads the dated manifest and current evidence
-    without network or writes. project(conn, proof) is the optional indicator
-    owner's conditional projection, committed by this transaction only.
+    without network or writes. Consumers pull committed_result after commit.
     """
-    def __init__(self, runtime, history_root, *, now, read_inputs, project=None):
+    def __init__(self, runtime, history_root, *, now, read_inputs):
         self.runtime = runtime
         self.root = Path(history_root)
         self.now = now
         self.read_inputs = read_inputs
-        self.project = project
 
     def _today(self, day, part):
         now = self.now()
@@ -306,6 +398,7 @@ class DayPublication:
                 retained[rid] = dict(cell=cell, revision=current['revision'],
                     inputs={k: dict(version=v['version'], observed_at=v['observed_at']) for k, v in inputs.items()})
             body = dict(day=day, part=part, operation_id=operation_id, planned_at=planned_at,
+                sequence=old.get('sequence', 0) if old else 0,
                 started_at=started_at, accepted_at=self._today(day, part).isoformat(),
                 accepted=current, retained=retained, reason=current['reason'] or 'delivery_unverified',
                 attempts=old['attempts'] if old and old['accepted']['revision'] == current['revision'] else {},
@@ -349,7 +442,7 @@ class DayPublication:
 
     def verify(self, day, part, *, operation_id, versions, resolved=None):
         """Read both visible projections, then validate their identities while committing."""
-        from packages.application.day_publication_readback import compare, hold, revalidate
+        from packages.application.day_publication_readback import compare, VisibleCatalogChanged
         body = status(self.runtime, day, part)
         if body and body.get('confirmed_at'):
             return body
@@ -364,13 +457,25 @@ class DayPublication:
             raise DayChanged('day_readback_required')
         if body['accepted']['reason']:
             return body
-        evidence = compare(self.runtime, self.root, body['accepted'], versions, self.now())
+        for attempt in range(2):
+            evidence = compare(self.runtime, self.root, body['accepted'], versions, self.now())
+            try:
+                return self._commit_comparison(body, versions, resolved, evidence)
+            except VisibleCatalogChanged:
+                if attempt:
+                    raise
+                # A current-only edit during the read can still change what
+                # the user sees. Repeat both reads, never the publications.
+
+    def _commit_comparison(self, body, versions, resolved, evidence):
+        from packages.application.day_publication_readback import hold, revalidate
+        day, part = body['day'], body['part']
         with hold(self.runtime, self.root), _write(self.runtime) as conn:
             current = self._guard(conn, body)
             revalidate(conn, self.runtime, self.root, day, evidence)
             current.pop('pending', None)
             current.pop('absent', None)
-            current['versions'] = {k: versions[k] for k in (*READY_FIELDS, 'history_edition_id', 'history_day_binding')}
+            current['versions'] = {k: versions[k] for k in DELIVERY_FIELDS if k in versions}
             current.update(delivery=evidence, generation=uuid4().hex)
             missing = [key for key in ('ready', 'history') if not evidence[key]['matches']]
             current['reason'] = 'delivery_mismatch' if missing else ''
@@ -382,17 +487,15 @@ class DayPublication:
                     reason='delivery_exhausted' if exhausted else current['reason'])
             if not missing:
                 current['confirmed_at'] = self._today(day, part).isoformat()
-                if self.project:
-                    accepted = self.project(conn, {key: current[key] for key in
-                        ('day', 'part', 'operation_id', 'confirmed_at', 'generation')})
-                    if accepted is False or not conn.in_transaction:
-                        raise DayChanged('day_projection_refused')
-                    if self._current(conn, day, part, body['retained'])['revision'] != body['accepted']['revision']:
-                        raise DayChanged('day_inputs_changed')
-                revalidate(conn, self.runtime, self.root, day, evidence)
             _save(conn, current)
+            # Last checks after staging the proof and before releasing either
+            # publication lock. Nothing here is observable as a confirmation
+            # outside SQLite until the owner transaction actually commits.
+            if self._current(conn, day, part, body['retained'])['revision'] != body['accepted']['revision']:
+                raise DayChanged('day_inputs_changed')
+            revalidate(conn, self.runtime, self.root, day, evidence)
             self._today(day, part)
-            return current
+        return current
 
     def due(self, day, part):
         """One work item per unavailable source and exact qualified scope.
@@ -532,8 +635,7 @@ class DayPublication:
                 operation_id=operation['operation_id'], outcome='applied', exhausted=False,
                 reason='delivery_needs_recheck')
             current.update(reason='delivery_needs_recheck', generation=uuid4().hex,
-                versions={k: versions[k] for k in (*READY_FIELDS, 'history_edition_id', 'history_day_binding')
-                          if k in versions})
+                versions={k: versions[k] for k in DELIVERY_FIELDS if k in versions})
             _save(conn, current)
             return current
 
@@ -602,7 +704,7 @@ def cycle_evidence(entrypoint, receipt, history_config, *, ready_id=None, histor
     if not reader:
         return {part: {'day': day, 'reason': 'day_inputs_unavailable'} for part in PARTS}
     service = DayPublication(entrypoint.runtime, history_config.candidate_root / 'history',
-        now=entrypoint.now_factory, read_inputs=reader, project=getattr(entrypoint, 'day_publication_project', None))
+        now=entrypoint.now_factory, read_inputs=reader)
     for part in PARTS:
         try:
             if ready_id:
@@ -620,8 +722,12 @@ def cycle_evidence(entrypoint, receipt, history_config, *, ready_id=None, histor
                         ready={key: versions[key] for key in READY_FIELDS})
             else:
                 body = service.verify(day, part, operation_id=receipt['cycle_id'], versions=receipt['final_versions'])
-            result[part] = dict(day=day, operation_id=body['operation_id'], revision=body['accepted']['revision'],
-                reason=body['reason'], confirmed_at=body.get('confirmed_at'))
+            saved = committed_result(entrypoint.runtime, day, part)
+            if saved is None or saved['generation'] != body['generation']:
+                raise DayChanged('day_superseded')
+            result[part] = dict(day=day, operation_id=saved['operation_id'], revision=saved['revision'],
+                sequence=saved['sequence'], reason=saved['reason'],
+                confirmed_at=(saved['confirmation'] or {}).get('confirmed_at'))
         except Exception as exc:
             # Preserve the cycle's own terminal state and the other part. No
             # provider payload, exception text or raw cells in the cycle log.
@@ -649,8 +755,7 @@ def resume_day(entrypoint, day, *, before_cycle=False):
             result[part] = 'day_recovery_unavailable'
             continue
         service = DayPublication(entrypoint.runtime, port.history_root,
-            now=entrypoint.now_factory, read_inputs=reader,
-            project=getattr(entrypoint, 'day_publication_project', None))
+            now=entrypoint.now_factory, read_inputs=reader)
         try:
             actions = service.due(day, part)
             if actions and actions[0]['action'] in ('readback', 'deliver'):

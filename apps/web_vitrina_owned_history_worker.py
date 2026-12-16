@@ -318,6 +318,13 @@ def execute(cap, channel=None):
                 if native['vector']!=anchor['vector'] or native['fence']!=anchor['fence'] or native['current']!=observed['current']:
                     raise HistoryDelegationError('supplier_history_native_anchor_changed')
                 observed['supplier']={key:native[key] for key in ('receipt_digest','native')}
+            if observed['terminal'] and cap.get('owner_kind') == 'cycle':
+                # Capture within the same strict watch as the terminal
+                # native fence. Its digest still covers both counters.
+                from packages.application.day_publication_readback import catalog_revisions
+                from packages.application.ready_publication import readonly, canonical
+                with readonly(runtime.db_path) as conn:
+                    observed['day_catalog_revisions'] = canonical(catalog_revisions(conn))
             if adapter.capture() != anchor["vector"] or store._current() != observed["current"]:
                 raise HistoryDelegationError("history_readback_changed_during_verify")
             _bound(cap)

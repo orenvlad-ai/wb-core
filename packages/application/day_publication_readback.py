@@ -26,10 +26,29 @@ def native_binding(day, proof, ref, fence, stamp, db_path):
     return digest([day, proof, ref, fence, _auxiliary(stamp, db_path)])
 
 
-def _native_fence(conn, runtime):
+class VisibleCatalogChanged(DayChanged):
+    """The live projection must be read again before the day can be confirmed."""
+
+
+_CATALOG_TABLES = ('sheet_vitrina_v1_nomenclature_items', 'sheet_vitrina_v1_sku_groups')
+
+
+def catalog_revisions(conn):
+    # Revisions of *all* dates. Only these two counters can be superseded by
+    # the complete dated 0307 proof. No other material dependency is relaxed.
+    return dict(conn.execute("""SELECT source_table,revision FROM sheet_vitrina_v1_ready_input_revisions
+        WHERE source_table IN (?,?)""", _CATALOG_TABLES))
+
+
+def _native_fence(conn, runtime, catalog=None):
     # Exact format of LiveNativeAdapter.capture. No second compiler, cache,
     # policy read or vector generation under the writer.
     alarms = dict(conn.execute('SELECT source_table,revision FROM sheet_vitrina_v1_ready_input_revisions'))
+    if catalog is not None:
+        if (not isinstance(catalog, dict) or set(catalog) != set(_CATALOG_TABLES).intersection(alarms)
+                or any(type(v) is not int or not 0 <= v <= alarms[k] for k, v in catalog.items())):
+            raise DayChanged('day_catalog_counter_changed')
+        alarms.update(catalog)
     ready = [list(row) for row in conn.execute(f'''SELECT s.bundle_version,s.as_of_date,
         s.snapshot_id,s.activated_at,s.refreshed_at,r.revision FROM {TABLE} s
         LEFT JOIN sheet_vitrina_v1_ready_revisions r USING(bundle_version,as_of_date)
@@ -118,7 +137,15 @@ def compare(runtime, root, accepted, versions, now):
                        accepted=accepted)
         if any(ready[key] != versions.get(key) for key in ('snapshot_id', 'bundle_version', 'refreshed_at')):
             raise DayChanged('day_ready_changed')
+        counters = catalog_revisions(conn)
         fence = _native_fence(conn, runtime)
+        # Only the native History binding may use that worker's exact counters.
+        # The visible read always keeps the full, current fence through commit.
+        history_fence = fence
+        if versions.get('history_day_catalog_revisions') and accepted['catalog'].get('day_scope'):
+            previous = json.loads(versions['history_day_catalog_revisions'])
+            if previous != counters:
+                history_fence = _native_fence(conn, runtime, previous)
         visible = read_visible(runtime, day, now)
     store = HistoryStore(root)
     edition_id = start['pointer']['current']
@@ -127,7 +154,7 @@ def compare(runtime, root, accepted, versions, now):
     edition = store.edition(edition_id)
     proof = store.day_proofs(edition).get(day)
     ref = edition['days'].get(day)
-    binding = native_binding(day, proof, ref, fence, stamp, runtime.db_path)
+    binding = native_binding(day, proof, ref, history_fence, stamp, runtime.db_path)
     if (not proof or not ref or binding != versions.get('history_day_binding')
             or edition['consumed']['coverage'] != 'complete_live_native_v1'):
         raise DayChanged('day_history_inputs_unproven')
@@ -141,6 +168,7 @@ def compare(runtime, root, accepted, versions, now):
         raise DayChanged('day_history_members_unproven')
     history = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}), members)
     return dict(day=day, part=accepted['part'], revision=accepted['revision'], fence=fence, raw=raw,
+                catalog_revisions=counters,
                 auxiliary=_auxiliary(stamp, runtime.db_path), database=stamp[str(runtime.db_path.resolve())][:2],
                 ready=dict(pin=ready, **_result(accepted, visible)),
                 history=dict(pin=start, binding=binding, ref=ref, proof=proof,
@@ -164,8 +192,12 @@ def revalidate(conn, runtime, root, day, evidence):
     if (day != evidence['day'] or _pointer(root) != evidence['history']['pin']
             or stamp[str(runtime.db_path.resolve())][:2] != evidence['database']
             or _auxiliary(stamp, runtime.db_path) != evidence['auxiliary']
-            or _ready(conn, day, pin['operation_id'], pin['attempt_id']) != pin
-            or _native_fence(conn, runtime) != evidence['fence']):
+            or _ready(conn, day, pin['operation_id'], pin['attempt_id']) != pin):
+        raise DayChanged('day_publication_changed')
+    if _native_fence(conn, runtime) != evidence['fence']:
+        if (evidence.get('catalog_revisions') is not None and
+                _native_fence(conn, runtime, evidence['catalog_revisions']) == evidence['fence']):
+            raise VisibleCatalogChanged('day_visible_catalog_changed')
         raise DayChanged('day_publication_changed')
 
 

@@ -432,6 +432,8 @@ class _OwnedHistoryWorker:
             day_evidence["day_binding"] = native_binding(day,
                 {"epoch": vector["epoch"], "token": vector["dates"][day]},
                 observed["completed"][day], self._anchor["fence"], observed["source_stamp"], self.runtime.db_path)
+            if 'day_catalog_revisions' in observed:
+                day_evidence['day_catalog_revisions'] = observed['day_catalog_revisions']
         return {**day_evidence, "status": "unchanged" if observed["current"]["current"] == self._anchor["base"] else "published",
                 "edition_id": observed["current"]["current"], "vector_digest": fingerprint(self._anchor["vector"]),
                 "window_from": self._anchor["window_from"], "window_to": self._anchor["window_to"],

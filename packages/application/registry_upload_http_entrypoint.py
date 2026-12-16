@@ -1091,11 +1091,9 @@ class RegistryUploadHttpEntrypoint:
         change_registry_observer_factory: Callable[[], ChangeRegistryObserver] | None = None,
         promo_artifact_gc_runner: PromoArtifactGcRunner | None = None,
         day_publication_inputs: Callable | None = None,
-        day_publication_project: Callable | None = None,
         day_publication_recovery=None,
     ) -> None:
         self.day_publication_inputs = day_publication_inputs
-        self.day_publication_project = day_publication_project
         self.day_publication_recovery = day_publication_recovery
         self.runtime = runtime or RegistryUploadDbBackedRuntime(runtime_dir=runtime_dir)
         self.cleaner_web = cleaner_web if cleaner_web is not None else CleanerWeb.from_env(self.runtime.runtime_dir)

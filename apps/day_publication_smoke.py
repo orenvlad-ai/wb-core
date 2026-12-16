@@ -28,7 +28,9 @@ from apps.web_vitrina_owned_history_worker import settle_published_checkpoint
 from packages.application import day_publication_readback as reads
 from packages.application import sheet_vitrina_v1_live_plan as live
 from packages.application.cycle_catalog_scopes import CycleCatalogScopes, build_scopes
-from packages.application.day_publication import Cell, DayInputs, DayPublication, DayChanged, Source, status, _assessment
+from packages.application import day_publication as publication
+from packages.application.day_publication import (Cell, DayInputs, DayPublication, DayChanged, Source,
+    status, committed_result, _assessment, _catalog)
 from packages.application.owned_history_native_ack import source_stamp, verified_derived_state
 from packages.application.owned_history_worker_capability import HistoryDelegationError
 from packages.application.ready_publication import readonly, digest as ready_digest, ensure_publication_schema
@@ -61,8 +63,20 @@ def sample():
 
 def scope():
     return CycleCatalogScopes('catalog-A', 'unified', (101, 102), (101,), {DAY: (101, 102)},
-        (101, 102), (101, 102), {DAY: {nm: {'in_assortment': True} for nm in (101, 102)}}, {},
+        (101, 102), (101, 102), {DAY: {nm: {'in_assortment': True, 'product_type': 'Clean'}
+                                        for nm in (101, 102)}}, {},
         tuple({'nm_id': nm, 'product_type': 'Clean'} for nm in (101, 102)))
+
+
+def dated_fixture(day=DAY, ids=(101, 102)):
+    """Boundary input in 0307's public format for the all-included fixture."""
+    return {day: dict(business_date=day, candidate_nm_ids=list(ids),
+        item_ids={str(n): f'product-{n}' for n in ids}, group_membership={str(n): 'Clean' for n in ids},
+        assortment_state={str(n): 'included' for n in ids}, working_nm_ids=list(ids),
+        pending_nm_ids=[], unknown_assortment_nm_ids=[], unmapped_nm_ids=[], ordered_nm_ids=list(ids),
+        applicable_nm_ids=list(ids), auto_required_nm_ids=list(ids), auto_reconciliation_nm_ids=[],
+        auto_obligation={str(n): dict(state='required', reason='positive_orders') for n in ids},
+        scope_version='scope-A')}
 
 
 def input_for(part):
@@ -70,7 +84,7 @@ def input_for(part):
     key = 'fin_report_daily' if part == 'finance' else SOURCE
     ids = ('page:1', 'page:2') if part == 'finance' else ('101', '102')
     return DayInputs(DAY, part, scope(), 'rules-A', {rid: (key,) for rid in cells}, {key: ids},
-        {key: Source(DAY, 'source-A', STAMP, ids, ids, True, True)}, cells, {})
+        {key: Source(DAY, 'source-A', STAMP, ids, ids, True, True)}, cells, {}, day_scopes=dated_fixture())
 
 
 def catalog_for(rows):
@@ -89,6 +103,69 @@ def catalog_for(rows):
 
 def switch_values(rows):
     rows[A], rows[B] = replace(rows[A], fields=rows[B].fields), replace(rows[B], fields=rows[A].fields)
+
+
+class DatedScopeTests(unittest.TestCase):
+    def test_group_date_and_ordered_newcomer_from_0307_roster(self):
+        # Saved 0242 protocol, roster for 14 December. 103 first appears on 15 December.
+        day = '2026-12-14'
+        settings = {101: dict(in_assortment=True, assortment_state='included', product_type='Clean'),
+                    102: dict(in_assortment=None, assortment_state='pending', product_type='Matte'),
+                    104: dict(in_assortment=False, assortment_state='excluded', product_type='Matte')}
+        all_ids = (101, 102, 103, 104)
+        scopes = CycleCatalogScopes('catalog-rev', 'unified', all_ids, all_ids,
+            {day: (101,)}, (), (), {day: settings}, {day: ()},
+            tuple(dict(nm_id=n, product_type='Matte', item_id=f'product-{n}') for n in all_ids))
+        dated = dict(business_date=day, candidate_nm_ids=[101, 102, 104],
+            item_ids={'101': 'product-101', '102': 'product-102', '104': 'product-104'},
+            group_membership={'101': 'Clean', '102': 'Matte', '104': 'Matte'},
+            assortment_state={'101': 'included', '102': 'pending', '104': 'excluded'},
+            working_nm_ids=[101], pending_nm_ids=[102], unknown_assortment_nm_ids=[], unmapped_nm_ids=[],
+            ordered_nm_ids=[102], applicable_nm_ids=[101, 102], auto_required_nm_ids=[102],
+            auto_reconciliation_nm_ids=[101], auto_obligation={
+                '101': dict(state='requires_reconciliation', reason='observation_coverage_unknown'),
+                '102': dict(state='required', reason='positive_orders'),
+                '104': dict(state='not_required', reason='outside_working_assortment')},
+            scope_version='sha256:0d25e17c8e8dc165b45c5ee3d1b8ad7419d68b9ceb145052c0b149a5821347a0')
+        ids = ('101', '102', '104')
+        data = DayInputs(day, 'main', scopes, 'rules-A', {B: (SOURCE,)}, {SOURCE: ids},
+            {SOURCE: Source(day, 'v1', '2026-12-15T01:00:00Z', ids, ids, True, True)},
+            {B: replace(number(1, 'orderCount', 'sku', 102), group_id='group:Matte')},
+            {}, day_scopes={day: dated})
+        catalog = _catalog(scopes, day)
+        self.assertEqual(catalog['facts'], [101, 102, 104])
+        self.assertEqual(catalog['groups'], dated['group_membership'])
+        actual = _assessment(data)
+        self.assertEqual(actual['catalog']['day_scope'], dated)
+        self.assertEqual(actual['cells'][B]['fields'][0], 1)
+        self.assertTrue(_assessment(replace(data, cells={}))['reason'])
+        unknown = deepcopy(dated)
+        unknown['auto_obligation']['102']['state'] = 'unknown'
+        unknown['auto_required_nm_ids'] = []
+        for broken in (None, {}, {day: unknown}, {day: dict(dated, applicable_nm_ids=[101])},
+                       {'2026-12-15': dated}, {day: dict(dated, business_date='2026-12-15')},
+                       {day: dict(dated, auto_required_nm_ids=[])}, {day: dict(dated, scope_version='')},
+                       {day: dict(dated, unknown_assortment_nm_ids=[102])},
+                       {day: dict(dated, unmapped_nm_ids=[103])}, {day: dict(dated, candidate_nm_ids=all_ids)}):
+            self.assertEqual(_assessment(replace(data, day_scopes=broken))['reason'], 'day_catalog_unproven')
+        # Same opaque version, but an activity decision actually changed.
+        changed = deepcopy(dated)
+        changed['auto_obligation']['102']['reason'] = 'positive_stock'
+        self.assertNotEqual(actual['revision'], _assessment(replace(data, day_scopes={day: changed}))['revision'])
+
+    def test_dated_revision(self):
+        def revision(today, yesterday):
+            data = input_for('main')
+            scopes = replace(data.scopes, version=today + yesterday,
+                rows=tuple(dict(nm_id=n, product_type=today) for n in (101, 102)),
+                settings_by_date={DAY: {n: dict(in_assortment=True, assortment_state='included',
+                                               product_type=yesterday) for n in (101, 102)}})
+            data.day_scopes[DAY]['group_membership'] = {str(n): yesterday for n in (101,102)}
+            return _assessment(replace(data, scopes=scopes))['revision']
+        baseline = revision('Clean', 'Clean')
+        self.assertEqual(baseline, revision('Matte', 'Clean'))
+        self.assertNotEqual(baseline, revision('Clean', 'Matte'))
+
 
 
 class PublicationTests(unittest.TestCase):
@@ -119,7 +196,6 @@ class PublicationTests(unittest.TestCase):
                  book_required,ready_required,state,after_digest,created_at,finished_at)
                 VALUES('publish-A','1','ready',?,?,'none','{}',0,1,'complete',?,?,?)''',
                 (self.bundle, DAY, ready_digest(self.raw), STAMP, STAMP))
-            conn.execute('CREATE TABLE projected(part PRIMARY KEY, proof)')
         self.render = patch.object(reads, 'read_visible', side_effect=lambda *_:
                                    {rid: asdict(cell) for rid, cell in self.visible.items()})
         self.reader = self.render.start()
@@ -129,11 +205,9 @@ class PublicationTests(unittest.TestCase):
 
     def restart(self):
         self.service = DayPublication(self.runtime, self.history.root, now=lambda: self.now,
-            read_inputs=lambda conn, day, part: self.data[part], project=self.project)
+            read_inputs=lambda conn, day, part: self.data[part])
 
-    def project(self, conn, proof):
-        conn.execute('INSERT INTO projected VALUES(?,?)', (proof['part'], json.dumps(proof)))
-        # Both writers must remain excluded through the projection.
+    def check_locks(self):
         with self.assertRaises(ValueError):
             with self.history._writer():
                 self.fail('unlocked history')
@@ -153,9 +227,11 @@ class PublicationTests(unittest.TestCase):
         edition = self.history.edition()
         with readonly(self.runtime.db_path) as conn:
             fence = reads._native_fence(conn, self.runtime)
+            catalog = publication.canonical(reads.catalog_revisions(conn))
         pin = reads.native_binding(DAY, self.history.day_proofs(edition)[DAY], edition['days'][DAY], fence,
             source_stamp(self.runtime.runtime_dir, self.runtime.db_path), self.runtime.db_path)
-        self.versions.update(history_edition_id=digest(edition), history_day_binding=pin)
+        self.versions.update(history_edition_id=digest(edition), history_day_binding=pin,
+                             history_day_catalog_revisions=catalog)
 
     def observe(self, part='main', n=1):
         return self.service.observe(DAY, part, operation_id='op'+str(n), planned_at=STAMP,
@@ -267,7 +343,7 @@ class PublicationTests(unittest.TestCase):
                 if change == 'history':
                     self.publish(sample(), 'B')
                 elif change == 'scope':
-                    self.data['main'] = replace(previous, scopes=replace(previous.scopes, facts=(101,102,103)))
+                    self.data['main'] = replace(previous, day_scopes=dated_fixture(ids=(101,102,103)))
                 elif change == 'source':
                     self.data['main'] = replace(previous, coverage={SOURCE: ('101','102','103')})
                 elif change == 'rules':
@@ -284,23 +360,178 @@ class PublicationTests(unittest.TestCase):
         self.data['main'] = replace(previous, scopes=replace(previous.scopes, version='26 prices'))
         self.assertTrue(self.verify()['confirmed_at'])
 
+    def test_historical_change_then_only_today_and_closed_day(self):
+        self.observe()
+        data = self.data['main']
+        yesterday = deepcopy(data)
+        yesterday.scopes.settings_by_date[DAY][102]['product_type'] = 'Matte'
+        yesterday.day_scopes[DAY]['group_membership']['102'] = 'Matte'
+        self.data['main'] = yesterday
+        with self.assertRaisesRegex(DayChanged, 'day_inputs_changed'):
+            self.verify()
+        self.assertIsNone(committed_result(self.runtime, DAY, 'main')['confirmation'])
+        # A real catalogue write also bumps a physical revision for all dates.
+        self.runtime.save_nomenclature_item(dict(item_id='only-today', nm_id=103, our_sku='only-today',
+            is_active=True, created_at=STAMP, updated_at=STAMP))
+        with readonly(self.runtime.db_path) as conn:
+            self.assertNotEqual(json.loads(self.versions['history_day_catalog_revisions']), reads.catalog_revisions(conn))
+        current = replace(data.scopes, version='today', facts=(101,102,103),
+            rows=tuple(dict(nm_id=n, product_type='Matte') for n in (101,102,103)))
+        self.data['main'] = replace(data, scopes=current, day_scopes={**data.day_scopes,
+            '2026-12-14': dated_fixture('2026-12-14', (101,102,103))['2026-12-14']})
+        saved = self.verify()
+        self.assertTrue(saved['confirmed_at'])
+        self.data['main'] = yesterday
+        self.assertEqual(self.observe(n=2), saved)
+        self.assertEqual(self.verify(), saved)
+
+    def test_dated_change_between_reads_and_immediately_before_commit(self):
+        self.observe()
+        data = self.data['main']
+        def change(kind):
+            updated = deepcopy(data)
+            if kind == 'group':
+                updated.scopes.settings_by_date[DAY][102]['product_type'] = 'Other'
+                updated.day_scopes[DAY]['group_membership']['102'] = 'Other'
+            elif kind == 'composition':
+                updated = replace(updated, day_scopes=dated_fixture(ids=(101,102,103)))
+                updated.scopes.settings_by_date[DAY][103] = dict(in_assortment=True, product_type='Clean')
+                updated.scopes.working_by_date[DAY] = (101,102,103)
+            elif kind == 'activity':
+                updated.day_scopes[DAY]['auto_obligation']['102']['reason'] = 'positive_stock'
+            else:
+                updated.day_scopes[DAY]['scope_version'] = 'new-evidence'
+            self.data['main'] = updated
+        render = self.reader.side_effect
+        save = publication._save
+        for kind in ('group', 'composition', 'activity', 'scope_version'):
+            def during(*args):
+                result = render(*args)
+                change(kind)
+                return result
+            def staged(conn, body):
+                save(conn, body)
+                change(kind)
+            for phase in ('between', 'staged'):
+                with self.subTest(kind=kind, phase=phase):
+                    self.data['main'] = data
+                    self.reader.side_effect = during if phase == 'between' else render
+                    with patch.object(publication, '_save', side_effect=staged if phase == 'staged' else save):
+                        with self.assertRaisesRegex(DayChanged, 'day_inputs_changed'):
+                            self.verify()
+                    self.assertIsNone(committed_result(self.runtime, DAY, 'main')['confirmation'])
+        self.data['main'] = data
+        self.assertTrue(self.verify()['confirmed_at'])
+
+    def test_two_today_edits_on_either_side_of_history(self):
+        self.observe()
+        for nm in (103,104):
+            self.runtime.save_nomenclature_item(dict(item_id=f'today-{nm}', nm_id=nm, our_sku=f'today-{nm}',
+                is_active=True, created_at=STAMP, updated_at=STAMP))
+            if nm == 103:
+                self.publish(sample(), 'between-edits')
+        self.assertTrue(self.verify()['confirmed_at'])
+
+    def test_catalog_edit_during_visible_read_rechecks_both_projections(self):
+        self.observe()
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+        render = self.reader.side_effect
+        for mode in ('unstable', 'changed', 'same'):
+            self.visible = sample()
+            calls = []
+            def during(*args):
+                visible = render(*args)
+                calls.append(mode)
+                if len(calls) == 1 or mode == 'unstable':
+                    with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+                        conn.execute("""UPDATE sheet_vitrina_v1_ready_input_revisions SET revision=revision+1
+                            WHERE source_table='sheet_vitrina_v1_nomenclature_items'""")
+                    if mode == 'changed':
+                        self.visible[B] = replace(self.visible[B], group_id='group:Matte')
+                return visible
+            self.reader.side_effect = during
+            with patch.object(reads, '_object', wraps=reads._object) as history_reads:
+                if mode == 'unstable':
+                    with self.assertRaises(reads.VisibleCatalogChanged):
+                        self.verify()
+                elif mode == 'changed':
+                    self.assertEqual(self.verify()['delivery']['ready']['rows'], [B])
+                else:
+                    self.assertTrue(self.verify()['confirmed_at'])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(history_reads.call_count, 2)
+            self.assertEqual(bool(committed_result(self.runtime, DAY, 'main')['confirmation']), mode == 'same')
+
+    def test_after_commit_interruption_reread_and_late_result(self):
+        from contextlib import contextmanager
+        self.assertIsNone(committed_result(self.runtime, DAY, 'main'))
+        self.observe()
+        first = committed_result(self.runtime, DAY, 'main')
+        self.observe(n=2)
+        later = committed_result(self.runtime, DAY, 'main')
+        self.assertGreater(later['sequence'], first['sequence'])
+        self.assertIsNone(later['confirmation'])
+        original = publication._write
+        @contextmanager
+        def lose_reply(runtime):
+            with original(runtime) as conn:
+                yield conn
+            raise TimeoutError('lost_after_commit')
+        with patch.object(publication, '_write', side_effect=lose_reply):
+            with self.assertRaisesRegex(TimeoutError, 'lost_after_commit'):
+                self.verify(n=2)
+        self.restart()
+        result = committed_result(self.runtime, DAY, 'main')
+        self.assertEqual((result['day'], result['part'], result['operation_id']), (DAY, 'main', 'op2'))
+        self.assertGreater(result['sequence'], later['sequence'])
+        self.assertEqual((result['rules_version'],result['scope_version']), ('rules-A','scope-A'))
+        self.assertEqual(result['source_versions'][SOURCE], 'source-A')
+        proof = result['confirmation']
+        self.assertTrue(proof['ready']['matches'] and proof['history']['matches'])
+        self.assertEqual(proof['history']['pin']['pointer']['current'], result['versions']['history_edition_id'])
+        self.assertEqual(proof['ready']['pin']['operation_id'], result['versions']['publication_operation_id'])
+        self.assertIsNone(committed_result(self.runtime, DAY, 'finance'))
+        with patch.object(publication, '_write', side_effect=AssertionError('duplicate write')):
+            self.verify(n=2)
+            self.verify(n=1)
+            self.assertEqual(committed_result(self.runtime, DAY, 'main'), result)
+
+    def test_material_change_still_blocks_confirmation(self):
+        self.observe()
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            row = conn.execute("""UPDATE sheet_vitrina_v1_ready_input_revisions
+                SET revision=revision+1 WHERE source_table='registry_upload_config_v2'""")
+            self.assertEqual(row.rowcount, 1)
+        with self.assertRaisesRegex(DayChanged, 'day_history_inputs_unproven'):
+            self.verify()
+        self.assertIsNone(committed_result(self.runtime, DAY, 'main')['confirmation'])
+
+
     def test_projection_rollback_closed_and_restart(self):
         self.observe()
-        def rollback(conn, proof):
-            self.project(conn, proof)
+        before = committed_result(self.runtime, DAY, 'main')
+        self.assertIsNone(before['confirmation'])
+        save = publication._save
+        def rollback(conn, body):
+            save(conn, body)
+            self.check_locks()
+            self.assertTrue(publication._read(conn, DAY, 'main')['confirmed_at'])
+            self.assertEqual(committed_result(self.runtime, DAY, 'main'), before)
             raise ValueError('failed_projection')
-        self.service.project = rollback
-        with self.assertRaisesRegex(ValueError, 'failed_projection'):
-            self.verify()
+        with patch.object(publication, '_save', side_effect=rollback):
+            with self.assertRaisesRegex(ValueError, 'failed_projection'):
+                self.verify()
         self.restart()
+        self.assertEqual(committed_result(self.runtime, DAY, 'main'), before)
         closed = self.verify()
         self.assertTrue(closed['confirmed_at'])
+        saved = committed_result(self.runtime, DAY, 'main')
         self.data['main'] = replace(self.data['main'], cells={})
         self.assertEqual(self.observe(n=2), closed)
         self.assertEqual(self.verify(), closed)
         self.assertEqual(self.service.due(DAY, 'main'), [])
-        with readonly(self.runtime.db_path) as conn:
-            self.assertEqual(conn.execute('SELECT count(*) FROM projected').fetchone()[0], 1)
+        self.assertEqual(committed_result(self.runtime, DAY, 'main'), saved)
 
 
     def test_unknown_delivery_restart_and_readback(self):
@@ -349,7 +580,7 @@ class PublicationTests(unittest.TestCase):
         from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
         entry = SimpleNamespace(runtime=self.runtime, _sheet_cycle_lock=nullcontext(),
             now_factory=lambda: self.now, day_publication_inputs=self.service.read_inputs,
-            day_publication_recovery=port, day_publication_project=self.project,
+            day_publication_recovery=port,
             sheet_plan_block=SimpleNamespace(list_due_closed_day_retries=lambda: [],
                 list_due_current_capture_retries=lambda **kwargs: []),
             build_sheet_server_context=dict, build_sheet_manual_context=dict)
@@ -426,7 +657,7 @@ class PublicationTests(unittest.TestCase):
         self.now = NOW
         data = self.data['main']
         self.assertTrue(_assessment(replace(data, coverage={SOURCE: ()}))['reason'])
-        self.assertTrue(_assessment(replace(data, scopes=replace(data.scopes, facts=(101,))))['reason'])
+        self.assertTrue(_assessment(replace(data, day_scopes=dated_fixture(ids=(101,))))['reason'])
         self.observe()
         rid = 'SKU:103|orderCount'
         self.visible[rid] = number(2, 'orderCount', 'sku', 103)
@@ -436,17 +667,17 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(DayChanged, 'inputs_changed'):
             self.verify()
 
-    def test_change_in_projection_is_rolled_back(self):
+    def test_change_after_staging_is_rolled_back(self):
         self.observe()
-        def late(conn, proof):
-            self.project(conn, proof)
+        save = publication._save
+        def late(conn, body):
+            save(conn, body)
             self.data['main'] = replace(self.data['main'], rules_version='B')
-        self.service.project = late
-        with self.assertRaisesRegex(DayChanged, 'inputs_changed'):
-            self.verify()
+        with patch.object(publication, '_save', side_effect=late):
+            with self.assertRaisesRegex(DayChanged, 'inputs_changed'):
+                self.verify()
         self.assertFalse(status(self.runtime, DAY, 'main').get('confirmed_at'))
-        with readonly(self.runtime.db_path) as conn:
-            self.assertFalse(conn.execute('SELECT * FROM projected').fetchall())
+        self.assertIsNone(committed_result(self.runtime, DAY, 'main')['confirmation'])
 
     def test_retain_lost_and_closed_values_only_and_block_alternate_writers(self):
         from packages.application.day_publication_protection import preserve_ready, preserve_history, check_history
@@ -791,15 +1022,23 @@ class DeliveryEntry(wiring.FixedDomainEntry):
         edition = store.edition()
         with readonly(self.runtime.db_path) as conn:
             fence = reads._native_fence(conn, self.runtime)
+            catalog = publication.canonical(reads.catalog_revisions(conn))
         binding = reads.native_binding(day, store.day_proofs(edition)[day], edition['days'][day],
             fence, source_stamp(self.runtime.runtime_dir, self.runtime.db_path), self.runtime.db_path)
-        return wiring.StageProof(dict(proof.versions, history_edition_id=digest(edition), history_day_binding=binding))
+        return wiring.StageProof(dict(proof.versions, history_edition_id=digest(edition), history_day_binding=binding,
+                                      history_day_catalog_revisions=catalog))
 
     def day_publication_inputs(self, conn, day, part):
         scopes = build_scopes(read_catalog_snapshot(conn), legacy_config=(), registry_config=(), dates=[day])
+        # The base catalogue predates 0307. Supply the saved dated contract
+        # for this synthetic roster, independently of any delivered rows.
+        roster = tuple(sorted(self.case.nm_ids))
+        dated = dated_fixture(day, roster)
+        scopes = replace(scopes, working_by_date={day: roster}, settings_by_date={
+            day: {nm: dict(product_type='Clean', in_assortment=True) for nm in roster}})
         if part == 'finance':
             return DayInputs(day, part, scopes, 'finance-fixture', {FIN: ('fin_report_daily',)},
-                             {'fin_report_daily': ('page',)}, {}, {}, {})
+                             {'fin_report_daily': ('page',)}, {}, {}, {}, day_scopes=dated)
         key = 'seller_funnel_snapshot'
         row = conn.execute('SELECT captured_at,payload_json FROM temporal_source_slot_snapshots '
             'WHERE source_key=? AND snapshot_date=? AND snapshot_role=?',
@@ -809,7 +1048,7 @@ class DeliveryEntry(wiring.FixedDomainEntry):
         rid = 'TOTAL|total_view_count'
         return DayInputs(day, part, scopes, 'main-fixture', {rid: (key,)}, {key: ids},
             {key: Source(day, ready_digest(wiring.canonical(list(row))), row[0], ids, ids, True, True)},
-            {rid: number(float(119 * len(ids)), 'total_view_count')}, {})
+            {rid: number(float(119 * len(ids)), 'total_view_count')}, {}, day_scopes=dated)
 
 
 class CycleTests(unittest.TestCase):
