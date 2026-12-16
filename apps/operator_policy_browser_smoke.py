@@ -6,7 +6,7 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 from playwright.sync_api import sync_playwright
 from playwright.sync_api import expect
 from apps.sheet_vitrina_v1_proxy_v4_settings_browser_smoke import _v3_payload,_v4_payload
-from packages.adapters.registry_upload_http_entrypoint import (_render_sheet_vitrina_settings_ui,_render_sheet_vitrina_web_vitrina_ui,DEFAULT_CALCULATION_PARAMETERS_PATH,DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH,DEFAULT_PROXY_V4_PARAMETERS_PATH,DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH)
+from packages.adapters.registry_upload_http_entrypoint import (_render_sheet_vitrina_settings_ui,_render_sheet_vitrina_web_vitrina_ui,DEFAULT_MANAGEMENT_TAX_PATH,DEFAULT_CALCULATION_PARAMETERS_PATH,DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH,DEFAULT_PROXY_V4_PARAMETERS_PATH,DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH)
 BASE='http://127.0.0.1:8199'
 READ='/v1/sheet-vitrina-v1/settings/policy-operations/'
 
@@ -33,14 +33,15 @@ def main():
                 reads.append(path);identity=path.rsplit('/',1)[1];value=saved.get(identity)
                 if mode['unknown'] or not value:r.fulfill(status=404,body='{}');return
                 r.fulfill(content_type='application/json',body=json.dumps({'operation':dict(value,domain='foreign') if mode['foreign'] else value}));return
-            if req.method=='POST' and path in [DEFAULT_CALCULATION_PARAMETERS_PATH,DEFAULT_PROXY_V4_PARAMETERS_PATH,'/incident']:
+            if req.method=='POST' and path in [DEFAULT_CALCULATION_PARAMETERS_PATH,DEFAULT_MANAGEMENT_TAX_PATH,'/incident']:
                 body=req.post_data_json;identity=body['_operator_request_id'];assert req.headers['x-operator-request-id']==identity;posts.append((path,body))
                 if mode['reject']:r.fulfill(status=422,content_type='application/json',body=json.dumps({'error':'invalid source','operation_id':identity,'source_not_saved':True}));return
-                kind='legacy_proxy' if path==DEFAULT_CALCULATION_PARAMETERS_PATH else 'proxy_v4_tax' if path==DEFAULT_PROXY_V4_PARAMETERS_PATH else 'wb_incident_policy'
+                kind='legacy_proxy' if path==DEFAULT_CALCULATION_PARAMETERS_PATH else 'management_tax' if path==DEFAULT_MANAGEMENT_TAX_PATH else 'wb_incident_policy'
                 saved[identity]=receipt(identity,kind)
                 if mode['lose']:r.abort('failed');return
                 r.fulfill(content_type='application/json',body=json.dumps({'acceptance':dict(saved[identity],domain='foreign') if mode['foreign'] else saved[identity]}));return
-            if path==DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH:payload={'status':'preview_ready','effective_date':'2026-08-26','before_tax_rate_pct':'6','after_tax_rate_pct':'7','changed':True,'preview_fingerprint':'sha256:fixture'}
+            if path==DEFAULT_MANAGEMENT_TAX_PATH:payload={'rates':[{'effective_from':'2026-01-01','rate_pct':'6.00'}],'business_date':'2026-08-26','next_date':'2026-08-27','revision':1}
+            elif path==DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH:payload={'status':'preview_ready','effective_date':'2026-08-26','before_tax_rate_pct':'6','after_tax_rate_pct':'7','changed':True,'preview_fingerprint':'sha256:fixture'}
             elif path==DEFAULT_CALCULATION_PARAMETERS_PREVIEW_PATH:payload={'preview_fingerprint':'sha256:fixture','diff':[{'label':'Налог','before_pct':'6','after_pct':'7'}]}
             elif path==DEFAULT_CALCULATION_PARAMETERS_PATH:payload=_v3_payload()
             elif path==DEFAULT_PROXY_V4_PARAMETERS_PATH:payload=_v4_payload(saved=False)
@@ -48,12 +49,13 @@ def main():
             r.fulfill(content_type='application/json',body=json.dumps(payload))
         context.route('**/*',route)
         page.goto(BASE+'/settings#user-directory');page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")
-        page.locator('#proxyV4TaxRate').fill('7');page.locator('#previewProxyV4TaxButton').click();page.locator('#saveProxyV4TaxButton').click()
+        page.locator('[data-formula="tax"]').click()
+        page.locator('#taxAdd').click();page.locator('#taxPercent').fill('7');page.locator('#taxSave').click()
         page.wait_for_selector('#policyAcceptance .ff-operation-check');assert len(posts)==1 and reads[-1].endswith(posts[0][1]['_operator_request_id'])
         assert page.locator('#policyAcceptance .ff-operation-status').inner_text()=='Обрабатывается'
-        assert page.locator('#saveProxyV4TaxButton').is_disabled();assert 'native' not in page.locator('#policyAcceptance').inner_text()
+        assert page.locator('#taxEditor').is_hidden();assert 'native' not in page.locator('#policyAcceptance').inner_text()
         assert page.locator('#proxyV4HistoryRows').inner_text().find('operator_tax')==-1
-        first_id=posts[0][1]['_operator_request_id'];assert page.locator('#policyAcceptance .ff-operation-link').get_attribute('href')=='/sheet-vitrina-v1/operations?operation_id='+first_id;assert page.evaluate("JSON.parse(localStorage.getItem('wbc.policy.operations.actor-A.proxy_v4_tax'))")==[first_id]
+        first_id=posts[0][1]['_operator_request_id'];assert page.locator('#policyAcceptance .ff-operation-link').get_attribute('href')=='/sheet-vitrina-v1/operations?operation_id='+first_id;assert page.evaluate("JSON.parse(localStorage.getItem('wbc.policy.operations.actor-A.management_tax'))")==[first_id]
         page.locator('#policyAcceptance button').filter(has_text='Закрыть').click()
         with page.expect_response(lambda r: first_id in r.url and r.request.method == 'GET'):
             page.reload()
@@ -62,14 +64,15 @@ def main():
         # Foreign explicit domain in POST and GET cannot paint green or permit a new POST.
         context.clear_cookies();page.evaluate('localStorage.clear()');mode.update(lose=False,foreign=True)
         page.goto(BASE+'/settings#user-directory');page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")
-        page.locator('#proxyV4TaxRate').fill('7');page.locator('#previewProxyV4TaxButton').click();page.locator('#saveProxyV4TaxButton').click()
+        page.locator('[data-formula="tax"]').click()
+        page.locator('#taxAdd').click();page.locator('#taxPercent').fill('7');page.locator('#taxSave').click()
         page.get_by_role('button',name='Проверить сохранение',exact=True).wait_for();assert page.locator('#policyAcceptance .ff-operation-check').count()==0
-        page.locator('#saveProxyV4TaxButton').click();page.wait_for_timeout(50);assert len(posts)==2
+        page.locator('#taxSave').click();page.wait_for_timeout(50);assert len(posts)==2
         mode['foreign']=False;page.get_by_role('button',name='Проверить сохранение',exact=True).click();page.wait_for_selector('#policyAcceptance .ff-operation-check');assert len(posts)==2
         close_verified_policy_receipt(page,posts[-1][1]['_operator_request_id'])
         # New host, URL routing hint, actor-bound GET only, and safe receipt text.
         second_id=posts[-1][1]['_operator_request_id'];page.evaluate('localStorage.clear()')
-        page.goto(BASE+'/settings?policy_operation_id='+second_id+'&policy_kind=proxy_v4_tax#user-directory');page.wait_for_selector('#policyAcceptance .ff-operation-check');assert len(posts)==2
+        page.goto(BASE+'/settings?policy_operation_id='+second_id+'&policy_kind=management_tax#user-directory');page.wait_for_selector('#policyAcceptance .ff-operation-check');assert len(posts)==2
         assert page.locator('#policyAcceptance img').count()==0
         close_verified_policy_receipt(page,second_id)
         # Component path also covers legacy numeric operands, unknown reload, rejected source, and incident family.
@@ -104,7 +107,7 @@ def native_two_tab_recovery():
         config=RegistryUploadHttpEntrypointConfig(host='127.0.0.1',port=_free_port(),upload_path=web.DEFAULT_UPLOAD_PATH,sheet_plan_path=web.DEFAULT_SHEET_PLAN_PATH,sheet_refresh_path=web.DEFAULT_SHEET_REFRESH_PATH,sheet_status_path=web.DEFAULT_SHEET_STATUS_PATH,sheet_operator_ui_path=web.DEFAULT_SHEET_OPERATOR_UI_PATH,runtime_dir=runtime.runtime_dir)
         server=web.build_registry_upload_http_server(config,entrypoint=entry);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         base='http://127.0.0.1:'+str(config.port);writes=[];gets=[];responses=[];mode={'hide':True}
-        payload={'effective_date':DAY,'buyout_rate':'1','tax_rate':'0.1'}
+        payload={'effective_date':DAY,'buyout_rate':'1','tax_rate':'0.06'}
         payload['preview_fingerprint']=entry.calculation_parameters_block.preview_version(payload)['preview_fingerprint']
         try:
             with sync_playwright() as pw:
@@ -115,7 +118,7 @@ def native_two_tab_recovery():
                         gets.append(path)
                         if mode['hide']:r.fulfill(status=404,content_type='application/json',body='{}');return
                         r.continue_();return
-                    if r.request.method=='POST' and path in (web.DEFAULT_CALCULATION_PARAMETERS_PATH,web.DEFAULT_PROXY_V4_PARAMETERS_PATH):
+                    if r.request.method=='POST' and path in (web.DEFAULT_CALCULATION_PARAMETERS_PATH,web.DEFAULT_MANAGEMENT_TAX_PATH):
                         writes.append(r.request.post_data_json);response=r.fetch();responses.append(response.json())
                         if len(writes)==1:r.abort();return
                         r.fulfill(response=response);return
@@ -126,7 +129,7 @@ def native_two_tab_recovery():
                 scope='native_policy_race';key='wbc.policy.operations.'+scope+'.legacy_proxy'
                 def load(page,url=None):
                     page.goto(url or base+web.DEFAULT_SETTINGS_UI_PATH+'?embedded=1');page.wait_for_function('Boolean(window.OperatorPolicy)')
-                    page.evaluate("""scope=>{window.box=document.createElement('div');document.body.appendChild(box);window.leaf=OperatorPolicy.create({operator_policy_actor_scope:scope,policy_operations_path:'/v1/sheet-vitrina-v1/settings/policy-operations/'},box,['legacy_proxy','proxy_v4_tax','wb_incident_policy']);}""",scope)
+                    page.evaluate("""scope=>{window.box=document.createElement('div');document.body.appendChild(box);window.leaf=OperatorPolicy.create({operator_policy_actor_scope:scope,policy_operations_path:'/v1/sheet-vitrina-v1/settings/policy-operations/'},box,['legacy_proxy','proxy_v4_tax','wb_incident_policy','management_tax']);}""",scope)
                 def submit(page,kind='legacy_proxy',data=None):
                     return page.evaluate("""async args=>{try{return await leaf.submit(args.kind,args.url,args.payload);}catch(e){return {error:e.message};}}""",{'kind':kind,'url':web.DEFAULT_CALCULATION_PARAMETERS_PATH,'payload':data or payload})
                 load(a);load(b);first=submit(a);identity=writes[0]['_operator_request_id']
@@ -148,17 +151,17 @@ def native_two_tab_recovery():
                 holder=context.new_page();load(holder)
                 holder.evaluate("""()=>{window.holding=false;window.held=navigator.locks.request('wbc.policy.operations.native_policy_race:mutation',()=>new Promise(resolve=>{window.release=resolve;window.holding=true;}));}""")
                 holder.wait_for_function('holding')
-                v4={'tax_rate':'0.1'};v4['preview_fingerprint']=entry.proxy_v4_parameters_block.preview_tax_version(v4)['preview_fingerprint']
-                b.evaluate("""args=>{window.mutable=args;window.waiting=leaf.submit('proxy_v4_tax','/v1/sheet-vitrina-v1/settings/calculation-parameters-v4',mutable).catch(e=>({error:e.message}));mutable.tax_rate='0.9';}""",v4)
+                change={'rate_pct':'10.5','effective_from':'2027-01-01','base_revision':entry.handle_management_tax_request()['revision']}
+                b.evaluate("""args=>{window.mutable=args;window.waiting=leaf.submit('management_tax','/v1/sheet-vitrina-v1/settings/management-tax',mutable).catch(e=>({error:e.message}));mutable.rate_pct='90';}""",change)
                 holder.evaluate('release()');result=b.evaluate('waiting');assert 'acceptance' in result,result
-                assert writes[-1]['tax_rate']=='0.1' and len(writes)==3
-                v4id=writes[-1]['_operator_request_id']
+                assert writes[-1]['rate_pct']=='10.5' and len(writes)==3
+                tax_id=writes[-1]['_operator_request_id']
                 assert b.evaluate('(key)=>JSON.parse(localStorage.getItem(key))',key)==[identity]
-                assert b.evaluate('JSON.parse(localStorage.getItem("wbc.policy.operations.native_policy_race.proxy_v4_tax"))')==[v4id]
+                assert b.evaluate('JSON.parse(localStorage.getItem("wbc.policy.operations.native_policy_race.management_tax"))')==[tax_id]
                 conn=sqlite3.connect('file:'+str(runtime.db_path)+'?mode=ro',uri=True);conn.execute('PRAGMA query_only=ON')
                 rows=conn.execute('SELECT operation_id,state,source_json FROM '+op.TABLE).fetchall();conn.close()
-                assert {row[0] for row in rows}=={identity,v4id} and all(row[1]=='pending' for row in rows),rows
-                assert json.loads(next(row[2] for row in rows if row[0]==v4id))['payload']['tax_rate']=='0.1'
+                assert {row[0] for row in rows}=={identity,tax_id} and dict((row[0],row[1]) for row in rows)=={identity:'pending',tax_id:'completed'},rows
+                assert json.loads(next(row[2] for row in rows if row[0]==tax_id))['payload']['rate_pct']=='10.5'
                 before=len(writes);b.reload();load(b);b.evaluate('leaf.restore()');assert len(writes)==before
                 # Invalid durable IDs and unavailable Web Locks both refuse
                 # admission before generating or submitting another identity.

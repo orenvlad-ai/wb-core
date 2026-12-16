@@ -28,7 +28,6 @@ from packages.application.supply_calculation_registry import (
     build_wb_regional_calculation_evidence,
 )
 from packages.application.wb_incident_policy import build_incident_stock_projection
-from packages.application.stock_ff_onec_source import build_onec_stock_ff_state, resolve_onec_stock_ff_rows
 from packages.application.wb_supply_overlay import (
     apply_stock_ff_overlay,
     build_selected_wb_supply_overlay,
@@ -115,8 +114,7 @@ _DEFAULT_SALES_AVG_PERIOD_DAYS = 14
 _DEFAULT_CYCLE_SUPPLY_DAYS = 7
 _DEFAULT_LEAD_TIME_TO_REGION_DAYS = 15
 _METHODOLOGY_NOTE = (
-    "Расчёт использует общий источник «Остатки ФФ» из этой же вкладки: manual Excel, read-only 1C FF_STOCK "
-    "или серверный ledger «Остатки ФФ». "
+    "Остатки ФФ берутся из загруженного Excel или складского учёта WebCore. "
     "Сервер берёт общий спрос SKU из orderCount, а доли по округам восстанавливает по расширенной методологии: "
     "идеальные дни, частичные наблюдения по округам, похожие SKU, общий профиль и только затем тестовая поставка. "
     "Период усреднения продаж означает запрошенное число качественных дней; проблемная ячейка округа/дня не ломает "
@@ -179,7 +177,6 @@ class WbRegionalSupplyBlock:
             else None
         )
         last_result = self._load_last_result()
-        onec_stock_ff_state = self.build_onec_stock_ff_check()
         stock_ff_source = last_result.stock_ff_source if last_result is not None else STOCK_FF_SOURCE_MANUAL_EXCEL
         return WbRegionalSupplyStatus(
             status=(
@@ -196,7 +193,7 @@ class WbRegionalSupplyBlock:
             default_included_district_keys=tuple(SUPPLY_PLANNING_ZONE_KEYS),
             shared_datasets=shared_datasets,
             manual_stock_ff_dataset=shared_datasets[DATASET_STOCK_FF],
-            onec_stock_ff_summary=onec_stock_ff_state,
+            onec_stock_ff_summary=None,
             last_result=last_result,
             planning_zone_options=_district_options(),
             migration_status={
@@ -225,14 +222,10 @@ class WbRegionalSupplyBlock:
             )
         shared_datasets = {DATASET_STOCK_FF: shared_state}
         ledger_stock_ff_state: Mapping[str, Any] = {}
-        if stock_ff_source == STOCK_FF_SOURCE_ONEC_FF_STOCK:
-            stock_ff_rows, onec_stock_ff_state = self._load_onec_stock_ff_rows(require_ready=True)
-        elif stock_ff_source == STOCK_FF_SOURCE_LEDGER:
+        if stock_ff_source == STOCK_FF_SOURCE_LEDGER:
             stock_ff_rows, ledger_stock_ff_state = self._load_ledger_stock_ff_rows(active_skus)
-            onec_stock_ff_state = self.build_onec_stock_ff_check()
         else:
             stock_ff_rows = self._load_stock_ff_rows()
-            onec_stock_ff_state = self.build_onec_stock_ff_check()
         report_date = settings.report_date_override or current_business_date_iso(self.now_factory())
         report_date_obj = date.fromisoformat(report_date)
 
@@ -685,7 +678,7 @@ class WbRegionalSupplyBlock:
             stock_ff_source=stock_ff_source,
             shared_datasets=shared_datasets,
             manual_stock_ff_dataset=shared_datasets[DATASET_STOCK_FF],
-            onec_stock_ff_summary=onec_stock_ff_state,
+            onec_stock_ff_summary=None,
             summary=WbRegionalSupplySummary(
                 total_qty=total_qty,
                 estimated_weight=round(total_qty * _WEIGHT_COEFFICIENT, 2),
@@ -943,25 +936,6 @@ class WbRegionalSupplyBlock:
             )
             for item in payload["rows"]
         ]
-
-    def build_onec_stock_ff_check(self) -> FactoryOrderStockFfOnecState:
-        return build_onec_stock_ff_state(runtime=self.runtime, active_skus=self._load_active_skus())
-
-    def _load_onec_stock_ff_rows(
-        self,
-        *,
-        require_ready: bool,
-    ) -> tuple[list[FactoryOrderStockFfRow], FactoryOrderStockFfOnecState]:
-        result = resolve_onec_stock_ff_rows(runtime=self.runtime, active_skus=self._load_active_skus())
-        if require_ready and result.state.status != "ready":
-            details = list(result.state.errors) + list(result.state.warnings)
-            if not details:
-                details = [f"status={result.state.status}"]
-            raise ValueError(
-                "Источник «1С / Фулфилмент» для «Остатки ФФ» не готов: "
-                + "; ".join(details)
-            )
-        return result.rows, result.state
 
     def _load_ledger_stock_ff_rows(
         self,
@@ -1229,8 +1203,10 @@ def _parse_settings(payload: Mapping[str, Any]) -> WbRegionalSupplySettings:
 
 def _parse_stock_ff_source(value: Any) -> str:
     normalized = str(value or "").strip() or STOCK_FF_SOURCE_MANUAL_EXCEL
-    if normalized not in {STOCK_FF_SOURCE_MANUAL_EXCEL, STOCK_FF_SOURCE_ONEC_FF_STOCK, STOCK_FF_SOURCE_LEDGER}:
-        raise ValueError("Источник остатков ФФ должен быть manual_excel, onec_ff_stock или ff_stock_ledger")
+    if normalized == STOCK_FF_SOURCE_ONEC_FF_STOCK:
+        raise ValueError("Остатки 1С доступны только в архиве. Выберите Excel или складской учёт ФФ.")
+    if normalized not in {STOCK_FF_SOURCE_MANUAL_EXCEL, STOCK_FF_SOURCE_LEDGER}:
+        raise ValueError("Источник остатков ФФ должен быть manual_excel или ff_stock_ledger")
     return normalized
 
 
@@ -1245,6 +1221,9 @@ def _parse_bool(value: Any) -> bool:
 
 
 def _normalize_stock_ff_source(value: Any) -> str:
+    # Previously saved reports retain their actual stock source.
+    if str(value or "").strip() == STOCK_FF_SOURCE_ONEC_FF_STOCK:
+        return STOCK_FF_SOURCE_ONEC_FF_STOCK
     try:
         return _parse_stock_ff_source(value)
     except ValueError:
@@ -1352,7 +1331,9 @@ def _coerce_positive_int(value: Any, default: int) -> int:
     return numeric
 
 
-def _parse_onec_stock_ff_state(value: Any) -> FactoryOrderStockFfOnecState:
+def _parse_onec_stock_ff_state(value: Any) -> FactoryOrderStockFfOnecState | None:
+    if value is None:
+        return None
     if not isinstance(value, Mapping):
         return _empty_onec_stock_ff_state()
     sample_rows = []

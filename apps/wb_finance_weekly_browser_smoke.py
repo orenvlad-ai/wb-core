@@ -98,6 +98,12 @@ def main() -> None:
             page.locator('[data-report-section-button="wb-finance"]').click()
             table = page.locator("#wbFinanceReportTableWrap table")
             table.wait_for(state="visible")
+            # Diagnostics are collapsed until the operator opens them.
+            page.locator("details:has(#wbFinanceStorageHealth) > summary").click()
+            page.locator("#wbFinanceStorageHealth").wait_for(state="visible")
+            assert "54,00" in table.locator('[data-finance-row="management_tax"]').inner_text()
+            assert "286,00" in table.locator('[data-finance-row="profit_after_tax"]').inner_text()
+            assert "31,78%" in table.locator('[data-finance-row="margin_after_tax_pct"]').inner_text()
             wrap = page.locator("#wbFinanceReportTableWrap")
             wrap.evaluate("element => { element.scrollLeft = element.scrollWidth; }")
             subscriptions_row = table.locator("tbody tr", has_text="Подписки").first
@@ -369,7 +375,11 @@ def _finance_payload() -> dict[str, object]:
                 "cogs": cogs,
                 "profit_after_cogs": profit,
                 "final_margin_pct": margin,
+                "management_tax": "54.00",
+                "profit_after_tax": None if profit is None else str(float(profit) - 54),
+                "margin_after_tax_pct": None if margin is None else str(float(margin) - 6),
             },
+            "tax_breakdown": [{"rate_pct":"6", "base_rub":"900", "tax_rub":"54"}],
             "cost_coverage": {
                 "matched_units": projected_units + exact_units,
                 "unmatched_units": unmatched,

@@ -1650,6 +1650,9 @@ def _warehouse_input_manifest(
                 """SELECT * FROM sheet_vitrina_v1_calculation_parameter_versions
                    ORDER BY block_key,effective_date,revision,created_at,version_id""",
             )
+        from packages.application.management_tax import TABLE as tax_table
+        if tax_table in table_names:
+            manifest["management_tax"] = _query_manifest_rows(conn, f"SELECT * FROM {tax_table} ORDER BY revision")
         if "sheet_vitrina_v1_proxy_v4_parameter_versions" in table_names:
             manifest["proxy_v4_parameters"] = _query_manifest_rows(
                 conn,

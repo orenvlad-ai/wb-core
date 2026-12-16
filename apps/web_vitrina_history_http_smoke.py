@@ -1,6 +1,7 @@
 """Local fixture integration only; no production/full-history performance claims."""
 from copy import deepcopy
 from datetime import date, timedelta
+from hashlib import sha256
 import json
 import os
 import re
@@ -18,6 +19,32 @@ from packages.application.web_vitrina_history_http_read import read_history_page
 from packages.adapters.registry_upload_http_entrypoint import DEFAULT_SHEET_WEB_VITRINA_READ_PATH
 
 
+LEGACY_PROMO_LABELS = {
+    "total_promo_participation": "Акция: участие всего",
+    "promo_participation": "Акция: участие",
+}
+PUBLIC_PROMO_LABEL = "Подходят по цене, SKU"
+
+
+def _expected_values(source):
+    values = source["values"]
+    if values["metric_key"]["value"] not in LEGACY_PROMO_LABELS:
+        return values
+    label = {**values["metric_label"], "value": PUBLIC_PROMO_LABEL, "display_text": PUBLIC_PROMO_LABEL}
+    return {**values, "metric_label": label}
+
+
+def _assert_row_structure(actual, source):
+    # Search text and per-day provenance are rebuilt for the requested range.
+    for field in ("row_id", "row_kind", "section_id", "group_id", "depth", "parent_id", "filter_tokens"):
+        assert actual[field] == source[field], (source["row_id"], field, actual[field], source[field])
+
+
+def _store_state(store):
+    return {p.relative_to(store.root): (p.stat().st_size, p.stat().st_mtime_ns, sha256(p.read_bytes()).digest())
+            for p in store.root.rglob("*") if p.is_file()}
+
+
 def _read(base, **query):
     url = base + DEFAULT_SHEET_WEB_VITRINA_READ_PATH + "?" + urlencode({
         "surface": "page_composition", "history_snapshot": "1", **query})
@@ -31,6 +58,56 @@ def _read(base, **query):
 
 def _must_not_evaluate(*args, **kwargs):
     raise AssertionError("derived GET called a native evaluator")
+
+
+def _check_promo_editions(base, store, table):
+    # The standard fixture may have SKU observations only. Pin both versions
+    # before reading either, with distinct dated values to catch edition mixups.
+    date_index = next(i for i, c in enumerate(table["columns"]) if c["id"].startswith("date:"))
+    columns = table["columns"][:date_index + 1]
+    day = columns[-1]["id"][5:]
+    editions = {}
+    for version in (1, 2):
+        rows = []
+        for kind, key in (("total", "total_promo_participation"), ("sku", "promo_participation")):
+            row = deepcopy(next(r for r in table["rows"] if r["row_kind"] == kind))
+            row["row_id"] = row["row_id"].split("|", 1)[0] + "|" + key
+            row["values"] = [cell for cell in row["values"] if cell[0] <= date_index]
+            cells = {columns[cell[0]]["id"]: cell for cell in row["values"]}
+            position = len(rows) + 1
+            cells["row_order"][1:3] = [position, str(position)]
+            cells["metric_key"][1:3] = [key, key]
+            label = LEGACY_PROMO_LABELS[key] if version == 1 else PUBLIC_PROMO_LABEL
+            cells["metric_label"][1:3] = [label, label]
+            cells["date:" + day][1:3] = [version, str(version)]
+            rows.append(row)
+        fixture = {**table, "columns": columns, "rows": rows}
+        source = _dense(rows, columns)
+        edition = import_finished_table(store, fixture, accepted_ready={day: True})["edition_id"]
+        editions[edition] = source
+    assert len(editions) == 2
+    before = _store_state(store)
+    for edition, source in editions.items():
+        for original in source:
+            scope = original["row_kind"]
+            status, payload = _read(base, date_from=day, date_to=day, scope=scope,
+                                    edition_id=edition, limit=2)
+            assert status == 200 and payload["history_snapshot"]["edition_id"] == edition, payload
+            surface = payload["table_surface"]
+            actual, = _dense(surface["rows"], surface["columns"])
+            _assert_row_structure(actual, original)
+            assert actual["values"] == _expected_values(original), (edition, scope, actual)
+            options = next(c["options"] for c in payload["filter_surface"]["controls"] if c["control_id"] == "metric")
+            for row in source:
+                key = row["values"]["metric_key"]["value"]
+                assert [(o["label"], o["scope_group_id"]) for o in options if o["value"] == key] == [
+                    (PUBLIC_PROMO_LABEL, row["row_kind"])]
+        catalog = store.read_catalog(store.edition(edition)["catalog"])
+        for row in source:
+            saved = catalog["rows"][row["row_id"]]["values"]["metric_label"]
+            label = row["values"]["metric_label"]["value"]
+            assert saved[:2] == [label, label], (edition, row["row_id"], saved)
+    assert _store_state(store) == before
 
 
 def _browser(base, edition, expected_summary):
@@ -98,7 +175,7 @@ def _browser(base, edition, expected_summary):
           target.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true,
             dataTransfer: transfer, clientY: target.getBoundingClientRect().top}));
         }""", {"moved": moved_key, "first": first_key})
-        page.locator("[data-metrics-settings-close]").last.click()
+        page.locator("[data-metrics-settings-save]").click()
         expected_order = [moved_key] + [key for key in original_order if key not in {moved_key, hidden_key}]
         assert total_order() == expected_order, "user hide/reorder controls did not change TOTAL as intended"
 
@@ -184,7 +261,7 @@ def main(browser_only=False):
         store = HistoryStore(server.history_snapshot_store)
         result = import_finished_table(store, table, accepted_ready={d: True for d in dates})
         edition = result["edition_id"]
-        before = {str(p.relative_to(store.root)): (p.stat().st_size, p.stat().st_mtime_ns) for p in store.root.rglob("*") if p.is_file()}
+        before = _store_state(store)
         server.entrypoint.handle_sheet_web_vitrina_page_composition_request = _must_not_evaluate
         server.entrypoint.handle_sheet_web_vitrina_shell_metadata_request = _must_not_evaluate
         if browser_only:
@@ -222,10 +299,12 @@ def main(browser_only=False):
                 payload = read_history_page(store, date_from=dates[0], date_to=dates[-1], scope=scope,
                     edition_id=edition, limit=16, offset=offset)
                 for row in _dense(payload["table_surface"]["rows"], payload["table_surface"]["columns"]):
+                    _assert_row_structure(row, reference[row["row_id"]])
+                    expected_cells = _expected_values(reference[row["row_id"]])
                     for d in dates:
                         assert row["values"]["date:"+d] == reference[row["row_id"]]["values"]["date:"+d]
                     for c in static:
-                        assert row["values"][c["id"]] == reference[row["row_id"]]["values"][c["id"]]
+                        assert row["values"][c["id"]] == expected_cells[c["id"]], (row["row_id"], c["id"])
                 offset = payload["history_snapshot"]["next_offset"]
                 if offset is None:
                     break
@@ -243,14 +322,16 @@ def main(browser_only=False):
             assert error.code == 409 and json.load(error)["error"] == "history_snapshot_required"
         else:
             raise AssertionError("configured history allowed native fallback")
-        after = {str(p.relative_to(store.root)): (p.stat().st_size, p.stat().st_mtime_ns) for p in store.root.rglob("*") if p.is_file()}
+        after = _store_state(store)
         assert before == after
         summary = read_history_page(store, date_from=dates[0], date_to=dates[-1])
         _browser(base, edition, summary["history_snapshot"]["total_rows"])
-        after_browser = {str(p.relative_to(store.root)): (p.stat().st_size, p.stat().st_mtime_ns) for p in store.root.rglob("*") if p.is_file()}
+        after_browser = _store_state(store)
         assert before == after_browser
+        _check_promo_editions(base, store, original["table_surface"])
         print(json.dumps({"status": "pass", "fixture_only": True, "synthetic_180_transport_only": True,
             "ranges": [1,3,14,31,180], "exact16fields": True, "readonly": True, "no_heavy_fallback": True,
+            "promo_labels_total_and_sku": True, "pinned_promo_editions": 2,
             "pinned_lazy_sku_browser": True}))
 
 

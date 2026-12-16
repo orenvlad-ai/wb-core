@@ -202,7 +202,6 @@ def _build_live_plan(
         spp_block=_SyntheticSppBlock(),
         ads_bids_block=_SyntheticAdsBidsBlock(),
         stocks_block=_GenericSuccessBlock("stocks"),
-        onec_stocks_block=_SyntheticOnecStocksBlock(),
         ads_compact_block=_GenericSuccessBlock("ads_compact"),
         fin_report_daily_block=_GenericSuccessBlock("fin_report_daily"),
         promo_live_source_block=_GenericSuccessBlock("promo_by_price"),
@@ -273,35 +272,6 @@ class _SyntheticAdsBidsBlock:
                     )
                     for index, nm_id in enumerate(REQUESTED_NM_IDS)
                 ],
-            )
-        )
-
-
-class _SyntheticOnecStocksBlock:
-    def execute(self, request: object) -> SimpleNamespace:
-        request_date = str(getattr(request, "date"))
-        items = []
-        for nm_id in REQUESTED_NM_IDS:
-            for stage in ("CHINA_TO_FF", "FF_STOCK", "FF_TO_WB", "WB_STOCK"):
-                items.append(
-                    SimpleNamespace(
-                        nm_id=nm_id,
-                        stage_name=stage,
-                        canonical_stage_code=stage,
-                        qty=1.0,
-                        unit_cost_rub=100.0,
-                        cost_total_rub=100.0,
-                    )
-                )
-        return SimpleNamespace(
-            result=SimpleNamespace(
-                kind="success",
-                meta=SimpleNamespace(date=request_date),
-                item_count=len(REQUESTED_NM_IDS),
-                stage_count=len(items),
-                dynamic_stage_names=["CHINA_TO_FF", "FF_STOCK", "FF_TO_WB", "WB_STOCK"],
-                items=items,
-                detail="fixture 1C success",
             )
         )
 

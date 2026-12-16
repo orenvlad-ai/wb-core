@@ -873,7 +873,7 @@ def _closure_diagnostics(conn: sqlite3.Connection, *, date_from: str, date_to: s
         SELECT source_key, target_date, slot_kind, state, attempt_count, next_retry_at, last_reason,
                last_attempt_at, last_success_at, accepted_at
         FROM temporal_source_closure_state
-        WHERE target_date >= ? AND target_date <= ?
+        WHERE source_key <> 'onec_stocks' AND target_date >= ? AND target_date <= ?
         ORDER BY target_date DESC, source_key, slot_kind
         LIMIT ?
         """,

@@ -57,7 +57,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(policy.code_authority()['historical_dated_inputs.py'],hashlib.sha256(Path(neutral.__file__).read_bytes()).hexdigest())
         routes=_validated_public_routes(json.loads((ROOT/'artifacts/registry_upload_http_entrypoint/nginx/public_route_allowlist.json').read_text()))
         policy_routes=[r for r in routes if '/policy-operations/' in r['path']]
-        self.assertEqual({r['path'] for r in policy_routes},{'/v1/sheet-vitrina-v1/settings/policy-operations/'+k+'/' for k in ('legacy_proxy','proxy_v4_tax','wb_incident_policy')})
+        self.assertEqual({r['path'] for r in policy_routes},{'/v1/sheet-vitrina-v1/settings/policy-operations/'+k+'/' for k in ('legacy_proxy','proxy_v4_tax','wb_incident_policy','management_tax')})
         self.assertTrue(all(r['methods']==['GET'] for r in policy_routes))
 
 

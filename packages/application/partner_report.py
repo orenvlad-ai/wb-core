@@ -22,6 +22,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.page import PageMargins
 
+from packages.application import management_tax
 from packages.application.partner_report_tax import TaxCoverageError, week_tax
 from packages.application.wb_finance_weekly import (
     COST_METHOD_VERSION,
@@ -335,6 +336,8 @@ class PartnerReportBlock:
             bootstrap=self.ensure_schema,
             operation="partner_report_options_read",
         ) as conn:
+            from packages.business_time import current_business_date_iso
+            schedule = management_tax.calendar(conn)
             items = self._nomenclature_items(conn)
             settings_rows = conn.execute(
                 """SELECT current.nm_id,versions.settings_version_id,
@@ -353,7 +356,8 @@ class PartnerReportBlock:
         settings = {
             str(row["nm_id"]): {
                 "settings_version_id": row["settings_version_id"],
-                "parameters": json.loads(row["parameters_json"]),
+                "parameters": (schedule.partner(json.loads(row["parameters_json"])) if schedule
+                               else json.loads(row["parameters_json"])),
                 "fingerprint": row["fingerprint"],
                 "created_at": row["created_at"],
             }
@@ -363,6 +367,7 @@ class PartnerReportBlock:
             "status": "ok",
             "contract_version": PARTNER_REPORT_SCHEMA_VERSION,
             "formula_version": PARTNER_REPORT_FORMULA_VERSION,
+            "management_tax": schedule.public(current_business_date_iso(self.now_factory())) if schedule else None,
             "common_expense_rules": [
                 {
                     "value": COMMON_EXPENSE_RULE,
@@ -388,7 +393,9 @@ class PartnerReportBlock:
     def save_settings(self, payload: Mapping[str, Any], *, actor: str, operation_id: str | None = None) -> dict[str, Any]:
         from packages.application import operator_partner_report as operator_receipt
         self.ensure_schema()
-        parameters = self._validate_parameters(payload)
+        # Keep the legacy initial-rate field in versioned settings for old exports.
+        # Only the shared calendar supplies the applied rates after migration.
+        parameters = self._validate_parameters({"tax_rate_pct": management_tax.INITIAL[0][1], **payload})
         nm_id = parameters["nm_id"]
         intent_parameters = dict(parameters)
         change = payload.get("tax_change")
@@ -415,6 +422,13 @@ class PartnerReportBlock:
             if previous is not None:
                 version, acceptance = previous
                 return {**self._settings_payload(version), "acceptance": acceptance}
+            schedule = management_tax.calendar(conn)
+            if schedule and (change is not None or "tax_rate_changes" in payload
+                             or _decimal(parameters["tax_rate_pct"]) != schedule.rates[0].percent):
+                raise PartnerReportError("Измените ставку в разделе «Настройки → Расчёты → Налоги».",
+                                         code="settings_invalid")
+            if not schedule and "tax_rate_pct" not in payload:
+                raise PartnerReportError("Общая ставка недоступна.", code="settings_invalid")
             product = self._nomenclature_product(conn, nm_id)
             if product is None:
                 raise PartnerReportError(
@@ -433,7 +447,7 @@ class PartnerReportBlock:
             if "base_settings_version_id" in intent_parameters and current_id != intent_parameters["base_settings_version_id"]:
                 raise PartnerReportError("Настройки изменились. Загрузите их заново.", code="settings_version_conflict")
             saved = json.loads(current["parameters_json"]) if current else {}
-            changes = list(saved.get("tax_rate_changes", []))
+            changes = [] if schedule else list(saved.get("tax_rate_changes", []))
             if (changes or change) and saved and saved["tax_rate_pct"] != parameters["tax_rate_pct"]:
                 raise PartnerReportError("Исходная ставка уже сохранена. Добавьте ставку с датой.", code="settings_invalid")
             if change:
@@ -1390,7 +1404,8 @@ class PartnerReportBlock:
                 code="shared_cost_candidate_is_read_only",
             )
         nm_id = str(settings["nm_id"])
-        params = settings["parameters"]
+        schedule = management_tax.calendar(conn)
+        params = schedule.partner(settings["parameters"]) if schedule else settings["parameters"]
         week_records: list[dict[str, Any]] = []
         blockers: list[dict[str, Any]] = []
         provenance_weeks: list[dict[str, Any]] = []
@@ -1781,6 +1796,8 @@ class PartnerReportBlock:
                 for item in provenance_weeks
             ],
         }
+        if schedule:
+            source_manifest["management_tax_revision"] = schedule.revision
         source_manifest["tax"] = [{"week_start": week["week_start"], "parts": week["tax_breakdown"]} for week in week_records]
         if shared is not None:
             source_manifest["shared_cost"] = shared.metadata()

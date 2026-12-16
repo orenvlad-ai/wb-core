@@ -159,20 +159,17 @@ def _assert_group_metric_coverage() -> None:
         for source_key in WEB_VITRINA_SOURCE_GROUPS["other_sources"]["source_keys"]
         for metric_key in WEB_VITRINA_SOURCE_METRIC_KEYS.get(source_key, ())
     }
-    onec_source_metrics = {
-        metric_key
-        for source_key in WEB_VITRINA_SOURCE_GROUPS[ONEC_STOCKS_SOURCE_GROUP_ID]["source_keys"]
-        for metric_key in WEB_VITRINA_SOURCE_METRIC_KEYS.get(source_key, ())
-    }
+    if ONEC_STOCKS_SOURCE_GROUP_ID in WEB_VITRINA_SOURCE_GROUPS or "onec_stocks" in WEB_VITRINA_SOURCE_METRIC_KEYS:
+        raise AssertionError("1C must have no refresh group or active source mapping")
     missing_derived = sorted(DERIVED_OTHER_SOURCE_METRICS - other_source_metrics)
-    missing_onec_derived = sorted(DERIVED_ONEC_SOURCE_METRICS - onec_source_metrics)
+    exposed_onec_derived = sorted(DERIVED_ONEC_SOURCE_METRICS.intersection(metric_to_groups))
     stocks_source_metrics = set(WEB_VITRINA_SOURCE_METRIC_KEYS.get("stocks", ()))
     missing_our_wb_derived = sorted(DERIVED_OUR_WB_SOURCE_METRICS - stocks_source_metrics)
     if (
         missing
         or duplicate
         or missing_derived
-        or missing_onec_derived
+        or exposed_onec_derived
         or missing_our_wb_derived
         or any(groups == [ONEC_STOCKS_SOURCE_GROUP_ID] for groups in metric_to_groups.values())
         or any(
@@ -183,7 +180,7 @@ def _assert_group_metric_coverage() -> None:
         raise AssertionError(
             "web-vitrina loading group metric coverage failed: "
             f"missing={missing}, duplicate={duplicate}, missing_derived={missing_derived}, "
-            f"missing_onec_derived={missing_onec_derived}, "
+            f"exposed_onec_derived={exposed_onec_derived}, "
             f"missing_our_wb_derived={missing_our_wb_derived}, "
             f"onec_group={ONEC_STOCKS_SOURCE_GROUP_ID}"
         )

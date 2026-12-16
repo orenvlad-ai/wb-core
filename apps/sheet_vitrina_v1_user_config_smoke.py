@@ -194,6 +194,32 @@ def main() -> None:
         ):
             raise AssertionError(f"v4 unified config must preserve related SKU preferences, got {unified}")
 
+        def save_sections(revision, config):
+            return entrypoint.handle_sheet_web_vitrina_user_config_save_request(
+                user_key="sections", payload={"base_revision": revision, "config": config},
+            )
+
+        rows = {"group": ["total_orderCount", "off_page"], "sku": ["orderCount"]}
+        first = save_sections(0, {
+            **CONFIG_V4, "row_metric_allowlists": rows,
+            "sku_metric_selection": {"mode": "manual", "all": False, "metric_keys": ["orderCount"]},
+        })["config"]
+        assert save_sections(1, {"sku_presets": []})["config"] == {**first, "sku_presets": []}
+        assert save_sections(2, {"row_metric_allowlists": {}})["config"]["row_metric_allowlists"] == rows
+        stale = save_sections(2, {"row_metric_allowlists": {"group": []}})
+        assert stale["status"] == "conflict" and stale["current"]["config"]["row_metric_allowlists"] == rows
+        assert save_sections(3, {"row_metric_allowlists": {"group": []}})["config"] == {
+            **first, "sku_presets": [], "row_metric_allowlists": {"group": [], "sku": ["orderCount"]},
+        }
+
+        single_level = {"row_metric_allowlists": {"sku": []}}
+        partial = entrypoint.handle_sheet_web_vitrina_user_config_save_request(
+            user_key="first-partial", payload={"base_revision": 0, "config": single_level},
+        )["config"]
+        assert partial["version"] == 5 and partial["row_metric_allowlists"] == {"group": [], "sku": []}
+        current = save_sections(4, {"version": 3, **single_level})["config"]
+        assert current["version"] == first["version"] and current["presentation"] == first["presentation"]
+
     print(
         {
             "status": "ok",
@@ -207,6 +233,7 @@ def main() -> None:
                 "sku_highlight_sanitize",
                 "legacy_period_drop",
                 "unified_v4",
+                "omitted_sections_explicit_clear_and_conflict",
             ],
         }
     )

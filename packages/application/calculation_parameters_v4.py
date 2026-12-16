@@ -329,7 +329,8 @@ def load_proxy_v4_parameters_for_date(
             """,
             (PROXY_V4_BLOCK_KEY, target),
         ).fetchone()
-    return None if row is None else _parameters_from_row(row)
+        from packages.application.management_tax import for_proxy
+        return for_proxy(conn, target, None if row is None else _parameters_from_row(row))
 
 
 def build_confirmed_aligned_window(
@@ -830,7 +831,9 @@ class ProxyV4ParametersBlock:
         status = "initialization_required"
         message = "V4 ожидает guarded historical initialization с 2026-08-01."
         if current is not None:
-            current_parameters = dict(current["parameters"])
+            applied = self.parameters_for_date(today.isoformat())
+            current_parameters = {**applied.public(), "fingerprint": current["fingerprint"]}
+            current = {**current, "parameters": current_parameters}
             if window["status"] != "ready":
                 status = "stale"
                 message = (
@@ -893,7 +896,7 @@ class ProxyV4ParametersBlock:
             "latest_confirmed_week": window,
             "aligned_window": window,
             "automatic_rate_fields": list(AUTOMATIC_RATE_FIELDS),
-            "manual_rate_fields": ["tax_rate"],
+            "manual_rate_fields": [],
             "formula": (
                 "expected_buyout_revenue * (1 - included_expense_rate) - "
                 "expected_buyout_qty * canonical_WB_WAC - ads_sum"
@@ -1014,6 +1017,8 @@ class ProxyV4ParametersBlock:
                 created_at=now,
                 created_by=created_by,
             )
+            from packages.application.management_tax import validate_new_parameters
+            validate_new_parameters(conn, "proxy_v4_tax", parameters, PROXY_V4_BLOCK_KEY)
             fingerprint = _parameter_fingerprint(parameters)
             conn.execute(
                 """

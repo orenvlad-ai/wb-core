@@ -123,7 +123,7 @@ class WbRegionalSupplyCalculationResult:
     stock_ff_source: str
     shared_datasets: dict[str, FactoryOrderDatasetState]
     manual_stock_ff_dataset: FactoryOrderDatasetState
-    onec_stock_ff_summary: FactoryOrderStockFfOnecState
+    onec_stock_ff_summary: FactoryOrderStockFfOnecState | None
     summary: WbRegionalSupplySummary
     districts: list[WbRegionalSupplyDistrictResult]
     diagnostics: dict[str, Any] | None = None
@@ -143,7 +143,7 @@ class WbRegionalSupplyStatus:
     default_included_district_keys: tuple[str, ...]
     shared_datasets: dict[str, FactoryOrderDatasetState]
     manual_stock_ff_dataset: FactoryOrderDatasetState
-    onec_stock_ff_summary: FactoryOrderStockFfOnecState
+    onec_stock_ff_summary: FactoryOrderStockFfOnecState | None
     last_result: WbRegionalSupplyCalculationResult | None
     wb_supply_overlay_options: dict[str, Any] | None = None
     planning_zone_options: tuple[dict[str, str], ...] = ()

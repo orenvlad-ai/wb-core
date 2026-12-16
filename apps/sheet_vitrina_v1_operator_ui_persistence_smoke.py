@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium  # noqa: E402
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_FACTORY_ORDER_CALCULATE_PATH,
     DEFAULT_FACTORY_ORDER_STATUS_PATH,
@@ -42,6 +43,7 @@ from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
     DEFAULT_WB_REGIONAL_STATUS_PATH,
     DEFAULT_WB_SUPPLIES_OVERLAY_OPTIONS_PATH,
     DEFAULT_WB_SUPPLIES_SYNC_PATH,
+    DEFAULT_WB_SUPPLIES_PATH,
     _render_sheet_vitrina_operator_ui,
 )
 
@@ -97,7 +99,7 @@ class LocalOperatorFixtureServer:
     def __enter__(self) -> str:
         port = _reserve_free_port()
         self.base_url = f"http://127.0.0.1:{port}"
-        html = _render_sheet_vitrina_operator_ui(
+        operator_params = dict(
             refresh_path=DEFAULT_SHEET_REFRESH_PATH,
             load_path=DEFAULT_SHEET_LOAD_PATH,
             status_path=DEFAULT_SHEET_STATUS_PATH,
@@ -112,7 +114,12 @@ class LocalOperatorFixtureServer:
                 "stock_report_active_sku_source": "current_registry_config_v2",
             },
         )
+        html = _render_sheet_vitrina_operator_ui(**operator_params)
+        reports_html = _render_sheet_vitrina_operator_ui(**operator_params, embedded_tab="reports")
         payloads = {
+            DEFAULT_SHEET_OPERATOR_UI_PATH + "?embedded_tab=reports": (
+                "text/html; charset=utf-8", reports_html.encode("utf-8"), HTTPStatus.OK,
+            ),
             DEFAULT_SHEET_OPERATOR_UI_PATH: ("text/html; charset=utf-8", html.encode("utf-8"), HTTPStatus.OK),
             DEFAULT_SHEET_STATUS_PATH: (
                 "application/json; charset=utf-8",
@@ -125,56 +132,6 @@ class LocalOperatorFixtureServer:
                     ensure_ascii=False,
                 ).encode("utf-8"),
                 HTTPStatus.UNPROCESSABLE_ENTITY,
-            ),
-            DEFAULT_SELLER_PORTAL_RECOVERY_STATUS_PATH: (
-                "application/json; charset=utf-8",
-                json.dumps(
-                    {
-                        "status": "idle",
-                        "status_label": "Не запущено",
-                        "status_tone": "idle",
-                        "run_status": "idle",
-                        "run_status_label": "Не запущено",
-                        "run_status_tone": "idle",
-                        "summary": "Новый запуск восстановления сейчас не выполняется. Сохранённая seller-сессия больше не действует.",
-                        "instruction": "Нажмите «Восстановить сессию» и войдите через launcher для Mac.",
-                        "technical_line": "Нужный кабинет: ИП Сагитов В. Р. · supplier canonical-supplier-id",
-                        "running": False,
-                        "can_start": True,
-                        "can_stop": False,
-                        "launcher_enabled": False,
-                        "launcher_download_path": DEFAULT_SELLER_PORTAL_RECOVERY_LAUNCHER_PATH,
-                        "run_id": "",
-                        "run_is_final": False,
-                        "run_final_status": "",
-                        "run_final_label": "",
-                        "session_status": "session_invalid",
-                        "session_status_label": "Нужен вход",
-                        "session_status_tone": "error",
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                HTTPStatus.OK,
-            ),
-            DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH: (
-                "application/json; charset=utf-8",
-                json.dumps(
-                    {
-                        "status": "session_valid_wrong_org",
-                        "status_label": "Не тот кабинет",
-                        "status_tone": "warning",
-                        "summary": "Сессия активна, но открыт не тот кабинет.",
-                        "instruction": "Нажмите «Восстановить сессию»: система откроет временное окно входа и переключит кабинет на нужный supplier.",
-                        "technical_line": "Нужный кабинет: ИП Сагитов В. Р. · supplier canonical-supplier-id",
-                        "running": False,
-                        "can_start": True,
-                        "can_stop": False,
-                        "launcher_enabled": False,
-                        "launcher_download_path": DEFAULT_SELLER_PORTAL_RECOVERY_LAUNCHER_PATH,
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                HTTPStatus.OK,
             ),
             DEFAULT_SHEET_DAILY_REPORT_PATH: (
                 "application/json; charset=utf-8",
@@ -278,28 +235,6 @@ class LocalOperatorFixtureServer:
                 json.dumps(_factory_status_payload(refreshed=False), ensure_ascii=False).encode("utf-8"),
                 HTTPStatus.OK,
             ),
-            DEFAULT_FACTORY_ORDER_STOCK_FF_ONEC_CHECK_PATH: (
-                "application/json; charset=utf-8",
-                json.dumps(
-                    {
-                        "status": "ready",
-                        "source": "onec_ff_stock",
-                        "source_label_ru": "1С / Фулфилмент",
-                        "snapshot_date": "2026-04-20",
-                        "active_sku_count": len(ACTIVE_SKUS),
-                        "covered_sku_count": len(ACTIVE_SKUS),
-                        "positive_stock_sku_count": 2,
-                        "zero_stock_sku_count": 1,
-                        "missing_sku_count": 0,
-                        "total_stock_ff": 125.0,
-                        "warnings": [],
-                        "errors": [],
-                        "sample_rows": [],
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                HTTPStatus.OK,
-            ),
             DEFAULT_WB_REGIONAL_STATUS_PATH: (
                 "application/json; charset=utf-8",
                 json.dumps(
@@ -311,6 +246,11 @@ class LocalOperatorFixtureServer:
                     },
                     ensure_ascii=False,
                 ).encode("utf-8"),
+                HTTPStatus.OK,
+            ),
+            DEFAULT_WB_SUPPLIES_PATH: (
+                "application/json; charset=utf-8",
+                b'{"rows": [], "meta": {"cache_empty": false}}',
                 HTTPStatus.OK,
             ),
             DEFAULT_WB_SUPPLIES_OVERLAY_OPTIONS_PATH: (
@@ -412,7 +352,10 @@ def _build_handler(
 ):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            parsed_path = urllib_parse.urlparse(self.path).path
+            parsed = urllib_parse.urlparse(self.path)
+            parsed_path = parsed.path
+            if parsed_path == DEFAULT_SHEET_OPERATOR_UI_PATH and urllib_parse.parse_qs(parsed.query).get("embedded_tab") == ["reports"]:
+                parsed_path += "?embedded_tab=reports"
             if (
                 parsed_path == DEFAULT_FACTORY_ORDER_STATUS_PATH
                 and self.headers.get("X-WB-Core-Refresh") == "supplier-registry-inbound"
@@ -514,21 +457,6 @@ def _factory_status_payload(*, refreshed: bool) -> dict[str, object]:
         "factory_inbound_source": "manual_excel",
         "stock_ff_source": "manual_excel",
         "manual_stock_ff_dataset": {},
-        "onec_stock_ff_summary": {
-            "status": "ready",
-            "source": "onec_ff_stock",
-            "source_label_ru": "1С / Фулфилмент",
-            "snapshot_date": "2026-04-20",
-            "active_sku_count": len(ACTIVE_SKUS),
-            "covered_sku_count": len(ACTIVE_SKUS),
-            "positive_stock_sku_count": 2,
-            "zero_stock_sku_count": 1,
-            "missing_sku_count": 0,
-            "total_stock_ff": 125.0,
-            "warnings": [],
-            "errors": [],
-            "sample_rows": [],
-        },
         "manual_factory_inbound_dataset": {},
         "supplier_registry_inbound_summary": supplier_summary,
         "last_result": None,
@@ -599,8 +527,11 @@ def _wb_supply_overlay_options_payload() -> dict[str, object]:
 
 def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str, object]:
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = _launch_chromium(playwright)
         try:
+            if _is_loopback_base_url(base_url):
+                from apps.sheet_vitrina_v1_onec_retirement_browser import _assert_retired_stock_selection
+                _assert_retired_stock_selection(browser.new_context(ignore_https_errors=ignore_https_errors), base_url)
             persistence_result = _run_persistence_scenario(
                 browser.new_context(ignore_https_errors=ignore_https_errors),
                 base_url,
@@ -656,6 +587,21 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
         ):
             target_http_errors.append(f"{response.status} {path}")
 
+    disallowed_requests: list[str] = []
+
+    def check_request(request) -> None:
+        path = urllib_parse.urlparse(request.url).path
+        if path in {
+            DEFAULT_FACTORY_ORDER_STOCK_FF_ONEC_CHECK_PATH,
+            DEFAULT_SELLER_PORTAL_SESSION_CHECK_PATH,
+            DEFAULT_SELLER_PORTAL_RECOVERY_STATUS_PATH,
+            DEFAULT_SELLER_PORTAL_RECOVERY_STOP_PATH,
+            DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH,
+            DEFAULT_SELLER_PORTAL_RECOVERY_LAUNCHER_PATH,
+        }:
+            disallowed_requests.append(path)
+
+    page.on("request", check_request)
     page.on("response", _capture_target_response)
     operator_url = base_url + DEFAULT_SHEET_OPERATOR_UI_PATH
     page.goto(operator_url, wait_until="domcontentloaded")
@@ -675,29 +621,16 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
             "data-supply-section-button",
         ),
     }
-    if default_state != {"top_tab": "vitrina", "report_section": "daily", "supply_section": "fbs-fulfillment"}:
+    if default_state != {"top_tab": "vitrina", "report_section": "wb-finance", "supply_section": "fbs-fulfillment"}:
         raise AssertionError(f"default operator state must stay truthful, got {default_state}")
-    page.wait_for_function(
-        "() => document.getElementById('sellerRecoverySummary') && document.getElementById('sellerRecoverySummary').textContent.includes('seller')"
-    )
-    if page.locator("#sellerSessionCheckButton").count() != 1:
-        raise AssertionError("operator UI must render the seller session-check action")
-    if page.locator("#sellerRecoveryStartButton").count() != 1:
-        raise AssertionError("operator UI must render the seller recovery start action")
-    if page.locator("#sellerRecoverySummary").inner_text().strip() != "Новый запуск восстановления сейчас не выполняется. Сохранённая seller-сессия больше не действует.":
-        raise AssertionError("operator UI must hydrate the seller recovery summary from server-side status")
-    if page.locator("#sellerRecoveryRunStatus").inner_text().strip() != "Не запущено":
-        raise AssertionError("operator UI must show the current recovery run status separately from the session state")
-    if page.locator("#sellerRecoverySessionState").inner_text().strip() != "Нужен вход":
-        raise AssertionError("operator UI must show the current session state separately from the run lifecycle")
-    page.click("#sellerSessionCheckButton")
-    page.wait_for_function(
-        "() => document.getElementById('sellerRecoverySummary') && document.getElementById('sellerRecoverySummary').textContent.includes('не тот кабинет')"
-    )
-    if page.locator("#sellerRecoverySummary").inner_text().strip() != "Сессия активна, но открыт не тот кабинет.":
-        raise AssertionError("session-check action must refresh the seller recovery summary without starting recovery")
+    if page.locator(
+        "#sellerSessionCheckButton, #sellerRecoveryStartButton, #sellerRecoverySummary, "
+        "#sellerRecoveryRunStatus, #sellerRecoverySessionState"
+    ).count():
+        raise AssertionError("Seller session management belongs in Settings, not the operator monitor")
 
     page.click('[data-tab-button="factory-order"]')
+    page.click('[data-supply-mode-button="calculations"]')
     page.wait_for_function(
         "() => document.querySelectorAll('[data-wb-supply-overlay-checkbox]').length === 4"
     )
@@ -748,7 +681,20 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
             ),
         ),
     )
-    page.click("#wbSupplyOverlayRefreshButton")
+    with page.expect_request("**" + DEFAULT_WB_SUPPLIES_SYNC_PATH) as sync_request:
+        page.click("#wbSupplyOverlayRefreshButton")
+    payload = sync_request.value.post_data_json
+    expected_filters = {
+        "search": "", "warehouse_id": "", "district_keys": [], "status_ids": [],
+        "size_filter": "main_250", "limit": 20, "offset": 0,
+        "sort_key": "supply_date", "sort_dir": "desc",
+    }
+    if (
+        sync_request.value.method != "POST"
+        or payload.get("mode") != "incremental_refresh"
+        or payload.get("list_params") != expected_filters
+    ):
+        raise AssertionError(f"WB refresh must use the active supply filters, got {payload}")
     page.wait_for_function(
         "() => document.getElementById('wbSupplyOverlayMessage')"
         " && document.getElementById('wbSupplyOverlayMessage').textContent"
@@ -763,7 +709,11 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
         raise AssertionError(
             "switching between calculation forms must preserve the manual WB selection"
         )
+    if not page.locator('[data-supply-section-button="factory"]').is_visible():
+        page.click('details:has(> [data-supply-section-button="factory"]) > summary')
     page.click('[data-supply-section-button="factory"]')
+    if not page.locator("#legacyFactoryOrderDetails").evaluate("(el) => el.open"):
+        page.click("#legacyFactoryOrderDetails > summary")
     page.wait_for_function(
         "() => document.getElementById('supplierRegistryInboundSummaryState') && document.getElementById('supplierRegistryInboundSummaryState').textContent.includes('Доступных к factory inbound заказов: 1')"
     )
@@ -794,26 +744,24 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
         raise AssertionError("factory-order UI must default factory inbound source to manual_excel")
     if not page.locator('input[name="stockFfSource"][value="manual_excel"]').is_checked():
         raise AssertionError("stock_ff UI must default source to manual_excel")
-    if page.locator("#stockFfManualPanel").is_hidden() or not page.locator("#stockFfOnecPanel").is_hidden():
-        raise AssertionError("manual stock_ff controls must be visible only in manual mode")
+    if page.locator('input[value="onec_ff_stock"], #stockFfOnecPanel, #checkStockFfOnecButton').count():
+        raise AssertionError("Retired 1C stock controls must be absent")
+    if page.locator("#stockFfManualPanel").is_hidden() or not page.locator("#stockFfLedgerPanel").is_hidden():
+        raise AssertionError("Only manual stock controls must be visible in manual mode")
     page.check('input[name="factoryInboundSource"][value="supplier_registry"]')
-    page.check('input[name="stockFfSource"][value="onec_ff_stock"]')
+    page.check('input[name="stockFfSource"][value="ff_stock_ledger"]')
     page.wait_for_function(
         """(storageKey) => {
             const raw = window.localStorage.getItem(storageKey);
             if (!raw) return false;
             const parsed = JSON.parse(raw);
             return parsed.factory_inbound_source === "supplier_registry" &&
-                parsed.stock_ff_source === "onec_ff_stock";
+                parsed.stock_ff_source === "ff_stock_ledger";
         }""",
         arg=STORAGE_KEY,
     )
-    if not page.locator("#stockFfManualPanel").is_hidden() or page.locator("#stockFfOnecPanel").is_hidden():
-        raise AssertionError("1C stock_ff controls must be visible only in 1C mode")
-    page.click("#checkStockFfOnecButton")
-    page.wait_for_function(
-        "() => document.getElementById('stockFfOnecDiagnostics') && document.getElementById('stockFfOnecDiagnostics').textContent.includes('готов')"
-    )
+    if not page.locator("#stockFfManualPanel").is_hidden() or page.locator("#stockFfLedgerPanel").is_hidden():
+        raise AssertionError("ledger controls must be visible only in ledger mode")
     calculate_requests: list[dict[str, object]] = []
     factory_result_payload: dict[str, object] = {}
 
@@ -831,10 +779,10 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
             "target_window_days": 74,
             "inbound_window_end": "2026-07-03",
             "factory_inbound_source": "supplier_registry",
-            "stock_ff_source": "onec_ff_stock",
+            "stock_ff_source": "ff_stock_ledger",
             "settings": {
                 "factory_inbound_source": "supplier_registry",
-                "stock_ff_source": "onec_ff_stock",
+                "stock_ff_source": "ff_stock_ledger",
                 "sales_avg_period_days": request_payload.get(
                     "sales_avg_period_days"
                 ),
@@ -978,7 +926,7 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
     page.wait_for_function("() => document.getElementById('factoryMessage') && document.getElementById('factoryMessage').textContent.includes('Расчёт завершён')")
     if (
         not calculate_requests
-        or calculate_requests[-1].get("stock_ff_source") != "onec_ff_stock"
+        or calculate_requests[-1].get("stock_ff_source") != "ff_stock_ledger"
         or calculate_requests[-1].get("selected_wb_supply_ids")
         != ["supply-B"]
     ):
@@ -1727,10 +1675,14 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
     )
     if page.locator('[data-regional-planning-district="central_north"]').is_disabled():
         raise AssertionError("regional planning button must re-enable after planning error")
+    if not page.locator('[data-supply-section-button="factory"]').is_visible():
+        page.click('details:has(> [data-supply-section-button="factory"]) > summary')
     page.click('[data-supply-section-button="factory"]')
+    if not page.locator("#legacyFactoryOrderDetails").evaluate("(el) => el.open"):
+        page.click("#legacyFactoryOrderDetails > summary")
     if not page.locator('input[name="factoryInboundSource"][value="supplier_registry"]').is_checked():
         raise AssertionError("factory-order inbound source selection must survive reload")
-    if not page.locator('input[name="stockFfSource"][value="onec_ff_stock"]').is_checked():
+    if not page.locator('input[name="stockFfSource"][value="ff_stock_ledger"]').is_checked():
         raise AssertionError("stock_ff source selection must survive reload")
     factory_source_state = {
         "selected": page.locator('input[name="factoryInboundSource"]:checked').input_value(),
@@ -1746,7 +1698,9 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
     }
 
     page.click('[data-tab-button="reports"]')
-    page.click('[data-report-section-button="stock"]')
+    if not page.locator('[data-report-section-button="stock"][hidden]').count():
+        raise AssertionError("Stock report must be accessed via the embedded warehouse monitor")
+    page.goto(operator_url + "?embedded_tab=reports&stock_report_embed=1", wait_until="domcontentloaded")
     if "Настройте SKU" not in page.locator("#stockReportStatus").inner_text():
         raise AssertionError("stock report must start in manual-calculate idle state")
     page.click("#stockReportApplyButton")
@@ -1821,6 +1775,7 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
         _capture_plan_report_request,
     )
 
+    page.goto(operator_url, wait_until="domcontentloaded")
     page.click('[data-report-section-button="plan"]')
     default_plan_inputs = {
         "period": page.locator("#planReportPeriodSelect").input_value(),
@@ -2014,7 +1969,8 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
     ):
         raise AssertionError(f"plan-report request must always include canonical WB/VB params, got {plan_report_request_urls}")
     page.reload(wait_until="domcontentloaded")
-    page.click('[data-report-section-button="plan"]')
+    if not page.locator('[data-report-section-button="plan"][aria-selected="true"]').count():
+        raise AssertionError("The selected plan report must survive reload")
     restored_plan_inputs = {
         "period": page.locator("#planReportPeriodSelect").input_value(),
         "h1": page.locator("#planReportH1Input").input_value(),
@@ -2047,6 +2003,8 @@ def _run_persistence_scenario(context, base_url: str) -> dict[str, object]:
     )
     if not isinstance(persisted_state, dict):
         raise AssertionError("browser smoke must leave a structured persisted UI state in localStorage")
+    if disallowed_requests:
+        raise AssertionError(f"Unexpected 1C or Seller requests: {disallowed_requests}")
     if page_errors:
         raise AssertionError(f"operator UI emitted pageerror events: {page_errors}")
     if target_http_errors:
@@ -2112,11 +2070,13 @@ def _run_fallback_scenario(context, base_url: str) -> dict[str, object]:
             "data-supply-section-button",
         ),
     }
-    if invalid_state != {"top_tab": "vitrina", "report_section": "daily", "supply_section": "fbs-fulfillment"}:
+    if invalid_state != {"top_tab": "vitrina", "report_section": "wb-finance", "supply_section": "fbs-fulfillment"}:
         raise AssertionError(f"broken storage must fall back to default operator state, got {invalid_state}")
 
     page.click('[data-tab-button="reports"]')
-    page.click('[data-report-section-button="stock"]')
+    if not page.locator('[data-report-section-button="stock"][hidden]').count():
+        raise AssertionError("Stock report must be accessed via the embedded warehouse monitor")
+    page.goto(operator_url + "?embedded_tab=reports&stock_report_embed=1", wait_until="domcontentloaded")
     _open_stock_selector(page)
     if len(_checked_stock_selector_labels(page)) != len(_stock_selector_labels(page)):
         raise AssertionError("broken storage fallback must restore all active SKU as the default selector state")
@@ -2157,6 +2117,11 @@ def _run_fallback_scenario(context, base_url: str) -> dict[str, object]:
     _open_stock_selector(page)
     if len(_checked_stock_selector_labels(page)) != len(_stock_selector_labels(page)):
         raise AssertionError("obsolete persisted SKU ids must be dropped and replaced with the current default all-selected state")
+    page.goto(operator_url, wait_until="domcontentloaded")
+    if not page.locator('[data-tab-button="reports"][aria-selected="true"]').count() or not page.locator(
+        '[data-report-section-button="wb-finance"][aria-selected="true"]'
+    ).count():
+        raise AssertionError("Saved Reports must survive obsolete SKU ids and use the current default outside the stock monitor")
     page.click('[data-report-section-button="plan"]')
     invalid_plan_restore = {
         "period": page.locator("#planReportPeriodSelect").input_value(),

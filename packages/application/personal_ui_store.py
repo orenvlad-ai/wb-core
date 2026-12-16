@@ -374,12 +374,16 @@ def save(runtime, user, key, schema_version, payload, updated_at, expected_revis
 
 
 def save_metric_view(db, user, schema_version, payload, updated_at, expected_revision):
-    """Caller holds the personal module write transaction (also used for directory batches)."""
+    return edit_metric_view(db, user, schema_version, lambda current: payload, updated_at, expected_revision)
+
+
+def edit_metric_view(db, user, schema_version, edit, updated_at, expected_revision):
+    """Apply the edit to the CAS-checked document inside the caller's write transaction."""
     current = _metric(db, user)
     if expected_revision is not None and int(expected_revision) != current["revision"]:
         return dict(status="conflict", expected_revision=int(expected_revision), current=current)
     saved = dict(current, status="ok", revision=current["revision"] + 1, schema_version=schema_version,
-                 updated_at=updated_at, config=dict(payload))
+                 updated_at=updated_at, config=dict(edit(current.get("config") or {})))
     put_view(db, saved, 0, "")
     return saved
 
