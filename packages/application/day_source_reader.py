@@ -9,6 +9,7 @@ import sqlite3
 from packages.application.change_registry import FACTS_TABLE, MAPPING_VERSION
 from packages.application.change_registry_external import BATCHES, EVIDENCE
 from packages.application.change_registry_writer import SUPPORTED_ACCOUNT_SCOPE
+from packages.application.day_ad_evidence import read_campaign_evidence
 from packages.application.day_sources import DatedEvidence, stamp
 from packages.application.ready_publication import canonical, digest
 from packages.business_time import CANONICAL_BUSINESS_TIMEZONE, business_date_iso
@@ -106,10 +107,11 @@ def read_day_evidence(conn: sqlite3.Connection, *, day: str) -> DatedEvidence:
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM main.sqlite_master WHERE type='table' AND name IN (?,?,?)",
         (FACTS_TABLE, EVIDENCE, BATCHES))}
-    if FACTS_TABLE not in tables:
-        return empty
+    roster, activity = read_campaign_evidence(conn, seller, scope, local)
     changes, witnesses = {}, []
-    for row in _transitions(conn, seller, start, stop, with_portal={EVIDENCE, BATCHES} <= tables):
+    transitions = (_transitions(conn, seller, start, stop, with_portal={EVIDENCE, BATCHES} <= tables)
+                   if FACTS_TABLE in tables else ())
+    for row in transitions:
         nm, first, last, proven, fact_id, before, after = row[:7]
         lower, upper, verified = stamp(first), stamp(last), stamp(proven)
         if not lower or not upper or not verified or not lower <= upper <= verified:
@@ -123,7 +125,10 @@ def read_day_evidence(conn: sqlite3.Connection, *, day: str) -> DatedEvidence:
         if at:
             changes[nm] = max(changes.get(nm, at), at)
             witnesses.append([row[:-3], (revision, payload_digest) if refined else None])
-    if not changes:
+    if not changes and not roster:
         return empty
+    if roster:
+        witnesses.append([roster["version"], roster["complete"], activity])
     version = digest(canonical([day, seller, scope, MAPPING_VERSION, witnesses]))
-    return DatedEvidence(day, version, campaign_changes={nm: at.isoformat() for nm, at in changes.items()})
+    return DatedEvidence(day, version, campaign_roster=roster, campaign_activity=activity,
+                         campaign_changes={nm: at.isoformat() for nm, at in changes.items()})
