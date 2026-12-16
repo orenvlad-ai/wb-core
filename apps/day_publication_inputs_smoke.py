@@ -182,6 +182,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([a['source_key'] for a in self.service.due(DAY, 'main')], [ev.SELLER])
         self.assertFalse(self.observe('finance')['accepted']['reason'])
 
+    def test_missing_finance_escalates_only_for_exhausted_matching_slot(self):
+        receipt = self.receipts.pop(ev.FINANCE)
+        self.execute_sql("""INSERT INTO temporal_source_closure_state
+            (source_key,target_date,slot_kind,state,attempt_count,last_reason,last_attempt_at)
+            VALUES(?,?,'yesterday_closed','closure_exhausted',6,'no_more_attempts',?)""",
+            (ev.FINANCE, TODAY, STAMP))
+        self.assertNotIn(self.observe('finance')['reason'], pub.FINANCE_CRITICAL)
+        self.execute_sql('UPDATE temporal_source_closure_state SET target_date=?', (DAY,))
+        self.now += timedelta(minutes=1)
+        critical = self.observe('finance', operation='stopped')
+        self.assertEqual(critical['reason'], 'finance_critical_failure')
+        self.assertFalse(self.service.due(DAY, 'finance'))
+        self.start()
+        self.now += timedelta(minutes=1)
+        self.receipts[ev.FINANCE] = receipt
+        self.assertFalse(self.observe('finance', operation='complete')['accepted']['reason'])
+
     def test_wrong_date_late_change_and_partial_calculation(self):
         with self.assertRaises(pub.DayChanged):
             self.provider.prepare(replace(self.plan(), as_of_date=TODAY), self.state, STAMP)

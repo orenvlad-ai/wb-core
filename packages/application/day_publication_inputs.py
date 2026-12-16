@@ -124,6 +124,12 @@ def _pins(conn, runtime, day, part, keys):
         SELECT source_key,snapshot_role,revision FROM sheet_vitrina_v1_ready_temporal_revisions
         WHERE snapshot_date=? ORDER BY source_key,snapshot_role""", (day,)) if row[0] in keys]
     result = dict(authority=pin, material=capture_material(conn, tables=material), temporal=temporal)
+    if part == 'finance':
+        from packages.application.sheet_vitrina_v1_live_plan import TEMPORAL_SLOT_YESTERDAY_CLOSED
+        result['closure'] = [list(r) for r in conn.execute('''
+            SELECT source_key,state,attempt_count,next_retry_at,last_attempt_at FROM temporal_source_closure_state
+            WHERE target_date=? AND slot_kind=? ORDER BY source_key''',
+            (day, TEMPORAL_SLOT_YESTERDAY_CLOSED)) if r[0] in keys]
     if part == 'main':
         from packages.application.ads_spend_verification import verified_days
         from packages.application.day_source_reader import read_day_evidence
@@ -191,9 +197,16 @@ def _source(conn, key, day, expected, raw, proof, now, missing_fields):
     # is optional. Requested identities never come from the returned table.
     def ids(items, report=True):
         return (('report:' + day,) if report else ()) + tuple(f'sku:{n}' for n in sorted(items))
-    state = conn.execute("""SELECT state,attempt_count,last_reason FROM temporal_source_closure_state
+    state = conn.execute("""SELECT state,attempt_count,last_reason,last_attempt_at FROM temporal_source_closure_state
         WHERE source_key=? AND target_date=? AND slot_kind=?""",
         (key, day, TEMPORAL_SLOT_YESTERDAY_CLOSED)).fetchone()
+    if state and key == ev.FINANCE and state[0] == CLOSURE_STATE_EXHAUSTED:
+        # The daily finance retry budget may reopen on the next business date.
+        from types import SimpleNamespace
+        from packages.application.sheet_vitrina_v1_live_plan import _finance_exhausted_retry_window_reopened
+        if _finance_exhausted_retry_window_reopened(SimpleNamespace(
+                state=state[0], source_key=key, last_attempt_at=state[3]), now):
+            state = None
     reason = issue if issue == 'version_conflict' else receipt.get('reason') or issue or (state[2] if state else '')
     recoverable = key in HISTORICAL_CLOSED_DAY_SOURCE_KEYS and key != ev.STOCK
     fresh = bool(at and at <= now and receipt.get('fresh') is True and issue not in (
@@ -283,6 +296,14 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
     verdict = decision['parts'][part]
     reasons = verdict['reasons']
     problem = _reason(part, verdict, raw, proof, now)
+    if part == 'finance' and problem != 'finance_amount_mismatch':
+        source = sources.get(ev.FINANCE)
+        # Only the collector's terminal decision for this exact slot can
+        # escalate a missing report. A stale exhausted flag cannot veto success.
+        if (source and source['exhausted'] and source['attempts'] > 0
+                and not (source['complete'] and source['fresh']
+                         and set(coverage[ev.FINANCE]) <= set(source['received']))):
+            problem = 'finance_critical_failure'
     rules = digest(policies)
     if _rules(conn, runtime, part, common) != policies:
         raise DayChanged('day_rules_changed')

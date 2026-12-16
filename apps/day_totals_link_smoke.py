@@ -405,6 +405,21 @@ class LinkTests(TestCase):
         prod.sources._seal(bad)
         self.assertTrue(self.check(meta, values)["cells"][TOTAL+"total_ads_clicks"]["reasons"])
 
+    def test_drr_keeps_orders_outside_campaigns(self):
+        rows, proof = prod.campaign_response()
+        meta = live({ev.ADS: rows, ev.ORDERS: prod.api(ids=[101, 104])}, members=(101, 104),
+                    ordered=(101, 104), proof=proof)
+        values = published(meta)
+        for nm in (101, 104):
+            values.update({f'SKU:{nm}|orderSum': 800, f'SKU:{nm}|orderCount': 2})
+        values['SKU:101|ads_drr'] = 7/800
+        for scope, amount in ((GROUP, 800), (TOTAL, 1600)):
+            key = scope + 'ads_drr_total'
+            values.update({scope + 'total_orderSum': amount, scope + 'total_ads_sum': 7, key: 7/amount})
+            self.accepted(self.check(meta, values), key, scope + 'total_orderSum', scope + 'total_ads_sum')
+            other = 1600 if amount == 800 else 800
+            self.assertTrue(self.check(meta, {**values, key: 7/other})['cells'][key]['reasons'])
+
     def test_separate_stocks_and_explicit_zero(self):
         physical, proof = prod.stock_inputs(both=True)
         with prod.physical_read(physical):

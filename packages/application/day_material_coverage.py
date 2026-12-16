@@ -12,7 +12,9 @@ _AD_KEYS = frozenset(('source_observed_at', 'source_date', 'expected_campaign_id
     'returned_campaign_ids', 'observed_campaign_ids', 'attempted_campaign_ids',
     'missing_campaign_ids', 'missing_from_received_batches_campaign_ids',
     'unresolved_campaign_ids', 'batch_count', 'batches', 'response_error_campaign_ids',
-    'not_attempted_campaign_ids', 'duplicate_campaign_ids', 'zero_fill_applied'))
+    'not_attempted_campaign_ids', 'duplicate_campaign_ids', 'zero_fill_applied',
+    'source_digest', 'campaign_list_digest', 'no_statistics_campaign_ids',
+    'unclassified_platform_campaign_ids', 'partial_observation_contract'))
 
 
 def keep_source_outcomes(plan, statuses, day, today):

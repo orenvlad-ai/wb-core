@@ -168,6 +168,8 @@ def _bound_observation(proof, source, row_id, members, result):
 def _from_operands(proof, source, key, members):
     """Some sources carry SKU operands only. Derive a check, never a published value."""
     metric = key.removeprefix("avg_").removesuffix("_total")
+    # Orders of a SKU without ad activity still contribute to shop/group DRR.
+    all_members = members
     if source == ADS:
         members = [n for n in members if n not in proof.ad_exclusions]
     if source in (ORDERS, SELLER) and key not in (
@@ -181,10 +183,11 @@ def _from_operands(proof, source, key, members):
         def operand(n, field):
             src = (SELLER if field == "view_count" else ADS if field.startswith("ads_") else ORDERS)
             return _amount(proof, src, n, field)
-        pairs = [(operand(n, a), operand(n, b)) for n in members]
-        if all(number(x) and number(y) and x >= 0 and y >= 0 for x, y in pairs):
-            divisor = sum(y for x, y in pairs)
-            return sum(x for x, y in pairs) / divisor if divisor else None
+        numerators = [operand(n, a) for n in members]
+        denominators = [operand(n, b) for n in (all_members if metric == "ads_drr" else members)]
+        if all(number(x) and x >= 0 for x in numerators + denominators):
+            divisor = sum(denominators)
+            return sum(numerators) / divisor if divisor else None
         return None
     if source == ORDERS and key in ("weighted_price_seller_discounted", "total_orderCount", "total_orderSum"):
         if not proof.orders_known:
