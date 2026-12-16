@@ -17,6 +17,8 @@ REASONS = {
     "finance_unreconciled": "ждём сверку отчёта",
     "day_catalog_unproven": "состав товаров не подтверждён",
     "day_requirements_unproven": "обязательные данные не определены",
+    "directory_incomplete": "не хватает обязательных метрик",
+    "metric_coverage_incomplete": "проверены не все обязательные значения",
     "calculation_incomplete": "расчёт неполный",
     "accepted_value_missing": "отсутствует принятое значение",
     "delivery_mismatch": "результаты публикаций различаются",
@@ -28,6 +30,39 @@ REASONS = {
 
 def _identifier(value):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= 256
+
+
+def _partial_details(row):
+    """Keep technical IDs in the details, never copy provider messages or report cells."""
+    from packages.application.metric_completeness import _MESSAGES
+    if row["finance_failure"]:
+        return {}  # The retained critical finding belongs to an earlier observation.
+    data = row["diagnostics"]
+    missing = tuple(data["missing_nm_ids"])
+    messages = []
+    if data["unknown_scope"]:
+        messages.append("Полный состав пропусков неизвестен.")
+    if data["missing_count"] > len(missing):
+        messages.append(f"Показано {len(missing)} из {data['missing_count']} SKU.")
+    if data["reason_count"] > len(data["reasons"]):
+        messages.append(f"Показаны первые {len(data['reasons'])} из {data['reason_count']} замечаний.")
+    for issue in data["gaps"] + data["reasons"]:
+        source, code = issue["source"], issue["code"]
+        if not isinstance(source, str) or not re.fullmatch(r"[\w:.|-]{1,100}", source):
+            continue
+        if code not in _MESSAGES:
+            code = "coverage_unknown"
+        message = f"{_MESSAGES[code]} ({source} · {code})"
+        if issue.get("state") == "unrecoverable":
+            message += " Снимок восстановить нельзя."
+        elif issue.get("state") == "exhausted":
+            message += f" Исчерпаны попытки сбора ({issue['attempts']})."
+        if message not in messages:
+            messages.append(message)
+    details = " ".join(messages)
+    return dict(source_version=digest(canonical(row["source_versions"])) if row["source_versions"] else "",
+                scope_version=row["scope_version"] or "", rules_version=row["rules_version"] or "",
+                missing_nm_ids=missing, details=details if len(details) <= 4096 else details[:4095] + "…")
 
 
 def _publication(row, cycle_id):
@@ -111,7 +146,7 @@ def load_check(runtime, part, now):
         else:
             message = REASONS.get(reason, "сверка не завершена")
         check = indicator.DayCheck(part, day, cycle_id, checked.isoformat(), row["sequence"], status,
-                                   reason=message)
+                                   reason=message, **_partial_details(row))
     check.validate()
     return check
 
