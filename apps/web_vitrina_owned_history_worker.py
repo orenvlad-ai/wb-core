@@ -381,8 +381,12 @@ def execute(cap, channel=None):
             if backfill_dates:
                 # A bounded hint for this target only. Neither progress nor
                 # an authorization: the digest in PENDING must independently match.
-                _atomic(self.root / 'PENDING.scope.json',
-                        dict(target=proof['target'], scope_dates=scope_dates))
+                # A first publication with closed dates has no directory yet.
+                # Let the store create it and check the anchor under its own lock.
+                with self._writer():
+                    check_base()
+                    _atomic(self.root / 'PENDING.scope.json',
+                            dict(target=proof['target'], scope_dates=scope_dates))
             from packages.application.day_publication_protection import preserve_history
             compile_day = args['compile_day']
             args['compile_day'] = lambda day: preserve_history(runtime, compile_day(day),
