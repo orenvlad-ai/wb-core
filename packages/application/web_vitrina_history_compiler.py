@@ -196,6 +196,12 @@ class NativeDatedCompiler:
         provenance = {row_id: dated for row_id, dated in provenance.items() if dated}
         if provenance:
             table["source_metric_provenance"] = provenance
+        # A day with pinned rules already has exact-date counters from the
+        # shared row builder. The legacy all-members overlay must not replace them.
+        ruled = {day for row in contract.rows
+                 for day, details in row.presentation_by_date.items() if details.get("metric_day_rule")}
+        if ruled:
+            table["metric_rule_dates"] = sorted(ruled)
         return table
 
     def compile(self, day: str) -> dict:
@@ -218,7 +224,7 @@ class NativeDatedCompiler:
             membership = []
         dated_cells = {row_id: by_date[day] for row_id, by_date in cells.items()}
         source_quality = None
-        if self.source_scope_reader is not None:
+        if self.source_scope_reader is not None and day not in table.get("metric_rule_dates", ()):
             from packages.application.web_vitrina_dated_source_quality import verified_source_quality
             dated_cells, source_quality = verified_source_quality(
                 self.runtime, day, dated_cells, self.source_scope_reader(day))

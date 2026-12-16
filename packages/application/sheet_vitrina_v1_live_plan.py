@@ -1618,6 +1618,10 @@ class SheetVitrinaV1LivePlanBlock:
         diagnostics["source_summary"] = _build_refresh_source_summary(
             diagnostics.get("source_slots"),
         )
+        from packages.application.metric_day_evidence import plan_coverage
+        coverage = {} if selected_metric_keys or selected_source_keys else plan_coverage(
+            runtime=self.runtime, state=current_state, scopes=cycle_catalog,
+            day=effective_date, current_date=current_date, statuses=live_sources.statuses)
         return replace(
             plan,
             metadata={
@@ -1629,6 +1633,7 @@ class SheetVitrinaV1LivePlanBlock:
                         or item.metric_key in RETIRED_REGIONAL_METRIC_KEYS)
                 ) if not selected_metric_keys else [],
                 "sku_catalog_scopes": cycle_catalog.public(),
+                **({"metric_completeness_by_date": coverage} if coverage else {}),
                 "local_derive_registry_fingerprint": _registry_state_fingerprint(current_state),
                 "weighted_seller_price_formula": {
                     "effective_from": ORDER_PRICE_EFFECTIVE_FROM,

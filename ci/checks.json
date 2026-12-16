@@ -1788,6 +1788,11 @@
     },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/metric_completeness.py",
+        "packages/application/metric_day_evidence.py",
+        "packages/application/metric_directory.py",
+        "packages/application/metric_directory_catalog.py",
+        "apps/metric_day_completeness_smoke.py",
         "packages/application/vitrina_daily_sales_receipt.py",
         "packages/application/vitrina_daily_sales.py",
         "packages/application/vitrina_daily_sales_history.py",
@@ -1878,7 +1883,8 @@
       ],
       "commands": [
         ["python3", "apps/web_vitrina_dated_source_quality_smoke.py"],
-        ["python3", "apps/web_vitrina_history_activation_smoke.py"]
+        ["python3", "apps/web_vitrina_history_activation_smoke.py"],
+        ["python3", "apps/metric_day_completeness_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
     },

@@ -257,6 +257,23 @@ def _ready_dependency(epoch, contract):
     # A fresh READY carries the new FF basis. Do not invalidate frozen READY
     # objects solely because the compiler now protects their old capital.
     ff = contract.get("fulfillment_transition", {})
+    # Older READY objects have no frozen metric rules. Their counters and
+    # numeric formulas must be byte-compatible until a new READY for that day.
+    coverage = contract.get("metric_coverage_transition", {})
+    if revision == coverage.get("to"):
+        prior = coverage.get("previous_hashes", {})
+        added = ["packages/application/" + name + ".py" for name in (
+            "metric_completeness", "metric_day_evidence", "metric_directory", "metric_directory_catalog")]
+        changed = {"packages/application/" + name + ".py" for name in (
+            "sheet_vitrina_v1_live_plan", "sheet_vitrina_v1_web_vitrina",
+            "web_vitrina_history_compiler", "web_vitrina_history_live_adapter")}
+        if (set(prior) != changed or coverage.get("added") != added
+                or not hashes.keys() >= changed | set(added)):
+            return epoch
+        hashes = {k: prior.get(k, v) for k, v in hashes.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != coverage.get("from") or revision != ff.get("to"):
+            return epoch
     if revision == ff.get("to"):
         prior = ff.get("previous_hashes", {})
         added = ["packages/application/" + name + ".py" for name in (
