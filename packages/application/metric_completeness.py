@@ -323,7 +323,7 @@ class _Day:
         for source in spec["sources"]:
             error = proof.issue(source, nm)
             if error:
-                return _failed(source, error, nm if error == "not_covered" else 0)
+                return _failed(source, error, nm if error in ("not_covered", "price_stale") else 0)
         if scope == "active" and proof.activity[nm] == "unknown" and not number(value):
             return _failed("activity", "activity_unknown", nm)
         if (spec["scope"] == "economic" and proof.dated_economics

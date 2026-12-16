@@ -773,6 +773,16 @@ class Evidence:
             self.orders_known = full and set(self.orders) <= members and all(
                 number(qty) and qty >= 0 and int(qty) == qty for qty in self.orders.values())
         self.activity = {n: self._activity(n) for n in self.catalog}
+        seller = self.sources.get(PRICE, {})
+        if not self.issue(PRICE) and "response_complete" in seller and self.covered[PRICE] != self.catalog:
+            selection = buyer_selection(self.scope, self.day)
+            if (not selection or not self.known or not seller.get("sealed_observation")
+                    or seller.get("transport_kind") != "success"
+                    or seller.get("valid_response") is not True or not seller.get("catalog_version")
+                    or not seller.get("scope_version") or ids(seller.get("requested_nm_ids")) != self.catalog
+                    or ids(seller.get("missing_nm_ids")) != self.catalog - self.covered[PRICE]
+                    or not self.catalog - selection[1] <= self.covered[PRICE]):
+                self.header[PRICE] = "coverage_unknown"
         buyer = self.sources.get(BUYER, {})
         self.buyer_applicable = None
         if not self.issue(BUYER) and buyer.get("sealed_observation") and self.scope is not None:
@@ -898,6 +908,14 @@ class Evidence:
                     self.fact(source, nm, "ads_bid_search").get("campaign") is False):
                 return ""
             return "not_covered"
+        if not error and source == PRICE and nm is not None:
+            # The seller API and the buyer's <=5 minute pair have independent
+            # clocks. Another SKU's valid price cannot prove this one's.
+            price = self.fact(PRICE, nm, "price_seller_discounted")
+            at = instant(price.get("observed_at"))
+            if (not at or at.date().isoformat() != self.day or price.get("latest_valid") is not True
+                    or price.get("origin") != "observed" or not number(price.get("value")) or price["value"] <= 0):
+                return "price_stale"
         return error
 
     def fact(self, source, nm, key):
