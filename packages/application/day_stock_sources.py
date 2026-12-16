@@ -30,7 +30,9 @@ def pair_fact(row, *, mapping_id, observed, warehouse_empty, absence=None):
     checked = stamp(proof.get("checked_through"))
     at = stamp(observed)
     basis = proof.get("basis")
-    if (provenance == "omitted_requested_zero" and type(value) is int and value == 0 and mapping_id
+    omitted = (provenance == "omitted_requested_zero" and type(value) is int and value == 0
+               or provenance == "omitted_requested" and value is None)
+    if (omitted and mapping_id
             and isinstance(proof.get("identity"), (list, tuple)) and tuple(proof["identity"]) == identity
             and _version(proof.get("version"))
             and prior and at and checked and prior < at <= checked
@@ -51,13 +53,14 @@ def fbs_snapshot(day, requested, generation, runs, *, absences=None):
     """All warehouses and sizes must be from a single, verified generation."""
     warehouses = {w["seller_warehouse_id"]: w for w in generation["warehouses"]}
     scope = generation["catalog_scope"]
+    selected = set(requested)
     if (generation.get("complete") is not True or generation["warehouse_scope"].get("complete") is not True
             or not warehouses or len(warehouses) != len(generation["warehouses"])
             or len(warehouses) != generation["warehouse_scope"]["warehouse_count"]
             or not _version(generation.get("generation_digest")) or not _version(generation.get("generation_id"))
             or scope.get("complete") is not True or not _ids(scope.get("requested_nm_ids"))
             or len(runs) != len(warehouses) or set(warehouses) != {r["seller_warehouse_id"] for r, _ in runs}
-            or set(requested) - set(scope["requested_nm_ids"])):
+            or selected - set(scope["requested_nm_ids"])):
         return None
     facilities = {}
     for run, rows in runs:
@@ -83,6 +86,8 @@ def fbs_snapshot(day, requested, generation, runs, *, absences=None):
         for row in rows:
             if row["seller_warehouse_id"] != run["seller_warehouse_id"]:
                 return None
+            if row["nm_id"] not in selected:
+                continue
             nm = str(row["nm_id"])
             identity = (row["seller_warehouse_id"], row["nm_id"], row["chrt_id"], warehouse["mapping_id"])
             fact = pair_fact(row, mapping_id=warehouse["mapping_id"], observed=run["snapshot_at"],
@@ -118,7 +123,8 @@ def evening_stock(conn, *, day, nm_ids, now, absences=None, catalog=None, verifi
     requested = sorted(set(nm_ids))
     wb_runs, fbs_runs = [], []
     wb_day = read_official_wb_day_observations(conn, day=day, nm_ids=requested, now=now, verified_runs=wb_runs)
-    fbs_day = dated_stock_observations(conn, business_date=day, nm_ids=requested, verified_runs=fbs_runs)
+    fbs_day = dated_stock_observations(conn, business_date=day, nm_ids=requested, verified_runs=fbs_runs,
+                                        include_candidates=True)
     wb = max((row for row in wb_runs if evening(day, row["observed_at"])
               and stamp(row["observed_at"]) <= now and set(requested) <= set(row["requested_nm_ids"])
               and set(requested) <= set(row["explicit_nm_ids"])),
@@ -130,7 +136,7 @@ def evening_stock(conn, *, day, nm_ids, now, absences=None, catalog=None, verifi
         at = stamp(run["snapshot_at"])
         if absences and at and at <= now:
             for row in rows:
-                if row["amount"] > 0 and row["provenance"] == "explicit_wb_row":
+                if row["provenance"] == "explicit_wb_row" and row["amount"] > 0:
                     key = (row["seller_warehouse_id"], row["nm_id"], row["chrt_id"])
                     for identity in list(absences):
                         prior = stamp(absences[identity].get("observed_at"))
@@ -141,7 +147,7 @@ def evening_stock(conn, *, day, nm_ids, now, absences=None, catalog=None, verifi
     fbs = None
     for key, runs in sorted(generations.items(),
                             key=lambda pair: max(stamp(r["snapshot_at"]) for r, _ in pair[1]), reverse=True):
-        generation = _complete_source_generation(conn, generation_id=key)
+        generation = runs[0][0].get("observation_generation") or _complete_source_generation(conn, generation_id=key)
         if not generation.get("complete"):
             continue
         fbs = fbs_snapshot(day, requested, generation, runs, absences=absences)

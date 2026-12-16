@@ -402,7 +402,7 @@ def _retained_facts(conn, dates, now, runtime_dir=None):
         # checked observation readers to the identities that survived the update.
         for name, readings in (
             ('wb_stock', read_official_wb_day_observations(conn, day=day, nm_ids=None, now=now)),
-            ('fbs_stock', dated_stock_observations(conn, business_date=day, nm_ids=None)),
+            ('fbs_stock', dated_stock_observations(conn, business_date=day, nm_ids=None, include_candidates=True)),
         ):
             for nm, rows in readings.items():
                 evidence = [row for row in rows if datetime.fromisoformat(row['observed_at']) <= now]
