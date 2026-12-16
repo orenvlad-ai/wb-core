@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps import day_publication_inputs_smoke as bridge, day_publication_smoke as fixture
 from apps import web_vitrina_owned_history_worker as child
 from packages.application import day_publication as pub, owned_history_worker as worker
@@ -26,6 +28,22 @@ def switch_then_crash(path, content):
     fixture._atomic(path, content)
     if path.name == 'CURRENT.json':
         raise TimeoutError('after switch')
+
+
+class PointerIdentityTests(unittest.TestCase):
+    def test_creation_seconds_keep_pointer_stable_without_losing_other_fences(self):
+        def identity(**kwargs):
+            values = dict(st_dev=3, st_ino=7, st_mtime_ns=17, st_ctime_ns=33)
+            with patch.object(Path, 'stat', return_value=SimpleNamespace(**{**values, **kwargs})), patch.object(
+                    fixture.reads, 'read_json', return_value={'current': 'one'}):
+                return fixture.reads._pointer(Path('history'))['identity']
+
+        self.assertNotEqual(identity(), identity(st_ctime_ns=34))  # Linux
+        original = identity(st_birthtime=11.5)
+        self.assertEqual(original, identity(st_birthtime=11.5, st_ctime_ns=34))
+        self.assertEqual(original, identity(st_birthtime_ns=11_500_000_000))
+        for change in (dict(st_birthtime=12), dict(st_mtime_ns=18), dict(st_ino=8), dict(st_dev=4)):
+            self.assertNotEqual(original, identity(**{'st_birthtime': 11.5, **change}))
 
 
 class RestartTests(unittest.TestCase):

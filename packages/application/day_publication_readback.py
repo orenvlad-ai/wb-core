@@ -230,7 +230,11 @@ def _pointer(root):
     # APFS may change ctime after an atomic move, even on an immutable CURRENT.
     # Linux retains the ctime fence. All systems also compare inode, mtime and
     # both edition hashes, and re-read under the original publication lock.
-    created = getattr(stat, "st_birthtime_ns", stat.st_ctime_ns)
+    created = getattr(stat, "st_birthtime_ns", None)
+    if created is None:
+        # CPython on macOS exposes only the seconds field on some builds.
+        born = getattr(stat, "st_birthtime", None)
+        created = stat.st_ctime_ns if born is None else round(born * 1_000_000_000)
     return dict(pointer=read_json(path), identity=[stat.st_dev, stat.st_ino, stat.st_mtime_ns, created])
 
 
