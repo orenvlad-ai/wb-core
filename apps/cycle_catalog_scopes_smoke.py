@@ -134,8 +134,8 @@ class ScopeTests(unittest.TestCase):
             baseline, unified, repeated = map(rows, plans)
             self.assertEqual(unified, repeated)
             shadow = plans[1].metadata['refresh_diagnostics']['sku_catalog_completeness_shadow']['by_date']['2026-04-20']
-            self.assertEqual(shadow[str(fixture.nm_ids[1])]['reason'], 'manual_always')
-            self.assertEqual(shadow[str(fixture.nm_ids[2])]['reason'], 'manual_never')
+            for nm in fixture.nm_ids[1:3]:
+                self.assertEqual(shadow[str(nm)]['reason'], 'observation_coverage_unknown')
             self.assertEqual(baseline['TOTAL|total_orderSum'], unified['TOTAL|total_orderSum'])
             self.assertEqual(baseline['TOTAL|total_orderCount'], unified['TOTAL|total_orderCount'])
             self.assertIn('SKU:' + str(fixture.nm_ids[0]) + '|orderSum', unified)

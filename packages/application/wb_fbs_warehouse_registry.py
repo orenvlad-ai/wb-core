@@ -1930,7 +1930,8 @@ def dated_stock_observations(conn, *, business_date, nm_ids):
     day = date.fromisoformat(business_date)
     start = datetime.combine(day, time(), tzinfo=CANONICAL_BUSINESS_TIMEZONE)
     end = start + timedelta(days=1)
-    observations = {int(nm): [] for nm in nm_ids}
+    # None requests every observed identity, including cards missing from the current directory.
+    observations = {int(nm): [] for nm in nm_ids} if nm_ids is not None else {}
     if not {REGISTRY_RUNS_TABLE, STOCK_RUNS_TABLE, STOCK_ROWS_TABLE} <= _table_names(conn):
         return observations
     if not {'generation_digest', 'catalog_digest', 'policy_version'} <= _column_names(conn, REGISTRY_RUNS_TABLE):
@@ -1966,8 +1967,8 @@ def dated_stock_observations(conn, *, business_date, nm_ids):
                     raise ValueError('invalid_fbs_observation_quantity')
                 totals[row['nm_id']] = totals.get(row['nm_id'], 0) + amount
             for nm, quantity in totals.items():
-                if nm in observations:
-                    observations[nm].append({'value': quantity, 'observed_at': run['snapshot_at'],
+                if nm_ids is None or nm in observations:
+                    observations.setdefault(nm, []).append({'value': quantity, 'observed_at': run['snapshot_at'],
                         'run_id': run['run_id'], 'generation_id': run['registry_run_id'], 'generation_digest': run['generation_digest'],
                         'seller_warehouse_id': run['seller_warehouse_id'], 'source_digest': run['source_digest'],
                         'scope': 'confirmed_warehouse_observation', 'day_coverage': 'observations_only'})

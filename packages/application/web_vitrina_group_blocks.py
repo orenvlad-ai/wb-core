@@ -307,17 +307,19 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
 def published_group_membership(*, catalog_scopes, groups, config, dates):
     """Use a publication's exact group roster; unknown history stays unknown."""
     from packages.application.vitrina_catalog import catalog_read_mode
+    from packages.application.vitrina_economics import EFFECTIVE_DATE
     proof = catalog_scopes or {}
     require_published = catalog_read_mode() == 'unified'
     by_date = {}
     known_groups = {group['group_key']: dict(group) for group in groups}
     for day in dates:
         mode = proof.get('mode_by_date', {}).get(day, proof.get('mode'))
-        if mode != 'unified' and not require_published:
+        dated = proof.get('day_scopes', {}).get(day)
+        if mode != 'unified' and not require_published and (not dated or day < EFFECTIVE_DATE):
             by_date[day] = list(config)
             continue
         roster = proof.get('group_membership_by_date', {}).get(day)
-        if not isinstance(roster, dict):
+        if not isinstance(roster, dict) or (dated and dated.get('unmapped_nm_ids')):
             by_date[day] = None
             continue
         for group in proof.get('groups_by_date', {}).get(day, []):
@@ -368,7 +370,7 @@ def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
 
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                        runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None,
-                       rating_results=None, catalog_scopes=None):
+                       rating_results=None, catalog_scopes=None, catalog_group_keys=None):
     totals = [row for row in rows if row.scope_kind == 'TOTAL']
     # Replace any pre-existing legacy GROUP projections with this single path.
     result = [row for row in rows if row.scope_kind != 'GROUP']
@@ -401,7 +403,10 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
         key = group['group_key']
         members_by_day = {day: ([item for item in members if item.group == key] if members is not None else None)
                           for day, members in published_members.items()}
-        if not any(members for members in members_by_day.values()) and all(members is not None for members in members_by_day.values()):
+        if catalog_group_keys is not None:
+            if key not in catalog_group_keys:
+                continue
+        elif not any(members for members in members_by_day.values()) and all(members is not None for members in members_by_day.values()):
             continue
         base_evaluators = {}
         def evaluator_for(selected, group_rows):
@@ -417,6 +422,10 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
             metric = total.metric_key
             values, presentation = {}, {}
             for day in dates:
+                if catalog_group_keys is not None and members_by_day[day] == []:
+                    values[day] = ""
+                    presentation[day] = {"group_key": key, "calculation_scope": []}
+                    continue
                 unknown_group_scope = members_by_day[day] is None
                 selected = members_by_day[day] or []
                 selected_ids = {item.nm_id for item in selected}
@@ -428,8 +437,10 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                 unknown_working_scope = False
                 if ((catalog_scopes or {}).get('mode_by_date', {}).get(day, (catalog_scopes or {}).get('mode')) == 'unified'
                         and metric in WORKING_FUNNEL_METRICS):
-                    roster = catalog_scopes.get('working_nm_ids_by_date', {}).get(day)
-                    unknown_working_scope = (roster is None or bool(catalog_scopes.get('unknown_assortment_nm_ids_by_date', {}).get(day)))
+                    dated = catalog_scopes.get('day_scopes', {}).get(day, {})
+                    roster = dated.get('applicable_nm_ids', catalog_scopes.get('working_nm_ids_by_date', {}).get(day))
+                    unknown_working_scope = (roster is None or bool(dated.get('unmapped_nm_ids'))
+                                             or bool(catalog_scopes.get('unknown_assortment_nm_ids_by_date', {}).get(day)))
                     if not unknown_working_scope:
                         if day not in working_evaluators:
                             working = [item for item in selected if item.nm_id in set(roster)]

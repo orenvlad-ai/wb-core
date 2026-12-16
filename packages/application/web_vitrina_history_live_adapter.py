@@ -257,6 +257,21 @@ def _ready_dependency(epoch, contract):
     # A fresh READY carries the new FF basis. Do not invalidate frozen READY
     # objects solely because the compiler now protects their old capital.
     ff = contract.get("fulfillment_transition", {})
+    # The dated roster is carried by new Ready plans only. Older receipts
+    # have no day_scopes, so their original group and scope readers still apply.
+    scope = contract.get("day_scope_transition", {})
+    if revision == scope.get("to"):
+        prior = scope.get("previous_hashes", {})
+        if (set(prior) != {"packages/application/" + name + ".py" for name in (
+                "sku_catalog", "cycle_catalog_scopes", "stock_catalog_scope", "vitrina_catalog",
+                "sheet_vitrina_v1_live_plan", "sheet_vitrina_v1_web_vitrina", "web_vitrina_group_blocks",
+                "sheet_vitrina_v1_buyout_percent", "official_wb_physical_read", "wb_fbs_warehouse_registry", "web_vitrina_history_live_adapter")}
+                or not hashes.keys() >= prior.keys()):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != scope.get("from") or revision != ff.get("to"):
+            return epoch
     if revision == ff.get("to"):
         prior = ff.get("previous_hashes", {})
         added = ["packages/application/" + name + ".py" for name in (

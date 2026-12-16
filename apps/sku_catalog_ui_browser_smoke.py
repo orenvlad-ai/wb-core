@@ -28,6 +28,9 @@ def run():
                 context=browser.new_context(viewport={'width':1280,'height':800});page=context.new_page();errors=[]
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 def route(r):
+                    if urlparse(r.request.url).hostname != '127.0.0.1':
+                        r.abort()
+                        return
                     path=urlparse(r.request.url).path
                     if path==DEFAULT_NOMENCLATURE_PATH and r.request.method=='GET':
                         response=r.fetch();data=response.json()
@@ -43,7 +46,9 @@ def run():
                 page.wait_for_function("document.documentElement.dataset.settingsReady==='true'")
                 expect(page.locator('#nomenclatureRows [data-card-item]')).to_have_count(25)
                 expect(page.locator('#skuPageCount')).to_have_text('1–25 из 65 SKU')
-                assert page.locator('#nomenclaturePanel thead th:visible').count()==8
+                expect(page.locator('#nomenclaturePanel thead th:visible')).to_have_count(7)
+                expect(page.locator('#nomenclaturePanel [data-column="completeness_rule"]')).to_have_count(0)
+                expect(page.locator('#nomenclatureColumnOptions')).not_to_contain_text("Когда данные обязательны")
                 page.locator('#nomenclatureDate').fill('2026-12-02');page.locator('#nomenclatureDate').dispatch_event('change')
                 expect(page.locator('#nomenclatureRows [data-inline-field="in_assortment"]').first).to_have_value('true')
                 page.locator('#nomenclatureDate').fill('2026-12-03');page.locator('#nomenclatureDate').dispatch_event('change')
@@ -102,7 +107,7 @@ def run():
                 assert not errors,errors
                 context.close();browser.close()
         finally:server.shutdown();server.server_close();thread.join(5)
-    print('sku_catalog_ui_browser_smoke: OK (native HTTP, date preview, 65 IDs, pagination, modal focus/scroll, eight columns, group CRUD/hide, partial source display, narrow and low viewport)')
+    print('sku_catalog_ui_browser_smoke: OK (native HTTP, date preview, 65 IDs, pagination, modal focus/scroll, seven columns, group CRUD/hide, partial source display, narrow and low viewport)')
 if __name__=='__main__':
     run()
     from apps.sku_catalog_iframe_browser_checks import run as run_iframe

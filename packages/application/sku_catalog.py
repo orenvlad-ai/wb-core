@@ -7,7 +7,6 @@ import sqlite3
 
 ITEMS = "sheet_vitrina_v1_nomenclature_items"
 GROUPS = "sheet_vitrina_v1_sku_groups"
-RULES = ("stock_or_order", "always", "never")
 
 
 def _json(value):
@@ -33,16 +32,33 @@ def business_day(value):
     return value
 
 
+def assortment_events(events):
+    """Old events may carry a rule alone or beside a membership decision."""
+    return [{"effective_date": event["effective_date"], "in_assortment": event["in_assortment"]}
+            for event in events if "in_assortment" in event]
+
+
 def public_settings(row):
     settings = json.loads(row.get("catalog_settings_json") or "{}")
+    events = settings.get("assortment_history")
+    history = assortment_events(events) if isinstance(events, list) else []
+    # A lost timeline cannot turn a previously assigned SKU into a new one.
+    pending = settings.get("pending_from") if isinstance(events, list) else None
+    if settings.get("first_decision") and not any(
+            e["effective_date"] == settings["first_decision"] for e in history):
+        pending = None
     return {
         "visible_in_table": settings.get("visible_in_table", not row.get("is_hidden", False)),
         "tags": settings.get("tags", []),
-        "assortment_history": settings.get("assortment_history", []),
+        "assortment_history": history,
+        "pending_from": pending,
+        "group_history": settings.get("group_history", []),
     }
 
 
 def settings_patch(payload):
+    if "completeness_rule" in payload:
+        raise ValueError("Правило полноты задаётся только у метрики")
     patch = {}
     if "visible_in_table" in payload:
         flag = payload["visible_in_table"]
@@ -56,30 +72,36 @@ def settings_patch(payload):
         patch["tags"] = list(dict.fromkeys(tag.strip() for tag in values))
     if "assortment_change" in payload:
         change = payload["assortment_change"]
-        if not isinstance(change, dict) or set(change) - {"effective_date", "in_assortment", "completeness_rule"}:
+        if not isinstance(change, dict) or set(change) != {"effective_date", "in_assortment"}:
             raise ValueError("invalid assortment_change fields")
-        day = business_day(change.get("effective_date"))
-        event = {"effective_date": day}
-        if "in_assortment" in change:
-            flag = change["in_assortment"]
-            if flag is not None and type(flag) is not bool:
-                raise ValueError("in_assortment must be boolean or null")
-            event["in_assortment"] = flag
-        if "completeness_rule" in change:
-            rule = change["completeness_rule"]
-            if rule is not None and rule not in RULES:
-                raise ValueError("unknown completeness_rule")
-            event["completeness_rule"] = rule
-        if len(event) == 1:
-            raise ValueError("assortment_change requires an explicit decision")
-        patch["assortment_change"] = event
+        flag = change["in_assortment"]
+        if flag is not None and type(flag) is not bool:
+            raise ValueError("in_assortment must be boolean or null")
+        patch["assortment_change"] = {"effective_date": business_day(change["effective_date"]),
+                                      "in_assortment": flag}
     return patch
 
 
-def merge_settings(previous, patch, *, hidden):
+def merge_settings(previous, patch, *, hidden, item):
     """Merge one accepted command inside the source transaction; keep future decisions."""
     result = json.loads(previous.get("catalog_settings_json") or "{}")
     patch = dict(patch)
+    # Only a witnessed creation establishes that the decision is still pending.
+    # Never infer that from the group, a blank legacy row, or a later WB sync.
+    from packages.business_time import business_date_from_timestamp
+    if not previous and item.get("nm_id"):
+        try:
+            result["pending_from"] = business_date_from_timestamp(item.get("created_at"))
+            result["assortment_history"] = []
+        except ValueError:
+            pass  # Undated imports cannot establish a first business date.
+    if previous and previous["product_type"] != item.get("product_type", ""):
+        day = business_date_from_timestamp(item["updated_at"])
+        moves = result.setdefault("group_history", [])
+        if moves and day < moves[-1]["effective_date"]:
+            raise ValueError("catalog_group_change_out_of_order")
+        if not moves or day != moves[-1]["effective_date"]:
+            moves.append({"effective_date": day, "previous_group": previous["product_type"] or "other"})
     if previous and bool(previous["is_hidden"]) != bool(hidden):
         result.setdefault("visible_in_table", not bool(previous["is_hidden"]))
     change = patch.pop("assortment_change", None)
@@ -88,9 +110,12 @@ def merge_settings(previous, patch, *, hidden):
         changes.append(change)
     if changes:
         events = {event["effective_date"]: dict(event) for event in result.get("assortment_history", [])}
-        for event in changes:
+        for change in changes:
+            event = settings_patch({"assortment_change": change})["assortment_change"]
             events.setdefault(event["effective_date"], {}).update(event)
         result["assortment_history"] = [events[day] for day in sorted(events)]
+        if "pending_from" in result:
+            result["first_decision"] = min(day for day in events if "in_assortment" in events[day])
     result.update(patch)
     return _json(result)
 
@@ -115,12 +140,18 @@ class CatalogSnapshot:
     @staticmethod
     def settings_on(item, business_date):
         day = business_day(business_date)
-        settings = {"in_assortment": None, "completeness_rule": None}
-        for event in item["assortment_history"]:
-            if event["effective_date"] > day:
+        group = item.get("product_type") or "other"
+        for move in reversed(item.get("group_history", ())):
+            if move["effective_date"] <= day:
                 break
-            settings.update({key: event[key] for key in settings if key in event})
-        return settings
+            group = move["previous_group"]
+        state = "pending" if item.get("pending_from") and item["pending_from"] <= day else "unknown"
+        member = None
+        for event in item.get("assortment_history", ()):
+            if event["effective_date"] <= day and "in_assortment" in event:
+                member = event["in_assortment"]
+                state = "included" if member is True else "excluded" if member is False else "unknown"
+        return {"in_assortment": member, "assortment_state": state, "product_type": group}
 
     def select(self, purpose, business_date=None):
         if purpose == "full":
@@ -132,8 +163,8 @@ class CatalogSnapshot:
             return tuple(r for r in self.items if r.get("is_active") or r.get("is_hidden"))
         if purpose in {"working", "unresolved"}:
             day = business_day(business_date)
-            desired = True if purpose == "working" else None
-            return tuple(r for r in self.items if self.settings_on(r, day)["in_assortment"] is desired)
+            desired = "included" if purpose == "working" else "unknown"
+            return tuple(r for r in self.items if self.settings_on(r, day)["assortment_state"] == desired)
         raise ValueError("unknown catalog purpose: " + str(purpose))
 
 
@@ -205,9 +236,10 @@ def sku_rows(snapshot, purpose="full", business_date=None):
         if nm in seen:
             raise ValueError(f"catalog has multiple items for nm_id {nm}")
         seen.add(nm)
+        group = snapshot.settings_on(row, business_date)["product_type"] if business_date else row.get("product_type")
         result.append({"nm_id": nm, "item_id": row["item_id"],
                        "display_name": row.get("nomenclature_name") or str(nm),
-                       "group_name": labels.get(row.get("product_type"), row.get("product_type") or ""),
+                       "group_name": labels.get(group, group or ""),
                        "enabled": bool(row.get("is_active")), "is_hidden": bool(row.get("is_hidden")),
                        "display_order": index, "our_sku": row.get("our_sku") or "",
                        "barcode": row.get("barcode") or "", "catalog_version": snapshot.version})

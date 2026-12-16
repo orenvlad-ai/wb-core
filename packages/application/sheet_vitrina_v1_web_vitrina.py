@@ -344,7 +344,7 @@ class SheetVitrinaV1WebVitrinaBlock:
                 raise ValueError('group_blocks_requires_pinned_context')
             self.reporting_groups = reporting_groups(conn)
             if self.reporting_groups:
-                config, _ = reporting_config(self.runtime.db_path, current_state.config_v2, canonical_groups=True)
+                config, reporting = reporting_config(self.runtime.db_path, current_state.config_v2, canonical_groups=True)
                 keys = {g['group_key'] for g in self.reporting_groups}
                 if any(x.group not in keys for x in config):
                     raise ValueError('reporting_group_identity_unmapped')
@@ -704,7 +704,15 @@ class SheetVitrinaV1WebVitrinaBlock:
         if self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_group_blocks import include_group_rows, accepted_source_statuses, accepted_cost_basis
             from packages.application.calculation_parameters import CalculationParametersBlock
-            rows = include_group_rows(rows, groups=self.reporting_groups,
+            # Native history uses one row template for every date. A move of
+            # the last SKU must not delete the group's earlier rows or create
+            # cells in unrelated, never-used groups on a day with no evidence.
+            group_keys = None
+            if self.dated_cell_context is not None:
+                group_keys = {item.group for item in current_state.config_v2 if item.enabled}
+                group_keys.update(move["previous_group"] for row in reporting["items"]
+                                  for move in row.get("group_history", []))
+            rows = include_group_rows(rows, groups=self.reporting_groups, catalog_group_keys=group_keys,
                 catalog_scopes=dict(snapshot.metadata or {}).get("sku_catalog_scopes"),
                 config=[x for x in current_state.config_v2 if x.enabled], metrics=metrics_by_key,
                 formulas={x.formula_id: x for x in current_state.formulas_v2},
@@ -1166,7 +1174,7 @@ def _build_period_snapshot(
 
     catalog_scopes = {"mode": "legacy", "mode_by_date": {}, "catalog_versions_by_date": {},
                       "working_nm_ids_by_date": {}, "unknown_assortment_nm_ids_by_date": {},
-                      "group_membership_by_date": {}, "groups_by_date": {}}
+                      "group_membership_by_date": {}, "groups_by_date": {}, "day_scopes": {}}
     for binding in materialized_bindings:
         proof = dict(snapshots_by_as_of_date[binding.storage_key].metadata or {}).get("sku_catalog_scopes") or {}
         day = binding.requested_date
@@ -1177,7 +1185,7 @@ def _build_period_snapshot(
             catalog_scopes["catalog_versions_by_date"][day] = proof["catalog_version"]
             # Covering data does not establish an assortment or group on another date.
             if binding.column_date == day:
-                for key in ("working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date"):
+                for key in ("working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date", "day_scopes"):
                     if day in proof.get(key, {}):
                         catalog_scopes[key][day] = proof[key][day]
 

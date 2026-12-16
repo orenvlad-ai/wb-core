@@ -389,7 +389,7 @@
             <input id="importNomenclatureFile" class="file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
           </div>
         </div>
-        <p class="warehouse-meta">Ассортимент и правило проверки меняются с выбранной даты. Показ строки независим от сбора и сумм.</p>
+        <p class="warehouse-meta">Ассортимент меняется с выбранной даты, группа — с сегодняшнего дня. Видимость строки не влияет на сбор и суммы.</p>
         <p id="nomenclatureModeHint" class="warehouse-meta" role="status" hidden></p>
         <div id="nomenclatureSources" class="toolbar" role="status" aria-label="Источники синхронизации"></div>
         <p id="nomenclatureMessage" class="message" role="status" aria-live="polite">Читаем справочник...</p>
@@ -400,12 +400,11 @@
                 <th data-column="nomenclature_name">Название</th><th data-column="nm_id">Артикул WB</th><th data-column="barcode">Штрихкод</th><th data-column="group">Группа</th><th data-column="purchase_price_yuan">Закупка, ¥</th>
                 <th data-column="visible_in_table">В таблице <button type="button" class="sku-help" aria-label="О показе в таблице" title="Управляет только видимостью строки. Сбор, суммы и проверка полноты независимы.">?</button></th>
                 <th data-column="working_assortment">Рабочий ассортимент <button type="button" class="sku-help" aria-label="О рабочем ассортименте" title="Состав действует с бизнес-даты. Заказы, возвраты и остатки сами его не меняют.">?</button></th>
-                <th data-column="completeness_rule">Когда данные обязательны <button type="button" class="sku-help" aria-label="О правиле полноты" title="Правило действует с выбранной даты. Неизвестный состав требует сверки. Влияние на закрытие дня включается отдельно.">?</button></th>
                 <th data-column="factory_box_size">Заводской короб</th><th data-column="sync_status">Синхронизация</th><th data-column="vendor_code">Артикул продавца</th>
               </tr>
             </thead>
             <tbody id="nomenclatureRows">
-              <tr><td colspan="17">Справочник пуст.</td></tr>
+              <tr><td colspan="10">Справочник пуст.</td></tr>
             </tbody>
           </table>
         </div>
@@ -981,7 +980,7 @@
       const NOMENCLATURE_COLUMNS_STORAGE_KEY = "wb-core:sheet-vitrina-v1:nomenclature-columns:v2";
 
       const nomenclatureColumns = [
-        ...[["nomenclature_name","Название"],["nm_id","Артикул WB"],["barcode","Штрихкод"],["group","Группа"],["purchase_price_yuan","Закупка, ¥"],["visible_in_table","В таблице"],["working_assortment","Рабочий ассортимент"],["completeness_rule","Когда данные обязательны"]].map(([key,label])=>({key,label,defaultVisible:true})),
+        ...[["nomenclature_name","Название"],["nm_id","Артикул WB"],["barcode","Штрихкод"],["group","Группа"],["purchase_price_yuan","Закупка, ¥"],["visible_in_table","В таблице"],["working_assortment","Рабочий ассортимент"]].map(([key,label])=>({key,label,defaultVisible:true})),
         ...[["factory_box_size","Заводской короб"],["sync_status","Синхронизация"],["vendor_code","Артикул продавца"]].map(([key,label])=>({key,label,defaultVisible:false}))
       ];
       let skuPage = 0;
@@ -1642,21 +1641,22 @@
       }
 
       function skuState(item) {
-        const value={in_assortment:null,completeness_rule:null};
-        (item.assortment_history || []).filter(e=>e.effective_date<=skuDate.value).sort((a,b)=>a.effective_date.localeCompare(b.effective_date)).forEach(entry=>{for(const key of Object.keys(value))if(Object.prototype.hasOwnProperty.call(entry,key))value[key]=entry[key];});
-        return value;
+        const events = (item.assortment_history || []).filter(e => e.effective_date <= skuDate.value && Object.hasOwn(e, "in_assortment"));
+        const pending = !events.length && item.pending_from && item.pending_from <= skuDate.value;
+        const move = (item.group_history || []).find(e => e.effective_date > skuDate.value);
+        return {in_assortment: events.at(-1)?.in_assortment ?? null, pending, group: move?.previous_group || item.product_type};
       }
       function renderRows() {
         const query=filterInput.value.trim().toLowerCase(),scope=visibilitySelect.value;
         const groupValue=skuGroupFilter.value;
         skuGroupFilter.innerHTML='<option value="">Все группы</option>'+skuGroups.map(g=>'<option value="'+escapeHtml(g.group_key)+'">'+escapeHtml(g.label)+(g.visible_on_site===false?' · скрыта':'')+'</option>').join('');
         skuGroupFilter.value=groupValue;
-        const visible=items.filter(item=>{const state=skuState(item);return (!query||itemText(item).includes(query))&&(!groupValue||item.product_type===groupValue)&&(scope!=="visible"||!item.is_hidden)&&(scope!=="hidden"||item.is_hidden)&&(scope!=="pending"||!item.product_type||item.product_type==="other")&&(scope!=="in"||state.in_assortment===true)&&(scope!=="out"||state.in_assortment===false);});
+        const visible=items.filter(item=>{const state=skuState(item);return (!query||itemText(item).includes(query))&&(!groupValue||state.group===groupValue)&&(scope!=="visible"||!item.is_hidden)&&(scope!=="hidden"||item.is_hidden)&&(scope!=="pending"||!state.group||state.group==="other")&&(scope!=="in"||state.in_assortment===true)&&(scope!=="out"||state.in_assortment===false);});
         const order=new Map(skuGroups.map((g,i)=>[g.group_key,i]));
         visible.sort((a,b)=>(order.get(a.product_type)??999999)-(order.get(b.product_type)??999999)||String(a.nomenclature_name||'').localeCompare(String(b.nomenclature_name||''),'ru')||String(a.item_id).localeCompare(String(b.item_id)));
         skuPage=Math.max(0,Math.min(skuPage,Math.ceil(visible.length/skuPageSize)-1));
         const start=skuPage*skuPageSize;
-        rowsBody.innerHTML=visible.slice(start,start+skuPageSize).map(renderRow).join('')||'<tr><td colspan="11">Нет подходящих SKU</td></tr>';
+        rowsBody.innerHTML=visible.slice(start,start+skuPageSize).map(renderRow).join('')||'<tr><td colspan="10">Нет подходящих SKU</td></tr>';
         document.getElementById("skuPageCount").textContent=visible.length?`${start+1}–${Math.min(start+skuPageSize,visible.length)} из ${visible.length} SKU`:"0 SKU";
         document.getElementById("skuPrevPage").disabled=skuPage===0;
         document.getElementById("skuNextPage").disabled=start+skuPageSize>=visible.length;
@@ -1667,8 +1667,8 @@
       }
       function renderRow(item) {
         const state=skuState(item),id=escapeHtml(item.item_id),name=escapeHtml(item.nomenclature_name||item.vendor_code||'SKU '+(item.nm_id||''));
-        const rules=[['','Требуется сверка'],['stock_or_order','Остаток или заказ'],['always','Каждый день'],['never','Не требовать']];
-        return '<tr data-item-id="'+id+'"><td data-column="nomenclature_name"><button class="sku-name" type="button" data-card-item="'+id+'" title="'+name+'">'+name+'</button></td><td data-column="nm_id">'+escapeHtml(item.nm_id??'—')+'</td><td data-column="barcode">'+escapeHtml(item.barcode||'—')+'</td><td data-column="group"><select data-inline-field="product_type" aria-label="Группа · '+name+'">'+productTypeOptions(item.product_type||'')+'</select></td><td data-column="purchase_price_yuan">'+escapeHtml(item.purchase_price_yuan??'—')+'</td><td data-column="visible_in_table" class="checkbox-cell"><label class="sku-tick"><input type="checkbox" data-inline-field="visible_in_table" aria-label="В таблице · '+name+'"'+(item.visible_in_table!==false?' checked':'')+'></label></td><td data-column="working_assortment"><select data-inline-field="in_assortment" aria-label="Рабочий ассортимент · '+name+'">'+[['','Требуется сверка'],['true','В ассортименте'],['false','Вне ассортимента']].map(([v,l])=>'<option value="'+v+'"'+(String(state.in_assortment??'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="completeness_rule"><select data-inline-field="completeness_rule" aria-label="Когда данные обязательны · '+name+'">'+rules.map(([v,l])=>'<option value="'+v+'"'+((state.completeness_rule||'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="factory_box_size">'+escapeHtml(item.factory_box_size??'—')+'</td><td data-column="sync_status">'+escapeHtml(item.wb_synced_at||'—')+'</td><td data-column="vendor_code">'+escapeHtml(item.vendor_code||'—')+'</td></tr>';
+        const groupNote = state.group && state.group !== item.product_type ? '<small>На дату — '+escapeHtml(skuGroupLabel(state.group))+'</small>' : '';
+        return '<tr data-item-id="'+id+'"><td data-column="nomenclature_name"><button class="sku-name" type="button" data-card-item="'+id+'" title="'+name+'">'+name+'</button></td><td data-column="nm_id">'+escapeHtml(item.nm_id??'—')+'</td><td data-column="barcode">'+escapeHtml(item.barcode||'—')+'</td><td data-column="group"><select data-inline-field="product_type" aria-label="Группа · '+name+'">'+productTypeOptions(item.product_type||'')+'</select>'+groupNote+'</td><td data-column="purchase_price_yuan">'+escapeHtml(item.purchase_price_yuan??'—')+'</td><td data-column="visible_in_table" class="checkbox-cell"><label class="sku-tick"><input type="checkbox" data-inline-field="visible_in_table" aria-label="В таблице · '+name+'"'+(item.visible_in_table!==false?' checked':'')+'></label></td><td data-column="working_assortment"><select data-inline-field="in_assortment" aria-label="Рабочий ассортимент · '+name+'">'+[['',state.pending?'Решения пока нет':'Требуется сверка'],['true','В ассортименте'],['false','Вне ассортимента']].map(([v,l])=>'<option value="'+v+'"'+(String(state.in_assortment??'')===v?' selected':'')+'>'+l+'</option>').join('')+'</select></td><td data-column="factory_box_size">'+escapeHtml(item.factory_box_size??'—')+'</td><td data-column="sync_status">'+escapeHtml(item.wb_synced_at||'—')+'</td><td data-column="vendor_code">'+escapeHtml(item.vendor_code||'—')+'</td></tr>';
       }
       function setInlineSkuBusy(busy) {
         inlineSkuSaving = busy;
@@ -1682,8 +1682,8 @@
       async function saveInlineSku(input) {
         const row=input.closest('tr'),key=input.dataset.inlineField;
         let payload={[key]:input.type==='checkbox'?input.checked:input.value};
-        if(['in_assortment','completeness_rule'].includes(key)){
-          const value=key==='in_assortment'?(input.value===''?null:input.value==='true'):(input.value||null);
+        if(key==='in_assortment'){
+          const value=input.value===''?null:input.value==='true';
           payload={assortment_change:{effective_date:skuDate.value,[key]:value}};
           if(!skuDate.reportValidity())return;
         }

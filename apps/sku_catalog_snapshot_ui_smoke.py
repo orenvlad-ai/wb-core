@@ -155,18 +155,18 @@ def run(snapshot_path,evidence):
                 page.screenshot(path=str(evidence/'02-groups-counts.png'),full_page=True)
                 page.locator('#skuChildItems').click();filtered_target();set_date('2026-12-01')
                 expect(page.locator('#nomenclatureRows [data-inline-field="in_assortment"]')).to_have_value('')
-                change('in_assortment','true',verify_pending=True);change('completeness_rule','stock_or_order')
-                set_date('2026-12-02');change('completeness_rule','always')
-                set_date('2026-12-03');change('in_assortment','false');change('completeness_rule','never')
-                set_date('2026-12-04');change('in_assortment','');change('completeness_rule','')
+                expect(page.locator('#nomenclaturePanel [data-inline-field="completeness_rule"]')).to_have_count(0)
+                expect(page.locator('#nomenclatureColumnOptions')).not_to_contain_text("Когда данные обязательны")
+                change('in_assortment','true',verify_pending=True)
+                set_date('2026-12-03');change('in_assortment','false')
+                set_date('2026-12-04');change('in_assortment','')
                 set_date('2026-12-06');change('in_assortment','true')
-                expected=[{'effective_date':'2026-12-01','in_assortment':True,'completeness_rule':'stock_or_order'},{'effective_date':'2026-12-02','completeness_rule':'always'},{'effective_date':'2026-12-03','in_assortment':False,'completeness_rule':'never'},{'effective_date':'2026-12-04','in_assortment':None,'completeness_rule':None},{'effective_date':'2026-12-06','in_assortment':True}]
+                expected=[{'effective_date':'2026-12-01','in_assortment':True},{'effective_date':'2026-12-03','in_assortment':False},{'effective_date':'2026-12-04','in_assortment':None},{'effective_date':'2026-12-06','in_assortment':True}]
                 assert item()['assortment_history']==expected,item()['assortment_history']
-                for day,membership,rule in [('2026-11-30','',''),('2026-12-01','true','stock_or_order'),('2026-12-02','true','always'),('2026-12-03','false','never'),('2026-12-04','',''),('2026-12-05','',''),('2026-12-06','true','')]:
+                for day,membership in [('2026-11-30',''),('2026-12-01','true'),('2026-12-02','true'),('2026-12-03','false'),('2026-12-04',''),('2026-12-05',''),('2026-12-06','true')]:
                     set_date(day)
                     expect(page.locator('#nomenclatureRows [data-inline-field="in_assortment"]')).to_have_value(membership)
-                    expect(page.locator('#nomenclatureRows [data-inline-field="completeness_rule"]')).to_have_value(rule)
-                report['checks']['dated_native_readback']={'item_id':item_id,'nm_id':target['nm_id'],'history':expected,'all_three_rules':True,'past_unknown':True,'future_not_applied_early':True}
+                report['checks']['dated_native_readback']={'item_id':item_id,'nm_id':target['nm_id'],'history':expected,'individual_rule_removed':True,'past_unknown':True,'future_not_applied_early':True}
                 for day,scope,count in [('2026-12-01','in',1),('2026-12-01','out',0),('2026-12-03','out',1),('2026-12-03','in',0),('2026-12-04','in',0),('2026-12-04','out',0)]:
                     page.locator('#nomenclatureVisibility').select_option('all');set_date(day);page.locator('#nomenclatureVisibility').select_option(scope)
                     expect(page.locator('#nomenclatureRows [data-card-item]')).to_have_count(count)

@@ -111,6 +111,7 @@ def capture_mature_buyout_percent_snapshots(
     sales_funnel_history_block: SalesFunnelHistoryBlock,
     enabled_nm_ids: Iterable[int],
     required_confirmation_nm_ids: Iterable[int] | None = None,
+    ordered_nm_ids_by_date: Mapping[str, Iterable[int]] | None = None,
     now: datetime,
     captured_at_factory: Callable[[], str] | None = None,
 ) -> MatureBuyoutCaptureResult:
@@ -162,6 +163,12 @@ def capture_mature_buyout_percent_snapshots(
     inspected_dates = tuple(
         _iter_iso_dates(earliest_fetchable.isoformat(), trusted_cutoff.isoformat())
     )
+    # The delayed response cannot supply its own expected roster. Keep the
+    # legacy guard and extend each date only by its own proven order IDs.
+    by_date = {day: set(confirmation_nm_ids) | set((ordered_nm_ids_by_date or {}).get(day, ()))
+               for day in inspected_dates}
+    requested_nm_ids = sorted(set(requested_nm_ids).union(*by_date.values()))
+    confirmation_nm_ids = sorted(set().union(*by_date.values()))
     proof_dates: list[str] = []
     requested_dates: list[str] = []
     for snapshot_date in inspected_dates:
@@ -173,7 +180,7 @@ def capture_mature_buyout_percent_snapshots(
             payload=payload,
             captured_at=captured_at,
             snapshot_date=snapshot_date,
-            enabled_nm_ids=confirmation_nm_ids,
+            enabled_nm_ids=by_date[snapshot_date],
         ):
             proof_dates.append(snapshot_date)
         else:
@@ -215,7 +222,7 @@ def capture_mature_buyout_percent_snapshots(
         if exact_payload is None or not buyout_snapshot_has_enabled_sku_coverage(
             exact_payload,
             snapshot_date=snapshot_date,
-            enabled_nm_ids=set(confirmation_nm_ids),
+            enabled_nm_ids=by_date[snapshot_date],
         ):
             failed_dates.append(snapshot_date)
             continue
