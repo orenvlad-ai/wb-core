@@ -1070,13 +1070,15 @@ class RegistryUploadHttpEntrypoint:
         day_publication_inputs: Callable | None = None,
         day_publication_recovery=None,
     ) -> None:
-        self.day_publication_inputs = day_publication_inputs
-        self.day_publication_recovery = day_publication_recovery
         self.runtime = runtime or RegistryUploadDbBackedRuntime(runtime_dir=runtime_dir)
         self.cleaner_web = cleaner_web if cleaner_web is not None else CleanerWeb.from_env(self.runtime.runtime_dir)
         self.activated_at_factory = activated_at_factory or _default_activated_at_factory
         self.refreshed_at_factory = refreshed_at_factory or _default_activated_at_factory
         self.now_factory = now_factory or _default_now_factory
+        from packages.application.day_publication_inputs import DayPublicationInputs
+        self.day_publication_inputs = (DayPublicationInputs(self.runtime, self.now_factory)
+            if day_publication_inputs is None else day_publication_inputs)
+        self.day_publication_recovery = day_publication_recovery
         registry_seller_id = str(
             os.environ.get("SELLER_PORTAL_CANONICAL_SUPPLIER_ID") or ""
         ).strip()

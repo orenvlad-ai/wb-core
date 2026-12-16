@@ -287,7 +287,9 @@ def _ready_dependency(epoch, contract):
         }
         added = [
             "packages/application/day_capital_sources.py",
+            "packages/application/day_material_coverage.py",
             "packages/application/day_publication.py",
+            "packages/application/day_publication_inputs.py",
             "packages/application/day_publication_protection.py",
             "packages/application/day_publication_readback.py",
             "packages/application/day_source_reader.py",
