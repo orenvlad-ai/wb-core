@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:716530fb882b78f470404a733e6fad0a1ed7ae70c2ac737abb8ff10573246e75",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:2d08e942ecd4982f50ed94f6cb15c51d615e6b2f75b7c546172167e287cecea7",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "9ee13a1f666471a4a6a95355cf726ef5061c42806c68c14b0518226f928e1824",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "cbc237eb0be6b7a3789dac6951a0ab657120c700fd25228ab192eaa6a7c65589",
@@ -50,7 +50,7 @@
     "packages/application/ads_spend_presentation.py": "e4fdbb8b9d32d73bc6726d19fd7e3c01819b22ab007fdf826815aed305d3e60e",
     "packages/application/ads_spend_verification.py": "611949532c756637d5e35a6a22623c071821461713007c73868e9b37f4aff35a",
     "packages/application/ads_snapshot_payload.py": "d1d570b4f4d9dfa768f65616438fb56071891081cabb494026f7edb0d60ebbb3",
-    "packages/application/web_vitrina_history_live_adapter.py": "4c65ce683ee559d7ae8e845e183bebbb5070455498e44307143b7a8fc15a01f8",
+    "packages/application/web_vitrina_history_live_adapter.py": "0ccb22b31cf9514365302034961b70bbd7d1655bd07ad8f4ea324b637712190a",
     "packages/application/web_vitrina_dated_source_quality.py": "efd9d2d3a295b30429bba28910f11aa800aa1b39e4ceb54cf033ba61f0bee2ee",
     "packages/application/web_vitrina_history_frozen_adapter.py": "1c9536a1b0ec0466efc6cfb2204c0a2872c719dd90fa1c7ad2be17d3e1f025db",
     "packages/application/web_vitrina_source_history_repair.py": "b2b7770c9f4ab1395d11c816a12dab6c98a369eb5c23db964c1039df38811307",
@@ -92,8 +92,9 @@
     "packages/application/day_source_reader.py": "98e8cc6f8060d8bcc24fa28ebee3a0031b74fa984ceb89f227ce774921c33f37",
     "packages/application/day_sources.py": "0aec751581c8975093d68b0f35e1de4b91cb678248e743a3432059707d51274c",
     "packages/application/day_stock_sources.py": "dc8066900f7e0fd2e054b2df931433c51221b8293bd02cc0081121d7a96bbd6e",
-    "packages/application/metric_completeness.py": "9d78002b5bcaafa2e0aaf04f1a5ac6181a2b68fb09c2f6c7785faaafb1e98dca",
-    "packages/application/metric_day_evidence.py": "fc26d2ae73c5ea8797a733e55df172e19cba2de9132bb6c10a0a5184e5b5cf86",
+    "packages/application/metric_completeness.py": "87b1177ff4c480b368e057bf0c8d005e5c9fbfe82b26ffd655cb38b6bb638165",
+    "packages/application/metric_day_calculations.py": "a3c73d8807d7399dcc69f738f7df5459f0ecba9a7efa25e4a541d9808d4d51cc",
+    "packages/application/metric_day_evidence.py": "b2a979859bab393355cdc1959bfd165db604a681e8cbbb608d7296a184550651",
     "packages/application/metric_directory.py": "de5767315e2f8f8f828ca73e94ef26bf0fd7258cef7248146d8d0dc256c4b4fe",
     "packages/application/metric_directory_catalog.py": "e43c38b191908a137e989be047ca44f2227ce3bc27090ec952a13ab442e2b6c6",
     "packages/domain/finance_daily_report.py": "2a06ff2dd5ba05f9eb2bd3259a8ecf885ceef8852dc068d7f9979836b15cb321"
@@ -172,7 +173,7 @@
   },
   "day_closure_transition": {
     "from": "wbc0069k16-reviewed-native-v1:cfe94bf82bfd4550d2b186d52a0dc09c8e7662783392526ed660ba6a9f207803",
-    "to": "wbc0069k16-reviewed-native-v1:716530fb882b78f470404a733e6fad0a1ed7ae70c2ac737abb8ff10573246e75",
+    "to": "wbc0069k16-reviewed-native-v1:2d08e942ecd4982f50ed94f6cb15c51d615e6b2f75b7c546172167e287cecea7",
     "previous_hashes": {
       "packages/application/web_vitrina_history_compiler.py": "66f1868b2078f4e488a8aa05f9c95a6b0909a2a05c9f3c8cc61607d805439aed",
       "packages/application/sheet_vitrina_v1_web_vitrina.py": "af70420bf9badea2af51918c631f7abc93d9769c360ca818e64b20d9a7c5113f",
@@ -206,6 +207,7 @@
       "packages/application/day_sources.py",
       "packages/application/day_stock_sources.py",
       "packages/application/metric_completeness.py",
+      "packages/application/metric_day_calculations.py",
       "packages/application/metric_day_evidence.py",
       "packages/application/metric_directory.py",
       "packages/application/metric_directory_catalog.py",

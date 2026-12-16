@@ -7,6 +7,7 @@ import math
 from zoneinfo import ZoneInfo
 
 from packages.application import metric_directory
+from packages.application.day_sources import _hash, _intact, bid_current
 from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE as FBS
 from packages.application.personal_ui_store import digest
 from packages.application.sheet_vitrina_v1_inventory_planning import (
@@ -18,10 +19,12 @@ SELLER = "seller_funnel_snapshot"
 SEARCH = "web_source_snapshot"
 STOCK = "stocks"
 ADS = "ads_compact"
+BIDS = "ads_bids"
 BUYER = "wb_buyer_authenticated"
 PRICE = "prices_snapshot"
 FINANCE = "fin_report_daily"
 STORAGE = "fin_storage_fee_total"
+CAPITAL = "own_product_capital"
 TBILISI = ZoneInfo("Asia/Tbilisi")
 
 
@@ -98,7 +101,7 @@ def _stock_observation(fact, detail, nm, at):
     return True
 
 
-def _qualified_fact(r, nm, key, detail):
+def _qualified_fact(r, nm, key, detail, *, sealed=False):
     """Bind an explicit qualifier to this exact observation, never upgrade it."""
     if not isinstance(detail, dict):
         return None
@@ -123,6 +126,16 @@ def _qualified_fact(r, nm, key, detail):
         return None
     if "source_value" in detail and detail["source_value"] != detail.get("value"):
         return None
+    if sealed and detail.get("origin") in ("zero", "complete_report_no_matching_operation"):
+        if (not number(detail.get("value")) or detail["value"] != 0
+                or not number(detail.get("source_value")) or not instant(detail.get("observed_at"))):
+            return None
+        if detail["origin"] == "complete_report_no_matching_operation" and not (
+                r["source_key"] == FINANCE and type(detail.get("operations")) is int
+                and detail["operations"] == 0 and int(nm) in (ids(r.get("no_activity_nm_ids")) or ())
+                and nm not in _mapping(r.get("activity_row_counts"))):
+            return None
+        return dict(detail, origin="verified_zero", source_origin=detail["origin"])
     if detail.get("origin") in ("value", "explicit_wb_row"):
         if not number(detail.get("value")) or (detail["origin"] == "value" and not number(detail.get("source_value"))):
             return None
@@ -141,7 +154,22 @@ def _source_receipt(raw):
     valid = (requested is not None and received is not None and missing is not None
              and received <= requested and missing <= requested
              and (source == FBS or not received & missing))
+    # Check the original envelope before translating origins or adding fields.
+    # The measurement hash and the final qualified version have different roles.
+    sealed = source in (FINANCE, PRICE, BUYER, ADS, FBS, STOCK, BIDS) and (
+        _hash(r.get("observation_version")) or _hash(r.get("version")) and "observation_version" in r)
+    scalars = (source in (ORDERS, SEARCH, SELLER) and _hash(r.get("version"))
+               and "facts" not in r and "calculations" not in r)
+    if sealed and (not _hash(r.get("observation_version")) or not _intact(r, source, r.get("column_date"))):
+        return dict(r, complete=False, facts={}, reason="version_conflict")
     facts = {}
+    if source == CAPITAL and "expected_sku" in r:
+        from packages.application.metric_day_calculations import capital_facts
+        try:
+            facts = capital_facts(r)
+        except (ArithmeticError, ValueError, TypeError, KeyError, AttributeError):
+            facts = {}
+        valid = valid and bool(facts) and not ({"facts", "sku_values", "calculations"} & r.keys())
     values = r.get("sku_values", {})
     if not isinstance(values, dict) or (r.get("source_key") == ORDERS and
                                         not {"orderCount", "orderSum"} <= values.keys()):
@@ -163,7 +191,7 @@ def _source_receipt(raw):
                 # This is a verdict about an omitted campaign, not a returned metric.
                 fact = dict(detail) if isinstance(detail, dict) else None
             else:
-                fact = _qualified_fact(r, nm, key, detail)
+                fact = _qualified_fact(r, nm, key, detail, sealed=sealed)
             if fact is None:
                 if source in (PRICE, BUYER):
                     # A bad pair must not invalidate a separately confirmed wallet price.
@@ -186,10 +214,39 @@ def _source_receipt(raw):
                         facts[nm][key] = dict(origin="unconfirmed", reason="price_evidence_conflict")
                     else:
                         valid = False
-            elif number(value) and source not in (PRICE, BUYER, FINANCE, FBS):
+            elif number(value) and source not in (PRICE, BUYER, FINANCE, FBS) and not sealed:
                 facts.setdefault(nm, {})[key] = dict(value=value, origin="observed")
             elif value is not None and not number(value):
                 valid = False
+    if valid and sealed and source == BIDS:
+        active = ids(r.get("active_search_nm_ids"))
+        pairs = r.get("search_pairs")
+        stale = ids(r.get("stale_nm_ids"))
+        changes = _mapping(r.get("changed_at"))
+        valid = (isinstance(pairs, list) and all(isinstance(p, list) and len(p) == 2 and
+                 all(type(n) is int and n > 0 for n in p) for p in pairs)
+                 and len({tuple(p) for p in pairs}) == len(pairs)
+                 and {p[1] for p in pairs} == active and active <= received
+                 and stale is not None and stale <= requested)
+        if valid:
+            for n in requested:
+                current = n not in stale and bid_current(r, changes.get(str(n)))
+                value = _mapping(values.get("ads_bid_search")).get(str(n))
+                if (n in active and (not number(value) or value <= 0)
+                        or n not in active and value not in (None, 0)):
+                    valid = False
+                    break
+                facts[str(n)] = {"ads_bid_search": dict(value=value if n in active else None,
+                    observed_at=r["source_observed_at"], campaign=n in active, latest_complete=True,
+                    unchanged_since=current, origin="observed" if n in active else "no_campaign")}
+    if scalars and source == SELLER:
+        for nm, row in facts.items():
+            pair = _mapping(_mapping(r.get("pairs")).get(nm))
+            opens = row.get("open_card_count")
+            if opens and pair.get("comparable") is True and (
+                    pair.get("bot_opens") == opens["value"] == pair.get("api_opens")
+                    and pair.get("views") == row.get("view_count", {}).get("value")):
+                opens["comparable"] = True
     if source in (STOCK, FBS):
         split = source == FBS or "fbs_version" in r
         observed_at = None if split else r.get("source_observed_at")
@@ -230,7 +287,7 @@ def _source_receipt(raw):
         for fact in facts.get(str(n), {}).values():
             if fact.get("value") == 0:
                 fact["origin"] = "unconfirmed"
-    return dict(r, source_fetched_at=r.get("source_observed_at"),
+    return dict(r, sealed_observation=sealed, scalar_observation=scalars, source_fetched_at=r.get("source_observed_at"),
                 expected_nm_ids=r.get("requested_nm_ids"), covered_nm_ids=r.get("received_nm_ids"),
                 complete=valid and r.get("response_complete") is True and not r.get("preview")
                 and r.get("valid_response", True) is True and not r.get("unpaired_order_ids"), facts=facts)
@@ -282,6 +339,10 @@ def _inputs(scopes, day, statuses, metadata):
                 else:
                     raw[key] = receipt
         sources = {key: _source_receipt(r) for key, r in raw.items()}
+        capital = sources.get(CAPITAL, {})
+        if ("expected_sku" in capital and
+                capital.get("binding") != _mapping(metadata.get("fbs_accounting_bindings")).get(day)):
+            capital.update(complete=False, reason="version_conflict")
     else:
         sources = previous
     for key, status in failed.items():
@@ -592,6 +653,7 @@ def _campaign_exclusions(r, context):
 class Evidence:
     def __init__(self, context):
         self.day = context["day"]
+        self.scope_version = context.get("scope_version")
         self.sources = context["sources"]
         self.catalog = ids(context["fact_nm_ids"]) or set()
         self.members = context["members"]
@@ -609,8 +671,11 @@ class Evidence:
         self.header = {s: _receipt_issue(s, r, self.day, self.catalog) for s, r in self.sources.items()}
         self.covered = {s: ids(r.get("covered_nm_ids")) or set() for s, r in self.sources.items()}
         for key, receipt in self.sources.items():
-            if not self.header[key] and any(field in receipt and receipt[field] != context.get(field)
-                                            for field in ("catalog_version", "scope_version")):
+            # A full campaign response has no assortment exemption to bind.
+            unscoped = (key == ADS and receipt.get("sealed_observation") and not receipt.get("omitted_campaign_ids")
+                        and not receipt.get("missing_nm_ids") and receipt.get("scope_version") is None)
+            fields = ("catalog_version",) if unscoped else ("catalog_version", "scope_version")
+            if not self.header[key] and any(field in receipt and receipt[field] != context.get(field) for field in fields):
                 self.header[key] = "version_conflict"
         self.fbs_source = FBS if FBS in self.sources or "fbs_version" in self.sources.get(STOCK, {}) else STOCK
         if self.fbs_source == FBS and not self.issue(FBS):
@@ -692,17 +757,28 @@ class Evidence:
             return None
         return weights
 
+    def value_source(self, spec):
+        # Stock is still required. A bound book, when present, owns the pooled
+        # WB + FF cost. The physical stock snapshot alone never supplies cost.
+        if spec["scope"] == "economic" or (spec["key"] in ("our_wb_unit_cost_rub", "total_our_wb_unit_cost_rub")
+                                           and "expected_sku" in self.sources.get(CAPITAL, {})):
+            return CAPITAL
+        return spec["sources"][0]
+
     def calculation(self, spec, row_id, members):
         """A source-owned result on the exact input versions and candidate set."""
-        source = spec["sources"][0]
-        if spec["scope"] == "economic":
-            source = "own_product_capital"
+        from packages.application.metric_day_calculations import dated_calculation
+        source = self.value_source(spec)
         if row_id.startswith("SKU:"):
             result = self.fact(source, members[0], spec["key"])
         else:
             totals = self.sources.get(source, {}).get("calculations", {})
             result = totals.get(row_id, {}) if isinstance(totals, dict) else {}
         versions = {s: self.sources.get(s, {}).get("version") for s in spec["sources"]}
+        receipt = self.sources.get(source, {})
+        if (receipt.get("sealed_observation") or receipt.get("scalar_observation")
+                or source == CAPITAL and "expected_sku" in receipt):
+            return dated_calculation(self, source, spec, row_id, members, result)
         if (not isinstance(result, dict) or result.get("complete") is not True
                 or result.get("column_date") != self.day or result.get("source_versions") != versions
                 or result.get("origin") not in ("calculated", "observed")
@@ -722,6 +798,9 @@ class Evidence:
         if not error and nm is not None and nm not in self.covered[source]:
             if source == ADS and nm in self.ad_exclusions:
                 return ""  # No campaign operand is due. This does not assert a measured spend.
+            if source == BIDS and self.sources[source].get("sealed_observation") and (
+                    self.fact(source, nm, "ads_bid_search").get("campaign") is False):
+                return ""
             return "not_covered"
         return error
 

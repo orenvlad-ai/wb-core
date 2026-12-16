@@ -331,9 +331,7 @@ class _Day:
             return gap
         if not number(value):
             return _failed(key, "not_published", nm)
-        source = spec["sources"][0]
-        if scope == "economic":
-            source = "own_product_capital"
+        source = proof.value_source(spec)
         if spec["inputs"] and key != "ctr_current":
             fact = proof.calculation(spec, f"SKU:{nm}|{key}", [nm])
             if not fact:
@@ -375,7 +373,7 @@ class _Day:
 
     def _gap(self, key, nm, spec, value):
         proof = self.proof
-        source = spec["sources"][0]
+        source = proof.value_source(spec)
         fact = proof.fact(source, nm, key)
         if key in ("orderCount", "orderSum"):
             count = proof.fact(ORDERS, nm, "orderCount")
@@ -424,7 +422,7 @@ class _Day:
                 return Check(False, note="Нет активности и списаний по кампании вне ассортимента.")
             return _failed(ADS, "campaign_unknown", nm)
         if key == "ads_bid_search":
-            if fact.get("campaign") is False and not number(value):
+            if fact.get("campaign") is False and fact.get("unchanged_since") is not False and not number(value):
                 return Check(False, note="Нет активной поисковой кампании.")
             stamp = instant(fact.get("observed_at"))
             if (fact.get("campaign") is not True or not _same_day(stamp, self.day)
