@@ -257,20 +257,54 @@ def _ready_dependency(epoch, contract):
     # A fresh READY carries the new FF basis. Do not invalidate frozen READY
     # objects solely because the compiler now protects their old capital.
     ff = contract.get("fulfillment_transition", {})
-    # The dated roster is carried by new Ready plans only. Older receipts
-    # have no day_scopes, so their original group and scope readers still apply.
-    scope = contract.get("day_scope_transition", {})
-    if revision == scope.get("to"):
-        prior = scope.get("previous_hashes", {})
-        if (set(prior) != {"packages/application/" + name + ".py" for name in (
-                "sku_catalog", "cycle_catalog_scopes", "stock_catalog_scope", "vitrina_catalog",
-                "sheet_vitrina_v1_live_plan", "sheet_vitrina_v1_web_vitrina", "web_vitrina_group_blocks",
-                "sheet_vitrina_v1_buyout_percent", "official_wb_physical_read", "wb_fbs_warehouse_registry", "web_vitrina_history_live_adapter")}
-                or not hashes.keys() >= prior.keys()):
+    # One reviewed transition from the installed fulfillment epoch. Only
+    # immutable Ready objects keep the earlier dependency. Reconstruct the
+    # full predecessor hash map, including removed entries for new readers.
+    bundle = contract.get("day_closure_transition", {})
+    if revision == bundle.get("to"):
+        prior = bundle.get("previous_hashes", {})
+        expected = {
+            "packages/application/card_rating.py",
+            "packages/application/cycle_catalog_scopes.py",
+            "packages/application/official_wb_physical_read.py",
+            "packages/application/rating_star_history.py",
+            "packages/application/sheet_vitrina_v1_buyout_percent.py",
+            "packages/application/sheet_vitrina_v1_card_rating.py",
+            "packages/application/sheet_vitrina_v1_live_plan.py",
+            "packages/application/sheet_vitrina_v1_web_vitrina.py",
+            "packages/application/sku_catalog.py",
+            "packages/application/stock_catalog_scope.py",
+            "packages/application/vitrina_catalog.py",
+            "packages/application/vitrina_economics.py",
+            "packages/application/vitrina_fbo_intake_cost.py",
+            "packages/application/wb_buyer_authenticated_observations.py",
+            "packages/application/wb_fbs_warehouse_registry.py",
+            "packages/application/web_vitrina_group_blocks.py",
+            "packages/application/web_vitrina_history_compiler.py",
+            "packages/application/web_vitrina_history_live_adapter.py",
+            "packages/application/web_vitrina_management_history.py",
+            "packages/application/web_vitrina_weighted_position.py",
+        }
+        added = [
+            "packages/application/day_capital_sources.py",
+            "packages/application/day_publication.py",
+            "packages/application/day_publication_protection.py",
+            "packages/application/day_publication_readback.py",
+            "packages/application/day_source_reader.py",
+            "packages/application/day_sources.py",
+            "packages/application/day_stock_sources.py",
+            "packages/application/metric_completeness.py",
+            "packages/application/metric_day_evidence.py",
+            "packages/application/metric_directory.py",
+            "packages/application/metric_directory_catalog.py",
+            "packages/domain/finance_daily_report.py",
+        ]
+        if (not isinstance(prior, dict) or set(prior) != expected
+                or bundle.get("added") != added or not hashes.keys() >= expected.union(added)):
             return epoch
-        hashes = {**hashes, **prior}
+        hashes = {k: v for k, v in {**hashes, **prior}.items() if k not in added}
         revision = prefix + digest(hashes)
-        if revision != scope.get("from") or revision != ff.get("to"):
+        if revision != bundle.get("from") or revision != ff.get("to"):
             return epoch
     if revision == ff.get("to"):
         prior = ff.get("previous_hashes", {})

@@ -50,3 +50,10 @@ SalesFunnelHistoryResult = Union[SalesFunnelHistorySuccess, SalesFunnelHistoryEm
 @dataclass(frozen=True)
 class SalesFunnelHistoryEnvelope:
     result: SalesFunnelHistoryResult
+
+
+@dataclass(frozen=True)
+class ObservedSalesFunnelHistorySuccess(SalesFunnelHistorySuccess):
+    """Transport evidence travels with the accepted snapshot, including rollover."""
+
+    diagnostics: dict

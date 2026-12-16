@@ -146,7 +146,7 @@ class HttpBackedAdsCompactSource:
                 raise SourceAttemptError(str(exc), diagnostics or new_attempt("ads_compact", snapshot_date)) from exc
         wanted = set(nm_ids)
         partial = self._partial_enabled(snapshot_date)
-        fetched_at = f"{snapshot_date} 21:30:00"
+        fetched_at = observed_now()
         agg: dict[tuple[str, int], dict[str, Any]] = {}
         batches = [
             advert_ids[i : i + self._max_ids_per_request]
@@ -304,6 +304,12 @@ class HttpBackedAdsCompactSource:
                 time.sleep(self._batch_sleep_seconds)
 
         if partial:
+            if self._dated_roster is not None:
+                try:
+                    diagnostics["dated_roster"] = validate_dated_roster(
+                        self._dated_roster, campaign_ids=advert_ids, snapshot_date=snapshot_date)
+                except AdsReportError as exc:
+                    raise SourceAttemptError(str(exc), diagnostics) from exc
             if not agg:
                 raise SourceAttemptError("ads_partial_no_observed_rows", diagnostics)
             diagnostics.update(

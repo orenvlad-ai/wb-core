@@ -70,12 +70,12 @@ def check_pairs():
         return position_for_day(DAY, range(len(pairs)),
             lambda n, key: (pairs[n][int(key == "position_avg")], {}))
     value, info = calculate([(2, 0), (1, 9), (0, None), (10, None), (None, 50), (None, None)])
-    assert value == 3 and info["missing_sku_count"] == 3 and info["quality_state"] == "partial"
+    assert value == 9 and info["missing_sku_count"] == 4 and info["quality_state"] == "partial"
     assert calculate([(0, None), (0, 20)])[0] == ""
     assert calculate([(0, None), (0, 20)])[1]["quality_state"] == "undefined"
     assert calculate([(float("nan"), 3), (True, 5), (-1, 4), (1.5, 3), (1, -1)])[0] == ""
     assert position_for_day(DAY, [1], lambda n,k: (8, {"state": "unavailable"}))[0] == ""
-    assert calculate([(1, 0)])[0] == 0
+    assert calculate([(1, 0)])[0] == "" and calculate([(1, 0)])[1]["missing_sku_count"] == 1
 
 
 def check_native():

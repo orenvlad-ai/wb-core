@@ -1802,6 +1802,16 @@
       ],
       "pip": ["openpyxl==3.1.5"]
     },
+    "day_metric_sources": {
+      "patterns": [
+        "apps/day_sources_smoke.py", "packages/application/day_*sources.py",
+        "packages/application/sheet_vitrina_v1_live_plan.py",
+        "packages/application/sheet_vitrina_v1_buyout_percent.py",
+        "packages/application/vitrina_economics.py",
+        "packages/domain/finance_daily_report.py"
+      ],
+      "commands": [["python3", "apps/day_sources_smoke.py"]]
+    },
     "web_vitrina_history_activation": {
       "patterns": [
         "packages/application/metric_completeness.py",
@@ -1811,6 +1821,10 @@
         "apps/metric_day_completeness_smoke.py",
         "apps/metric_day_inputs_smoke.py",
         "apps/metric_day_transfer_smoke.py",
+        "packages/application/day_sources.py",
+        "packages/application/day_stock_sources.py",
+        "packages/application/day_capital_sources.py",
+        "packages/domain/finance_daily_report.py",
         "packages/application/vitrina_daily_sales_receipt.py",
         "packages/application/vitrina_daily_sales.py",
         "packages/application/vitrina_daily_sales_history.py",

@@ -357,6 +357,9 @@ class SheetVitrinaV1WebVitrinaBlock:
             output_row_ids = output_row_ids.union(
                 (f"SKU:{item.nm_id}|{key}" for item in current_state.config_v2 for pair in OTHER for key in pair),
                 ("TOTAL|" + key for key in TOTAL_KEYS))
+        if output_row_ids is not None:
+            from packages.application.day_capital_sources import with_wb_quantities
+            output_row_ids = with_wb_quantities(output_row_ids)
         source_row_ids = (
             _window_source_row_ids(output_row_ids, current_state.config_v2)
             if output_row_ids is not None else None
@@ -780,6 +783,8 @@ class SheetVitrinaV1WebVitrinaBlock:
             for day, cell in degraded_dates(accounting_metadata.get("server_cell_presentation", {})).items():
                 if day in bases:
                     bases[day] = Basis.missing(day, cell["reason_code"])
+        from packages.application.day_capital_sources import apply_wb_estimates
+        rows, bases = apply_wb_estimates(rows, metadata=snapshot.metadata or {}, bases=bases, group_members=group_members)
         rows, capital_proofs = apply_capital(rows, bases=bases, group_members=group_members)
         from packages.application.ads_spend_presentation import verified_presentation
         from packages.application.ads_spend_verification import verified_days
@@ -1254,6 +1259,11 @@ def _build_period_snapshot(
             **({"metric_completeness_by_date": day_coverage} if day_coverage else {}),
             "group_source_statuses": group_source_statuses,
             "sku_catalog_scopes": catalog_scopes,
+            "day_sources_v1": {
+                b.requested_date: deepcopy(snapshots_by_as_of_date[b.storage_key].metadata["day_sources_v1"][b.requested_date])
+                for b in materialized_bindings if b.column_date == b.requested_date
+                and b.requested_date in ((snapshots_by_as_of_date[b.storage_key].metadata or {}).get("day_sources_v1") or {})
+            },
             "fbs_accounting_bindings": {
                 binding.requested_date: dict(snapshots_by_as_of_date[binding.storage_key].metadata or {})
                     .get("fbs_accounting_bindings", {})[binding.requested_date]
@@ -2597,8 +2607,7 @@ def _include_buyout_percent_rows(
             total_values_by_date[column_date] = ""
             continue
         date_metrics = [
-            metrics_by_nm_id.get(int(config.nm_id), {}).get(column_date)
-            for config in enabled_config
+            by_day[column_date] for by_day in metrics_by_nm_id.values() if column_date in by_day
         ]
         aggregation = aggregate_buyout_percent(
             (
@@ -2823,6 +2832,11 @@ def _is_funnel_ctr_row(row: WebVitrinaContractRow) -> bool:
     return row.metric_key == FUNNEL_CTR_METRIC_KEY
 
 
+def _display_funnel(row, day):
+    pair = row.presentation_by_date.get(day, {}).get("funnel_pair", {})
+    return pair.get("display", pair.get("comparable", True))
+
+
 def _build_funnel_ctr_row(
     template_row: WebVitrinaContractRow,
     *,
@@ -2847,7 +2861,7 @@ def _build_funnel_ctr_row(
         column_date: _funnel_ctr_value(
             numerator=numerator_row.values_by_date.get(column_date),
             denominator=denominator_row.values_by_date.get(column_date),
-        )
+        ) if _display_funnel(numerator_row, column_date) else ""
         for column_date in date_columns
     }
 
@@ -2859,6 +2873,8 @@ def _build_funnel_ctr_row(
         scope_label=template_row.scope_label,
         metric_key=metric_key,
         metric_label=FUNNEL_CTR_LABEL,
+        presentation_by_date={day: {"funnel_pair": info["funnel_pair"], "source_as_of_date": day}
+                              for day, info in numerator_row.presentation_by_date.items() if "funnel_pair" in info},
         row_last_updated_at=numerator_row.row_last_updated_at or denominator_row.row_last_updated_at,
         section=FUNNEL_SECTION_LABEL,
         group=template_row.group,

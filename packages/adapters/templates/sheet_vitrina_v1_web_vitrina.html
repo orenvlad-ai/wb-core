@@ -12877,7 +12877,8 @@
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
       if (metricKey === "avg_position_avg") return "У всех карточек с известной позицией за день одинаковый вес.";
       if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. Карточки с нулём заказов не влияют на результат.";
-      if (["avg_addToCartConversion","avg_cartToOrderConversion"].includes(metricKey)) return "Среднее значение по SKU с доступными данными.";
+      if (metricKey === "avg_addToCartConversion") return "Сумма добавлений в корзину / сумма открытий одних и тех же карточек.";
+      if (metricKey === "avg_cartToOrderConversion") return "Сумма заказов / сумма добавлений в корзину одних и тех же карточек.";
       if (metricKey === AUTH_DISCOUNT_SKU_KEY || metricKey === AUTH_DISCOUNT_TOTAL_KEY) return AUTH_DISCOUNT_EXPLANATION;
       return "";
     }
@@ -18933,6 +18934,8 @@
       const previousDay = shiftIsoDate(day, -1);
       const previous = row.values["date:" + previousDay];
       const boundary = row.rating_predecessor;
+      const formula = (item) => String((item && item.quality_label) || "");
+      if (formula(cell) !== formula(previous || boundary)) return "";
       const priorValue = previous
         ? (previous.presentation_state === "unavailable" ? null : previous.value)
         : (boundary && boundary.date === previousDay ? boundary.value : null);

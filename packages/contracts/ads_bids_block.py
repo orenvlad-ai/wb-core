@@ -52,3 +52,10 @@ class AdsBidsEnvelope:
     """Общий результат блока поверх success/empty."""
 
     result: AdsBidsResult
+
+
+@dataclass(frozen=True)
+class ObservedAdsBidsSuccess(AdsBidsSuccess):
+    """Transport evidence travels with the accepted snapshot, including rollover."""
+
+    diagnostics: dict

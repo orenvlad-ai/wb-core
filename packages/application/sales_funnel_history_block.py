@@ -9,6 +9,7 @@ from packages.contracts.sales_funnel_history_block import (
     SalesFunnelHistoryItem,
     SalesFunnelHistoryRequest,
     SalesFunnelHistorySuccess,
+    ObservedSalesFunnelHistorySuccess,
 )
 
 
@@ -60,7 +61,8 @@ def transform_legacy_payload(payload: Mapping[str, Any]) -> SalesFunnelHistoryEn
         for (date, nm_id, metric), (_, value) in sorted(latest.items())
     ]
     return SalesFunnelHistoryEnvelope(
-        result=SalesFunnelHistorySuccess(
+        result=(ObservedSalesFunnelHistorySuccess if payload.get("observation") else SalesFunnelHistorySuccess)(
+            **({"diagnostics": payload["observation"]} if payload.get("observation") else {}),
             kind="success",
             date_from=date_from,
             date_to=date_to,

@@ -8,10 +8,10 @@ from packages.application.daily_trading_pool import classify, remembered_active
 EFFECTIVE_DATE = '2026-09-08'
 SOURCE = 'web_vitrina_management_history_v1'
 COST = 'our_wb_unit_cost_rub'
-METRICS = ('proxy_profit_3_rub', 'proxy_margin_3_pct', 'proxy_profit_4_rub',
+LEGACY_METRICS = ('proxy_profit_3_rub', 'proxy_margin_3_pct')
+METRICS = ('proxy_profit_4_rub',
            'proxy_margin_4_pct', 'proxy_margin_per_unit_rub')
-TOTALS = ('total_proxy_profit_3_rub', 'proxy_margin_3_pct_total',
-          'total_proxy_profit_4_rub', 'proxy_margin_4_pct_total', 'proxy_margin_per_unit_rub_total')
+TOTALS = ('total_proxy_profit_4_rub', 'proxy_margin_4_pct_total', 'proxy_margin_per_unit_rub_total')
 LABELS = {'order_sum': 'заказы в рублях', 'order_count': 'количество заказов',
           'ads_sum': 'расходы на рекламу', 'cost': 'себестоимость'}
 
@@ -68,8 +68,8 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
     if 'row_count' in sheet:
         sheet['row_count'] = len(sheet['rows'])
     cells = working.setdefault('metadata', {}).setdefault('server_cell_presentation', {})
-    p3, p4 = parameters if parameters else (None, None)
-    results = {3: {}, 4: {}}
+    p4 = parameters[1] if parameters else None
+    results = {4: {}}
     remembered = remembered_active(cells, day) | set(
         working['metadata'].get('daily_trading_pool', {}).get(day, []))
     pool = {scope: classify(scope=scope, day=day, rows=rows, header=sheet['header'],
@@ -101,13 +101,19 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
         cell = cells.get(scope + '|' + COST, {}).get(day, {})
         if cell.get('source') in (SOURCE, 'official_fbs_management_inventory_v1', 'fbs_snapshot_inventory_presentation_v1'):
             cost = cell.get('management_value')
+        from packages.application.day_capital_sources import preliminary_cost
+        estimate = preliminary_cost(working['metadata'], day, scope, cell) if number(cost) is None else None
+        if estimate:
+            cost = estimate['management_value']
         operands = dict(order_sum=value(scope, 'orderSum'), order_count=value(scope, 'orderCount'),
                         ads_sum=value(scope, 'ads_sum'), cost=cost)
         partial_inputs = {metric: cells.get(scope + '|' + metric, {}).get(day, {})
                           for metric in ('orderSum', 'orderCount', 'ads_sum', COST)
                           if cells.get(scope + '|' + metric, {}).get(day, {}).get('quality_state') == 'partial'}
+        if estimate and estimate.get('unconfirmed_intake'):
+            partial_inputs[COST] = {'reason': 'Количество в приёмке ещё не сверено.'}
         unknown_scope = any(c.get('completeness_state') == 'unknown_scope' for c in partial_inputs.values())
-        for version, parameter in ((3, p3), (4, p4)):
+        for version, parameter in ((4, p4),):
             pool_state, pool_reason = pool[scope]
             from packages.application.fbo_forward_cost_consumers import order_cost_basis
             basis = order_cost_basis(working['metadata'].get('fbo_forward_cost_epochs', []),
@@ -135,6 +141,11 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
                                   else 'Расчёт по заказам, рекламе и себестоимости указанной даты.' if result['available'] else result['reason'],
                         'evidence': {'operand_date': day, 'operands': operands,
                                      'parameter_version': parameter.version_id if parameter else None}}
+            if estimate and result['available']:
+                result['preliminary'] = True
+                evidence.update(quality_state='preliminary', quality_label='Предварительно',
+                                reason='Предварительная стоимость по проверенной отгрузке с ФФ.')
+                evidence['evidence']['intake_cost'] = estimate
             if partial_inputs:
                 reason = 'Расчёт по наблюдаемым входам; неизвестный вклад не равен нулю. ' + ' '.join(
                     str(c.get('quality_reason') or c.get('reason') or '') for c in partial_inputs.values())
@@ -155,7 +166,7 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
                 put(scope + '|proxy_margin_per_unit_rub', profit / qty if qty else None, evidence)
 
     coverage = {}
-    for version in (3, 4):
+    for version in results:
         eligible = {s: r for s, r in results[version].items() if r['available']}
         missing = {s: r['reason'] for s, r in results[version].items() if not r['available'] and pool[s][0] != 'inactive'}
         partial = {s for s, r in results[version].items() if r.get('partial') and pool[s][0] != 'inactive'}
@@ -176,6 +187,14 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
                                  'partial_scope': sorted(partial), 'applicable_scope': [s for s in scopes if s not in inactive],
                                  'pool_count': len(scopes) - len(inactive),
                                  'catalog_count': len(scopes), 'included_count': len(eligible), 'operand_date': day}}
+        preliminary = [s for s, r in eligible.items() if r.get('preliminary')]
+        if preliminary:
+            evidence['evidence']['preliminary_scope'] = preliminary
+            evidence['quality_label'] = 'Предварительно'
+            if not missing and not partial:
+                evidence['quality_state'] = 'preliminary'
+            reason = 'Предварительная стоимость по отгрузкам с ФФ. ' + reason
+            evidence['reason'] = evidence['quality_reason'] = reason
         if partial:
             evidence['reason'] = evidence['quality_reason'] = ('Итог по согласованным наблюдаемым входам. '
                 'Неполные SKU: ' + ', '.join(sorted(partial)) + '. ' +
@@ -210,7 +229,7 @@ def reconcile_owned_row_count(payload):
                 return False
             scope, _, metric = row[1].partition('|')
             by_date = cells.get(row[1], {})
-            return (scope.startswith('SKU:') and metric in METRICS and isinstance(by_date, dict)
+            return (scope.startswith('SKU:') and metric in METRICS + LEGACY_METRICS and isinstance(by_date, dict)
                 and any(isinstance(cell, dict) and cell.get('source') == SOURCE
                         and cell.get('calculation_contract') == 'catalog_economics_v1'
                         and cell.get('source_as_of_date') == day
