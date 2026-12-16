@@ -439,15 +439,20 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                 evaluator = base_evaluators[day]
                 from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
                 unknown_working_scope = False
-                if ((catalog_scopes or {}).get('mode_by_date', {}).get(day, (catalog_scopes or {}).get('mode')) == 'unified'
-                        and metric in WORKING_FUNNEL_METRICS):
+                scope_proof = catalog_scopes or {}
+                use_dated = (scope_proof.get('mode_by_date', {}).get(day, scope_proof.get('mode')) == 'unified'
+                             or scope_proof.get('working_metrics_by_date', {}).get(day) is True)
+                if use_dated and metric in WORKING_FUNNEL_METRICS:
                     dated = catalog_scopes.get('day_scopes', {}).get(day, {})
                     roster = dated.get('applicable_nm_ids', catalog_scopes.get('working_nm_ids_by_date', {}).get(day))
                     unknown_working_scope = (roster is None or bool(dated.get('unmapped_nm_ids'))
                                              or bool(catalog_scopes.get('unknown_assortment_nm_ids_by_date', {}).get(day)))
                     if not unknown_working_scope:
+                        selected_ids.intersection_update(roster)
+                        selected = [item for item in selected if item.nm_id in selected_ids]
+                        group_rows = [row for row in group_rows if row.nm_id in selected_ids]
                         if day not in working_evaluators:
-                            working = [item for item in selected if item.nm_id in set(roster)]
+                            working = selected
                             working_evaluators[day] = AcceptedGroupEvaluator(rows=group_rows, cost_basis=cost_basis,
                                 enabled_config=working, metrics_by_key=metrics, formulas_by_id=formulas,
                                 live_sources=base_evaluators[day].live_sources,

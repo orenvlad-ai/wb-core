@@ -190,6 +190,9 @@ class NativeDatedCompiler:
                 groups=[replace(g, label=labels.get(g.group_id, g.label)) for g in model.groups])
         table = compact_adapter_payload(build_web_vitrina_gravity_table_adapter(model))
         table["fulfillment"] = contract.meta.warehouse_business_projection.get("fulfillment", {})
+        for field in ("dated_group_ids", "hidden_row_ids"):
+            if field in contract.meta.warehouse_business_projection:
+                table[field] = contract.meta.warehouse_business_projection[field]
         # Source-owned, dated evidence stays outside the fixed 16-field cell
         # encoding. Legacy objects with no evidence retain their exact hash.
         provenance = {row.row_id: {day: details["source_provenance"]
@@ -240,10 +243,12 @@ class NativeDatedCompiler:
                 and day == default_business_as_of_date(self.now)):
             from packages.application.day_publication_readback import read_visible
             visible = set(membership)
-            hidden = {rid: cell for rid, cell in read_visible(self.runtime, day, self.now).items()
-                      if rid not in visible and cell["row_kind"] in ("sku", "group")}
+            hidden = read_visible(self.runtime, day, self.now, hidden_only=True)
+            if hidden.keys() & visible:
+                raise ValueError("conflicting hidden membership")
         return {"contract": CONTRACT, "date": day,
             **({"verification_rows": hidden} if hidden else {}),
+            **({"dated_group_ids": table["dated_group_ids"]} if table.get("dated_group_ids") else {}),
             "context_epoch": self.context_epoch,
             "accepted_ready_available": self.availability[day],
             **({"fulfillment": table["fulfillment"][day]} if day in table.get("fulfillment", {}) else {}),

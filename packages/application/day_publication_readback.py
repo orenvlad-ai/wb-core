@@ -168,30 +168,35 @@ def _ready(conn, day, operation_id, attempt_id, *, accepted=None):
     return (pin, raw) if accepted else pin
 
 
-def projection(rows, cells, provenance, members):
+def projection(rows, cells, provenance, members, groups=None):
     result = {}
     for rid in members:
         row = rows.get(rid)
         if not row or rid not in cells or rid in result:
             raise DayChanged('day_visible_rows_unproven')
         fields = row['values']
-        result[rid] = asdict(Cell(fields['metric_key'][0], row['row_kind'], row.get('group_id', ''),
+        group = row.get('group_id', '')
+        if groups is not None and row['row_kind'] == 'sku':
+            group = groups.get(str(fields['nm_id'][0]), '')
+        result[rid] = asdict(Cell(fields['metric_key'][0], row['row_kind'], group,
             fields['nm_id'][0], cells[rid], provenance.get(rid)))
     return result
 
 
-def read_visible(runtime, day, now):
+def read_visible(runtime, day, now, *, hidden_only=False):
     from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock
     block = SheetVitrinaV1WebVitrinaBlock(runtime=runtime, now_factory=lambda: now, group_blocks=True)
     table = NativeDatedCompiler._table(block, day, day, verification=True)
     catalog, dated = unpack_table(table)
     return projection(catalog['rows'], {rid: values[day] for rid, values in dated.items()},
         {rid: values[day] for rid, values in table.get('source_metric_provenance', {}).items() if day in values},
-        [row['row_id'] for row in table['rows']])
+        table.get('hidden_row_ids', []) if hidden_only else [row['row_id'] for row in table['rows']],
+        table.get('dated_group_ids'))
 
 
 def history_projection(catalog, unit):
-    rows = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}), unit['members'])
+    rows = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}),
+                      unit['members'], unit.get('dated_group_ids'))
     hidden = unit.get('verification_rows', {})
     if (not isinstance(hidden, dict) or hidden.keys() & rows.keys()
             or any(v.get('row_kind') not in ('sku','group') for v in hidden.values())):

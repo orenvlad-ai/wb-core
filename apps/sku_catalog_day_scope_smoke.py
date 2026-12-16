@@ -313,8 +313,9 @@ class NativeScopeTests(unittest.TestCase):
         expected = 142 if missing else 152
         self.assertEqual(rows['TOTAL|total_orderCount'], expected)
         self.assertEqual(rows['TOTAL|total_orderSum'], 100*expected)
-        self.assertEqual(rows['TOTAL|total_openCount'], 6*expected)
-        self.assertEqual(rows['TOTAL|total_cartCount'], 3*expected)
+        self.assertTrue(plan.metadata['sku_catalog_scopes']['working_metrics_by_date'][DAY])
+        self.assertEqual(rows['TOTAL|total_openCount'], 6*(expected - 25))
+        self.assertEqual(rows['TOTAL|total_cartCount'], 3*(expected - 25))
         self.assertEqual(sum(rows[f'SKU:{nm}|orderCount'] or 0 for nm in self.initial[:64] + NEW), expected - 33)
         sku_keys = {nm: set() for nm in self.ids}
         for key in rows:
@@ -406,6 +407,33 @@ class NativeScopeTests(unittest.TestCase):
         self.assertEqual(result.saved_dates, ('2026-12-13',))
         self.assertEqual(self.runtime.load_sheet_vitrina_ready_snapshot(DAY).metadata['sku_catalog_scopes'],
                          plan.metadata['sku_catalog_scopes'])
+
+    def test_single_day_projection_survives_later_group_and_visibility(self):
+        from packages.application.day_publication_inputs import _project
+        from packages.application.web_vitrina_window_read_context import window_read_context
+        from packages.application.calculation_parameters import CalculationParametersBlock
+        from packages.application.calculation_parameters_v4 import ProxyV4ParametersBlock
+        self.seed()
+        os.environ['WBC_SKU_CATALOG_CYCLE_MODE'] = 'unified'
+        self.clock = '2026-12-15T00:59:00Z'
+        nm = str(NEW[-1])
+        before = self.scopes().day_scope(DAY)
+        self.supplier.update_nomenclature_item(before['item_ids'][nm], dict(
+            product_type='matte', visible_in_table=False,
+            assortment_change=dict(effective_date='2026-12-15', in_assortment=False)))
+        self.assertEqual(self.scopes().day_scope(DAY)['group_membership'][nm], 'clean')
+        sources, handle, _ = self.collect(None)
+        plan = sources.derive_collected(handle)
+        state = self.runtime.load_current_state()
+        CalculationParametersBlock(runtime=self.runtime)
+        ProxyV4ParametersBlock(runtime=self.runtime)
+        with window_read_context(self.runtime.db_path, runtime_dir=self.runtime.runtime_dir):
+            rows = _project(self.runtime, plan, state, '2026-12-15T01:00:00Z', NOW)
+        self.assertEqual(rows[f'SKU:{nm}|orderCount']['group_id'], 'group:clean')
+        self.assertEqual(rows['TOTAL|total_orderCount']['fields'][0], 152)
+        totals = {row[1]: row[2] for sheet in plan.sheets if sheet.sheet_name == 'DATA_VITRINA'
+                  for row in sheet.rows}
+        self.assertEqual(totals['TOTAL|total_openCount'], 762)
 
     def test_ten_new_cards_in_all_requests_and_totals(self):
         self.exercise(None)

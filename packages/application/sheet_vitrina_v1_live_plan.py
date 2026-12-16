@@ -1550,12 +1550,21 @@ class SheetVitrinaV1LivePlanBlock:
             if day in cycle_catalog.settings_by_date}
         diagnostics["sku_catalog_scopes"] = catalog_proof
         working = None
-        if cycle_catalog.mode == "unified":
+        if cycle_catalog.mode in ("unified", "shadow"):
+            from packages.application.vitrina_economics import EFFECTIVE_DATE
             working = {}
             for slot in temporal_slots:
-                dated = catalog_proof["day_scopes"][slot.column_date]
-                working[slot.slot_key] = (None if dated["unknown_assortment_nm_ids"] or dated["unmapped_nm_ids"]
-                    else cycle_catalog.config("working", slot.column_date, selected_ids=dated["applicable_nm_ids"]))
+                day = slot.column_date
+                dated = catalog_proof["day_scopes"].get(day)
+                if cycle_catalog.mode == "shadow" and not (
+                        day >= EFFECTIVE_DATE and day >= effective_date and dated and catalog_proof["catalog_version"]):
+                    working[slot.slot_key] = enabled_config
+                    continue
+                # Only newly materialized dates use the dated working roster.
+                # Keep the commercial order, money and buyout inputs intact.
+                catalog_proof.setdefault("working_metrics_by_date", {})[day] = True
+                working[slot.slot_key] = (None if not dated or dated["unknown_assortment_nm_ids"] or dated["unmapped_nm_ids"]
+                    else cycle_catalog.config("working", day, selected_ids=dated["applicable_nm_ids"]))
         evaluator = _MetricEvaluator(
             enabled_config=enabled_config,
             metrics_by_key=metrics_by_key,

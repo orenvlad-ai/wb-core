@@ -806,8 +806,9 @@ class SheetVitrinaV1WebVitrinaBlock:
             rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),
                                       compact_operands=window_operands, buyout_by_date=buyout_weights)
         from packages.application.vitrina_catalog import filter_visible_rows
+        visible_rows = filter_visible_rows(self.runtime.db_path, rows)
         if not _verification_rows:
-            rows = filter_visible_rows(self.runtime.db_path, rows)
+            rows = visible_rows
         if requested is not None:
             rows = [row for row in rows if row.row_id in requested]
         if capital_proofs:
@@ -822,6 +823,23 @@ class SheetVitrinaV1WebVitrinaBlock:
         )
 
         projection_metadata = deepcopy(dict(snapshot.metadata or {}).get("warehouse_business_projection") or {})
+        projection_metadata.pop("dated_group_ids", None)
+        projection_metadata.pop("hidden_row_ids", None)
+        if _verification_rows:
+            projection_metadata["hidden_row_ids"] = sorted(
+                {r.row_id for r in rows} - {r.row_id for r in visible_rows})
+        if self.group_blocks and len(snapshot.date_columns) == 1:
+            # The table has one current group label, but its totals use the
+            # roster published for each date. Bind the latter to the day unit.
+            from packages.application.web_vitrina_view_model import _group_id
+            day = snapshot.date_columns[0]
+            proof = (snapshot.metadata or {}).get("sku_catalog_scopes") or {}
+            roster = proof.get("group_membership_by_date", {}).get(day)
+            dated = proof.get("day_scopes", {}).get(day, {})
+            if (dated.get("business_date") == day and dated.get("scope_version")
+                    and not dated.get("unmapped_nm_ids") and roster and roster == dated.get("group_membership")):
+                projection_metadata["dated_group_ids"] = {
+                    str(n): _group_id(g) for n, g in roster.items() if g}
         if capital_proofs:
             projection_metadata["fulfillment"] = capital_proofs
         if inventory_snapshot is not None and current_business_date_iso(now) in snapshot.date_columns:
@@ -1200,7 +1218,7 @@ def _build_period_snapshot(
             column_date=binding.column_date, requested_date=binding.requested_date)]
 
     catalog_scopes = {"mode": "legacy", "mode_by_date": {}, "catalog_versions_by_date": {},
-                      "working_nm_ids_by_date": {}, "unknown_assortment_nm_ids_by_date": {},
+                      "working_nm_ids_by_date": {}, "unknown_assortment_nm_ids_by_date": {}, "working_metrics_by_date": {},
                       "group_membership_by_date": {}, "groups_by_date": {}, "day_scopes": {}}
     for binding in materialized_bindings:
         proof = dict(snapshots_by_as_of_date[binding.storage_key].metadata or {}).get("sku_catalog_scopes") or {}
@@ -1212,7 +1230,7 @@ def _build_period_snapshot(
             catalog_scopes["catalog_versions_by_date"][day] = proof["catalog_version"]
             # Covering data does not establish an assortment or group on another date.
             if binding.column_date == day:
-                for key in ("working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date", "day_scopes"):
+                for key in ("working_metrics_by_date", "working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date", "day_scopes"):
                     if day in proof.get(key, {}):
                         catalog_scopes[key][day] = proof[key][day]
 
