@@ -82,6 +82,22 @@ class CycleCatalogScopes:
         return [*configured, *(ConfigV2Item(nm, True, str(nm), 'other', start + index)
                                for index, nm in enumerate(sorted(extra), 1))]
 
+    def later_creations(self, day):
+        """An explicit creation date is independent of missing history or a disabled SKU."""
+        from packages.application.sku_catalog import business_day
+        entries = self.settings_by_date[day]
+        facts = set(self.facts)
+        later = []
+        for row in self.rows:
+            if row.get('nm_id') not in facts or row['nm_id'] in entries:
+                continue
+            try:
+                if business_day(row.get('pending_from')) > day:
+                    later.append(row['nm_id'])
+            except ValueError:
+                continue  # Unknown history never proves a later creation.
+        return sorted(later)
+
     def with_request_facts(self, initial):
         """Preserve evidence seen before collection even if a new cache replaces it."""
         combined = {}
@@ -169,6 +185,9 @@ class CycleCatalogScopes:
             'unresolved_nm_ids_by_date': {day: list(ids) for day, ids in self.unresolved_by_date.items()},
             'unknown_assortment_nm_ids_by_date': {day: data['unknown_assortment_nm_ids'] for day, data in days.items()},
             'day_scopes': days,
+            # A later creation may explain an all-zero row in a wider request.
+            # It must never change the earlier day's roster or scope version.
+            'later_creations_by_date': {day: self.later_creations(day) for day in days},
             'approved_closure_families': list(APPROVED_CLOSURE_FAMILIES),
             'error': self.error,
         }

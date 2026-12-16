@@ -7,7 +7,9 @@ import math
 from zoneinfo import ZoneInfo
 
 from packages.application import metric_directory
-from packages.application.day_sources import _hash, _intact, bid_current, buyer_selection, buyer_status_matches
+from packages.application.day_sources import (
+    _hash, _intact, bid_current, buyer_selection, buyer_status_matches, zero_row_digest,
+)
 from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE as FBS
 from packages.application.personal_ui_store import digest
 from packages.application.sheet_vitrina_v1_inventory_planning import (
@@ -387,7 +389,11 @@ def _freeze(runtime, state, scopes, day, public, sources):
     rules = (metric_directory.day_rules(runtime, state=state, facilities=facilities,
                                         fbs_source=FBS if separate else None)
              if runtime is not None else dict(version=None, policies={}, labels={}))
-    return dict(day=day, catalog_version=version, **roster,
+    later = ids(_mapping(public.get("later_creations_by_date")).get(day))
+    full = ids(public.get("fact_nm_ids"))
+    if not later or not full or full - set(roster["fact_nm_ids"]) != later:
+        later = set()
+    return dict(day=day, catalog_version=version, **roster, later_creations=sorted(later),
                 facilities=facilities, sizes=request.get("sizes_by_nm_id", {}), stock_request=request,
                 orders=public.get("orders_by_date", {}).get(day, {}),
                 orders_complete=public.get("orders_complete_by_date", {}).get(day),
@@ -661,6 +667,27 @@ def _campaign_exclusions(r, context):
     return missing if seen == omitted else set()
 
 
+def _dated_zero_rows(source, receipt, catalog, later):
+    """Keep the original transport whole and exempt only the witnessed, later zero rows."""
+    if (not later or source not in (ORDERS, SELLER, SEARCH) or not receipt.get("scalar_observation")
+            or receipt.get("complete") is not True or receipt.get("missing_nm_ids")
+            or ids(receipt.get("requested_nm_ids")) != catalog | later
+            or ids(receipt.get("received_nm_ids")) != catalog | later
+            or ids(receipt.get("covered_nm_ids")) != catalog | later
+            or not later <= (ids(receipt.get("observed_zero_nm_ids")) or set())
+            or receipt.get("zero_row_digest") != zero_row_digest(receipt)):
+        return set()
+    required = {ORDERS: {"orderCount", "orderSum"}, SELLER: {"view_count", "open_card_count"},
+                SEARCH: {"views_current", "ctr_current", "orders_current", "position_avg"}}[source]
+    for nm in later:
+        row = _mapping(_mapping(receipt.get("facts")).get(str(nm)))
+        if not required <= row.keys() or any(
+                not isinstance(f, dict) or f.get("origin") != "observed"
+                or not number(f.get("value")) or f["value"] != 0 for f in row.values()):
+            return set()
+    return later
+
+
 class Evidence:
     def __init__(self, context):
         self.day = context["day"]
@@ -679,8 +706,15 @@ class Evidence:
                           and all(isinstance(v, str) and v for v in self.groups.values()))
         self.facilities = [inventory_planning_facility_metric_key(f) for f in context["facilities"]]
         self.sizes = context["sizes"] if isinstance(context["sizes"], dict) else {}
-        self.header = {s: _receipt_issue(s, r, self.day, self.catalog) for s, r in self.sources.items()}
-        self.covered = {s: ids(r.get("covered_nm_ids")) or set() for s, r in self.sources.items()}
+        later = ids(context.get("later_creations")) or set()
+        if (not self.known or not self.scope or not self.scope_version or self.catalog & later
+                or self.scope.get("unknown_assortment_nm_ids") or self.scope.get("unmapped_nm_ids")):
+            later = set()
+        self.projected_zeros = {s: _dated_zero_rows(s, r, self.catalog, later) for s, r in self.sources.items()}
+        self.header = {s: _receipt_issue(s, r, self.day, self.catalog | self.projected_zeros[s])
+                       for s, r in self.sources.items()}
+        self.covered = {s: (ids(r.get("covered_nm_ids")) or set()) - self.projected_zeros[s]
+                        for s, r in self.sources.items()}
         for key, receipt in self.sources.items():
             # A full campaign response has no assortment exemption to bind.
             unscoped = (key == ADS and receipt.get("sealed_observation") and not receipt.get("omitted_campaign_ids")

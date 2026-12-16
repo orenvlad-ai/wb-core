@@ -481,6 +481,45 @@ def bid_current(receipt, changed_at):
                 (changed_at is None or (stamp(changed_at) and observed > stamp(changed_at))))
 
 
+def _observed_zero_rows(key, rows, requested, data, status):
+    """Record only explicit zero rows from the complete issued request, before dropping fields."""
+    diagnostics = data.get("diagnostics") or {}
+    if (data.get("kind") != "success" or data.get("zero_fill_applied") or diagnostics.get("zero_fill_applied")
+            or diagnostics.get("zero_fill_nm_ids") or diagnostics.get("unobserved_nm_ids")
+            or not _same_ids_if_present(diagnostics, "requested_nm_ids", set(requested))
+            or getattr(status, "missing_nm_ids", [])):
+        return []
+    split = (getattr(status, "diagnostics", None) or {}).get("sku_scope_split")
+    closure = split.get("closure_nm_ids") if isinstance(split, dict) else requested
+    if (not _ids(closure) or not set(closure) <= set(requested)
+            or split and (not isinstance(split, dict) or not _ids(split.get("validation_nm_ids"))
+                          or set(split["validation_nm_ids"]) != set(requested))
+            or any(getattr(status, k, len(closure)) != len(closure) for k in ("requested_count", "covered_count"))):
+        return []
+
+    def zero(value):
+        return type(value) in (int, float) and value == 0
+
+    if key == FUNNEL:
+        if type(diagnostics.get("batch_count")) is not int or diagnostics["batch_count"] <= 0:
+            return []
+        reported, nonzero = {}, set()
+        for row in rows:
+            nm = row["nm_id"]
+            reported.setdefault(nm, set()).add(row["metric"])
+            if not zero(row.get("value")):
+                nonzero.add(nm)
+        return sorted(n for n, fields in reported.items() if n not in nonzero and {"orderCount", "orderSum"} <= fields)
+    fields = (("view_count", "open_card_count", "ctr") if key == IMPRESSIONS else
+              ("views_current", "ctr_current", "orders_current", "position_avg"))
+    return sorted(r["nm_id"] for r in rows if all(zero(r.get(k)) for k in fields))
+
+
+def zero_row_digest(receipt):
+    return digest(canonical([receipt.get(k) for k in ("source_key", "column_date", "source_observed_at",
+        "requested_nm_ids", "received_nm_ids", "sku_values", "observed_zero_nm_ids", "version")]))
+
+
 def source_receipt(key, day, requested, status, payload, *, current=False):
     """Bind the actual response, never the read clock of a cached copy."""
     from packages.application.sheet_vitrina_v1_live_plan import _plain_jsonable
@@ -627,6 +666,12 @@ def source_receipt(key, day, requested, status, payload, *, current=False):
     if key in (FUNNEL, IMPRESSIONS):
         result["preview"] = bool(current and clock and business_date_iso(clock) == day)
     result["version"] = digest(canonical([result, data])) if data else None
+    if (key in (FUNNEL, IMPRESSIONS, SEARCH) and complete and fresh and expected == received
+            and _ids(list(requested)) and not result.get("preview")):
+        zeros = _observed_zero_rows(key, rows, expected, data, status)
+        if zeros:
+            result["observed_zero_nm_ids"] = zeros
+            result["zero_row_digest"] = zero_row_digest(result)
     if key in ("fin_report_daily", "ads_compact", "prices_snapshot", BUYER):
         result["observation_version"] = result["version"]
         if key == "fin_report_daily":

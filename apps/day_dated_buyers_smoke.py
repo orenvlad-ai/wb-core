@@ -1,10 +1,11 @@
 """Offline checks of dated buyer/funnel coverage from transport to publication."""
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
 
@@ -13,8 +14,12 @@ from apps import day_publication_inputs_smoke as bridge, day_sources_smoke as pr
 from apps.metric_day_inputs_smoke import DAY, TODAY, ev, metrics
 from packages.application import day_material_coverage as final, day_sources as sources
 from packages.application import sheet_vitrina_v1_live_plan as live, wb_buyer_authenticated_observations as buyer
+from packages.application.cycle_catalog_scopes import build_scopes, shadow_completeness
+from packages.application.sales_funnel_history_block import transform_legacy_payload
 from packages.contracts.prices_snapshot_block import ObservedPricesSnapshotSuccess, PricesSnapshotItem
 from packages.contracts.registry_upload_bundle_v1 import ConfigV2Item
+from packages.contracts.seller_funnel_snapshot_block import SellerFunnelSnapshotItem, SellerFunnelSnapshotSuccess
+from packages.contracts.web_source_snapshot_block import WebSourceSnapshotItem, WebSourceSnapshotSuccess
 
 IDS = [101, 102]
 CONFIG = [ConfigV2Item(n, True, str(n), "other", i) for i, n in enumerate(IDS)]
@@ -57,7 +62,7 @@ class BuyerCoverage(TestCase):
             buyer.append_observation(runtime, run_id="observed", observation=dict(nm_id=nm, measured_at=prod.EVENING,
                 status="observed", buyer_wallet_price_rub=360, buyer_nonwallet_price_rub=400 if nm == 101 else 300,
                 effective_nonwallet_discount=.2 if nm == 101 else .4, seller_discounted_price_rub=500,
-                seller_measured_at=(prod.datetime.fromisoformat(prod.EVENING)-timedelta(seconds=age)).isoformat(),
+                seller_measured_at=(datetime.fromisoformat(prod.EVENING)-timedelta(seconds=age)).isoformat(),
                 auth_run_reference="run", profile_reference="profile"))
         buyer.finish_run(runtime, run_id="observed", finished_at=prod.EVENING, status=state,
                          remaining_nm_ids=[] if both else [102])
@@ -146,6 +151,134 @@ class BuyerCoverage(TestCase):
         _, cells = self.finish(status)
         self.assertFalse(cells["SKU:101|"+WALLET]["reasons"])
         self.assertTrue(cells["SKU:101|"+DISCOUNT]["reasons"] and cells[TOTAL]["reasons"])
+
+
+FAMILIES = {ev.ORDERS, ev.SELLER, ev.SEARCH}
+
+
+class DatedFunnel(TestCase):
+    def setUp(self):
+        self.enterContext(patch("socket.create_connection", side_effect=AssertionError("offline only")))
+        self.t = t = bridge.BridgeTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        t.now = prod.PIN + timedelta(minutes=1)
+        self.original_scope = t.plan().metadata["sku_catalog_scopes"]["day_scopes"][DAY]
+        t.add(103)
+        t.execute_sql("UPDATE sheet_vitrina_v1_nomenclature_items SET catalog_settings_json=? WHERE nm_id=103",
+                      (json.dumps(dict(assortment_history=[], pending_from=TODAY)),))
+        with bridge.readonly(t.runtime.db_path) as conn:
+            self.catalog = build_scopes(bridge.read_catalog_snapshot(conn), legacy_config=[], registry_config=[],
+                                        dates=[DAY, TODAY], mode="shadow")
+        for n in IDS:
+            t.values.update({f"SKU:{n}|orderCount": 1, f"SKU:{n}|orderSum": 400, f"SKU:{n}|open_card_count": 12,
+                             f"SKU:{n}|view_count": 100, f"SKU:{n}|cartCount": 4, f"SKU:{n}|addToWishlistCount": 3,
+                             f"SKU:{n}|views_current": 100, f"SKU:{n}|orders_current": 1,
+                             f"SKU:{n}|position_avg": 10, f"SKU:{n}|ctr_current": .1})
+        for prefix in ("TOTAL|", "GROUP:other|"):
+            t.values.update({prefix+"total_orderCount": 2, prefix+"total_orderSum": 800,
+                             prefix+"weighted_price_seller_discounted": 400})
+
+    def collect(self, *, future=None):
+        def api(request):
+            self.assertEqual(request.nm_ids, [101, 102, 103])
+            rows = []
+            for n in request.nm_ids:
+                values = dict(orderCount=1, orderSum=400, openCount=12, cartCount=4, addToWishlistCount=3)
+                if n == 103:
+                    values = {**dict.fromkeys(values, 0), **(future or {})}
+                rows.extend([prod.CLOSED, DAY, n, k, v] for k, v in values.items())
+            return transform_legacy_payload(dict(date_from=DAY, date_to=DAY, data=dict(rows=rows), observation=dict(
+                source_observed_at=prod.CLOSED, requested_nm_ids=request.nm_ids, batch_count=1)))
+
+        def seller(request):
+            items = [SellerFunnelSnapshotItem(n, "", "", *(v if n != 103 else 0 for v in (100, 12, 12)))
+                     for n in request.nm_ids]
+            return SimpleNamespace(result=SellerFunnelSnapshotSuccess("success", DAY, 3, items, prod.CLOSED))
+
+        def search(request):
+            items = [WebSourceSnapshotItem(n, *(v if n != 103 else 0 for v in (100, 10, 1, 10)))
+                     for n in (101, 102, 103)]
+            return SimpleNamespace(result=WebSourceSnapshotSuccess("success", DAY, DAY, 3, items, prod.CLOSED))
+
+        block = live.SheetVitrinaV1LivePlanBlock(self.t.runtime, now_factory=lambda: self.t.now,
+            closed_day_web_source_sync=SimpleNamespace(ensure_closed_day_snapshot=lambda **kw: None),
+            sales_funnel_history_block=SimpleNamespace(execute=api), seller_funnel_block=SimpleNamespace(execute=seller),
+            web_source_block=SimpleNamespace(execute=search))
+        loaded = block._load_live_sources(self.catalog.config("full"), [SLOT], None,
+                                          source_keys=FAMILIES, catalog=self.catalog)
+        self.t.receipts.update(sources.receipts([SLOT], loaded)[DAY])
+        return loaded
+
+    def finish(self, statuses):
+        plan = final.keep_source_outcomes(self.t.plan(), statuses, DAY, TODAY)
+        plan = final.attach_final_coverage(prod.read_plan(plan), runtime=self.t.runtime,
+                                            state=self.t.state, business_day=TODAY)
+        return plan, plan.metadata["metric_completeness_by_date"][DAY]
+
+    def test_issued_three_dated_two_preserves_real_query_and_publication_coverage(self):
+        loaded = self.collect()
+        self.assertEqual([(s.kind, s.requested_count, s.covered_count) for s in loaded.statuses],
+                         [("success", 3, 3)] * 3)
+        self.assertEqual(list(shadow_completeness(self.catalog, loaded)["by_date"][DAY]), ["101", "102"])
+        plan, ctx = self.finish(loaded.statuses)
+        self.assertEqual(ctx["day_scope"], self.original_scope)
+        self.assertEqual(self.catalog.later_creations(TODAY), [])
+        damaged = replace(self.catalog, rows=tuple(dict(r, pending_from="unknown") for r in self.catalog.rows))
+        self.assertEqual(damaged.later_creations(DAY), [])
+        proof = ev.Evidence(ctx)
+        for key in FAMILIES:
+            self.assertEqual(proof.projected_zeros[key], {103})
+            self.assertEqual(proof.covered[key], set(IDS))
+            self.assertFalse(proof.issue(key))
+        self.t.observe(plan=plan)
+        body = bridge.pub.status(self.t.runtime, DAY, "main")["accepted"]
+        self.assertEqual(body["evidence"]["later_creation_zero_rows"], {k: [103] for k in FAMILIES})
+        for key in FAMILIES:
+            self.assertEqual(body["coverage"][key], ["report:"+DAY, "sku:101", "sku:102"])
+            self.assertEqual(body["sources"][key]["received"], body["coverage"][key]+["sku:103"])
+            self.assertNotIn(key, body["gaps"])
+        for prefix in ("SKU:101|", "SKU:102|", "GROUP:other|total_", "TOTAL|total_"):
+            for key in ("orderCount", "orderSum"):
+                self.assertEqual(body["cells"][prefix+key]["fields"][0], self.t.values[prefix+key])
+
+    def test_actual_order_is_never_removed_even_for_a_later_creation(self):
+        loaded = self.collect(future=dict(orderCount=1, orderSum=700))
+        self.assertEqual(self.t.receipts[ev.ORDERS]["sku_values"]["orderSum"]["103"], 700)
+        observations = shadow_completeness(self.catalog, loaded)["by_date"][DAY]
+        scope = self.catalog.day_scope(DAY, {int(n): row["observations"] for n, row in observations.items()})
+        self.assertIn(103, scope["ordered_nm_ids"])
+        self.assertIn(103, scope["unmapped_nm_ids"])
+        self.assertNotIn("observed_zero_nm_ids", self.t.receipts[ev.ORDERS])
+
+    def test_non_order_activity_is_not_an_empty_card(self):
+        loaded = self.collect(future=dict(openCount=2))
+        _, ctx = self.finish(loaded.statuses)
+        self.assertEqual(ev.Evidence(ctx).issue(ev.ORDERS), "unexpected_sku")
+
+    def test_no_exemption_for_unknown_roster_lost_or_tampered_rows(self):
+        loaded = self.collect()
+        _, ctx = self.finish(loaded.statuses)
+        for change in ("no_witness", "unknown", "lost", "foreign", "changed", "positive", "missing_proof", "failed"):
+            bad = deepcopy(ctx)
+            receipt = bad["sources"][ev.ORDERS]
+            if change == "no_witness":
+                bad.pop("later_creations")
+            elif change == "unknown":
+                bad["day_scope"]["unknown_assortment_nm_ids"] = [101]
+            elif change == "lost":
+                receipt["received_nm_ids"].remove(102)
+            elif change == "foreign":
+                receipt["expected_nm_ids"].append(999)
+            elif change == "changed":
+                receipt["sku_values"]["orderSum"]["103"] = 400
+            elif change == "positive":
+                receipt["facts"]["103"]["orderCount"]["value"] = 1
+            elif change == "missing_proof":
+                receipt.pop("zero_row_digest")
+            else:
+                receipt["complete"] = False
+            self.assertTrue(ev.Evidence(bad).issue(ev.ORDERS), change)
 
 
 if __name__ == "__main__":
