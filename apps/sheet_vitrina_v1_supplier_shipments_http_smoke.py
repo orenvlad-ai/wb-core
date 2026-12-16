@@ -1015,7 +1015,7 @@ def main() -> None:
                 "Обновлено",
                 "В таблице",
                 "Метки JSON",
-                "Правила по датам JSON",
+                "Ассортимент по датам JSON",
                 "Версия строки",
             ]
             if exported_headers != expected_headers:
