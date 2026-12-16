@@ -19,7 +19,6 @@ class SfPeriodItem:
     """Элемент snapshot-выдачи на уровне nmId."""
 
     nm_id: int
-    localization_percent: int
     feedback_rating: float
 
 

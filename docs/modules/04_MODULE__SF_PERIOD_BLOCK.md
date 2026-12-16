@@ -40,7 +40,7 @@ update_note: "Добавлен как канонический модульны�
 - Legacy-source фиксируется как `POST /api/analytics/v3/sales-funnel/products` + current RAW/APPLY semantics.
 - Результат задаётся на уровне `snapshot_date + nmId`.
 - Ключевая semantics:
-  - `localization_percent` берётся из `statistic.selected.localizationPercent`
+  - `statistic.selected.localizationPercent` игнорируется, его наличие и тип не влияют на рейтинг
   - `feedback_rating` берётся из `product.feedbackRating`
   - apply выбирает latest `fetched_at` для пары `date|nmId`
 
@@ -50,9 +50,9 @@ update_note: "Добавлен как канонический модульны�
   - `kind = "success"`
   - `snapshot_date`
   - `count`
-  - `items[]` с `nm_id`, `localization_percent`, `feedback_rating`
+  - `items[]` с `nm_id`, `feedback_rating`
 - Честный domain-level empty/not-found в checkpoint отдельно не фиксируется.
-- Целевой смысл блока: bounded period snapshot для downstream полей `localizationPercent` и `feedbackRating`.
+- Целевой смысл блока: bounded period snapshot для рейтинга `feedbackRating`.
 
 # 4. Артефакты по модулю
 

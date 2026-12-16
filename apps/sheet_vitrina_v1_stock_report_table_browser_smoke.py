@@ -58,7 +58,10 @@ def run_browser_checks(base_url: str) -> dict[str, object]:
     page_url = f"{base_url}{DEFAULT_SHEET_OPERATOR_UI_PATH}?embedded_tab=reports&stock_report_embed=1"
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 980, "height": 850})
+        context = browser.new_context(viewport={"width": 760, "height": 850})
+        context.add_init_script("""localStorage.setItem('wb-core:sheet-vitrina-v1:operator-ui-state:v1',
+            JSON.stringify({stock_report_visible_column_keys: ['identity_label', 'stock:stock_ru_central',
+                'days:stock_ru_volga', 'zero_district_count'], stock_report_column_catalog_keys: ['identity_label']}))""")
         page = context.new_page()
         stock_report_requests: list[str] = []
         page.on(
@@ -81,7 +84,7 @@ def run_browser_checks(base_url: str) -> dict[str, object]:
             if not page.locator("#stockReportContent").evaluate("node => node.hidden"):
                 raise AssertionError("stock report table must stay hidden before the first manual calculation")
             page.locator("#stockReportColumnSelector").wait_for(timeout=10000)
-            page.locator("#stockReportColumnSummary", has_text="Столбцы: база").wait_for(timeout=10000)
+            page.locator("#stockReportColumnSummary", has_text="Столбцы: все").wait_for(timeout=10000)
 
             page.locator("#stockReportSalesAvgPeriodDays").fill("3")
             with page.expect_response(lambda response: "/v1/sheet-vitrina-v1/stock-report" in response.url):
@@ -95,7 +98,7 @@ def run_browser_checks(base_url: str) -> dict[str, object]:
                 raise AssertionError(f"stock report table must render active SKU rows, got {row_count}")
             if _row_cell_text(page, 0, 0) != "Итого":
                 raise AssertionError("stock report table must render Итого as the first body row")
-            for token in ("SKU", "Акция", "на произв.", "в пути Китай", "ост. ФФ", "поставки ВБ", "ост. ВБ", "Ноль", "Центр", "СЗ", "Прив.", "Урал", "Юг", "Прод./дн.", "Дн. всего"):
+            for token in ("SKU", "Акция", "на произв.", "в пути Китай", "ост. ФФ", "поставки ВБ", "ост. ВБ", "Прод./дн.", "Дн. всего"):
                 page.locator("#stockReportRows thead", has_text=token).wait_for(timeout=10000)
             header_text = page.locator("#stockReportRows thead").inner_text()
             if "Остаток всего" in header_text or "Ост. всего" in header_text or "Дней: Центральный" in header_text:
@@ -220,7 +223,8 @@ def run_browser_checks(base_url: str) -> dict[str, object]:
 
             page.locator("#stockReportColumnSelector").click()
             page.locator("#stockReportColumnsAllButton").click()
-            page.locator("#stockReportRows thead", has_text="Дн. Центр").wait_for(timeout=10000)
+            if page.locator("#stockReportRows thead th").count() != 9:
+                raise AssertionError("All columns must not restore district stock or depletion")
             page.wait_for_timeout(250)
             if len(stock_report_requests) != 1:
                 raise AssertionError("stock report column visibility change must not fetch")

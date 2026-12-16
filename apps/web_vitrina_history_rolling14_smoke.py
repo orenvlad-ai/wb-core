@@ -342,11 +342,39 @@ def native_bridge(root):
             assert not status["compiler_constructed"] and status["recomputes"] == 0
             assert store.edition()["days"] == unchanged_refs
             assert store.read(date_from="2026-04-01", date_to="2026-04-01")["archive_status"]["backfill_required"] == ["2026-04-01"]
+            check_regional_header_transition()
             check_ready_transition(root, runtime, now)
             return {"native_recomputes": len(calls), "nochange_compiler_constructed": False,
                     "adapter_metadata_without_compiler": True,
                     "archive_refs_preserved": len(baseline_days) - len(calls)}
 
+
+
+def check_regional_header_transition():
+    from packages.application.web_vitrina_history_live_adapter import _active_labels, _previous_header_for_proof
+    metrics = {"stock_total": ("SKU", "WB", 1), "stock_ru_central": ("SKU", "Центр", 2),
+               "localizationPercent": ("SKU", "Локализация", 3)}
+    def legacy(roster):
+        return [[f"{nm}: {label}", f"SKU:{nm}|{key}"]
+                for key, (_, label, _) in metrics.items() for nm in roster]
+    def union(*headers):
+        by_id = {}
+        for rows in headers:
+            for row in rows:
+                by_id.setdefault(row[1], row)
+        return list(by_id.values())
+
+    newer, older = legacy([2, 3]), legacy([1, 2])
+    current = _active_labels(newer)
+    headers = union(_previous_header_for_proof(current, metrics, [1, 2]), _previous_header_for_proof(older, metrics, []))
+    assert headers == union(newer, older)
+    assert _active_labels(headers) == union(current, _active_labels(older))
+    rating = ["2: Rating", "SKU:2|feedbackRating"]
+    interleaved = [current[0], rating, *legacy([2])[1:]]
+    assert _previous_header_for_proof(interleaved[:2], metrics, [2, 3]) == interleaved
+    assert _previous_header_for_proof(interleaved[:2], metrics, []) == interleaved[:2]
+    current[0] = ["New name: WB", current[0][1]]
+    assert union(_previous_header_for_proof(current, metrics, [1, 2]), older) != headers
 
 
 def check_ready_transition(root, runtime, now):
@@ -358,17 +386,32 @@ def check_ready_transition(root, runtime, now):
     repo = Path(__file__).resolve().parents[1]
     contract = json.loads((repo / "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
     epoch = contract["formula_epoch"]
-    transitions = [contract.get(key, {}) for key in ("promo_ready_transition", "buyer_history_reader_transition")]
+    transitions = [contract.get(key, {}) for key in (
+        "promo_ready_transition", "buyer_history_reader_transition", "regional_ready_transition")]
     active = [transition for transition in transitions if epoch == transition.get("to")]
     if not active:
         # A later formula release must get its own ordinary invalidation.
         return
     transition, = active
+    dependency = transition["from"]
+    if transition == contract.get("regional_ready_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        reader = contract["buyer_history_reader_transition"]
+        assert dependency == reader["to"]
+        dependency = reader["from"]
+        assert _ready_dependency(epoch, contract) == dependency
+        for key in ("regional_ready_transition", "buyer_history_reader_transition"):
+            broken = deepcopy(contract)
+            broken[key]["previous_hashes"]["packages/application/web_vitrina_history_live_adapter.py"] = "0" * 64
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["regional_ready_transition"]["from"] = dependency
+        assert _ready_dependency(epoch, broken) == epoch
     def source(revision):
         return LiveNativeAdapter(db_path=runtime.db_path, runtime_dir=runtime.runtime_dir, cache_dir=root/"promo-proofs",
             now=now, date_from="2026-04-18", date_to="2026-04-20", formula_epoch=revision)
     store = HistoryStore(root / "promo-ready")
-    initial = update_live_history(adapter=source(transition["from"]), runtime=runtime, store=store, rolling14=True)
+    initial = update_live_history(adapter=source(dependency), runtime=runtime, store=store, rolling14=True)
     assert initial["recomputes"] == 3
     before = store.edition()
     updated = source(epoch)

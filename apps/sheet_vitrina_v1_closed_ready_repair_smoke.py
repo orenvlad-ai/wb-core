@@ -3,6 +3,7 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
+from itertools import groupby
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from unittest.mock import patch
 from apps import sheet_vitrina_v1_closed_backlog_smoke as backlog_fixture
 from apps.sheet_vitrina_v1_closed_backlog_smoke import Source, CYCLE
 from packages.application import sheet_vitrina_v1_live_plan as live
+from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
 from packages.application.sheet_vitrina_v1_closed_backlog import ClosedBacklog, ClosedBacklogConflict
 from packages.application.ready_publication import canonical, digest, readonly, ReadyPublicationConflict
 from packages.application.registry_upload_db_backed_runtime import _serialize_sheet_vitrina_plan
@@ -47,10 +49,33 @@ class DatedFinance(Source):
             diagnostics={'pagination': {'complete': True, 'terminal_status': 204}}))
 
 
-class RetainedRepairTests(unittest.TestCase):
+class RetainedRepairFixture(unittest.TestCase):
     setUpBase = backlog_fixture.BacklogTests.setUp
     seed_closed_cache = backlog_fixture.BacklogTests.seed_closed_cache
     pending = backlog_fixture.BacklogTests.pending
+
+    def seed_header(self, rows, metadata):
+        # Pre-retirement fixture (7a5eac2f): 7 totals and 7 blocks of 33 SKUs.
+        # Neither date supplied any regional/localization observation. Restore
+        # the original empty cells in registry order, without a new-format marker.
+        metadata.pop("previous_header_slots_v1", None)
+        state = self.runtime.load_current_state()
+        products = sorted((v for v in state.config_v2 if v.enabled), key=lambda v: v.display_order)
+        retired = sorted((m for m in state.metrics_v2 if m.enabled and m.show_in_data
+                          and m.metric_key in RETIRED_REGIONAL_METRIC_KEYS), key=lambda m: m.display_order)
+        result = []
+        for key, block in groupby(rows, key=lambda row: row[1].rsplit('|', 1)[-1]):
+            result.extend(block)
+            scope = {'total_stock_total': 'TOTAL', 'stock_total': 'SKU'}.get(key)
+            for metric in retired:
+                if metric.scope != scope:
+                    continue
+                if scope == 'TOTAL':
+                    result.append([f'Итого: {metric.label_ru}', f'TOTAL|{metric.metric_key}', '', ''])
+                else:
+                    result.extend([[f'{v.display_name}: {metric.label_ru}', f'SKU:{v.nm_id}|{metric.metric_key}', '', '']
+                                   for v in products])
+        return result
 
     def setUp(self):
         self.setUpBase()
@@ -77,11 +102,17 @@ class RetainedRepairTests(unittest.TestCase):
                     if metric == 'weighted_price_seller_discounted': row[index] = 500
                     if row[1] == f'SKU:{self.nm_ids[0]}|ads_sum': row[index] = 100
                     if metric in ('ads_drr', 'ads_drr_total'): row[index] = .2
+                rows = self.seed_header(rows, metadata)
+                metadata.setdefault("server_cell_presentation", {})["TOTAL|avg_localizationPercent"] = {
+                    DAY: {"missing_sku_count": 3}}
                 partial = dict(quality_state='partial', completeness_state='unknown_scope', missing_sku_count=None,
                     source='ads_partial_observed_v1', source_as_of_date=DAY, reason='Unknown campaign contribution.')
                 for identity in (f'SKU:{self.nm_ids[0]}|ads_sum', f'SKU:{self.nm_ids[0]}|ads_drr', 'TOTAL|ads_drr_total'):
                     metadata.setdefault('server_cell_presentation', {}).setdefault(identity, {})[DAY] = deepcopy(partial)
-                sheet = replace(sheet, rows=rows)
+                metadata["last_full_refresh_preservation"] = {
+                    "preserved_row_ids": ["TOTAL|avg_localizationPercent", "TOTAL|ads_drr_total"],
+                    "preserved_row_count": 2, "preserved_cell_count": 3}
+                sheet = replace(sheet, rows=rows, row_count=len(rows), write_rect=f'A1:D{len(rows)+1}')
             elif sheet.sheet_name == 'STATUS':
                 rows = deepcopy(sheet.rows)
                 for row in rows:
@@ -132,10 +163,19 @@ class RetainedRepairTests(unittest.TestCase):
         return self.runtime.save_sheet_vitrina_ready_snapshot(current_state=current, refreshed_at=STAMP,
             plan=plan, expected=expected, build_inputs=plan.metadata['publication_inputs'], _retained_closed_replay=True)
 
+
+class RetainedRepairTests(RetainedRepairFixture):
     def test_closed_sales_and_finance_without_fetch_preserve_other_cells(self):
         plan = self.candidate()
         self.assertEqual(list(self.backlog.status()['dates']), [DAY])
         rows = {r[1]: r[2] for s in plan.sheets if s.sheet_name == 'DATA_VITRINA' for r in s.rows}
+        self.assertEqual(plan.metadata["last_full_refresh_preservation"], {
+            "preserved_row_ids": ["TOTAL|ads_drr_total"], "preserved_row_count": 1})
+        self.assertNotIn("previous_header_slots_v1", self.original.metadata)
+        self.assertEqual(plan.metadata["previous_header_slots_v1"], [*range(40, 47), *range(95, 102)])
+        self.assertFalse(any(k.rsplit('|', 1)[-1] in RETIRED_REGIONAL_METRIC_KEYS for k in rows))
+        self.assertNotIn("TOTAL|avg_localizationPercent", rows)
+        self.assertNotIn("TOTAL|avg_localizationPercent", plan.metadata["server_cell_presentation"])
         self.assertEqual(rows[f'SKU:{self.nm_ids[0]}|orderCount'], 5)
         self.assertEqual(rows[f'SKU:{self.nm_ids[0]}|orderSum'], 3000)
         self.assertEqual(rows[f'SKU:{self.nm_ids[0]}|fin_buyout_rub'], 700.25)
@@ -424,9 +464,14 @@ class RetainedRepairTests(unittest.TestCase):
                 self.backlog.acknowledge(adapter=adapter, store=store, history_config=config)
             result = update_live_history(adapter=adapter, runtime=self.runtime, store=store, rolling14=False, backfill_dates=[DAY])
             self.assertEqual(result['status'], 'published', result)
+            published = store._current()
             self.backlog.acknowledge(adapter=adapter, store=store, history_config=config)
         self.assertEqual(self.backlog.status()['dates'][DAY]['state'], 'acknowledged')
+        self.assertEqual(store._current(), published)
+        self.assertEqual(self.raw('2026-10-09'), self.donor_raw)
         with closing(store._open_day(store.root/'objects'/(store.edition()['days'][DAY]+'.sqlite3'))) as conn:
+            self.assertFalse(any(row_id.rsplit('|', 1)[-1] in RETIRED_REGIONAL_METRIC_KEYS
+                                 for row_id, in conn.execute('SELECT row_id FROM cells')))
             def cell(identity):
                 return json.loads(zlib.decompress(conn.execute('SELECT payload FROM cells WHERE row_id=?', (identity,)).fetchone()[0]))
             self.assertEqual(cell(f'SKU:{self.nm_ids[0]}|orderCount')[0], 5)
@@ -440,6 +485,60 @@ class RetainedRepairTests(unittest.TestCase):
         self.assertEqual(ready_raw, self.raw(DAY))
         with readonly(self.runtime.db_path) as conn:
             self.assertEqual(count, conn.execute('SELECT count(*) FROM sheet_vitrina_v1_ready_publications WHERE as_of_date=?', (DAY,)).fetchone()[0])
+
+
+class TransferredHeaderTests(RetainedRepairFixture):
+    def seed_header(self, rows, metadata):
+        # A capital-only refresh can carry an older layout into the current
+        # registry. The donor had just the localization total enabled.
+        return [r for r in super().seed_header(rows, metadata)
+                if r[1].rsplit('|', 1)[-1] not in RETIRED_REGIONAL_METRIC_KEYS
+                or r[1] == 'TOTAL|avg_localizationPercent']
+
+    def test_proven_legacy_subset_keeps_exact_header(self):
+        from packages.application.web_vitrina_history_live_adapter import (
+            _previous_header_for_proof, LiveSourceUnavailable)
+        plan = self.candidate()
+        def labels(source):
+            return [r[:2] for s in source.sheets if s.sheet_name == 'DATA_VITRINA' for r in s.rows]
+        metrics = {m.metric_key: (m.scope, m.label_ru, m.display_order)
+                   for m in self.runtime.load_current_state().metrics_v2 if m.enabled and m.show_in_data}
+        slots = plan.metadata['previous_header_slots_v1']
+        hashes = plan.metadata['previous_header_hashes_v1']
+        self.assertEqual(slots, [40])
+        self.assertEqual(len(hashes), 1)
+        self.assertEqual(_previous_header_for_proof(labels(plan), metrics, slots, hashes), labels(self.original))
+        del metrics['avg_localizationPercent']
+        with self.assertRaisesRegex(LiveSourceUnavailable, 'previous_ready_header_unproven'):
+            _previous_header_for_proof(labels(plan), metrics, slots, hashes, [labels(plan)])
+        self.assertEqual(_previous_header_for_proof(labels(plan), metrics, slots, hashes,
+                                                   [labels(self.original)]), labels(self.original))
+        for invalid in (None, [], ['wrong'], hashes * 2):
+            with self.assertRaisesRegex(LiveSourceUnavailable, 'previous_ready_header_unproven'):
+                _previous_header_for_proof(labels(plan), metrics, slots, invalid)
+
+
+class MixedHeaderTests(RetainedRepairFixture):
+    def seed_header(self, rows, metadata):
+        # Deliberately inconsistent: new-format marker and a lone old total,
+        # even though this bundle declares all fourteen archived blocks.
+        legacy = super().seed_header(rows, dict(metadata))
+        return rows + [next(r for r in legacy if r[1] == 'TOTAL|avg_localizationPercent')]
+
+    def test_mixed_header_cannot_publish_history(self):
+        from packages.application.web_vitrina_history_live_adapter import (
+            LiveNativeAdapter, LiveSourceUnavailable, update_live_history)
+        self.assertEqual(len(self.original.metadata['previous_header_slots_v1']), 14)
+        plan = self.candidate()
+        self.assertEqual(plan.metadata['previous_header_slots_v1'], [141])
+        self.publish(plan)
+        _, store, config = backlog_fixture.BacklogTests.native(self)
+        adapter = LiveNativeAdapter(db_path=self.runtime.db_path, runtime_dir=self.runtime.runtime_dir,
+            cache_dir=self.root/'proofs', now=NOW, date_from=DAY, date_to=DAY, formula_epoch=config.formula_epoch)
+        with self.assertRaisesRegex(LiveSourceUnavailable, 'previous_ready_header_unproven'):
+            update_live_history(adapter=adapter, runtime=self.runtime, store=store, rolling14=False, backfill_dates=[DAY])
+        self.assertFalse((store.root/'CURRENT.json').exists())
+        self.assertEqual(self.raw('2026-10-09'), self.donor_raw)
 
 
 if __name__ == '__main__':

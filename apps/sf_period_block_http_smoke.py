@@ -31,7 +31,7 @@ def main() -> None:
     if result["result"]["count"] < 1:
         raise SystemExit(f"unexpected result count: {result['result']['count']}")
     first_item = result["result"]["items"][0]
-    for key in ("nm_id", "localization_percent", "feedback_rating"):
+    for key in ("nm_id", "feedback_rating"):
         if key not in first_item:
             raise SystemExit(f"missing expected field: {key}")
     print(f"normal: ok -> {result['result']['kind']}")

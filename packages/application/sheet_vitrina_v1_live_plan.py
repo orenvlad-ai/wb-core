@@ -68,7 +68,9 @@ from packages.application.sheet_vitrina_v1 import build_sheet_write_plan
 from packages.application.sheet_vitrina_v1_archived_metrics import (
     ARCHIVED_ONLY_SOURCE_KEYS,
     ARCHIVED_PUBLIC_METRIC_KEYS,
+    RETIRED_REGIONAL_METRIC_KEYS,
     filter_archived_public_metrics,
+    previous_header_slots,
 )
 from packages.application.sheet_vitrina_v1_buyout_percent import (
     capture_mature_buyout_percent_snapshots,
@@ -305,7 +307,7 @@ SOURCE_CLASSIFICATION_GROUPS = {
     "promo_by_price": "D_other_non_wb_or_browser_collector",
     SKU_ACTION_SOURCE_KEY: "F_webcore_confirmed_operator_events",
 }
-PERCENT_SOURCE_KEYS = {"ctr", "ctr_current", "localizationPercent"}
+PERCENT_SOURCE_KEYS = {"ctr", "ctr_current"}
 SEARCH_CTR_AVG_TOTAL_METRIC_KEY = "avg_ctr_current"
 SEARCH_CTR_SKU_METRIC_KEY = "ctr_current"
 SEARCH_VIEWS_SKU_METRIC_KEY = "views_current"
@@ -1196,6 +1198,10 @@ class SheetVitrinaV1LivePlanBlock:
         if (selected_source_keys.intersection({ONEC_STOCKS_SOURCE_KEY, ONEC_STOCKS_SOURCE_GROUP_ID})
                 or selected_metric_keys.intersection(ONEC_STOCKS_ARCHIVED_METRIC_KEYS)):
             raise ValueError("Сбор 1С отключён. Исторические данные доступны только для чтения.")
+        if selected_metric_keys & RETIRED_REGIONAL_METRIC_KEYS:
+            selected_metric_keys -= RETIRED_REGIONAL_METRIC_KEYS
+            if not selected_metric_keys:
+                raise ValueError("Выбранные показатели остатков и локализации сняты с расчёта.")
         if _include_archived_metrics_for_audit and (
             not selected_source_keys
             or not selected_source_keys.issubset(ARCHIVED_ONLY_SOURCE_KEYS)
@@ -1614,6 +1620,12 @@ class SheetVitrinaV1LivePlanBlock:
             plan,
             metadata={
                 **dict(getattr(plan, "metadata", {}) or {}),
+                "previous_header_slots_v1": previous_header_slots(
+                    item.metric_key for item in sorted(effective_metrics, key=lambda item: item.display_order)
+                    if item.enabled and item.show_in_data and (
+                        item.metric_key not in ARCHIVED_PUBLIC_METRIC_KEYS
+                        or item.metric_key in RETIRED_REGIONAL_METRIC_KEYS)
+                ) if not selected_metric_keys else [],
                 "sku_catalog_scopes": cycle_catalog.public(),
                 "local_derive_registry_fingerprint": _registry_state_fingerprint(current_state),
                 "weighted_seller_price_formula": {
@@ -2094,12 +2106,12 @@ class SheetVitrinaV1LivePlanBlock:
                     warehouse_granularity_complete = bool(
                         getattr(payload, "warehouse_granularity_complete", True)
                     )
-                    current_lookups.stocks_lookup = _stocks_vitrina_lookup(
-                        payload,
-                        warehouse_granularity_complete=(
-                            warehouse_granularity_complete
-                        ),
-                    )
+                    # Keep warehouse evidence on the source; the public evaluator
+                    # needs only the WB total, even if detailed rows return.
+                    current_lookups.stocks_lookup = {
+                        nm_id: {"stock_total": getattr(item, "stock_total", None)}
+                        for nm_id, item in _index_items_by_nm_id(payload).items()
+                    }
                     stock_items = list(getattr(payload, "items", []) or [])
                     if not _collect_only and all(hasattr(item, "stock_total") for item in stock_items):
                         projection = build_vitrina_incident_stock_projection(
@@ -4523,18 +4535,11 @@ class _MetricEvaluator:
             ("card_rating_lookup", "card_rating", 1.0),
             ("prices_lookup", "price_seller", 1.0),
             ("prices_lookup", "price_seller_discounted", 1.0),
-            ("sf_period_lookup", "localization_percent", 0.01),
             ("sf_period_lookup", "feedback_rating", 1.0),
             ("spp_lookup", "spp", 1.0),
             ("ads_bids_lookup", "ads_bid_search", 1.0),
             ("ads_bids_lookup", "ads_bid_recommendations", 1.0),
             ("stocks_lookup", "stock_total", 1.0),
-            ("stocks_lookup", "stock_ru_central", 1.0),
-            ("stocks_lookup", "stock_ru_northwest", 1.0),
-            ("stocks_lookup", "stock_ru_volga", 1.0),
-            ("stocks_lookup", "stock_ru_south_caucasus", 1.0),
-            ("stocks_lookup", "stock_ru_ural", 1.0),
-            ("stocks_lookup", "stock_ru_far_siberia", 1.0),
             ("ads_compact_lookup", "ads_views", 1.0),
             ("ads_compact_lookup", "ads_clicks", 1.0),
             ("ads_compact_lookup", "ads_atbs", 1.0),
@@ -4566,8 +4571,6 @@ class _MetricEvaluator:
             "addToWishlistCount",
         }:
             return slot_lookups.history_lookup.get(nm_id, {}).get(metric_key)
-        if metric_key == "localizationPercent":
-            return _lookup_attr(slot_lookups, "sf_period_lookup", nm_id, "localization_percent", 0.01)
         if metric_key == "feedbackRating":
             return _lookup_attr(slot_lookups, "sf_period_lookup", nm_id, "feedback_rating", 1.0)
         if metric_key in {"promo_participation", "promo_count_by_price", "promo_entry_price_best"}:
@@ -4774,8 +4777,6 @@ def _build_status_rows(
 
 
 def _metric_key_from_lookup(lookup_name: str, attribute: str) -> str:
-    if lookup_name == "sf_period_lookup" and attribute == "localization_percent":
-        return "localizationPercent"
     if lookup_name == "sf_period_lookup" and attribute == "feedback_rating":
         return "feedbackRating"
     return attribute
@@ -5858,49 +5859,6 @@ def _persisted_stocks_warehouse_region_map(
                 continue
             mapping.setdefault(warehouse_name, region_name)
     return mapping
-
-
-def _stocks_vitrina_lookup(
-    payload: Any | None,
-    *,
-    warehouse_granularity_complete: bool,
-) -> dict[int, Any]:
-    lookup = _index_items_by_nm_id(payload)
-    if warehouse_granularity_complete:
-        return lookup
-    regional_fields = {
-        "stock_ru_central",
-        "stock_ru_northwest",
-        "stock_ru_volga",
-        "stock_ru_south_caucasus",
-        "stock_ru_ural",
-        "stock_ru_far_siberia",
-        "stock_ru_central_north",
-        "stock_ru_central_east",
-        "stock_ru_central_south",
-    }
-    safe_lookup: dict[int, Any] = {}
-    for nm_id, item in lookup.items():
-        if isinstance(item, Mapping):
-            row = dict(item)
-        elif hasattr(item, "__dict__"):
-            row = dict(vars(item))
-        else:
-            row = {
-                field_name: getattr(item, field_name, None)
-                for field_name in (
-                    "nm_id",
-                    "stock_total",
-                    "in_way_to_client",
-                    "in_way_from_client",
-                    "wb_contour_total",
-                    *sorted(regional_fields),
-                )
-            }
-        for field_name in regional_fields:
-            row[field_name] = None
-        safe_lookup[int(nm_id)] = row
-    return safe_lookup
 
 
 def _resolve_as_of_date(value: str | None, *, now: datetime | None = None) -> str:

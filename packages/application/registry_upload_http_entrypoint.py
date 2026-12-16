@@ -154,6 +154,8 @@ from packages.application.sheet_vitrina_v1_onec_stocks import (
 )
 from packages.application.sheet_vitrina_v1_archived_metrics import (
     ARCHIVED_PUBLIC_METRIC_KEYS,
+    RETIRED_REGIONAL_METRIC_KEYS,
+    without_retired_regional_rows,
     active_refresh_summary,
     filter_archived_public_metrics,
 )
@@ -585,8 +587,6 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         "price_seller",
     ),
     "sf_period": (
-        "avg_localizationPercent",
-        "localizationPercent",
         "feedbackRating",
     ),
     "spp": (
@@ -605,19 +605,7 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
     ),
     "stocks": (
         "total_stock_total",
-        "total_stock_ru_central",
-        "total_stock_ru_northwest",
-        "total_stock_ru_volga",
-        "total_stock_ru_south_caucasus",
-        "total_stock_ru_ural",
-        "total_stock_ru_far_siberia",
         "stock_total",
-        "stock_ru_central",
-        "stock_ru_northwest",
-        "stock_ru_volga",
-        "stock_ru_south_caucasus",
-        "stock_ru_ural",
-        "stock_ru_far_siberia",
         TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
         TOTAL_OUR_WB_COST_CONFIRMED_SHARE_PCT_METRIC_KEY,
         OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
@@ -1515,7 +1503,8 @@ class RegistryUploadHttpEntrypoint:
         )
 
     def handle_sheet_plan_request(self, as_of_date: str | None = None) -> dict[str, Any]:
-        return asdict(self.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=as_of_date))
+        plan = self.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=as_of_date)
+        return asdict(without_retired_regional_rows(plan))
 
     def handle_sheet_status_request(self, as_of_date: str | None = None) -> dict[str, Any]:
         refresh_status = self.runtime.load_sheet_vitrina_refresh_status(as_of_date=as_of_date)
@@ -13822,6 +13811,9 @@ def _merge_source_group_ready_snapshot(
             f"{partial_plan.date_columns} != {previous_plan.date_columns}"
         )
 
+    metric_key_set -= RETIRED_REGIONAL_METRIC_KEYS
+    previous_plan = without_retired_regional_rows(previous_plan)
+    partial_plan = without_retired_regional_rows(partial_plan)
     previous_data = _require_sheet(previous_plan, "DATA_VITRINA")
     partial_data = _require_sheet(partial_plan, "DATA_VITRINA")
     previous_status = _require_sheet(previous_plan, "STATUS")
@@ -14149,6 +14141,7 @@ def _with_full_refresh_metadata(
     metadata.pop("weighted_seller_price_history_preserved_dates", None)
     plan = replace(plan, metadata=metadata)
     if previous_plan is not None:
+        previous_plan = without_retired_regional_rows(previous_plan)
         plan, preservation_summary = _preserve_unconfirmed_source_cells_from_previous_plan(
             plan=plan,
             previous_plan=previous_plan,
