@@ -241,22 +241,23 @@ def _evaluate(runtime, part, old, now, check, prior_check=None):
     day = default_business_as_of_date(now)
     if old and old["as_of_date"] > day:
         return old
-    if not old or old["as_of_date"] != day:
-        previous = None
-        if old or prior_check:
-            # On restart reconstruct only the last display, never write a past
-            # date or run a historical collection. Skip unobserved intervening days.
-            end = _slot(day) - timedelta(hours=6, microseconds=1)
-            prior_day = default_business_as_of_date(end)
-            prior = old if old and old["as_of_date"] == prior_day else _new(part, prior_day, old and old["display"])
-            try:
-                previous = _evaluate(runtime, part, prior, end, prior_check)["display"]
-            except CheckMismatch:
-                # An ineligible prior recovery cannot block the new date.
-                previous = _evaluate(runtime, part, prior, end, None)["display"] if old else None
-        state = _new(part, day, previous)
-    else:
-        state = dict(old)
+    rollover = not old or old["as_of_date"] != day
+    state = _new(part, day, None) if rollover else dict(old)
+    if (rollover and old) or prior_check:
+        # Reconstruct only the prior display at the end of its business day.
+        # A retry must keep today's clock, pending check and admission intact.
+        end = _slot(day) - timedelta(hours=6, microseconds=1)
+        prior_day = default_business_as_of_date(end)
+        previous = old and old["display"] if rollover else state["previous"]
+        prior = old if old and old["as_of_date"] == prior_day else _new(part, prior_day, previous)
+        try:
+            restored = _evaluate(runtime, part, prior, end, prior_check)
+            if rollover or restored["check"]:
+                state["previous"] = restored["display"]
+        except CheckMismatch:
+            # An ineligible prior recovery cannot block the new date.
+            if rollover and old:
+                state["previous"] = _evaluate(runtime, part, prior, end, None)["display"]
     if part == "main":
         _journal(runtime, state, now)
     if check:
@@ -287,15 +288,26 @@ def _update(runtime, part, now, check=None, *, wait=False, publisher=None):
         old = read_private(path, optional=True)
         prior_check = None
         day = default_business_as_of_date(now)
-        if publisher and (not old or old["as_of_date"] < day):
+        retry = old and old["as_of_date"] == day and old.get("prior_unavailable")
+        if publisher and (not old or old["as_of_date"] < day or retry):
             # A crash may have happened after SQLite COMMIT but before this
             # projection. Restore the prior display and today's clock atomically.
             from packages.application.day_indicator_delivery import load_check
             try:
                 prior_check = load_check(publisher, part, _slot(day) - timedelta(hours=6, microseconds=1))
+                retry = False
             except Exception as exc:
-                LOG.warning("Prior day %s unavailable (%s)", part, type(exc).__name__)
+                if not retry:
+                    LOG.warning("Prior day %s unavailable (%s)", part, type(exc).__name__)
+                retry = True
         state = _evaluate(runtime, part, old, now, check, prior_check)
+        if state["as_of_date"] == day:
+            display = state["display"]
+            if (retry and (display["displayed_date"] != day or display["color"] == "gray"
+                           and (part == "main" or now < _slot(day)))):
+                state["prior_unavailable"] = True
+            else:
+                state.pop("prior_unavailable", None)
         if state != old:
             _atomic(path, state)
             fd = os.open(runtime, os.O_RDONLY)

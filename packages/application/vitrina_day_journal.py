@@ -90,10 +90,27 @@ def morning_run(runtime: Path, slot: datetime, now: datetime) -> dict:
         return {"status": "unknown"}
 
 
-def _completed_recovery(runtime, row, slot, now, failed_at):
-    """A failed owner cannot go green. Require a successor covering its exact seal."""
+def _eligible(run, slot, morning):
+    """A separate attempt must follow the morning outcome or the missed-start deadline."""
+    status = morning.get("status")
+    if not status or status == "unknown":
+        return False
+    if run["cycle_id"] == morning.get("cycle_id"):
+        return status in FINISHED
+    entered = instant(run["first_stage_at"])
+    if morning.get("finished_at"):
+        return entered >= instant(morning["finished_at"])
+    if status in FAILED | {"refused"}:
+        return entered >= slot
+    if status in ACTIVE and morning.get("first_stage_at"):
+        return False
+    return entered > slot + timedelta(minutes=15)
+
+
+def _completed_recovery(runtime, row, slot, now, owner_end, morning):
+    """Only a finished, eligible successor can carry the original owner's exact seal."""
     proof = row["confirmation"]
-    if not proof or instant(proof["confirmed_at"]) < failed_at:
+    if not proof or instant(proof["confirmed_at"]) < owner_end:
         return None
     store = CycleReceiptStore(runtime, lambda: "")
     # Only this business day's scheduled slots and the last manual request.
@@ -118,12 +135,13 @@ def _completed_recovery(runtime, row, slot, now, failed_at):
             if not receipt or receipt["status"] not in FINISHED:
                 continue
             marker = receipt["day_publication"]["main"]
-            if (marker["reason"] or any(marker[k] != row[k] for k in
+            if (marker["reason"] != "" or type(marker["sequence"]) is not int or any(marker[k] != row[k] for k in
                     ("day", "operation_id", "revision", "sequence"))
                     or marker["confirmed_at"] != proof["confirmed_at"]):
                 continue
             run = _receipt_run(receipt, slot, now)
-            if (instant(run["first_stage_at"]) >= failed_at
+            if (run["cycle_id"] != (row["recovery_origin"] or row)["operation_id"]
+                    and _eligible(run, slot, morning) and instant(run["first_stage_at"]) >= owner_end
                     and instant(run["finished_at"]) >= instant(proof["confirmed_at"])):
                 runs.append(run)
         except JOURNAL_ERRORS:
@@ -154,9 +172,15 @@ def publication_run(runtime, row, slot, now):
         if sequence == row["sequence"] and (marker["reason"] != row["reason"]
                 or marker["confirmed_at"] != (row["confirmation"] or {}).get("confirmed_at")):
             raise CheckMismatch("conflicting publication outcome")
-    if run["status"] in FAILED:
-        failed_at = run["finished_at"] or run["first_stage_at"]
-        return _completed_recovery(runtime, row, slot, now, instant(failed_at)) if failed_at else None
+    if run["status"] in FAILED or receipt["trigger_kind"] == "manual":
+        # A successful early manual check seals the data but cannot certify
+        # a scheduled start. A later cycle inherits the seal's operation_id.
+        morning = morning_run(runtime, slot, now)
+        if morning["status"] == "unknown":
+            return None
+        if run["status"] in FAILED or not _eligible(run, slot, morning):
+            end = run["finished_at"] or run["first_stage_at"]
+            return _completed_recovery(runtime, row, slot, now, instant(end), morning) if end else None
     return run
 
 
@@ -180,21 +204,6 @@ def completed_check_run(runtime: Path, cycle_id: str, slot: datetime, checked: d
         return None  # Incomplete evidence, keep the same pending check.
     if run["status"] not in FINISHED:
         raise CheckMismatch("cycle has no final result")
-    if cycle_id == morning.get("cycle_id"):
-        if morning["status"] not in FINISHED:
-            raise CheckMismatch("morning result not confirmed")
-    else:
-        # A separate attempt cannot stand in for the 05:00 start. Only a
-        # later completed recovery can supersede a fault or a missed start.
-        earliest = slot + timedelta(minutes=15)
-        if morning.get("finished_at"):
-            earliest = instant(morning["finished_at"])
-        elif morning["status"] in FAILED | {"refused"}:
-            earliest = slot
-        elif morning["status"] in ACTIVE and morning.get("first_stage_at"):
-            raise CheckMismatch("morning cycle still active")
-        if (instant(run["first_stage_at"]) < earliest
-                or (morning["status"] not in FAILED | FINISHED | {"refused"}
-                    and instant(run["first_stage_at"]) == earliest)):
-            raise CheckMismatch("recovery predates morning outcome")
+    if not _eligible(run, slot, morning):
+        raise CheckMismatch("recovery predates morning outcome")
     return run

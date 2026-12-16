@@ -254,6 +254,85 @@ class DeliveryTests(unittest.TestCase):
         side = restart(self.runtime, at("05:15", 15))["main"]
         self.assertEqual((side["color"], side["displayed_date"]), ("red", "2026-12-14"))
 
+    def test_early_manual_seal_needs_later_full_run_with_same_confirmation(self):
+        manual = cycle(self.root, at("05:00"), first=at("05:01"), manual=True)
+        self.case.now = at("05:10")
+        self.case.service.observe(DAY, "main", operation_id=manual["cycle_id"],
+                                  planned_at=manual["slot_utc"], started_at=manual["started_at"])
+        finish(self.root, manual, at("05:20"))
+        self.verify("main", "05:21")
+        sealed = publication.committed_result(self.runtime, DAY, "main")
+        self.assertEqual(self.deliver("05:22")["main"]["color"], "red")
+        later = cycle(self.root, at("08:00"), first=at("08:01"))
+        later["day_publication"] = publication.cycle_evidence(
+            self.entry, later, SimpleNamespace(candidate_root=self.case.root))
+        self.store.write(later)
+        self.assertEqual(self.deliver("08:02")["main"]["color"], "red")
+        finish(self.root, later, at("08:30"))
+        for key in ("operation_id", "revision", "sequence", "confirmed_at", "day", "reason"):
+            with self.subTest(key=key):
+                altered = deepcopy(later)
+                altered["day_publication"]["main"][key] = "foreign"
+                self.store.write(altered)
+                self.assertEqual(self.deliver("08:31")["main"]["color"], "red")
+        self.store.write(later)
+        side = self.deliver("08:32")["main"]
+        self.assertEqual((side["start"], side["color"]), ("missed", "green"))
+        self.assertEqual(side["result_run"]["cycle_id"], later["cycle_id"])
+        self.assertEqual(side["check"]["publication"]["confirmation_id"], sealed["generation"])
+        self.assertEqual(side["confirmed_at"], at("08:30").isoformat())
+        self.assertEqual(publication.committed_result(self.runtime, DAY, "main"), sealed)
+        remove_projection(self.runtime)
+        self.assertEqual(restart(self.runtime, at("09:00"))["main"], side)
+
+    def test_prior_seal_retried_after_unavailable_first_rollover_read(self):
+        run = self.start()
+        finish(self.root, run, at("05:30"))
+        self.verify("main", "05:31")
+        self.finance("06:00")
+        self.verify("finance", "06:01")
+        remove_projection(self.runtime)
+        with patch.object(publication, "committed_result", side_effect=OSError):
+            self.assertEqual(restart(self.runtime, at("23:01"))["main"]["color"], "gray")
+        recovered = restart(self.runtime, at("23:02"))
+        for side in recovered.values():
+            self.assertEqual((side["displayed_date"], side["color"]), (DAY, "green"))
+        before = {p: p.stat().st_mtime_ns for p in self.root.glob(".vitrina-day-*.json")}
+        late = restart(self.runtime, at("04:59", 15))
+        self.assertEqual(late, recovered)
+        self.assertEqual(before, {p: p.stat().st_mtime_ns for p in before})
+        remove_projection(self.runtime)
+        self.assertEqual(restart(self.runtime, at("04:59", 15)), late)
+        self.assertEqual(restart(self.runtime, at("05:15", 15))["main"]["color"], "red")
+
+    def test_manual_successor_must_start_strictly_after_missed_slot(self):
+        manual = cycle(self.root, at("05:00"), first=at("05:01"), manual=True)
+        self.case.now = at("05:05")
+        self.case.service.observe(DAY, "main", operation_id=manual["cycle_id"],
+                                  planned_at=manual["slot_utc"], started_at=manual["started_at"])
+        finish(self.root, manual, at("05:10"))
+        self.verify("main", "05:11")
+        for first, expected in (("05:15", "red"), ("05:17", "green")):
+            later = cycle(self.root, at("05:00"), first=at(first), accepted=at(first), manual=True, key=first)
+            later["day_publication"] = publication.cycle_evidence(
+                self.entry, later, SimpleNamespace(candidate_root=self.case.root))
+            finish(self.root, later, at(first))
+            self.assertEqual(self.deliver(first)["main"]["color"], expected)
+
+    def test_partial_delivery_bounds_identifiers_and_never_copies_raw_errors(self):
+        self.case.data["main"] = replace(self.case.data["main"], evidence=dict(
+            missing_nm_ids=list(range(1, 301)), unknown_scope=True, reason="metric_coverage_incomplete",
+            reason_count=130, reasons=[dict(code="not_published", source=f"metric_{n}", nm_id=n,
+                                           reason="private exception") for n in range(1, 131)]))
+        run = self.start()
+        finish(self.root, run, at("05:30"))
+        check = self.deliver("05:31")["main"]["check"]
+        self.assertEqual(check["missing_nm_ids"], list(range(1, 257)))
+        self.assertIn("256 из 300", check["details"])
+        self.assertIn("128 из 130", check["details"])
+        self.assertLessEqual(len(check["details"]), 4096)
+        self.assertNotIn("private exception", json.dumps(check))
+
     def test_finance_wait_and_unexplained_difference_survive_lost_callback(self):
         self.finance("05:00", "finance_unreconciled")
         self.assertEqual(self.deliver("17:59")["finance"]["color"], "gray")
@@ -320,6 +399,37 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(result["finance"]["color"], "green")
         write(original)
         self.assertEqual(restart(self.runtime, at("06:01"))["main"]["color"], "green")
+
+
+class PartialDeliveryTests(unittest.TestCase):
+    @patch("packages.application.sheet_vitrina_v1_cycle.process_identity", return_value="offline")
+    def test_missing_view_count_crosses_the_real_receipt_and_publisher(self, _):
+        from apps import day_publication_inputs_smoke as inputs
+        case = inputs.BridgeTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        root = case.runtime.runtime_dir
+        run = cycle(root, at("05:00", 15), first=at("05:01", 15))
+        del case.receipts[inputs.ev.SELLER]["facts"]["101"]["view_count"]
+        del case.receipts[inputs.ev.SELLER]["sku_values"]["view_count"]["101"]
+        case.values["SKU:101|view_count"] = None
+        body = case.service.observe(inputs.DAY, "main", operation_id=run["cycle_id"],
+            planned_at=run["slot_utc"], started_at=run["started_at"], prepared=case.prepared())
+        finish(root, run, at("05:30", 15), "degraded")
+        result = delivery.deliver_committed(case.runtime, at("05:31", 15))["main"]
+        self.assertEqual(result["color"], "yellow")
+        check = result["check"]
+        self.assertEqual(check["missing_nm_ids"], [101])
+        for name in ("view_count", "not_published", inputs.ev.SELLER, "fact_missing"):
+            self.assertIn(name, check["details"])
+            self.assertNotIn(name, result["tooltip"])
+        self.assertEqual(check["rules_version"], body["accepted"]["rules_version"])
+        self.assertEqual(check["scope_version"], body["accepted"]["catalog"]["day_scope"]["scope_version"])
+        self.assertEqual(check["source_version"], delivery.digest(delivery.canonical({
+            name: source["version"] for name, source in body["accepted"]["sources"].items()})))
+        self.assertIsNone(check["publication"])
+        remove_projection(case.runtime)
+        self.assertEqual(restart(case.runtime, at("06:00", 15))["main"], result)
 
 
 if __name__ == "__main__":

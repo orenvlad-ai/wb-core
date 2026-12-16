@@ -337,6 +337,7 @@ def committed_result(runtime, day, part, *, timeout=5):
     delivery = body.get('delivery') or {}
     versions = body.get('versions') or {}
     proof = None
+    diagnostics = {}
     if body.get('confirmed_at'):
         from packages.application.web_vitrina_history_compiler import digest as content_digest
         material = {k: v for k, v in accepted.items() if k not in ('revision', 'catalog_version')}
@@ -348,6 +349,19 @@ def committed_result(runtime, day, part, *, timeout=5):
                 or content_digest(accepted['cells']) != delivery['history']['content']):
             raise DayChanged('day_receipt_unproven')
         proof = dict(confirmed_at=body['confirmed_at'], ready=delivery['ready'], history=delivery['history'])
+    elif not body.get('finance_failure'):
+        # Only dated omissions proved by the evaluator. An unavailable whole
+        # report does not make every requested SKU a known individual gap.
+        evidence = accepted.get('evidence') or {}
+        missing = evidence.get('missing_nm_ids', [])
+        diagnostics = dict(
+            missing_nm_ids=missing[:256], missing_count=len(missing),
+            unknown_scope=evidence.get('unknown_scope') is True,
+            reasons=[{k: item.get(k) for k in ('source', 'code', 'nm_id')}
+                     for item in evidence.get('reasons', [])[:128]],
+            reason_count=evidence.get('reason_count', 0),
+            gaps=[dict(source=key, code=gap.get('reason'), state=gap.get('state'),
+                       attempts=gap.get('attempts')) for key, gap in list(accepted['gaps'].items())[:16]])
     return dict(day=day, part=part, operation_id=body['operation_id'], sequence=body.get('sequence', 0),
         generation=body['generation'], planned_at=body['planned_at'], started_at=body['started_at'],
         accepted_at=body['accepted_at'], recovery_origin=body.get('recovery_origin'),
@@ -355,7 +369,7 @@ def committed_result(runtime, day, part, *, timeout=5):
         reason=body['reason'], revision=accepted['revision'], rules_version=accepted['rules_version'],
         scope_version=accepted['catalog'].get('day_scope', {}).get('scope_version'),
         source_versions={k: v['version'] for k, v in accepted['sources'].items()},
-        versions=versions, confirmation=proof)
+        versions=versions, confirmation=proof, diagnostics=diagnostics)
 
 
 @contextmanager
