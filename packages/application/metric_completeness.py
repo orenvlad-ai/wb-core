@@ -6,7 +6,7 @@ import re
 
 from packages.application.ads_spend_presentation import REASONS as SPEND_ISSUES
 from packages.application.metric_day_evidence import (
-    ADS, BUYER, ORDERS, SEARCH, SELLER, STOCK, WB, Evidence, instant, number,
+    ADS, BUYER, CAPITAL, ORDERS, SEARCH, SELLER, STOCK, WB, Evidence, instant, number,
 )
 from packages.application.metric_directory_catalog import (
     INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_FBS_TOTAL_KEY, RATIOS,
@@ -326,6 +326,10 @@ class _Day:
                 return _failed(source, error, nm if error == "not_covered" else 0)
         if scope == "active" and proof.activity[nm] == "unknown" and not number(value):
             return _failed("activity", "activity_unknown", nm)
+        if (spec["scope"] == "economic" and proof.dated_economics
+                and self.value(nm, "orderCount") and not _confirmed(
+                    self.value(nm, "our_wb_unit_cost_rub"), proof.fact(CAPITAL, nm, "our_wb_unit_cost_rub"))):
+            return _failed(key, "valuation", nm)
         gap = self._gap(key, nm, spec, value)
         if gap:
             return gap
@@ -451,6 +455,12 @@ class _Day:
         if spec["gap"] == "no_offer" and fact.get("offer") is False and not number(value):
             return Check(False, note="По полной выгрузке нет предложения.")
         if spec["scope"] == "economic" and not number(value):
+            if proof.dated_economics:
+                accepted = proof.proxy_v4.get(f"SKU:{nm}", {}).get("values", {})
+                if key not in accepted or accepted[key] is not None or value not in (None, ""):
+                    return _failed(key, "incomplete_calculation", nm)
+                if self.value(nm, "orderCount") or self.value(nm, "ads_sum"):
+                    return Check(False, note="Для расчёта маржи подтверждён нулевой знаменатель.")
             if not self.value(nm, "orderCount") and not self.value(nm, "ads_sum"):
                 return Check(False, note="Подтверждено отсутствие заказов и рекламных расходов.")
         return None
@@ -561,6 +571,8 @@ class _Day:
                     errors.add(Issue(row_id, "incomplete_calculation"))
                 elif not _confirmed(self.values[row_id], fact):
                     errors.add(Issue(row_id, "different_value"))
+                elif spec["scope"] == "economic" and fact.get("preliminary"):
+                    note = "Предварительно. Подтверждена оценка всего количества."
         return row_id, Check(not waiting, frozenset(errors), note), required, actual
 
 
@@ -693,6 +705,8 @@ def coverage_operands(by_date, requested):
                 continue
             levels = rule["levels"]
             inputs = list(levels[level]["inputs"])
+            if levels[level]["scope"] == "economic" and context.get("proxy_v4"):
+                inputs.append("our_wb_unit_cost_rub")
             if level != "SKU" and "SKU" in levels and key != "weighted_price_seller_discounted":
                 inputs.append(levels["SKU"]["key"])
             if key == "buyoutPercent":
@@ -732,6 +746,8 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
                 spend_issues[nm] = codes[reason]
         decision = evaluate_day(context, values=values, today=today, buyout=(buyout_by_date or {}).get(day),
                                 spend_issues=spend_issues)
+        proxy = context.get("proxy_v4")
+        scopes = proxy.get("scopes") if isinstance(proxy, dict) else None
         excluded = {k for identity, policy in context["rules"]["policies"].items()
                     if policy["role"] == "retired" for k in identity.split("::")[1:]}
         sku_metrics = {p["levels"]["SKU"]["key"] for p in context["rules"]["policies"].values()
@@ -755,6 +771,14 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
                              quality_reason=_MESSAGES["catalog_unknown"])
             info = dict(presentation.get(day, {}))
             state = check["completeness_state"]
+            if (state == "complete" and scope.startswith("GROUP:") and isinstance(scopes, dict)
+                    and isinstance(scopes.get(scope), dict) and key in scopes[scope].get("values", {})):
+                from packages.application.metric_day_proxy import group_matches
+                if not group_matches(proxy, scope, info):
+                    state = "unknown_scope"
+                    check = dict(check, missing_sku_count=None, quality_reason=_MESSAGES["incomplete_calculation"])
+                elif scopes[scope]["preliminary"] and number(values.get(rid)):
+                    info.update(quality_state="preliminary", quality_label="Предварительно", tone="warning")
             legacy_warning = info.get("completeness_state") in ("partial", "unknown_scope")
             info.update(completeness_state=state, missing_sku_count=check["missing_sku_count"],
                         metric_day_rule=decision["rules_version"])
