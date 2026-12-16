@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 from apps.wb_spp_tester_browser_smoke import _LocalSppUiServer, _open_manual_panel
 from apps.wb_spp_tester_smoke import PRIMARY_NM, _payload
 from packages.application import operator_spp_jobs as operator
+from packages.application.business_data_procedure_admission import admission_idle, initialize_admission
 from packages.application.wb_spp_tester import WbSppTesterError
 from packages.application.operator_operations import journal, read_acceptance
 from packages.application.change_registry import ATTEMPT_EVENTS_TABLE
@@ -115,6 +116,107 @@ def _open_stable_manual_panel(page, base_url):
     }''', timeout=7000)
 
 
+class FixtureLifetime(unittest.TestCase):
+    def test_wait_for_inflight_window_before_cleanup(self):
+        from packages.application.web_vitrina_window_v3 import WindowV3Service
+
+        started = threading.Event()
+        draining = threading.Event()
+        with fixture() as f:
+            window = WindowV3Service(f.entrypoint.web_vitrina_block)
+            f.server.RequestHandlerClass._window_v3_service = window
+            shutdown = window._executor.shutdown
+
+            def observe_shutdown(wait=True, *, cancel_futures=False):
+                if wait:
+                    draining.set()
+                shutdown(wait=wait, cancel_futures=cancel_futures)
+
+            def read_window():
+                started.set()
+                self.assertTrue(draining.wait(5))
+                self.assertTrue(f.spp_block.runtime_dir.is_dir())
+                return threading.current_thread()
+
+            window._executor.shutdown = observe_shutdown
+            future = window._executor.submit(read_window)
+            self.assertTrue(started.wait(5))
+        self.assertTrue(future.done())
+        self.assertFalse(future.result().is_alive())
+        self.assertFalse(f.spp_block.runtime_dir.exists())
+
+    def test_join_after_job_retirement_through_admission_release(self):
+        retired = threading.Event()
+        joining = threading.Event()
+        with fixture() as f:
+            block = f.spp_block
+            root = block.runtime_dir
+            initialize_admission(root)
+            release = block._release_execution_lock
+            cleanup = f.tmp.cleanup
+
+            def hold_after_pop(handle, *, job_id):
+                worker = threading.current_thread()
+                join = worker.join
+
+                def observed_join(timeout=None):
+                    joining.set()
+                    join(timeout)
+
+                worker.join = observed_join
+                try:
+                    self.assertNotIn(job_id, block._threads)
+                    self.assertEqual(admission_idle(root)["reason"], "admitted_writer_running")
+                    retired.set()
+                    self.assertTrue(joining.wait(5), "fixture did not join the retired worker")
+                    self.assertTrue(root.is_dir())
+                finally:
+                    release(handle, job_id=job_id)
+
+            def check_cleanup():
+                self.assertTrue(admission_idle(root)["idle"])
+                cleanup()
+
+            block._release_execution_lock = hold_after_pop
+            f.tmp.cleanup = check_cleanup
+            sc = scope(f)
+            block.start(body(), actor=sc.native_actor, operator_scope=sc, run_async=True)
+            self.assertTrue(retired.wait(10))
+        self.assertTrue(joining.is_set())
+        self.assertFalse(root.exists())
+
+    def test_worker_error_reaches_caller(self):
+        def fail():
+            raise RuntimeError("synthetic worker failure")
+
+        with self.assertRaises(ExceptionGroup) as raised, fixture() as f:
+            worker = threading.Thread(target=fail)
+            f.watch_worker(worker)
+            worker.start()
+        self.assertEqual(len(raised.exception.exceptions), 1)
+        self.assertIsInstance(raised.exception.exceptions[0], RuntimeError)
+        self.assertEqual(str(raised.exception.exceptions[0]), "synthetic worker failure")
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(f.spp_block.runtime_dir.exists())
+
+    def test_timeout_preserves_live_runtime(self):
+        release = threading.Event()
+        worker = threading.Thread(target=release.wait, args=(10,), name="held-spp-worker")
+        def finish():
+            release.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            f.tmp.cleanup()
+
+        with self.assertRaisesRegex(TimeoutError, "held-spp-worker"), fixture() as f:
+            f.stop_timeout = 1.5
+            f.watch_worker(worker)
+            worker.start()
+            self.addCleanup(finish)
+        self.assertTrue(worker.is_alive())
+        self.assertTrue(f.spp_block.runtime_dir.is_dir())
+
+
 class Native(unittest.TestCase):
     def test_accept_before_preflight_and_same_id_race(self):
         with fixture() as f:
@@ -126,7 +228,7 @@ class Native(unittest.TestCase):
                 try:f.spp_block.start(command,actor=sc.native_actor,operator_scope=sc,run_async=False)
                 except Exception as e:errors.append(e)
             with patch.object(f.spp_block,'_require_buyer_session',side_effect=held):
-                thread=threading.Thread(target=run);thread.start();self.assertTrue(entered.wait(5))
+                thread=threading.Thread(target=run);f.watch_worker(thread);thread.start();self.assertTrue(entered.wait(5))
                 path=f.spp_block._job_path(operator.job_id(command['request_id'],sc));before=file_digest(path)
                 with patch.object(f.spp_block,'_capture_baseline',side_effect=AssertionError('GET performed provider read')):
                     recovered=f.spp_block.status({'request_id':command['request_id']},operator_scope=sc)

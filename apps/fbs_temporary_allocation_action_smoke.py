@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import datetime,timedelta,timezone
 import hashlib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -323,7 +324,7 @@ class TemporaryAllocationFullActionTests(unittest.TestCase):
         receipt.freeze_scope(self.now);receipt.validate_sources_readonly(now=self.now)
         store=HistoryStore(directory/'history')
         adapter=LiveNativeAdapter(db_path=sim.db_path,runtime_dir=sim.runtime_dir,cache_dir=directory/'proofs',now=self.now,
-            date_from='2026-10-27',date_to='2026-11-02',formula_epoch='local-temporary-fbs')
+            date_from='2026-10-27',date_to='2026-11-02',formula_epoch='local-temporary-fbs',historical_receipt=receipt)
         result=update_live_history(adapter=adapter,runtime=sim,store=store,max_recomputes=31,
             deadline_monotonic=time.monotonic()+45,rolling14=False,group_blocks=True,backfill_dates=list(receipt.dates))
         self.assertIn(result['status'],{'published','unchanged'})
@@ -536,7 +537,7 @@ class TemporaryAllocationFullActionTests(unittest.TestCase):
         receipt.freeze_scope(self.now);receipt.validate_sources_readonly(now=self.now)
         store=HistoryStore(directory/'history')
         adapter=LiveNativeAdapter(db_path=sim.db_path,runtime_dir=sim.runtime_dir,cache_dir=directory/'proofs',now=self.now,
-            date_from='2026-10-26',date_to='2026-11-02',formula_epoch='local-closed-receipts')
+            date_from='2026-10-26',date_to='2026-11-02',formula_epoch='local-closed-receipts',historical_receipt=receipt)
         history=update_live_history(adapter=adapter,runtime=sim,store=store,max_recomputes=31,
             deadline_monotonic=time.monotonic()+45,rolling14=False,group_blocks=True,backfill_dates=list(receipt.dates))
         self.assertIn(history['status'],{'published','unchanged'})
@@ -819,10 +820,10 @@ class TemporaryAllocationFullActionTests(unittest.TestCase):
                 conn.execute(f'UPDATE {action.docs.DOCUMENTS_TABLE} SET posted_manifest_sha256=? WHERE document_id=?',(saved,identity))
                 for trigger in triggers:conn.execute(trigger[1])
         receipt=historical_history.pending_receipt(sim).freeze_scope(later);receipt.validate_sources_readonly(now=later)
-        directory=self.root.parent/'ordinary-descendant-proof'
+        directory=Path(self.enterContext(TemporaryDirectory(prefix='ordinary-descendant-proof-')))
         store=HistoryStore(directory/'history')
         adapter=LiveNativeAdapter(db_path=sim.db_path,runtime_dir=sim.runtime_dir,cache_dir=directory/'descendant-proofs',now=later,
-            date_from=min(manifest['plan']['scope']['dates']),date_to=day,formula_epoch='local-temporary-fbs')
+            date_from=min(manifest['plan']['scope']['dates']),date_to=day,formula_epoch='local-temporary-fbs',historical_receipt=receipt)
         updated=update_live_history(adapter=adapter,runtime=sim,store=store,max_recomputes=31,
             deadline_monotonic=action.time.monotonic()+45,rolling14=False,group_blocks=True,backfill_dates=list(receipt.dates))
         self.assertIn(updated['status'],{'published','unchanged'})

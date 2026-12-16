@@ -123,7 +123,7 @@ def finalize(runtime, *, config, now=None):
     today=current_business_date_iso(now)
     first=min(receipt.dates[0],(datetime.fromisoformat(today)-timedelta(days=13)).date().isoformat())
     adapter=LiveNativeAdapter(db_path=runtime.db_path,runtime_dir=runtime.runtime_dir,cache_dir=Path(config.candidate_root)/'proofs',now=now,
-        date_from=first,date_to=today,formula_epoch=config.formula_epoch)
+        date_from=first,date_to=today,formula_epoch=config.formula_epoch,historical_receipt=receipt)
     native=receipt.validate_native_readonly(adapter=adapter,store=HistoryStore(Path(config.candidate_root)/'history'),now=now)
     require(all(native['native'][d]==ack['native'][d] for d in receipt.dates),'historical_completion_history_current_changed')
     # Finance's native dependency and target CAS run while the book owner is

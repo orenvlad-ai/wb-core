@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import time
 import json
 
+from packages.application.fulfillment_capital import KEYS as FULFILLMENT_KEYS
 from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
 from packages.business_time import current_business_date_iso
 from packages.application.web_vitrina_compact_table import CELL_DEFAULTS, CELL_FIELDS
@@ -64,8 +65,11 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         column = json.loads(json.dumps(catalog["date_column_template"], ensure_ascii=False).replace("{date}", day))
         column.update(id="date:" + day, accessor_key="date:" + day, header=day)
         columns.append(column)
+    legacy = {day for day, proof in page.get("fulfillment_by_date", {}).items()
+              if proof.get("reason") == "legacy_requires_review"}
     rows = []
     for row in page["rows"]:
+        affected = row["row_id"].partition("|")[2] in FULFILLMENT_KEYS
         values = []
         for index, column in enumerate(columns):
             key = column["id"]
@@ -73,6 +77,11 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
                 cell = [row["row_order"], str(row["row_order"]), *catalog["row_order_cell_template"][2:]]
             elif key.startswith("date:"):
                 cell = row["cells"][key[5:]]
+                if affected and key[5:] in legacy and cell[0] not in (None, ""):
+                    cell = list(cell)
+                    for field in ("presentation_reason", "quality_reason"):
+                        slot = CELL_FIELDS.index(field)
+                        cell[slot] = ((cell[slot] or "") + " Расчёт ФФ сохранён по прежней методике.").strip()
             elif key == "metric_label":
                 cell = _history_metric_label(row)
             else:
@@ -109,6 +118,8 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         "total_available": any(r["row_kind"] == "group" and r.get("group_id") == "group:" + g["group_key"]
             for r in catalog["rows"].values())} for g in registry_groups]
     marker["archive_status"] = page.get("archive_status", {})
+    if "fulfillment_by_date" in page:
+        marker["fulfillment_by_date"] = page["fulfillment_by_date"]
     marker.update(date_from=date_from, date_to=date_to, group_id=group_id or "",
                   current_preliminary=today in page["dates"], saved_at=saved_at)
     dates = sorted(edition["days"])

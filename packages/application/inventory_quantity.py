@@ -46,8 +46,16 @@ def bound_book_quantities(*, book: Mapping[str, Any], book_version: str,
                           binding: Mapping[str, Any], target: Mapping[str, Any],
                           day: str, require_closed: bool = False) -> dict[str, Any]:
     """Validate the bound retained book and return only typed quantity operands."""
+    if fingerprint(book) != book_version:
+        raise ValueError("inventory_quantity_book_binding_mismatch")
+    return _verified_book_quantities(book=book, book_version=book_version, binding=binding,
+                                     target=target, day=day, require_closed=require_closed)
+
+
+def _verified_book_quantities(*, book, book_version, binding, target, day, require_closed):
+    """For the immediate, hash-checked result of accounting.load only."""
     if (book.get("schema") != "fbs_active_snapshot_accounting_v1"
-            or fingerprint(book) != book_version or binding.get("book_version") != book_version):
+            or binding.get("book_version") != book_version):
         raise ValueError("inventory_quantity_book_binding_mismatch")
     payload = book.get("presentations", {}).get(day)
     if (not payload or day < EFFECTIVE_DATE or day < str(book.get("effective_date", ""))
