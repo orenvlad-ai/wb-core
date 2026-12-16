@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 
 from playwright.sync_api import sync_playwright
 
@@ -262,15 +264,50 @@ def main() -> None:
     print("wb_spp_tester_browser_smoke: OK")
 
 
+class _FixtureJobs(dict[str, threading.Thread]):
+    """The block registers a thread before start, but pops it before lease.close()."""
+
+    def __init__(self, watch: Callable[[threading.Thread], None]) -> None:
+        super().__init__()
+        self.watch = watch
+
+    def __setitem__(self, job_id: str, thread: threading.Thread) -> None:
+        self.watch(thread)
+        super().__setitem__(job_id, thread)
+
+
 class _LocalSppUiServer:
+    stop_timeout = 15.0
+
     def __init__(self) -> None:
         self.tmp: TemporaryDirectory[str] | None = None
         self.server = None
         self.thread: threading.Thread | None = None
+        self._workers: list[threading.Thread] = []
+        self._errors: list[BaseException] = []
         self.base_url = ""
         self.spp_prices_source = FakePricesSource()
         self.buyer_source = FakeBuyerSource(self.spp_prices_source)
         self.spp_block: WbSppTesterBlock
+
+    def _observe(self, thread: threading.Thread) -> None:
+        # Wrap this instance's entire run, including the admission wrapper's finally.
+        run = thread.run
+
+        def checked() -> None:
+            try:
+                run()
+            except BaseException as error:
+                error.add_note(f"Local SPP fixture thread {thread.name}")
+                self._errors.append(error)
+            finally:
+                del thread.run
+
+        thread.run = checked
+
+    def watch_worker(self, thread: threading.Thread) -> None:
+        self._observe(thread)
+        self._workers.append(thread)
 
     def __enter__(self) -> "_LocalSppUiServer":
         self.tmp = TemporaryDirectory(prefix="wb-spp-browser-")
@@ -329,6 +366,7 @@ class _LocalSppUiServer:
                 active_lock_ttl_seconds=60,
             ),
         )
+        self.spp_block._threads = _FixtureJobs(self.watch_worker)
         entrypoint = RegistryUploadHttpEntrypoint(
             runtime_dir=runtime_dir,
             runtime=runtime,
@@ -359,17 +397,50 @@ class _LocalSppUiServer:
         )
         self.server = build_registry_upload_http_server(config, entrypoint=entrypoint)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._observe(self.thread)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{config.port}"
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self.server is not None:
-            self.server.shutdown()
+    def _stop_server(self) -> None:
+        self.server.shutdown()
+        # server_close clears this reference and cancels pending window jobs,
+        # but an in-flight manifest can still be reading the fixture's files.
+        window = self.server.RequestHandlerClass._window_v3_service
+        try:
             self.server.server_close()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
-        if self.tmp is not None:
+        finally:
+            if window is not None:
+                window._executor.shutdown(wait=True, cancel_futures=True)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        deadline = time.monotonic() + self.stop_timeout
+
+        def wait(thread: threading.Thread) -> None:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                # The live thread retains this fixture and its TemporaryDirectory.
+                error = TimeoutError(f"Local SPP thread {thread.name} still running in {self.tmp.name}")
+                if self._errors:
+                    raise error from BaseExceptionGroup("Local SPP fixture failed", self._errors)
+                raise error
+
+        # Drain the single HTTP handler before enumerating jobs. Never join under
+        # the block's lock: the worker itself needs that lock to finish.
+        stopper = threading.Thread(target=self._stop_server, name="stop-spp-http", daemon=True)
+        self._observe(stopper)
+        stopper.start()
+        wait(stopper)
+        wait(self.thread)
+        wakeup = getattr(self.server, "_maintenance_cycle_wakeup", None)
+        if wakeup is not None and wakeup.thread is not None:
+            wait(wakeup.thread)
+        for worker in self._workers:
+            wait(worker)
+        try:
+            if self._errors:
+                raise BaseExceptionGroup("Local SPP fixture failed", self._errors)
+        finally:
             self.tmp.cleanup()
 
 
