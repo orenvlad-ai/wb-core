@@ -22,6 +22,7 @@ from packages.adapters.ads_compact_block import HttpBackedAdsCompactSource
 from packages.adapters.fin_report_daily_block import HttpBackedFinReportDailySource
 from packages.adapters.wb_finance_api import FinanceApiError, FinanceRateLimited
 from packages.adapters.card_rating import HttpBackedCardRatingSource
+from packages.application import day_sources
 from packages.application.card_rating import CardRatingBlock, normalize_rating_star_groups, fold_rating_star_groups, rating_from_stars
 from packages.contracts.card_rating import CardRatingRequest
 from packages.application.sheet_vitrina_v1_card_rating import extend_metrics_with_card_rating, card_rating_presentation
@@ -68,7 +69,7 @@ from packages.application.sheet_vitrina_v1 import build_sheet_write_plan
 from packages.application.sheet_vitrina_v1_archived_metrics import (
     ARCHIVED_ONLY_SOURCE_KEYS,
     ARCHIVED_PUBLIC_METRIC_KEYS,
-    RETIRED_REGIONAL_METRIC_KEYS,
+    RETIRED_REGIONAL_METRIC_KEYS, RETIRED_DAY_METRIC_KEYS,
     filter_archived_public_metrics,
     previous_header_slots,
 )
@@ -312,7 +313,7 @@ SEARCH_CTR_AVG_TOTAL_METRIC_KEY = "avg_ctr_current"
 SEARCH_CTR_SKU_METRIC_KEY = "ctr_current"
 SEARCH_VIEWS_SKU_METRIC_KEY = "views_current"
 DECISION_SUMMARY = {
-    "alias_zone": "openCount and open_card_count remain distinct metrics from different sources",
+    "alias_zone": "API openCount supplies opens; seller report opens qualify CTR",
     "total_avg_policy": "preserve all total_/avg_ uploaded rows; total_=sum, avg_=arithmetic_mean",
     "section_dictionary": "uploaded section values are authoritative and are not remapped",
     "config_service_values": "CONFIG!H:I service block is preserved across prepare/reprepare",
@@ -471,6 +472,7 @@ class SlotLookups:
     column_date: str = ""
     order_price_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
     fin_report_daily_result: Any = None
+    day_sources: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1199,6 +1201,10 @@ class SheetVitrinaV1LivePlanBlock:
         if (selected_source_keys.intersection({ONEC_STOCKS_SOURCE_KEY, ONEC_STOCKS_SOURCE_GROUP_ID})
                 or selected_metric_keys.intersection(ONEC_STOCKS_ARCHIVED_METRIC_KEYS)):
             raise ValueError("Сбор 1С отключён. Исторические данные доступны только для чтения.")
+        if selected_metric_keys & RETIRED_DAY_METRIC_KEYS:
+            selected_metric_keys -= RETIRED_DAY_METRIC_KEYS
+            if not selected_metric_keys:
+                raise ValueError("Выбранные показатели сняты с расчёта.")
         if selected_metric_keys & RETIRED_REGIONAL_METRIC_KEYS:
             selected_metric_keys -= RETIRED_REGIONAL_METRIC_KEYS
             if not selected_metric_keys:
@@ -1306,6 +1312,7 @@ class SheetVitrinaV1LivePlanBlock:
                     sales_funnel_history_block=self.sales_funnel_history_block,
                     enabled_nm_ids=buyout_fetch_nm_ids,
                     required_confirmation_nm_ids=buyout_confirmation_nm_ids,
+                    independent_orders=True,
                     now=self.now_factory(),
                     captured_at_factory=self._diagnostic_timestamp,
                 ).public()
@@ -1629,6 +1636,7 @@ class SheetVitrinaV1LivePlanBlock:
                         or item.metric_key in RETIRED_REGIONAL_METRIC_KEYS)
                 ) if not selected_metric_keys else [],
                 "sku_catalog_scopes": cycle_catalog.public(),
+                "day_sources_v1": day_sources.receipts(temporal_slots, live_sources),
                 "local_derive_registry_fingerprint": _registry_state_fingerprint(current_state),
                 "weighted_seller_price_formula": {
                     "effective_from": ORDER_PRICE_EFFECTIVE_FROM,
@@ -1651,6 +1659,7 @@ class SheetVitrinaV1LivePlanBlock:
                 "server_cell_presentation": _merge_cell_presentations(
                     evaluator_scope_presentation(rows=data_rows, slots=temporal_slots,
                         evaluator=evaluator, current_date=current_date),
+                    day_sources.source_cells(data_rows, temporal_slots, evaluator),
                     card_rating_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     authenticated_buyer_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, evaluator=evaluator),
@@ -1748,6 +1757,9 @@ class SheetVitrinaV1LivePlanBlock:
         selected_source_keys = _expand_selected_source_keys_for_dependencies(
             {str(item).strip() for item in (source_keys or set()) if str(item).strip()}
         )
+        if "card_rating" in selected_source_keys and isinstance(
+                getattr(self.card_rating_block, "source", None), HttpBackedCardRatingSource):
+            selected_source_keys.add("sf_period")
         requested_nm_ids = [item.nm_id for item in enabled_config]
         closure_nm_ids = [item.nm_id for item in closure_config] if closure_config is not None else requested_nm_ids
         requested_groups = sorted({item.group for item in enabled_config})
@@ -1814,6 +1826,9 @@ class SheetVitrinaV1LivePlanBlock:
         )
         for slot in temporal_slots:
             current_lookups = slot_lookups[slot.slot_key]
+            if not _collect_only and slot.column_date in (
+                    current_business_date_iso(self.now_factory()), default_business_as_of_date(self.now_factory())):
+                current_lookups.day_sources = {}
             for source_key, loader in [
                 (
                     "seller_funnel_snapshot",
@@ -2037,6 +2052,11 @@ class SheetVitrinaV1LivePlanBlock:
                     if slot_identity not in _collection.slots:
                         raise ReadyPublicationConflict("ready_collection_source_scope_changed:" + source_key)
                     status, payload = deepcopy(_collection.slots[slot_identity])
+                elif (source_key == "card_rating" and slot.slot_key == TEMPORAL_SLOT_TODAY_CURRENT
+                      and (rating := self._daily_rating(slot, temporal_policy, source_nm_ids, card_rating_groups))):
+                    from packages.application.ready_publication import consume_source
+                    status, payload = rating
+                    consume_source(source_key=source_key, snapshot_date=slot.column_date)
                 elif stock_scope_error is not None:
                     status, payload = _capture_live_source(**capture_kwargs)
                     status, payload = self._preserve_closed_stocks_without_catalog(status)
@@ -2075,6 +2095,11 @@ class SheetVitrinaV1LivePlanBlock:
                     ),
                 )
                 _emit_source_status_log(emit, status)
+                if current_lookups.day_sources is not None:
+                    current_lookups.day_sources[source_key] = day_sources.source_receipt(
+                        source_key, slot.column_date,
+                        source_nm_ids if source_key in ("stocks", AUTHENTICATED_BUYER_SOURCE_KEY) else requested_nm_ids,
+                        status, payload, current=slot.column_date == current_business_date_iso(self.now_factory()))
                 if source_key == "seller_funnel_snapshot":
                     current_lookups.seller_funnel_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "sales_funnel_history":
@@ -2206,6 +2231,9 @@ class SheetVitrinaV1LivePlanBlock:
                         else "source=WebCore; no materialized paid-event capital rows"
                     ),
                 )
+                if current_lookups.day_sources is not None:
+                    current_lookups.day_sources[OWN_PRODUCT_CAPITAL_SOURCE_KEY] = day_sources.capital_receipt(
+                        slot.column_date, requested_nm_ids, current_lookups.own_product_capital_lookup)
                 statuses.append(own_status)
                 _emit_source_status_log(emit, own_status)
 
@@ -2362,6 +2390,21 @@ class SheetVitrinaV1LivePlanBlock:
             **dict(status.diagnostics or {}), "stock_catalog_scope_unknown": True,
             "preserved_display_nm_ids": [item.nm_id for item in payload.items],
         }), payload
+
+    def _daily_rating(self, slot, policy, requested, groups):
+        accepted = self._load_slot_snapshot_status(
+            source_key="card_rating", temporal_slot=slot.slot_key, temporal_policy=policy,
+            column_date=slot.column_date, requested_nm_ids=requested, snapshot_role=TEMPORAL_ROLE_ACCEPTED_CURRENT)
+        if accepted is None:
+            return None
+        status, payload, _ = accepted
+        observed = day_sources.stamp(getattr(payload, "observed_at", None))
+        actual = normalize_rating_star_groups(getattr(payload, "rating_star_groups", None))
+        if (status.kind == "success" and observed and current_business_date_iso(observed) == slot.column_date
+                and day_sources.positive(getattr(payload, "seller_rating", None))
+                and {k: r["nm_ids"] for k, r in actual.items()} == {k: sorted(v) for k, v in groups.items()}):
+            return _append_status_note(status, "resolution_rule=accepted_daily_rating"), payload
+        return None
 
     def _capture_slot_source(self, **kwargs):
         from packages.application.ready_publication import consume_source
@@ -2812,6 +2855,7 @@ class SheetVitrinaV1LivePlanBlock:
             payload=payload,
             column_date=column_date,
             temporal_slot=temporal_slot,
+            issued_nm_ids=validation_nm_ids,
         )
         if refresh_yesterday and accepted_snapshot is not None and candidate_valid:
             _, old_payload, _ = accepted_snapshot
@@ -3558,7 +3602,11 @@ class _MetricEvaluator:
             raise ValueError(f"metric_key missing in current registry: {metric_key}")
 
         if metric.calc_type == "metric":
-            if metric_key in promo.TOTALS:
+            if metric_key in day_sources.RATIOS:
+                value = self._aligned_ratio(*day_sources.RATIOS[metric_key], self.enabled_config, temporal_slot)
+            elif metric_key == "avg_card_rating" and day_sources.split_rating(self._slot_lookups(temporal_slot)):
+                value = self._slot_lookups(temporal_slot).day_sources.get("card_rating", {}).get("seller_rating")
+            elif metric_key in promo.TOTALS:
                 value, _ = promo.aggregate(metric_key, (x.nm_id for x in self.enabled_config),
                                            self._slot_lookups(temporal_slot).promo_lookup)
             elif metric.metric_key == "fin_storage_fee_total":
@@ -3646,7 +3694,7 @@ class _MetricEvaluator:
                     self.total_cache[cache_key] = None
                     return None
                 value = _divide_or_none(
-                    self.resolve_total(OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY, temporal_slot),
+                    self.resolve_total(PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY, temporal_slot),
                     self.resolve_total(OWN_TOTAL_CAPITAL_RUB_TOTAL_METRIC_KEY, temporal_slot),
                 )
             elif metric.metric_key == OWN_UNDERACCEPTED_WB_QTY_TOTAL_METRIC_KEY:
@@ -3792,7 +3840,9 @@ class _MetricEvaluator:
             raise ValueError(f"metric_key missing in current registry: {metric_key}")
         group_items = self.grouped_config.get(group_name, [])
         if metric.calc_type == "metric":
-            if metric_key in promo.TOTALS:
+            if metric_key in day_sources.RATIOS:
+                value = self._aligned_ratio(*day_sources.RATIOS[metric_key], group_items, temporal_slot)
+            elif metric_key in promo.TOTALS:
                 value, _ = promo.aggregate(metric_key, (x.nm_id for x in group_items),
                                            self._slot_lookups(temporal_slot).promo_lookup)
             elif metric.metric_key in {
@@ -3968,7 +4018,7 @@ class _MetricEvaluator:
                 )
             )
             expected_qty = float(inputs["order_count"]) * float(parameters.buyout_rate)
-            if expected_qty > 0:
+            if expected_qty > 0 or getattr(self._slot_lookups(temporal_slot), "day_sources", None) is not None:
                 unit_eligible.append((float(profit), expected_qty))
         if not eligible:
             return {
@@ -4057,6 +4107,8 @@ class _MetricEvaluator:
             .our_wb_cost_lookup.get(nm_id, {})
             .get("our_wb_unit_cost_rub")
         )
+        if order_count == 0 and order_sum == 0:
+            unit_cost = 0.0
         if None in {order_sum, order_count, ads_sum, unit_cost}:
             return None
         return {
@@ -4167,6 +4219,8 @@ class _MetricEvaluator:
                 lookup.rating_star_groups, [item.nm_id for item in config_items]))
         values = [self.resolve_sku(metric_key, item.nm_id, temporal_slot) for item in config_items]
         numeric = [value for value in values if value is not None]
+        if metric_key == "position_avg":
+            numeric = [value for value in numeric if value > 0]
         return float(sum(numeric)) / len(numeric) if numeric else None
 
     def _aggregate_weighted_avg(
@@ -4349,6 +4403,28 @@ class _MetricEvaluator:
         return None if not has_rows or qty <= 0 else confirmed / qty
 
     def _resolve_direct_sku(self, metric_key: str, nm_id: int, temporal_slot: str) -> float | None:
+        lookup = self._slot_lookups(temporal_slot)
+        if getattr(lookup, "day_sources", None) is not None:
+            if "avg_" + metric_key in day_sources.RATIOS and metric_key.startswith("ads_"):
+                num, den = day_sources.RATIOS["avg_" + metric_key]
+                return _divide_or_none(self.resolve_sku(num, nm_id, temporal_slot),
+                                       self.resolve_sku(den, nm_id, temporal_slot))
+            if metric_key in ("addToCartConversion", "cartToOrderConversion"):
+                num, den = day_sources.RATIOS["avg_" + metric_key]
+                return _divide_or_none(self.resolve_sku(num, nm_id, temporal_slot),
+                                       self.resolve_sku(den, nm_id, temporal_slot))
+            if metric_key == "open_card_count":
+                return lookup.history_lookup.get(nm_id, {}).get("openCount")
+            if metric_key == "card_rating" and day_sources.split_rating(lookup):
+                rating = _lookup_attr(lookup, "sf_period_lookup", nm_id, "feedback_rating", 1.0)
+                return rating if rating and 0 < rating <= 5 else None
+            if metric_key in ("price_seller_discounted", "ads_bid_search"):
+                source = "prices_lookup" if metric_key == "price_seller_discounted" else "ads_bids_lookup"
+                value = _lookup_attr(lookup, source, nm_id, metric_key, 1.0)
+                return value if day_sources.positive(value) else None
+            if metric_key == "ctr":
+                pair = day_sources.funnel_pair(lookup, nm_id)
+                return _divide_or_none(pair["api_opens"], pair["views"]) if pair.get("display") else None
         if metric_key == AUTHENTICATED_SPP_METRIC_KEY:
             return None  # Buyer and seller prices do not identify the WB SPP component.
         if metric_key in AUTHENTICATED_BUYER_METRIC_KEYS:
@@ -4487,7 +4563,7 @@ class _MetricEvaluator:
             if self._partial_ads_slot(temporal_slot):
                 return None
             return _divide_or_none(
-                self.resolve_sku(OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY, nm_id, temporal_slot),
+                self.resolve_sku(PROXY_V4_PROFIT_RUB_METRIC_KEY, nm_id, temporal_slot),
                 self.resolve_sku(OWN_TOTAL_CAPITAL_RUB_METRIC_KEY, nm_id, temporal_slot),
             )
         if metric_key == "inventory_value_retail_rub":
@@ -4792,7 +4868,7 @@ def _expand_selected_source_keys_for_dependencies(source_keys: set[str]) -> set[
     if not source_keys:
         return set()
     expanded = set(source_keys)
-    if "prices_snapshot" in expanded:
+    if expanded & {"seller_funnel_snapshot", "prices_snapshot"}:
         expanded.add("sales_funnel_history")
     return expanded
 
@@ -5246,6 +5322,7 @@ def _is_valid_temporal_candidate(
     payload: Any | None,
     column_date: str,
     temporal_slot: str,
+    issued_nm_ids=None,
 ) -> bool:
     if payload is None or not _is_exact_snapshot_payload(payload, column_date):
         return False
@@ -5327,6 +5404,17 @@ def _is_valid_temporal_candidate(
             for item in items
         )
     if source_key == "ads_bids":
+        evidence = _payload_diagnostics(payload)
+        if "campaign_roster_complete" in evidence:
+            observed = day_sources.stamp(evidence.get("source_observed_at"))
+            issued = evidence.get("requested_nm_ids", [])
+            bids = {item.nm_id for item in payload.items if day_sources.positive(item.ads_bid_search)}
+            active = evidence.get("active_search_nm_ids")
+            return bool(evidence["campaign_roster_complete"] and observed and observed.hour < 23
+                        and business_date_from_timestamp(observed.isoformat()) == column_date
+                        and len(set(issued)) == len(issued) and len(issued) >= status.requested_count
+                        and (issued_nm_ids is None or set(issued) == set(issued_nm_ids))
+                        and active is not None and set(active) == bids and bids <= set(issued))
         items = getattr(payload, "items", None)
         if not isinstance(items, list) or not items:
             return False
@@ -5532,6 +5620,10 @@ def _is_invalid_temporal_web_source_payload(
     if not _is_exact_snapshot_payload(payload, column_date):
         return False
     items = getattr(payload, "items", None)
+    if source_key == "ads_bids" and items == []:
+        proof = _payload_diagnostics(payload)
+        return not (proof.get("campaign_roster_complete") is True and proof.get("requested_nm_ids")
+                    and not set(proof["requested_nm_ids"]).intersection(proof.get("active_search_nm_ids") or ()))
     if source_key == "card_rating" and isinstance(items, list):
         # A successful empty report is an observed all-missing result. It must
         # supersede the previous rating rather than preserve it as stale.
@@ -5546,7 +5638,8 @@ def _is_invalid_temporal_web_source_payload(
         )
     if source_key == "web_source_snapshot":
         if not any(
-            _numeric_payload_value(getattr(item, "views_current", None)) > 0
+            _numeric_payload_value(getattr(item, "position_avg", None)) > 0
+            or _numeric_payload_value(getattr(item, "views_current", None)) > 0
             or _numeric_payload_value(getattr(item, "ctr_current", None)) > 0
             or _numeric_payload_value(getattr(item, "orders_current", None)) > 0
             for item in items

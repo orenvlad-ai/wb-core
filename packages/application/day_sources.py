@@ -1,0 +1,566 @@
+"""Evidence for a single reporting date. No readiness, visibility or retry policy."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+from math import isclose, isfinite
+from zoneinfo import ZoneInfo
+
+from packages.application.ready_publication import canonical, digest
+from packages.business_time import business_date_iso
+from packages.domain.finance_daily_report import reconciled_day_totals, validate_finance_daily_projection
+
+TBILISI = ZoneInfo("Asia/Tbilisi")
+FUNNEL = "sales_funnel_history"
+IMPRESSIONS = "seller_funnel_snapshot"
+SEARCH = "web_source_snapshot"
+BUYER = "wb_buyer_authenticated"
+RATIOS = {
+    "avg_addToCartConversion": ("cartCount", "open_card_count"),
+    "avg_cartToOrderConversion": ("orderCount", "cartCount"),
+    "avg_ads_ctr": ("ads_clicks", "ads_views"),
+    "avg_ads_cr": ("ads_orders", "ads_clicks"),
+    "avg_ads_cpc": ("ads_sum", "ads_clicks"),
+}
+
+
+@dataclass(frozen=True)
+class DatedEvidence:
+    """Independent facts supplied at the pinned read, never inferred from a gap.
+
+    The reader receives (connection, day=...) and must check the same account,
+    membership revisions, movements and orders before certifying an absence.
+    A missing provider is equivalent to no evidence, never to a zero.
+    """
+    date: str
+    version: str
+    campaign_roster: dict = field(default_factory=dict)
+    campaign_activity: dict = field(default_factory=dict)
+    campaign_changes: dict = field(default_factory=dict)
+    absences: dict = field(default_factory=dict)
+    order_scope: dict = field(default_factory=dict)
+
+
+def stamp(text):
+    try:
+        value = datetime.fromisoformat(text)
+        return value.astimezone(TBILISI) if value.tzinfo else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def morning(day):
+    return datetime.combine(date.fromisoformat(day) + timedelta(days=1), time(5), TBILISI)
+
+
+def positive(value):
+    return type(value) in (float, int) and isfinite(value) and value > 0
+
+
+def buyer_times(item, day):
+    """Wallet and discount may have different last-good, authenticated pairs."""
+    wallet = stamp(item.get("price_measured_at"))
+    buyer = stamp(item.get("discount_measured_at"))
+    seller = stamp(item.get("discount_seller_measured_at"))
+    base = item.get("discount_seller_discounted_price_rub")
+    price = item.get("discount_nonwallet_price_rub")
+    discount = item.get("effective_nonwallet_discount")
+    result = {}
+    if not item.get("profile_reference") or not item.get("auth_run_reference"):
+        return result
+    if (wallet and business_date_iso(wallet) == day and item.get("price_observation_reference")
+            and positive(item.get("buyer_wallet_price_rub")) and positive(item.get("buyer_nonwallet_price_rub"))):
+        result["buyer_wallet_price_rub"] = wallet.isoformat()
+    if (buyer and seller and business_date_iso(buyer) == day == business_date_iso(seller)
+            and abs((buyer - seller).total_seconds()) <= 300 and item.get("discount_observation_reference")
+            and positive(base) and positive(price) and price <= base and type(discount) in (float, int)
+            and isclose(discount, (base - price) / base, abs_tol=5.01e-7)):
+        result["effective_nonwallet_discount"] = buyer.isoformat()
+    return result
+
+
+def campaign_coverage(data, day, *, roster=None, outside=(), activity=None):
+    """An absent campaign needs independent dated membership, activity AND charge proofs."""
+    expected = data.get("expected_campaign_ids")
+    batches = data.get("batches") or []
+    returned = data.get("returned_campaign_ids") or []
+    observed = set(data.get("observed_campaign_ids", [] if data.get("partial_observation_contract") else returned))
+    if (not expected or len(expected) != len(set(expected)) or len(set(returned)) != len(returned)
+            or data.get("source_date") != day or data.get("batch_count") != len(batches)
+            or set(returned) - set(expected) or observed - set(returned)
+            or any(not isinstance(b.get("expected_campaign_ids"), list) or not isinstance(b.get("returned_campaign_ids"), list) for b in batches)
+            or Counter(i for b in batches for i in b["expected_campaign_ids"]) != Counter(expected)
+            or Counter(i for b in batches for i in b["returned_campaign_ids"]) != Counter(returned)
+            or any(b.get("source_date") != day or b.get("status") != "returned" or not b.get("digest")
+                   or set(b["returned_campaign_ids"]) - set(b["expected_campaign_ids"]) for b in batches)
+            or data.get("unclassified_platform_campaign_ids") or data.get("response_error_campaign_ids")
+            or data.get("not_attempted_campaign_ids")):
+        return False, []
+    omitted = sorted(set(expected) - observed)
+    binding = data.get("dated_roster") or {}
+    if (not omitted and binding.get("state") == "caller_qualified_dated_roster"
+            and binding.get("snapshot_date") == day and binding.get("evidence_digest")
+            and binding.get("account_ref") and binding.get("evidence_ref")
+            and Counter(binding.get("campaign_ids", [])) == Counter(expected)):
+        return True, []
+    if not roster or roster.get("date") != day or not roster.get("version") or roster.get("complete") is not True:
+        return False, omitted
+    members = roster.get("members") or {}
+    if set(members) != {str(i) for i in expected}:
+        return False, omitted
+    for campaign in omitted:
+        ids = members[str(campaign)]
+        fact = (activity or {}).get(str(campaign), {})
+        if (not ids or not set(ids) <= set(outside) or fact.get("date") != day
+                or not fact.get("version") or fact.get("active") is not False
+                or fact.get("charges") != 0 or isinstance(fact.get("charges"), bool)):
+            return False, omitted
+    return True, omitted
+
+
+def bid_current(receipt, changed_at):
+    """Call again with the latest known bid/campaign change before confirming delivery."""
+    observed = stamp(receipt.get("source_observed_at"))
+    return bool(receipt.get("response_complete") and receipt.get("fresh") and observed and
+                (changed_at is None or (stamp(changed_at) and observed > stamp(changed_at))))
+
+
+def source_receipt(key, day, requested, status, payload, *, current=False):
+    """Bind the actual response, never the read clock of a cached copy."""
+    from packages.application.sheet_vitrina_v1_live_plan import _plain_jsonable
+
+    data = _plain_jsonable(payload) or {}
+    evidence = data.get("diagnostics") or {}
+    raw = data.get("items") or []
+    rows = [r for r in raw if isinstance(r, dict) and type(r.get("nm_id")) is int and r["nm_id"] > 0]
+    ids = [r["nm_id"] for r in rows if type(r.get("nm_id")) is int]
+    expected = sorted(set(requested))
+    received = sorted(set(ids))
+    actual = data.get("snapshot_date") or data.get("date") or data.get("date_from")
+    observed = data.get("source_fetched_at") or data.get("observed_at") or evidence.get("source_observed_at")
+    if key == "promo_by_price" and evidence.get("context", {}).get("collector_run_dir"):
+        observed = observed or evidence.get("finished_at")
+    clock = stamp(observed)
+    complete = bool(data and len(rows) == len(raw) and status.kind == "success" and actual == day == data.get("date_to", day)
+                    and data.get("count", len(rows)) == len(rows) and len(ids) == len(rows))
+    details = {}
+    if key == FUNNEL:
+        reports = {}
+        for row in rows:
+            if not isinstance(row.get("metric"), str):
+                complete = False
+                continue
+            reports.setdefault(row["metric"], {})[str(row["nm_id"])] = row.get("value")
+        details["sku_values"] = {key: reports.get(key, {}) for key in
+                                 ("orderCount", "orderSum", "openCount", "cartCount", "addToWishlistCount")}
+        details["sku_values"]["open_card_count"] = reports.get("openCount", {})
+        quantities = reports.get("orderCount", {})
+        amounts = reports.get("orderSum", {})
+        details["unpaired_order_ids"] = sorted(map(int, quantities.keys() ^ amounts.keys()))
+        complete &= bool(quantities) and not details["unpaired_order_ids"] and all(
+            type(v) in (int, float) and isfinite(v) and v >= 0 and int(v) == v for v in quantities.values())
+        complete &= all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in amounts.values())
+        complete &= (all(r.get("date") == day for r in rows)
+                     and len({(r["nm_id"], r.get("metric")) for r in rows}) == len(rows))
+    else:
+        complete &= len(received) == len(ids)
+    if key in (FUNNEL, "prices_snapshot", "sf_period"):
+        complete &= (sorted(evidence.get("requested_nm_ids", [])) == expected
+                     and (evidence.get("batch_count") or 0) > 0 and set(received) <= set(expected))
+    if key in (FUNNEL, IMPRESSIONS, SEARCH, "ads_compact"):
+        fresh = bool(clock and clock >= morning(day))
+    else:
+        fresh = bool(clock and business_date_iso(clock) == day)
+    if key == BUYER:
+        details["metric_times"] = {str(row["nm_id"]): buyer_times(row, day) for row in rows}
+        fresh = bool(rows and all(details["metric_times"].values()))
+        complete = (actual == day and len(received) == len(rows) == len(raw) and status.kind in ("success", "incomplete")
+                    and evidence.get("projection_policy") == "authenticated_daily_independent_v2")
+    elif key == "fin_report_daily":
+        try:
+            proof = validate_finance_daily_projection(payload, expected_date=day, expected_nm_ids=expected)
+        except (ValueError, KeyError, TypeError):
+            complete = False
+        else:
+            complete &= reconciled_day_totals(data, proof)
+            details.update(day_reconciliation=evidence.get("day_reconciliation"),
+                           source_digest=proof["source_digest"], pagination=proof["pagination"],
+                           no_activity_nm_ids=proof["no_activity_nm_ids"],
+                           activity_row_counts=proof["activity_row_counts"],
+                           non_target_row_count=evidence.get("non_target_row_count"))
+        fresh = bool(clock and clock.date().isoformat() >= day)
+    elif key == "ads_compact":
+        complete, omitted = campaign_coverage(evidence, day, roster=evidence.get("campaign_roster"),
+                                              outside=evidence.get("outside_nm_ids", []),
+                                              activity=evidence.get("campaign_activity"))
+        complete &= status.kind in ("success", "incomplete") and actual == day and len(received) == len(raw)
+        attempt_keys = ("source_date", "expected_campaign_ids", "returned_campaign_ids", "observed_campaign_ids",
+                        "batches", "batch_count", "dated_roster", "partial_observation_contract",
+                        "unclassified_platform_campaign_ids", "response_error_campaign_ids", "not_attempted_campaign_ids")
+        details["attempt"] = {k: evidence[k] for k in attempt_keys if k in evidence}
+        details["valid_response"] = (status.kind in ("success", "incomplete") and actual == day
+                                     and len(received) == len(raw) == data.get("count", len(raw))
+                                     and set(received) <= set(expected))
+        complete &= details["valid_response"]
+        details.update(expected_campaign_ids=evidence.get("expected_campaign_ids"),
+                       returned_campaign_ids=evidence.get("returned_campaign_ids"),
+                       omitted_campaign_ids=omitted, zero_fill_nm_ids=evidence.get("unobserved_nm_ids", []))
+    elif key == "ads_bids":
+        active = evidence.get("active_search_nm_ids")
+        fresh = bool(fresh and clock.hour < 23)
+        complete &= (evidence.get("campaign_roster_complete") is True and active is not None
+                     and set(active) == {r["nm_id"] for r in rows if positive(r.get("ads_bid_search"))}
+                     and set(received) <= set(expected)
+                     and sorted(evidence.get("requested_nm_ids", [])) == expected)
+        details.update(active_search_nm_ids=active, search_pairs=evidence.get("search_pairs"))
+    elif key == "promo_by_price" and payload is not None:
+        from packages.application.promo_observations import index_report
+        complete &= bool(index_report(payload))
+    elif key == "stocks":
+        # Stock-history CSV is not the evening physical observation.
+        fresh = False
+    elif key == "card_rating":
+        details.update(seller_rating=data.get("seller_rating"), seller_rating_reason=data.get("seller_rating_reason"))
+    fields = {
+        IMPRESSIONS: ("view_count", "open_card_count"), SEARCH: ("views_current", "ctr_current", "orders_current", "position_avg"),
+        "prices_snapshot": ("price_seller_discounted",), "sf_period": ("feedback_rating",),
+        "ads_bids": ("ads_bid_search",), BUYER: ("buyer_wallet_price_rub", "effective_nonwallet_discount"),
+        "ads_compact": ("ads_orders", "ads_clicks", "ads_atbs", "ads_views", "ads_sum", "ads_sum_price"),
+        "promo_by_price": ("promo_participation", "promo_count_by_price", "promo_entry_price_best"),
+    }
+    if key in fields:
+        details["sku_values"] = {
+            "card_rating" if field == "feedback_rating" else field: {
+                str(r["nm_id"]): r[field] / 100 if field == "ctr_current" and r.get(field) is not None else r.get(field)
+                for r in rows} for field in fields[key]}
+    result = dict(source_key=key, column_date=day, source_as_of_date=actual,
+                  source_observed_at=observed, requested_nm_ids=expected, received_nm_ids=received,
+                  missing_nm_ids=sorted(set(expected) - set(received)), response_complete=bool(complete),
+                  fresh=fresh, **details)
+    if key in (FUNNEL, IMPRESSIONS):
+        result["preview"] = bool(current and clock and business_date_iso(clock) == day)
+    result["version"] = digest(canonical([result, data])) if data else None
+    return result
+
+
+def split_rating(lookup):
+    # A persisted v1 item-rating-only record has neither the new page proof
+    # nor a funnel source. Retain its historical formula when reading that record.
+    receipts = getattr(lookup, "day_sources", None)
+    return receipts is not None and ("sf_period" in receipts or
+        receipts.get("card_rating", {}).get("seller_rating_reason") not in (None, "legacy"))
+
+
+def funnel_pairs(lookup):
+    """Keep API opens even when impressions cannot be compared."""
+    receipts = lookup.day_sources
+    api, bot = receipts.get(FUNNEL, {}), receipts.get(IMPRESSIONS, {})
+    return {str(nm): funnel_pair(lookup, nm) for nm in
+            set(api.get("requested_nm_ids", [])) | set(bot.get("requested_nm_ids", []))}
+
+
+def funnel_pair(lookup, nm):
+    receipts = lookup.day_sources
+    api, bot = receipts.get(FUNNEL, {}), receipts.get(IMPRESSIONS, {})
+    opens = lookup.history_lookup.get(nm, {}).get("openCount")
+    row = lookup.seller_funnel_lookup.get(nm)
+    views = getattr(row, "view_count", None)
+    check = getattr(row, "open_card_count", None)
+    return _compare_pair(api, bot, nm, opens, check, views)
+
+
+def _compare_pair(api, bot, nm, opens, check, views):
+    covered = all(r.get("response_complete") and nm in r.get("received_nm_ids", ()) for r in (api, bot))
+    comparable = covered and all(r.get("fresh") for r in (api, bot))
+    preview = covered and all(r.get("preview") for r in (api, bot))
+    same = (opens == check and all(type(x) in (float, int) and isfinite(x) and x >= 0 for x in (opens, views)))
+    valid = comparable and same
+    reason = ("missing_input" if None in (opens, check, views) else
+              "unverified_report" if not comparable else "incompatible_opens" if not valid else
+              "opens_without_impressions" if opens and not views else "")
+    return dict(comparable=valid, display=valid or (preview and same),
+                reason=reason, api_opens=opens, bot_opens=check, views=views)
+
+
+def _total_pair(selected):
+    present = [p for p in selected if p.get("api_opens") is not None or p.get("views") is not None]
+    return {k: bool(present) and all(p.get(k) for p in present) for k in ("comparable", "display")}
+
+
+def recheck_merged_funnel(metadata, day, rows, columns, *, current):
+    """Only the two accepted versions may participate in a partial refresh."""
+    receipts = metadata["day_sources_v1"][day]
+    api, bot = receipts.get(FUNNEL, {}), receipts.get(IMPRESSIONS, {})
+    presentation = metadata.setdefault("server_cell_presentation", {})
+    by_key = {row[1]: row for row in rows}
+    pairs = {}
+    for nm in sorted(set(api.get("requested_nm_ids", [])) | set(bot.get("requested_nm_ids", []))):
+        prefix = f"SKU:{nm}|"
+        def value(receipt, key):
+            return receipt.get("sku_values", {}).get(key, {}).get(str(nm))
+        opens, views = value(api, "open_card_count"), value(bot, "view_count")
+        pair = _compare_pair(api, bot, nm, opens, value(bot, "open_card_count"), views)
+        for key, expected in (("open_card_count", opens), ("view_count", views)):
+            row = by_key.get(prefix + key)
+            if row is None or any((None if row[i] == "" else row[i]) != expected for i in columns):
+                pair.update(comparable=False, display=False, reason="published_operand_mismatch")
+        if not current:
+            pair["display"] = pair["comparable"]
+        pairs[str(nm)] = pair
+        row = by_key.get(prefix + "ctr")
+        if row is not None:
+            for i in columns:
+                row[i] = opens / views if pair["display"] and views else ""
+    if bot:
+        bot["pairs"] = pairs
+    for key in by_key:
+        if key.endswith("|open_card_count") or key == "TOTAL|total_open_card_count":
+            proof = _total_pair(pairs.values()) if key.startswith("TOTAL|") else pairs.get(
+                key.split("|")[0][4:], {"comparable": False, "display": False})
+            presentation.setdefault(key, {}).setdefault(day, {}).update(
+                source=FUNNEL, source_as_of_date=day, funnel_pair=proof)
+
+
+
+def source_cells(rows, slots, evaluator):
+    """The presentation travels with its column through normal Ready and window reads."""
+    result = {}
+    for slot in slots:
+        lookup = evaluator._slot_lookups(slot.slot_key)
+        if lookup.day_sources is None:
+            continue
+        pairs = funnel_pairs(lookup)
+        for _, row_id, *_ in rows:
+            scope, key = row_id.split("|", 1)
+            if key != "open_card_count" and key != "total_open_card_count":
+                continue
+            if scope == "TOTAL":
+                members = evaluator.config_for_metric(key, slot.slot_key)
+                selected = [pairs.get(str(i.nm_id), {}) for i in members or ()]
+                proof = _total_pair(selected)
+            elif scope.startswith("SKU:"):
+                proof = pairs.get(scope[4:], {"comparable": False})
+            else:
+                continue
+            result.setdefault(row_id, {})[slot.column_date] = {
+                "source": FUNNEL, "source_as_of_date": slot.column_date, "funnel_pair": proof}
+    return result
+
+
+def capital_receipt(day, requested, lookup):
+    from packages.application.sheet_vitrina_v1_own_product_capital import (
+        OWN_PRODUCT_CAPITAL_SOURCE_KEY, OWN_PRODUCT_CAPITAL_STAGES, own_stage_metric_key)
+    missing = {}
+    for nm in requested:
+        row = lookup.get(nm, {})
+        for stage in OWN_PRODUCT_CAPITAL_STAGES:
+            qty, capital, unit = (row.get(own_stage_metric_key(stage, k)) for k in ("qty", "capital_rub", "unit_cost_rub"))
+            if not covered_cost(qty, capital, unit):
+                missing.setdefault(str(nm), []).append(stage)
+    return dict(source_key=OWN_PRODUCT_CAPITAL_SOURCE_KEY, column_date=day, source_as_of_date=day,
+                source_observed_at=None, requested_nm_ids=sorted(requested), received_nm_ids=sorted(lookup),
+                missing_nm_ids=sorted(set(requested) - lookup.keys()), incomplete_stages=missing,
+                response_complete=bool(lookup) and not missing, fresh=None,
+                version=digest(canonical(lookup)) if lookup else None)
+
+
+def covered_cost(quantity, capital, unit):
+    from packages.application.vitrina_economics import number
+    qty, value, cost = map(number, (quantity, capital, unit))
+    if qty is None or qty < 0 or int(qty) != qty:
+        return False
+    if not qty:
+        return value == 0
+    return (value is not None and value > 0 and cost is not None and cost > 0
+            and isclose(cost, value / qty, abs_tol=0.000001))
+
+
+def receipts(slots, sources):
+    result = {}
+    for slot in slots:
+        lookup = sources.slot_lookups[slot.slot_key]
+        if lookup.day_sources is None:
+            continue
+        report = lookup.day_sources
+        from packages.application import vitrina_daily_sales as sales
+        fact = getattr(lookup, "daily_sales", None) or {}
+        if fact:
+            ids = sorted(lookup.daily_sales_roster)
+            accepted = fact.get("status") == "accepted"
+            report[sales.CONTRACT] = dict(source_key=sales.CONTRACT, column_date=slot.column_date,
+                source_as_of_date=slot.column_date if accepted else None, source_observed_at=None,
+                requested_nm_ids=ids, received_nm_ids=None, response_complete=accepted and not fact.get("unknown"),
+                fresh=accepted, version=fact.get("version"), batch=fact.get("batch"), reason=fact.get("status"))
+        if IMPRESSIONS in report:
+            report[IMPRESSIONS]["pairs"] = funnel_pairs(lookup)
+        if SEARCH in report:
+            report[SEARCH]["position_conflicts"] = sorted(
+                nm for nm, row in lookup.web_lookup.items()
+                if getattr(row, "position_avg", None) == 0 and
+                (getattr(row, "views_current", 0) or getattr(row, "orders_current", 0)
+                 or lookup.history_lookup.get(nm, {}).get("orderCount")))
+        result[slot.column_date] = report
+    return result
+
+
+def metric_fact(metadata, day, row_id, value, *, source_key, expected_nm_ids, presentation=None):
+    """For the rule reader. Pass the final raw cell and independently dated expected IDs.
+
+    For derived cells call once per operand source. Empty scope and unknown scope
+    remain distinct. A transport proof cannot by itself qualify an absent row.
+    """
+    scope, key = row_id.split("|", 1)
+    source = metadata.get("day_sources_v1", {}).get(day, {}).get(source_key) or {}
+    if key in ("buyoutPercent", "avg_buyoutPercent"):
+        from packages.application.sheet_vitrina_v1_buyout_percent import BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY
+        if source_key == BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY:
+            captures = metadata.get("refresh_diagnostics", {}).get("mature_buyout_capture", {})
+            order_proof = (captures.get("dated_orders") or {}).get(day, {})
+            no_orders = bool(order_proof.get("complete") and not order_proof["ordered_nm_ids"])
+            complete = no_orders or bool(order_proof.get("buyout_complete"))
+            source = dict(requested_nm_ids=order_proof.get("requested_nm_ids"),
+                          received_nm_ids=order_proof.get("received_nm_ids"), source_as_of_date=day if order_proof else None,
+                          source_observed_at=order_proof.get("buyout_observed_at") or order_proof.get("source_observed_at"),
+                          response_complete=complete, fresh=complete, version=order_proof.get("buyout_version")
+                          or order_proof.get("version"), no_orders=no_orders, orders=order_proof,
+                          reason="no_orders" if no_orders else None if complete else "unconfirmed_buyout")
+    cell = presentation if presentation is not None else metadata.get(
+        "server_cell_presentation", {}).get(row_id, {}).get(day, {})
+    nm = int(scope[4:]) if scope.startswith("SKU:") else None
+    requested = source.get("requested_nm_ids")
+    received = source.get("received_nm_ids")
+    stamp_at = source.get("source_observed_at")
+    fresh = source.get("fresh")
+    origin = "missing" if value in (None, "") else "zero" if value == 0 else "value"
+    details = {}
+    if "orders" in source:
+        details["orders"] = source["orders"]
+        if source["no_orders"]:
+            origin = "no_orders"
+    if nm is not None and key in source.get("sku_values", {}):
+        details["source_value"] = source["sku_values"][key].get(str(nm))
+        if key in ("price_seller_discounted", "ads_bid_search", "card_rating") and not positive(details["source_value"]):
+            details["source_value"] = None
+    if nm is not None and source_key == "ads_bids":
+        fresh = bid_current(source, source.get("changed_at", {}).get(str(nm)))
+    if source_key == "own_product_capital":
+        raw = (source.get("expected_totals", {}) if scope == "TOTAL" else
+               source.get("expected_sku", {}).get(str(nm), {}))
+        if key in raw:
+            details["source_value"] = raw[key]
+        details["preliminary"] = source.get("preliminary", {}).get(str(nm))
+        details["incomplete_stages"] = source.get("incomplete_stages", {})
+        details["unconfirmed_intake"] = source.get("unconfirmed_intake", {})
+    for name, quantities in source.get("metrics", {}).items():
+        if key in (name, "total_" + name):
+            if scope == "TOTAL":
+                amounts = list(quantities.values())
+                details["source_value"] = (sum(amounts) if amounts and None not in amounts
+                    and len(amounts) == len(requested) else None)
+            elif nm is not None:
+                details["source_value"] = quantities.get(str(nm))
+                details["pairs"] = {facility: w["pairs"].get(str(nm), {}) for facility, w
+                                    in source.get("facilities", {}).items()}
+            details["last_observed_at"] = source.get("last_observed_at")
+    if nm is not None and source_key == BUYER:
+        stamp_at = source.get("metric_times", {}).get(str(nm), {}).get(key)
+        fresh = bool(stamp_at)
+        if not fresh:
+            details["source_value"] = None
+    if "source_value" in details and details["source_value"] is None:
+        origin = "missing"
+        details["published_value"] = value
+        value = None
+    if origin == "zero" and nm in source.get("no_activity_nm_ids", []):
+        origin = "complete_report_no_matching_operation"
+    if origin == "zero" and nm in (source.get("zero_fill_nm_ids") or []):
+        origin = "inferred_zero"
+    if origin == "missing" and source.get("active_search_nm_ids") is not None and (
+            nm not in source["active_search_nm_ids"] and source.get("response_complete") and fresh):
+        origin = "no_active_search_campaign"
+    expected = sorted(set(expected_nm_ids)) if expected_nm_ids is not None else None
+    return dict(metric_key=key, source_key=source_key, scope_key=scope, nm_id=nm, column_date=day,
+                source_as_of_date=source.get("source_as_of_date"), source_observed_at=stamp_at,
+                expected_nm_ids=expected, requested_nm_ids=requested, received_nm_ids=received,
+                response_complete=source.get("response_complete", False), fresh=fresh,
+                version=source.get("version"), value=None if value == "" else value,
+                origin=origin, evidence=cell, reason=cell.get("quality_reason") or cell.get("reason")
+                or source.get("reason"), **details)
+
+
+def _bid_changes(conn, day, receipt, independent=None):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sheet_vitrina_v1_sku_action_events'").fetchone():
+        rows = []
+    else:
+        rows = conn.execute(
+            "SELECT nm_id,confirmed_at FROM sheet_vitrina_v1_sku_action_events "
+            "WHERE commit_status='confirmed' AND readback_status='matching' AND parameter!='seller_price' "
+            "AND substr(confirmed_at,1,10) BETWEEN date(?,'-1 day') AND date(?,'+1 day')", (day, day))
+    # A repeated publication binds the same observation. A later unavailable
+    # event feed does not revoke an already proven bid/campaign change.
+    changed = {}
+    previous = ((int(n), at) for n, at in receipt.get("changed_at", {}).items())
+    for nm, when in [*previous, *rows, *(independent or {}).items()]:
+        clock = stamp(when)
+        if clock and business_date_iso(clock) == day and nm in receipt["requested_nm_ids"]:
+            changed[str(nm)] = max(clock, changed.get(str(nm), clock))
+    receipt["changed_at"] = {nm: when.isoformat() for nm, when in changed.items()}
+    receipt["stale_nm_ids"] = sorted(int(nm) for nm, when in receipt["changed_at"].items()
+                                     if not bid_current(receipt, when))
+    receipt.setdefault("observation_version", receipt["version"])
+    receipt["version"] = digest(canonical({k: v for k, v in receipt.items() if k != "version"}))
+
+
+def _qualify_ads(receipt, catalog, day, independent):
+    if not receipt.get("valid_response"):
+        return
+    if not independent.campaign_roster and not receipt.get("verification_version"):
+        return
+    working = catalog.get("working_nm_ids_by_date", {}).get(day)
+    unknown = catalog.get("unknown_assortment_nm_ids_by_date", {}).get(day)
+    outside = set()
+    if catalog.get("catalog_version") and not catalog.get("error") and working is not None and unknown is not None:
+        outside = (set(catalog.get("fact_nm_ids", [])) - set(working) - set(unknown)
+                   - set(catalog.get("unresolved_nm_ids_by_date", {}).get(day, [])))
+    complete, omitted = campaign_coverage(receipt["attempt"], day, roster=independent.campaign_roster,
+                                        outside=outside, activity=independent.campaign_activity)
+    receipt.update(response_complete=complete, omitted_campaign_ids=omitted,
+                   verification_version=independent.version, catalog_version=catalog.get("catalog_version"),
+                   campaign_roster_version=independent.campaign_roster.get("version"))
+    receipt.setdefault("observation_version", receipt["version"])
+    receipt["version"] = digest(canonical({k: v for k, v in receipt.items() if k != "version"}))
+
+
+def bind_material_inputs(plan, conn, *, now, business_day, book, evidence_reader=None):
+    """Use the pinned Ready read. Do not move any inventory or change a retained date."""
+    from copy import deepcopy
+    from dataclasses import replace
+    from packages.application.day_capital_sources import bound_capital
+    from packages.application.day_stock_sources import evening_stock
+
+    dates = deepcopy(plan.metadata.get("day_sources_v1") or {})
+    for day in (business_day, (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()):
+        sources = dates.get(day, {})
+        if not sources:
+            continue
+        independent = evidence_reader(conn, day=day) if evidence_reader else None
+        if not independent or independent.date != day or not independent.version:
+            independent = DatedEvidence(day, "")
+        if "ads_compact" in sources:
+            _qualify_ads(sources["ads_compact"], plan.metadata.get("sku_catalog_scopes", {}), day, independent)
+        if "ads_bids" in sources:
+            _bid_changes(conn, day, sources["ads_bids"], independent.campaign_changes)
+        if "stocks" in sources:
+            catalog = sources["stocks"]["requested_nm_ids"]
+            if catalog:
+                sources.update(evening_stock(conn, day=day, nm_ids=catalog, now=now, absences=independent.absences))
+        if "own_product_capital" in sources and book and book.get("active"):
+            base = sources["own_product_capital"]
+            binding = plan.metadata.get("fbs_accounting_bindings", {}).get(day, {})
+            try:
+                sources["own_product_capital"] = bound_capital(conn, day, base, binding, book)
+            except (KeyError, ValueError, TypeError, ArithmeticError) as error:
+                sources["own_product_capital"] = {**base, "fresh": False, "response_complete": False,
+                    "reason": "invalid_inventory_operands", "failure": type(error).__name__}
+    return replace(plan, metadata={**plan.metadata, "day_sources_v1": dates}) if dates else plan

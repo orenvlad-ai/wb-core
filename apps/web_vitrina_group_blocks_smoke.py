@@ -198,7 +198,7 @@ def semantic_checks(runtime):
     # The native capital-return fail-closed branch must receive the same status;
     # cached confirmed numerator/capital isolate this source-completeness rule.
     from packages.application.sheet_vitrina_v1_live_plan import (
-        OWN_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY, OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
+        OWN_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY, PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY,
         OWN_TOTAL_CAPITAL_RUB_TOTAL_METRIC_KEY)
     ads_metrics[OWN_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY]=MetricV2Item(
         OWN_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY, True, 'TOTAL', 'Capital return', 'metric',
@@ -210,7 +210,7 @@ def semantic_checks(runtime):
         native=_MetricEvaluator(enabled_config=config[:2],metrics_by_key=ads_metrics,
             formulas_by_id={},live_sources=sources)
         for e in (evaluator,native):
-            e.total_cache[(day,OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY)]=100
+            e.total_cache[(day,PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY)]=100
             e.total_cache[(day,OWN_TOTAL_CAPITAL_RUB_TOTAL_METRIC_KEY)]=200
             assert e.resolve_total(OWN_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY,day)==expected
     # Missing positive inventory is never silently counted as zero.
@@ -266,7 +266,10 @@ def integrity_checks(runtime):
         return {r.row_id:r for r in output if r.scope_kind=='GROUP'}
     output=project()
     expected={rid.split('|')[1]:v for _,rid,v in table if rid.startswith('TOTAL|')}
-    for k in groups_module.PROXY_TOTALS:
+    for k,(version,_) in groups_module.PROXY_TOTALS.items():
+        if version == 3:
+            assert output['GROUP:a|'+k].values_by_date[day]==expected[k]==''
+            continue
         assert abs(output['GROUP:a|'+k].values_by_date[day]-expected[k])<1e-9,(k,expected[k])
     assert abs(output['GROUP:a|total_our_wb_unit_cost_rub'].values_by_date[day]-1044/42)<1e-12
     assert output['GROUP:a|ctr'].values_by_date[day]==54/104

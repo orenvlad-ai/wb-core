@@ -257,6 +257,26 @@ def _ready_dependency(epoch, contract):
     # A fresh READY carries the new FF basis. Do not invalidate frozen READY
     # objects solely because the compiler now protects their old capital.
     ff = contract.get("fulfillment_transition", {})
+    # Only newly collected columns carry day_sources_v1. Existing Ready
+    # objects keep their dependency and are never scheduled for a backfill.
+    day = contract.get("day_sources_transition", {})
+    if revision == day.get("to"):
+        prior = day.get("previous_hashes", {})
+        added = ["packages/application/" + name + ".py" for name in (
+            "day_sources", "day_stock_sources", "day_capital_sources")] + ["packages/domain/finance_daily_report.py"]
+        expected = {"packages/application/" + name + ".py" for name in (
+            "sheet_vitrina_v1_web_vitrina", "vitrina_economics", "web_vitrina_management_history",
+            "sheet_vitrina_v1_buyout_percent", "sheet_vitrina_v1_card_rating", "sheet_vitrina_v1_live_plan",
+            "web_vitrina_group_blocks", "official_wb_physical_read", "wb_fbs_warehouse_registry",
+            "rating_star_history", "card_rating", "wb_buyer_authenticated_observations", "vitrina_fbo_intake_cost",
+            "web_vitrina_weighted_position", "web_vitrina_history_live_adapter")}
+        if (set(prior) != expected or day.get("added") != added
+                or not hashes.keys() >= expected | set(added)):
+            return epoch
+        hashes = {k: prior.get(k, v) for k, v in hashes.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != day.get("from") or revision != ff.get("to"):
+            return epoch
     if revision == ff.get("to"):
         prior = ff.get("previous_hashes", {})
         added = ["packages/application/" + name + ".py" for name in (

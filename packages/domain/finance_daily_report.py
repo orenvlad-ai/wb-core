@@ -603,3 +603,54 @@ def validate_finance_daily_projection(
         expected_date, values, storage.get("fin_storage_fee_total")):
         raise ValueError("finance_projection_values_changed")
     return report
+
+
+DAY_MONEY_FIELDS = ("fin_buyout_rub", "fin_delivery_rub", "fin_commission_wb_portal",
+                    "fin_acquiring_fee", "fin_loyalty_rub")
+
+
+def explain_day_totals(rows, *, projection, snapshot_date, nm_ids, source, basis=None):
+    """Reuse this exact packet and accounting rules. Do not change its accepted SKU scope."""
+    from decimal import Decimal
+
+    requested = set(nm_ids)
+    outside = {n for r in rows if (n := _positive_int(r.get("nmId"))) and n not in requested}
+    full = project_finance_daily_report(rows, snapshot_date=snapshot_date, nm_ids=sorted(requested | outside),
+                                        source=source, basis=basis) if outside else projection
+    if not full.rows:
+        return {}
+    report = projection.diagnostics["finance_report"]
+    seller = full.diagnostics["finance_report"]
+    evidence = {
+        "source_digest": report["source_digest"], "contract_digest": report["contract_digest"],
+        "outside": {str(r["nmId"]): {
+            "operations": seller["activity_row_counts"][str(r["nmId"])],
+            "amounts": {k: str(r[k]) for k in DAY_MONEY_FIELDS}
+        } for r in full.rows if r["nmId"] in outside and str(r["nmId"]) in seller["activity_row_counts"]},
+        "all": {k: str(sum(Decimal(str(r[k])) for r in full.rows if r["nmId"])) for k in DAY_MONEY_FIELDS},
+    }
+    evidence["all"]["fin_storage_fee_total"] = str(next(r["fin_storage_fee"] for r in full.rows if not r["nmId"]))
+    return {**evidence, "digest": _digest(evidence)}
+
+
+def reconciled_day_totals(data, report):
+    """All six amounts must tie to the same operation set, including seller-level storage."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    evidence = dict(data["diagnostics"].get("day_reconciliation") or {})
+    checksum = evidence.pop("digest", None)
+    if (not checksum or checksum != _digest(evidence) or report["source_digest"] != evidence.get("source_digest")
+            or report["contract_digest"] != evidence.get("contract_digest")):
+        return False
+    try:
+        outside = list(evidence["outside"].values())
+        if sum(row["operations"] for row in outside) != data["diagnostics"]["non_target_row_count"]:
+            return False
+        actual = {key: sum(Decimal(str(row[key])) for row in data["items"])
+                  + sum(Decimal(row["amounts"][key]) for row in outside) for key in DAY_MONEY_FIELDS}
+        actual["fin_storage_fee_total"] = Decimal(str(data["storage_total"]["fin_storage_fee_total"]))
+        return all(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) ==
+                   Decimal(evidence["all"][key]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                   for key, value in actual.items())
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return False

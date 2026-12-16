@@ -10,6 +10,7 @@ from packages.contracts.ads_bids_block import (
     AdsBidsItem,
     AdsBidsRequest,
     AdsBidsSuccess,
+    ObservedAdsBidsSuccess,
 )
 
 
@@ -27,6 +28,11 @@ def transform_legacy_payload(payload: Mapping[str, Any]) -> AdsBidsEnvelope:
 
     normalized_rows = [row for row in rows if isinstance(row, Mapping)]
     if not normalized_rows:
+        observation = payload.get("observation") or {}
+        if (observation.get("campaign_roster_complete") is True
+                and not set(observation["active_search_nm_ids"]).intersection(observation["requested_nm_ids"])):
+            return AdsBidsEnvelope(result=ObservedAdsBidsSuccess(
+                kind="success", snapshot_date=snapshot_date, count=0, items=[], diagnostics=observation))
         return AdsBidsEnvelope(
             result=AdsBidsEmpty(
                 kind="empty",
@@ -79,7 +85,8 @@ def transform_legacy_payload(payload: Mapping[str, Any]) -> AdsBidsEnvelope:
         for nm_id in sorted(max_by_nm.keys())
     ]
     return AdsBidsEnvelope(
-        result=AdsBidsSuccess(
+        result=(ObservedAdsBidsSuccess if payload.get("observation") else AdsBidsSuccess)(
+            **({"diagnostics": payload["observation"]} if payload.get("observation") else {}),
             kind="success",
             snapshot_date=snapshot_date,
             count=len(items),

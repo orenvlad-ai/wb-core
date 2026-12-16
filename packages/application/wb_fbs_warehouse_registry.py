@@ -1918,7 +1918,7 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def dated_stock_observations(conn, *, business_date, nm_ids):
+def dated_stock_observations(conn, *, business_date, nm_ids, verified_runs=None):
     """All confirmed per-warehouse FBS observations on a business date.
 
     A positive observation proves applicability even if another warehouse is
@@ -1965,6 +1965,11 @@ def dated_stock_observations(conn, *, business_date, nm_ids):
                 if type(amount) is not int or amount < 0:
                     raise ValueError('invalid_fbs_observation_quantity')
                 totals[row['nm_id']] = totals.get(row['nm_id'], 0) + amount
+            if verified_runs is not None:
+                mapping = [{"chrt_id": row["chrt_id"], "nm_id": row["nm_id"]} for row in rows]
+                if (scope.get("mapping_digest") == _fingerprint(mapping) and
+                        all(row["seller_warehouse_id"] == run["seller_warehouse_id"] for row in rows)):
+                    verified_runs.append((run, rows))
             for nm, quantity in totals.items():
                 if nm in observations:
                     observations[nm].append({'value': quantity, 'observed_at': run['snapshot_at'],

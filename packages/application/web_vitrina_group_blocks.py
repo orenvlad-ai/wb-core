@@ -273,6 +273,10 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
         for item in self.enabled_config:
             opens = self.resolve_sku('open_card_count', item.nm_id, slot)
             views = self.resolve_sku('view_count', item.nm_id, slot)
+            row = self.accepted.get((item.nm_id, 'open_card_count'))
+            proof = row.presentation_by_date.get(slot, {}).get("funnel_pair") if row else None
+            if proof is not None and not proof.get("display", proof.get("comparable")) and (opens is not None or views is not None):
+                return None
             if opens is None or views is None or opens < 0 or views < 0:
                 missing.append(item.nm_id)
             else:

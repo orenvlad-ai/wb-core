@@ -400,13 +400,25 @@ def check_ready_transition(root, runtime, now):
     epoch = contract["formula_epoch"]
     transitions = [contract.get(key, {}) for key in (
         "promo_ready_transition", "buyer_history_reader_transition", "regional_ready_transition",
-        "daily_sales_transition", "fulfillment_transition")]
+        "daily_sales_transition", "fulfillment_transition", "day_sources_transition")]
     active = [transition for transition in transitions if epoch == transition.get("to")]
     if not active:
         # A later formula release must get its own ordinary invalidation.
         return
     transition, = active
     dependency = transition["from"]
+    if transition == contract.get("day_sources_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        transition = contract["fulfillment_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
+        for key in ("added", "previous_hashes", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["day_sources_transition"][key]
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["day_sources_transition"]["previous_hashes"]["packages/application/vitrina_economics.py"] = "0" * 64
+        assert _ready_dependency(epoch, broken) == epoch
     if transition == contract.get("fulfillment_transition"):
         from packages.application.web_vitrina_history_live_adapter import _ready_dependency
         transition = contract["daily_sales_transition"]

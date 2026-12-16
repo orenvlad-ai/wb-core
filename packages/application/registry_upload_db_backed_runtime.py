@@ -178,7 +178,9 @@ class RegistryUploadDbBackedRuntime:
         *,
         operational_db_path: Path | None = None,
         store_registry: StoreRegistry | None = None,
+        day_source_reader=None,
     ) -> None:
+        self.day_source_reader = day_source_reader
         self.runtime_dir = Path(runtime_dir)
         self.store_registry = store_registry or StoreRegistry(self.runtime_dir)
         self.db_path = (
@@ -533,6 +535,10 @@ class RegistryUploadDbBackedRuntime:
                 plan = materialize(plan, runtime_dir=self.runtime_dir, now=publication_now,
                                    book=book, book_version=(fingerprint(book) if _prepared_book else expected_book),
                                    ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
+                from packages.application.day_sources import bind_material_inputs
+                plan = bind_material_inputs(plan, conn, now=publication_now, business_day=publication_date,
+                                            book=book if degraded is None else None,
+                                            evidence_reader=self.day_source_reader)
                 from packages.application.fbo_forward_cost_consumers import load_effects
                 forward_effects = load_effects(conn)
                 if forward_effects:

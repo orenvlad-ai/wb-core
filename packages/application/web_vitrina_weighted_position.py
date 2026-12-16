@@ -25,7 +25,7 @@ def position_for_day(day, members, operand):
             position, position_info = operand(nm, "position_avg")
             position = numeric(position)
             inputs.append(position_info)
-            if position is None or position < 0 or position_info.get("state") == "unavailable":
+            if position is None or position <= 0 or position_info.get("state") == "unavailable":
                 missing.add(nm)
             else:
                 numerator += position * count

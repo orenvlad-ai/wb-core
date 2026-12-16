@@ -90,7 +90,7 @@ def _validated_observation(snapshot, ids, day):
         quantity_basis='physical_quantity_only',skus=quantities,total=sum(quantities.values()))
 
 
-def read_official_wb_day_observations(conn, *, day, nm_ids, now=None):
+def read_official_wb_day_observations(conn, *, day, nm_ids, now=None, verified_runs=None):
     """Retained, integrity-checked physical observations across the whole date.
 
     Their maximum proves any positive observation. Even many zero snapshots do
@@ -119,6 +119,9 @@ def read_official_wb_day_observations(conn, *, day, nm_ids, now=None):
                 continue
             ids = sorted(json.loads(row['requested_nm_ids_json']))
             proof = _validated_observation(row, ids, day)
+            if verified_runs is not None:
+                verified_runs.append({**proof, "requested_nm_ids": ids,
+                                      "explicit_nm_ids": sorted({raw["nmId"] for raw in json.loads(row["raw_rows_json"])})})
             for nm, quantity in proof['skus'].items():
                 if int(nm) in observations:
                     observations[int(nm)].append({'value': quantity, 'observed_at': row['fetched_at'],

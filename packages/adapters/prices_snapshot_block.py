@@ -1,6 +1,7 @@
 """Адаптерная граница блока prices snapshot."""
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 from urllib import error, request as urllib_request
@@ -71,6 +72,8 @@ class HttpBackedPricesSnapshotSource:
             "snapshot_date": request.snapshot_date,
             "requested_nm_ids": request.nm_ids,
             **response_payload,
+            "observation": {"source_observed_at": datetime.now(timezone.utc).isoformat(),
+                            "requested_nm_ids": request.nm_ids, "batch_count": 1},
         }
 
     def _post_goods_filter(

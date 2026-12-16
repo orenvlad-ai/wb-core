@@ -35,6 +35,8 @@ class CardRatingSnapshot:
     rating_star_groups: dict[str, dict] | None = None
     rating_report_end: str | None = None
     rating_requested_groups: dict[str, list[int]] | None = None
+    seller_rating: float | None = None
+    seller_rating_reason: str = ""
 
 
 @dataclass(frozen=True)

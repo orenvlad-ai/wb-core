@@ -49,6 +49,7 @@ class HttpBackedCardRatingSource:
                           "end": (business_day - timedelta(days=1)).isoformat()}
         items = []
         star_batches = []
+        seller_ratings = []
         # Empty requested scope means no request, never nmIds:[] (all WB cards).
         batches = [(group, ids[start:start + 50]) for group, roster in sorted(groups.items())
                    for ids in [sorted(roster)] for start in range(0, len(ids), 50)]
@@ -73,6 +74,8 @@ class HttpBackedCardRatingSource:
                     raise ValueError("item-rating response requires data.items")
                 # These are report totals, repeated on pages. Keep them once per
                 # disjoint request batch, never add the same totals per page.
+                seller = data.get("sellerRating")
+                seller_ratings.append(seller.get("current") if isinstance(seller, dict) else None)
                 counts = data.get("feedbackIncrease")
                 if offset == 0:
                     report_counts = counts
@@ -96,6 +99,7 @@ class HttpBackedCardRatingSource:
                 "requested_nm_ids": nm_ids, "request_period": request_period,
                 "request_period_policy": "last_7_completed_business_days_v1",
                 "rating_report_end": request_period["end"],
+                "seller_ratings": seller_ratings,
                 "rating_star_batches": star_batches,
                 "source_endpoint": "/api/analytics/v2/item-rating",
                 "source_field": "data.items[].feedbackRating.current", "data": {"items": items}}

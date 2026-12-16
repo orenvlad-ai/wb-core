@@ -145,7 +145,10 @@ def dated_rating_results(runtime_dir, dates, total_presentation):
         scope = {key: rating_presentation(day, measured, entry["stars"], stale=stale, period=period)
                  for key, entry in verified.items()}
         complete = bool(expected) and set(verified) == set(expected)
-        scope[None] = rating_presentation(day, measured, _scope_totals(verified) if complete else None, stale=stale, period=period)
+        if observation.get("rating_formula") == "sellerRating.current":
+            scope[None] = observation.get("seller_rating"), observation
+        else:
+            scope[None] = rating_presentation(day, measured, _scope_totals(verified) if complete else None, stale=stale, period=period)
         result[day] = scope
     return result
 
