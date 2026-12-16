@@ -267,6 +267,7 @@ def _ready_dependency(epoch, contract):
             "packages/application/card_rating.py",
             "packages/application/cycle_catalog_scopes.py",
             "packages/application/official_wb_physical_read.py",
+            "packages/application/operator_policy_history.py",
             "packages/application/owned_history_native_ack.py",
             "packages/application/rating_star_history.py",
             "packages/application/sheet_vitrina_v1_buyout_percent.py",

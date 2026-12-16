@@ -40,6 +40,19 @@ class Tests(unittest.TestCase):
     def read(self,identity):return op.read(self.runtime.db_path,identity,actor='operator')
     def count(self,kind):
         with sqlite3.connect(self.runtime.db_path) as conn:return conn.execute('SELECT COUNT(*) FROM '+op.NATIVE[kind]).fetchone()[0]
+    def test_retirement_cannot_partially_acknowledge_a_mixed_range(self):
+        from datetime import date, timedelta
+        from packages.application import operator_policy_history as history
+        from packages.application.vitrina_economics import EFFECTIVE_DATE
+        prior = (date.fromisoformat(EFFECTIVE_DATE) - timedelta(days=1)).isoformat()
+        legacy = SimpleNamespace(kind='legacy_proxy')
+        history._require_calculated_version(legacy, [prior])
+        for dates in ([EFFECTIVE_DATE], [prior, EFFECTIVE_DATE]):
+            with self.assertRaisesRegex(ValueError, "^policy_history_proxy3_retired$"):
+                history._require_calculated_version(legacy, dates)
+            for kind in ('proxy_v4_tax', 'wb_incident_policy'):
+                history._require_calculated_version(SimpleNamespace(kind=kind), dates)
+
     def test_catalog_ready_consumes_only_bound_v4_once_for_todays_column(self):
         from packages.application import operator_policy_current_proxy as current, ready_publication as ready
         from packages.application import vitrina_economics as catalog
@@ -135,6 +148,28 @@ class Tests(unittest.TestCase):
         self.assertEqual(proof['cell_count'], 6)
         self.assertEqual(proof['exact_version'], result['source_ref']['native_identity'])
         self.assertEqual(current.prepare(self.runtime.db_path, encoded, day=day, date_columns=plan['date_columns']), [])
+
+        # On the next date, the history owner must not turn the same copied
+        # cells into a successful publication or replace the retained snapshot.
+        from packages.application import operator_policy_history as history
+        with closing(op.readonly(self.runtime.db_path)) as db:
+            row = db.execute(f"SELECT * FROM {op.TABLE} WHERE operation_id=?", (v3,)).fetchone()
+            command = op.command_from_row(row, 1)
+            with self.assertRaisesRegex(ValueError, "^policy_history_proxy3_retired$"):
+                history.transform(db, command, encoded, [day])
+        tomorrow = datetime(2026, 12, 2, 10, tzinfo=timezone.utc)
+        with heavy_admitted(self.runtime.runtime_dir, operation="cycle"):
+            self.assertIsNone(history.pending(self.runtime, now=tomorrow))
+        unresolved = self.read(v3)
+        self.assertEqual((unresolved['state'], unresolved['reason_code']),
+                         ('needs_attention', 'policy_history_proxy3_retired'))
+        self.assertIsNone(unresolved['processing_receipt']['publication'])
+        self.assertEqual(self.read(v4)['state'], 'completed')
+        with closing(op.readonly(self.runtime.db_path)) as db:
+            self.assertEqual(db.execute("SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots WHERE "
+                                        "bundle_version=? AND as_of_date=?", (bundle, previous)).fetchone()[0], encoded)
+            self.assertIsNone(db.execute("SELECT 1 FROM sheet_vitrina_v1_ready_publications WHERE operation_id=?",
+                                         ("policy-history:" + v3,)).fetchone())
 
     def test_busy_final_acceptance_has_no_native_or_heavy_effect_then_real_proof(self):
         before=self.count('legacy_proxy')
