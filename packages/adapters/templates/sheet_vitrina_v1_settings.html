@@ -448,7 +448,7 @@
       <button id="mt-list" type="button" role="tab" aria-selected="true" aria-controls="mt-table">Список метрик <span id="mt-n"></span></button>
       <button id="mt-rules" type="button" role="tab" aria-selected="false" aria-controls="mt-library">Правила <span id="mt-nr"></span></button>
     </nav>
-    <p class="draft">Правила пока не влияют на расчёты.</p>
+    <p class="draft">Правила определяют полноту данных за день. Скрытие и архив меняют только показ.</p>
     <div id="mt-table" role="tabpanel" aria-labelledby="mt-list">
       <div class="tools">
         <input type="search" placeholder="Найти метрику" autocomplete="off" id="mt-find" class="q" aria-label="Найти метрику" data-tooltip="Поиск по полному и короткому названию">
@@ -466,7 +466,7 @@
           <th class="check"><label data-tooltip="Выбрать все найденные метрики на всех страницах"><input type="checkbox" id="mt-all" aria-label="Все найденные метрики на всех страницах"></label></th>
           <th><button type="button" class="sort" id="mt-sortname" data-tooltip="Сортировать по названию">Метрика ↕</button></th>
           <th class="cgroup"><button type="button" class="sort" id="mt-sortgroup" data-tooltip="Расположить метрики одной группы рядом">Группа ↕</button></th>
-          <th class="crule" data-tooltip="Проект проверки данных">Правило полноты</th>
+          <th class="crule" data-tooltip="Проверка данных за день для всех подходящих SKU">Правило полноты</th>
           <th class="cview" data-tooltip="Личный показ в таблице. На полноту не влияет">Моя витрина</th>
         </tr></thead>
         <tbody id="mt-body"></tbody>
@@ -474,7 +474,7 @@
       <div class="foot"><span class="note" id="mt-info" aria-live="polite"></span><div class="pair"><button type="button" data-tooltip="Предыдущая страница" aria-label="Предыдущая страница" id="mt-prev">←</button><span id="mt-page"></span><button type="button" id="mt-next" aria-label="Следующая страница" data-tooltip="Следующая страница">→</button></div></div>
     </div>
     <div id="mt-library" role="tabpanel" aria-labelledby="mt-rules" hidden>
-      <div class="rulebar"><div class="groupNote">Авто сохраняет штатную проверку источника.</div><button id="mt-new" type="button" class="pri">＋ Создать правило</button></div>
+      <div class="rulebar"><div class="groupNote">Авто учитывает источник, охват и срок каждой метрики.</div><button id="mt-new" type="button" class="pri">＋ Создать правило</button></div>
       <table class="grid rt" aria-label="Правила полноты"><thead><tr><th class="rname">Правило</th><th class="rdesc">Что проверяем</th><th class="result">При пропуске</th><th class="use">Метрик</th></tr></thead><tbody id="mt-rbody"></tbody></table>
     </div>
     <div id="mt-notice"><span id="mt-feedback" role="status" aria-live="polite"></span></div>

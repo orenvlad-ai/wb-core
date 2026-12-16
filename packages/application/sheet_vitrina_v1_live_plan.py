@@ -1032,7 +1032,16 @@ class _CollectedBuildSources:
     effects: dict[str, Any] = field(default_factory=dict)
     slots: dict[tuple, Any] = field(default_factory=dict)
     inputs: dict[str, Any] = field(default_factory=dict)
+    coverage_inputs: dict[str, Any] | None = None
     capital_reader: OwnProductCapitalBlock | None = None
+
+    def finalize_coverage(self, plan):
+        """Both scheduled and direct derives end here after the final attachments."""
+        params, self.coverage_inputs = self.coverage_inputs, None
+        if params is None:
+            return plan
+        from packages.application.metric_day_evidence import finalize_day_coverage
+        return finalize_day_coverage(plan, **params)
 
 
 def _registry_state_fingerprint(current_state):
@@ -1164,7 +1173,9 @@ class SheetVitrinaV1LivePlanBlock:
                         check_build_inputs(conn, inputs)
                         expected = capture_expected(conn, bundle_version=collected.scope[0],
                             as_of_date=collected.scope[1], authority=inputs["authority"])
+                    collected.coverage_inputs = None
                     plan = self._build_plan(*args, **kwargs, _collection=collected)
+                    plan = collected.finalize_coverage(plan)
                     with readonly(self.runtime.db_path) as conn:
                         check_build_inputs(conn, inputs)
                         check_expected(conn, expected)
@@ -1656,7 +1667,7 @@ class SheetVitrinaV1LivePlanBlock:
         diagnostics["source_summary"] = _build_refresh_source_summary(
             diagnostics.get("source_slots"),
         )
-        return replace(
+        plan = replace(
             plan,
             metadata={
                 **dict(getattr(plan, "metadata", {}) or {}),
@@ -1723,6 +1734,17 @@ class SheetVitrinaV1LivePlanBlock:
                 ),
             },
         )
+
+        if selected_metric_keys or selected_source_keys:
+            return plan
+        coverage_inputs = dict(
+            runtime=self.runtime, state=current_state, scopes=cycle_catalog,
+            day=effective_date, current_date=current_date, statuses=live_sources.statuses)
+        if _collection is not None:
+            _collection.coverage_inputs = coverage_inputs
+            return plan
+        from packages.application.metric_day_evidence import finalize_day_coverage
+        return finalize_day_coverage(plan, **coverage_inputs)
 
     def list_due_closed_day_retries(self) -> list[TemporalSourceClosureState]:
         now = self.now_factory()

@@ -437,6 +437,10 @@ class SheetVitrinaV1WebVitrinaBlock:
             status_loader=window_status_loader if date_from and date_to else None,
         )
         data_sheet = _require_data_sheet(snapshot)
+        day_coverage = (snapshot.metadata or {}).get("metric_completeness_by_date", {})
+        if day_coverage and output_row_ids is not None:
+            from packages.application.metric_completeness import coverage_operands
+            output_row_ids = coverage_operands(day_coverage, output_row_ids)
 
         config_by_nm_id = {
             int(item.nm_id): item
@@ -508,6 +512,7 @@ class SheetVitrinaV1WebVitrinaBlock:
             window_operands=window_operands,
             preserve_materialized_sku_rows=self.dated_cell_context is not None,
             )
+        buyout_weights = {}
         if output_row_ids is None or any(
             row_id.endswith("|" + BUYOUT_PERCENT_METRIC_KEY)
             for row_id in output_row_ids
@@ -521,6 +526,7 @@ class SheetVitrinaV1WebVitrinaBlock:
             metric=metrics_by_key[BUYOUT_PERCENT_METRIC_KEY],
             current_business_date=date.fromisoformat(current_business_date_iso(now)),
             output_row_ids=output_row_ids,
+            weights=buyout_weights if day_coverage else None,
             )
         inventory_planning_model = InventoryPlanningReadModel(
             db_path=self.runtime.db_path
@@ -781,6 +787,10 @@ class SheetVitrinaV1WebVitrinaBlock:
         with readonly(self.runtime.db_path) as spend_conn:
             proofs = verified_days(spend_conn, canonical_seller_id(), snapshot.date_columns)
         rows = verified_presentation(rows, proofs)
+        if day_coverage:
+            from packages.application.metric_completeness import apply_day_coverage
+            rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),
+                                      compact_operands=window_operands, buyout_by_date=buyout_weights)
         from packages.application.vitrina_catalog import filter_visible_rows
         rows = filter_visible_rows(self.runtime.db_path, rows)
         if requested is not None:
@@ -1128,9 +1138,19 @@ def _build_period_snapshot(
             or runtime.load_sheet_vitrina_ready_snapshot_any_bundle(as_of_date=binding.snapshot_as_of_date),
         )
     materialized_bindings = [binding for binding in period_date_bindings if not binding.missing]
+    day_coverage = {}
+    for binding in materialized_bindings:
+        if binding.requested_date == binding.column_date:
+            source = snapshots_by_as_of_date[binding.storage_key]
+            coverage = (source.metadata or {}).get("metric_completeness_by_date", {})
+            if binding.column_date in coverage:
+                day_coverage[binding.column_date] = coverage[binding.column_date]
     if not materialized_bindings and dated_cell_context is None:
         raise ValueError("web_vitrina period window has no materialized row template")
     if source_row_ids is not None and output_row_ids is not None:
+        if day_coverage:
+            from packages.application.metric_completeness import coverage_operands
+            source_row_ids = source_row_ids | coverage_operands(day_coverage, output_row_ids)
         source_row_ids = _window_discovered_source_row_ids(
             source_row_ids, output_row_ids,
             snapshots=snapshots_by_as_of_date.values(),
@@ -1229,6 +1249,7 @@ def _build_period_snapshot(
         ],
         metadata={
             "server_cell_presentation": combined_presentation,
+            **({"metric_completeness_by_date": day_coverage} if day_coverage else {}),
             "group_source_statuses": group_source_statuses,
             "sku_catalog_scopes": catalog_scopes,
             "fbs_accounting_bindings": {
@@ -2532,6 +2553,7 @@ def _include_buyout_percent_rows(
     metric: MetricV2Item,
     current_business_date: date,
     output_row_ids: frozenset[str] | None = None,
+    weights: dict | None = None,
 ) -> list[WebVitrinaContractRow]:
     """Complete SKU rows and derive the paired daily TOTAL from exact-date source truth."""
 
@@ -2557,6 +2579,14 @@ def _include_buyout_percent_rows(
 
     total_values_by_date: dict[str, Any] = {}
     total_captured_at_values: list[str] = []
+    if weights is not None:
+        for nm, dated in metrics_by_nm_id.items():
+            for day, observation in dated.items():
+                if observation.order_count is not None:
+                    weights.setdefault(day, {})[str(nm)] = dict(
+                        order_count=float(observation.order_count),
+                        value=float(observation.buyout_percent) if observation.buyout_percent is not None else None,
+                        origin="observed", captured_at=observation.captured_at)
     for column_date in date_columns:
         if not buyout_snapshot_is_mature(
             snapshot_date=column_date,
