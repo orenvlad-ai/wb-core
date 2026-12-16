@@ -611,6 +611,21 @@
       "commands": [["python3", "apps/cycle_memory_smoke.py"]],
       "pip": ["openpyxl==3.1.5"]
     },
+    "day_publication": {
+      "patterns": [
+        "apps/day_publication_smoke.py",
+        "packages/application/day_publication*.py",
+        "packages/application/sheet_vitrina_v1_cycle*.py",
+        "packages/application/sheet_vitrina_v1_closed*.py",
+        "packages/application/ready_publication.py",
+        "packages/application/registry_upload_db_backed_runtime.py",
+        "packages/application/registry_upload_http_entrypoint.py",
+        "packages/application/owned_history_worker.py",
+        "apps/web_vitrina_owned_history_worker.py"
+      ],
+      "commands": [["python3", "apps/day_publication_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
     "sheet_vitrina_cycle": {
       "patterns": [
         "packages/application/sheet_vitrina_v1_cycle.py",

@@ -588,6 +588,8 @@ class RegistryUploadDbBackedRuntime:
             if management_cutoff is not None and not _retained_closed_replay:
                 plan, management_history_donor = retain_management_cost_history(
                     conn, plan=plan, expected=expected, cutoff=management_cutoff)
+            from packages.application.day_publication_protection import preserve_ready
+            plan = preserve_ready(conn, expected, plan)
             rollover = [] if _retained_closed_replay else ready_rollover.prepare(
                 conn, plan=plan, expected=expected,
                 default_date=default_business_as_of_date(publication_now), degraded=degraded)
@@ -613,7 +615,8 @@ class RegistryUploadDbBackedRuntime:
         from packages.application import operator_policy_current_proxy
         current_proxy = [] if _retained_closed_replay else operator_policy_current_proxy.prepare(
             self.db_path, serialized_plan, day=publication_date, date_columns=plan.date_columns)
-        operation_id, attempt_id = "ready-" + uuid4().hex, "1"
+        from packages.application.day_publication import ready_operation
+        operation_id, attempt_id = ready_operation(plan.as_of_date) or "ready-" + uuid4().hex, "1"
         from packages.application.warehouse_business_projection import materialize_warehouse_business_projection_reconciliation
         with warehouse_functional_write_lock(self.runtime_dir, timeout_seconds=5), writer_lock(self.runtime_dir), _connect(self.db_path) as conn:
             conn.execute("PRAGMA busy_timeout=0")
