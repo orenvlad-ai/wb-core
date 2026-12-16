@@ -351,7 +351,8 @@ def native_bridge(root):
 
 
 def check_regional_header_transition():
-    from packages.application.web_vitrina_history_live_adapter import _active_labels, _previous_header_for_proof
+    from packages.application.web_vitrina_history_live_adapter import (
+        LiveSourceUnavailable, _active_labels, _previous_header_for_proof)
     metrics = {"stock_total": ("SKU", "WB", 1), "stock_ru_central": ("SKU", "Центр", 2),
                "localizationPercent": ("SKU", "Локализация", 3)}
     def legacy(roster):
@@ -373,6 +374,17 @@ def check_regional_header_transition():
     interleaved = [current[0], rating, *legacy([2])[1:]]
     assert _previous_header_for_proof(interleaved[:2], metrics, [2, 3]) == interleaved
     assert _previous_header_for_proof(interleaved[:2], metrics, []) == interleaved[:2]
+    # A book can have SKUs outside the registry. Its appended stock_total
+    # must survive verbatim without gaining a regional row or replacing the roster.
+    accounting = ["Товарный капитал", "SKU:1|stock_total"]
+    tail = [rating, accounting]
+    assert _previous_header_for_proof(current + tail, metrics, [1, 2]) == newer + tail
+    for extra in (["1: WB", accounting[1]], ["Товарный капитал", current[0][1]],
+                  ["unknown", accounting[1]], ["Товарный капитал", "TOTAL|stock_total"]):
+        expect_error(lambda: _previous_header_for_proof(current + [rating, extra], metrics, [1, 2]),
+                     LiveSourceUnavailable, "previous_ready_header_unproven")
+    expect_error(lambda: _previous_header_for_proof(current + tail, metrics, [1, 4]),
+                 LiveSourceUnavailable, "previous_ready_header_unproven")
     current[0] = ["New name: WB", current[0][1]]
     assert union(_previous_header_for_proof(current, metrics, [1, 2]), older) != headers
 

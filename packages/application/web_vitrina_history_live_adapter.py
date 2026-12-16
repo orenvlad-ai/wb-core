@@ -13,6 +13,7 @@ from datetime import datetime, date, timedelta
 from itertools import groupby
 from pathlib import Path
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -145,6 +146,32 @@ def _active_labels(rows):
     return [row for row in rows if str(row[1]).rsplit("|", 1)[-1] not in RETIRED_REGIONAL_METRIC_KEYS]
 
 
+def _registry_stock_anchor(blocks, key, suffix, slots):
+    """Use only the registry roster when proving the old regional labels.
+
+    Accounting appends stock_total for additional SKUs after materializing
+    the registry. Those rows belong to both headers, but never had regions.
+    """
+    matches = [(i, group) for i, (metric, group) in enumerate(blocks) if metric == key]
+    if not suffix or not matches:
+        return None
+    _, anchor = matches[0]
+    pattern = r"SKU:[1-9][0-9]*[|]stock_total" if key == "stock_total" else r"TOTAL[|]total_stock_total"
+    seen = set()
+    for index, group in matches:
+        for label, identity in group:
+            if identity in seen or not re.fullmatch(pattern, identity):
+                return None
+            seen.add(identity)
+            if group is anchor:
+                if not label.endswith(": " + suffix):
+                    return None
+            elif (key != "stock_total" or label != "Товарный капитал"
+                  or index + len(slots) <= slots[-1]):
+                return None
+    return anchor
+
+
 def _previous_header_for_proof(rows, metrics, slots, hashes=None, donors=()):
     """Reconstruct only the dependency fingerprint, never the active catalog.
 
@@ -159,15 +186,15 @@ def _previous_header_for_proof(rows, metrics, slots, hashes=None, donors=()):
         raise LiveSourceUnavailable("previous_ready_header_unproven")
     blocks = [(key, list(group)) for key, group in
               groupby(rows, key=lambda row: str(row[1]).rsplit("|", 1)[-1])]
-    anchors = dict(blocks)
+    anchors = {key: _registry_stock_anchor(blocks, key, metrics[key][1], slots)
+               for key in ('stock_total', 'total_stock_total') if key in metrics}
     candidates = []
     for metric, (scope, name, _) in sorted(metrics.items(), key=lambda item: item[1][2]):
         if metric not in RETIRED_REGIONAL_METRIC_KEYS:
             continue
         key = {"SKU": "stock_total", "TOTAL": "total_stock_total"}.get(scope)
         suffix = metrics[key][1] if key in metrics else None
-        if (not suffix or key not in anchors
-                or not all(str(label).endswith(suffix) for label, _ in anchors[key])):
+        if not anchors.get(key):
             if hashes is not None:
                 continue  # Only an exact hash match can admit a transferred block.
             raise LiveSourceUnavailable("previous_ready_header_unproven")
