@@ -331,7 +331,7 @@ class _Day:
         else:
             fact = proof.fact(source, nm, key)
         if not _confirmed(value, fact):
-            code = "different_value" if number(fact.get("value")) else "fact_missing"
+            code = "different_value" if _confirmed(fact.get("value"), fact) else "fact_missing"
             return _failed(key, code, nm)
         if rule["group"] in ("capital", "economy"):
             if (fact.get("fully_valued") is False or fact.get("reconciled") is False
@@ -346,6 +346,9 @@ class _Day:
         if not self.proof.orders_known:
             return _failed(ORDERS, "orders_unknown")
         count = self.proof.orders.get(str(nm), 0)
+        original = self.value(nm, "orderCount")
+        if count != (original if number(original) else 0):
+            return _failed("buyoutPercent", "buyout_weight", nm)
         fact = (self.buyout or {}).get(str(nm), {})
         weight = fact.get("order_count")
         if not count:
@@ -367,14 +370,15 @@ class _Day:
         if key in ("orderCount", "orderSum"):
             count = proof.fact(ORDERS, nm, "orderCount")
             amount = proof.fact(ORDERS, nm, "orderSum")
-            expected = proof.orders.get(str(nm), 0 if proof.orders_known else None)
-            if (not count and not amount and expected in (None, 0)
+            expected = proof.expected_orders(nm)
+            if (not count and not amount and nm not in proof.ordered and expected in (None, 0)
                     and (proof.members.get(str(nm)) == "out" or proof.activity[nm] == "inactive")
                     and value in (None, "")):
                 return Check(False, note="В полном отчёте нет заказа.")
             qty, rub = count.get("value"), amount.get("value")
             if (not number(qty) or qty < 0 or int(qty) != qty or not number(rub) or rub < 0
-                    or (qty == 0 and rub != 0) or (expected is not None and expected != qty)):
+                    or (qty == 0 and (rub != 0 or nm in proof.ordered))
+                    or (expected is not None and expected != qty)):
                 return _failed(ORDERS, "order_pair", nm)
         if key == "position_avg" and value == 0:
             if any(number(v) and v > 0 for v in (
@@ -396,11 +400,11 @@ class _Day:
                 return Check(False, note="Подтверждено отсутствие строки FBS. Количество не задано.")
             if state:
                 return _failed(key, "stock_unconfirmed" if state == "verified_absence" else state, nm)
-        if key in ("stock_total", INVENTORY_FBS_TOTAL_KEY) and all(
+        if key in ("stock_total", INVENTORY_FBS_TOTAL_KEY) and any(
                 not self.check(nm, k).required for k in proof.facilities):
             if value not in (None, ""):
                 return _failed(key, "stock_unconfirmed", nm)
-            return Check(False, note="Подтверждено отсутствие строк по всем складам FBS.")
+            return Check(False, note="Подтверждено отсутствие строки FBS. Точная сумма не определена.")
         if spec["scope"] == "campaigns" and not number(value):
             activity = proof.fact(ADS, nm, "campaign")
             if (activity.get("all_outside") is True and proof.members.get(str(nm)) == "out"
@@ -562,6 +566,20 @@ def _cell(rule, key, check, required, actual, labels):
                 sources=rule["levels"][key]["sources"], reasons=[i.public() for i in errors])
 
 
+def _source_details(receipt):
+    fields = ("column_date", "source_as_of_date", "source_observed_at", "source_fetched_at",
+              "requested_nm_ids", "received_nm_ids", "missing_nm_ids", "version",
+              "response_complete", "fresh", "reason", "status_kind")
+    details = {k: receipt[k] for k in fields if k in receipt}
+    facts = receipt.get("facts")
+    if isinstance(facts, dict):
+        reasons = {f"SKU:{nm}|{key}": fact["reason"] for nm, row in facts.items() if isinstance(row, dict)
+                   for key, fact in row.items() if isinstance(fact, dict) and fact.get("reason")}
+        if reasons:
+            details["fact_reasons"] = reasons
+    return details
+
+
 def evaluate_day(context, *, values, today, buyout=None):
     """The input is a full, unfiltered publication indexed by existing row_id.
 
@@ -626,6 +644,9 @@ def evaluate_day(context, *, values, today, buyout=None):
     if not proof.facilities:
         parts["main"].add(Issue(STOCK, "no_facilities"))
     return dict(date=day.day, catalog_version=context["catalog_version"], rules_version=context["rules"]["version"],
+                catalog_known=proof.known,
+                scope_version=context.get("scope_version"),
+                source_details={k: _source_details(v) for k, v in context["sources"].items()},
                 source_versions={k: v.get("version") for k, v in context["sources"].items()},
                 cells=cells, parts={name: dict(coverage_complete=not issues,
                     missing_nm_ids=sorted({i.nm_id for i in issues if i.nm_id}),
@@ -682,6 +703,8 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
         decision = evaluate_day(context, values=values, today=today, buyout=(buyout_by_date or {}).get(day))
         excluded = {k for identity, policy in context["rules"]["policies"].items()
                     if policy["role"] == "retired" for k in identity.split("::")[1:]}
+        sku_metrics = {p["levels"]["SKU"]["key"] for p in context["rules"]["policies"].values()
+                       if "SKU" in p["levels"]}
         for rid, presentation in presentations.items():
             check = decision["cells"].get(rid)
             scope, key = rid.split("|", 1)
@@ -690,7 +713,15 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
                 presentation[day] = dict(presentation.get(day, {}), completeness_state="", missing_sku_count=0)
                 continue
             if not check:
-                continue
+                if not scope.startswith("SKU:") or key not in sku_metrics:
+                    continue
+                if decision["catalog_known"]:
+                    # This row belongs to a different date's catalog, e.g. a later arrival.
+                    presentation[day] = dict(presentation.get(day, {}), completeness_state="", missing_sku_count=0)
+                    continue
+                # Invalidate stale presentation without inferring candidates from visible rows.
+                check = dict(completeness_state="unknown_scope", missing_sku_count=None,
+                             quality_reason=_MESSAGES["catalog_unknown"])
             info = dict(presentation.get(day, {}))
             state = check["completeness_state"]
             legacy_warning = info.get("completeness_state") in ("partial", "unknown_scope")
