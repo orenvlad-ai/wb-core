@@ -424,7 +424,15 @@ class _OwnedHistoryWorker:
                 tuple(self._supplier_binding['dates']),observed['current'],supplier['native'],observed['source_stamp'])
             self._ack_started = True
             self._supplier_receipt._acknowledge_verified_native(self._supplier_proof)
-        return {"status": "unchanged" if observed["current"]["current"] == self._anchor["base"] else "published",
+        day_evidence = {}
+        if self.operation == "cycle":
+            from packages.application.day_publication_readback import native_binding
+            day = (datetime.fromisoformat(self._anchor["window_to"]) - timedelta(days=1)).date().isoformat()
+            vector = self._anchor["vector"]
+            day_evidence["day_binding"] = native_binding(day,
+                {"epoch": vector["epoch"], "token": vector["dates"][day]},
+                observed["completed"][day], self._anchor["fence"], observed["source_stamp"], self.runtime.db_path)
+        return {**day_evidence, "status": "unchanged" if observed["current"]["current"] == self._anchor["base"] else "published",
                 "edition_id": observed["current"]["current"], "vector_digest": fingerprint(self._anchor["vector"]),
                 "window_from": self._anchor["window_from"], "window_to": self._anchor["window_to"],
                 "portions": portions, "completed": len(observed["completed"]),

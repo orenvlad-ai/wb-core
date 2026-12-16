@@ -1090,7 +1090,13 @@ class RegistryUploadHttpEntrypoint:
         change_registry_read_surface: ChangeRegistryReadSurface | None = None,
         change_registry_observer_factory: Callable[[], ChangeRegistryObserver] | None = None,
         promo_artifact_gc_runner: PromoArtifactGcRunner | None = None,
+        day_publication_inputs: Callable | None = None,
+        day_publication_project: Callable | None = None,
+        day_publication_recovery=None,
     ) -> None:
+        self.day_publication_inputs = day_publication_inputs
+        self.day_publication_project = day_publication_project
+        self.day_publication_recovery = day_publication_recovery
         self.runtime = runtime or RegistryUploadDbBackedRuntime(runtime_dir=runtime_dir)
         self.cleaner_web = cleaner_web if cleaner_web is not None else CleanerWeb.from_env(self.runtime.runtime_dir)
         self.activated_at_factory = activated_at_factory or _default_activated_at_factory
@@ -1130,7 +1136,8 @@ class RegistryUploadHttpEntrypoint:
         self.promo_artifact_gc_runner = promo_artifact_gc_runner or run_promo_campaign_archive_light_gc
         self._sheet_cycle_lock = threading.RLock()
         self._health_recovery_lock = threading.RLock()
-        self.sheet_plan_block = SheetVitrinaV1LivePlanBlock(
+        from packages.application.sheet_vitrina_v1_cycle_sources import DayProtectedLivePlan
+        self.sheet_plan_block = DayProtectedLivePlan(
             runtime=self.runtime,
             promo_live_source_block=PromoLiveSourceBlock(runtime_dir=self.runtime.runtime_dir),
         )
@@ -4620,6 +4627,8 @@ class RegistryUploadHttpEntrypoint:
         scheduled_dates = sorted(set(requested_dates) | set(due_closed_dates))
         if due_current_states:
             scheduled_dates = sorted(set(scheduled_dates) | {default_visible_as_of_date})
+        from packages.application.day_publication import resume_day, unmanaged
+        scheduled_dates = unmanaged(self.runtime, scheduled_dates)
 
         emit(
             _format_log_event(
@@ -4636,6 +4645,14 @@ class RegistryUploadHttpEntrypoint:
 
         refresh_results: list[dict[str, Any]] = []
         with self._sheet_cycle_lock:
+            recovery = {}
+            if (not requested_dates or default_visible_as_of_date in requested_dates) and getattr(
+                    self, 'day_publication_recovery', None):
+                recovery = resume_day(self, default_visible_as_of_date)
+            scheduled_dates = unmanaged(self.runtime, scheduled_dates)
+            if due_current_states and default_visible_as_of_date not in scheduled_dates:
+                recovery['today_current'] = self.sheet_plan_block.collect_due_current(
+                    current_business_date, due_current_states)
             for as_of_date in scheduled_dates:
                 emit(
                     _format_log_event(
@@ -4673,6 +4690,7 @@ class RegistryUploadHttpEntrypoint:
             payload = {
                 "status": "success",
                 "operation": "temporal_closure_retry_cycle",
+                "day_publication": recovery,
                 "requested_dates": requested_dates,
                 "due_closed_dates": due_closed_dates,
                 "due_current_capture_date": current_business_date if due_current_states else "",

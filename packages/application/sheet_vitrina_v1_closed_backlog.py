@@ -148,7 +148,7 @@ class ClosedBacklog:
         finally:
             Path(temporary).unlink(missing_ok=True)
 
-    def _due(self):
+    def _due(self, *, exclude=()):
         """SQL bounds eligible metadata before applying canonical due semantics."""
         now = self.sources.block.now_factory()
         today = live.current_business_date_iso(now)
@@ -158,13 +158,16 @@ class ClosedBacklog:
         keys = sorted(live.HISTORICAL_CLOSED_DAY_SOURCE_KEYS - {live.OWN_PRODUCT_CAPITAL_SOURCE_KEY})
         placeholders = ','.join('?' for _ in keys)
         where = f'''source_key IN ({placeholders}) AND slot_kind=? AND target_date<? AND
-            ((state IN ({','.join('?' for _ in live.CLOSURE_PENDING_STATES)}) AND
-               (next_retry_at IS NULL OR julianday(next_retry_at)<=julianday(?))) OR
-             (source_key='fin_report_daily' AND state=? AND target_date>='2026-09-12'
-               AND last_attempt_at IS NOT NULL AND date(last_attempt_at,'+5 hours')<?))'''
+            state IN ({','.join('?' for _ in live.CLOSURE_PENDING_STATES)}) AND
+            (next_retry_at IS NULL OR julianday(next_retry_at)<=julianday(?))'''
         args = (*keys, live.TEMPORAL_SLOT_YESTERDAY_CLOSED, yesterday,
-                *sorted(live.CLOSURE_PENDING_STATES), now.isoformat(), live.CLOSURE_STATE_EXHAUSTED, today)
+                *sorted(live.CLOSURE_PENDING_STATES), now.isoformat())
+        if exclude:
+            where += f" AND target_date NOT IN ({','.join('?' for _ in exclude)})"
+            args += tuple(exclude)
         with readonly(self.runtime.db_path) as conn:
+            from packages.application.day_publication import legacy_date_filter
+            where += legacy_date_filter(conn, 'target_date')
             days = [row[0] for row in conn.execute('SELECT target_date FROM temporal_source_closure_state WHERE '
                 + where + ' GROUP BY target_date ORDER BY MIN(COALESCE(last_attempt_at,\'\')),target_date LIMIT 2', args)]
             if not days:
@@ -180,6 +183,35 @@ class ClosedBacklog:
             if live._closure_attempt_is_due(state, now):
                 result[state.target_date].append(state.source_key)
         return {day: keys for day, keys in result.items() if keys}
+
+    def _release_exhausted(self, value):
+        """Free only proven terminal slots. Never drop an unknown attempt or a Ready debt."""
+        from packages.application.web_vitrina_history_store import _atomic
+        released = []
+        for day, item in list(value['dates'].items()):
+            if item['state'] != 'pending' or item.get('previous_ready') or item.get('retained_replay'):
+                continue
+            missing = {k: s for k, s in item['sources'].items() if not s['anchor']}
+            if not missing or any(s['outcome'] in {'capturing', 'outcome_unknown'} for s in missing.values()):
+                continue
+            attempts = {key: self.runtime.load_temporal_source_closure_state(source_key=key,
+                target_date=day, slot_kind=live.TEMPORAL_SLOT_YESTERDAY_CLOSED) for key in missing}
+            if any(not state or state.state != live.CLOSURE_STATE_EXHAUSTED for state in attempts.values()):
+                continue
+            # The source-owned rows stay in place, including reason and count.
+            # Archive the mixed receipt (also its exact accepted anchors) before
+            # releasing capacity. Repeating after a crash finds the same file.
+            record = {**value, 'dates': {day: item}, 'exhausted': {k: asdict(s) for k, s in attempts.items()}}
+            path = self.path.with_name('closed-exhausted-' + digest(canonical(record))[7:] + '.json')
+            if not path.exists():
+                _atomic(path, record)
+            if path.is_symlink() or canonical(json.loads(path.read_bytes())) != canonical(record):
+                raise ClosedBacklogConflict('closed_exhausted_receipt_changed')
+            del value['dates'][day]
+            released.append(day)
+        if released:
+            self._write(value)
+        return released
 
     def _anchor(self, key, day, *, connection=None):
         role = (live.TEMPORAL_ROLE_ACCEPTED_CURRENT if key in live.CURRENT_SNAPSHOT_ONLY_ROLLOVER_SOURCE_KEYS
@@ -337,7 +369,31 @@ class ClosedBacklog:
         value["catalog_attempt"] = cycle_catalog.public()
         if not self._reconcile_publication_context(value, current, enabled):
             return deepcopy(value)
+        processed = set()
+        while True:
+            released = self._release_exhausted(value)
+            if released and not retained_only and len(processed) < MAX_SOURCES:
+                for day, keys in self._due(exclude=tuple(set(value['dates']) | processed)).items():
+                    if len(value['dates']) >= 2:
+                        break
+                    keys = sorted(live._expand_selected_source_keys_for_dependencies(set(keys)))
+                    if sum(len(item['sources']) for item in value['dates'].values()) + len(keys) > MAX_SOURCES:
+                        break
+                    value['dates'][day] = dict(state='planned', sources={key: dict(anchor=None, before=None,
+                        attempt_before=None, outcome='planned') for key in keys})
+                value['catalog_attempt'] = load_cycle_scopes(self.runtime.db_path,
+                    legacy_config=enabled, registry_config=current.config_v2, dates=list(value['dates'])).public()
+                self._write(value)
+            outstanding = set(value['dates']) - processed
+            if not outstanding:
+                return deepcopy(value)
+            self._collect_selected(value, block, enabled, now, outstanding)
+            processed.update(outstanding)
+
+    def _collect_selected(self, value, block, enabled, now, outstanding):
         for day, item in value['dates'].items():
+            if day not in outstanding:
+                continue
             if item['state'] == 'acknowledged':
                 continue
             if day >= (date.fromisoformat(live.current_business_date_iso(now)) - timedelta(days=1)).isoformat():
@@ -364,7 +420,7 @@ class ClosedBacklog:
                 if (was_uncertain or source['outcome'] in {'capturing', 'outcome_unknown'}) and (state is None or asdict(state) == source['attempt_before']):
                     source['outcome'] = 'outcome_unknown'
                     continue
-                if live._closure_attempt_is_due(state, now):
+                if (state is None or state.state != live.CLOSURE_STATE_EXHAUSTED) and live._closure_attempt_is_due(state, now):
                     eligible.append(key)
                 else:
                     source['outcome'] = 'backoff_or_exhausted'
@@ -396,7 +452,6 @@ class ClosedBacklog:
             if item['state'] not in {'ready', 'acknowledged'}:
                 item['state'] = 'accepted' if all(v['anchor'] for v in item['sources'].values()) else 'pending'
             self._write(value)
-        return deepcopy(value)
 
     def prepare_retained(self, cycle_id):
         """Late source-free admission, after warehouse ownership has settled.

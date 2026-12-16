@@ -1,0 +1,181 @@
+"""Bounded, read-only comparison of an accepted part with both live projections."""
+from contextlib import contextmanager
+import json
+from dataclasses import asdict
+import fcntl
+import time
+
+from packages.application.day_publication import Cell, DayChanged
+from packages.application.owned_history_native_ack import _object, source_stamp
+from packages.application.owned_history_worker_capability import read_json
+from packages.application.ready_publication import capture_authority, digest as ready_digest, TABLE
+from packages.application.web_vitrina_history_compiler import NativeDatedCompiler, digest, unpack_table
+from packages.application.web_vitrina_history_store import HistoryStore
+from packages.application.web_vitrina_window_read_context import window_read_context
+
+
+def _auxiliary(stamp, db_path):
+    # Changes to the operational DB are covered by transactional revisions.
+    # Book and policy files retain the worker's strict physical stamps.
+    db = str(db_path.resolve())
+    return digest({key: value for key, value in stamp.items() if key not in {db, db + '-wal'}})
+
+
+def native_binding(day, proof, ref, fence, stamp, db_path):
+    """Compact connection to the owned worker's exact, terminal native proof."""
+    return digest([day, proof, ref, fence, _auxiliary(stamp, db_path)])
+
+
+def _native_fence(conn, runtime):
+    # Exact format of LiveNativeAdapter.capture. No second compiler, cache,
+    # policy read or vector generation under the writer.
+    alarms = dict(conn.execute('SELECT source_table,revision FROM sheet_vitrina_v1_ready_input_revisions'))
+    ready = [list(row) for row in conn.execute(f'''SELECT s.bundle_version,s.as_of_date,
+        s.snapshot_id,s.activated_at,s.refreshed_at,r.revision FROM {TABLE} s
+        LEFT JOIN sheet_vitrina_v1_ready_revisions r USING(bundle_version,as_of_date)
+        ORDER BY s.activated_at DESC,s.refreshed_at DESC,s.as_of_date DESC,s.bundle_version DESC''')]
+    authority = capture_authority(runtime.runtime_dir, db_path=runtime.db_path)
+    return digest(dict(alarms=alarms, ready=ready, authority=authority))
+
+
+def _ready(conn, day, operation_id, attempt_id, *, accepted=None):
+    # Period reads select the latest exact dated header across bundles. Do
+    # not attest a covering default or an inactive bundle with the same sum.
+    payload = ',s.plan_json' if accepted else ''
+    row = conn.execute(f'''SELECT s.bundle_version,s.snapshot_id,s.refreshed_at,r.revision,
+            p.after_digest,p.state,p.ready_required,c.bundle_version {payload}
+        FROM {TABLE} s JOIN registry_upload_current_state c ON c.slot=1
+        LEFT JOIN sheet_vitrina_v1_ready_revisions r USING(bundle_version,as_of_date)
+        LEFT JOIN sheet_vitrina_v1_ready_publications p ON p.operation_id=? AND p.attempt_id=?
+            AND p.bundle_version=s.bundle_version AND p.as_of_date=s.as_of_date
+        WHERE s.as_of_date=? ORDER BY s.activated_at DESC,s.refreshed_at DESC,s.bundle_version DESC LIMIT 1''',
+        (operation_id, attempt_id, day)).fetchone()
+    if (not row or row[0] != row[7] or row[3] is None or row[5:7] != ('complete', 1)
+            or not row[4] or (accepted and ready_digest(row[8]) != row[4])):
+        raise DayChanged('day_ready_operation_unproven')
+    if accepted:
+        from packages.application.day_publication_protection import raw_signature
+        plan = json.loads(row[8])
+        marker = plan.get('metadata', {}).get('day_publication', {})
+        if marker.get('day') != day or marker.get('parts', {}).get(accepted['part']) != accepted['revision']:
+            raise DayChanged('day_ready_inputs_changed')
+        raw = raw_signature(plan, day, set(accepted['cells']))
+    pin = dict(operation_id=operation_id, attempt_id=attempt_id, bundle_version=row[0],
+                snapshot_id=row[1], refreshed_at=row[2], revision=row[3], after_digest=row[4])
+    return (pin, raw) if accepted else pin
+
+
+def projection(rows, cells, provenance, members):
+    result = {}
+    for rid in members:
+        row = rows.get(rid)
+        if not row or rid not in cells or rid in result:
+            raise DayChanged('day_visible_rows_unproven')
+        fields = row['values']
+        result[rid] = asdict(Cell(fields['metric_key'][0], row['row_kind'], row.get('group_id', ''),
+            fields['nm_id'][0], cells[rid], provenance.get(rid)))
+    return result
+
+
+def read_visible(runtime, day, now):
+    from packages.application.sheet_vitrina_v1_web_vitrina import SheetVitrinaV1WebVitrinaBlock
+    block = SheetVitrinaV1WebVitrinaBlock(runtime=runtime, now_factory=lambda: now, group_blocks=True)
+    table = NativeDatedCompiler._table(block, day, day)
+    catalog, dated = unpack_table(table)
+    return projection(catalog['rows'], {rid: values[day] for rid, values in dated.items()},
+        {rid: values[day] for rid, values in table.get('source_metric_provenance', {}).items() if day in values},
+        [row['row_id'] for row in table['rows']])
+
+
+def _result(accepted, actual):
+    expected = accepted['cells']
+    metrics = {cell['metric_key'] for cell in expected.values()}
+    facts = set(accepted['catalog']['facts'])
+    unexpected = {rid for rid, cell in actual.items() if cell['row_kind'] == 'sku'
+                  and cell['metric_key'] in metrics and cell['nm_id'] not in facts
+                  and cell['fields'][0] not in (None, '')}
+    differences = sorted(unexpected | {rid for rid, cell in expected.items()
+                         if rid not in actual or digest(cell) != digest(actual[rid])})
+    return dict(matches=not differences, different_count=len(differences), rows=differences[:32],
+                content=digest({rid: actual.get(rid) for rid in expected}))
+
+
+def _pointer(root):
+    path = root / 'CURRENT.json'
+    stat = path.stat()
+    return dict(pointer=read_json(path), identity=[stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns])
+
+
+def compare(runtime, root, accepted, versions, now):
+    day = accepted['day']
+    if versions.get('as_of_date') != day:
+        raise DayChanged('day_ready_date_changed')
+    start = _pointer(root)
+    stamp = source_stamp(runtime.runtime_dir, runtime.db_path)
+    with window_read_context(runtime.db_path, runtime_dir=runtime.runtime_dir) as context:
+        conn = context.borrow(runtime.db_path)
+        ready, raw = _ready(conn, day, versions['publication_operation_id'], versions['publication_attempt_id'],
+                       accepted=accepted)
+        if any(ready[key] != versions.get(key) for key in ('snapshot_id', 'bundle_version', 'refreshed_at')):
+            raise DayChanged('day_ready_changed')
+        fence = _native_fence(conn, runtime)
+        visible = read_visible(runtime, day, now)
+    store = HistoryStore(root)
+    edition_id = start['pointer']['current']
+    if edition_id != versions.get('history_edition_id'):
+        raise DayChanged('day_history_changed')
+    edition = store.edition(edition_id)
+    proof = store.day_proofs(edition).get(day)
+    ref = edition['days'].get(day)
+    binding = native_binding(day, proof, ref, fence, stamp, runtime.db_path)
+    if (not proof or not ref or binding != versions.get('history_day_binding')
+            or edition['consumed']['coverage'] != 'complete_live_native_v1'):
+        raise DayChanged('day_history_inputs_unproven')
+    unit = _object(store, day, ref, store.day_catalogs(edition)[day], time.monotonic() + 20)
+    catalog = store.read_catalog(edition['catalog'])
+    # Actual membership and CURRENT's merged catalog, not just the physical
+    # SQLite row set (which also contains synthetic structural rows).
+    members = unit['members']
+    if (not unit['accepted_ready_available'] or not set(members) <= set(catalog['order'])
+            or len(set(catalog['order'])) != len(catalog['order'])):
+        raise DayChanged('day_history_members_unproven')
+    history = projection(catalog['rows'], unit['cells'], unit.get('source_metric_provenance', {}), members)
+    return dict(day=day, part=accepted['part'], revision=accepted['revision'], fence=fence, raw=raw,
+                auxiliary=_auxiliary(stamp, runtime.db_path), database=stamp[str(runtime.db_path.resolve())][:2],
+                ready=dict(pin=ready, **_result(accepted, visible)),
+                history=dict(pin=start, binding=binding, ref=ref, proof=proof,
+                             **_result(accepted, history)))
+
+
+@contextmanager
+def hold(runtime, root, *, create=False):
+    """No writes to History. Share its publication lock through SQLite COMMIT."""
+    from packages.application.fbs_accounting_runtime import writer_lock
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (root / 'writer.lock').open('a+b' if create else 'rb') as lock, writer_lock(runtime.runtime_dir):
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+
+
+def revalidate(conn, runtime, root, day, evidence):
+    pin = evidence['ready']['pin']
+    stamp = source_stamp(runtime.runtime_dir, runtime.db_path)
+    if (day != evidence['day'] or _pointer(root) != evidence['history']['pin']
+            or stamp[str(runtime.db_path.resolve())][:2] != evidence['database']
+            or _auxiliary(stamp, runtime.db_path) != evidence['auxiliary']
+            or _ready(conn, day, pin['operation_id'], pin['attempt_id']) != pin
+            or _native_fence(conn, runtime) != evidence['fence']):
+        raise DayChanged('day_publication_changed')
+
+
+def destination(conn, runtime, root, day):
+    """Before-image for an owned delivery, including a genuinely absent side.
+
+    Absence by itself is never retry authority. Only the original owner's
+    terminal readback can establish that there was no effect.
+    """
+    pointer = _pointer(root) if (root / 'CURRENT.json').exists() else None
+    stamp = source_stamp(runtime.runtime_dir, runtime.db_path)
+    return dict(day=day, current=pointer, database=stamp[str(runtime.db_path.resolve())][:2],
+                auxiliary=_auxiliary(stamp, runtime.db_path), fence=_native_fence(conn, runtime))

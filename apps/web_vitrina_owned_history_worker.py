@@ -61,6 +61,75 @@ def _supplier_phase(channel, cap, phase):
     return deadline
 
 
+def settle_published_checkpoint(store, base, deadline):
+    """An earlier worker may have died between CURRENT and unlink(PENDING).
+
+    Portion only, never capture/verify. A checkpoint of another operation
+    must not become the baseline of this one. Keep ambiguous evidence intact.
+    """
+    from packages.application.owned_history_native_ack import _object
+    from packages.application.web_vitrina_history_compiler import digest
+    path = store.root / "PENDING.json"
+    if not base or not path.exists():
+        return
+    with store._writer():
+        pointer = store._current()
+        if not pointer or pointer["current"] != base:
+            raise HistoryDelegationError("history_worker_base_changed")
+        pending = read_json(path)
+        if pending.get("base") == base:
+            return  # Active partial work. The normal baseline verifies it.
+        edition = store.edition(base)
+        invalid = "history_stale_pending_metadata_invalid"
+        if (pending.get("rolling14") is not True or "base" not in pending
+                or pending["base"] != pointer.get("previous")
+                or pending.get("catalog") != edition["catalog"]
+                or pending.get("refs") != edition["days"]
+                or pending.get("day_catalogs") != store.day_catalogs(edition)
+                or pending.get("day_proofs") != store.day_proofs(edition)):
+            raise HistoryDelegationError(invalid)
+        vector = pending["vector"]
+        if (len(vector["dates"]) > store.max_days or
+                any(vector[k] != edition["consumed"][k] for k in ("coverage", "epoch"))):
+            raise HistoryDelegationError(invalid)
+        today = edition["rolling14"]["business_date"]
+        window = store.rolling_scope(vector, today)
+        matching = {day for day, token in vector["dates"].items()
+                    if pending["day_proofs"].get(day) == {"epoch": vector["epoch"], "token": token}}
+        if not window or not window <= matching:
+            raise HistoryDelegationError(invalid)
+        # A contiguous native read may contain unrelated archive days with
+        # coincident tokens. Only the original target digest authorizes scope.
+        hint = store.root / 'PENDING.scope.json'
+        candidates = [window]
+        if hint.exists():
+            prior = read_json(hint, limit=16384)
+            if prior.get('target') == pending.get('target'):
+                dates = set(prior['scope_dates'])
+                if window <= dates <= matching:
+                    candidates.append(dates)
+        # Pre-upgrade checkpoints have no scope hint. Try the actual dirty
+        # dates and the lower bound of the former cycle read, then full match.
+        previous = store.edition(pending['base']) if pending['base'] else None
+        old = store.day_proofs(previous) if previous else {}
+        dirty = {day for day in matching if old.get(day) != pending['day_proofs'][day]}
+        candidates.extend([window | dirty, matching])
+        first = min(vector['dates'])
+        if first in matching and first not in window:
+            candidates.append(window | {first})
+            candidates.extend(window | {first, day} for day in matching - window)
+        scope = next((days for days in candidates
+                      if digest([vector, edition["catalog"], sorted(days)]) == pending.get("target")), None)
+        if not scope:
+            raise HistoryDelegationError(invalid)
+        store.read_catalog(edition["catalog"])
+        for day in scope:
+            _object(store, day, edition["days"][day], pending["day_catalogs"][day], deadline)
+        if store._current() != pointer or read_json(path) != pending:
+            raise HistoryDelegationError("history_readback_changed_during_verify")
+        path.unlink()
+
+
 def execute(cap, channel=None):
     # Bootstrap has authenticated inherited kernel capability before these
     # imports/constructors. No ContextVar lease or source producer is installed.
@@ -267,6 +336,11 @@ def execute(cap, channel=None):
             raise HistoryDelegationError("history_worker_base_catalog_changed")
 
     class AnchoredStore(HistoryStore):
+        def _commit_rolling(self, edition, current_id, deadline_monotonic, approval, writer_fd):
+            from packages.application.day_publication_protection import check_history
+            check_history(runtime, self, edition, current_id, deadline_monotonic or deadline)
+            return super()._commit_rolling(edition, current_id, deadline_monotonic, approval, writer_fd)
+
         def update(self, **args):
             nonlocal deadline
             check_base()
@@ -297,9 +371,20 @@ def execute(cap, channel=None):
                 adapter.deadline = deadline
                 args["deadline_monotonic"] = deadline
             _atomic(intent, proof)  # Exact dated target before writer mutation.
+            if backfill_dates:
+                # A bounded hint for this target only. Neither progress nor
+                # an authorization: the digest in PENDING must independently match.
+                _atomic(self.root / 'PENDING.scope.json',
+                        dict(target=proof['target'], scope_dates=scope_dates))
+            from packages.application.day_publication_protection import preserve_history
+            compile_day = args['compile_day']
+            args['compile_day'] = lambda day: preserve_history(runtime, compile_day(day),
+                store=self, old=old, business_day=args['business_date'], deadline=deadline)
             return super().update(**args)
 
     check_base()
+    if cap.get("target") is None:
+        settle_published_checkpoint(store, anchor["base"], deadline)
     result = update_live_history(adapter=adapter, runtime=runtime, store=AnchoredStore(store.root),
         max_recomputes=cap["max_recomputes"], deadline_monotonic=deadline, rolling14=True,
         metric_start_dates=contract.get("metric_start_dates", {}), group_blocks=True, backfill_dates=backfill_dates)
