@@ -73,6 +73,7 @@ from packages.application.sheet_vitrina_v1_archived_metrics import (
     previous_header_slots,
 )
 from packages.application.sheet_vitrina_v1_buyout_percent import (
+    BUYOUT_PERCENT_MATURITY_DAYS, BUYOUT_PERCENT_UPSTREAM_DEPTH_DAYS,
     capture_mature_buyout_percent_snapshots,
     extend_metrics_with_buyout_percent,
 )
@@ -471,6 +472,7 @@ class SlotLookups:
     column_date: str = ""
     order_price_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
     fin_report_daily_result: Any = None
+    positive_wb_stock: dict[int, dict] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1251,22 +1253,31 @@ class SheetVitrinaV1LivePlanBlock:
                                     key=lambda item: item.display_order)
         if not enabled_config:
             raise ValueError("current registry config_v2 does not contain enabled rows")
-        buyout_fetch_nm_ids, buyout_confirmation_nm_ids = _buyout_capture_scopes(
-            reporting_config_items=enabled_config,
-            registry_config_items=current_state.config_v2,
-        )
         from packages.application.cycle_catalog_scopes import load_cycle_scopes
         cycle_catalog = load_cycle_scopes(
             self.runtime.db_path, legacy_config=enabled_config,
             registry_config=current_state.config_v2,
             dates=[slot.column_date for slot in temporal_slots],
+            observed_at=self.now_factory(), runtime_dir=self.runtime.runtime_dir,
         )
-        diagnostics["sku_catalog_scopes"] = cycle_catalog.public()
+        if current_date >= EFFECTIVE_DATE and catalog_scope["catalog_version"] != cycle_catalog.version and cycle_catalog.version:
+            from packages.application.ready_publication import ReadyPublicationConflict
+            raise ReadyPublicationConflict("ready_collection_catalog_version_changed")
+        if _collection is not None and not _collect_only:
+            cycle_catalog = cycle_catalog.with_request_facts(_collection.effects["request_facts"])
+            request_scope = _collection.effects["collection_diagnostics"]["sku_catalog_scopes"]
+        else:
+            request_scope = cycle_catalog.public()
+        diagnostics["sku_catalog_scopes"] = request_scope
         closure_config = enabled_config
         if cycle_catalog.mode == "unified":
             enabled_config = cycle_catalog.config("full")
-            buyout_fetch_nm_ids = [item.nm_id for item in enabled_config]
-
+        if cycle_catalog.version and current_date >= EFFECTIVE_DATE:
+            enabled_config = cycle_catalog.request_config(enabled_config)
+        buyout_fetch_nm_ids, buyout_confirmation_nm_ids = _buyout_capture_scopes(
+            reporting_config_items=enabled_config,
+            registry_config_items=current_state.config_v2,
+        )
         diagnostics["buyout_confirmation_scope"] = {
             "nm_ids": buyout_confirmation_nm_ids,
             "policy": "registry_enabled_config_v1",
@@ -1281,7 +1292,10 @@ class SheetVitrinaV1LivePlanBlock:
             if _collect_only:
                 _collection.scope = scope
                 _collection.effects['sku_catalog_version'] = (cycle_catalog.mode, cycle_catalog.version)
-            elif _collection.effects.get('sku_catalog_version') != (cycle_catalog.mode, cycle_catalog.version):
+                _collection.effects['catalog_collection_version'] = cycle_catalog.collection_version
+                _collection.effects['request_facts'] = cycle_catalog.retained_by_date
+            elif (_collection.effects['sku_catalog_version'][0] != cycle_catalog.mode
+                  or _collection.effects['catalog_collection_version'] != cycle_catalog.collection_version):
                 raise ReadyPublicationConflict("ready_collection_catalog_version_changed")
             elif _collection.scope != scope:
                 if _cycle_business_date is not None and _collection.scope[2] != current_date:
@@ -1296,16 +1310,26 @@ class SheetVitrinaV1LivePlanBlock:
         )
         if _collection is not None and not _collect_only:
             diagnostics["mature_buyout_capture"] = deepcopy(_collection.effects["mature_buyout_capture"])
+            diagnostics["buyout_confirmation_scope"] = deepcopy(_collection.effects["buyout_confirmation_scope"])
             _finish_refresh_phase(diagnostics, mature_buyout_started,
                 finished_at=self._diagnostic_timestamp(), status="skipped",
                 note_kind="retained_source_collection")
         elif not selected_source_keys or "sales_funnel_history" in selected_source_keys:
             try:
+                from packages.application.cycle_catalog_scopes import dated_order_rosters
+                ordered_by_date = dated_order_rosters(self.runtime.db_path, [
+                    (date.fromisoformat(current_date) - timedelta(days=age)).isoformat()
+                    for age in range(BUYOUT_PERCENT_MATURITY_DAYS, BUYOUT_PERCENT_UPSTREAM_DEPTH_DAYS + 1)
+                ]) if cycle_catalog.version else {}
+                if ordered_by_date:
+                    diagnostics["buyout_confirmation_scope"].update(
+                        ordered_nm_ids_by_date=ordered_by_date, policy="registry_and_original_day_orders_v1")
                 mature_buyout_capture = capture_mature_buyout_percent_snapshots(
                     runtime=self.runtime,
                     sales_funnel_history_block=self.sales_funnel_history_block,
                     enabled_nm_ids=buyout_fetch_nm_ids,
                     required_confirmation_nm_ids=buyout_confirmation_nm_ids,
+                    ordered_nm_ids_by_date=ordered_by_date,
                     now=self.now_factory(),
                     captured_at_factory=self._diagnostic_timestamp,
                 ).public()
@@ -1352,6 +1376,7 @@ class SheetVitrinaV1LivePlanBlock:
 
         if _collection is not None and _collect_only:
             _collection.effects["mature_buyout_capture"] = deepcopy(diagnostics["mature_buyout_capture"])
+            _collection.effects["buyout_confirmation_scope"] = deepcopy(diagnostics["buyout_confirmation_scope"])
         proxy_v4_rollover = (deepcopy(_collection.effects["proxy_v4_rollover"])
             if _collection is not None and not _collect_only else (
             self.proxy_v4_parameters_block.materialize_latest_confirmed_window(
@@ -1489,6 +1514,7 @@ class SheetVitrinaV1LivePlanBlock:
             _collection=_collection,
             _collect_only=_collect_only,
             closure_config=closure_config,
+            catalog=cycle_catalog if current_date >= EFFECTIVE_DATE and cycle_catalog.version else None,
         )
         if _collect_only:
             diagnostics["finished_at"] = self._diagnostic_timestamp()
@@ -1496,7 +1522,22 @@ class SheetVitrinaV1LivePlanBlock:
             return None
         daily_sales.bind_slots(self.runtime, live_sources, temporal_slots, enabled_config)
         from packages.application.cycle_catalog_scopes import shadow_completeness
-        diagnostics["sku_catalog_completeness_shadow"] = shadow_completeness(cycle_catalog, live_sources, db_path=self.runtime.db_path)
+        shadow = shadow_completeness(cycle_catalog, live_sources)
+        diagnostics["sku_catalog_completeness_shadow"] = shadow
+        catalog_proof = cycle_catalog.public({
+            day: {int(nm): row["observations"] for nm, row in items.items()}
+            for day, items in shadow["by_date"].items()})
+        diagnostics["sku_catalog_scope_at_request"] = {
+            day: proof for day, proof in request_scope["day_scopes"].items()
+            if day in cycle_catalog.settings_by_date}
+        diagnostics["sku_catalog_scopes"] = catalog_proof
+        working = None
+        if cycle_catalog.mode == "unified":
+            working = {}
+            for slot in temporal_slots:
+                dated = catalog_proof["day_scopes"][slot.column_date]
+                working[slot.slot_key] = (None if dated["unknown_assortment_nm_ids"] or dated["unmapped_nm_ids"]
+                    else cycle_catalog.config("working", slot.column_date, selected_ids=dated["applicable_nm_ids"]))
         evaluator = _MetricEvaluator(
             enabled_config=enabled_config,
             metrics_by_key=metrics_by_key,
@@ -1504,10 +1545,7 @@ class SheetVitrinaV1LivePlanBlock:
             live_sources=live_sources,
             proxy_parameters_resolver=self.calculation_parameters_block.parameters_for_date,
             proxy_v4_parameters_resolver=self.proxy_v4_parameters_block.parameters_for_date,
-            working_config_by_slot=({slot.slot_key: (
-                None if any(values.get("in_assortment") is None for values in cycle_catalog.settings_by_date[slot.column_date].values())
-                else cycle_catalog.config("working", slot.column_date)) for slot in temporal_slots}
-                if cycle_catalog.mode == "unified" else None),
+            working_config_by_slot=working,
         )
 
         materialize_data_started = _start_refresh_phase(
@@ -1628,7 +1666,7 @@ class SheetVitrinaV1LivePlanBlock:
                         item.metric_key not in ARCHIVED_PUBLIC_METRIC_KEYS
                         or item.metric_key in RETIRED_REGIONAL_METRIC_KEYS)
                 ) if not selected_metric_keys else [],
-                "sku_catalog_scopes": cycle_catalog.public(),
+                "sku_catalog_scopes": catalog_proof,
                 "local_derive_registry_fingerprint": _registry_state_fingerprint(current_state),
                 "weighted_seller_price_formula": {
                     "effective_from": ORDER_PRICE_EFFECTIVE_FROM,
@@ -1743,6 +1781,7 @@ class SheetVitrinaV1LivePlanBlock:
         _collection: _CollectedBuildSources | None = None,
         _collect_only: bool = False,
         closure_config: list[ConfigV2Item] | None = None,
+        catalog=None,
     ) -> TemporalLiveSources:
         emit = log or _noop_live_plan_log
         selected_source_keys = _expand_selected_source_keys_for_dependencies(
@@ -1754,12 +1793,12 @@ class SheetVitrinaV1LivePlanBlock:
         card_rating_groups = {group: [item.nm_id for item in enabled_config if item.group == group]
                               for group in requested_groups}
         from packages.application.vitrina_economics import EFFECTIVE_DATE
-        if current_business_date_iso(self.now_factory()) >= EFFECTIVE_DATE and (
+        if catalog is None and current_business_date_iso(self.now_factory()) >= EFFECTIVE_DATE and (
                 not selected_source_keys or "card_rating" in selected_source_keys):
             # Other metrics keep their current display groups. Rating evidence
             # uses nomenclature identities so dated groups survive relabelling.
-            catalog = require_stock_catalog_scope(self.runtime.db_path)
-            canonical = {item["nm_id"]: item.get("product_type") or "other" for item in catalog["items"]}
+            stock_catalog = require_stock_catalog_scope(self.runtime.db_path)
+            canonical = {item["nm_id"]: item.get("product_type") or "other" for item in stock_catalog["items"]}
             card_rating_groups = {}
             for item in enabled_config:
                 card_rating_groups.setdefault(canonical.get(item.nm_id, f"legacy_nm:{item.nm_id}"), []).append(item.nm_id)
@@ -1814,6 +1853,12 @@ class SheetVitrinaV1LivePlanBlock:
         )
         for slot in temporal_slots:
             current_lookups = slot_lookups[slot.slot_key]
+            if catalog is not None:
+                card_rating_groups = {}
+                entries = catalog.settings_by_date[slot.column_date]
+                for nm in requested_nm_ids:
+                    group = entries[nm]["product_type"] if nm in entries else f"legacy_nm:{nm}"
+                    card_rating_groups.setdefault(group, []).append(nm)
             for source_key, loader in [
                 (
                     "seller_funnel_snapshot",
@@ -1964,7 +2009,17 @@ class SheetVitrinaV1LivePlanBlock:
                         )
                 if source_key == "stocks":
                     try:
-                        stock_scope = require_stock_catalog_scope(self.runtime.db_path)
+                        # A composed older slot was loaded from the pre-existing
+                        # warehouse scope. Never attribute today's request to it.
+                        historical = (_collection is not None and not _collect_only
+                                      and slot.column_date not in _collection.effects["request_facts"])
+                        if catalog is None or historical:
+                            stock_scope = require_stock_catalog_scope(self.runtime.db_path)
+                        else:
+                            from packages.application.stock_catalog_scope import snapshot_stock_scope
+                            stock_scope = snapshot_stock_scope(catalog.version, catalog.rows, include_candidates=True)
+                            if not stock_scope["complete"]:
+                                raise ValueError("stock_nomenclature_scope_incomplete")
                         source_nm_ids = list(stock_scope["nm_ids"])
                     except Exception as exc:
                         source_nm_ids = []
@@ -2116,6 +2171,10 @@ class SheetVitrinaV1LivePlanBlock:
                         for nm_id, item in _index_items_by_nm_id(payload).items()
                     }
                     stock_items = list(getattr(payload, "items", []) or [])
+                    if not _collect_only and status.kind == "success":
+                        from packages.application.cycle_catalog_scopes import confirmed_wb_quantities
+                        current_lookups.positive_wb_stock = confirmed_wb_quantities(
+                            vars(payload), slot.column_date, self.now_factory())
                     if not _collect_only and all(hasattr(item, "stock_total") for item in stock_items):
                         projection = build_vitrina_incident_stock_projection(
                             self.runtime,

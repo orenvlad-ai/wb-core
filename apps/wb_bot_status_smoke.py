@@ -348,8 +348,9 @@ class BotTests(unittest.TestCase):
 
     def test_required_denominator_is_dated_and_independent_of_priority(self):
         from packages.application.cycle_catalog_scopes import obligation
-        policy = {11: obligation(dict(in_assortment=True, completeness_rule="always"), {}),
-                  22: obligation(dict(in_assortment=True, completeness_rule="never"), {}),
+        policy = {11: obligation(dict(in_assortment=True, completeness_rule="never"),
+                                 dict(orders=dict(known=True, row_present=True, value=1))),
+                  22: obligation(dict(in_assortment=False, completeness_rule="always"), {}),
                   33: obligation({}, {})}
         result = dict(stage(1, ids=(11,)), expected_nm_ids=[11, 22, 33], priority_nm_ids=[22],
                       priority_evidence=dict(shadow_obligation=policy, business_date=DAY))

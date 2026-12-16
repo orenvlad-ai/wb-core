@@ -129,7 +129,7 @@ NOMENCLATURE_XLSX_HEADERS = [
     "Обновлено",
     "В таблице",
     "Метки JSON",
-    "Правила по датам JSON",
+    "Ассортимент по датам JSON",
     "Версия строки",
 ]
 # These aliases are migration-only input compatibility for old nomenclature
@@ -4889,7 +4889,8 @@ def _nomenclature_import_header_keys(header_row: tuple[Any, ...]) -> list[str]:
     header_aliases = {
         "в таблице": "visible_in_table",
         "метки json": "tags_json",
-        "правила по датам json": "history_json",
+        "правила по датам json": "history_json",  # Older exports.
+        "ассортимент по датам json": "history_json",
         "версия строки": "source_revision",
         "id строки": "item_id",
         "id": "item_id",
@@ -5119,15 +5120,21 @@ def _normalize_nomenclature_import_row(
     if _cell_text(row_values.get("history_json")):
         history = json.loads(str(row_values["history_json"]))
         if not isinstance(history, list):
-            raise ValueError("История правил должна содержать список событий")
+            raise ValueError("История ассортимента должна содержать список событий")
         previous = {e["effective_date"]: e for e in base.get("assortment_history", [])}
         dates = set()
         events = []
         for event in history:
+            if isinstance(event, dict) and "completeness_rule" in event:
+                # Prior exports are readable, including rule-only dates. Never
+                # import an individual rule, even into an otherwise empty row.
+                event = {key: value for key, value in event.items() if key != "completeness_rule"}
+                if set(event) == {"effective_date"}:
+                    continue
             checked = sku_catalog.settings_patch({"assortment_change": event})["assortment_change"]
             day = checked["effective_date"]
             if day in dates:
-                raise ValueError("Повтор даты в истории правил: " + day)
+                raise ValueError("Повтор даты в истории ассортимента: " + day)
             dates.add(day)
             if previous.get(day) != checked:
                 events.append(checked)

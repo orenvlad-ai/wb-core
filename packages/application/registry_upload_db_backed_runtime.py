@@ -8386,7 +8386,8 @@ class RegistryUploadDbBackedRuntime:
             statuses = source_statuses(conn)
             items = []
             for row in snapshot.items:
-                raw = {k: v for k, v in row.items() if k not in {"visible_in_table", "tags", "assortment_history"}}
+                projected = sku_catalog.public_settings(row)
+                raw = {k: v for k, v in row.items() if k not in projected}
                 items.append({**_nomenclature_item_to_dict(raw), **statuses.get(raw["item_id"], {}),
                               "operator_source_revision": digest(raw)})
             counts = Counter(row.get("product_type") for row in snapshot.items)
@@ -8637,7 +8638,7 @@ class RegistryUploadDbBackedRuntime:
                     prior = existing.get(item["item_id"])
                     settings = sku_catalog.merge_settings(
                         dict(prior) if prior is not None else {}, item.get("_catalog_patch", {}),
-                        hidden=bool(item.get("is_hidden")),
+                        hidden=bool(item.get("is_hidden")), item=item,
                     )
                     if prior is None and settings == "{}":
                         continue
