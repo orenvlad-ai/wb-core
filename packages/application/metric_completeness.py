@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 import re
 
+from packages.application.ads_spend_presentation import REASONS as SPEND_ISSUES
 from packages.application.metric_day_evidence import (
     ADS, BUYER, ORDERS, SEARCH, SELLER, STOCK, WB, Evidence, instant, number,
 )
@@ -186,6 +187,7 @@ def evaluator_scope_presentation(*, rows, slots, evaluator, current_date):
 
 # An issue is identified by its original input, not the chain of dependent rows.
 _MESSAGES = {
+    **SPEND_ISSUES,
     "catalog_unknown": "Не подтверждены состав товаров или группы на дату.",
     "unexpected_sku": "В отчёте есть товар вне проверенного состава.",
     "orders_unknown": "Не подтверждён независимый список заказов на исходную дату.",
@@ -197,6 +199,7 @@ _MESSAGES = {
     "wrong_date": "Дата отчёта не совпадает.",
     "stale": "Свежесть отчёта не подтверждена.",
     "coverage_unknown": "Полный охват источника не подтверждён.",
+    "version_conflict": "Версия подтверждения не совпадает с составом или связанным источником.",
     "not_covered": "Товар не охвачен проверкой.",
     "fact_missing": "Нет подтверждённого значения в источнике.",
     "not_published": "В публикации нет обязательного значения.",
@@ -257,7 +260,7 @@ def _same_day(stamp, day):
 class _Day:
     """Check final cells on the full dated scope. Never compute or replace metric values."""
 
-    def __init__(self, context, values, today, buyout):
+    def __init__(self, context, values, today, buyout, spend_issues):
         self.proof = Evidence(context)
         self.values = values
         self.policies = context["rules"]["policies"]
@@ -267,6 +270,7 @@ class _Day:
         self.due = (date.fromisoformat(self.day) + timedelta(days=BUYOUT_PERCENT_MATURITY_DAYS)).isoformat()
         self.waiting = today < self.due
         self.buyout = buyout
+        self.spend_issues = spend_issues
 
     def value(self, nm, key):
         return self.values.get(f"SKU:{nm}|{key}")
@@ -290,6 +294,12 @@ class _Day:
             return Check(False, note="Ждём до " + self.due)
         if not proof.known:
             return _failed("catalog", "catalog_unknown")
+        if key == "ads_sum" and self.spend_issues.get(nm) in SPEND_ISSUES:
+            return _failed(ADS, self.spend_issues[nm], nm)
+        if spec["scope"] == "campaigns" and nm in proof.ad_exclusions:
+            if self.value(nm, key) not in (None, ""):
+                return _failed(ADS, "campaign_unknown", nm)
+            return Check(False, note="Нет активности и списаний по кампании вне ассортимента.")
         if scope == "active":
             if member == "out":
                 return Check(False, note="Вне ассортимента на дату.")
@@ -407,7 +417,8 @@ class _Day:
             return Check(False, note="Подтверждено отсутствие строки FBS. Точная сумма не определена.")
         if spec["scope"] == "campaigns" and not number(value):
             activity = proof.fact(ADS, nm, "campaign")
-            if (activity.get("all_outside") is True and proof.members.get(str(nm)) == "out"
+            if ("response_complete" not in proof.sources.get(ADS, {})
+                    and activity.get("all_outside") is True and proof.members.get(str(nm)) == "out"
                     and activity.get("active") is False and activity.get("spend") == 0
                     and activity.get("reconciled") is True):
                 return Check(False, note="Нет активности и списаний по кампании вне ассортимента.")
@@ -430,7 +441,8 @@ class _Day:
                 if (fact.get("authenticated") is not True
                         or (key == "buyer_wallet_price_rub" and fact.get("same_pair") is not True)
                         or (key == "effective_nonwallet_discount" and (
-                            not _same_day(seller, self.day) or abs((seller - stamp).total_seconds()) > 300))):
+                            fact.get("same_pair") is False or not _same_day(seller, self.day)
+                            or abs((seller - stamp).total_seconds()) > 300))):
                     return _failed(key, "price_pair", nm)
         if spec["gap"] == "zero_quantity":
             qty = self.value(nm, spec["inputs"][0]) if spec["inputs"] else fact.get("quantity")
@@ -524,12 +536,18 @@ class _Day:
         if not errors and not waiting:
             present = number(self.values.get(row_id))
             optional = bool(checks) and not required
+            if (rule["group"] == "stock" and self.proof.fbs_source != STOCK
+                    and any(not c.required for c in checks.values())):
+                # Even one verified omission leaves the exact aggregate unknown.
+                if present:
+                    errors.add(Issue(row_id, "stock_unconfirmed"))
+                optional = True
             if spec["gap"] == "no_orders" and optional:
                 note = "Нет заказов за дату."
             if row_id not in self.values or (not present and not optional):
                 errors.add(Issue(row_id, "not_published"))
-            if optional and present and (spec["gap"] in ("no_orders", "zero_quantity", "verified_absence")
-                                         or key in ("stock_total", INVENTORY_FBS_TOTAL_KEY)):
+            if optional and present and not errors and (spec["gap"] in ("no_orders", "zero_quantity", "verified_absence")
+                                                        or key in ("stock_total", INVENTORY_FBS_TOTAL_KEY)):
                 errors.add(Issue(row_id, "zero_base"))
             if optional and not note and not present:
                 note = "Для этого состава значение не требуется."
@@ -569,7 +587,10 @@ def _cell(rule, key, check, required, actual, labels):
 def _source_details(receipt):
     fields = ("column_date", "source_as_of_date", "source_observed_at", "source_fetched_at",
               "requested_nm_ids", "received_nm_ids", "missing_nm_ids", "version",
-              "response_complete", "fresh", "reason", "status_kind")
+              "response_complete", "fresh", "reason", "status_kind", "fbs_version", "source_digest",
+              "catalog_version", "scope_version", "metric_times", "reconciled", "day_reconciliation",
+              "pagination", "verification_version", "observation_version", "campaign_roster_version",
+              "campaign_activity_versions", "omitted_campaign_ids", "attempt")
     details = {k: receipt[k] for k in fields if k in receipt}
     facts = receipt.get("facts")
     if isinstance(facts, dict):
@@ -580,14 +601,14 @@ def _source_details(receipt):
     return details
 
 
-def evaluate_day(context, *, values, today, buyout=None):
+def evaluate_day(context, *, values, today, buyout=None, spend_issues=None):
     """The input is a full, unfiltered publication indexed by existing row_id.
 
     A complete *coverage* result is not a publication acknowledgement. Never
     supply a page subset to the day decision. Buyout weights come from the
     separately admitted D+6 observation, independent of original order counts.
     """
-    day = _Day(context, values, today, buyout)
+    day = _Day(context, values, today, buyout, spend_issues or {})
     proof = day.proof
     groups = {"TOTAL": sorted(proof.catalog)}
     for n in sorted(proof.catalog):
@@ -700,7 +721,19 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
             continue
         values = {rid: raw["values_by_date"].get(day) for rid, raw in (compact_operands or {}).items()}
         values.update({row.row_id: row.values_by_date.get(day) for row in rows})
-        decision = evaluate_day(context, values=values, today=today, buyout=(buyout_by_date or {}).get(day))
+        # verified_presentation can independently reject the day's spend. Preserve
+        # that verdict for the SKU, its aggregates and economic dependencies.
+        codes = {reason: code for code, reason in SPEND_ISSUES.items()}
+        spend_issues = {}
+        for nm in context["fact_nm_ids"]:
+            rid = f"SKU:{nm}|ads_sum"
+            by_day = presentations.get(rid, (compact_operands or {}).get(rid, {}).get("presentation_by_date", {}))
+            info = by_day.get(day, {})
+            reason = info.get("quality_reason")
+            if info.get("source") == "ads_partial_observed_v1" and reason in codes:
+                spend_issues[nm] = codes[reason]
+        decision = evaluate_day(context, values=values, today=today, buyout=(buyout_by_date or {}).get(day),
+                                spend_issues=spend_issues)
         excluded = {k for identity, policy in context["rules"]["policies"].items()
                     if policy["role"] == "retired" for k in identity.split("::")[1:]}
         sku_metrics = {p["levels"]["SKU"]["key"] for p in context["rules"]["policies"].values()
@@ -731,6 +764,12 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
                 info["quality_reason"] = check["quality_reason"]
             if state in ("partial", "unknown_scope"):
                 info["tone"] = "warning"
+            elif (legacy_warning and info.get("source") == "ads_partial_observed_v1"
+                  and state == "complete" and ADS in check.get("sources", [])):
+                reason = check["quality_reason"] or "Проверены все обязательные данные за день."
+                info.update(reason=reason, quality_reason=reason, quality_state="exact", tone="neutral")
+                if number(values.get(rid)):
+                    info["state"] = "available"
             elif legacy_warning and (info.get("source") == "native_reporting_group_v1"
                                      or info.get("metric_scope_evidence") or key in (
                                          "weighted_price_seller_discounted", "weighted_search_position")):

@@ -95,6 +95,16 @@ def observation(source, candidates, values):
                 response_complete=True, fresh=True, preview=False, sku_values=values)
 
 
+def finance_proof(receipt, amounts, outside=None):
+    """Synthetic receipt for the dated contract, independent of the captured legacy data."""
+    proof = dict(source_digest="test-report", contract_digest="test-contract",
+                 outside=outside or {}, all=amounts)
+    proof["digest"] = "sha256:" + digest(proof)
+    receipt.update(day_reconciliation=proof, reconciled=True, source_digest=proof["source_digest"],
+                   non_target_row_count=sum(r["operations"] for r in proof["outside"].values()),
+                   pagination=dict(complete=True, pages=1, rrdid_start=0, rrdid_end=3, terminal_status=204))
+
+
 def views(present):
     data = {"101": 3}
     if present:
@@ -286,6 +296,15 @@ class DatedInputs(unittest.TestCase):
             incoming[source] = dict(observation(source, members, columns), facts=detail["facts"],
                                     calculations=detail.get("calculations", {}), version=detail["version"],
                                     reconciled=detail["reconciled"])
+        finance = incoming[ev.FINANCE]
+        amounts = {ev.STORAGE: 1}
+        for key, column in finance["sku_values"].items():
+            if key.startswith("fin_"):
+                amounts[key] = sum(column.values())
+                for scope in ("TOTAL", "GROUP:other"):
+                    rid = scope + "|total_" + key
+                    finance["calculations"][rid]["value"] = values[rid] = amounts[key]
+        finance_proof(finance, amounts)
         ctx = self.plan(roster_scopes(public), envelope(incoming))[DAY]
         result = metrics.evaluate_day(ctx, values=values, today=TODAY)
         for part in result["parts"].values():

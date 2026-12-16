@@ -8,7 +8,9 @@ import sqlite3
 from uuid import uuid4
 
 from packages.application import personal_ui_store as personal
-from packages.application.metric_directory_catalog import GROUPS, RETIRED, catalog
+from packages.application.metric_directory_catalog import (
+    GROUPS, RETIRED, INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_FBS_TOTAL_KEY, catalog,
+)
 
 BUILTIN = {"stock": {"name": "Остаток или заказ", "condition": "stock"}}
 EMPTY = {"groups": {}, "assignments": {}, "archived": [], "rules": BUILTIN}
@@ -75,7 +77,7 @@ def _global_rules(runtime):
             return read(db, GLOBAL)[1]
 
 
-def day_rules(runtime, *, state, facilities):
+def day_rules(runtime, *, state, facilities, fbs_source=None):
     """Freeze effective semantics. A display edit, group rename or archive is not a rule change."""
     from packages.application.registry_upload_http_entrypoint import WEB_VITRINA_ACTIVITY_ITEM_COPY
     rows = catalog(runtime, None, state=state, facilities=facilities)
@@ -94,6 +96,16 @@ def day_rules(runtime, *, state, facilities):
         if common is None or condition not in ("", "stock") or (condition and not row["compatible"]):
             condition = "unknown"
         rule["condition"] = condition or "auto"
+        if fbs_source and rule["group"] == "stock":
+            # Older snapshots bundled both warehouses with WB. Keep the actual
+            # dependency set in the rule version and in every published cell.
+            key = row["sku"]
+            if key == INVENTORY_FBS_TOTAL_KEY or key.startswith(INVENTORY_FBS_FACILITY_PREFIX):
+                for level in rule["levels"].values():
+                    level["sources"] = [fbs_source]
+            elif key == "stock_total":
+                for level in rule["levels"].values():
+                    level["sources"] = ["stocks", fbs_source]
         policies[identity] = rule
         for level in rule["levels"].values():
             labels[level["key"]] = row["name"]

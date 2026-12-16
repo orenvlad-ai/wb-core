@@ -99,9 +99,11 @@ class SheetVitrinaCycleSources:
                             as_of_date=collected.scope[1], authority=inputs["authority"])
                     if self.expected_business_date is not None:
                         require_cycle_business_date(self.expected_business_date, self.block.now_factory())
+                    collected.coverage_inputs = None
                     plan = self.block._build_plan(*args, **kwargs, _collection=collected,
                         **({'_cycle_business_date': self.expected_business_date}
                            if self.expected_business_date is not None else {}))
+                    plan = collected.finalize_coverage(plan)
                     with readonly(self.block.runtime.db_path) as conn:
                         check_build_inputs(conn, inputs)
                         check_expected(conn, expected)
