@@ -609,6 +609,9 @@ class RegistryUploadDbBackedRuntime:
                     bundle_version=current_state.bundle_version, refreshed_at=refreshed_at,
                     generation_identity=current_state.bundle_version, runtime_dir=self.runtime_dir, prepared_book=book,
                     ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
+        # The acceptance transaction must start after the material reader is released.
+        from packages.application.day_publication import finish_candidate
+        plan = finish_candidate(plan, current_state, refreshed_at)
         plan = replace(plan, metadata={**dict(plan.metadata or {}), "ready_publication_target": {
             "bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date}})
         serialized_plan = _serialize_sheet_vitrina_plan(plan)

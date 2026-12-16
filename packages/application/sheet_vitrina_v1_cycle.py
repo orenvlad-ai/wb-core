@@ -675,7 +675,11 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         if getattr(entrypoint, 'day_publication_inputs', None):
             from packages.application.day_publication import resume_day, unresolved
             day = entrypoint._cycle_as_of_date()
-            resume_day(entrypoint, day, before_cycle=True)
+            if getattr(entrypoint, 'day_publication_recovery', None):
+                resume_day(entrypoint, day, before_cycle=True)
+            elif hasattr(entrypoint.day_publication_inputs, 'candidate'):
+                from packages.application.day_cycle_recovery import CycleRecovery
+                receipt['day_resolution'] = CycleRecovery(entrypoint, store, receipt, history_config).run(day)
             if unresolved(entrypoint.runtime, day):
                 raise CycleStageFailure('day_readback_required')
         value = closed.collect(receipt['cycle_id'], include_retained=False)
@@ -747,7 +751,7 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             receipt['day_publication'] = cycle_evidence(entrypoint, receipt, history_config, ready_id=ready_id)
             plan = bind_day_inputs(plan, receipt)
             if getattr(entrypoint, 'day_publication_inputs', None):
-                reservation = reserve_ready(plan.as_of_date, ready_id)
+                reservation = reserve_ready(plan.as_of_date, ready_id, entrypoint, receipt, history_config)
         with bot_status.publication_scope() as verified, reservation:
             ready, proof = entrypoint._cycle_publish_ready(plan, **(
                 {'execution_mode': 'manual_operator'} if recovery_day else {}))

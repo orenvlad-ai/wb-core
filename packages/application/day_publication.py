@@ -538,7 +538,7 @@ class DayPublication:
                                        revision=accepted['revision']))
         return result
 
-    def recover(self, day, part, *, versions, readback, deliver, limit):
+    def recover(self, day, part, *, versions, readback, deliver, limit, cycle_owner=None):
         """One delivery, then read the exact operation even on a normal return.
 
         The domain port owns its publication CAS. It receives only the accepted
@@ -576,6 +576,8 @@ class DayPublication:
             count = body['attempts'].get(target, {}).get('count', 0) + 1
             operation = dict(action, operation_id=uuid4().hex, count=count, limit=limit,
                 issued_at=self._today(day, part).isoformat(), before=before)
+            if cycle_owner is not None:
+                operation['cycle_owner'] = cycle_owner
             if target == 'history':
                 ready = body.get('absent', {}).get('ready') or body['versions']
                 operation['ready'] = {k: ready[k] for k in READY_FIELDS}
