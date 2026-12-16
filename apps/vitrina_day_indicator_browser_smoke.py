@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.vitrina_day_indicator_smoke import at, cycle, finish, verified
+from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
 from apps.web_vitrina_snapshot_pilot_smoke import LocalWebVitrinaFixtureServer, PERIODS, _prepare, _url
 from packages.application.vitrina_day_indicator import observe, record_check
 
@@ -24,7 +25,8 @@ def main(directory=None):
         record_check(root, verified(at("08:00", 13), "main", run), now=at("08:00", 13))
         current = cycle(root, at("05:00"), first=at("05:01"))
         observe(root, at("08:00"))
-        browser = driver.chromium.launch(headless=True)
+        # The installed base can route this new test ahead of its browser prerequisite.
+        browser = _launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
