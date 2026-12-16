@@ -1746,6 +1746,8 @@ class SheetVitrinaV1LivePlanBlock:
 
         if selected_metric_keys or selected_source_keys:
             return plan
+        from packages.application.day_material_coverage import keep_source_outcomes
+        plan = keep_source_outcomes(plan, live_sources.statuses, effective_date, current_date)
         coverage_inputs = dict(
             runtime=self.runtime, state=current_state, scopes=cycle_catalog,
             day=effective_date, current_date=current_date, statuses=live_sources.statuses)

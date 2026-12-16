@@ -99,7 +99,15 @@ def fbs_snapshot(day, requested, generation, runs, *, absences=None):
             "skus": {nm: _sum([f["value"] for f in pairs.values()]) for nm, pairs in by_nm.items()},
             "unknown_nm_ids": sorted(int(nm) for nm, pairs in by_nm.items()
                                      if any(f["origin"] == "unknown" for f in pairs.values()))}
-    return {"generation_id": generation["generation_id"], "generation_digest": generation["generation_digest"],
+    # The mapping was checked independently against the registry digest from
+    # before *each* request. Never derive a plan from WB's returned quantities.
+    plan = {"requested_nm_ids": sorted(requested), "column_date": day,
+            "facility_ids": sorted(facilities),
+            "facilities": {k: {f: v[f] for f in ("seller_warehouse_id","mapping_id")}
+                           for k,v in facilities.items()},
+            "sizes_by_nm_id": {str(n): sorted(x["chrt_id"] for x in mapping if x["nm_id"] == n)
+                               for n in requested}, "mapping_digest": scope["mapping_digest"]}
+    return {"request": plan, "generation_id": generation["generation_id"], "generation_digest": generation["generation_digest"],
             "mapping_digest": scope["mapping_digest"], "requested_chrt_count": scope["requested_chrt_count"],
             "warehouse_scope": generation["warehouse_scope"], "facilities": facilities, "skus": {str(nm): _sum([f["skus"][str(nm)] for f in facilities.values()])
                                              for nm in requested}}
@@ -225,6 +233,11 @@ def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, *, catalog=Non
                right["source_observed_at"], fbs_seen.get(n, []), all_pairs)
     right["response_complete"] &= all(
         facts[INVENTORY_FBS_TOTAL_KEY]["latest_complete"] for facts in right["facts"].values())
+    if fbs and fbs.get("request") and catalog:
+        public = (catalog.get("day_scopes") or {}).get(day, {})
+        if catalog.get("catalog_version") and public.get("scope_version"):
+            right["request"] = dict(fbs["request"], catalog_version=catalog["catalog_version"],
+                                    scope_version=public["scope_version"])
     totals(right)
     combined = {str(n): _sum([physical.get(str(n)), available.get(str(n))]) for n in requested}
     left["metrics"]["stock_total"] = combined

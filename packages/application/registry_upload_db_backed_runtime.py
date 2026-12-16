@@ -180,6 +180,9 @@ class RegistryUploadDbBackedRuntime:
         store_registry: StoreRegistry | None = None,
         day_source_reader=None,
     ) -> None:
+        if day_source_reader is None:
+            from packages.application.day_source_reader import read_day_evidence
+            day_source_reader = read_day_evidence
         self.day_source_reader = day_source_reader
         self.runtime_dir = Path(runtime_dir)
         self.store_registry = store_registry or StoreRegistry(self.runtime_dir)
@@ -504,6 +507,7 @@ class RegistryUploadDbBackedRuntime:
             raise ReadyPublicationConflict("ready_current_book_operand_unavailable")
         from packages.application import ready_rollover
         from packages.business_time import default_business_as_of_date
+        day_input_pins = {}
         with readonly(self.db_path) as conn:
             check_expected(conn, expected)
             check_build_inputs(conn, build_inputs)
@@ -536,9 +540,13 @@ class RegistryUploadDbBackedRuntime:
                                    book=book, book_version=(fingerprint(book) if _prepared_book else expected_book),
                                    ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
                 from packages.application.day_sources import bind_material_inputs
+                def read_bound(c, *, day):
+                    proof = self.day_source_reader(c, day=day) if self.day_source_reader else None
+                    day_input_pins[day] = getattr(proof, "version", None)
+                    return proof
                 plan = bind_material_inputs(plan, conn, now=publication_now, business_day=publication_date,
                                             book=book if degraded is None else None,
-                                            evidence_reader=self.day_source_reader)
+                                            evidence_reader=read_bound)
                 from packages.application.fbo_forward_cost_consumers import load_effects
                 forward_effects = load_effects(conn)
                 if forward_effects:
@@ -596,6 +604,10 @@ class RegistryUploadDbBackedRuntime:
                     conn, plan=plan, expected=expected, cutoff=management_cutoff)
             from packages.application.day_publication_protection import preserve_ready
             plan = preserve_ready(conn, expected, plan)
+            if not _retained_closed_replay:
+                from packages.application.day_material_coverage import attach_final_coverage
+                plan = attach_final_coverage(plan, runtime=self, state=current_state,
+                                             business_day=publication_date)
             rollover = [] if _retained_closed_replay else ready_rollover.prepare(
                 conn, plan=plan, expected=expected,
                 default_date=default_business_as_of_date(publication_now), degraded=degraded)
@@ -633,6 +645,10 @@ class RegistryUploadDbBackedRuntime:
             check_expected(conn, expected)
             if management_history_donor is not None:
                 check_expected(conn, management_history_donor)
+            for source_day, version in day_input_pins.items():
+                actual = self.day_source_reader(conn, day=source_day) if self.day_source_reader else None
+                if getattr(actual, "version", None) != version:
+                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
             ready_rollover.check(conn, rollover)
             check_material(conn, material_inputs)
             check_build_inputs(conn, build_inputs)
