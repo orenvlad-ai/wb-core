@@ -31,7 +31,8 @@ class Transport(fbs.OfficialSource):
         self.calls.append((warehouse_id, list(chrt_ids)))
         if self.fail in chrt_ids:
             raise RuntimeError("offline fixture")
-        return [fbs.WbFbsStock(chrt_id=c, amount=(1 if self.drift == c and len(self.calls) > 2
+        observed_before = sum(1 for _, ids in self.calls if self.drift in ids)
+        return [fbs.WbFbsStock(chrt_id=c, amount=(1 if self.drift == c and observed_before > 2
             else 8 if c == self.positive * 10 and warehouse_id == fbs.MOSCOW_WAREHOUSE_ID else 0))
             for c in chrt_ids if c not in self.omit]
 
@@ -201,6 +202,17 @@ class Candidates(TestCase):
         self.assertEqual(result["missing_nm_ids"], NEW[:2])
         pair = result["facilities"]["fac_moscow"]["pairs"][str(NEW[0])][str(NEW[0]*10+1)]
         self.assertEqual((pair["origin"], pair["value"]), ("unknown", None))
+
+    def test_failed_candidate_does_not_fail_normal_accounting_chunk(self):
+        self.mixed()
+        transport = Transport(fail=NEW[3]*10)
+        model = self.collect(transport)
+        self.assertTrue(model["source_generation"]["complete"])
+        self.assertEqual(model["source_generation"]["catalog_scope"]["requested_nm_ids"], NEW[:2])
+        owned = {n*10+i for n in NEW[:2] for i in (0, 1)}
+        self.assertEqual([set(ids) for _, ids in transport.calls[:4]], [owned] * 4)
+        self.assertTrue(all(not set(ids) & owned for _, ids in transport.calls[4:]))
+        self.assertFalse(self.evening(self.read())["response_complete"])
 
     def test_candidate_drift_missing_card_and_failed_additional_batch_do_not_change_inventory(self):
         self.mixed()

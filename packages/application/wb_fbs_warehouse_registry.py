@@ -552,7 +552,6 @@ class WbFbsWarehouseRegistry:
                         chrt_ids=sorted(chrt_to_nm),
                         chrt_to_nm=chrt_to_nm,
                         identity_scope=catalog_scope,
-                        candidates=candidates, candidate_results=observed,
                     )
                 )
             stock_confirmation_runs = []
@@ -565,9 +564,22 @@ class WbFbsWarehouseRegistry:
                     chrt_ids=sorted(chrt_to_nm),
                     chrt_to_nm=chrt_to_nm,
                     identity_scope=catalog_scope,
-                    candidates=candidates, candidate_results=confirmed,
                 ))
             confirmation_proofs = _stock_confirmation_proofs(stock_runs, stock_confirmation_runs)
+            # Both accounting reads keep their original requests and priority.
+            # Do not mix an unassigned size into a batch of owned stock. An
+            # error invalidates only the optional, separately verified receipt.
+            if candidates:
+                extra = [chrt for chrt, _ in candidates["mapping"]]
+                for measurements in (observed, confirmed):
+                    try:
+                        for warehouse in warehouse_scope.get("warehouses") or []:
+                            key = int(warehouse["seller_warehouse_id"])
+                            amounts = self._read_amounts(key, extra)
+                            measurements[key] = [amounts.get(c) for c in extra]
+                    except Exception:
+                        measurements.clear()
+                        break
             warehouses_after = self.source.list_seller_warehouses()
             offices_after = self.source.list_offices()
             _, registry_after_digest, registry_after_complete = (
@@ -976,15 +988,10 @@ class WbFbsWarehouseRegistry:
         chrt_ids: list[int],
         chrt_to_nm: Mapping[int, int],
         identity_scope: Mapping[str, Any],
-        candidates=None,
-        candidate_results=None,
     ) -> dict[str, Any]:
         run_id = "fbsstock_" + hashlib.sha256(
             f"{registry_run_id}:{seller_warehouse_id}".encode("utf-8")
         ).hexdigest()[:26]
-        extra = [chrt for chrt, _ in (candidates or {}).get("mapping", ())]
-        if not chrt_ids and extra:
-            self._read_amounts(seller_warehouse_id, chrt_ids, extra, candidate_results)
         if not chrt_ids:
             scope_complete = bool(identity_scope.get("complete"))
             return {
@@ -1008,7 +1015,7 @@ class WbFbsWarehouseRegistry:
                 "error": "" if scope_complete else "exact chrtId scope incomplete",
             }
         try:
-            returned = self._read_amounts(seller_warehouse_id, chrt_ids, extra, candidate_results)
+            returned = self._read_amounts(seller_warehouse_id, chrt_ids)
         except Exception as exc:
             return {
                 "run_id": run_id,
@@ -1084,28 +1091,17 @@ class WbFbsWarehouseRegistry:
             ),
         }
 
-    def _read_amounts(self, warehouse, owned, extra, candidate_results):
-        # Keep existing owned batches first. Fill any available capacity in
-        # their last batch. A failed candidate-only batch cannot erase them.
-        requested, returned = owned + extra, {}
+    def _read_amounts(self, warehouse, requested):
+        returned = {}
         for offset in range(0, len(requested), MAX_STOCK_CHUNK):
             chunk = requested[offset : offset + MAX_STOCK_CHUNK]
             expected = set(chunk)
-            try:
-                for item in self.source.list_stocks(warehouse_id=warehouse, chrt_ids=chunk):
-                    chrt = int(item.chrt_id)
-                    if chrt in returned or chrt not in expected:
-                        raise _DuplicateStockIdentity("unexpected or duplicate chrtId across stock chunks")
-                    returned[chrt] = int(item.amount)
-            except Exception:
-                if offset < len(owned):
-                    raise
-                break
-        else:
-            if extra:
-                # None retains the omission. It is never an inventory amount.
-                candidate_results[warehouse] = [returned.get(c) for c in extra]
-        return {c: returned[c] for c in owned if c in returned}
+            for item in self.source.list_stocks(warehouse_id=warehouse, chrt_ids=chunk):
+                chrt = int(item.chrt_id)
+                if chrt in returned or chrt not in expected:
+                    raise _DuplicateStockIdentity("unexpected or duplicate chrtId across stock chunks")
+                returned[chrt] = int(item.amount)
+        return returned
 
     def _persist(
         self, *, registry: Mapping[str, Any], stock_runs: list[Mapping[str, Any]]
