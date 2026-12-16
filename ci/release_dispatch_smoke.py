@@ -264,4 +264,5 @@ if __name__ == "__main__":
     workflow_checks()
     from ci.held_formula_deploy_claim_smoke import run as held_claim_checks
     held_claim_checks()
+    subprocess.run([sys.executable, str(ROOT / "ci/runtime_readiness_smoke.py")], cwd=ROOT, check=True)
     print("release_dispatch_smoke: ok")

@@ -8,6 +8,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps import github_release_runner as runner
 from ci.held_formula_deploy_claim import remote_shell
+from ci.runtime_readiness import wait_for_startup
 
 
 def prepare_deploy_ownership(operation):
@@ -30,8 +31,24 @@ def prepare_deploy_ownership(operation):
 
 
 def main():
-    runner.prepare_deploy_ownership = prepare_deploy_ownership
-    return runner.main()
+    original_prepare = runner.prepare_deploy_ownership
+    canonical_readback = runner.runtime_readback
+
+    def prepare(operation):
+        prepare_deploy_ownership(operation)
+
+        def readback(target, merge):
+            wait_for_startup(target, merge, operation)
+            canonical_readback(target, merge)
+
+        runner.runtime_readback = readback
+
+    runner.prepare_deploy_ownership = prepare
+    try:
+        return runner.main()
+    finally:
+        runner.prepare_deploy_ownership = original_prepare
+        runner.runtime_readback = canonical_readback
 
 
 if __name__ == '__main__':
