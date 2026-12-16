@@ -514,9 +514,18 @@ class Isolation(unittest.TestCase):
                         job=generated['job'];key=job['processing_key']
                         repo.claim_processing_job(worker_id='synthetic-ai')
                         repo.complete_generation(key,result=successful_result(),worker_id='synthetic-ai')
-                        edited=http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/manual/edit',dict(processing_key=key,reply='Спасибо за отзыв!'),expected=202)
-                        reviewed=edited['job']
-                        http_call(actor,base,'/v1/sheet-vitrina-v1/feedbacks/autoanswers/review/approve',dict(processing_key=key,confirmed=True,reply_sha256=reviewed['manual_reply_sha256']),expected=202)
+                        def edit_and_approve(text, expected):
+                            edited = http_call(actor, base, '/v1/sheet-vitrina-v1/feedbacks/autoanswers/manual/edit',
+                                dict(processing_key=key, reply=text), expected=202)
+                            return http_call(actor, base, '/v1/sheet-vitrina-v1/feedbacks/autoanswers/review/approve',
+                                dict(processing_key=key, confirmed=True, reply_sha256=edited['job']['manual_reply_sha256']),
+                                expected=expected)
+
+                        rejected = edit_and_approve('Спасибо за отзыв!', expected=409)
+                        self.assertEqual(rejected['code'], 'owner_final_validation_invalid')
+                        self.assertEqual(effects, [])
+                        reply = 'Здравствуйте. Спасибо, что отметили удобство товара.'
+                        edit_and_approve(reply, expected=202)
                         # The true worker CLI uses native official API adapters and
                         # a native queue. Only AI generation above was substituted.
                         first,_=run_cli(runtime,'wb_autoanswers_worker.py','--run-once')
@@ -524,7 +533,7 @@ class Isolation(unittest.TestCase):
                         second,_=run_cli(runtime,'wb_autoanswers_worker.py','--run-once')
                         fresh=AutoanswersRepository(runtime_dir=runtime)
                         self.assertEqual(fresh.get_feedback(row['id'])['publications'][0]['state'],'published')
-                        self.assertEqual(len(effects),1)
+                        self.assertEqual(effects, [dict(id=row['id'], text=reply)])
                         receipt=http_call(actor,base,'/v1/sheet-vitrina-v1/operations/feedback?domain=feedback_reply&native_id='+parse.quote(key))
                         self.assertTrue(receipt['operation']['external_confirmed'],receipt)
                     writer.rollback()
