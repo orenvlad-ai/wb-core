@@ -291,7 +291,7 @@ class DatedFunnel(TestCase):
             t.values.update({prefix+"total_orderCount": 2, prefix+"total_orderSum": 800,
                              prefix+"weighted_price_seller_discounted": 400})
 
-    def collect(self, *, future=None):
+    def collect(self, *, future=None, prices=False, closure=None):
         def api(request):
             self.assertEqual(request.nm_ids, [101, 102, 103])
             rows = []
@@ -318,7 +318,7 @@ class DatedFunnel(TestCase):
             sales_funnel_history_block=SimpleNamespace(execute=api), seller_funnel_block=SimpleNamespace(execute=seller),
             web_source_block=SimpleNamespace(execute=search))
         loaded = block._load_live_sources(self.catalog.config("full"), [SLOT], None,
-                                          source_keys=FAMILIES, catalog=self.catalog)
+            source_keys=FAMILIES | {ev.PRICE} if prices else FAMILIES, catalog=self.catalog, closure_config=closure)
         self.t.receipts.update(sources.receipts([SLOT], loaded)[DAY])
         return loaded
 
@@ -327,6 +327,64 @@ class DatedFunnel(TestCase):
         plan = final.attach_final_coverage(prod.read_plan(plan), runtime=self.t.runtime,
                                             state=self.t.state, business_day=TODAY)
         return plan, plan.metadata["metric_completeness_by_date"][DAY]
+
+    def save_prices(self, requested=IDS, returned=IDS):
+        rows = [PricesSnapshotItem(n, 600, 500) for n in returned]
+        self.t.runtime.save_temporal_source_slot_snapshot(source_key=ev.PRICE, snapshot_date=DAY,
+            snapshot_role=live.TEMPORAL_ROLE_ACCEPTED_CURRENT, captured_at=DAY+"T16:00:10Z",
+            payload=ObservedPricesSnapshotSuccess("success", DAY, len(rows), rows,
+                dict(source_observed_at=prod.EVENING, requested_nm_ids=requested, batch_count=1)))
+
+    def test_saved_price_request_survives_a_later_creation(self):
+        import os
+        self.save_prices()
+        self.t.values.update({f"SKU:{n}|"+SALE_PRICE: 500 for n in IDS})
+        versions = set()
+        for mode in ("shadow", "unified"):
+            with patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE=mode):
+                self.catalog = replace(self.catalog, mode=mode)
+                for closure in (None, CONFIG):
+                    loaded = self.collect(prices=True, closure=closure)
+                    status = next(s for s in loaded.statuses if s.source_key == ev.PRICE)
+                    self.assertEqual(status.missing_nm_ids, [103] if closure is None else [])
+                    plan, ctx = self.finish(loaded.statuses)
+                    proof = ev.Evidence(ctx)
+                    receipt = prod.output(plan)[ev.PRICE]
+                    self.assertFalse(proof.issue(ev.PRICE), receipt)
+                    self.assertTrue(receipt["valid_response"])
+                    self.assertEqual(receipt["requested_nm_ids"], IDS)
+                    self.assertEqual(receipt["received_nm_ids"], IDS)
+                    self.assertEqual(receipt["missing_nm_ids"], [])
+                    versions.add(receipt["observation_version"])
+                    for n in IDS:
+                        self.assertEqual(proof.fact(ev.PRICE, n, SALE_PRICE)["value"], 500)
+                self.t.now += timedelta(seconds=1)
+                self.t.observe(plan=plan, operation=mode)
+                body = bridge.pub.status(self.t.runtime, DAY, "main")["accepted"]
+                self.assertNotIn(ev.PRICE, body["gaps"])
+                self.assertEqual(body["sources"][ev.PRICE]["requested"], ["report:"+DAY, "sku:101", "sku:102"])
+                for n in IDS:
+                    self.assertEqual(body["cells"][f"SKU:{n}|"+SALE_PRICE]["fields"][0], 500)
+        self.assertEqual(len(versions), 1)
+
+    def test_saved_price_request_must_match_dated_candidates_independently_of_rows(self):
+        for requested, returned in (([101], [101]), ([101, 102, 103], IDS), ([101, 102, 999], IDS),
+                                    ([101, 102, 102], IDS), (IDS, [101]), (IDS, [101, 102, 103])):
+            with self.subTest(requested=requested, returned=returned):
+                self.save_prices(requested, returned)
+                loaded = self.collect(prices=True, closure=CONFIG)
+                plan, ctx = self.finish(loaded.statuses)
+                receipt = prod.output(plan)[ev.PRICE]
+                self.assertFalse(receipt["response_complete"])
+                self.assertTrue(ev.Evidence(ctx).issue(ev.PRICE))
+                if requested == IDS and returned == [101]:
+                    self.assertEqual(receipt["missing_nm_ids"], [102])
+                else:
+                    self.assertFalse(receipt["valid_response"])
+        self.save_prices()
+        self.catalog = replace(self.catalog, rows=tuple(dict(r, pending_from="unknown") for r in self.catalog.rows))
+        self.collect(prices=True, closure=CONFIG)
+        self.assertFalse(self.t.receipts[ev.PRICE]["valid_response"])
 
     def test_issued_three_dated_two_preserves_real_query_and_publication_coverage(self):
         loaded = self.collect()

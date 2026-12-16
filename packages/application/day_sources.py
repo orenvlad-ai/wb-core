@@ -332,7 +332,7 @@ def buyer_status_matches(status, receipt):
             and set(status.missing_nm_ids) == set(receipt["missing_nm_ids"]))
 
 
-def _seller_batch(status, data, evidence, requested, received):
+def _seller_batch(status, data, evidence, requested, received, later):
     # The prices adapter sends one POST for the entire list. A successful
     # answer can omit a card. The applicable subset is checked only at Ready.
     if (not _ids(requested) or not received or not set(received) <= set(requested)
@@ -348,7 +348,7 @@ def _seller_batch(status, data, evidence, requested, received):
     if "sku_scope_split" in diagnostics:
         split = diagnostics["sku_scope_split"]
         if (not isinstance(split, dict) or not _ids(split.get("validation_nm_ids"))
-                or not _ids(split.get("closure_nm_ids")) or not set(split["closure_nm_ids"]) <= set(requested)):
+                or not _ids(split.get("closure_nm_ids")) or not set(split["closure_nm_ids"]) <= set(requested) | later):
             return False
         # A retained yesterday snapshot counts the closure twice, while the
         # original request still travels in the saved observation.
@@ -567,7 +567,7 @@ def zero_row_digest(receipt):
         "requested_nm_ids", "received_nm_ids", "sku_values", "observed_zero_nm_ids", "version")]))
 
 
-def source_receipt(key, day, requested, status, payload, *, current=False):
+def source_receipt(key, day, requested, status, payload, *, current=False, catalog=None):
     """Bind the actual response, never the read clock of a cached copy."""
     from packages.application.sheet_vitrina_v1_live_plan import _plain_jsonable
 
@@ -610,7 +610,20 @@ def source_receipt(key, day, requested, status, payload, *, current=False):
         complete &= (sorted(evidence.get("requested_nm_ids", [])) == expected
                      and (evidence.get("batch_count") or 0) > 0 and set(received) <= set(expected))
     if key == PRICE:
-        complete &= _seller_batch(status, data, evidence, list(requested), received)
+        later = set()
+        if (not current and catalog and catalog.version and not catalog.error and day in catalog.settings_by_date
+                and getattr(status, "temporal_slot", "") == "yesterday_closed"
+                and getattr(status, "temporal_policy", "") == "accepted_current_rollover"):
+            # Today's closure may include later creations. Match the original
+            # API request to D's independent roster, never to returned rows.
+            dated = catalog.day_scope(day)
+            later = set(catalog.later_creations(day))
+            saved = evidence.get("requested_nm_ids")
+            if _ids(saved):
+                expected = sorted(saved)
+            complete &= bool(buyer_selection(dated, day) and expected == dated["candidate_nm_ids"]
+                             and set(requested) - set(expected) <= later)
+        complete &= _ids(list(requested)) and _seller_batch(status, data, evidence, expected, received, later)
     clock_conflict = False
     if key in (PRICE, BUYER, "ads_compact", "fin_report_daily"):
         # Prefer the producer's actual observation over any delivery/copy
