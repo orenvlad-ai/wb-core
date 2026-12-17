@@ -1098,15 +1098,17 @@ class SupplierShipmentsBlock:
         result["warehouse_targeted_recalculation"] = self._enqueue_warehouse_recalculation(result, defer=bool(operator_request))
         return result
 
-    def _materialize_ff_cost_layer(self, shipment_id: str) -> None:
+    def _materialize_ff_cost_layer(self, shipment_id: str) -> dict[str, Any] | None:
         from packages.application.our_wb_costs import OurWbCostBlock
 
         cost_block = OurWbCostBlock(
             runtime=self.runtime,
             timestamp_factory=self.timestamp_factory,
         )
-        cost_block.materialize_supplier_ff_cost_layer(shipment_id)
-        cost_block.materialize_wb_supply_cost_layers()
+        result = cost_block.materialize_supplier_ff_cost_layer(shipment_id)
+        if result and not result.get("receipt_review") and result.get("status") != "awaiting_guided_replay":
+            cost_block.materialize_wb_supply_cost_layers()
+        return result
 
     def _enqueue_warehouse_recalculation(self, shipment: Mapping[str, Any], *, defer: bool = False) -> dict[str, Any]:
         from contextlib import closing

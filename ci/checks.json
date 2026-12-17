@@ -31,6 +31,7 @@
     "operator_next_imports": {"scripts": ["apps/operator_supplier_release_scope_smoke.py", "apps/operator_settings_facilities_smoke.py", "apps/operator_settings_facilities_http_smoke.py", "apps/operator_facility_journal_cycle_smoke.py","apps/operator_manual_ff_stock_smoke.py","apps/operator_manual_ff_stock_http_smoke.py","apps/operator_facility_mappings_smoke.py", "apps/operator_facility_mappings_http_smoke.py", "apps/operator_supplier_contracts_smoke.py", "apps/operator_supplier_contracts_http_smoke.py", "apps/operator_nomenclature_smoke.py", "apps/operator_nomenclature_journal_smoke.py", "apps/operator_compat_uploads_smoke.py", "apps/operator_supplier_shipments_smoke.py", "apps/operator_supplier_shipments_http_smoke.py", "apps/operator_supplier_factual_dates_smoke.py", "apps/fbs_accounting_historical_revision_smoke.py", "apps/fbs_accounting_historical_revision_writer_smoke.py", "apps/fbs_accounting_historical_cohort_smoke.py", "apps/fbs_accounting_historical_stages_smoke.py", "apps/fbs_accounting_historical_publication_smoke.py", "apps/fbs_accounting_historical_history_smoke.py", "apps/business_data_formula_resume_smoke.py", "apps/operator_supplier_processing_smoke.py", "apps/operator_supplier_processing_cohort_smoke.py", "apps/operator_supplier_journal_http_smoke.py", "apps/operator_policy_smoke.py", "apps/operator_policy_http_smoke.py", "apps/operator_policy_history_smoke.py", "apps/operator_external_operations_smoke.py", "apps/operator_policy_journal_smoke.py", "apps/operator_supplier_financial_journal_smoke.py", "apps/operator_feedback_operations_smoke.py", "apps/operator_feedback_forms_browser_smoke.py", "apps/operator_supplier_financial_http_smoke.py", "apps/operator_supplier_financial_native_smoke.py", "apps/operator_supplier_financial_processing_smoke.py", "apps/operator_cny_documents_smoke.py", "apps/operator_cny_documents_processing_smoke.py", "apps/operator_cny_documents_http_smoke.py", "apps/operator_cny_journal_smoke.py", "apps/operator_trade_documents_smoke.py", "apps/operator_trade_documents_http_smoke.py", "apps/operator_trade_journal_smoke.py"], "commands": [], "pip": ["openpyxl==3.1.5"]},
     "payment_pdf_fixtures": {
       "scripts": [
+        "apps/ff_pool_overhead_apply_smoke.py",
         "apps/russian_payment_orders_smoke.py",
         "apps/ff_pool_surfaces_smoke.py",
         "apps/operator_ff_overhead_smoke.py",
@@ -988,6 +989,9 @@
     },
     "warehouse_targeted_operations": {
       "patterns": [
+        "packages/application/warehouse_wb_receipt_cost.py",
+        "packages/application/shared_sku_cost.py",
+        "apps/warehouse_wb_receipt_cost_smoke.py",
         "packages/application/wb_initial_fbs_cost.py",
         "packages/application/wb_initial_fbs_cost_sources.py",
         "apps/warehouse_wb_initial_valuation_smoke.py",
@@ -1001,6 +1005,7 @@
         "packages/application/supplier_shipment_factual_correction.py"
       ],
       "commands": [
+        ["python3", "apps/warehouse_wb_receipt_cost_smoke.py"],
         ["python3", "apps/warehouse_functional_smoke.py"],
         ["python3", "apps/warehouse_wb_initial_valuation_smoke.py"],
         ["python3", "apps/warehouse_targeted_replay_smoke.py"]
@@ -1440,6 +1445,76 @@
         "packages/application/registry_upload_db_backed_runtime.py"
       ],
       "commands": [["python3", "apps/supplier_financial_documents_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
+    },
+    "ff_pool_overhead_apply": {
+      "patterns": [
+        "packages/application/ff_pool_overhead_apply.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/operator_ff_overhead.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/fulfillment_payment_proof.py",
+        "packages/application/fbs_overhead_presentation.py",
+        "apps/production_apply_launcher.py",
+        "apps/production_apply_adapters.py",
+        "apps/ff_pool_overhead_apply_smoke.py"
+      ],
+      "commands": [["python3", "apps/ff_pool_overhead_apply_smoke.py"], ["python3", "apps/production_apply_adapters_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "supplier_ff_bank_fees": {
+      "patterns": [
+        "packages/application/supplier_ff_bank_fees.py",
+        "packages/application/our_wb_costs.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/operator_warehouse_documents.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/ff_pool_documents_xlsx.py",
+        "packages/application/warehouse_functional.py",
+        "packages/application/operator_supplier_cost_proof.py",
+        "packages/application/supplier_preparation_intents.py",
+        "apps/supplier_ff_bank_fees_smoke.py"
+      ],
+      "commands": [["python3", "apps/supplier_ff_bank_fees_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
+    },
+    "supplier_payment_fee_intake_integration": {
+      "patterns": [
+        "apps/supplier_payment_fee_intake_integration_smoke.py",
+        "apps/supplier_payment_fees_apply_smoke.py",
+        "apps/warehouse_ff_acceptance_form_smoke.py",
+        "packages/application/supplier_payment_fees_apply.py",
+        "packages/application/supplier_ff_bank_fees.py",
+        "packages/application/operator_supplier_financial.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/supplier_preparation_intents.py",
+        "packages/application/our_wb_costs.py",
+        "packages/application/operator_warehouse_documents.py",
+        "packages/application/ff_pool_documents_xlsx.py",
+        "packages/application/warehouse_functional.py",
+        "packages/application/operator_supplier_cost_proof.py",
+        "apps/supplier_ff_bank_fees_smoke.py",
+        "packages/application/supplier_financial_documents.py",
+        "packages/application/supplier_payment_parts.py",
+        "apps/production_apply_launcher.py",
+        "apps/production_apply_adapters.py",
+        "packages/application/operator_supplier_processing.py"
+      ],
+      "commands": [["python3", "apps/supplier_payment_fee_intake_integration_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
+    },
+    "supplier_payment_fees_apply": {
+      "patterns": [
+        "packages/application/supplier_payment_fees_apply.py",
+        "packages/application/supplier_financial_documents.py",
+        "packages/application/operator_supplier_financial.py",
+        "packages/application/supplier_payment_parts.py",
+        "apps/production_apply_launcher.py",
+        "apps/production_apply_adapters.py",
+        "apps/supplier_payment_fees_apply_smoke.py"
+      ],
+      "commands": [["python3", "apps/supplier_payment_fees_apply_smoke.py"], ["python3", "apps/production_apply_adapters_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
     },
     "supplier_payment_distribution": {

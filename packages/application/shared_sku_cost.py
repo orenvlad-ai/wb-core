@@ -226,6 +226,12 @@ class SharedSkuCostSnapshot:
             return {**base, "status": "missing", "reason": "shared_cost_sku_missing"}
         if row["status"] != "resolved":
             return {**base, "status": "missing", "reason": row["reason"]}
+        # Closing a day freezes the price, not the certainty of an intake.
+        if any(operand.get("quality") == "wb_receipt_wac_estimate"
+               for part in row.get("components", ()) if part["component"] == "WB"
+               for operand in part.get("rows", ())):
+            base.update(quality="management_estimate", projection_quality="management_estimate",
+                        estimate_reason="wb_receipt_wac_estimate")
         return {**base, "status": "resolved", "reason": "", "unit_cost_rub": row["unit_cost_rub"]}
 
 

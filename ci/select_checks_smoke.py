@@ -805,7 +805,11 @@ def fbs_overhead_presentation_dependency_checks():
         plan = build_plan_from_paths(pull_request=1568, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: p in {script, owner, sibling})
         verify_plan(plan)
-        assert plan["pip"] == ["openpyxl==3.1.5"], plan
+        expected = ["openpyxl==3.1.5"]
+        if path == owner:
+            expected.extend(["pypdf==6.4.1", "reportlab==4.4.5"])
+            assert plan["commands"].count(["python3", "apps/ff_pool_overhead_apply_smoke.py"]) == 1, plan
+        assert plan["pip"] == expected, plan
         assert plan["commands"].count(["python3", script]) == 1, plan
 
     # This PR is selected by its trusted base map. The CI contract delta
@@ -814,6 +818,7 @@ def fbs_overhead_presentation_dependency_checks():
     trusted = deepcopy(trusted)
     del trusted["command_dependencies"]["fbs_overhead_presentation_imports"]
     del trusted["groups"]["fbs_overhead_presentation"]
+    del trusted["groups"]["ff_pool_overhead_apply"]
     with patch.object(select_checks, "load_map", return_value=(trusted, mapping_sha)):
         plan = build_plan_from_paths(pull_request=1568, base=BASE, head=HEAD,
             paths=[owner, script, "ci/checks.json", "ci/select_checks_smoke.py"],

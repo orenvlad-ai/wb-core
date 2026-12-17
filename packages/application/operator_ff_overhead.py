@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import fcntl
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 from packages.application.sqlite_contention import connect_sqlite
@@ -152,6 +153,52 @@ def _exists(conn):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
 
 
+def confirmed_manual_payment(conn, fingerprint, invoice_number=""):
+    """The immutable confirmation reserves a reviewed manual payment, never a draft or PDF blob."""
+    if not _exists(conn):
+        return None
+    row = conn.execute(f"""SELECT request_id FROM {TABLE}
+        WHERE json_extract(source_json,'$.manifest.source_mode')='manual'
+          AND (json_extract(source_json,'$.manifest.manual_payment_reference.payment_fingerprint')=?
+            OR json_extract(source_json,'$.manifest.manual_payment_reference.invoice_number')=?)
+        LIMIT 1""", (fingerprint or None, invoice_number or None)).fetchone()
+    return row[0] if row else None
+
+
+def invoice_in_text(number, text):
+    """Short numbers also occur in dates, amounts, order IDs and source keys."""
+    if not number:
+        return False
+    token = re.escape(number) + r"(?!\w|[.,/-]\d)"
+    label = r"(?:сч[её]т(?:а|у|е|ом)?|invoice(?:[ _]number)?)(?:\s*[:=])?"
+    sign = r"(?:№|номер|no?\.?|#)"
+    prefix = rf"{label}(?:\s*{sign})?"
+    if number.isdecimal():
+        if len(number) >= 6:
+            if re.search(r"(?<!\w)" + token, text):
+                return True
+            prefix = rf"(?:{prefix}|{sign})"
+        # Treat underscores as file-name separators only with an explicit
+        # invoice label. Digits in SKU_123456 or [source_123456_tag] stay bound.
+        text = text.replace("_", " ")
+    return bool(re.search(r"(?<!\w)" + prefix + r"\s*" + token, text, re.IGNORECASE))
+
+
+def source_key_in_comment(manifest, comment):
+    key = manifest.get("manual_source_key")
+    return bool(key and f"[{key}]" in comment)
+
+
+def payment_in_comment(manifest, comment):
+    """Check a free-text basis against a structured reference, never infer proof from text."""
+    payment = manifest.get("manual_payment_reference") or manifest.get("payment_evidence")
+    if not payment or not comment:
+        return False
+    digest = (payment.get("payment_fingerprint") or "").removeprefix("sha256:")
+    invoice = payment.get("invoice_number") or (payment.get("invoice_reference") or {}).get("number")
+    return bool(digest and digest in comment.lower()) or invoice_in_text(invoice, comment)
+
+
 def _cancellation(conn, identity):
     # Read-only callers can inspect databases from before the additive migration.
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (CANCELLATIONS,)).fetchone():
@@ -248,7 +295,8 @@ def journal(db_path, *, page=1, limit=25):
             "page": page, "limit": limit, "total": total, "has_more": page * limit < total}
 
 
-def confirm_source(db_path, identity, *, now, current_day, actor=None, runtime_dir=None, timestamp_factory=None):
+def confirm_source(db_path, identity, *, now, current_day, actor=None, runtime_dir=None, timestamp_factory=None,
+                   confirmation_guard=None):
     """Commit intrinsic source validation and the final confirmation together.
 
     Existing requests already own the original bytes. The immutable snapshot
@@ -274,6 +322,25 @@ def confirm_source(db_path, identity, *, now, current_day, actor=None, runtime_d
         if request is None or request["document_kind"] != "pool_overhead":
             raise FfPoolDocumentError("overhead_request_not_found", "Сохранённый источник расхода не найден")
         manifest = json.loads(request["request_payload_json"])
+        if "manual_payment_reference" in manifest and confirmation_guard is None:
+            raise FfPoolDocumentError("manual_payment_guard_required",
+                "Для ручной привязки оплаты требуется проверка исходной операции")
+        if "manual_source_key" in manifest and confirmation_guard is None:
+            raise FfPoolDocumentError("manual_source_guard_required",
+                "Для ручной привязки основания требуется проверка исходной операции")
+        if manifest.get("comment"):
+            # Ordinary operator drafts have no typed payment fields. Check the
+            # actual basis against claims committed before this transaction.
+            for owner, saved in conn.execute(f"SELECT request_id,source_json FROM {TABLE}"):
+                prior = json.loads(saved)["manifest"]
+                if source_key_in_comment(prior, manifest["comment"]):
+                    raise FfPoolDocumentError("overhead_source_duplicate",
+                        "Основание содержит ключ уже подтверждённого расхода ФФ",
+                        details={"request_id": owner})
+                if manifest["source_mode"] == "manual" and payment_in_comment(prior, manifest["comment"]):
+                    raise FfPoolDocumentError("overhead_payment_duplicate",
+                        "Основание содержит оплату уже подтверждённого расхода ФФ",
+                        details={"request_id": owner})
         epoch = _writer_epoch(conn)
         if epoch != request["idempotency_epoch"]:
             raise FfPoolDocumentError("feature_epoch_changed", "Складской режим изменился после проверки")
@@ -298,6 +365,10 @@ def confirm_source(db_path, identity, *, now, current_day, actor=None, runtime_d
                   "filename": request["source_filename"], "feature_epoch": epoch,
                   "request_identity": request["request_identity"]}
         serialized = json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if confirmation_guard is not None:
+            # Production Apply rechecks its reviewed source and competing claims
+            # under this same writer transaction, before the only confirmation.
+            confirmation_guard(conn, request, now)
         conn.execute(f"INSERT INTO {TABLE}(request_id,source_json,source_digest,accepted_at,actor,state,updated_at) VALUES(?,?,?,?,?,'accepted',?)",
                      (canonical, serialized, _fingerprint(source), now, actor or request["actor"], now))
         conn.commit()
