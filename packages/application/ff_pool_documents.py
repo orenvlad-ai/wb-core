@@ -8,6 +8,7 @@ Stage 1 operation and movement tables and update their bounded pool projection.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -1202,6 +1203,7 @@ class FfPoolDocumentService:
                             "supplier_source_revision_changed",
                             "Supplier composition or cost inputs changed during preview",
                         )
+                    _assert_supplier_quantities(manifest, _lines)
                     manifest["posting_plan_preview"] = _posting_plan_preview(
                         plan=plan,
                         epoch=epoch,
@@ -1495,6 +1497,8 @@ class FfPoolDocumentService:
                 (client_request_id,),
             ).fetchone()
             payment_fingerprint = _payment_fingerprint_from_manifest(manifest)
+            if document_kind == "pool_overhead" and manifest.get("source_mode") == "payment_order_pdf":
+                _check_manual_payment_claim(conn, _payment_evidence_from_manifest(manifest))
             if payment_fingerprint:
                 from packages.application.fulfillment_payment_proof import assert_not_claimed_by_fulfillment
                 try:
@@ -1776,12 +1780,16 @@ class FfPoolDocumentService:
             before_images = _before_images(conn, request=request, plan=plan)
         if _is_guided_china_request(request):
             from packages.application.ff_pool_surfaces import FfPoolSurface
+            from packages.application.operator_warehouse_documents import _supplier_input_snapshot, readonly
 
-            _shipment, _lines, current_source_revision = FfPoolSurface(
-                db_path=self.db_path,
-                runtime_dir=self.runtime_dir,
-                timestamp_factory=self.timestamp_factory,
-            ).supplier_shipment_source(str(request["source_id"]))
+            cost_snapshot = {}
+            with closing(readonly(self.db_path)) as conn:
+                preflight_snapshot = _supplier_input_snapshot(conn, request["source_id"])
+                _shipment, _lines, current_source_revision = FfPoolSurface(
+                    db_path=self.db_path,
+                    runtime_dir=self.runtime_dir,
+                    timestamp_factory=self.timestamp_factory,
+                ).supplier_shipment_source(str(request["source_id"]), connection=conn, cost_snapshot=cost_snapshot)
             manifest_source_revision = str(manifest.get("source_revision") or "")
             expected_request_revision = _guided_request_source_revision(
                 supplier_source_revision=manifest_source_revision,
@@ -1795,6 +1803,7 @@ class FfPoolDocumentService:
                     "supplier_source_revision_changed",
                     "Supplier composition or cost inputs changed after preview",
                 )
+            _assert_supplier_quantities(manifest, _lines)
         recovery_registry = WarehouseRecoveryRegistry(
             runtime_dir=self.runtime_dir,
             db_path=self.db_path,
@@ -1931,11 +1940,32 @@ class FfPoolDocumentService:
                             "Pool overhead basis changed after preview; run preview again",
                         )
                 posted_at = self._now()
+                if guided_acceptance or guided_recovery:
+                    from packages.application import supplier_preparation_intents as preparation
+
+                    saved = next(image for image in before_images if image["table"] == preparation.TABLE)
+                    intent = saved["before"]
+                    shipment_id = saved["key"]["shipment_id"]
+                    if preparation.receipt_intent(conn, shipment_id) != intent:
+                        raise FfPoolDocumentError("supplier_source_revision_changed", "Supplier preparation source changed")
+                    receipt_header = {}
+                    if intent:
+                        restore = plan["domain_manifest"]["guided_acceptance_recovery"]["restore_supplier"] if guided_recovery else {}
+                        receipt_header = preparation.receipt_header_proof(
+                            conn, intent,
+                            actual_ff_acceptance_date=(restore.get("actual_ff_acceptance_date") or None)
+                            if guided_recovery else str(current_request["business_date"]),
+                            order_status=str(restore.get("order_status") or "") if guided_recovery else "accepted_ff",
+                        )
+                        if not receipt_header:
+                            raise FfPoolDocumentError("supplier_source_revision_changed", "Supplier preparation source changed")
                 if guided_acceptance:
                     from packages.application.operator_warehouse_documents import assert_supplier_inputs
-                    assert_supplier_inputs(conn,current_request)
+                    assert_supplier_inputs(conn, current_request, preflight_snapshot=preflight_snapshot)
                     _apply_guided_acceptance_legacy(
                         conn,
+                        receipt_header=receipt_header,
+                        cost_snapshot=cost_snapshot,
                         request=current_request,
                         manifest=_json_object(_loads(current_request["preview_manifest_json"], {})),
                         posted_at=posted_at,
@@ -1943,10 +1973,14 @@ class FfPoolDocumentService:
                 if guided_recovery:
                     _apply_guided_acceptance_recovery_legacy(
                         conn,
+                        receipt_header=receipt_header,
                         request=current_request,
                         plan=plan,
                         posted_at=posted_at,
                     )
+                if ((guided_acceptance or guided_recovery) and intent
+                        and not preparation.carry_receipt_header(conn, intent, receipt_header)):
+                    raise FfPoolDocumentError("supplier_source_revision_changed", "Supplier preparation changed during receipt")
                 _apply_plan(
                     conn,
                     request=current_request,
@@ -2255,11 +2289,9 @@ class FfPoolDocumentService:
                     "guided_replay_identity_conflict",
                     "Guided acceptance replay evidence conflicts with immutable state",
                 )
+            bound = _preserve_guided_demand(conn, request, shipment_id, sorted(accepted_quantities), replayed_at)
             conn.commit()
-        from packages.application.operator_warehouse_documents import read_acceptance
-        if read_acceptance(self.db_path, str(request["request_id"])) is not None:
-            # The physical commit already bound the exact native demand.
-            # Do not coalesce it with another supplier-preparation revision.
+        if bound:
             return
         enqueue_warehouse_targeted_recalculation(
             runtime=runtime,
@@ -2323,7 +2355,10 @@ class FfPoolDocumentService:
                     "guided_recovery_identity_conflict",
                     "Guided recovery evidence conflicts with immutable state",
                 )
+            bound = _preserve_guided_demand(conn, request, target["shipment_id"], sorted(affected), recovered_at)
             conn.commit()
+        if bound:
+            return
         runtime = RegistryUploadDbBackedRuntime(runtime_dir=self.runtime_dir)
         enqueue_warehouse_targeted_recalculation(
             runtime=runtime,
@@ -2757,6 +2792,17 @@ def _require_guided_acceptance_activation(conn: sqlite3.Connection) -> None:
         )
 
 
+def _assert_supplier_quantities(manifest, shipment_lines):
+    """Check the server-owned quantities again for saved previews and native callers."""
+    expected = {line["nm_id"]: line["quantity"] for line in shipment_lines}
+    for item in manifest["allocations"]:
+        nm_id = int(item["nm_id"])
+        if nm_id not in expected or int(item.get("expected_quantity", 0)) != expected[nm_id]:
+            raise FfPoolDocumentError("supplier_source_revision_changed", "Состав поставки изменился")
+        if int(item["accepted_quantity"]) > expected[nm_id]:
+            raise FfPoolDocumentError("supplier_receipt_surplus", "Количество превышает подтверждённый инвойс")
+
+
 def _is_guided_china_request(request: Mapping[str, Any]) -> bool:
     return (
         str(request["document_kind"] or "") == "china_acceptance"
@@ -2851,9 +2897,34 @@ def _guided_dependent_state(
     return {**value, "digest": _fingerprint(value)}
 
 
+def _preserve_guided_demand(conn, request, shipment_id, nm_ids, requested_at):
+    """Never coalesce a receipt or its undo into a supplier preparation queue."""
+    from packages.application import operator_warehouse_documents as operations
+    from packages.application import supplier_preparation_intents as preparation
+    from packages.application.warehouse_functional import enqueue_source_replay_in_connection
+
+    if operations.exists(conn) and conn.execute(
+        f"SELECT 1 FROM {operations.TABLE} WHERE request_id=?", (request["request_id"],)
+    ).fetchone():
+        # enqueue_posted already bound the operator demand in the physical commit.
+        return True
+    if preparation.receipt_intent(conn, shipment_id) is None:
+        return False
+    queued = enqueue_source_replay_in_connection(
+        conn, stable_source_id=f"supplier_shipment:{shipment_id}",
+        source_revision=str(request["request_identity"]), effective_date=str(request["business_date"]),
+        affected_nm_ids_json=_json(nm_ids), requested_at=requested_at,
+    )
+    if queued["effective_date"] != request["business_date"] or _loads(queued["affected_nm_ids_json"], []) != nm_ids:
+        raise FfPoolDocumentError("guided_replay_identity_conflict", "Guided queue scope differs from the receipt")
+    return True
+
+
 def _apply_guided_acceptance_legacy(
     conn: sqlite3.Connection,
     *,
+    receipt_header: Mapping[str, Any],
+    cost_snapshot: Mapping[str, Any],
     request: Mapping[str, Any],
     manifest: Mapping[str, Any],
     posted_at: str,
@@ -2921,6 +2992,8 @@ def _apply_guided_acceptance_legacy(
             str(request["actor"]), len(allocations), total, total, "[]",
             _json({
                 "single_owner": "guided_china_acceptance",
+                "supplier_preparation_header": receipt_header,
+                "supplier_ff_cost_preview": cost_snapshot,
                 "request_id": str(request["request_id"]),
                 "facility_id": str(manifest.get("facility_id") or ""),
             }),
@@ -2979,6 +3052,7 @@ def _apply_guided_acceptance_legacy(
 def _apply_guided_acceptance_recovery_legacy(
     conn: sqlite3.Connection,
     *,
+    receipt_header: Mapping[str, Any],
     request: Mapping[str, Any],
     plan: Mapping[str, Any],
     posted_at: str,
@@ -3040,6 +3114,7 @@ def _apply_guided_acceptance_recovery_legacy(
             _json(
                 {
                     "append_only_compensation": True,
+                    "supplier_preparation_header": receipt_header,
                     "request_id": str(request["request_id"]),
                     "target_request_id": str(recovery["target_request_id"]),
                     "before_state_digest": str(recovery["before_state_digest"]),
@@ -5006,6 +5081,16 @@ def _document_request_identity(identity, document_kind, manifest, source_sha256,
     })
 
 
+def _check_manual_payment_claim(conn: sqlite3.Connection, evidence: Mapping[str, Any]) -> None:
+    from packages.application.operator_ff_overhead import confirmed_manual_payment
+    owner = confirmed_manual_payment(conn, evidence.get("payment_fingerprint"),
+                                     (evidence.get("invoice_reference") or {}).get("number"))
+    if owner:
+        raise FfPoolDocumentError("overhead_payment_duplicate",
+            "Оплата уже привязана к подтверждённому ручному расходу ФФ",
+            details={"request_id": owner})
+
+
 def _overhead_metadata(
     conn: sqlite3.Connection,
     *,
@@ -5047,6 +5132,7 @@ def _overhead_metadata(
             source_mode,
             {},
         )
+    _check_manual_payment_claim(conn, evidence)
     required = {
         "parse_status": RUSSIAN_PAYMENT_ORDER_PARSE_STATUS_PARSED,
         "execution_status": RUSSIAN_PAYMENT_ORDER_EXECUTION_EXECUTED,
@@ -6880,6 +6966,13 @@ def _before_images(
                 },
             ]
         )
+    if _is_guided_china_request(request) or guided_recovery:
+        from packages.application import supplier_preparation_intents as preparation
+
+        images.append({
+            "table": preparation.TABLE, "key": {"shipment_id": shipment_id},
+            "before": preparation.receipt_intent(conn, shipment_id), "after": None,
+        })
     for facility_id, pool, nm_id in plan["balance_keys"]:
         row = conn.execute(
             f"SELECT * FROM {BALANCES_TABLE} WHERE facility_id=? AND pool=? AND nm_id=?",

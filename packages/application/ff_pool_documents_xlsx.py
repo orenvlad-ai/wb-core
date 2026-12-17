@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -17,6 +18,7 @@ from typing import Any, Iterable, Mapping
 import zipfile
 import xml.etree.ElementTree as ET
 
+from packages.application.supplier_ff_bank_fees import receipt_decimals
 from packages.contracts.ff_pool_documents import XlsxParserLimits
 
 
@@ -324,6 +326,7 @@ def parse_china_acceptance_workbook(
                     details={"nm_id": nm_id, "expected": int(resolved["quantity"]), "actual": expected},
                 )
             accepted = _whole_cell(values[4], field="accepted quantity")
+            _check_receipt_quantity(nm_id, expected, accepted)
             fbo = _whole_cell(values[6], field="FBO quantity")
             fbs = _whole_cell(values[7], field="FBS quantity")
             if fbo + fbs != accepted:
@@ -340,15 +343,12 @@ def parse_china_acceptance_workbook(
             declared = aliases[discrepancy]
             if declared and declared != derived and declared != "mis_sort":
                 raise FfPoolXlsxError("discrepancy_type_mismatch", "Declared discrepancy does not match quantities")
-            base_capital = Decimal(str(resolved["capital_rub"]))
-            accepted_capital = base_capital * Decimal(accepted) / Decimal(expected)
             row = {
                     "nm_id": nm_id,
                     "barcode": str(resolved["barcode"]),
                     "sku": str(resolved["sku"]),
                     "expected_quantity": expected,
                     "accepted_quantity": accepted,
-                    "accepted_capital_rub": _decimal_text(accepted_capital),
                     "quantity_fbo": fbo,
                     "quantity_fbs": fbs,
                     "discrepancy_type": declared or derived,
@@ -371,6 +371,7 @@ def parse_china_acceptance_workbook(
         )
     if not any(int(item["accepted_quantity"]) > 0 for item in allocations):
         raise FfPoolXlsxError("empty_actual_acceptance", "At least one actual accepted quantity must be positive")
+    _set_accepted_capital(allocations, resolved_source)
     return {
         "contract_name": CONTRACT_NAME,
         "profile": "china_acceptance_v1",
@@ -428,6 +429,7 @@ def build_china_acceptance_form_manifest(
         row = supplied.get(nm_id, {})
         expected = int(item["quantity"])
         accepted = whole(row.get("accepted_quantity", expected))
+        _check_receipt_quantity(nm_id, expected, accepted)
         fbs = whole(row.get("quantity_fbs")) if mode == "split" else (accepted if mode == "FBS" else 0)
         fbo = whole(row.get("quantity_fbo")) if mode == "split" else (accepted if mode == "FBO" else 0)
         if fbs + fbo != accepted:
@@ -442,7 +444,6 @@ def build_china_acceptance_form_manifest(
             "sku": item["sku"],
             "expected_quantity": expected,
             "accepted_quantity": accepted,
-            "accepted_capital_rub": _decimal_text(Decimal(item["capital_rub"]) * Decimal(accepted) / Decimal(expected)),
             "quantity_fbs": fbs,
             "quantity_fbo": fbo,
             "discrepancy_type": declared or derived,
@@ -452,6 +453,7 @@ def build_china_acceptance_form_manifest(
         })
     if not any(item["accepted_quantity"] for item in allocations):
         raise FfPoolXlsxError("empty_actual_acceptance", "Укажите хотя бы одну принятую единицу.")
+    _set_accepted_capital(allocations, {item["nm_id"]: item for item in source})
     return {
         "contract_name": CONTRACT_NAME,
         "profile": "china_acceptance_v1",
@@ -1027,6 +1029,32 @@ def _facility_id_from_label(active: Iterable[Mapping[str, str]], label: str) -> 
     return matches[0] if len(matches) == 1 else ""
 
 
+def _set_accepted_capital(allocations, source):
+    """Only server-owned amounts enter the form or workbook receipt."""
+    shares = {}
+    for row in allocations:
+        nm = row["nm_id"]
+        item = source[nm]
+        amount = Fraction(item.get("capital_fraction", item["capital_rub"]))
+        shares[nm] = amount * row["accepted_quantity"] / item["quantity"]
+    amounts = receipt_decimals(shares)
+    for row in allocations:
+        item = source[row["nm_id"]]
+        amount = amounts[row["nm_id"]]
+        if row["accepted_quantity"] == item["quantity"] and Decimal(item["capital_rub"]) == amount:
+            amount = item["capital_rub"]
+        row["accepted_capital_rub"] = _decimal_text(amount)
+
+
+def _check_receipt_quantity(nm_id, expected, accepted):
+    if accepted > expected:
+        raise FfPoolXlsxError(
+            "supplier_receipt_surplus",
+            "Количество превышает инвойс. Подтвердите стоимость дополнительных единиц до приёмки.",
+            details={"nm_id": nm_id, "expected": expected, "accepted": accepted},
+        )
+
+
 def _normalize_source_lines(lines: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -1068,6 +1096,7 @@ def _normalize_source_lines(lines: Iterable[Mapping[str, Any]]) -> list[dict[str
                 "sku": str(item.get("sku") or item.get("our_sku") or nm_id),
                 "quantity": quantity,
                 "capital_rub": _decimal_text(capital),
+                **({"capital_fraction": item["capital_fraction"]} if "capital_fraction" in item else {}),
                 "identity_evidence_digest": _fingerprint(identity),
             }
         )

@@ -4867,6 +4867,13 @@ def _test_functional_economics_backfill(*, runtime: RegistryUploadDbBackedRuntim
         cutover_business_date="2026-07-18",
         operation_business_date="2026-07-21",
     )
+    original_rows = {row[1]: row for row in newly_closed_payload["sheets"][0]["rows"]}
+    repeated_rows = {row[1]: row for row in json.loads(
+        newly_closed_repeat["after_plan_json"])["sheets"][0]["rows"]}
+    for key in ("SKU:104|proxy_profit_3_rub", "SKU:104|proxy_margin_3_pct",
+                "TOTAL|total_proxy_profit_3_rub", "TOTAL|proxy_margin_3_pct_total"):
+        _assert(original_rows[key][2] not in ("", None) and repeated_rows.get(key) == original_rows[key],
+                f"closed historical Proxy 3 value must survive subsequent passes: {key}")
     _assert(
         newly_closed_repeat["changed_cells"] == 0
         and newly_closed_repeat["presentation_changes"] == 0

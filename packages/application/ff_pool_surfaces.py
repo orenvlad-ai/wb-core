@@ -1954,6 +1954,8 @@ class FfPoolSurface:
         source_bytes: bytes = b"",
         filename: str = "",
         content_type: str = "",
+        manual_source_key: str | None = None,
+        manual_payment_reference: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Accept one manual or parsed-payment overhead into the canonical workflow."""
 
@@ -2044,6 +2046,16 @@ class FfPoolSurface:
             "source_mode": source_mode,
             "payment_evidence": payment_evidence,
         }
+        # Internal, reviewed references do not turn a manual expense into
+        # parsed PDF evidence. HTTP form fields cannot supply these arguments.
+        if manual_source_key is not None:
+            if evidence_bytes or not manual_source_key or comment.count(f"[{manual_source_key}]") != 1:
+                raise FfPoolSurfaceError("invalid_manual_source_key", "Недопустимый ключ основания")
+            manifest["manual_source_key"] = manual_source_key
+        if manual_payment_reference is not None:
+            if evidence_bytes or set(manual_payment_reference) != {"payment_fingerprint", "invoice_number"}:
+                raise FfPoolSurfaceError("invalid_manual_payment_reference", "Недопустимая привязка оплаты")
+            manifest["manual_payment_reference"] = dict(manual_payment_reference)
         semantic = {
             "document_kind": "pool_overhead",
             "business_date": business_date,
@@ -2127,9 +2139,11 @@ class FfPoolSurface:
         return _etagged(response)
 
     def china_acceptance_form(self, shipment_id: str) -> dict[str, Any]:
-        shipment, lines, revision = self.supplier_shipment_source(shipment_id)
+        cost_snapshot = {}
+        shipment, lines, revision = self.supplier_shipment_source(shipment_id, cost_snapshot=cost_snapshot)
         return _etagged({
             "shipment_id": shipment["shipment_id"],
+            "bank_fee_status": cost_snapshot["component_status"]["bank_fee_rub"],
             "source_revision": revision,
             "facilities": self._active_facilities_read(),
             "lines": [{key: item[key] for key in ("nm_id", "sku", "barcode", "quantity")} for item in lines],
@@ -2257,17 +2271,21 @@ class FfPoolSurface:
             raise _surface_from_document_error(exc) from exc
         return self.request_status(str(result.get("request_id") or selected_request))
 
-    def confirm_document(self, request_id: str, *, actor: str | None = None) -> dict[str, Any]:
+    def confirm_document(self, request_id: str, *, actor: str | None = None,
+                         overhead_confirmation_guard=None) -> dict[str, Any]:
         selected = _identity_token(request_id, field="request_id")
         with self._read() as conn:
             canonical = self._resolve_request(conn, selected)
             intrinsic = conn.execute(f"SELECT document_kind FROM {REQUESTS_TABLE} WHERE request_id=?", (canonical,)).fetchone() if canonical else None
+        if overhead_confirmation_guard is not None and (intrinsic is None or intrinsic["document_kind"] != "pool_overhead"):
+            raise FfPoolSurfaceError("overhead_request_required", "Ожидалась заявка на накладные расходы")
         if intrinsic is not None and intrinsic["document_kind"] == "pool_overhead":
             self._require_writer()
             from packages.application.operator_ff_overhead import confirm_source
             try:
                 confirm_source(self.db_path, selected, now=self._now(), current_day="",
-                    runtime_dir=self.runtime_dir, timestamp_factory=self._now)
+                    runtime_dir=self.runtime_dir, timestamp_factory=self._now,
+                    confirmation_guard=overhead_confirmation_guard)
             except FfPoolDocumentError as exc:
                 raise _surface_from_document_error(exc) from exc
             return self.request_status(selected)
@@ -2345,10 +2363,14 @@ class FfPoolSurface:
             raise _surface_from_xlsx_error(exc) from exc
         return data, f"FF_инвентаризация_{_safe_filename(selected)}_{selected_scope}.xlsx"
 
-    def supplier_shipment_source(self, shipment_id: str) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    def supplier_shipment_source(
+        self, shipment_id: str, *, connection: sqlite3.Connection | None = None,
+        cost_snapshot: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
         selected = _identity_token(shipment_id, field="shipment_id")
-        with self._read() as conn:
-            conn.execute("BEGIN")
+        with (nullcontext(connection) if connection is not None else self._read()) as conn:
+            if connection is None:
+                conn.execute("BEGIN")
             tables = self._tables(conn)
             required = {"sheet_vitrina_v1_supplier_shipments", "sheet_vitrina_v1_supplier_shipment_lines"}
             if not required.issubset(tables):
@@ -2393,6 +2415,12 @@ class FfPoolSurface:
                 source_rows,
                 nomenclature_rows,
             )
+            if len(lines) != len(source_rows):
+                raise FfPoolSurfaceError(
+                    "ambiguous_supplier_cost_rows",
+                    "Один артикул встречается в нескольких строках инвойса. Уточните состав до приёмки.",
+                    http_status=409,
+                )
             try:
                 from packages.application.our_wb_costs import OurWbCostBlock
 
@@ -2407,12 +2435,27 @@ class FfPoolSurface:
                     details={"reason": str(exc)[:240]},
                     http_status=409,
                 ) from exc
+            status = preview["source_status"]
+            if {"supplier_bank_fee_incomplete", "missing_bank_fee_allocation"}.intersection(status["missing_reasons"]):
+                raise FfPoolSurfaceError(
+                    "supplier_bank_fee_incomplete",
+                    "Проверьте оплату и банковские комиссии по каждому платежу в карточке поставки.",
+                    details={"blockers": status.get("bank_fee", {}).get("blockers", ["missing_bank_fee_evidence"])},
+                    http_status=409,
+                )
+            if cost_snapshot is not None:
+                cost_snapshot.update(preview)
             cost_rows: dict[int, Decimal] = {}
+            fractions = {}
             for item in preview.get("lines") or []:
                 nm_id = int(item.get("nm_id") or 0)
-                capital = _decimal(item.get("line_total_cost_rub") or 0)
+                capital = _decimal(item.get("exact_total_rub") or item.get("line_total_cost_rub") or 0)
                 if nm_id > 0:
-                    cost_rows[nm_id] = cost_rows.get(nm_id, Decimal("0")) + capital
+                    # The one-row-per-SKU guard above makes this a direct
+                    # assignment. Even adding Decimal(0) can truncate a share.
+                    cost_rows[nm_id] = capital
+                    if "exact_total_fraction" in item:
+                        fractions[nm_id] = item["exact_total_fraction"]
             for item in lines:
                 nm_id = int(item["nm_id"])
                 total_capital = cost_rows.get(nm_id, Decimal("0"))
@@ -2424,7 +2467,9 @@ class FfPoolSurface:
                         details={"nm_id": nm_id},
                         http_status=409,
                     )
-                item["capital_rub"] = canonical_decimal_text(total_capital * Decimal(int(item["quantity"])) / Decimal(total_quantity))
+                item["capital_rub"] = canonical_decimal_text(total_capital)
+                if nm_id in fractions:
+                    item["capital_fraction"] = fractions[nm_id]
             revision = _fingerprint({"shipment": dict(shipment), "lines": lines, "cost_inputs_hash": preview["inputs_hash"]})
             return dict(shipment), lines, revision
 

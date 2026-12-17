@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apps import warehouse_fbs_material_rematerialization_smoke as material_fixture
-from apps.our_wb_costs_smoke import _seed_supplier_shipment, _seed_financial_inputs, SUPPLIER_BARCODE
+from apps.our_wb_costs_smoke import _seed_supplier_shipment, _seed_financial_inputs, _seed_guided_payment, SUPPLIER_BARCODE
 from packages.application.ff_pool_cutover import ensure_ff_pool_cutover_schema, MANIFESTS_TABLE
 from packages.application.ff_pool_documents import FfPoolDocumentService, DOCUMENTS_TABLE, EXPENSE_LINES_TABLE
 from packages.application.ff_pool_documents_xlsx import build_china_acceptance_form_manifest, FfPoolXlsxError
@@ -32,25 +32,32 @@ FACILITY = material_fixture.FACILITY_ID
 SHIPMENT = 'sup_form_receipt'
 
 
-def _fixture(root: Path):
+def _fixture(root: Path, *, with_payment=True):
     with patch.object(material_fixture, 'TARGET_NM_ID', NM_ID), patch.object(material_fixture, 'DAY', DAY), patch.object(material_fixture, 'NOW', NOW):
         runtime = material_fixture._seed(root, mixed=False)
     runtime.save_nomenclature_item({'item_id':'form-sku','is_active':True,'our_sku':'SKU-1','nm_id':NM_ID,'barcode':SUPPLIER_BARCODE,'nomenclature_name':'SKU 1','purchase_price_yuan':90,'created_at':NOW,'updated_at':NOW})
     _seed_supplier_shipment(runtime, shipment_id=SHIPMENT, actual_ff_acceptance_date='')
     _seed_financial_inputs(runtime, shipment_id=SHIPMENT)
+    if with_payment:
+        _seed_guided_payment(runtime, SHIPMENT)
+    from packages.application.supplier_preparation_intents import begin_source_change, finish_source_change
     with sqlite3.connect(runtime.db_path) as conn:
+        conn.row_factory = sqlite3.Row
         ensure_ff_pool_cutover_schema(conn)
+        before = begin_source_change(conn, [SHIPMENT])
         columns = conn.execute(f'PRAGMA table_info({MANIFESTS_TABLE})').fetchall()
         values = {row[1]: (0 if row[2] == 'INTEGER' else 'fixture') for row in columns}
         values.update(cutover_id='form_fixture_cutover',manifest_digest='sha256:'+'a'*64,deployed_sha='a'*40,cutover_at=NOW,business_date=DAY,feature_epoch=1,created_at=NOW,manifest_json='{}')
         conn.execute(f'INSERT INTO {MANIFESTS_TABLE} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', list(values.values()))
         conn.execute("UPDATE sheet_vitrina_v1_supplier_shipments SET target_facility_id=?,actual_shipment_date='2026-08-31',order_status='in_transit' WHERE shipment_id=?", (FACILITY,SHIPMENT))
+        finish_source_change(conn, before)
         conn.execute('''INSERT INTO sheet_vitrina_v1_ready_snapshots
             SELECT bundle_version,activated_at,?,'pinned-past-ready',plan_version,refreshed_at,replace(plan_json,?,?)
             FROM sheet_vitrina_v1_ready_snapshots WHERE as_of_date=?''',(SOURCE_DAY,DAY,SOURCE_DAY,DAY))
         conn.commit()
     surface = FfPoolSurface(db_path=runtime.db_path, runtime_dir=runtime.runtime_dir, timestamp_factory=lambda: NOW)
-    assert surface.china_acceptance_form(SHIPMENT)['activation']['effective']
+    if with_payment:
+        assert surface.china_acceptance_form(SHIPMENT)['activation']['effective']
     return runtime, surface
 
 
