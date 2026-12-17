@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:e07e853b077333f7adff340416059b454423dcf2dc8997ec79ae77dfe9cfaebf",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:6ce55a6b57f1b96ee8e6ca14949ec45b89f7e6ce9be306915ae17c9a666b8d86",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "fad2d39521941275943ec5ffe3ff8df041561539d1033d4f099e5e7bd5132dab",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "de9f9ec2003856f97bcaa61060f14fe222d8c17a81efd669ff1deb26a5765a7f",
@@ -50,7 +50,7 @@
     "packages/application/ads_spend_presentation.py": "e4fdbb8b9d32d73bc6726d19fd7e3c01819b22ab007fdf826815aed305d3e60e",
     "packages/application/ads_spend_verification.py": "611949532c756637d5e35a6a22623c071821461713007c73868e9b37f4aff35a",
     "packages/application/ads_snapshot_payload.py": "d1d570b4f4d9dfa768f65616438fb56071891081cabb494026f7edb0d60ebbb3",
-    "packages/application/web_vitrina_history_live_adapter.py": "9579914f6f6bdb07ac53857aaf0eefb3d60aa4b1334b6d686dc5bdaba916ba20",
+    "packages/application/web_vitrina_history_live_adapter.py": "79c11624ab94160c2cd067e9ac9840d83d603462908017c3f90b66e9c7b9ce6d",
     "packages/application/web_vitrina_dated_source_quality.py": "efd9d2d3a295b30429bba28910f11aa800aa1b39e4ceb54cf033ba61f0bee2ee",
     "packages/application/web_vitrina_history_frozen_adapter.py": "1c9536a1b0ec0466efc6cfb2204c0a2872c719dd90fa1c7ad2be17d3e1f025db",
     "packages/application/web_vitrina_source_history_repair.py": "b2b7770c9f4ab1395d11c816a12dab6c98a369eb5c23db964c1039df38811307",
@@ -79,7 +79,7 @@
     "packages/application/vitrina_daily_sales_receipt.py": "30f847745faa45c7fe8363d830e67f8c04f390878ac92ee4b3cf7915e7dba1ed",
     "packages/application/wb_finance_daily.py": "367e140365946c8e857c9cb4f1bea2e55fae34735811970f7ad7a8e3c37498c6",
     "packages/application/wb_finance_weekly.py": "de5aa8f07d8efbf85498dfd68e2ccfe5aae9a12835b33e7f0570bbfb014ef8cc",
-    "packages/application/web_vitrina_history_store.py": "1aeb6891c41cdf1dcf3232c274a5d49e403fe980960f259177efbd8e9b20e21e",
+    "packages/application/web_vitrina_history_store.py": "f9226a95253f6e8f7f1007f8baeadef9df3e91a6876b52813331b9737b559716",
     "packages/application/fulfillment_capital.py": "5aefd6a83567d5c3b40da83fd84adf5e4e98f4a218d08d4a1351dd3ad5f7e0f8",
     "packages/application/fulfillment_history.py": "b321bf4bd252f681533d0d5c0ed9e2b467fe5a609fc05127400fc79e825ee654",
     "packages/application/owned_history_native_ack.py": "8e3dc172c0a3f3b431f9577bda5d53b811f1537dc34b4275c68f001df266619a",
@@ -99,7 +99,7 @@
     "packages/application/metric_day_evidence.py": "c4ebbbc27694c6e436de1e164de79508a4702021e1f209d078ecf2bad0b09631",
     "packages/application/metric_day_proxy.py": "00ad4f8794cbddd0e6799c2844849bff2e63bd69307f35f22217ced963d77c65",
     "packages/application/metric_directory.py": "de5767315e2f8f8f828ca73e94ef26bf0fd7258cef7248146d8d0dc256c4b4fe",
-    "packages/application/metric_directory_catalog.py": "e43c38b191908a137e989be047ca44f2227ce3bc27090ec952a13ab442e2b6c6",
+    "packages/application/metric_directory_catalog.py": "50d3dbe674fb62413e6dea4496d9d4cff77444c4c4bdeade9f0693e32e653cb6",
     "packages/domain/finance_daily_report.py": "2a06ff2dd5ba05f9eb2bd3259a8ecf885ceef8852dc068d7f9979836b15cb321",
     "packages/application/day_publication_retention.py": "46ffaf0321e8fb2bbd420a1e3ba6faa824c02aaef89794a65411f54f3586c826",
     "packages/application/sheet_vitrina_v1_weighted_seller_price.py": "75963171442fbca3c78bedf2503a4e01abd2189e13e5a2370e39f23705b8228b",
@@ -111,7 +111,7 @@
     "packages/application/web_vitrina_history_group_repair.py": "55980d00f189b7adb210bafa94f29be4fd77d7dc1831111fe00bfb7ebd4ffab4",
     "packages/application/web_vitrina_group_repair_inputs.py": "493ffb5ec2ec96861027071ef0d1a71c180aabaffe93511359abb82e7394c161",
     "packages/application/web_vitrina_group_blocks.py": "2b5fca9e6d2adc8317e889ba3c074f68ff76ad1bc054ee1aec4a1a618d242027",
-    "packages/application/web_vitrina_history_live_adapter.py": "9579914f6f6bdb07ac53857aaf0eefb3d60aa4b1334b6d686dc5bdaba916ba20",
+    "packages/application/web_vitrina_history_live_adapter.py": "79c11624ab94160c2cd067e9ac9840d83d603462908017c3f90b66e9c7b9ce6d",
     "packages/application/owned_history_mismatch_diagnostics.py": "ddbc72d7928e40afcb11778218dac86b7919f2de6396e9ccf92308b9294b529f"
   },
   "promo_ready_transition": {
@@ -227,7 +227,7 @@
   },
   "rolling_retention_transition": {
     "from": "wbc0069k16-reviewed-native-v1:1654ce504e221d44ec244992ecc83332238d53d04ce8963e33b730b71b8c5812",
-    "to": "wbc0069k16-reviewed-native-v1:e07e853b077333f7adff340416059b454423dcf2dc8997ec79ae77dfe9cfaebf",
+    "to": "wbc0069k16-reviewed-native-v1:6ce55a6b57f1b96ee8e6ca14949ec45b89f7e6ce9be306915ae17c9a666b8d86",
     "previous_hashes": {
       "packages/application/day_publication.py": "c0e9748e0a585ffeeb9c092144f59b15d5183da538d1af24023a5fbcb516626f",
       "packages/application/day_publication_inputs.py": "133703121cf2f10b17a51d8f7c8074102e2eb1c91a14f1b6007c2b58dfd3f6ee",
@@ -243,7 +243,8 @@
       "packages/application/web_vitrina_group_blocks.py": "46c967f96d09ad0fe4849a88cfe79c1be61131039a5706a4d88c67b418bb734e",
       "packages/application/web_vitrina_history_live_adapter.py": "12b01c1c84858cd0991f8f7d776112b40c22af81ee052721f5fb95517eb48096",
       "packages/application/web_vitrina_history_store.py": "fb9895c75932300b795e4f8a2700d0b4f79aee6ae06d3ee5951f709528eeb8e9",
-      "packages/application/web_vitrina_weighted_position.py": "640baaf43002725c271c135a9cf1c89ddfcb5803dbf54190d6612152fb855ab6"
+      "packages/application/web_vitrina_weighted_position.py": "640baaf43002725c271c135a9cf1c89ddfcb5803dbf54190d6612152fb855ab6",
+      "packages/application/metric_directory_catalog.py": "e43c38b191908a137e989be047ca44f2227ce3bc27090ec952a13ab442e2b6c6"
     },
     "added": [
       "packages/application/day_publication_projection.py",

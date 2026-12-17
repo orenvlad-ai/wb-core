@@ -7324,7 +7324,7 @@ def _handle_web_vitrina_history_snapshot_request(handler, query_string, store):
         query = dict(pairs)
         if len(query) != len(pairs) or set(query) - {
             "surface", "history_snapshot", "scope", "date_from", "date_to", "edition_id",
-            "offset", "limit", "group_id", "sales_row_id"
+            "offset", "limit", "group_id", "sales_row_id", "vnt_revision"
         } or query.get("history_snapshot") != "1" or query.get("surface") != DEFAULT_SHEET_WEB_VITRINA_PAGE_COMPOSITION_SURFACE:
             raise ValueError("history_invalid_query")
         if query.get("scope") in {"sku", "group"} and not query.get("edition_id"):
@@ -7341,7 +7341,8 @@ def _handle_web_vitrina_history_snapshot_request(handler, query_string, store):
             payload = read_history_page(reader, date_from=query.get("date_from", ""),
                 date_to=query.get("date_to", ""), scope=query.get("scope", "summary"),
                 edition_id=query.get("edition_id"), offset=int(query.get("offset", "0")),
-                limit=int(query.get("limit", "64")), group_id=query.get("group_id") or None)
+                limit=int(query.get("limit", "64")), group_id=query.get("group_id") or None,
+                vnt_revision=query.get("vnt_revision"))
     except HistoryUnavailable as exc:
         error = {"error": str(exc)}
         if str(exc) == "history_date_unavailable":

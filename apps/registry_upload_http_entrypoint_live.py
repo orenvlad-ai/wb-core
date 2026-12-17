@@ -337,6 +337,7 @@ def main() -> None:
     seller_control = None
     seller_start = None
     stock_monitor = None
+    vnt_worker = None
     max_webhook = None
     try:
         entrypoint = RegistryUploadHttpEntrypoint(
@@ -386,10 +387,16 @@ def main() -> None:
             "finance canonical store bindings: "
             + ", ".join(str(path) for path in bindings.paths)
         )
+        if history_store is not None:
+            from packages.application.web_vitrina_vnt_worker import VntWorker
+            vnt_worker = VntWorker(history_store, config.runtime_dir)
+            vnt_worker.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if vnt_worker is not None:
+            vnt_worker.close()
         for contour in (max_webhook, stock_monitor, seller_start, seller_control):
             if contour is not None:
                 contour[0].shutdown()

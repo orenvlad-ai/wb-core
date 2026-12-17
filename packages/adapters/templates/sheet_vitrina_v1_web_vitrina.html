@@ -12878,6 +12878,8 @@
       if (["promo_participation", "total_promo_participation"].includes(metricKey)) return "Соответствие цене не подтверждает участие в акции.";
       if (["promo_entry_price_best", "avg_promo_entry_price_best"].includes(metricKey)) return "Одна лучшая цена для каждого SKU с предложением WB, даже если текущая цена пока не подходит.";
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
+      if (["search_vnt", "total_search_vnt"].includes(metricKey)) return "Заказы из всего поиска WB на 1 000 показов в поиске. Включает органику и продвижение.";
+      if (["ads_search_vnt", "total_ads_search_vnt"].includes(metricKey)) return "Прямые заказы артикула на 1 000 показов поисковой рекламы CPM. Исключены рекомендации, CPC и заказы других товаров.";
       if (metricKey === "avg_position_avg") return "У всех карточек с известной позицией за день одинаковый вес.";
       if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. Карточки с нулём заказов не влияют на результат.";
       if (metricKey === "avg_addToCartConversion") return "Сумма добавлений в корзину / сумма открытий одних и тех же карточек.";
@@ -14853,6 +14855,22 @@
         });
         const carried = Array.from(preservedById.keys()).sort((a, b) => preservedById.get(a).rank - preservedById.get(b).rank);
         state.metricPresentation.unifiedOrder = mergeMetricPageOrder(state.metricPresentation.unifiedOrder, carried);
+      }
+      // Introduce each VNT next to its funnel without reordering saved metrics on later loads.
+      for (const [anchor, key] of [["orders_current", "search_vnt"], ["ads_orders", "ads_search_vnt"]]) {
+        const lookup = scopedMetricLookupKey("total", "total_" + key);
+        const id = model.logicalIdByScopedKey.get(lookup);
+        const after = model.logicalIdByScopedKey.get(scopedMetricLookupKey("total", "total_" + anchor));
+        if (!id || !after || previousPresentation.has(lookup)
+            || (!forceDefault && (persistedPresentation.order || []).includes(id))) continue;
+        const order = state.metricPresentation.unifiedOrder.filter(item => item !== id);
+        order.splice(order.indexOf(after) + 1, 0, id);
+        state.metricPresentation.unifiedOrder = order;
+        for (const level of ["group", "sku"]) {
+          const keys = state.metricPresentation.rowMetricAllowlists[level];
+          const prefix = level === "group" ? "total_" : "";
+          if (keys.includes(prefix + anchor) && !keys.includes(prefix + key)) keys.push(prefix + key);
+        }
       }
       // Insert a newly available total next to the original mean, keeping manual moves intact.
       const positionId = model.logicalIdByScopedKey.get(scopedMetricLookupKey("total", "avg_position_avg"));
@@ -19080,6 +19098,9 @@
         const numberValue = toComparableNumber(cell.value);
         if (numberValue === null) {
           return String(cell.display_text || cell.value);
+        }
+        if (cell.formatter_id === "vnt_one_decimal") {
+          return formatNumber(numberValue, 1, true);
         }
         if (["avg_position_avg", "weighted_search_position"].includes(cellValue(row, "metric_key"))) {
           return formatNumber(numberValue, 2, false);
@@ -25383,6 +25404,7 @@
         scope: scope, date_from: period.date_from, date_to: period.date_to,
         offset: String(offset), limit: String(limit)};
       if (edition) params.edition_id = edition;
+      if (edition && period.vnt_revision) params.vnt_revision = period.vnt_revision;
       if (groupId) params.group_id = groupId;
       Object.keys(params).forEach(function(key) { url.searchParams.set(key, params[key]); });
       const startedAt = window.performance.now();
@@ -25402,6 +25424,7 @@
       if (!marker || marker.scope !== scope || marker.date_from !== period.date_from
           || marker.date_to !== period.date_to || marker.offset !== offset
           || marker.group_id !== (groupId || "") || (edition && marker.edition_id !== edition)
+          || (edition && period.vnt_revision && marker.vnt_revision !== period.vnt_revision)
           || !/^[a-f0-9]{64}$/.test(marker.edition_id)
           || (marker.next_offset !== null && marker.next_offset !== offset + payload.table_surface.rows.length)) {
         throw new Error("Версия или страница истории изменилась. Обновите страницу.");
