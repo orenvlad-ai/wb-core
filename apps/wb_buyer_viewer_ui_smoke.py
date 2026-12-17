@@ -111,7 +111,8 @@ class Fixture:
             if parsed.path == DEFAULT_SOURCES_SESSIONS_PATH:
                 payload = _sources_payload(now)
                 confirmed = self.status in {"completed", "not_needed"}
-                payload["bots"]["buyer"].update(access="valid" if confirmed else "login_required", needs_login=not confirmed)
+                payload["bots"]["buyer"].update(access="valid" if confirmed else "login_required",
+                                                needs_login=not confirmed, login_resolved=confirmed)
                 payload["wb_buyer"]["authorization"] = self.recovery(now)
                 payload["wb_buyer"]["capability"] = {
                     "status": "observed" if self.price_ok else "price_unavailable" if self.price_checked else "not_checked",

@@ -3,7 +3,7 @@ from decimal import Decimal, localcontext
 from math import isclose
 
 from packages.application.day_capital_sources import COST, PROOF, SOURCE, STAGES
-from packages.application.day_sources import covered_cost
+from packages.application.day_sources import covered_cost, funnel_roster
 from packages.application.metric_day_evidence import (
     ADS, BIDS, BUYER, CAPITAL, FBS, FINANCE, ORDERS, SEARCH, SELLER, STOCK, STORAGE, WB, ids, instant, number,
 )
@@ -167,14 +167,28 @@ def _bound_observation(proof, source, row_id, members, result):
     return value if _matched(value, expected) else None
 
 
-def _from_operands(proof, source, key, members):
+def _dated_funnel_members(proof, members):
+    """Intersect the published working roster with the store or group."""
+    dated = proof.scope
+    active = (n for n in members if proof.activity[n] == "active")
+    roster = funnel_roster(dated, proof.day, members=members, active=active)
+    if (not roster or not roster <= proof.catalog or dated.get("scope_version") != proof.scope_version
+            or dated.get("group_membership") != proof.groups):
+        return []
+    # Inactivity waives an absent pair. It does not remove measured opens
+    # or views (even zero), or excuse just one missing side of a pair.
+    return [n for n in members if n in roster and (
+        proof.activity[n] != "inactive" or proof.fact(ORDERS, n, "open_card_count") or proof.fact(SELLER, n, "view_count"))]
+
+
+def _from_operands(proof, source, key, members, *, dated_funnel=False):
     """Some sources carry SKU operands only. Derive a check, never a published value."""
     metric = key.removeprefix("avg_").removesuffix("_total")
     # Orders of a SKU without ad activity still contribute to shop/group DRR.
     all_members = members
     if source == ADS:
         members = [n for n in members if n not in proof.ad_exclusions]
-    if source in (ORDERS, SELLER) and key not in (
+    if not dated_funnel and source in (ORDERS, SELLER) and key not in (
             "orderCount", "orderSum", "total_orderCount", "total_orderSum", "weighted_price_seller_discounted"):
         members = [n for n in members if proof.members.get(str(n)) in ("in", "new")
                    and proof.activity[n] != "inactive"]
@@ -187,6 +201,11 @@ def _from_operands(proof, source, key, members):
             return _amount(proof, src, n, field)
         numerators = [operand(n, a) for n in members]
         denominators = [operand(n, b) for n in (all_members if metric == "ads_drr" else members)]
+        if dated_funnel and metric == "ctr" and any(
+                proof.fact(SELLER, n, a).get("comparable") is not True
+                or _amount(proof, SELLER, n, a) != top or proof.fact(SELLER, n, b).get("origin") != "observed"
+                for n, top in zip(members, numerators)):
+            return None
         if all(number(x) and x >= 0 for x in numerators + denominators):
             divisor = sum(denominators)
             return sum(numerators) / divisor if divisor else None
@@ -243,7 +262,13 @@ def dated_calculation(proof, source, spec, row_id, members, result):
             source == ADS and spec["inputs"]):
         if result:
             return {}  # Never work around a conflicting or incomplete supplied calculation.
-        value = _from_operands(proof, source, spec["key"], members)
+        # The registry defines SKU ctr. The table derives both aggregate
+        # CTRs from the same two dated sums, independently of SKU ratios.
+        dated_funnel = (row_id.startswith(("TOTAL|", "GROUP:")) and source in (ORDERS, SELLER)
+                        and spec["key"] in ("ctr", "total_open_card_count", "total_view_count"))
+        if dated_funnel:
+            members = _dated_funnel_members(proof, members)
+        value = _from_operands(proof, source, spec["key"], members, dated_funnel=dated_funnel)
     else:
         value = _bound_observation(proof, source, row_id, members, result)
     if not number(value):

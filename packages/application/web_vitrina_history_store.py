@@ -744,7 +744,7 @@ class HistoryStore:
         members, availability = set(), {}
         source_provenance_by_day = {}
         from packages.application.fulfillment_history import has_capital
-        fulfillment = {}
+        fulfillment, retention = {}, {}
         day_catalogs = self.day_catalogs(edition)
         catalogs = {edition["catalog"]: catalog}
         def day_catalog(day):
@@ -765,6 +765,8 @@ class HistoryStore:
                 raise HistoryUnavailable("history_day_members_invalid")
             members.update(meta["members"])
             availability[day] = meta["accepted_ready_available"]
+            if "publication_retention" in meta:
+                retention[day] = meta["publication_retention"]["reasons"]
             if "fulfillment" in meta:
                 fulfillment[day] = deepcopy(meta["fulfillment"])
             elif has_capital(meta):
@@ -883,6 +885,12 @@ class HistoryStore:
             "archive_status": {k: v for k, v in edition.get("rolling14", {}).items() if k != "daily_sales"}}
         if fulfillment:
             result["fulfillment_by_date"] = fulfillment
+        if retention:
+            # Do not expose hidden rows or multiply issue lists across pages.
+            decisions = {day: dict(date=day, reasons=shown) for day, reasons in retention.items()
+                         if (shown := {rid: reasons[rid] for rid in selected if rid in reasons})}
+            if decisions:
+                result["archive_status"]["publication_retention"] = decisions
         if len(_json(result)) > self.max_reply_bytes:
             raise HistoryUnavailable("history_reply_limit")
         return result

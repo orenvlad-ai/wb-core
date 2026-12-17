@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Lock
 from zoneinfo import ZoneInfo
 
+from packages import procedure_journal as journal
 from packages.adapters.search_campaign_observation import shop_id
 from packages.business_time import current_business_date_iso
 
@@ -100,6 +101,7 @@ class SearchCampaignAlerts:
                 saved = dict(state=state, digest=_digest(state))
                 _atomic(self._path, saved)
                 _atomic(self._path.with_suffix(".backup"), saved)
+                journal.event("search_campaign_alerts", "snapshot", "saved", count=len(items))
             return True
 
         if self._path is None:
@@ -165,12 +167,20 @@ def _stock_rows(conn, day, now, versions, working, observation):
 
 def publish(runtime, observation, catalog_version, receipt, summary, now):
     """One collected handle + its own final Ready predecessors. No fallback reads."""
+    # The cycle isolates this optional consumer. Record refusals and exceptions
+    # here without putting provider payloads or exception text into the receipt.
+    with journal.span("search_campaign_alerts", "publish") as result:
+        result["state"] = _publish(runtime, observation, catalog_version, receipt, summary, now)
+        return result["state"] == "saved"
+
+
+def _publish(runtime, observation, catalog_version, receipt, summary, now):
     from contextlib import closing
     from packages.application.fbs_current_snapshot_policy import open_current_snapshot_readonly
     from packages.application.sku_catalog import read_catalog_snapshot, sku_rows
 
     if not observation or observation.invalid or not observation.campaigns or observation.shop != shop_id():
-        return False
+        return "invalid_observation"
     day = observation.day
     campaign = observation.campaigns
     started, checked = campaign["started"], campaign["checked"]
@@ -178,12 +188,12 @@ def publish(runtime, observation, catalog_version, receipt, summary, now):
             or not started <= checked <= now or now - started >= timedelta(hours=3)
             or any(current_business_date_iso(t) != day for t in (started, checked, now))
             or summary["business_date"] != day or receipt["business_date"] != day):
-        return False
+        return "scope_or_time_mismatch"
     orders, = [slot for slot in summary["slots"] if slot["source_key"] == "sales_funnel_history"
                and slot["temporal_slot"] == "today_current"]
     if (orders["date"] != day or orders["policy"] != "accepted_complete" or orders["invalid_payload_reason"]
             or orders["requested_count"] != len(observation.requested) or not orders["accepted_digest"]):
-        return False
+        return "orders_unconfirmed"
     versions = receipt["final_versions"]
     with closing(open_current_snapshot_readonly(runtime.db_path, timeout=0.1)) as conn:
         conn.execute("BEGIN")
@@ -193,13 +203,14 @@ def publish(runtime, observation, catalog_version, receipt, summary, now):
                 or any(type(item["nm_id"]) is not int or item["nm_id"] <= 0
                        or type(catalog.settings_on(item, day)["in_assortment"]) is not bool for item in identities)
                 or any(item.get("nm_id") is None for item in catalog.select("working", day))):
-            return False
+            return "catalog_unconfirmed"
         sku_rows(catalog)  # Reject duplicate WB identities even across assortment boundaries.
         working = sku_rows(catalog, "working", day)
         rows = _stock_rows(conn, day, now, versions, working, observation)
     source = dict(day=day, started=started.isoformat(), api=campaign["version"], cycle=receipt["cycle_id"],
                   catalog=catalog.version, orders=orders["accepted_digest"], wb=versions["fbo_snapshot"],
                   fbs=versions["fbs_generation"])
-    return SearchCampaignAlerts(observation.shop, runtime.runtime_dir).accept(
+    saved = SearchCampaignAlerts(observation.shop, runtime.runtime_dir).accept(
         checked_at=checked.isoformat(), source=source, complete=True,
         expected_ids=[item["nm_id"] for item in working], rows=rows)
+    return "saved" if saved else "not_accepted"

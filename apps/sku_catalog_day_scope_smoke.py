@@ -32,13 +32,89 @@ DAY = '2026-12-14'
 STAMP = DAY + 'T01:00:00Z'
 NOW = datetime.fromisoformat('2026-12-15T01:00:00Z')
 NEW = [900000000 + n for n in range(1, 11)]
+AUDIT_DAY = '2026-12-16'
 
 
 def observed(value):
     return dict(known=True, row_present=True, value=value, day_coverage='complete')
 
 
+def audit_day_case():
+    """Return scopes, facts, control for use with scopes.public({AUDIT_DAY: facts}).
+
+    67–70 have explicit zero orders, 71–72 and excluded 97 lack order rows.
+    The control case supplies independent full-day evidence for 67–72 only.
+    """
+    with TemporaryDirectory() as tmp, patch.dict(os.environ, {'WBC_SKU_CATALOG_CYCLE_MODE': 'unified'}):
+        runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(tmp) / 'runtime')
+        stamp = AUDIT_DAY + 'T01:00:00Z'
+        SupplierShipmentsBlock(runtime=runtime, timestamp_factory=lambda: stamp)._ensure_sku_groups_ready()
+        runtime.save_nomenclature_items_atomic([
+            dict(item_id=f'test-{nm}', nm_id=nm, nomenclature_name=str(nm),
+                 product_type='clean' if nm > 70 else 'matte', is_hidden=False, is_active=False,
+                 created_at=stamp, updated_at=stamp, _catalog_patch=dict(visible_in_table=3 <= nm <= 78,
+                     assortment_change=dict(effective_date=AUDIT_DAY, in_assortment=nm <= 72)))
+            for nm in range(1, 98)])
+        scopes = scope.load_cycle_scopes(runtime.db_path, legacy_config=[], registry_config=[], dates=[AUDIT_DAY],
+                                         observed_at=datetime.fromisoformat('2026-12-17T01:00:00Z'))
+    facts = {nm: dict(orders=observed(1 if nm <= 65 else 0)) for nm in range(1, 97) if nm not in (71, 72)}
+    facts[66]['wb_stock'] = dict(observed(1), day_coverage='observations_only')
+    for nm in range(67, 73):
+        facts.setdefault(nm, {})['wb_stock'] = dict(observed(0), day_coverage='observations_only')
+    control = deepcopy(facts)
+    for nm in range(67, 73):
+        control[nm].update(wb_stock=observed(0), fbs_stock=observed(0))
+        control[nm].setdefault('orders', dict(known=True, row_present=False, value=None,
+                                              day_coverage='complete', verified_absence=True))
+    return scopes, facts, control
+
+
 class DayScopeTests(unittest.TestCase):
+    def test_97_candidates_keep_membership_when_six_skus_are_proven_inactive(self):
+        scopes, facts, complete = audit_day_case()
+        public = scopes.public({AUDIT_DAY: facts})
+        day = public['day_scopes'][AUDIT_DAY]
+        self.assertEqual(public['visible_nm_ids'], list(range(3, 79)))
+        self.assertEqual(day['candidate_nm_ids'], list(range(1, 98)))
+        self.assertEqual(day['working_nm_ids'], list(range(1, 73)))
+        self.assertEqual(day['applicable_nm_ids'], day['working_nm_ids'])
+        self.assertEqual(day['auto_required_nm_ids'], list(range(1, 67)))
+        self.assertEqual(day['auto_reconciliation_nm_ids'], list(range(67, 73)))
+        self.assertEqual(day['ordered_nm_ids'], list(range(1, 66)))
+        self.assertEqual(day['assortment_state'], {
+            str(n): 'included' if n <= 72 else 'excluded' for n in range(1, 98)})
+        self.assertFalse(day['pending_nm_ids'] or day['unknown_assortment_nm_ids'] or day['unmapped_nm_ids'])
+        self.assertEqual([n for n in day['candidate_nm_ids'] if 'orders' not in facts.get(n, {})], [71, 72, 97])
+
+        control = scopes.day_scope(AUDIT_DAY, complete)
+        for key in ('candidate_nm_ids', 'working_nm_ids', 'applicable_nm_ids', 'auto_required_nm_ids',
+                    'ordered_nm_ids', 'group_membership', 'assortment_state'):
+            self.assertEqual(control[key], day[key], key)
+        self.assertNotEqual(day['scope_version'], control['scope_version'])
+        self.assertEqual(control['auto_reconciliation_nm_ids'], [])
+        for n in range(67, 73):
+            self.assertEqual(day['auto_obligation'][str(n)]['reason'], 'observation_coverage_unknown')
+            self.assertEqual(control['auto_obligation'][str(n)]['reason'], 'confirmed_zero_stock_and_orders')
+        complete[67]['wb_stock']['day_coverage'] = 'observations_only'
+        complete[68]['fbs_stock']['day_coverage'] = 'observations_only'
+        complete[71]['orders']['verified_absence'] = False
+        self.assertEqual(scopes.day_scope(AUDIT_DAY, complete)['auto_reconciliation_nm_ids'], [67, 68, 71])
+
+    def test_earlier_activity_survives_final_zero_and_excluded_order_stays_in_facts(self):
+        scopes, _, facts = audit_day_case()
+        facts[97] = dict(orders=observed(1))
+        for source in ('wb_stock', 'fbs_stock', 'orders'):
+            with self.subTest(source=source):
+                early = dict(observed(1), day_coverage='observations_only', business_date=AUDIT_DAY)
+                saved = scopes.with_request_facts({AUDIT_DAY: {67: {source: early}}})
+                day = saved.day_scope(AUDIT_DAY, facts)
+                self.assertEqual(day['auto_required_nm_ids'], list(range(1, 68)))
+                self.assertEqual(day['auto_obligation']['67']['reason'], 'positive_' + source)
+                self.assertEqual(day['auto_obligation']['97']['reason'], 'outside_working_assortment')
+                self.assertNotIn(97, day['applicable_nm_ids'])
+                self.assertIn(97, day['ordered_nm_ids'])
+                self.assertEqual(67 in day['ordered_nm_ids'], source == 'orders')
+
     def test_auto_is_dated_and_never_counts_a_missing_response_as_no_activity(self):
         none = {source: observed(0) for source in ('orders', 'wb_stock', 'fbs_stock')}
         verified = dict(known=True, row_present=False, value=None, day_coverage='complete', verified_absence=True)

@@ -31,12 +31,13 @@ def main() -> None:
         'data-source-card="seller"',
         'data-source-card="buyer"',
         'id="sellerViewerCancel"', 'id="buyerViewerCancel"',
-        "Продавец", "Покупатель", "Вход подтверждён", ">Войти</button>",
+        "Продавец", "Покупатель", "Вход подтверждён", ">Требуется вход</button>",
+        "Последний успешный сеанс", "Ожидаем проверки", "Asia/Tbilisi",
         "scope=login", DEFAULT_SOURCES_SESSIONS_PATH, 'id="botAlertsEnabled"',
     )
     assert not [item for item in required if item not in html]
     for obsolete in ('data-source-card="public"', "spp-proxy/check", 'data-source-check=', 'data-status-reload',
-                     'id="sourceDetails"', "ViewerFinish", "Я вошёл", "Последний успешный сеанс"):
+                     'id="sourceDetails"', "ViewerFinish", "Я вошёл", ">Войти</button>"):
         assert obsolete not in html, obsolete
     if DEFAULT_SETTINGS_UI_PATH != "/sheet-vitrina-v1/settings":
         raise AssertionError("settings route changed unexpectedly")

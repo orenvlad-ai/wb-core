@@ -14,6 +14,7 @@ from urllib.request import urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
 from apps.web_vitrina_snapshot_pilot_smoke import _build, _dense
+from packages.application.fulfillment_capital import KEYS as FULFILLMENT_KEYS
 from packages.application.web_vitrina_history_store import HistoryStore, import_finished_table
 from packages.application.web_vitrina_history_http_read import read_history_page
 from packages.adapters.registry_upload_http_entrypoint import DEFAULT_SHEET_WEB_VITRINA_READ_PATH
@@ -32,6 +33,19 @@ def _expected_values(source):
         return values
     label = {**values["metric_label"], "value": PUBLIC_PROMO_LABEL, "display_text": PUBLIC_PROMO_LABEL}
     return {**values, "metric_label": label}
+
+
+def _expected_dated_cell(source, day, snapshot):
+    """The synthetic legacy edition predates dated fulfillment proofs."""
+    raw = source["values"]["date:" + day]
+    if source["row_id"].partition("|")[2] not in FULFILLMENT_KEYS or raw["value"] in (None, ""):
+        return raw
+    proof = snapshot["fulfillment_by_date"][day]
+    assert proof["reason"] == "legacy_requires_review", (source["row_id"], day, proof)
+    expected = dict(raw)
+    for field in ("presentation_reason", "quality_reason"):
+        expected[field] = ((raw[field] or "") + " Расчёт ФФ сохранён по прежней методике.").strip()
+    return expected
 
 
 def _assert_row_structure(actual, source):
@@ -302,7 +316,8 @@ def main(browser_only=False):
                     _assert_row_structure(row, reference[row["row_id"]])
                     expected_cells = _expected_values(reference[row["row_id"]])
                     for d in dates:
-                        assert row["values"]["date:"+d] == reference[row["row_id"]]["values"]["date:"+d]
+                        expected = _expected_dated_cell(reference[row["row_id"]], d, payload["history_snapshot"])
+                        assert row["values"]["date:" + d] == expected, (row["row_id"], d)
                     for c in static:
                         assert row["values"][c["id"]] == expected_cells[c["id"]], (row["row_id"], c["id"])
                 offset = payload["history_snapshot"]["next_offset"]

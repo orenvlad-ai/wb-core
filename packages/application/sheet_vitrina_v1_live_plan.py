@@ -82,6 +82,8 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     SOURCE_KEY as AUTHENTICATED_BUYER_SOURCE_KEY,
     METRIC_KEYS as AUTHENTICATED_BUYER_METRIC_KEYS,
     AUTHENTICATED_SPP_METRIC_KEY,
+    AVG_EFFECTIVE_DISCOUNT_METRIC_KEY,
+    discount_scope,
     extend_metrics_with_authenticated_buyer,
     authenticated_buyer_presentation,
     projection_payload as authenticated_buyer_projection_payload,
@@ -1555,6 +1557,7 @@ class SheetVitrinaV1LivePlanBlock:
             if day in cycle_catalog.settings_by_date}
         diagnostics["sku_catalog_scopes"] = catalog_proof
         working = None
+        discounts = {}
         if cycle_catalog.mode in ("unified", "shadow"):
             from packages.application.vitrina_economics import EFFECTIVE_DATE
             working = {}
@@ -1570,6 +1573,7 @@ class SheetVitrinaV1LivePlanBlock:
                 catalog_proof.setdefault("working_metrics_by_date", {})[day] = True
                 working[slot.slot_key] = (None if not dated or dated["unknown_assortment_nm_ids"] or dated["unmapped_nm_ids"]
                     else cycle_catalog.config("working", day, selected_ids=dated["applicable_nm_ids"]))
+                discounts[slot.slot_key] = _discount_config(cycle_catalog, catalog_proof, day)
         evaluator = _MetricEvaluator(
             enabled_config=enabled_config,
             metrics_by_key=metrics_by_key,
@@ -1578,6 +1582,7 @@ class SheetVitrinaV1LivePlanBlock:
             proxy_parameters_resolver=self.calculation_parameters_block.parameters_for_date,
             proxy_v4_parameters_resolver=self.proxy_v4_parameters_block.parameters_for_date,
             working_config_by_slot=working,
+            discount_by_slot=discounts,
         )
 
         materialize_data_started = _start_refresh_phase(
@@ -3595,6 +3600,16 @@ class SheetVitrinaV1LivePlanBlock:
         ), None
 
 
+def _discount_config(catalog, proof, day):
+    scope = discount_scope(proof, day)
+    if scope is None:
+        return None, None
+    config = sorted(catalog.config("working", day, selected_ids=scope.members), key=lambda item: item.nm_id)
+    if tuple(item.nm_id for item in config) != scope.members:
+        return None, None
+    return scope, config
+
+
 class _MetricEvaluator:
     def __init__(
         self,
@@ -3606,9 +3621,11 @@ class _MetricEvaluator:
         proxy_parameters_resolver: Callable[[str], ProxyParameters] | None = None,
         proxy_v4_parameters_resolver: Callable[[str], ProxyV4Parameters | None] | None = None,
         working_config_by_slot: dict[str, list[ConfigV2Item] | None] | None = None,
+        discount_by_slot=None,
     ) -> None:
         self.enabled_config = enabled_config
         self.working_config_by_slot = working_config_by_slot
+        self.discount_by_slot = discount_by_slot or {}
         self._working_evaluators = {}
         self.metrics_by_key = metrics_by_key
         self.formulas_by_id = formulas_by_id
@@ -3663,6 +3680,8 @@ class _MetricEvaluator:
 
     def config_for_metric(self, metric_key, temporal_slot):
         from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
+        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+            return self.discount_by_slot[temporal_slot][1]
         if self.working_config_by_slot is not None and metric_key in WORKING_FUNNEL_METRICS:
             return self.working_config_by_slot.get(temporal_slot)
         return self.enabled_config
@@ -3689,6 +3708,8 @@ class _MetricEvaluator:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
             return None
+        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+            return self._aggregate_avg(self.metrics_by_key[metric_key].calc_ref, selected, temporal_slot)
         if selected is not self.enabled_config:
             return self._working_evaluator(temporal_slot).resolve_total(metric_key, temporal_slot)
         cache_key = (temporal_slot, metric_key)
@@ -3927,6 +3948,9 @@ class _MetricEvaluator:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
             return None
+        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+            return self._aggregate_avg(self.metrics_by_key[metric_key].calc_ref,
+                                       (item for item in selected if item.group == group_name), temporal_slot)
         if selected is not self.enabled_config:
             return self._working_evaluator(temporal_slot).resolve_group(metric_key, group_name, temporal_slot)
         cache_key = (temporal_slot, group_name, metric_key)
@@ -4777,14 +4801,20 @@ def _build_metric_rows(
     sheet_value = (lambda value: "" if value is None else float(value)) if metric.format == "rating" else _to_sheet_value
     rows: list[list[Any]] = []
     if metric.scope == "TOTAL":
+        def total_value(slot):
+            value = evaluator.resolve_total(metric.metric_key, slot.slot_key)
+            # The source already rounded each discount. Keep the exact mean
+            # for a dated slot without changing the precision of legacy cells.
+            if (metric.metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY
+                    and slot.slot_key in evaluator.discount_by_slot):
+                return "" if value is None else float(value)
+            return sheet_value(value)
+
         rows.append(
             [
                 f"Итого: {metric.label_ru}",
                 f"TOTAL|{metric.metric_key}",
-                *[
-                    sheet_value(evaluator.resolve_total(metric.metric_key, slot.slot_key))
-                    for slot in temporal_slots
-                ],
+                *[total_value(slot) for slot in temporal_slots],
             ]
         )
         return rows

@@ -84,6 +84,54 @@ class LoginEvidence(unittest.TestCase):
     def save(self, key, state, second, generation="profile"):
         login.record(self.root, key, state, self.at(second), generation, "test")
 
+    def test_last_working_read_survives_stale_login_and_failed_collection(self):
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        from packages.application import wb_bot_status
+
+        now = datetime.fromisoformat(self.at(10))
+        entry = SimpleNamespace(runtime=SimpleNamespace(runtime_dir=self.root), now_factory=lambda: now)
+        directory = self.root / "sheet-vitrina-cycles"
+        directory.mkdir()
+
+        def receipt(index, slot, seller, buyer, trigger="scheduled"):
+            rows = {key: {"last_success": stamp, "result": "partial" if stamp else "failed"}
+                    for key, stamp in (("seller", seller), ("buyer", buyer))}
+            path = directory / f"{index:032x}.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(trigger_kind=trigger, slot_utc=self.at(slot), wb_bots=rows,
+                                           status="degraded", stages=[])))
+            tmp.replace(path)
+
+        with patch.object(login, "profile", return_value="profile"):
+            for key in login.LABELS:
+                self.save(key, "valid", 10)
+                self.assertFalse(login.cards(entry)["bots"][key]["last_success"])
+            receipt(1, 1, self.at(2), self.at(3))
+            receipt(2, 4, "", "")
+            receipt(3, 6, self.at(5), self.at(5))  # retained data predating the slot
+            receipt(4, 7, self.at(8), self.at(9), "manual")
+            future = (now + timedelta(hours=1)).isoformat()
+            receipt(5, 9, future, future)
+            now += timedelta(seconds=299)
+            for row in login.cards(entry)["bots"].values():
+                self.assertEqual((row["access"], row["valid_for_ms"]), ("valid", 1000))
+            now += timedelta(seconds=1)
+            for key, second in (("seller", 2), ("buyer", 3)):
+                row = login.cards(entry)["bots"][key]
+                self.assertEqual((row["access"], row["fresh"], row["needs_login"]), ("unknown", False, False))
+                self.assertEqual((row["last_success"], row["confirmed_at"]), (self.at(second), self.at(10)))
+                self.save(key, "unknown", 11)
+            self.assertFalse(login.alerts(self.root)["notifications"])
+            receipt(2, 4, self.at(5), "")
+            with patch.object(wb_bot_status, "_load_proof", side_effect=AssertionError("no SKU proofs")):
+                rows = login.cards(entry)["bots"]
+            self.assertEqual(rows["seller"]["last_success"], self.at(5))
+            self.assertEqual(rows["buyer"]["last_success"], self.at(3))
+            self.assertEqual(rows["buyer"]["confirmed_at"], self.at(10))
+            with patch.object(login, "last_session_times", side_effect=AssertionError("hot path")):
+                self.assertEqual(len(login.alerts(self.root)["decisions"]), 2)
+
     def test_permutations(self):
         from itertools import permutations
         for facts in permutations([(2, "login_required"), (3, "unknown"), (4, "valid"),
@@ -99,7 +147,17 @@ class LoginEvidence(unittest.TestCase):
             self.assertFalse(login.fold(resolved, "login_required", self.at(6), "same", "late").get("incident"))
 
     def test_explicit_decisions_survive_reordering_and_incomplete_reads(self):
+        from datetime import datetime
         from itertools import permutations
+        from types import SimpleNamespace
+
+        entry = SimpleNamespace(runtime=SimpleNamespace(runtime_dir=self.root),
+                                now_factory=lambda: datetime.fromisoformat(self.at(10)))
+
+        def card(key):
+            with patch.object(login, "profile", return_value="different"):
+                return login.cards(entry)["bots"][key]
+
         for bot in ("seller", "buyer"):
             for latest in ("valid", "login_required"):
                 other = "valid" if latest == "login_required" else "login_required"
@@ -113,14 +171,19 @@ class LoginEvidence(unittest.TestCase):
             self.save(bot, "valid", 6, "unrelated")
             self.save(bot, "unknown", 7, bot)
             self.assertEqual(login.alerts(self.root)["decisions"][bot]["status"], "required")
+            self.assertFalse(card(bot)["login_resolved"])
             self.save(bot, "valid", 8, bot)
             self.save(bot, "login_required", 6, bot)
             self.save(bot, "unknown", 9, bot)
             data = login.alerts(self.root)
             self.assertEqual(data["decisions"][bot]["status"], "confirmed")
+            row = card(bot)
+            self.assertTrue(row["login_resolved"])
+            self.assertFalse(row["needs_login"] or row["confirmed_at"] or row["fresh"])
             self.assertNotIn("profile", json.dumps(data))
             login._path(self.root, bot).unlink()
             self.assertNotIn(bot, login.alerts(self.root)["decisions"])
+            self.assertFalse(card(bot)["login_resolved"])
 
     def test_same_stage_and_distinct_bots(self):
         from packages.application import wb_bot_status as status

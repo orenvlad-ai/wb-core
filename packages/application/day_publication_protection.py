@@ -60,7 +60,7 @@ def raw_signature(plan, day, row_ids):
                           if day in presentation.get(rid, {})}])
 
 
-def _protected(conn, day, *, losses_only=False, sealed_only=False):
+def _protected(conn, day, *, losses_only=False, sealed_only=False, projected=()):
     """Closed rows and the last accepted rows lost by a partial observation."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
         return {}
@@ -72,49 +72,102 @@ def _protected(conn, day, *, losses_only=False, sealed_only=False):
                 result.update(body['accepted']['cells'])
         elif not sealed_only:
             result.update({rid: item['cell'] for rid, item in body['retained'].items()
-                           if rid not in body['accepted']['cells']})
+                           if rid not in body['accepted']['cells'] and rid not in projected})
     return result
+
+
+def _position_projection(presentation, previous, day, affected):
+    """Bind and remove the extra projection identically at build and CAS.
+    The underlying mean and every sealed field keep their raw signatures.
+    """
+    from packages.application.web_vitrina_weighted_position import ANCHOR, RETAINED_POSITION, frozen_positions
+    if affected:
+        frozen = frozen_positions(day, previous)
+        presentation.setdefault(ANCHOR, {}).setdefault(day, {})[RETAINED_POSITION] = frozen
+    elif day in presentation.get(ANCHOR, {}):
+        presentation[ANCHOR][day].pop(RETAINED_POSITION, None)
 
 
 def preserve_ready(conn, expected, plan, *, sealed_only=False):
     """Carry forward only protected fields of the exact previous dated Ready."""
+    from packages.application.day_publication_retention import FUNNEL, SEARCH, RETAINED, dependencies, ready_losses, unproven
+    from packages.application.web_vitrina_weighted_position import ANCHOR, RETAINED_POSITION
     day = expected.as_of_date
-    rows = _protected(conn, day, sealed_only=sealed_only)
-    if not rows or not expected.plan_json:
+    protected = _protected(conn, day, sealed_only=sealed_only)
+    rows = set(protected)
+    if not rows and not sealed_only:
         return plan
-    previous = json.loads(expected.plan_json)
-    source = next(s for s in previous['sheets'] if s['sheet_name'] == 'DATA_VITRINA')
-    index = source['header'].index(day)
-    values = {r[1]: r[index] for r in source['rows'] if r[1] in rows}
+    previous = json.loads(expected.plan_json) if expected.plan_json else {}
+    closed = ANCHOR in rows and (sealed_only or ANCHOR in _protected(conn, day, sealed_only=True))
+    anchor = (plan.metadata or {}).get('server_cell_presentation', {}).get(ANCHOR, {}).get(day, {})
+    fallback = set()
+    suppressed = set()
+    if sealed_only and day in plan.date_columns:
+        issues = ready_losses(plan, previous, day)
+        if issues or day in (plan.metadata or {}).get(RETAINED, {}):
+            # A partial source refresh inherits yesterday's metadata, including
+            # a failed attempt. Rebuild only this date from the actual receipts.
+            meta = dict(plan.metadata)
+            markers = dict(meta.pop(RETAINED, {}))
+            markers.pop(day, None)
+            if issues:
+                markers[day] = issues
+            if markers:
+                meta[RETAINED] = markers
+            plan = replace(plan, metadata=meta)
+        if issues:
+            fallback = {r[1] for s in plan.sheets if s.sheet_name == 'DATA_VITRINA'
+                        for r in s.rows if unproven(r[1], issues)}
+            suppressed = {rid for rid in fallback - rows if not any(
+                issues.get(k, {}).get('report') for k in dependencies(rid))}
+            rows.update(fallback)
+    if day in plan.date_columns:
+        from packages.application.day_publication_projection import MEAN, bind
+        if not sealed_only and any(rid.endswith('|' + MEAN) for rid in protected):
+            protected = _protected(conn, day, losses_only=True)
+        plan = bind(plan, previous, day, protected, sealed_only=sealed_only)
+    affected = (not {FUNNEL, SEARCH}.isdisjoint((plan.metadata or {}).get(RETAINED, {}).get(day, {}))
+                and any(r[1] == ANCHOR for sheet in plan.sheets if sheet.sheet_name == 'DATA_VITRINA'
+                        for r in sheet.rows))
+    if not rows and RETAINED_POSITION not in anchor and not affected:
+        return plan
+    values = {}
+    if previous:
+        source = next(s for s in previous['sheets'] if s['sheet_name'] == 'DATA_VITRINA')
+        index = source['header'].index(day)
+        values = {r[1]: r[index] for r in source['rows'] if r[1] in rows and r[1] not in suppressed}
     sheets = []
     for sheet in plan.sheets:
         if sheet.sheet_name == 'DATA_VITRINA':
             column = sheet.header.index(day)
             copied = []
             for row in sheet.rows:
-                if row[1] in values:
+                if row[1] in values or row[1] in fallback:
                     row = list(row)
-                    row[column] = values[row[1]]
+                    row[column] = values.get(row[1], '')
                 copied.append(row)
             sheet = replace(sheet, rows=copied)
         sheets.append(sheet)
     metadata = dict(plan.metadata)
-    prior = previous['metadata'].get('server_cell_presentation', {})
-    if prior or metadata.get('server_cell_presentation'):
+    prior = previous.get('metadata', {}).get('server_cell_presentation', {})
+    if prior or metadata.get('server_cell_presentation') or affected:
         presentation = deepcopy(metadata.get('server_cell_presentation', {}))
         for rid in rows:
-            if day in prior.get(rid, {}):
-                presentation.setdefault(rid, {})[day] = prior[rid][day]
+            if rid not in suppressed and day in prior.get(rid, {}):
+                presentation.setdefault(rid, {})[day] = dict(prior[rid][day])
             elif rid in presentation:
                 presentation[rid].pop(day, None)
+        if not closed:
+            _position_projection(presentation, previous, day, affected)
         metadata['server_cell_presentation'] = presentation
     return replace(plan, sheets=sheets, metadata=metadata)
 
 
 def preserve_history(runtime, unit, *, store=None, old=None, business_day=None, deadline=None):
     """Protect also computed rows which are not raw Ready operands."""
+    from packages.application.day_publication_projection import projected_warnings
     with readonly(runtime.db_path) as conn:
-        rows = _protected(conn, unit['date'])
+        rows = _protected(conn, unit['date'], projected=projected_warnings(unit))
     if not rows or not unit['accepted_ready_available']:
         return unit
     from packages.application.fulfillment_capital import KEYS
@@ -161,7 +214,14 @@ def check_ready(conn, day, encoded, previous=None):
     protections = sealed(conn, day)
     losses = set(_protected(conn, day, losses_only=True))
     if losses and previous is not None:
-        protections.append(dict(rows=losses, raw=raw_signature(json.loads(previous), day, losses)))
+        from packages.application.day_publication_retention import RETAINED, FUNNEL, SEARCH
+        from packages.application.web_vitrina_weighted_position import ANCHOR
+        before = json.loads(previous)
+        if ANCHOR in losses and encoded:
+            issues = json.loads(encoded)['metadata'].get(RETAINED, {}).get(day, {})
+            cells = before['metadata'].setdefault('server_cell_presentation', {})
+            _position_projection(cells, before, day, not {FUNNEL, SEARCH}.isdisjoint(issues))
+        protections.append(dict(rows=losses, raw=raw_signature(before, day, losses)))
     if not protections:
         return
     if encoded is None:

@@ -14,7 +14,7 @@ import stat
 import tempfile
 import time
 
-from packages.application.wb_bot_status import HUMAN, LABELS, _login_alert, _time
+from packages.application.wb_bot_status import HUMAN, LABELS, _login_alert, _time, last_session_times
 
 FRESH_SECONDS = 300
 RETRY_SECONDS = 30
@@ -208,6 +208,12 @@ def fresh(state, generation, now):
                 and 0 <= _time(now) - _time(state.get("checked_at")) < limit)
 
 
+def _login_resolved(state):
+    # fold() closes an incident only on a later confirmation. A profile can
+    # change after recovery: that invalidates the badge, not this decision.
+    return bool(not state.get("incident") and state.get("confirmed_profile") and _time(state.get("confirmed_at")))
+
+
 def alerts(root):
     rows = {key: read(root, key) for key in LABELS}
     unavailable = [key for key, state in rows.items() if state.get("unavailable")]
@@ -219,7 +225,7 @@ def alerts(root):
         prefix = "requested" if incident else "confirmed"
         if incident:
             result["notifications"].append(_login_alert(key, incident))
-        elif not state.get("confirmed_profile"):
+        elif not _login_resolved(state):
             continue
         at = _time(state.get(prefix + "_at"))
         if at:
@@ -235,12 +241,20 @@ def alerts(root):
 def cards(entry):
     root = entry.runtime.runtime_dir
     now = entry.now_factory()
+    sessions = last_session_times(entry.runtime, now)
     bots = {}
     for key in LABELS:
         state = read(root, key)
-        current = fresh(state, profile(entry, key), now)
+        generation = profile(entry, key)
+        current = fresh(state, generation, now)
+        confirmed = state.get("confirmed_at", "") if generation and state.get("confirmed_profile") == generation else ""
+        remaining = FRESH_SECONDS - (_time(now) - _time(state.get("checked_at")))
         bots[key] = dict(unavailable=bool(state.get("unavailable")), needs_login=bool(state.get("incident")),
+                         login_resolved=_login_resolved(state),
                          access=state.get("access") if current else "unknown",
+                         last_success=sessions.get(key, ""),
+                         confirmed_at=confirmed if _time(confirmed) <= _time(now) else "",
+                         valid_for_ms=int(remaining * 1000) if current and state["access"] == "valid" else 0,
                          checked_at=state.get("checked_at", ""), fresh=current)
     return {"bots": bots}
 

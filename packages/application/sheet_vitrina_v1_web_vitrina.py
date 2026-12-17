@@ -51,6 +51,7 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     AUTHENTICATED_SPP_METRIC_KEY,
     AVG_EFFECTIVE_DISCOUNT_METRIC_KEY,
     EFFECTIVE_DISCOUNT_METRIC_KEY,
+    discount_windows,
     extend_metrics_with_authenticated_buyer,
     visible_authenticated_buyer_metrics, HIDDEN_BUYER_ROWS,
 )
@@ -352,6 +353,18 @@ class SheetVitrinaV1WebVitrinaBlock:
                 current_state = replace(current_state, config_v2=config)
         from packages.application.fulfillment_capital import Basis, KEYS, OTHER, TOTAL_KEYS, apply_capital, seal
         requested = output_row_ids
+        if self.group_blocks and output_row_ids is not None and any(
+            rid.startswith("GROUP:") and rid.partition("|")[2] in (
+                FUNNEL_CTR_METRIC_KEY, FUNNEL_TOTAL_OPEN_CARD_METRIC_KEY, FUNNEL_TOTAL_VIEW_METRIC_KEY)
+            for rid in output_row_ids
+        ):
+            # Group rows are built from TOTAL templates and individual SKU
+            # observations. Keep both through period selection and normalization
+            # even when this page has no day policies or visible SKU rows.
+            output_row_ids = output_row_ids.union(
+                (f"TOTAL|{key}" for key in (FUNNEL_TOTAL_OPEN_CARD_METRIC_KEY, FUNNEL_TOTAL_VIEW_METRIC_KEY)),
+                (f"SKU:{item.nm_id}|{key}" for item in current_state.config_v2 if item.enabled
+                 for key in (FUNNEL_OPEN_CARD_METRIC_KEY, FUNNEL_VIEW_METRIC_KEY)))
         if output_row_ids is not None and any(k.split("|")[-1] in KEYS for k in output_row_ids):
             # A one-row window needs the same five dated operands as a full day.
             output_row_ids = output_row_ids.union(
@@ -700,10 +713,13 @@ class SheetVitrinaV1WebVitrinaBlock:
         rows = aggregate_counters(
             rows, dates=snapshot.date_columns, compact_operands=window_operands,
         )
+        discounts = discount_windows(rows, snapshot.date_columns,
+            (snapshot.metadata or {}).get("sku_catalog_scopes"), (snapshot.metadata or {}).get("day_sources_v1") or {})
         rows = _include_authenticated_discount_total_row(
             rows, date_columns=snapshot.date_columns,
             metric=metrics_by_key[AVG_EFFECTIVE_DISCOUNT_METRIC_KEY],
             window_operands=window_operands,
+            discount_by_day=discounts,
         )
         from packages.application.rating_star_history import TOTAL_ROW, apply_rating_total, dated_rating_results
         rating_results = {}
@@ -723,6 +739,7 @@ class SheetVitrinaV1WebVitrinaBlock:
                 group_keys.update(move["previous_group"] for row in reporting["items"]
                                   for move in row.get("group_history", []))
             rows = include_group_rows(rows, groups=self.reporting_groups, catalog_group_keys=group_keys,
+                window_operands=window_operands, discount_by_day=discounts,
                 catalog_scopes=dict(snapshot.metadata or {}).get("sku_catalog_scopes"),
                 config=[x for x in current_state.config_v2 if x.enabled], metrics=metrics_by_key,
                 formulas={x.formula_id: x for x in current_state.formulas_v2},
@@ -805,6 +822,10 @@ class SheetVitrinaV1WebVitrinaBlock:
             from packages.application.metric_completeness import apply_day_coverage
             rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),
                                       compact_operands=window_operands, buyout_by_date=buyout_weights)
+            from packages.application.web_vitrina_group_blocks import check_funnel_aggregates
+            rows = check_funnel_aggregates(rows, day_coverage, (snapshot.metadata or {}).get("sku_catalog_scopes") or {})
+        from packages.application.day_publication_projection import apply_retained
+        rows = apply_retained(rows, snapshot.metadata)
         from packages.application.vitrina_catalog import filter_visible_rows
         visible_rows = filter_visible_rows(self.runtime.db_path, rows)
         if not _verification_rows:
@@ -1163,10 +1184,14 @@ def _build_period_snapshot(
             or runtime.load_sheet_vitrina_ready_snapshot_any_bundle(as_of_date=binding.snapshot_as_of_date),
         )
     materialized_bindings = [binding for binding in period_date_bindings if not binding.missing]
+    from packages.application.day_publication_projection import KEY as retained_key
+    retained = {}
     day_coverage = {}
     for binding in materialized_bindings:
         if binding.requested_date == binding.column_date:
             source = snapshots_by_as_of_date[binding.storage_key]
+            if calculation := (source.metadata or {}).get(retained_key, {}).get(binding.column_date):
+                retained[binding.column_date] = calculation
             coverage = (source.metadata or {}).get("metric_completeness_by_date", {})
             if binding.column_date in coverage:
                 day_coverage[binding.column_date] = coverage[binding.column_date]
@@ -1274,6 +1299,7 @@ def _build_period_snapshot(
         ],
         metadata={
             "server_cell_presentation": combined_presentation,
+            **({retained_key: retained} if retained else {}),
             **({"metric_completeness_by_date": day_coverage} if day_coverage else {}),
             "group_source_statuses": group_source_statuses,
             "sku_catalog_scopes": catalog_scopes,
@@ -1331,7 +1357,9 @@ def _window_source_row_ids(
     all_proxy_scopes = any(scope == "TOTAL" or scope.startswith("GROUP:")
                            for scope, _ in selected_proxy)
     selected_sku_proxy_scopes = {scope for scope, _ in selected_proxy if scope.startswith("SKU:")}
-    need_discount_total = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}" in output_row_ids
+    need_discount_total = any(metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY for _, metric in parsed)
+    if need_discount_total:
+        included.add(f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}")
     need_position = any(metric == search_position.WEIGHTED for _, metric in parsed)
     if need_position:
         included.add("TOTAL|" + search_position.MEAN)
@@ -1389,6 +1417,8 @@ def _window_source_row_ids(
 def _window_normalized_row_ids(output_row_ids: frozenset[str]) -> frozenset[str]:
     """Only displayed rows and same-scope CTR operands become contract rows."""
     included = set(output_row_ids)
+    if any(r.endswith("|" + AVG_EFFECTIVE_DISCOUNT_METRIC_KEY) for r in output_row_ids):
+        included.add(f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}")
     if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
         included.add("TOTAL|avg_card_rating")
     if any(r.endswith("|" + search_position.WEIGHTED) for r in output_row_ids):
@@ -1418,7 +1448,7 @@ def _window_discovered_source_row_ids(
     parsed = [row_id.split("|", 1) for row_id in output_row_ids if "|" in row_id]
     need_proxy_total = any(scope == "TOTAL" and "proxy_" in metric for scope, metric in parsed)
     need_v4_marker = f"TOTAL|{PROXY_V4_TOTAL_MARGIN_PER_UNIT_RUB_METRIC_KEY}" in output_row_ids
-    need_discount = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}" in output_row_ids
+    need_discount = any(metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY for _, metric in parsed)
     need_planning = any(
         metric.startswith(("inventory_", "total_inventory_"))
         or metric in {"stock_total", "total_stock_total"}
@@ -2165,6 +2195,7 @@ def _include_authenticated_discount_total_row(
     date_columns: list[str],
     metric: MetricV2Item,
     window_operands: Mapping[str, Mapping[str, Any]] | None = None,
+    discount_by_day=None,
 ) -> list[WebVitrinaContractRow]:
     """Expose the existing SKU facts as a mean even in pre-catalog ready snapshots."""
     result = list(rows)
@@ -2180,7 +2211,18 @@ def _include_authenticated_discount_total_row(
         and row_id not in represented
     ]
     values_by_date: dict[str, Any] = {}
+    row_id = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}"
+    existing = next((row for row in result if row.row_id == row_id), None)
+    presentation = dict(existing.presentation_by_date) if existing is not None else {}
+    discounts = None
     for column_date in date_columns:
+        if column_date in (discount_by_day or {}):
+            from packages.application.web_vitrina_group_blocks import discount_operands, dated_discount_average
+            if discounts is None:
+                discounts = discount_operands(source_rows, window_operands)
+            values_by_date[column_date], presentation[column_date] = dated_discount_average(
+                discounts, discount_by_day[column_date], column_date, presentation.get(column_date, {}))
+            continue
         numeric = [
             value for row in source_rows
             if (value := _numeric_value(row.values_by_date.get(column_date))) is not None
@@ -2190,8 +2232,6 @@ def _include_authenticated_discount_total_row(
             if (value := _numeric_value(operand["values_by_date"].get(column_date))) is not None
         )
         values_by_date[column_date] = sum(numeric) / len(numeric) if numeric else ""
-    row_id = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}"
-    existing = next((row for row in result if row.row_id == row_id), None)
     total = WebVitrinaContractRow(
         row_id=row_id,
         row_order=existing.row_order if existing is not None else len(result) + 1,
@@ -2211,7 +2251,7 @@ def _include_authenticated_discount_total_row(
         nm_id=None,
         format=metric.format,
         values_by_date=values_by_date,
-        presentation_by_date=dict(existing.presentation_by_date) if existing is not None else {},
+        presentation_by_date=presentation,
     )
     if existing is not None:
         result[result.index(existing)] = total

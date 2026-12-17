@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import json
 import os
 
+from packages import procedure_journal as journal
 from packages.adapters.wb_campaign_details import count_statuses
 
 _current = ContextVar("search_observation", default=None)
@@ -63,6 +64,11 @@ class Observation:
     campaigns: dict | None = None
     invalid: bool = False
 
+    def reject(self, source):
+        if not self.invalid:
+            self.invalid = True
+            journal.event("search_campaign_alerts", source, "invalid", day=self.day)
+
 
 @contextmanager
 def observe(day, clock):
@@ -70,6 +76,9 @@ def observe(day, clock):
     marker = _current.set(value if value.shop else None)
     try:
         yield value
+        if not value.invalid:
+            state = "no_shop" if not value.shop else "captured" if value.campaigns else "no_campaign_response"
+            journal.event("search_campaign_alerts", "capture", state, day=day, count=len(value.orders))
     finally:
         _current.reset(marker)
 
@@ -80,7 +89,7 @@ def campaign_start():
         try:
             return value.clock()
         except Exception:
-            value.invalid = True
+            value.reject("clock")
 
 
 def check_page(page, requested):
@@ -90,9 +99,9 @@ def check_page(page, requested):
     try:
         if (not isinstance(page["adverts"], list) or page.get("next")
                 or any(ad["id"] not in requested for ad in page["adverts"])):
-            value.invalid = True
+            value.reject("campaign_page")
     except Exception:
-        value.invalid = True
+        value.reject("campaign_page")
 
 
 def campaigns(token, day, version, count, adverts, started):
@@ -106,7 +115,7 @@ def campaigns(token, day, version, count, adverts, started):
                                members=search_members(count, adverts))
     except Exception:
         # In particular, do not tighten the existing v2 bid acceptance policy.
-        value.invalid = True
+        value.reject("campaigns")
 
 
 def order_batch(token, start, end, ids, payload):
@@ -117,14 +126,25 @@ def order_batch(token, start, end, ids, payload):
         if (end != start or not _same_shop(token, value.shop) or value.requested.intersection(ids)
                 or not isinstance(payload, list) or not payload):
             raise ValueError("unconfirmed order batch")
-        value.requested.update(ids)
+        seen, orders = set(), {}
         for item in payload:
             nm = item["product"]["nmId"]
-            point, = item["history"]
+            history = item["history"]
+            if type(nm) is not int or nm not in ids or nm in seen or not isinstance(history, list):
+                raise ValueError("ambiguous order product")
+            seen.add(nm)
+            # An explicit empty history in a mixed batch is a missing row, not
+            # a zero. Keep the identity check even for a product without points.
+            if not history:
+                continue
+            point, = history
             amount = point["orderCount"]
-            if (type(nm) is not int or nm not in ids or nm in value.orders or point["date"] != start
-                    or type(amount) is not int or amount < 0):
+            if point["date"] != start or type(amount) is not int or amount < 0:
                 raise ValueError("ambiguous order row")
-            value.orders[nm] = amount
+            orders[nm] = amount
+        if not orders:
+            raise ValueError("order batch without dated rows")
+        value.requested.update(ids)
+        value.orders.update(orders)
     except Exception:
-        value.invalid = True
+        value.reject("orders")

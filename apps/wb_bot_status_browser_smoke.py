@@ -139,10 +139,11 @@ def screens(browser, server, destination=None):
     from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
     from packages.application.registry_upload_http_entrypoint import SellerPortalRecoveryController
     from packages.application import wb_login as login
+    from packages.application.business_data_heavy_admission import heavy_admitted
     from datetime import datetime, timedelta, timezone
     import threading
     from unittest.mock import patch
-    fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=False, now=datetime.now(timezone.utc))
+    fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=False, now=datetime(2026, 12, 17, 7, 53, 11, tzinfo=timezone.utc))
     from apps.metric_directory_browser_smoke import current_user
     with fixture as base, patch.object(http, "_web_auth_config", return_value={"configured": True, "enabled": True}), \
          patch.object(http, "_authenticated_web_user", side_effect=current_user):
@@ -189,6 +190,28 @@ def screens(browser, server, destination=None):
         with patch.object(seller, "probe_storage_state", side_effect=read_seller), \
              patch.object(chrome, "run_inherited_reader", side_effect=reader), \
              patch.object(chrome, "_generation_without_probe", return_value={"auth_run_reference":"a","profile_reference":"b"}):
+            # Stale confirmations, a real busy lease and two different working
+            # reads. No fresh price or completed publication is required.
+            folder = root / "sheet-vitrina-cycles"
+            folder.mkdir(exist_ok=True)
+            reads = {"seller":"2026-12-17T07:26:20Z", "buyer":"2026-12-17T07:23:57Z"}
+            receipt = dict(trigger_kind="scheduled", slot_utc="2026-12-17T07:00:00Z",
+                           status="degraded", stages=[], business_date="2026-12-17",
+                           wb_bots={key:dict(result="partial", last_success=stamp) for key,stamp in reads.items()})
+            (folder / ("c"*32 + ".json")).write_text(json.dumps(receipt))
+            with heavy_admitted(root, operation="cycle"):
+                for key in reads:
+                    record(key, "valid", delta=-800)
+                with page.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("?scope=login")):
+                    page.goto(path, wait_until="domcontentloaded")
+                expect(panel.locator(".wb-check:visible")).to_have_text(["Ожидаем проверки"] * 2)
+                expect(panel.locator(".wb-session:visible")).to_have_text([
+                    "Последний успешный сеанс · 17.12.2026, 11:26",
+                    "Последний успешный сеанс · 17.12.2026, 11:23"])
+                assert not panel.locator(".wb-valid:visible,button:visible").count()
+                assert not calls and not login.alerts(root)["notifications"]
+                save("10-busy")
+                print("Busy cycle, 2 expired confirmations, 2 last read times, no probes, no login requests")
             record("seller", "unknown", delta=-100)
             record("buyer", "valid", delta=-400)
             page.goto(path, wait_until="domcontentloaded")
@@ -222,6 +245,7 @@ def screens(browser, server, destination=None):
             record("buyer","two_factor_required")
             page.reload(wait_until="domcontentloaded")
             expect(panel.locator(".wb-login:visible")).to_have_count(2)
+            expect(panel.locator(".wb-login:visible")).to_have_text(["Требуется вход"] * 2)
             assert not panel.locator(".wb-valid:visible").count()
             save("02-login")
             # Go through the complete shell and embedded settings page.
@@ -233,9 +257,11 @@ def screens(browser, server, destination=None):
                 starts.append(route.request.url)
                 route.fulfill(json=viewer)
             page.route("**" + http.DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH, open_fixture)
-            page.route("**" + http.DEFAULT_WB_BUYER_RECOVERY_START_PATH, lambda r: r.abort())
+            page.route("**" + http.DEFAULT_WB_BUYER_RECOVERY_START_PATH, open_fixture)
             page.route("**" + http.DEFAULT_SELLER_PORTAL_RECOVERY_STATUS_PATH + "*", lambda r: r.fulfill(json=viewer))
+            page.route("**" + http.DEFAULT_WB_BUYER_RECOVERY_STATUS_PATH + "*", lambda r: r.fulfill(json=viewer))
             page.route("**" + http.DEFAULT_SELLER_PORTAL_VIEWER_PREFIX + "*", lambda r: r.fulfill(body="WB fixture"))
+            page.route("**" + http.DEFAULT_WB_BUYER_VIEWER_PREFIX + "*", lambda r: r.fulfill(body="WB fixture"))
             alert_id = next(item["id"] for item in login.alerts(root)["notifications"] if item["bot"] == "seller")
             page.locator("[data-notification-bell]").click()
             page.locator('[data-notification-id="' + alert_id + '"] button').click()
@@ -262,7 +288,50 @@ def screens(browser, server, destination=None):
             expect(panel.locator("#buyerAction")).to_be_visible()
             expect(panel.locator("#sellerSourceBadge")).to_be_hidden()
             expect(panel.locator("#sellerAction")).to_be_hidden()
+            expect(panel.locator("#sellerSession")).to_contain_text("11:26")
             save("05-unknown")
+            viewer.update(run_id="buyer-test", running=True, status="awaiting_human")
+            panel.locator("#buyerAction").click()
+            expect(frame.locator("#buyerViewerFrame")).to_be_visible()
+            assert len(starts) == 2 and starts[-1].endswith(http.DEFAULT_WB_BUYER_RECOVERY_START_PATH)
+            expect(panel.locator("#buyerSourceBadge")).to_be_hidden()
+            expect(page.locator(".notification-item")).to_have_count(1)
+            fixture.now += timedelta(seconds=2)
+            record("buyer", "valid")
+            viewer.update(status="completed", running=False)
+            expect(frame.locator("#buyerViewerDialog")).to_be_hidden()
+            expect(panel.locator("#buyerSourceBadge")).to_be_visible()
+            expect(page.locator(".notification-item")).to_have_count(0)
+            expect(page.locator("[data-notification-dot]")).to_have_js_property("hidden", True)
+            expect(panel.locator("#sellerSourceCheck")).to_be_visible()
+            save("11-buyer-recovered")
+            print("Buyer card -> manual step -> automatic close -> no alerts, seller still inconclusive")
+            # The confirmed recovery closes the request even if the profile
+            # changes before the next render. It cannot prove the new profile.
+            def refresh():
+                with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("?scope=login")):
+                    panel.evaluate("() => window.dispatchEvent(new Event('focus'))")
+                page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+
+            with heavy_admitted(root, operation="cycle"):
+                fixture.now += timedelta(seconds=2)
+                for key in reads:
+                    record(key, "login_required")
+                refresh()
+                expect(panel.locator(".wb-login:visible")).to_have_count(2)
+                expect(page.locator(".notification-item")).to_have_count(2)
+                fixture.now += timedelta(seconds=2)
+                for key in reads:
+                    record(key, "valid")
+                with patch.object(login, "profile", side_effect=lambda _, key: "" if key == "seller" else "new"):
+                    refresh()
+                    expect(page.locator(".notification-item")).to_have_count(0)
+                    expect(panel.locator(".wb-check:visible")).to_have_count(2)
+                    expect(panel.locator(".wb-session:visible")).to_have_count(2)
+                    assert not panel.locator(".wb-valid:visible,button:visible").count()
+                    assert sorted(calls) == ["buyer", "seller"]
+                    save("16-profile-changed")
+                print("Both incidents resolved before profile loss/change, no false badge or extra probes")
             assert not errors, errors
             page.close()
             print("Stopped run -> background access -> automatic screen update -> F5 -> return -> new process", calls)
@@ -342,6 +411,18 @@ def polling(browser, base, destination):
         page.evaluate("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))")
         expect(count).to_have_text("Требуют действия · 1")
         expect(page.locator(".notification-item")).to_contain_text("Покупатель")
+        # Registration just after a poll, followed by one failed status GET.
+        # Waiting a second full interval would cost 60 s plus latency.
+        wb_login.record(root, "seller", "login_required", at(6), "s", "source")
+        error = True
+        before = len(calls)
+        page.clock.fast_forward(30001)
+        expect(page.locator("[data-notification-feedback]")).to_contain_text("Не удалось обновить уведомления WB")
+        expect(count).to_have_text("Требуют действия · 1")
+        error = False
+        page.clock.fast_forward(5000)
+        expect(count).to_have_text("Требуют действия · 2", timeout=2000)
+        assert calls[before:] == [base + path] * 2
         page.close()
         print("Bell: 30000ms virtual worst phase, one status GET, read/code/error/reconnect/hidden/tab return OK")
 
@@ -372,23 +453,44 @@ def mixed_bell(browser, base, destination=None):
         bad_preference = None
         override = None
         slow = True
+        hold_bots = False
         fbo, ads = [], []
+        ads_scope, ads_failed, ads_enabled, ads_allowed = "owner-shop", False, True, True
+        ads_at = "2026-12-17T11:15:00+04:00"
+        ads_status = 200
+        hold_prefs = False
         def respond(route):
+            nonlocal hold_prefs
             url = route.request.url
             if url.startswith(base + "/view"):
                 return route.fulfill(body=html, content_type="text/html; charset=utf-8")
             requests.append(url)
             if url == base + path:
+                if hold_bots:
+                    blocked["wb"] = route
+                    return
                 return route.fulfill(json=override if override is not None else wb_login.alerts(root))
             if url == base + "/prefs?scope=bots":
                 if bad_preference is not None:
                     return route.fulfill(status=bad_preference, json={"channels":{}, "values":{}})
                 return route.fulfill(json={"channels":{"bots":permitted},"values":{"bots":enabled}})
             if url == base + "/prefs":
+                if hold_prefs:
+                    hold_prefs = False
+                    blocked["prefs"] = route
+                    route.request.frame.evaluate("document.body.dataset.held = 'yes'")
+                    return
                 if slow and "ads" in route.request.frame.url:
                     blocked["ads"] = route
                     return
-                return route.fulfill(json={"channels":{"ads":True}, "values":{"fbo":True}, "ads":ads})
+                prefs = dict(channels={"ads": ads_allowed}, values={"fbo": True, "ads": ads_enabled})
+                if ads_allowed and ads_enabled:
+                    prefs["ads_scope"] = ads_scope
+                    if ads_failed:
+                        prefs["ads_unavailable"] = True
+                    else:
+                        prefs.update(ads=ads, ads_checked_at=ads_at)
+                return route.fulfill(status=ads_status, json=prefs if ads_status == 200 else {})
             if url == base + "/fbo":
                 if slow:
                     blocked["fbo"] = route
@@ -492,6 +594,31 @@ def mixed_bell(browser, base, destination=None):
         check(page, 0, False)
         if destination:
             bell.screenshot(path=destination / "09-closed-zero.png")
+        # A pending GET must not swallow recovery from the settings iframe.
+        record("buyer", "login_required", 5)
+        pulse(page)
+        check(page, 1, True)
+        old = wb_login.alerts(root)
+        page.evaluate("""() => {
+          const frame = document.createElement('iframe');
+          frame.setAttribute('data-settings-embed-frame','');
+          document.body.appendChild(frame);
+        }""")
+        hold_bots = True
+        before = requests.count(base + path)
+        page.clock.fast_forward(30001)
+        page.wait_for_function("document.querySelector('iframe').contentWindow != null")
+        record("buyer", "valid", 6)
+        page.evaluate("""() => window.dispatchEvent(new MessageEvent('message', {
+          origin:location.origin, source:document.querySelector('[data-settings-embed-frame]').contentWindow,
+          data:{type:'wbc_login_finished'}
+        }))""")
+        assert requests.count(base + path) == before + 1
+        hold_bots = False
+        blocked.pop("wb").fulfill(json=old)
+        check(page, 0, False)
+        assert requests.count(base + path) == before + 2
+        print("Recovery during delayed WB GET: immediately re-read once, no concurrent requests")
         record("seller", "login_required", 6)
         pulse(page)
         check(page, 1, True)
@@ -499,8 +626,191 @@ def mixed_bell(browser, base, destination=None):
         pulse(page)
         check(page, 1, True)
         override = None
+        # A failure to read both campaign snapshots is HTTP 200 without ads.
+        # The seller still needs login. Keep the action count and SKU count.
+        def focus():
+            with page.expect_response(base + "/prefs") as response:
+                page.evaluate("window.dispatchEvent(new Event('focus'))")
+            response.value.body()
+
+        count = page.locator("[data-notification-count]")
+        ad = page.locator("[data-notification-id=ads]")
+        date = "Проверено 17.12.2026 в 11:15 · Тбилиси"
+        item = dict(id="ads", type="ads", reason_revision="1", title="У 3 SKU нет активной кампании в поиске",
+                    detail=date, rows=[dict(nm_id=123, name="private-row")])
+        ads.append(item)
+        focus()
+        check(page, 2, True)
+        ads_failed = True
+        focus()
+        expect(page.locator("[data-notifications]")).to_contain_text("Не удалось")
+        expect(count).to_have_text("Требуют действия · 2")
+        expect(ad).to_contain_text("У 3 SKU")
+        expect(ad).to_contain_text(date)
+        bell.click()
+        expect(ad).to_contain_text("Не удалось")
+        if destination:
+            page.locator("[data-notification-panel]").screenshot(path=destination / "17-ads-outage.png")
+        page.keyboard.press("Escape")
+        reload()
+        expect(ad).to_contain_text(date)
+        check(page, 2, True)
+        assert not page.evaluate("JSON.stringify([localStorage,sessionStorage]).includes('private-row')")
+        for outcome in ("empty", "disabled", "forbidden", "shop", "principal"):
+            ads_failed = False
+            focus()
+            expect(ad).to_have_count(1)
+            expect(ad).not_to_contain_text("Не удалось")
+            ads_failed = outcome != "empty"
+            if outcome == "empty":
+                ads.clear()
+            ads_enabled, ads_allowed = outcome != "disabled", outcome != "forbidden"
+            ads_scope = "other-shop" if outcome == "shop" else "owner-shop"
+            ads_status = 412 if outcome == "principal" else 200
+            focus()
+            check(page, 1, True)
+            expect(count).to_have_text("Требуют действия · 1")
+            expect(ad).to_have_count(0)
+            ads_enabled = ads_allowed = ads_failed = True
+            ads_scope, ads_status = "owner-shop", 200
+            ads[:] = [item]
+            focus()
+            expect(page.locator("[data-notification-feedback]")).to_contain_text("Не удалось")
+            check(page, 1, True)
+        print("Ads outage, retained date, 2 actions, 3 SKU, F5, accepted empty, disabled, rights, shop, principal: OK")
+        ads_failed = False
+        # A newer GET can serve an older backup, even as the first read after F5.
+        notices = page.locator("[data-notifications]")
+        recent = dict(item, detail="Проверено 17.12.2026 в 14:30 · Тбилиси")
+        older = dict(item, detail="Проверено 17.12.2026 в 11:30 · Тбилиси")
+        for active in (False, True):
+            ads_scope = "active-shop" if active else "empty-shop"
+            ads_at = "2026-12-17T14:30:00.123456+04:00"
+            ads[:] = [recent] if active else []
+            focus()
+            expect(notices).not_to_contain_text("Не удалось")
+            check(page, 1 + int(active), True)
+            ads_at = "2026-12-17T11:30:00+04:00"
+            ads[:] = [] if active else [older]
+            for step in (focus, reload):
+                step()
+                expect(notices).to_contain_text("Не удалось")
+                check(page, 1 + int(active), True)
+                expect(count).to_have_text("Требуют действия · " + str(1 + int(active)))
+                expect(ad).to_have_count(int(active))
+                if active:
+                    expect(ad).to_contain_text("14:30")
+                    expect(ad.locator("button")).to_be_disabled()
+            ads_failed = True
+            focus()
+            check(page, 1 + int(active), True)
+            ads_failed = False
+            ads_at = "2026-12-17T10:30:00.123455Z"  # one microsecond older
+            focus()
+            check(page, 1 + int(active), True)
+            ads_at = "2026-12-17T11:30:00Z"  # 15:30 in Tbilisi
+            ads[:] = [] if active else [dict(item, detail="Проверено в 15:30")]
+            focus()
+            expect(notices).not_to_contain_text("Не удалось")
+            check(page, 2 - int(active), True)
+        print("Ads backup: accepted empty and active retained through F5, older result, outage and recovery: OK")
+        ads_scope, ads_at = "owner-shop", "2026-12-17T11:15:00+04:00"
+        ads[:] = [item]
+        page.evaluate("""document.body.insertAdjacentHTML('beforeend',
+            '<button data-unified-tab-button="sku-management"></button>' +
+            '<button data-sku-management-subtab="ads"></button><div data-sku-management-subpanel="ads"></div>')""")
+        products = page.locator("#notification-products")
+        open_list = ad.locator("button")
+
+        # The click itself re-reads preferences. Neither an older backup nor
+        # a change of shop may open rows for the previously displayed action.
+        with page.expect_response(base + "/prefs"):
+            bell.click()
+        expect(open_list).to_be_enabled()
+        ads_at = "2026-12-17T10:00:00+04:00"
+        ads[:] = [dict(item, detail="Проверено в 10:00")]
+        open_list.click()
+        expect(open_list).to_be_disabled()
+        expect(ad).to_contain_text(date)
+        expect(products).to_have_count(0)
+        ads_at = "2026-12-17T11:15:00+04:00"
+        ads[:] = [item]
+        focus()
+        expect(open_list).to_be_enabled()
+        ads_scope, ads_at = "other-shop", "2026-12-17T10:00:00+04:00"
+        ads[:] = [dict(item, detail="Проверено в 10:00")]
+        open_list.click()
+        expect(ad).to_contain_text("10:00")
+        expect(products).to_have_count(0)
+        open_list.click()
+        expect(products).to_contain_text("10:00")
+        ads_scope, ads_at = "owner-shop", "2026-12-17T11:15:00+04:00"
+        ads[:] = [item]
+        focus()
+        expect(products).to_have_count(0)
+        print("Product access rechecked on click, scope change discards prior list and timestamp: OK")
+
+        def delay(action):
+            nonlocal hold_prefs
+            hold_prefs = True
+            page.evaluate("delete document.body.dataset.held")
+            action()
+            expect(page.locator("body")).to_have_attribute("data-held", "yes")
+
+        def release(status, payload=None):
+            with page.expect_response(base + "/prefs") as old:
+                blocked.pop("prefs").fulfill(status=status, json=payload or {
+                    "channels": {"ads": True}, "values": {}, "ads_scope": "owner-shop",
+                    "ads": [dict(item, title="Старый список")], "ads_checked_at": "2026-12-17T10:00:00+04:00"})
+            old.value.body()
+            page.clock.run_for(20)
+
+        def refresh():
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+
+        for old_action, status in ((open_list.click, 200), (refresh, 503)):
+            with page.expect_response(base + "/prefs"):
+                bell.click()
+            expect(open_list).to_be_enabled()
+            delay(old_action)
+            open_list.click()
+            expect(products).to_contain_text("У 3 SKU")
+            release(status)
+            expect(products).to_contain_text("У 3 SKU")
+            products.locator("button").click()
+            expect(products).to_have_count(0)
+        # A failed newer product request must not hide a pending access denial.
+        with page.expect_response(base + "/prefs"):
+            bell.click()
+        for status, payload in ((200, {"channels": {}, "values": {}}),
+                                (200, {"channels": {"ads": True}, "values": {"ads": False}}),
+                                (412, {"error": "user_config_principal_changed"})):
+            delay(refresh)
+            ads_status = 503
+            open_list.click()
+            expect(ad).to_contain_text("Не удалось")
+            if status == 200:
+                with page.expect_response(base + "/fbo"):
+                    release(status, payload)
+            else:
+                release(status, payload)
+            expect(ad).to_have_count(0)
+            assert not page.evaluate("sessionStorage.getItem('wbc:ads:last:v1')")
+            ads_status = 200
+            focus()
+            expect(open_list).to_be_enabled()
+        open_list.click()
+        expect(products).to_contain_text("У 3 SKU")
+        bad_preference = 412
+        with page.expect_response(lambda r: r.url == base + "/prefs?scope=bots" and r.status == 412):
+            delay(refresh)
+        expect(products).to_have_count(0)
+        expect(ad).to_have_count(0)
+        release(200)
+        expect(ad).to_have_count(0)
+        bad_preference = None
+        print("Delayed HTTP 200/412 denials with 503, FBO, overlapping product clicks, principal change: OK")
         fbo.append(dict(id="supply", type="shortage", reason_revision="1"))
-        ads.append(dict(id="ads", type="ads", reason_revision="1", title="Кампания", detail="Проверить"))
         reload()
         check(page, 3, True)
         bell.click()

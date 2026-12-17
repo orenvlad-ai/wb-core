@@ -253,7 +253,44 @@ def _date_matches(day, part, at):
         raise DayChanged('day_control_slot_not_reached')
 
 
+def _excused_orders(inputs, catalog, source, expected, retained):
+    """Keep physical request/response and retry scope intact. Excuse only the
+    exact two blank rows with proof from this main observation and roster.
+    """
+    from packages.application.day_sources import FUNNEL
+    scope = catalog.get('day_scope')
+    proofs = (inputs.evidence or {}).get('order_omissions')
+    if (inputs.part != 'main' or not scope or not isinstance(proofs, dict)
+            or set(source.requested) != set(expected) or len(source.requested) != len(expected)
+            or not set(source.received) <= set(expected) or len(source.received) != len(set(source.received))
+            or 'report:' + inputs.day not in source.received or not source.version or not source.observed_at
+            or set(expected) != {'report:' + inputs.day, *(f'sku:{n}' for n in catalog['facts'])}
+            or source.snapshot_date != inputs.day or source.complete is not True or source.fresh is not True):
+        return {}, set()
+    result, conflicts = {}, set()
+    for nm in scope['candidate_nm_ids']:
+        item = proofs.get(str(nm))
+        if not item or nm in scope['ordered_nm_ids'] or nm in scope['auto_required_nm_ids']:
+            continue
+        reason = 'outside_assortment' if scope['assortment_state'][str(nm)] == 'excluded' else 'inactive'
+        if item != dict(day=inputs.day, source=FUNNEL, version=source.version,
+                        scope_version=scope['scope_version'], reason=reason):
+            continue
+        pair = (f'SKU:{nm}|orderCount', f'SKU:{nm}|orderSum')
+        if all(inputs.required.get(rid) == (FUNNEL,) and inputs.allowed_blanks.get(rid)
+               and rid in inputs.cells and inputs.cells[rid].fields and inputs.cells[rid].fields[0] in (None, '')
+               for rid in pair):
+            # A previous observation can precede the first Ready write. Its
+            # accepted numbers still preclude qualifying a later blank pair.
+            if any(rid in retained and retained[rid]['cell']['fields'][0] not in (None, '') for rid in pair):
+                conflicts.add(f'sku:{nm}')
+            else:
+                result[str(nm)] = item
+    return result, conflicts
+
+
 def _assessment(inputs, retained=None):
+    from packages.application.day_sources import FUNNEL
     from packages.application.web_vitrina_compact_table import CELL_FIELDS
     from packages.application.web_vitrina_history_compiler import digest as content_digest
     from packages.application.web_vitrina_view_model import _group_id
@@ -268,6 +305,7 @@ def _assessment(inputs, retained=None):
         reason = reason or 'day_requirements_unproven'
     scope_proven = not reason
     gaps = {}
+    omissions = {}
     for key, expected in inputs.coverage.items():
         source = inputs.sources.get(key)
         if not expected or not all(expected) or len(set(expected)) != len(expected):
@@ -277,12 +315,25 @@ def _assessment(inputs, retained=None):
             gaps[key] = dict(reason='source_missing', attempts=0, state='missing', missing=sorted(expected))
             continue
         missing = set(expected) - (set(source.requested) & set(source.received))
+        source_reason = source.reason
+        if key == FUNNEL:
+            if scope_proven and (inputs.evidence or {}).get('order_omissions'):
+                omissions, conflicts = _excused_orders(inputs, catalog, source, expected, retained or {})
+                missing.difference_update('sku:' + n for n in omissions)
+                if conflicts:
+                    missing.update(conflicts)
+                    source_reason = 'accepted_value_missing'
+                    reason = reason or source_reason
+            fields = (inputs.evidence or {}).get('missing_funnel_fields')
+            if fields and source.complete:
+                missing.update('sku:' + n for n in fields)
+                source_reason = 'fact_missing'
         if (not source.version or source.snapshot_date != day or not source.observed_at
                 or source.complete is not True or source.fresh is not True or missing
                 or len(source.received) != len(set(source.received))):
             state = ('unrecoverable' if not source.recoverable else
                      'exhausted' if source.exhausted else 'missing')
-            gaps[key] = dict(reason=source.reason or 'source_coverage_unproven',
+            gaps[key] = dict(reason=source_reason or 'source_coverage_unproven',
                 attempts=source.attempts, state=state, missing=sorted(missing))
         else:
             _timestamp(source.observed_at)
@@ -316,7 +367,10 @@ def _assessment(inputs, retained=None):
         sources={k: asdict(v) for k, v in inputs.sources.items() if k in inputs.coverage},
         allowed_blanks=inputs.allowed_blanks, cells=accepted, gaps=gaps, reason=reason)
     if inputs.evidence:
-        data['evidence'] = inputs.evidence
+        data['evidence'] = dict(inputs.evidence)
+        data['evidence'].pop('order_omissions', None)
+        if omissions:
+            data['evidence']['order_omissions'] = omissions
     revision = content_digest(data)
     return json.loads(canonical(dict(data, revision=revision, catalog_version=scopes.version)))
 

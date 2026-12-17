@@ -45,9 +45,9 @@ def index_daily_order_price(payload: Any, column_date: str) -> dict[int, dict[st
         nm_id = getattr(item, "nm_id", None)
         if not isinstance(nm_id, int):
             continue
-        row = result.setdefault(nm_id, {})
         key = getattr(item, "metric", None)
         if key in ("orderSum", "orderCount"):
+            row = result.setdefault(nm_id, {})
             value = getattr(item, "value", None)
             # Conflicting duplicate observations are not a compatible operand pair.
             row[key] = value if key not in row or row[key] == value else None
