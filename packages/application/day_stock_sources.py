@@ -112,6 +112,10 @@ def fbs_snapshot(day, requested, generation, runs, *, absences=None):
                            for k,v in facilities.items()},
             "sizes_by_nm_id": {str(n): sorted(x["chrt_id"] for x in mapping if x["nm_id"] == n)
                                for n in requested}, "mapping_digest": scope["mapping_digest"]}
+    if selected != set(scope["requested_nm_ids"]):
+        # The registry digest covers every size, including SKUs outside this
+        # dated request. Pin its verified subset before joining the results.
+        plan["selected_mapping_digest"] = digest(canonical([r for r in mapping if r["nm_id"] in selected]))
     return {"request": plan, "generation_id": generation["generation_id"], "generation_digest": generation["generation_digest"],
             "mapping_digest": scope["mapping_digest"], "requested_chrt_count": scope["requested_chrt_count"],
             "warehouse_scope": generation["warehouse_scope"], "facilities": facilities, "skus": {str(nm): _sum([f["skus"][str(nm)] for f in facilities.values()])
@@ -237,7 +241,8 @@ def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, *, catalog=Non
         right[name] = fbs.get(name) if fbs else None
     for n in requested:
         nm = str(n)
-        record(left, INVENTORY_WB_TOTAL_KEY, n, physical.get(nm), left["source_observed_at"], wb_seen.get(n, []), {})
+        record(left, INVENTORY_WB_TOTAL_KEY, n, physical.get(nm), left["source_observed_at"], wb_seen.get(n, []), {},
+               latest=left["fresh"] and nm in physical)
         all_pairs = {}
         for name, facility in warehouses.items():
             pairs = facility["pairs"][nm]

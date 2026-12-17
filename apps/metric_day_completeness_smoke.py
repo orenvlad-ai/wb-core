@@ -516,6 +516,40 @@ class DayChecks(unittest.TestCase):
         self.change(B, evidence.ADS, "ads_clicks", None)
         self.assertEqual(self.run_day()["cells"]["TOTAL|avg_ads_cpc"]["missing_nm_ids"], [B])
 
+    def test_undefined_conversion_does_not_depend_on_unconfirmed_stock(self):
+        self.fact("stocks", A, ORE)["day_coverage"] = "observations_only"
+        self.no_orders(A)
+        self.change(A, evidence.ORDERS, "cartCount", 0)
+        self.change(A, evidence.ORDERS, "open_card_count", 0)
+        self.assertEqual(evidence.Evidence(self.ctx).activity[A], "unknown")
+        for key in ("cartToOrderConversion", "addToCartConversion"):
+            self.values[f"SKU:{A}|{key}"] = ""
+        self.values[f"SKU:{A}|position_avg"] = ""
+        cells = self.run_day()["cells"]
+        for key in ("cartToOrderConversion", "addToCartConversion"):
+            self.assertFalse(cells[f"SKU:{A}|{key}"]["required"])
+            self.assertEqual(cells[f"TOTAL|avg_{key}"]["missing_nm_ids"], [])
+        self.assertEqual(cells[f"SKU:{A}|position_avg"]["missing_nm_ids"], [A])
+        rid = f"SKU:{A}|cartToOrderConversion"
+        for value in ("?", 0):
+            self.values[rid] = value
+            self.assertEqual(self.run_day()["cells"][rid]["missing_nm_ids"], [A])
+        self.values[rid] = None
+        self.assertFalse(self.run_day()["cells"][rid]["required"])
+        for amount in (1, None):
+            self.values[f"SKU:{A}|orderSum"] = amount
+            self.assertEqual(self.run_day()["cells"][rid]["missing_nm_ids"], [A])
+        self.values[f"SKU:{A}|orderSum"] = 0
+        self.fact(evidence.ORDERS, A, "cartCount")["origin"] = "calculated"
+        self.assertEqual(self.run_day()["cells"][rid]["missing_nm_ids"], [A])
+        self.fact(evidence.ORDERS, A, "cartCount")["origin"] = "observed"
+        for count in (None, 1):
+            self.change(A, evidence.ORDERS, "cartCount", count)
+            self.assertEqual(self.run_day()["cells"][rid]["missing_nm_ids"], [A])
+        self.change(A, evidence.ORDERS, "cartCount", 0)
+        self.sources[evidence.ORDERS]["complete"] = False
+        self.assertEqual(self.run_day()["cells"][rid]["completeness_state"], "unknown_scope")
+
     def test_preliminary_whole_quantity_and_separate_wb_cost(self):
         field = "own_capital_FF_capital_rub"
         estimate = self.fact("own_product_capital", A, field)

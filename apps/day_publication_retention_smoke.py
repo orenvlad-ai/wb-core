@@ -441,6 +441,172 @@ class RollingTests(_RollingCase):
             self.assertEqual(SEARCH in result.get('publication_reports', {}), first == 15)
 
 
+class FunnelRetentionTests(_RollingCase):
+    prefixes = ('TOTAL', 'GROUP:other', 'GROUP:active')
+    metrics = ('ctr', 'total_open_card_count', 'total_view_count')
+    groups = {str(n): 'other' if n <= 7 else 'active' for n in range(1, 10)}
+
+    def seed(self):
+        items = {f'{scope}|{metric}': number(value, metric, scope.split(':')[0].lower())
+                 for scope in self.prefixes for metric, value in zip(
+                     self.metrics, (.125, 10, 80) if scope == 'TOTAL' else (.125, 5, 40))}
+        self.catalog = catalog_for(items)
+        self.units = {d: dict(contract=CONTRACT, date=d, accepted_ready_available=True,
+            dated_group_ids={n: 'group:' + key for n, key in self.groups.items()},
+            members=list(items), context_epoch=self.catalog['context_epoch'],
+            cells={rid: list(item.fields) for rid, item in items.items()}) for d in DAYS}
+
+    def ready(self, day, included, *, failed=False):
+        from packages.application.day_publication_retention import IMPRESSIONS
+        from packages.application.cycle_catalog_scopes import CycleCatalogScopes
+        ids = tuple(map(int, self.groups))
+        states = {n: dict(product_type=self.groups[str(n)], in_assortment=n in included,
+                          assortment_state='included' if n in included else 'excluded') for n in ids}
+        catalog = CycleCatalogScopes('catalog', 'unified', ids, ids, {day: tuple(included)},
+            (), (), {day: states}, {}, tuple(dict(nm_id=n, item_id=f'item-{n}') for n in ids))
+        metadata = dict(sku_catalog_scopes=catalog.public())
+        if failed:
+            metadata[RETAINED] = {day: {IMPRESSIONS: dict(reason='report_incomplete')}}
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f'DELETE FROM {TABLE} WHERE as_of_date=?', (day,))
+            conn.execute(f'INSERT INTO {TABLE} VALUES (?,?,?)', ('test', day, json.dumps(dict(metadata=metadata))))
+        self.adapter.ready_keys[day] = ('test', day)
+
+    def lose(self, day, prefix, *, optional=False):
+        for metric in self.metrics:
+            rid = prefix + '|' + metric
+            self.change(day, rid, '')
+            if not optional:
+                self.units[day]['cells'][rid][11:13] = ['unknown_scope', None]
+
+    def test_empty_funnel_group_keeps_its_blanks_through_both_history_passes(self):
+        from packages.application.day_publication import TABLE as PUBLICATIONS
+        from packages.application.day_publication_protection import preserve_history
+        day, prefix = YESTERDAY, 'GROUP:other'
+        self.ready(day, [8, 9])
+        self.lose(day, prefix, optional=True)
+        for active in ('TOTAL', 'GROUP:active'):
+            for key, value in zip(self.metrics, (.25, 10, 40)):
+                self.change(day, active + '|' + key, value)
+        self.update()
+        unit = self.read(day)
+        self.assertEqual(unit['cells'], self.units[day]['cells'])
+        self.assertNotIn('publication_retention', unit)
+        self.assertIsNone(unit['publication_ctr_scopes'][prefix])
+        refs = self.store.edition()['days']
+        self.store = HistoryStore(self.store.root)
+        self.assertEqual(self.update()['status'], 'unchanged')
+        self.update('c')
+        self.assertEqual(self.store.edition()['days'], refs)
+        rid = prefix + '|ctr'
+        old = dict(fields=self.initial[day]['cells'][rid], provenance=None)
+        body = dict(retained={rid: dict(cell=old)}, accepted=dict(cells={}))
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f'CREATE TABLE {PUBLICATIONS}(day,body,seal)')
+            conn.execute(f'INSERT INTO {PUBLICATIONS} VALUES (?,?,NULL)', (day, json.dumps(body)))
+        self.assertEqual(preserve_history(self.runtime, unit)['cells'][rid][0], '')
+        # A final seal still wins, independently of any rolling protection.
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            body['accepted']['cells'][rid] = old
+            conn.execute(f'UPDATE {PUBLICATIONS} SET body=?, seal=?', (json.dumps(body), 'closed'))
+        self.assertEqual(preserve_history(self.runtime, unit)['cells'][rid], old['fields'])
+
+    def test_failed_retry_checks_selected_skus_even_at_equal_counts(self):
+        self.ready(YESTERDAY, [1, 8, 9])
+        self.update()
+        self.store = HistoryStore(self.store.root)
+        original = self.read(YESTERDAY)['publication_ctr_scopes']
+        self.assertTrue(original['GROUP:other'])
+        # No current evidence means unknown. Preserve the old observation
+        # and its original binding for the next retry, even after restart.
+        self.adapter.ready_keys.clear()
+        for prefix in self.prefixes:
+            self.lose(YESTERDAY, prefix)
+        self.update('c')
+        lost = self.read(YESTERDAY)
+        self.assertEqual(lost['cells'], self.initial[YESTERDAY]['cells'])
+        self.assertEqual(lost['publication_ctr_scopes'], original)
+        old = self.store.edition()
+        self.ready(YESTERDAY, [2, 8, 9], failed=True)
+        for prefix in self.prefixes:
+            self.lose(TODAY, prefix)
+        self.update('d')
+        unit = self.read(YESTERDAY)
+        for rid in unit['members']:
+            keep = rid.startswith('GROUP:active|')
+            expected = self.initial if keep else self.units
+            self.assertEqual(unit['cells'][rid], expected[YESTERDAY]['cells'][rid], rid)
+            self.assertEqual(rid in unit['publication_retention']['reasons'], keep, rid)
+        self.assertEqual(self.read(TODAY)['cells'], self.units[TODAY]['cells'])
+        from packages.application.day_publication import TABLE as PUBLICATIONS
+        from packages.application.day_publication_protection import preserve_history
+        # A legacy journal may have no original roster. A second same-scope
+        # retry does not make those earlier aggregate cells compatible.
+        rows = ['GROUP:other|' + metric for metric in self.metrics]
+        body = dict(retained={rid: dict(cell=dict(fields=lost['cells'][rid], provenance=None)) for rid in rows},
+                    accepted=dict(cells={}))
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f'CREATE TABLE {PUBLICATIONS}(day,body,seal)')
+            conn.execute(f'INSERT INTO {PUBLICATIONS} VALUES (?,?,NULL)', (YESTERDAY, json.dumps(body)))
+        for epoch in ('e', 'f', 'g'):
+            checked = preserve_history(self.runtime, unit, store=self.store, old=old, business_day=TODAY)
+            self.assertEqual([checked['cells'][rid][0] for rid in rows], ['', '', ''])
+            old = self.store.edition()
+            self.store = HistoryStore(self.store.root)
+            self.update(epoch)
+            unit = self.read(YESTERDAY)
+
+    def test_blank_operands_in_both_editions_do_not_justify_the_old_ratio(self):
+        prefix = 'GROUP:other'
+        # The previous formula used excluded SKUs despite both empty sums.
+        for key in self.metrics[1:]:
+            self.initial[YESTERDAY]['cells'][prefix + '|' + key][0:2] = ['', '']
+        vector = dict(coverage='complete_live_native_v1', epoch='legacy',
+                      dates={d: digest(self.initial[d]) for d in DAYS})
+        self.store.update(vector=vector, catalog=self.catalog, compile_day=self.initial.__getitem__,
+                          revalidate=lambda: vector)
+        self.ready(YESTERDAY, [8, 9])
+        self.lose(YESTERDAY, prefix)
+        self.update()
+        unit = self.read(YESTERDAY)
+        self.assertEqual(unit['cells'][prefix + '|ctr'][0], '')
+        self.assertNotIn('publication_retention', unit)
+
+    def test_legacy_group_change_and_archived_date(self):
+        from packages.application.day_publication import TABLE as PUBLICATIONS
+        from packages.application.day_publication_protection import preserve_history
+        old = self.store.edition()
+        self.ready(PAST, [8, 9])
+        self.lose(PAST, 'GROUP:other', optional=True)
+        self.lose(YESTERDAY, 'GROUP:other')
+        self.units[YESTERDAY]['dated_group_ids'].update({'1': 'group:active', '8': 'group:other'})
+        self.update()
+        self.assertEqual(self.read(YESTERDAY)['cells']['GROUP:other|ctr'][0], '')
+        archived = self.read(PAST)
+        self.assertEqual(archived['cells'], self.initial[PAST]['cells'])
+        self.assertNotIn('publication_ctr_scopes', archived)
+        # Existing archive protection still applies to a legacy journal.
+        rows = ['GROUP:other|' + metric for metric in self.metrics]
+        body = dict(retained={rid: dict(cell=dict(fields=archived['cells'][rid], provenance=None)) for rid in rows},
+                    accepted=dict(cells={}))
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute(f'CREATE TABLE {PUBLICATIONS}(day,body,seal)')
+            conn.execute(f'INSERT INTO {PUBLICATIONS} VALUES (?,?,NULL)', (PAST, json.dumps(body)))
+        self.assertEqual(preserve_history(self.runtime, archived, store=self.store, old=old,
+                                          business_day=TODAY), archived)
+        self.lose(PAST, 'GROUP:other')
+        changed = dict(archived, cells=self.units[PAST]['cells'])
+        checked = preserve_history(self.runtime, changed, store=self.store, old=old, business_day=TODAY)
+        self.assertEqual(checked, archived)
+
+    def test_zero_denominator_is_not_a_failed_measurement(self):
+        self.change(YESTERDAY, 'GROUP:other|total_view_count', 0)
+        self.change(YESTERDAY, 'GROUP:other|ctr', '')
+        self.units[YESTERDAY]['cells']['GROUP:other|ctr'][8] = 'undefined'
+        self.update()
+        self.assertEqual(self.read(YESTERDAY)['cells']['GROUP:other|ctr'][0], '')
+
+
 class DiscountTests(_RollingCase):
     metric = 'effective_nonwallet_discount'
     total = 'TOTAL|avg_effective_nonwallet_discount'

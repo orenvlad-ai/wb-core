@@ -1,4 +1,5 @@
 """Offline buyer observation -> sealed Ready -> dated group / store -> compact table."""
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timezone
 from pathlib import Path
@@ -36,10 +37,10 @@ class DiscountTable(TestCase):
         cls.metrics = groups.GroupCTR.metrics
         cls.formulas = groups.GroupCTR.formulas
 
-    def materialize(self, activity="idle", *, pending=None, sample=0, previous=False):
+    def materialize(self, activity="idle", *, pending=None, sample=0, previous=False, publication="test"):
         at = fixtures.DailyPrices.samples[sample][0]["diagnostics"]["slot_started_at"]
         projection = fixtures.buyer.freeze_daily_projection(fixtures.DailyPrices.runtime,
-            publication_key=f"test-{sample}", business_date=DAY, requested_nm_ids=fixtures.IDS,
+            publication_key=f"{publication}-{sample}", business_date=DAY, requested_nm_ids=fixtures.IDS,
             cutoff_at=at, slot_started_at=at)
         catalog, public = fixtures.catalog(activity=activity, pending=pending, with_scopes=True)
         dated = public["day_scopes"][DAY]
@@ -151,13 +152,13 @@ class DiscountTable(TestCase):
                 self.assertFalse(receipt["calculations"])
         return ready, rows
 
-    def with_rules(self, plan, *, independent=True):
+    def with_rules(self, plan, *, independent=True, seller_at=DAY + "T08:00:00+04:00"):
         # Use the real sealed buyer and seller receipts. The two additional
         # coverage inputs are synthetic independent day facts, not evening snapshots.
         ids = fixtures.IDS
         prices = [fixtures.PricesSnapshotItem(n, 800, 700 + n) for n in ids]
         payload = fixtures.ObservedPricesSnapshotSuccess("success", DAY, len(prices), prices,
-            dict(source_observed_at=DAY + "T08:00:00+04:00", requested_nm_ids=ids, batch_count=1))
+            dict(source_observed_at=seller_at, requested_nm_ids=ids, batch_count=1))
         seller, output(plan)[sources.PRICE] = capture(sources.PRICE, payload, ids)
         catalog = plan.metadata["sku_catalog_scopes"]
         dated = catalog["day_scopes"][DAY]
@@ -195,6 +196,129 @@ class DiscountTable(TestCase):
 
     def test_idle(self):
         self.verify("idle", 66)
+
+    def test_prior_single_price_projection_through_ready_and_compact_groups(self):
+        read = fixtures.buyer._read_daily_projection
+
+        def prior(*args, **kwargs):
+            # Reproduce the previous writer before the projection digest is taken.
+            projection = read(*args, **kwargs)
+            for item in projection["items"]:
+                del item["discount_nonwallet_price_rub"]
+            return projection
+
+        with patch.object(fixtures.buyer, "_read_daily_projection", prior):
+            for sample, seller_at in ((0, None), (2, DAY + "T08:00:00+04:00")):
+                plan = self.materialize("unknown", sample=sample, publication="prior")
+                ready, _ = self.delivery(self.with_rules(plan, independent=False, seller_at=seller_at))
+                receipt = output(ready)[sources.BUYER]
+                self.assertEqual(receipt["received_nm_ids"], fixtures.ACTIVE)
+                self.assertEqual(receipt["buyer_applicable_nm_ids"], fixtures.IDS[:72])
+                self.assertFalse(receipt["response_complete"] or receipt["calculations"])
+                for facts_by_key in receipt["facts"].values():
+                    wallet, discount = facts_by_key[fixtures.WALLET], facts_by_key[DISCOUNT]
+                    self.assertTrue(wallet["latest_valid"] and discount["latest_valid"])
+                    self.assertEqual(wallet["nonwallet_value"], discount["nonwallet_value"])
+                    self.assertEqual(discount["fresh_in_slot"], sample == 0)
+                # The third slot failed. Only the second slot's observations survive.
+                expected = fixtures.DailyPrices.samples[0 if sample == 0 else 1][1]
+                active = fixtures.ACTIVE
+                for key, ids in ((TOTAL, active), (LEFT, active[::2]), (RIGHT, active[1::2])):
+                    cell, proof = self.wire[key]
+                    self.assertAlmostEqual(cell["value"], float(sum(expected[n] for n in ids) / len(ids)))
+                    self.assertEqual(proof[DAY]["daily_covered_count"], len(ids))
+                    self.assertEqual(cell["completeness_state"], "partial" if seller_at else "unknown_scope")
+                    if seller_at:
+                        self.assertEqual(cell["missing_sku_count"], 6 if key == TOTAL else 3)
+
+    def test_prior_single_price_requires_one_authenticated_observation(self):
+        prior = deepcopy(fixtures.DailyPrices.samples[0][0])
+        for item in prior["items"]:
+            del item["discount_nonwallet_price_rub"]
+        item = prior["items"][0]
+        proofs = item["metric_observations"]
+
+        def reject(*, wallet_valid=True, diagnostics=None, mixed=False, **changes):
+            with self.subTest(changes=changes, mixed=mixed, diagnostics=diagnostics is not None):
+                data = deepcopy(prior)
+                data["items"][0].update(changes)
+                if diagnostics is not None:
+                    data["diagnostics"] = diagnostics
+                if mixed:
+                    current = data["items"][1]
+                    current["discount_nonwallet_price_rub"] = current["buyer_nonwallet_price_rub"]
+                receipt = fixtures.bound(data, fixtures.catalog())
+                pair = receipt["facts"]["1"]
+                self.assertEqual(pair[fixtures.WALLET]["latest_valid"], wallet_valid)
+                self.assertFalse(pair[DISCOUNT]["latest_valid"])
+                self.assertNotIn(TOTAL, receipt["calculations"])
+                self.assertNotIn(LEFT, receipt["calculations"])
+
+        other = {**proofs, DISCOUNT: dict(proofs[DISCOUNT], observation_reference="other:1")}
+        reject(metric_observations=other)
+        reject(metric_observations=other, discount_observation_reference="other:1")
+        reject(wallet_valid=False, price_observation_reference="first:2", discount_observation_reference="first:2",
+               metric_observations={k: dict(v, observation_reference="first:2") for k, v in proofs.items()})
+        reject(wallet_valid=False, discount_measured_at=DAY + "T08:02:00+04:00")
+        reject(discount_seller_measured_at=fixtures.TOMORROW + "T08:00:00+04:00")
+        reject(wallet_valid=False, metric_observations=None)
+        reject(wallet_valid=False, metric_observations={k: dict(v, state="daily_preserved") for k, v in proofs.items()})
+        reject(wallet_valid=False, metric_observations={k: dict(v, age_seconds=1) for k, v in proofs.items()})
+        reject(wallet_valid=False, session_status="login_required")
+        reject(seller_currency="USD")
+        reject(seller_measured_at=DAY + "T08:01:00+04:00")
+        reject(seller_discounted_price_rub=item["seller_discounted_price_rub"] + 1)
+        reject(effective_discount_reason="seller_currency_unconfirmed")
+        reject(effective_nonwallet_discount=.1)
+        reject(mixed=True)
+        reject(wallet_valid=False, auth_run_reference="other")
+        reject(wallet_valid=False, profile_reference="other")
+        diagnostics = prior["diagnostics"]
+        reject(wallet_valid=False, diagnostics={k: v for k, v in diagnostics.items() if k != "current_auth_run_reference"})
+        reject(wallet_valid=False, diagnostics=dict(diagnostics, projection_policy="legacy_published_cells_preserved_v1"))
+        reject(wallet_valid=False, discount_nonwallet_price_rub=None)
+        reject(wallet_valid=False, discount_nonwallet_price_rub=item["buyer_nonwallet_price_rub"] - 1)
+        for field in ("seller_currency", "seller_measured_at", "seller_discounted_price_rub", "effective_discount_reason"):
+            data = deepcopy(prior)
+            del data["items"][0][field]
+            facts = fixtures.bound(data, fixtures.catalog())["facts"]["1"]
+            self.assertFalse(facts[DISCOUNT]["latest_valid"], field)
+            self.assertTrue(facts[fixtures.WALLET]["latest_valid"], field)
+
+    def test_prior_single_price_window_and_foreign_row(self):
+        read = fixtures.buyer._read_daily_projection
+
+        def swapped(*args, **kwargs):
+            previous = read(*args, **kwargs)
+            previous["items"][1] = deepcopy(fixtures.DailyPrices.samples[0][0]["items"][1])
+            for row in previous["items"]:
+                del row["discount_nonwallet_price_rub"]
+            return previous
+
+        with patch.object(fixtures.buyer, "_read_daily_projection", swapped):
+            plan = self.materialize("unknown", sample=2, publication="swapped")
+            ready, _ = self.delivery(self.with_rules(plan, independent=False))
+        receipt = output(ready)[sources.BUYER]
+        fact = receipt["facts"]["2"][DISCOUNT]
+        self.assertFalse(fact["latest_valid"] or fact["fresh_in_slot"])
+        self.assertFalse(receipt["facts"]["2"][fixtures.WALLET]["latest_valid"])
+        self.assertNotIn(TOTAL, receipt["calculations"])
+        self.assertEqual(self.wire[TOTAL][0]["value"], "")
+
+        # The observation is at 08:03. Test both boundaries of [slot, slot + 3h).
+        for start, fresh in (("08:03:00", True), ("08:03:00.000001", False), ("05:03:00.000001", True),
+                             ("05:03:00", False), ("", None)):
+            with self.subTest(slot=start):
+                projection = fixtures.buyer.load_daily_projection(fixtures.DailyPrices.runtime, DAY, fixtures.IDS,
+                    cutoff_at=DAY + "T09:00:00+04:00", slot_started_at=DAY + "T" + start + "+04:00" if start else "")
+                for row in projection["items"]:
+                    del row["discount_nonwallet_price_rub"]
+                proofs = projection["items"][1]["metric_observations"]
+                self.assertIs(proofs[DISCOUNT]["fresh_in_slot"], fresh)
+                self.assertIn(TOTAL, fixtures.bound(projection, fixtures.catalog())["calculations"])
+                for proof in proofs.values():
+                    proof.update(state="daily_preserved" if fresh else "fresh", fresh_in_slot=not fresh)
+                self.assertNotIn(TOTAL, fixtures.bound(projection, fixtures.catalog())["calculations"])
 
     def test_observed_idle(self):
         self.verify("observed_idle", 65)

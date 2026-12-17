@@ -66,6 +66,16 @@ def ready_operation(day):
     return bound[1] if bound and bound[0] == day else None
 
 
+def closing_cycle(day):
+    """Use the date admitted for this writer throughout preparation and CAS."""
+    bound = _READY_OPERATION.get()
+    if bound and bound[0] == day and bound[3]:
+        receipt = bound[3]
+        yesterday = datetime.fromisoformat(receipt['business_date']).date() - timedelta(days=1)
+        if yesterday.isoformat() == day:
+            return receipt['cycle_id']
+
+
 def finish_candidate(plan, current_state, refreshed_at):
     """Only the reserved cycle can accept a fully materialized, unpublished plan."""
     bound = _READY_OPERATION.get()
@@ -529,6 +539,9 @@ class DayPublication:
                 self.read_inputs.stage(conn, day, part, operation_id, prepared)
             retained = dict(old['retained'] if old else {})
             current = self._current(conn, day, part, retained)
+            from packages.application.day_publication_projection import ctr_day_scopes
+            from packages.application.day_publication_retention import ctr_aggregate
+            scopes = ctr_day_scopes(current['catalog'].get('day_scope', {}), day)
             for rid, cell in current['cells'].items():
                 inputs = {k: current['sources'][k] for k in current['required'][rid]}
                 prior = retained.get(rid, {})
@@ -537,6 +550,10 @@ class DayPublication:
                     raise DayChanged('day_source_clock_regressed')
                 retained[rid] = dict(cell=cell, revision=current['revision'],
                     inputs={k: dict(version=v['version'], observed_at=v['observed_at']) for k, v in inputs.items()})
+                if ctr_aggregate(rid):
+                    # An opening count may be accepted while views and CTR
+                    # still belong to a different, earlier observation.
+                    retained[rid]['ctr_scope'] = scopes.get(rid.partition('|')[0])
             body = dict(day=day, part=part, operation_id=operation_id, planned_at=planned_at,
                 sequence=old.get('sequence', 0) if old else 0,
                 started_at=started_at, accepted_at=self._today(day, part).isoformat(),

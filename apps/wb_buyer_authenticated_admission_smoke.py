@@ -322,8 +322,15 @@ class AdmissionTests(unittest.TestCase):
         with heavy_admitted(self.root, operation="buyer-authenticated-collect") as owner:
             price._reader_fds(999, self.root)  # Native parent path and lock proof.
             code = """import os,sys,json
+from pathlib import Path
 from apps import wb_buyer_chrome_price as price
-price._read_in_runner=lambda nm_id: {'status':'fixture_observed','nm_id':nm_id}
+price.runtime.STATE = Path(sys.argv[1])
+price.runtime.PROFILE = price.runtime.STATE / "test-profile"
+price.runtime.PROFILE.mkdir()
+def fixture_read(nm_id, *, access_only):
+    assert access_only is False
+    return {'status':'fixture_observed','nm_id':nm_id}
+price._read_in_runner = fixture_read
 sys.argv=['reader','read','--nm-id','1','--runtime-dir',sys.argv[1],'--heavy-fd',sys.argv[2],'--maintenance-fd',sys.argv[3]]
 price.main()
 """

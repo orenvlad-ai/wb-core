@@ -181,6 +181,27 @@ def _dated_funnel_members(proof, members):
         proof.activity[n] != "inactive" or proof.fact(ORDERS, n, "open_card_count") or proof.fact(SELLER, n, "view_count"))]
 
 
+def _dated_search_members(proof, members):
+    """Keep every reported row, even for excluded or inactive cards."""
+    covered = proof.covered[SEARCH]
+    absent = set(members) - covered
+    if not absent:
+        return members
+    dated, receipt = proof.scope, proof.sources[SEARCH]
+    if (not dated or dated.get("business_date") != proof.day or dated.get("scope_version") != proof.scope_version
+            or dated.get("group_membership") != proof.groups or ids(dated.get("candidate_nm_ids")) != proof.catalog
+            or receipt.get("response_complete") is not True or ids(receipt.get("requested_nm_ids")) != proof.catalog
+            or ids(receipt.get("received_nm_ids")) != covered or ids(receipt.get("missing_nm_ids")) != proof.catalog - covered):
+        return []
+    # Only a whole missing row can be optional. Unknown activity on a
+    # working or pending card still requires the corresponding observation.
+    for n in absent:
+        member = proof.members.get(str(n))
+        if member != "out" and (member not in ("in", "new") or proof.activity[n] != "inactive"):
+            return []
+    return [n for n in members if n in covered]
+
+
 def _from_operands(proof, source, key, members, *, dated_funnel=False):
     """Some sources carry SKU operands only. Derive a check, never a published value."""
     metric = key.removeprefix("avg_").removesuffix("_total")
@@ -235,6 +256,12 @@ def _from_operands(proof, source, key, members, *, dated_funnel=False):
                     return None
                 top += q * value
                 bottom += q
+        # The search table publishes 0 for an all-zero numeric series.
+        # An empty selection or an absent operand is not such a series.
+        if not position and not bottom and all(
+                _amount(proof, SEARCH, n, field) == 0 and proof.fact(SEARCH, n, field).get("origin") == "observed"
+                for n in members for field in ("views_current", "ctr_current", "orders_current")):
+            return 0.0
         return top / bottom if bottom else None
     if source == BIDS and key == "avg_ads_bid_search":
         members = [n for n in members if proof.fact(BIDS, n, "ads_bid_search").get("campaign") is True]
@@ -268,6 +295,8 @@ def dated_calculation(proof, source, spec, row_id, members, result):
                         and spec["key"] in ("ctr", "total_open_card_count", "total_view_count"))
         if dated_funnel:
             members = _dated_funnel_members(proof, members)
+        elif source == SEARCH and spec["scope"] == "active":
+            members = _dated_search_members(proof, members)
         value = _from_operands(proof, source, spec["key"], members, dated_funnel=dated_funnel)
     else:
         value = _bound_observation(proof, source, row_id, members, result)
