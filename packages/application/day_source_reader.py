@@ -79,7 +79,35 @@ def _registered_times(raw, expected_digest, fact_id, start, stop, before, after)
     return times if before == after else ()
 
 
+def ready_evidence_reader(reader, *, day, business_day, sources):
+    """Choose the dependencies of this Ready column once, before materialization.
+
+    On rollover the open column may have no usable ad report and no stock
+    request. Its only independent input is then the bid/campaign change log.
+    A new registry scan alone cannot supply that missing report. Closed dates,
+    usable ads, stock and custom providers retain their entire evidence pin.
+    """
+    from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE
+
+    if (reader is not read_day_evidence or day != business_day
+            or "stocks" in sources or OFFICIAL_STOCK_SOURCE in sources):
+        return reader
+    if "ads_compact" in sources:
+        ad = sources["ads_compact"]
+        if not isinstance(ad, dict) or ad.get("valid_response") is not False:
+            return reader
+    return _read_changes
+
+
+def _read_changes(conn, *, day):
+    return _read(conn, day=day, campaign_scans=False)
+
+
 def read_day_evidence(conn: sqlite3.Connection, *, day: str) -> DatedEvidence:
+    return _read(conn, day=day, campaign_scans=True)
+
+
+def _read(conn: sqlite3.Connection, *, day: str, campaign_scans: bool) -> DatedEvidence:
     """Only proven changes can invalidate a search bid. Empty means unknown.
 
     Checkpoints capture campaign membership only at the instant of each scan.
@@ -107,7 +135,7 @@ def read_day_evidence(conn: sqlite3.Connection, *, day: str) -> DatedEvidence:
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM main.sqlite_master WHERE type='table' AND name IN (?,?,?)",
         (FACTS_TABLE, EVIDENCE, BATCHES))}
-    roster, activity = read_campaign_evidence(conn, seller, scope, local)
+    roster, activity = read_campaign_evidence(conn, seller, scope, local) if campaign_scans else ({}, {})
     changes, witnesses = {}, []
     transitions = (_transitions(conn, seller, start, stop, with_portal={EVIDENCE, BATCHES} <= tables)
                    if FACTS_TABLE in tables else ())
@@ -125,10 +153,14 @@ def read_day_evidence(conn: sqlite3.Connection, *, day: str) -> DatedEvidence:
         if at:
             changes[nm] = max(changes.get(nm, at), at)
             witnesses.append([row[:-3], (revision, payload_digest) if refined else None])
-    if not changes and not roster:
+    if campaign_scans and not changes and not roster:
         return empty
     if roster:
         witnesses.append([roster["version"], roster["complete"], activity])
+    if not campaign_scans:
+        # Preserve each fact and portal revision, even if the latest observed
+        # time per SKU is unchanged. Also distinguish empty from unavailable.
+        witnesses.append(["changes_only", sorted(tables)])
     version = digest(canonical([day, seller, scope, MAPPING_VERSION, witnesses]))
     return DatedEvidence(day, version, campaign_roster=roster, campaign_activity=activity,
                          campaign_changes={nm: at.isoformat() for nm, at in changes.items()})

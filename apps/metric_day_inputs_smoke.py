@@ -342,6 +342,92 @@ class DatedInputs(unittest.TestCase):
                 self.assertEqual(proof.fact(ev.FBS, fixture.A, fixture.MOS)["value"], 5)
                 self.assertTrue(cells[f"SKU:{fixture.A}|stock_total"]["reasons"])
 
+    def test_partial_evening_stock_keeps_individual_observations_only(self):
+        public, orders, values = self.order_case()
+        members = public["day_scopes"][DAY]["candidate_nm_ids"]
+        (wb, generation, runs), _ = producer.stock_inputs(both=True)
+        mapping = [dict(nm_id=n, chrt_id=i) for i, n in enumerate(members, 1)]
+        generation["catalog_scope"].update(requested_nm_ids=members, requested_chrt_count=len(mapping),
+            mapping_digest=producer.sources.digest(producer.sources.canonical(mapping)))
+        for run, rows in runs:
+            rows[:] = [dict(rows[0], **item) for item in mapping]
+        runs[0][1][0]["amount"] = 5
+        runs[1][1][1]["provenance"] = "omitted_requested_zero"
+        fbs = producer.stocks.fbs_snapshot(DAY, members, generation, runs)
+        wb.update(skus={str(n): 0 for n in members}, requested_nm_ids=members, explicit_nm_ids=members[:-1])
+        raw = producer.stocks.stock_receipts(DAY, members, wb, fbs, {}, {},
+            datetime.fromisoformat(fixture.FRESH), catalog=public)
+        first, second, last = members[0], members[1], members[-1]
+        for nm in members:
+            for key in (ev.WB, fixture.MOS, fixture.ORE):
+                values[f"SKU:{nm}|{key}"] = 5 if key == fixture.MOS and nm == first else 0
+
+        def evaluate(receipts, patch=None):
+            ctx = self.plan(roster_scopes(public), envelope({ev.ORDERS: orders, **receipts}))[DAY]
+            if patch:
+                patch(ctx)
+            result = metrics.evaluate_day(ctx, values=values, today=TODAY)
+            self.assertFalse(result["parts"]["main"]["coverage_complete"])
+            return {r for r, c in result["cells"].items() if c["completeness_state"] == "complete"}
+
+        wb_id = f"SKU:{first}|{ev.WB}"
+        direct, zero = f"SKU:{first}|{fixture.MOS}", f"SKU:{first}|{fixture.ORE}"
+        good = evaluate(raw)
+        self.assertTrue({wb_id, direct, zero, f"SKU:{second}|{fixture.MOS}"} <= good)
+        self.assertNotIn(f"SKU:{last}|{ev.WB}", good)
+        self.assertNotIn(f"SKU:{second}|{fixture.ORE}", good)
+        for key in (ev.WB, fixture.MOS, fixture.ORE, "stock_total"):
+            self.assertNotIn(f"TOTAL|total_{key}", good)
+        values[direct] = 4
+        self.assertNotIn(direct, evaluate(raw))
+        values[direct] = 5
+        for source, rid in ((ev.STOCK, wb_id), (ev.FBS, direct)):
+            altered = deepcopy(raw)
+            altered[source]["positive_nm_ids"].append(first)
+            self.assertNotIn(rid, evaluate(altered))
+            altered = deepcopy(raw)
+            altered[source]["fresh"] = False
+            producer.sources._seal(altered[source])
+            self.assertNotIn(rid, evaluate(altered))
+            self.assertNotIn(rid, evaluate(raw, lambda c: c.update(scope_version="wrong")))
+        wrong = deepcopy(raw)
+        wrong[ev.STOCK]["fbs_version"] = "other"
+        producer.sources._seal(wrong[ev.STOCK])
+        self.assertNotIn(direct, evaluate(wrong))
+        self.assertNotIn(direct, evaluate(raw, lambda c: c.update(sizes={})))
+        # A physical WB reading does not depend on a complete FBS registry.
+        no_fbs = producer.stocks.stock_receipts(DAY, members, wb, None, {}, {},
+            datetime.fromisoformat(fixture.FRESH), catalog=public)
+        self.assertIn(wb_id, evaluate(no_fbs))
+        for mutate in (lambda s: s["request"].pop("facilities"),
+                       lambda s: s["request"].update(mapping_digest="wrong"),
+                       lambda s: s["facilities"]["bykovo"].update(unknown_nm_ids=None),
+                       lambda s: s["request"]["facilities"]["bykovo"].pop("mapping_id"),
+                       lambda s: s.update(requested_chrt_count=len(mapping) + 1)):
+            altered = deepcopy(fbs)
+            mutate(altered)
+            rows = producer.stocks.stock_receipts(DAY, members, wb, altered, {}, {},
+                datetime.fromisoformat(fixture.FRESH), catalog=public)
+            self.assertNotIn(direct, evaluate(rows))
+
+        # A selection smaller than the registry may still be proven. Removing
+        # one requested size after selection must invalidate that proof.
+        mapping += [dict(nm_id=first, chrt_id=6), dict(nm_id=11223344, chrt_id=7)]
+        generation["catalog_scope"].update(requested_nm_ids=[*members, 11223344],
+            requested_chrt_count=7, mapping_digest=producer.sources.digest(producer.sources.canonical(mapping)))
+        for _, rows in runs:
+            rows.extend(dict(rows[0], **item, amount=0) for item in mapping[-2:])
+        subset = producer.stocks.fbs_snapshot(DAY, members, generation, runs)
+        rows = producer.stocks.stock_receipts(DAY, members, wb, subset, {}, {},
+            datetime.fromisoformat(fixture.FRESH), catalog=public)
+        self.assertIn(direct, evaluate(rows))
+        for wh in subset["facilities"].values():
+            del wh["pairs"][str(first)]["6"]
+        subset["request"]["sizes_by_nm_id"][str(first)].remove(6)
+        rows = producer.stocks.stock_receipts(DAY, members, wb, subset, {}, {},
+            datetime.fromisoformat(fixture.FRESH), catalog=public)
+        self.assertNotIn(direct, evaluate(rows))
+
     def test_price_handoff_needs_proven_inactivity_and_no_contradictory_stock(self):
         # Model the producer boundary with a *successful* request for two
         # measured prices. Never change a partial report to success.

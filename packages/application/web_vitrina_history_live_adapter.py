@@ -262,7 +262,7 @@ def _ready_dependency(epoch, contract):
                  "packages/application/sheet_vitrina_v1_weighted_seller_price.py"]
         expected = {"packages/application/" + name + ".py" for name in (
             "metric_directory_catalog", "day_publication", "day_publication_inputs", "day_publication_protection",
-            "day_sources", "day_stock_sources", "metric_completeness", "metric_day_calculations",
+            "day_source_reader", "day_sources", "day_stock_sources", "metric_completeness", "metric_day_calculations",
             "metric_day_evidence", "web_vitrina_weighted_position",
             "sheet_vitrina_v1_authenticated_buyer", "sheet_vitrina_v1_live_plan",
             "sheet_vitrina_v1_web_vitrina", "web_vitrina_group_blocks",

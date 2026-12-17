@@ -66,6 +66,35 @@ def _row_key(day, prefix, participants, entry):
     return digest(identity)
 
 
+def ctr_scopes(catalog, day):
+    """Only the working selection contributes to a dated funnel aggregate.
+
+    An empty entry is a verified empty selection. An absent entry is unknown.
+    """
+    if not isinstance(catalog, dict) or (
+            catalog.get('mode_by_date', {}).get(day, catalog.get('mode')) != 'unified'
+            and catalog.get('working_metrics_by_date', {}).get(day) is not True):
+        return {}
+    return ctr_day_scopes(_scope(dict(sku_catalog_scopes=catalog), day), day)
+
+
+def ctr_day_scopes(scope, day):
+    """The same per-row identities for the accepted ledger and the Ready reader."""
+    from packages.application.day_sources import funnel_roster, seller_selection
+    groups = scope.get('group_membership')
+    if (not seller_selection(scope, day) or funnel_roster(scope, day) is None
+            or not isinstance(groups, dict) or set(groups) != set(scope['assortment_state'])
+            or not all(isinstance(g, str) and g for g in groups.values())
+            or not isinstance(scope.get('item_ids'), dict)):
+        return {}
+    members = _members(scope)
+    if not members:
+        return {}
+    prefixes = {'TOTAL', *('GROUP:' + g for g in groups.values())}
+    return {prefix: _row_key(day, prefix, ids, {}) if (ids := members.get(prefix)) else None
+            for prefix in prefixes}
+
+
 def _values(previous, day):
     sheet = next(s for s in previous['sheets'] if s['sheet_name'] == 'DATA_VITRINA')
     column = sheet['header'].index(day)

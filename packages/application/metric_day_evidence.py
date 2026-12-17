@@ -13,7 +13,7 @@ from packages.application.day_sources import (
 from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE as FBS
 from packages.application.personal_ui_store import digest
 from packages.application.sheet_vitrina_v1_inventory_planning import (
-    INVENTORY_WB_TOTAL_KEY as WB, inventory_planning_facility_metric_key,
+    INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_WB_TOTAL_KEY as WB, inventory_planning_facility_metric_key,
 )
 
 ORDERS = "sales_funnel_history"
@@ -209,11 +209,24 @@ def _source_receipt(raw):
     if not isinstance(details, dict):
         valid = False
     omitted = {str(n) for n in (missing or ())}
+    # The physical reader keeps dense request rows even for omissions. They
+    # never supply a value. Qualify explicit observations separately, only on
+    # a sealed *negative* receipt; the source and its totals remain incomplete.
+    partial_stock = (sealed and valid and r.get("response_complete") is False and bool(missing)
+                     and set(_mapping(details)) == {str(n) for n in requested}
+                     and ((source == STOCK and r.get("reason") == "coverage_unknown"
+                           and missing == requested - received)
+                          or (source == FBS and r.get("reason") == "stock_unconfirmed"
+                              and received == requested)))
     for nm, row in _mapping(details).items():
         if not isinstance(row, dict):
             valid = False
             continue
         if nm not in covered and not (source == ADS and nm in omitted and set(row) == {"campaign"}):
+            if partial_stock and source == STOCK and nm in omitted and all(
+                    isinstance(f, dict) and f.get("origin") == "missing" and f.get("value") is None
+                    and f.get("source_value") is None for f in row.values()):
+                continue
             valid = False
             continue
         for key, detail in row.items():
@@ -302,7 +315,7 @@ def _source_receipt(raw):
                         valid = False
         # FBS can receive a SKU and still omit one requested size. Only an
         # explicitly verified absence may account for that overlap.
-        if source == FBS and received and missing:
+        if source == FBS and received and missing and not partial_stock:
             for n in received & missing:
                 if not any(p.get("origin") == "verified_absence" and verified_pair(p)
                            for fact in facts.get(str(n), {}).values()
@@ -321,6 +334,10 @@ def _source_receipt(raw):
     result = dict(r, sealed_observation=sealed, scalar_observation=scalars, source_fetched_at=r.get("source_observed_at"),
                   expected_nm_ids=r.get("requested_nm_ids"), covered_nm_ids=r.get("received_nm_ids"),
                   complete=valid and r.get("response_complete") is True, facts=facts)
+    if source in (STOCK, FBS):
+        result.pop("partial_stock_verified", None)
+        if partial_stock and valid:
+            result["partial_stock_verified"] = True
     if source == BUYER:
         # A verifiable partition is not a complete response. Only the final
         # dated roster can identify which of the omissions actually matter.
@@ -868,6 +885,50 @@ def _dated_zero_rows(source, receipt, catalog, later):
     return later
 
 
+def _verified_fbs_request(request, receipt, catalog):
+    sizes = _mapping(request.get("sizes_by_nm_id"))
+    bindings = _mapping(request.get("facilities"))
+    facilities = _mapping(receipt.get("facilities"))
+    warehouses = _mapping(receipt.get("warehouse_scope"))
+    count = receipt.get("requested_chrt_count")
+    if (not facilities or bindings.keys() != facilities.keys() or sorted(facilities) != request.get("facility_ids")
+            or warehouses.get("complete") is not True or warehouses.get("warehouse_count") != len(facilities)
+            or type(count) is not int or set(sizes) != set(map(str, catalog))
+            or not all(ids(s) for s in sizes.values()) or not _hash(receipt.get("mapping_digest"))
+            or request.get("mapping_digest") != receipt["mapping_digest"]):
+        return False
+    for fid, detail in facilities.items():
+        unknown = ids(_mapping(detail).get("unknown_nm_ids"))
+        binding = _mapping(bindings[fid])
+        if (unknown is None or not unknown <= catalog or not binding.get("mapping_id")
+                or not binding.get("seller_warehouse_id") or any(binding[k] != detail.get(k)
+                    for k in ("mapping_id", "seller_warehouse_id"))):
+            return False
+    mapping = sorted((dict(nm_id=int(n), chrt_id=i) for n, row in sizes.items() for i in row),
+                     key=lambda row: row["chrt_id"])
+    if len(mapping) > count or len({r["chrt_id"] for r in mapping}) != len(mapping):
+        return False
+    expected = receipt["mapping_digest"] if len(mapping) == count else request.get("selected_mapping_digest")
+    return expected == "sha256:" + digest(mapping)
+
+
+def _explicit_facility_row(fact, facility, fid, sizes, nm):
+    """Every requested size must have a matching explicit row in this warehouse."""
+    pairs = _mapping(fact.get("pairs"))
+    if (not sizes or not facility.get("mapping_id") or not facility.get("seller_warehouse_id")
+            or nm in facility.get("unknown_nm_ids", ()) or set(pairs) != set(map(str, sizes))
+            or _mapping(facility.get("pairs")).get(str(nm)) != pairs
+            or _mapping(facility.get("skus")).get(str(nm)) != fact["value"]
+            or facility.get("source_observed_at") != fact["observed_at"]):
+        return False
+    return (all(isinstance(p, dict) and p.get("origin") == "explicit_wb_row" and verified_pair(p)
+                and p.get("complete") is True and p.get("requested") is True and type(p.get("value")) is int
+                and p.get("observed_at") == fact["observed_at"] and p.get("facility_id") == fid
+                and p.get("chrt_id") == int(size) and p.get("mapping_id") == facility["mapping_id"]
+                and p.get("seller_warehouse_id") == facility["seller_warehouse_id"] for size, p in pairs.items())
+            and sum(p["value"] for p in pairs.values()) == fact["value"])
+
+
 class Evidence:
     def __init__(self, context):
         self.day = context["day"]
@@ -898,6 +959,19 @@ class Evidence:
         self.covered = {s: (ids(r.get("covered_nm_ids")) or set()) - self.projected_zeros[s]
                         for s, r in self.sources.items()}
         for key, receipt in self.sources.items():
+            # A rejected partial report binds no assortment exception. Its null
+            # scope version records an unproven campaign roster, not a mismatch.
+            if (key == ADS and self.header[key] == "coverage_unknown" and self.known and self.scope_version
+                    and receipt.get("sealed_observation") is True and receipt.get("valid_response") is True
+                    and receipt.get("transport_kind") == "incomplete" and receipt.get("response_complete") is False
+                    and _mapping(receipt.get("attempt")).get("partial_observation_contract") == "ads_partial_observed_v1"
+                    and receipt.get("campaign_roster_reason") == "campaign_day_roster_unproven"
+                    and receipt.get("zero_fill_applied") is False and receipt.get("omitted_campaign_ids") == []
+                    and ids(receipt.get("missing_nm_ids")) and ids(receipt.get("requested_nm_ids")) == self.catalog
+                    and "scope_version" in receipt and receipt["scope_version"] is None
+                    and receipt.get("catalog_version") == context["catalog_version"]):
+                self.header[key] = "campaign_unknown"
+                continue
             # A full campaign response has no assortment exemption to bind.
             unscoped = (key == ADS and receipt.get("sealed_observation") and not receipt.get("omitted_campaign_ids")
                         and not receipt.get("missing_nm_ids") and receipt.get("scope_version") is None)
@@ -908,6 +982,7 @@ class Evidence:
         self.fbs_source = FBS if FBS in self.sources or "fbs_version" in self.sources.get(STOCK, {}) else STOCK
         if self.fbs_source == FBS and not self.issue(FBS):
             self.header[FBS] = self._fbs_issue(context)
+        self.partial_stock = self._partial_stock(context)
         self.ad_exclusions = set()
         ad = self.sources.get(ADS, {})
         if not self.issue(ADS) and "response_complete" in ad and (
@@ -988,7 +1063,7 @@ class Evidence:
             from packages.application.metric_day_proxy import checked_scopes
             self.proxy_v4 = checked_scopes(self, context["proxy_v4"])
 
-    def _fbs_issue(self, context):
+    def _fbs_issue(self, context, *, partial=False):
         wb, fbs = self.sources.get(STOCK, {}), self.sources[FBS]
         # An intact negative WB receipt can still bind an independently
         # observed FBS generation. Neither WB nor the combined total is known.
@@ -1020,12 +1095,63 @@ class Evidence:
             for fid, facility in facilities.items():
                 binding = bindings.get(fid, {})
                 if (not isinstance(binding, dict) or facility.get("facility_id", fid) != fid
-                        or binding.get("facility_id", fid) != fid or facility.get("unknown_nm_ids")
+                        or binding.get("facility_id", fid) != fid or (not partial and facility.get("unknown_nm_ids"))
                         or any(k in binding and binding[k] != facility.get(k)
                                for k in ("seller_warehouse_id", "mapping_id"))
                         or any(k in facility and facility[k] != v for k, v in versions.items())):
                     return "stock_unconfirmed"
         return ""
+
+    def _partial_stock(self, context):
+        """Individual readings only. Do not use them as a substitute for a
+        whole snapshot, the daily activity proof, costs, or stock totals."""
+        request = _mapping(context.get("stock_request"))
+        scope = self.scope or {}
+        if (not self.known or not self.scope_version or scope.get("business_date") != self.day
+                or scope.get("scope_version") != self.scope_version
+                or ids(scope.get("candidate_nm_ids")) != self.catalog):
+            return {}
+        readings = {}
+        for source in (STOCK, FBS):
+            receipt = self.sources.get(source, {})
+            if (self.issue(source) != "coverage_unknown" or receipt.get("partial_stock_verified") is not True
+                    or receipt.get("sealed_observation") is not True or receipt.get("fresh") is not True
+                    or receipt.get("response_complete") is not False or not _hash(receipt.get("observation_version"))
+                    or not _hash(receipt.get("version")) or receipt.get("source_as_of_date") != self.day
+                    or receipt.get("status_kind") not in (None, "incomplete", "closure_pending", "closure_retrying")
+                    or ids(receipt.get("requested_nm_ids")) != self.catalog):
+                continue
+            if source == FBS:
+                if (receipt.get("request") != request or not self.sizes
+                        or ids(request.get("requested_nm_ids")) != self.catalog
+                        or request.get("catalog_version") != context["catalog_version"]
+                        or request.get("scope_version") != self.scope_version or request.get("column_date") != self.day
+                        or request.get("sizes_by_nm_id") != self.sizes
+                        or not _verified_fbs_request(request, receipt, self.catalog)
+                        or self._fbs_issue(context, partial=True)):
+                    continue
+            for nm in self.covered[source]:
+                facts = _mapping(_mapping(receipt.get("facts")).get(str(nm)))
+                for key in ([WB] if source == STOCK else self.facilities):
+                    fact = _mapping(facts.get(key))
+                    value = fact.get("value")
+                    at = instant(fact.get("observed_at"))
+                    if (type(value) is not int or value < 0 or fact.get("source_value") != value
+                            or _mapping(_mapping(receipt.get("metrics")).get(key)).get(str(nm)) != value
+                            or fact.get("origin") != ("observed" if value else "verified_zero")
+                            or fact.get("quantity_complete") is not True or fact.get("latest_complete") is not True
+                            or fact.get("input_versions") != {source: receipt["observation_version"]}
+                            or not at or at.date().isoformat() != self.day or not 20 <= at.hour < 23):
+                        continue
+                    if source == STOCK:
+                        if receipt.get("snapshot_id") and at == instant(receipt.get("source_observed_at")):
+                            readings[nm, key] = value
+                    else:
+                        fid = key.removeprefix(INVENTORY_FBS_FACILITY_PREFIX)
+                        wh = receipt["facilities"][fid]
+                        if _explicit_facility_row(fact, wh, fid, ids(self.sizes.get(str(nm))), nm):
+                            readings[nm, key] = value
+        return readings
 
     def _blank_orders(self):
         """Only a full dated request can explain an entirely missing SKU row.

@@ -337,8 +337,23 @@ class _Day:
         for source in spec["sources"]:
             error = proof.issue(source, nm)
             if error:
+                if (error == "coverage_unknown" and (nm, key) in proof.partial_stock
+                        and spec["sources"] == [STOCK if key == WB else proof.fbs_source]):
+                    if number(value) and value == proof.partial_stock[nm, key]:
+                        return Check()
+                    return _failed(key, "different_value", nm)
                 return _failed(source, error, nm if error in ("not_covered", "price_stale") else 0)
         if scope == "active" and proof.activity[nm] == "unknown" and not number(value):
+            # The full funnel can prove 0/0 without proving inactivity. Keep
+            # unknown stock and every other metric's own obligations intact.
+            if (spec["gap"] == "both_zero" and value in (None, "")
+                    and spec["sources"] == [ORDERS] and tuple(inputs) == RATIOS.get(key)
+                    and (key != "cartToOrderConversion" or not self.check(nm, "orderSum").issues)
+                    and all(self.value(nm, dep) == 0
+                            and (fact := proof.fact(ORDERS, nm, dep)).get("value") == 0
+                            and fact.get("origin") in ("observed", "verified_zero")
+                            for dep in inputs)):
+                return self._ratio(key, nm, value)
             return _failed("activity", "activity_unknown", nm)
         if (spec["scope"] == "economic" and proof.dated_economics
                 and self.value(nm, "orderCount") and not _confirmed(

@@ -16,6 +16,8 @@ from packages.business_time import business_date_iso
 
 BUYOUT = 'buyoutPercent'
 RETAINED = 'publication_retention_by_date'
+_CTR_SCOPES = 'publication_ctr_scopes'
+_FUNNEL_TOTALS = ('|total_open_card_count', '|total_view_count')
 _FIELDS = {
     FUNNEL: ('orderCount', 'orderSum', 'open_card_count', 'cartCount', 'addToWishlistCount'),
     IMPRESSIONS: ('view_count',),
@@ -110,7 +112,7 @@ def _sku_values(rows):
     return values
 
 
-def ready_losses(plan, previous, day):
+def ready_losses(plan, previous, day, *, excluded=()):
     """A failed retry cannot supersede the earlier exact-day Ready column.
 
     Leave the attempt's own receipts intact for completeness and recovery.
@@ -132,7 +134,7 @@ def ready_losses(plan, previous, day):
         original = next(s for s in previous['sheets'] if s['sheet_name'] == 'DATA_VITRINA')
         before = original['header'].index(day)
         for row in original['rows']:
-            if _number(row[before]) and values.get(row[1]) in (None, ''):
+            if row[1] not in excluded and _number(row[before]) and values.get(row[1]) in (None, ''):
                 lost.add(row[1])
     issues = {}
     for source, fields in _FIELDS.items():
@@ -158,16 +160,57 @@ def ready_losses(plan, previous, day):
 
 def ready_evidence(runtime, day, key):
     """Same binding and snapshot as the compiler. Never load another day's source."""
+    from packages.application.day_publication_projection import ctr_scopes
     if not key:
         return {}, {}
     with readonly(runtime.db_path) as conn:
-        row = conn.execute(f"""SELECT json_extract(plan_json, ?, ?) FROM {TABLE}
+        row = conn.execute(f"""SELECT json_extract(plan_json, ?, ?, '$.metadata.sku_catalog_scopes') FROM {TABLE}
             WHERE bundle_version=? AND as_of_date=?""",
             (f'$.metadata.{RETAINED}."{day}"', f'$.metadata.day_sources_v1."{day}"', *key)).fetchone()
     if not row:
         raise ReadyPublicationConflict('day_ready_binding_missing')
-    issues, reports = json.loads(row[0])
-    return issues or {}, reports or {}
+    issues, reports, catalog = json.loads(row[0])
+    reports = reports or {}
+    reports.pop(_CTR_SCOPES, None)
+    if scopes := ctr_scopes(catalog or {}, day):
+        reports[_CTR_SCOPES] = scopes
+    return issues or {}, reports
+
+
+def ctr_aggregate(rid):
+    return rid.startswith(('GROUP:', 'TOTAL|')) and rid.endswith(('|ctr', *_FUNNEL_TOTALS))
+
+
+def incompatible_ctr(unit, previous=None, *, require_binding=False):
+    """A deliberate blank or a different roster is not a missing observation."""
+    cells = unit['cells']
+    scopes = unit.get(_CTR_SCOPES, {})
+    old = (previous or {}).get(_CTR_SCOPES, {})
+    before = (previous or {}).get('dated_group_ids', {})
+    after = unit.get('dated_group_ids', {})
+    def roster(mapping, prefix):
+        group = 'group:' + prefix.partition(':')[2]
+        return {n for n, g in mapping.items() if prefix == 'TOTAL' or g == group}
+
+    excluded = set()
+    for prefix in {rid.partition('|')[0] for rid in unit['members'] if ctr_aggregate(rid)}:
+        rid = prefix + '|ctr'
+        operands = [prefix + key for key in _FUNNEL_TOTALS]
+        if prefix in scopes and (require_binding or prefix in old):
+            # A legacy edition cannot prove which of the group's members
+            # contributed. Never stamp its sums with a new working selection.
+            changed = old.get(prefix) != scopes[prefix]
+        else:
+            # A legacy object only proves the dated group, not its active subset.
+            changed = before and after and roster(before, prefix) != roster(after, prefix)
+        optional = (after and prefix not in scopes and all(
+            k in cells and cells[k][0] in (None, '') and cells[k][11:13] == ['complete', 0]
+            for k in (rid, *operands)))
+        if changed or optional or prefix in scopes and scopes[prefix] is None:
+            excluded.update((rid, *operands))
+        elif rid in cells and cells[rid][0] in ('', None) and cells[rid][8] == 'undefined':
+            excluded.add(rid)
+    return excluded
 
 
 def _restore(unit, previous, retained):
@@ -181,6 +224,9 @@ def _restore(unit, previous, retained):
     # the old value to a group whose roster changed.
     for rid in retained.keys() - projected_warnings(unit):
         unit['cells'][rid] = previous['cells'][rid]
+        prefix = rid.partition('|')[0]
+        if rid.endswith('|ctr') and prefix in previous.get(_CTR_SCOPES, {}):
+            unit.setdefault(_CTR_SCOPES, {})[prefix] = previous[_CTR_SCOPES][prefix]
         if rid in old_provenance:
             provenance[rid] = old_provenance[rid]
         else:
@@ -354,6 +400,11 @@ def protect_rolling(store, old, unit, *, business_day, deadline, issues, reports
     day = unit['date']
     if day >= business_day:
         return unit
+    yesterday = (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()
+    archived = day < yesterday
+    scopes = reports.get(_CTR_SCOPES, {})
+    if scopes and not archived and any(map(ctr_aggregate, unit['members'])):
+        unit[_CTR_SCOPES] = dict(scopes)
     witnesses = {key: proof for key in _FIELDS
                  if (proof := _witness(day, key, reports.get(key, {}))) and key not in issues}
     if witnesses:
@@ -367,10 +418,10 @@ def protect_rolling(store, old, unit, *, business_day, deadline, issues, reports
         return unit
     if not unit['accepted_ready_available']:
         raise ReadyPublicationConflict('day_ready_disappeared')
-    yesterday = (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()
     # An explicit cost/supplier backfill grants no authority over a report.
     # Only a matching, later observation of that source can revise old inputs.
-    archived = day < yesterday
+    if archived and _CTR_SCOPES in previous:
+        unit[_CTR_SCOPES] = dict(previous[_CTR_SCOPES])
     current, prior = unit['cells'], previous['cells']
     members, saved = set(unit['members']), set(previous['members'])
     rejected = {k: item['reason'] for k, item in issues.items()}
@@ -393,6 +444,8 @@ def protect_rolling(store, old, unit, *, business_day, deadline, issues, reports
     # Visibility and retirement are owned by the catalog. A structural row
     # absent from a different edition is not a measurement of a missing value.
     common = members & saved
+    if not archived:
+        common -= incompatible_ctr(unit, previous, require_binding=True)
     for rid in common:
         sources = dependencies(rid)
         if not sources or not _number(prior[rid][0]):

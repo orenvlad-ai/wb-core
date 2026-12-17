@@ -330,8 +330,8 @@
       "pip": []
     },
     "fbo_notifications_ui": {
-      "patterns": ["packages/adapters/templates/sheet_vitrina_v1_fbo_notifications.js", "packages/adapters/templates/sheet_vitrina_v1_fbo_notification_target.js", "packages/adapters/templates/sheet_vitrina_v1_operator.html", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/adapters/registry_upload_http_entrypoint.py"],
-      "commands": [["python3", "apps/fbo_notifications_ui_http_smoke.py"], ["python3", "apps/fbo_notifications_domain_integration_smoke.py"], ["python3", "apps/webcore_parallel_reads_smoke.py"]],
+      "patterns": ["apps/fbo_notifications_concurrency_smoke.py", "packages/adapters/templates/sheet_vitrina_v1_fbo_notifications.js", "packages/adapters/templates/sheet_vitrina_v1_fbo_notification_target.js", "packages/adapters/templates/sheet_vitrina_v1_operator.html", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/adapters/registry_upload_http_entrypoint.py"],
+      "commands": [["python3", "apps/fbo_notifications_concurrency_smoke.py"], ["python3", "apps/fbo_notifications_ui_http_smoke.py"], ["python3", "apps/fbo_notifications_domain_integration_smoke.py"], ["python3", "apps/webcore_parallel_reads_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "fbo_supply_lifecycle": {
@@ -640,6 +640,7 @@
         ["python3", "apps/day_group_ctr_window_smoke.py"],
         ["python3", "apps/day_store_ctr_smoke.py"],
         ["python3", "apps/day_stock_coverage_smoke.py"],
+        ["python3", "apps/day_search_totals_smoke.py"],
         ["python3", "apps/day_totals_link_smoke.py"],
         ["python3", "apps/day_cycle_recovery_smoke.py"],
         ["python3", "apps/day_indicator_delivery_smoke.py"],

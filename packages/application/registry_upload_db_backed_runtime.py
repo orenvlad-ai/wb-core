@@ -540,9 +540,13 @@ class RegistryUploadDbBackedRuntime:
                                    book=book, book_version=(fingerprint(book) if _prepared_book else expected_book),
                                    ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
                 from packages.application.day_sources import bind_material_inputs
+                from packages.application.day_source_reader import ready_evidence_reader
                 def read_bound(c, *, day):
-                    proof = self.day_source_reader(c, day=day) if self.day_source_reader else None
-                    day_input_pins[day] = getattr(proof, "version", None)
+                    provider = self.day_source_reader
+                    reader = ready_evidence_reader(provider, day=day, business_day=publication_date,
+                        sources=plan.metadata["day_sources_v1"][day])
+                    proof = reader(c, day=day) if reader else None
+                    day_input_pins[day] = (provider, reader, getattr(proof, "version", None))
                     return proof
                 plan = bind_material_inputs(plan, conn, now=publication_now, business_day=publication_date,
                                             book=book if degraded is None else None,
@@ -651,16 +655,27 @@ class RegistryUploadDbBackedRuntime:
         from packages.application.day_publication import ready_operation
         operation_id, attempt_id = ready_operation(plan.as_of_date) or "ready-" + uuid4().hex, "1"
         from packages.application.warehouse_business_projection import materialize_warehouse_business_projection_reconciliation
+
+        def verify_day_inputs(conn):
+            for source_day, (provider, reader, version) in day_input_pins.items():
+                if self.day_source_reader is not provider:
+                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
+                actual = reader(conn, day=source_day) if reader else None
+                if getattr(actual, "version", None) != version:
+                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
+
         with warehouse_functional_write_lock(self.runtime_dir, timeout_seconds=5), writer_lock(self.runtime_dir), _connect(self.db_path) as conn:
             conn.execute("PRAGMA busy_timeout=0")
             conn.execute("BEGIN IMMEDIATE")
             check_expected(conn, expected)
             if management_history_donor is not None:
                 check_expected(conn, management_history_donor)
-            for source_day, version in day_input_pins.items():
-                actual = self.day_source_reader(conn, day=source_day) if self.day_source_reader else None
-                if getattr(actual, "version", None) != version:
-                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
+            verify_day_inputs(conn)
+            # A Ready-only publication can prove a rollback from its prepared
+            # intent. The separate book protocol does not allow that recovery.
+            guard_gap = bool(day_input_pins) and _prepared_book is None
+            if guard_gap:
+                generation = conn.execute("PRAGMA main.data_version").fetchone()[0]
             ready_rollover.check(conn, rollover)
             check_material(conn, material_inputs)
             check_build_inputs(conn, build_inputs)
@@ -682,6 +697,10 @@ class RegistryUploadDbBackedRuntime:
             check_expected(conn, expected)
             if management_history_donor is not None:
                 check_expected(conn, management_history_donor)
+            # On this same connection SQLite excludes our own commit. A
+            # concurrent commit requires a fresh check, never a blind retry.
+            if guard_gap and conn.execute("PRAGMA main.data_version").fetchone()[0] != generation:
+                verify_day_inputs(conn)
             ready_rollover.check(conn, rollover)
             check_material(conn, material_inputs)
             check_build_inputs(conn, build_inputs)
