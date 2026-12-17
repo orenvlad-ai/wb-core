@@ -898,7 +898,8 @@
         "apps/cleaner_storage_presync_transition.py",
         "apps/registry_upload_http_entrypoint_hosted_runtime.py",
         "packages/application/search_cluster_cleaner_storage_registration.py",
-        "ci/pr1696_presync_assessment_smoke.py"
+        "ci/pr1696_presync_assessment_smoke.py",
+        "ci/fixtures/pr1697/root_storage_policy_v1.json"
       ],
       "commands": [
         ["python3", "ci/pr1696_presync_assessment_smoke.py"]

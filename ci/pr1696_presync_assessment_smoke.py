@@ -26,11 +26,15 @@ from packages.application import business_data_held_formula as held
 from packages.application import business_data_maintenance_pause as pause
 from packages.application import root_storage_policy as storage
 
+# PR 1697 authenticated these exact bytes. The live backup registry evolves
+# independently and must never become the input to this historical transition.
+REVIEWED_POLICY = ROOT / "ci/fixtures/pr1697/root_storage_policy_v1.json"
+
 
 def storage_status(files, *, old):
-    placement = storage.load_policy()["warehouse_recovery_placement_state"]
+    placement = storage.load_policy(REVIEWED_POLICY)["warehouse_recovery_placement_state"]
     with patch.object(storage, "placement_state", return_value={**placement, "activated": True, "nested_mount": True}):
-        policy = storage.load_policy()
+        policy = storage.load_policy(REVIEWED_POLICY)
     # Synthetic mount/Finance readings. The common storage report, role reserves,
     # inventory reconciliation and alert generation run through the real collector.
     contracts = policy["storage_registry"]["filesystems"]
@@ -200,7 +204,8 @@ class ReviewedPackageTests(unittest.TestCase):
     def setUp(self):
         self.source_sha = "a" * 40
         self.operation = runner.operation_id(23456, 6789, "b" * 40, self.source_sha, "c" * 64)
-        raw = {name: (ROOT / name).read_bytes() for name in transition.PACKAGE_PATHS}
+        raw = {name: (REVIEWED_POLICY if name == transition.POLICY else ROOT / name).read_bytes()
+               for name in transition.PACKAGE_PATHS}
         self.payload = {
             "source_sha": self.source_sha, "operation_id": self.operation,
             "files": {name: base64.b64encode(blob).decode() for name, blob in raw.items()},
@@ -237,6 +242,14 @@ class ReviewedPackageTests(unittest.TestCase):
         ):
             with self.subTest(field=keys), self.assertRaises(RuntimeError):
                 transition.validate_release_evidence(change(evidence, keys, value), source_sha=self.source_sha)
+
+    def test_another_policy_is_rejected_even_with_matching_manifest(self):
+        name = transition.POLICY
+        changed = REVIEWED_POLICY.read_bytes() + b"\n"
+        self.payload["files"][name] = base64.b64encode(changed).decode()
+        self.payload["hashes"][name] = self.pins["hashes"][name] = transition.sha(changed)
+        with self.assertRaisesRegex(RuntimeError, "cleaner-storage-presync-candidate-policy"):
+            transition.validate_package(self.payload, expected=self.pins)
 
     def test_checksums_are_bound_to_the_separate_checkout_manifest(self):
         transition.validate_package(self.payload, expected=self.pins)
