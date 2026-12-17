@@ -27,6 +27,11 @@ class ClosedBacklogConflict(ValueError):
     """A specific old operand/publication is unavailable or changed."""
 
 
+def _valid_digest(value):
+    return (isinstance(value, str) and value.startswith('sha256:') and len(value) == 71
+            and all(c in '0123456789abcdef' for c in value[7:]))
+
+
 def require_cycle_owner(runtime):
     if require_heavy_owner(runtime.runtime_dir).operation != 'cycle':
         raise RuntimeError('closed_backlog_requires_cycle_owner')
@@ -168,6 +173,16 @@ class ClosedBacklog:
         with readonly(self.runtime.db_path) as conn:
             from packages.application.day_publication import legacy_date_filter
             where += legacy_date_filter(conn, 'target_date')
+            conn.create_function('closed_isolated', 1, lambda day: int(os.path.lexists(self._unresolved_path(day))))
+            where += ' AND NOT closed_isolated(target_date)'
+            # The generic queue can create a missing column, never replace an
+            # existing one. Enrol approved retained replays separately. Filter
+            # before LIMIT so old published days cannot starve missing days.
+            where += ''' AND NOT EXISTS (
+                SELECT 1 FROM registry_upload_current_state current
+                JOIN sheet_vitrina_v1_ready_snapshots published
+                ON published.bundle_version=current.bundle_version
+                WHERE current.slot=1 AND published.as_of_date=temporal_source_closure_state.target_date)'''
             days = [row[0] for row in conn.execute('SELECT target_date FROM temporal_source_closure_state WHERE '
                 + where + ' GROUP BY target_date ORDER BY MIN(COALESCE(last_attempt_at,\'\')),target_date LIMIT 2', args)]
             if not days:
@@ -183,6 +198,92 @@ class ClosedBacklog:
             if live._closure_attempt_is_due(state, now):
                 result[state.target_date].append(state.source_key)
         return {day: keys for day, keys in result.items() if keys}
+
+    def _unresolved_path(self, day):
+        return self.path.with_name('closed-unresolved-' + date.fromisoformat(day).isoformat() + '.json')
+
+    def _late_partial(self, value, day, item, yesterday):
+        """Recognize a spent partial re-fetch *after* an existing publication.
+
+        This is evidence of a conflict, never proof of Ready or a History ack.
+        Only the ordinary single-source ads retry can enter this path.
+        """
+        key = 'ads_compact'
+        if (day >= yesterday or set(item) != {'sources', 'state'} or item['state'] != 'accepted'
+                or set(item['sources']) != {key}
+                or value.get('collection_bundle_version') != value['bundle_version']):
+            return None
+        source = item['sources'][key]
+        anchor, before = source['anchor'], source['before']
+        attempt = source.get('latest_attempt')
+        if (not anchor or not before or anchor == before or source['outcome'] != 'accepted'
+                or not attempt or attempt['state'] != live.CLOSURE_STATE_EXHAUSTED
+                or attempt['attempt_count'] < len(live.CLOSURE_RETRY_BACKOFF_MINUTES)
+                or attempt['last_reason'] != 'ads_partial_observed_not_complete'
+                or attempt['next_retry_at'] or not attempt['accepted_at']
+                or attempt['accepted_at'] != attempt['last_attempt_at']):
+            return None
+        from packages.application.sheet_vitrina_v1_closed_ready_repair import MAX_READY_BYTES
+        identity = value['bundle_version'], day
+        with readonly(self.runtime.db_path) as conn:
+            if self._anchor(key, day, connection=conn) != anchor:
+                raise ClosedBacklogConflict('closed_accepted_source_changed:' + key)
+            state = conn.execute('SELECT * FROM temporal_source_closure_state '
+                'WHERE source_key=? AND target_date=? AND slot_kind=?',
+                (key, day, live.TEMPORAL_SLOT_YESTERDAY_CLOSED)).fetchone()
+            if not state or dict(state) != attempt:
+                return None
+            row = conn.execute("""SELECT snapshot_id,refreshed_at,plan_json FROM sheet_vitrina_v1_ready_snapshots
+                WHERE bundle_version=? AND as_of_date=? AND julianday(refreshed_at)<julianday(?)
+                AND length(CAST(plan_json AS BLOB))<=?""", (*identity, attempt['accepted_at'], MAX_READY_BYTES)).fetchone()
+            if not row:
+                return None
+            inputs = json.loads(row['plan_json']).get('metadata', {}).get('publication_inputs', {})
+            old = inputs.get('consumed', {}).get(canonical([key, day, anchor['snapshot_role']]))
+            if (not old or old == anchor or old != dict(anchor, digest=old.get('digest'))
+                    or not _valid_digest(old.get('digest'))):
+                return None
+            # An unfinished/newer operation, ambiguous identity or a different
+            # build is not the prior publication we are allowed to isolate.
+            publications = conn.execute("""SELECT operation_id,attempt_id,after_digest,inputs_json,state,finished_at
+                FROM sheet_vitrina_v1_ready_publications WHERE bundle_version=? AND as_of_date=?
+                AND ready_required=1 AND (state!='complete' OR finished_at IS NULL OR
+                julianday(finished_at)>=julianday(?)) LIMIT 2""", (*identity, row['refreshed_at'])).fetchall()
+            if len(publications) != 1:
+                return None
+            proof = dict(publications[0])
+            if (proof['state'] != 'complete' or proof['finished_at'] != row['refreshed_at']
+                    or not _valid_digest(proof['after_digest']) or json.loads(proof.pop('inputs_json')).get('build') != inputs):
+                return None
+            proof.update(snapshot_id=row['snapshot_id'], observed_digest=digest(row['plan_json']), consumed=old)
+        # Preserve both hashes even when they disagree. Never certify this row.
+        return dict(unresolved='closed_ready_source_not_consumed:' + key, publication=proof,
+                    exhausted={key: attempt}, dates={day: item}, schema_version=value['schema_version'],
+                    cycle_id=value['cycle_id'], authority=value['authority'], bundle_version=value['bundle_version'],
+                    collection_bundle_version=value['collection_bundle_version'])
+
+    def _isolate_late_partials(self, value, yesterday):
+        from packages.application.web_vitrina_history_store import _atomic
+        warnings = []
+        for day, item in list(value['dates'].items()):
+            record = self._late_partial(value, day, item, yesterday)
+            path = self._unresolved_path(day)
+            if path.is_symlink():
+                raise ClosedBacklogConflict('closed_unresolved_receipt_unsafe')
+            if record is None:
+                if path.exists():
+                    raise ClosedBacklogConflict('closed_unresolved_receipt_changed')
+                continue
+            if not path.exists():
+                _atomic(path, record)
+            if (not path.is_file() or path.stat().st_size > MAX_BYTES * 2
+                    or canonical(json.loads(path.read_bytes())) != canonical(record)):
+                raise ClosedBacklogConflict('closed_unresolved_receipt_changed')
+            warnings.append(dict(source_key='closed_ready', date=day, policy=record['unresolved']))
+            del value['dates'][day]
+        if warnings:
+            self._write(value)
+        return warnings
 
     def _release_exhausted(self, value):
         """Free only proven terminal slots. Never drop an unknown attempt or a Ready debt."""
@@ -347,6 +448,7 @@ class ClosedBacklog:
             from packages.application.sheet_vitrina_v1_closed_ready_repair import retained_candidates
             yesterday = (date.fromisoformat(live.current_business_date_iso(now)) - timedelta(days=1)).isoformat()
             repairs = retained_candidates(self, yesterday=yesterday) if include_retained else {}
+            repairs = {day: r for day, r in repairs.items() if not os.path.lexists(self._unresolved_path(day))}
             selected = dict(list({**{day: list(item['anchors']) for day, item in repairs.items()},
                 **{day: keys for day, keys in selected.items() if day not in repairs}}.items())[:2])
             value = dict(schema_version=1, cycle_id=cycle_id, bundle_version=current.bundle_version,
@@ -372,6 +474,7 @@ class ClosedBacklog:
         processed = set()
         while True:
             released = self._release_exhausted(value)
+            processed.update(released)
             if released and not retained_only and len(processed) < MAX_SOURCES:
                 for day, keys in self._due(exclude=tuple(set(value['dates']) | processed)).items():
                     if len(value['dates']) >= 2:
@@ -474,13 +577,14 @@ class ClosedBacklog:
             raise ClosedBacklogConflict('closed_source_authority_changed')
         if value['bundle_version'] != current.bundle_version:
             raise ClosedBacklogConflict('closed_source_bundle_changed')
+        warnings = self._isolate_late_partials(value, yesterday)
         # Acknowledged retained work has no outstanding source/Ready/native
         # obligation. Recycle only those slots, leaving unresolved dates exact.
         value['dates'] = {day: item for day, item in value['dates'].items()
             if not (item['state'] == 'acknowledged' and 'retained_replay' in item)}
         for day, candidate in sorted(candidates.items()):
             source_count = sum(len(item['sources']) for item in value['dates'].values())
-            if (day in value['dates'] or len(value['dates']) >= 2
+            if (os.path.lexists(self._unresolved_path(day)) or day in value['dates'] or len(value['dates']) >= 2
                     or source_count + len(candidate['anchors']) > MAX_SOURCES):
                 continue
             value['dates'][day] = dict(state='accepted',
@@ -490,10 +594,9 @@ class ClosedBacklog:
         selected = [(day, item) for day,item in value['dates'].items()
             if 'retained_replay' in item and item['state'] not in {'ready','acknowledged'}]
         if not selected:
-            return ()
+            return tuple(warnings)
         from packages.application.fbs_accounting_historical_history import pending_receipt
         pending = pending_receipt(self.runtime)
-        warnings = []
         for day, item in selected:
             item.pop('deferred_reason', None)
             try:
