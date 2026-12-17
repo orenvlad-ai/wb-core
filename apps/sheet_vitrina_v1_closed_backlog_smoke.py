@@ -448,6 +448,38 @@ class BacklogTests(unittest.TestCase):
         with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_ready_source_not_consumed'):
             self.backlog.record_ready(day)
 
+    def test_exhausted_isolation_does_not_bind_a_different_capture_time(self):
+        value, day, key = self._late_accepted()
+        changed = '2026-04-20T08:00:01Z'
+        attempt = value['dates'][day]['sources'][key]['latest_attempt']
+        attempt.update(accepted_at=changed, last_attempt_at=changed)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('UPDATE temporal_source_closure_state SET accepted_at=?,last_attempt_at=? '
+                         'WHERE source_key=? AND target_date=?', (changed,changed,key,day))
+        self.backlog._write(value)
+        self.assertEqual(self.backlog.prepare_retained(CYCLE), ())
+        self.assertIn(day, self.backlog.status()['dates'])
+        self.assertFalse(self.backlog._unresolved_path(day).exists())
+
+    def test_exhausted_restart_planned_cannot_send_after_ready_or_isolation(self):
+        value = self.backlog.collect(CYCLE, include_retained=False)
+        day, key = DAYS[0], 'ads_compact'
+        self.pending(day, key, attempt_count=5)
+        self._existing_column(day, key, self.backlog._anchor(key, day))
+        value['dates'][day] = dict(state='planned', sources={key: dict(
+            anchor=None, before=None, attempt_before=None, outcome='planned')})
+        self.backlog._write(value)
+        with patch.object(self.block, '_load_live_sources', side_effect=AssertionError('duplicate request')):
+            resumed = ClosedBacklog(self.sources).collect('2'*32, include_retained=False)
+            self.assertEqual(resumed['dates'][day]['deferred_reason'], 'closed_publication_already_exists:'+day)
+            self.assertEqual(resumed['dates'][day]['sources'], value['dates'][day]['sources'])
+            with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+                conn.execute('DELETE FROM sheet_vitrina_v1_ready_snapshots WHERE as_of_date=?', (day,))
+            self.backlog._unresolved_path(day).write_text('{}')
+            with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_unresolved_receipt_changed'):
+                ClosedBacklog(self.sources).collect('3'*32, include_retained=False)
+            self.assertEqual(self.backlog.status()['dates'][day]['sources'], value['dates'][day]['sources'])
+
     def test_exhausted_isolation_restart_after_archive_before_detach(self):
         value, day, key = self._late_accepted()
         with patch.object(self.backlog, '_write', side_effect=OSError('interrupted')):

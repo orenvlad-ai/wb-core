@@ -233,6 +233,11 @@ class ClosedBacklog:
                 (key, day, live.TEMPORAL_SLOT_YESTERDAY_CLOSED)).fetchone()
             if not state or dict(state) != attempt:
                 return None
+            captured = conn.execute('SELECT captured_at FROM temporal_source_slot_snapshots '
+                'WHERE source_key=? AND snapshot_date=? AND snapshot_role=?',
+                (key, day, anchor['snapshot_role'])).fetchone()
+            if not captured or captured[0] != attempt['accepted_at']:
+                return None
             row = conn.execute("""SELECT snapshot_id,refreshed_at,plan_json FROM sheet_vitrina_v1_ready_snapshots
                 WHERE bundle_version=? AND as_of_date=? AND julianday(refreshed_at)<julianday(?)
                 AND length(CAST(plan_json AS BLOB))<=?""", (*identity, attempt['accepted_at'], MAX_READY_BYTES)).fetchone()
@@ -528,6 +533,20 @@ class ClosedBacklog:
                 else:
                     source['outcome'] = 'backoff_or_exhausted'
             if eligible:
+                # A planned receipt can predate both the deployment and a
+                # publication. Recheck at the send boundary, including restart.
+                if os.path.lexists(self._unresolved_path(day)):
+                    raise ClosedBacklogConflict('closed_unresolved_receipt_changed')
+                with readonly(self.runtime.db_path) as conn:
+                    current = conn.execute('SELECT bundle_version FROM registry_upload_current_state WHERE slot=1').fetchone()
+                    if not current or current[0] != value['bundle_version']:
+                        raise ClosedBacklogConflict('closed_source_bundle_changed')
+                    published = conn.execute('SELECT 1 FROM sheet_vitrina_v1_ready_snapshots '
+                        'WHERE bundle_version=? AND as_of_date=?', (current[0], day)).fetchone()
+                if published:
+                    item['deferred_reason'] = 'closed_publication_already_exists:' + day
+                    self._write(value)
+                    continue
                 for key in eligible:
                     source = item['sources'][key]
                     source['before'] = self._anchor(key, day)
