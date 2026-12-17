@@ -121,8 +121,11 @@ def fixture(server):
 
 def browser_check(base, revision):
     from playwright.sync_api import sync_playwright
+    from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        # The first PR still uses the check map from its base, before our
+        # explicit browser prerequisite is available to the selector.
+        browser = _launch_chromium(pw)
         page = browser.new_page()
         errors, requests = [], []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
