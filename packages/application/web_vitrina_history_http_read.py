@@ -67,6 +67,7 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         columns.append(column)
     legacy = {day for day, proof in page.get("fulfillment_by_date", {}).items()
               if proof.get("reason") == "legacy_requires_review"}
+    retention = page.get("archive_status", {}).get("publication_retention", {})
     rows = []
     for row in page["rows"]:
         affected = row["row_id"].partition("|")[2] in FULFILLMENT_KEYS
@@ -77,6 +78,19 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
                 cell = [row["row_order"], str(row["row_order"]), *catalog["row_order_cell_template"][2:]]
             elif key.startswith("date:"):
                 cell = row["cells"][key[5:]]
+                reason = retention.get(key[5:], {}).get("reasons", {}).get(row["row_id"])
+                if reason:
+                    note = {
+                        "historical_recalculation": "Новые правила не применены к ранее опубликованной дате.",
+                        "buyout_weights_unproven": "Выкуп не обновлён. Проверьте полноту отчёта и веса заказов.",
+                        "operands_mismatch": "Данные расчёта относятся к разным отчётам.",
+                        "report_older": "Повторный отчёт старше принятого.",
+                        "report_version_conflict": "Для одной версии отчёта получены разные данные.",
+                    }.get(reason, "В повторном отчёте не подтверждены все ранее опубликованные данные.")
+                    cell = list(cell)
+                    for field in ("presentation_reason", "quality_reason"):
+                        slot = CELL_FIELDS.index(field)
+                        cell[slot] = ((cell[slot] or "") + f" Сохранено за {key[5:]}. " + note).strip()
                 if affected and key[5:] in legacy and cell[0] not in (None, ""):
                     cell = list(cell)
                     for field in ("presentation_reason", "quality_reason"):

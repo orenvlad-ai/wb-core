@@ -254,6 +254,26 @@ def _ready_dependency(epoch, contract):
     regional = contract.get("regional_ready_transition", {})
     reader = contract.get("buyer_history_reader_transition", {})
     revision = epoch
+    guard = contract.get("rolling_retention_transition", {})
+    if revision == guard.get("to"):
+        prior = guard.get("previous_hashes", {})
+        added = ["packages/application/day_publication_projection.py",
+                 "packages/application/day_publication_retention.py",
+                 "packages/application/sheet_vitrina_v1_weighted_seller_price.py"]
+        expected = {"packages/application/" + name + ".py" for name in (
+            "day_publication", "day_publication_inputs", "day_publication_protection",
+            "day_sources", "day_stock_sources", "metric_completeness", "metric_day_calculations",
+            "metric_day_evidence", "web_vitrina_weighted_position",
+            "sheet_vitrina_v1_authenticated_buyer", "sheet_vitrina_v1_live_plan",
+            "sheet_vitrina_v1_web_vitrina", "web_vitrina_group_blocks",
+            "web_vitrina_history_live_adapter", "web_vitrina_history_store")}
+        if (not isinstance(prior, dict) or set(prior) != expected or guard.get("added") != added
+                or not hashes.keys() >= expected.union(added)):
+            return epoch
+        hashes = {k: v for k, v in {**hashes, **prior}.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != guard.get("from") or revision != contract.get("day_closure_transition", {}).get("to"):
+            return epoch
     # A fresh READY carries the new FF basis. Do not invalidate frozen READY
     # objects solely because the compiler now protects their old capital.
     ff = contract.get("fulfillment_transition", {})
@@ -538,6 +558,7 @@ class LiveNativeAdapter:
                             for nm, v in decisions.items()
                         })
                 publications = self._publication_proofs(conn, tables, bindings)
+                self.ready_keys = {b.date: b.source_key for b in bindings if b.source_key}
                 for binding in bindings:
                     per_day[binding.date]["ready"] = asdict(by_key[binding.source_key]) if binding.source_key else None
                     if binding.source_key in publications:
@@ -635,7 +656,10 @@ class LiveNativeAdapter:
                 epoch = digest(epoch_parts)
                 # The proof above retains original Ready identities. New day objects
                 # get a distinct structural catalog even with an old Ready donor.
-                self.context = {"template_rows": active_labels, "facilities": list(facilities.values()),
+                # Old PENDING objects were compiled without dated retention.
+                # Change the compiler context, not the accepted Ready dependency.
+                self.context = {"publication_retention": 1,
+                    "template_rows": active_labels, "facilities": list(facilities.values()),
                     "history_scope_keys": sorted(scope_ids), "history_scope_identities": history_identities,
                     "inventory_catalog_present": bool(captures), "legacy_wb_present": any(nodes[k]["legacy"] for k in keys),
                     "static_config": {"proof": static, "dependency_epoch": epoch}}
@@ -1136,8 +1160,14 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
                 return current if adapter.fence == initial_fence else {**current, "publication_fence": "changed"}
             def compile_day(day):
                 from packages.application.fulfillment_history import protect_past
-                return protect_past(store, old, compiler.compile(day), business_day=business_day,
+                unit = protect_past(store, old, compiler.compile(day), business_day=business_day,
                                     deadline=deadline_monotonic, historical_receipt=adapter.historical_receipt)
+                if not rolling14 or day >= business_day:
+                    return unit
+                from packages.application.day_publication_retention import protect_rolling, ready_evidence
+                issues, reports = ready_evidence(runtime, day, adapter.ready_keys.get(day))
+                return protect_rolling(store, old, unit, business_day=business_day, deadline=deadline_monotonic,
+                                       issues=issues, reports=reports)
 
             result = store.update(vector=vector, catalog=compiler.catalog, compile_day=compile_day,
                 revalidate=revalidate, max_recomputes=max_recomputes,

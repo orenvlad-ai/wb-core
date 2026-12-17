@@ -6,7 +6,7 @@ import re
 
 from packages.application.ads_spend_presentation import REASONS as SPEND_ISSUES
 from packages.application.metric_day_evidence import (
-    ADS, BUYER, CAPITAL, ORDERS, SEARCH, SELLER, STOCK, WB, Evidence, instant, number,
+    ADS, BUYER, CAPITAL, DISCOUNT, ORDERS, SEARCH, SELLER, STOCK, WB, Evidence, discount_conflicts, instant, number,
 )
 from packages.application.metric_directory_catalog import (
     INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_FBS_TOTAL_KEY, RATIOS,
@@ -196,6 +196,9 @@ _MESSAGES = {
     "assortment_unknown": "Требуется сверка ассортимента на дату.",
     "activity_unknown": "Не подтверждены заказы и остатки за весь день.",
     "source_missing": "Нет подтверждённого отчёта.",
+    "source_mismatch": "Отчёт относится к другому источнику.",
+    "date_unconfirmed": "Дата отчёта не подтверждена.",
+    "stock_snapshot_missing": "Нет принятого вечернего снимка остатков за день.",
     "wrong_date": "Дата отчёта не совпадает.",
     "stale": "Свежесть отчёта не подтверждена.",
     "coverage_unknown": "Полный охват источника не подтверждён.",
@@ -204,6 +207,7 @@ _MESSAGES = {
     "fact_missing": "Нет подтверждённого значения в источнике.",
     "not_published": "В публикации нет обязательного значения.",
     "different_value": "Опубликованное значение отличается от подтверждённого.",
+    "discount_observation_conflict": "Источник не подтверждает этот замер СПП за день.",
     "order_pair": "Не совпадают количество и сумма заказов за день.",
     "ctr_mismatch": "Открытия API и отчёта продавца несопоставимы.",
     "zero_base": "Есть действия при нулевом основании.",
@@ -260,7 +264,7 @@ def _same_day(stamp, day):
 class _Day:
     """Check final cells on the full dated scope. Never compute or replace metric values."""
 
-    def __init__(self, context, values, today, buyout, spend_issues):
+    def __init__(self, context, values, today, buyout, spend_issues, presentations):
         self.proof = Evidence(context)
         self.values = values
         self.policies = context["rules"]["policies"]
@@ -271,6 +275,9 @@ class _Day:
         self.waiting = today < self.due
         self.buyout = buyout
         self.spend_issues = spend_issues
+        self.discount_conflicts = set(context.get("discount_conflicts", ()))
+        if presentations is not None:
+            self.discount_conflicts.update(discount_conflicts(context, presentations))
 
     def value(self, nm, key):
         return self.values.get(f"SKU:{nm}|{key}")
@@ -305,7 +312,9 @@ class _Day:
                 return Check(False, note="Вне ассортимента на дату.")
             if member not in ("in", "new"):
                 return _failed("catalog", "assortment_unknown", nm)
-            if proof.activity[nm] == "inactive":
+            # An inactive SKU can still be an operand of a previously published
+            # discount. Its activity and all other metric obligations stay unchanged.
+            if proof.activity[nm] == "inactive" and not (key == DISCOUNT and nm in (proof.buyer_applicable or ())):
                 return Check(False, note="Подтверждено отсутствие заказов и положительных остатков.")
         inputs = spec["inputs"]
         if inputs == ["facilities"]:
@@ -320,6 +329,11 @@ class _Day:
         value = self.value(nm, key)
         if key == "buyoutPercent":
             return self._buyout(nm, value)
+        if (key in ("orderCount", "orderSum") and spec["gap"] == "no_orders_in_full_report"
+                and spec["sources"] == [ORDERS] and nm in proof.order_omissions):
+            if all(self.value(nm, field) in (None, "") for field in ("orderCount", "orderSum")):
+                return Check(False, note="В полном отчёте нет заказа.")
+            return _failed(ORDERS, "order_pair", nm)
         for source in spec["sources"]:
             error = proof.issue(source, nm)
             if error:
@@ -383,10 +397,6 @@ class _Day:
             count = proof.fact(ORDERS, nm, "orderCount")
             amount = proof.fact(ORDERS, nm, "orderSum")
             expected = proof.expected_orders(nm)
-            if (not count and not amount and nm not in proof.ordered and expected in (None, 0)
-                    and (proof.members.get(str(nm)) == "out" or proof.activity[nm] == "inactive")
-                    and value in (None, "")):
-                return Check(False, note="В полном отчёте нет заказа.")
             qty, rub = count.get("value"), amount.get("value")
             if (not number(qty) or qty < 0 or int(qty) != qty or not number(rub) or rub < 0
                     or (qty == 0 and (rub != 0 or nm in proof.ordered))
@@ -446,6 +456,14 @@ class _Day:
                             fact.get("same_pair") is False or not _same_day(seller, self.day)
                             or abs((seller - stamp).total_seconds()) > 300))):
                     return _failed(key, "price_pair", nm)
+                if key == DISCOUNT and number(value):
+                    receipt = proof.sources[BUYER]
+                    if (receipt.get("sealed_observation")
+                            and (receipt.get("projection_binding") or fact.get("observation_reference"))
+                            and number(fact.get("source_value")) and value != fact["source_value"]):
+                        return _failed(BUYER, "different_value", nm)
+                    if nm in self.discount_conflicts and _confirmed(value, fact):
+                        return _failed(BUYER, "discount_observation_conflict", nm)
         if spec["gap"] == "zero_quantity":
             qty = self.value(nm, spec["inputs"][0]) if spec["inputs"] else fact.get("quantity")
             if not number(qty) or qty < 0:
@@ -523,7 +541,7 @@ class _Day:
             errors.add(Issue(key, "rule_unknown"))
         if not waiting:
             for source in spec["sources"]:
-                error = self.proof.issue(source)
+                error = self.proof.scope_issue(source)
                 if error:
                     errors.add(Issue(source, error))
             if key == "buyoutPercent" and any(
@@ -565,6 +583,18 @@ class _Day:
                 if (accepted.included_pair_count != len(required) or accepted.value is None
                         or abs(float(accepted.value) - self.values[row_id]) > 0.000001):
                     errors.add(Issue(row_id, "buyout_weight"))
+            elif present and key == DISCOUNT and level == "GROUP" and self.proof.buyer_missing:
+                # The producer withholds *all* aggregates for a partial answer.
+                # Verify only a fully observed group against its signed operands.
+                selected = self.proof.buyer_applicable.intersection(members)
+                if not selected or selected != set(actual):
+                    errors.add(Issue(row_id, "incomplete_calculation"))
+                else:
+                    amounts = [self.proof.fact(BUYER, n, DISCOUNT)["value"] for n in actual]
+                    if abs(self.values[row_id] - sum(amounts) / len(amounts)) > 0.000001:
+                        errors.add(Issue(row_id, "different_value"))
+                    else:
+                        note = f"В группе подтверждено {len(actual)} из {len(required)} SKU. Ответ по магазину неполный."
             elif present and not errors:
                 fact = self.proof.calculation(spec, row_id, members)
                 if not fact:
@@ -611,14 +641,14 @@ def _source_details(receipt):
     return details
 
 
-def evaluate_day(context, *, values, today, buyout=None, spend_issues=None):
+def evaluate_day(context, *, values, today, buyout=None, spend_issues=None, presentations=None):
     """The input is a full, unfiltered publication indexed by existing row_id.
 
     A complete *coverage* result is not a publication acknowledgement. Never
     supply a page subset to the day decision. Buyout weights come from the
     separately admitted D+6 observation, independent of original order counts.
     """
-    day = _Day(context, values, today, buyout, spend_issues or {})
+    day = _Day(context, values, today, buyout, spend_issues or {}, presentations)
     proof = day.proof
     groups = {"TOTAL": sorted(proof.catalog)}
     for n in sorted(proof.catalog):
@@ -642,8 +672,8 @@ def evaluate_day(context, *, values, today, buyout=None, spend_issues=None):
         if role in parts:
             counts[policy["group"]] += 1
             for source in {s for spec in levels.values() for s in spec["sources"]}:
-                if proof.issue(source):
-                    parts[role].add(Issue(source, proof.issue(source)))
+                if proof.scope_issue(source):
+                    parts[role].add(Issue(source, proof.scope_issue(source)))
             expected = ({"TOTAL"} if key == "fin_storage_fee_total" else
                         {"SKU"} if key == "buyer_wallet_price_rub" else
                         {"TOTAL", "GROUP"} if key == "weighted_search_position" else {"TOTAL", "GROUP", "SKU"})
@@ -711,6 +741,8 @@ def coverage_operands(by_date, requested):
                 inputs.append(levels["SKU"]["key"])
             if key == "buyoutPercent":
                 inputs.append("orderCount")
+            if key in ("orderCount", "orderSum"):
+                inputs.append("orderSum" if key == "orderCount" else "orderCount")
             if key == "position_avg":
                 inputs.extend(("views_current", "orders_current", "orderCount"))
             if inputs == ["facilities"]:
@@ -737,7 +769,14 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
         # that verdict for the SKU, its aggregates and economic dependencies.
         codes = {reason: code for code, reason in SPEND_ISSUES.items()}
         spend_issues = {}
+        total = "TOTAL|avg_" + DISCOUNT
+        discount_cells = {rid: data for rid, data in presentations.items() if rid.endswith("|avg_" + DISCOUNT)}
+        if total not in discount_cells:
+            discount_cells[total] = (compact_operands or {}).get(total, {}).get("presentation_by_date", {})
         for nm in context["fact_nm_ids"]:
+            rid = f"SKU:{nm}|{DISCOUNT}"
+            discount_cells[rid] = presentations.get(
+                rid, (compact_operands or {}).get(rid, {}).get("presentation_by_date", {}))
             rid = f"SKU:{nm}|ads_sum"
             by_day = presentations.get(rid, (compact_operands or {}).get(rid, {}).get("presentation_by_date", {}))
             info = by_day.get(day, {})
@@ -745,7 +784,7 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
             if info.get("source") == "ads_partial_observed_v1" and reason in codes:
                 spend_issues[nm] = codes[reason]
         decision = evaluate_day(context, values=values, today=today, buyout=(buyout_by_date or {}).get(day),
-                                spend_issues=spend_issues)
+                                spend_issues=spend_issues, presentations=discount_cells)
         proxy = context.get("proxy_v4")
         scopes = proxy.get("scopes") if isinstance(proxy, dict) else None
         excluded = {k for identity, policy in context["rules"]["policies"].items()
@@ -786,6 +825,14 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
                 info["quality_reason"] = check["quality_reason"]
             if state in ("partial", "unknown_scope"):
                 info["tone"] = "warning"
+                if key in (DISCOUNT, "avg_" + DISCOUNT):
+                    reason = check["quality_reason"]
+                    if key != DISCOUNT and state == "partial":
+                        reason = (f"Подтверждено {len(check['received_nm_ids'])} из "
+                                  f"{len(check['required_nm_ids'])} SKU. " + reason)
+                    info.update(reason=reason, quality_reason=reason)
+                    if number(values.get(rid)):
+                        info.update(state="unconfirmed", quality_state="partial")
             elif (legacy_warning and info.get("source") == "ads_partial_observed_v1"
                   and state == "complete" and ADS in check.get("sources", [])):
                 reason = check["quality_reason"] or "Проверены все обязательные данные за день."

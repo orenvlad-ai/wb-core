@@ -245,6 +245,41 @@ def _reason(part, result, raw, proof, now):
     return 'directory_incomplete' if 'directory_incomplete' in codes else 'metric_coverage_incomplete'
 
 
+def _order_omissions(proof, source, receipt, decision, blanks):
+    """Bind only missing order pairs qualified by the same dated evaluator.
+
+    A 0309 decision is not a blanket exemption for other funnel fields, a
+    failed report or an unavailable projected cell. Older readers have none.
+    """
+    from packages.application import metric_day_evidence as ev
+    candidates = getattr(proof, 'order_omissions', None)
+    if (not candidates or not source['complete'] or not source['fresh']
+            or not proof.order_roster_known or not proof.scope_version
+            or receipt.get('response_complete') is not True or receipt.get('preview')
+            or ev.ids(receipt.get('requested_nm_ids')) != proof.catalog
+            or ev.ids(receipt.get('received_nm_ids')) != proof.covered[ev.ORDERS]):
+        return {}
+    absent = proof.catalog - proof.covered[ev.ORDERS]
+    if ev.ids(receipt.get('missing_nm_ids')) != absent:
+        return {}
+    blocked = {issue['nm_id'] for cell in decision['cells'].values() if cell['role'] == 'main'
+               for issue in cell['reasons'] if issue['source'] == ev.ORDERS}
+    qualified = {}
+    # A SKU may also be returned for a different funnel metric without
+    # either order field. The omission concerns only the order pair.
+    for nm in sorted((candidates & proof.catalog) - blocked):
+        if (nm in proof.ordered or proof.original_orders.get(str(nm), 0)
+                or any(f'SKU:{nm}|{field}' not in blanks or str(nm) in receipt['sku_values'][field]
+                       for field in ('orderCount', 'orderSum'))):
+            continue
+        member = proof.members[str(nm)]
+        if member != 'out' and proof.activity[nm] != 'inactive':
+            continue
+        qualified[str(nm)] = dict(day=proof.day, source=ev.ORDERS, version=source['version'],
+            scope_version=proof.scope_version, reason='outside_assortment' if member == 'out' else 'inactive')
+    return qualified
+
+
 def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common):
     from packages.application import metric_day_evidence as ev
     day = context['day']
@@ -253,6 +288,7 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
     keys = {k for dependencies in required.values() for k in dependencies}
     expected = {key: set() for key in keys}
     missing_fields = {key: set() for key in keys}
+    missing_funnel_fields = {}
     originals = {p['levels']['SKU']['key'] for p in policies.values()
                  if 'SKU' in p['levels'] and not p['levels']['SKU']['inputs']}
     cells, blanks = {}, {}
@@ -274,7 +310,12 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
             elif (not issue and any(i['code'] in (
                     'order_pair', 'fact_missing', 'not_published') for i in check['reasons'])
                     and not ev.number(proof.fact(source, nm, metric).get('value'))):
-                missing_fields[source].add(nm)
+                if source == ev.ORDERS:
+                    # A returned order row may lack another funnel field.
+                    # Keep its physical identity and queue that gap separately.
+                    missing_funnel_fields.setdefault(str(nm), []).append(metric)
+                else:
+                    missing_fields[source].add(nm)
         row = rows.get(rid)
         if (not row or check['completeness_state'] != 'complete' or check['reasons']
                 or check['missing_sku_count'] != 0 or check['received_nm_ids'] != check['required_nm_ids']
@@ -301,6 +342,21 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
     verdict = decision['parts'][part]
     reasons = verdict['reasons']
     problem = _reason(part, verdict, raw, proof, now)
+    retained = {k: item['reason'] for k, item in common.get('retained_sources', {}).items() if k in keys}
+    omissions = {}
+    if (part == 'main' and ev.ORDERS in sources
+            and retained.get(ev.ORDERS) in (None, 'observation_missing', 'operands_mismatch')):
+        omissions = _order_omissions(proof, sources[ev.ORDERS], raw.get(ev.ORDERS, {}), decision, blanks)
+    if retained:
+        # Keep just the evaluated blank pairs for _excused_orders to check
+        # against previously accepted numbers. A retained cart or any other
+        # displayed number remains ineligible for a new confirmation.
+        problem = problem or 'publication_retained'
+        pairs = {f'SKU:{n}|{key}' for n in omissions for key in ('orderCount', 'orderSum')}
+        for rid, deps in required.items():
+            if rid not in pairs and not retained.keys().isdisjoint(deps):
+                cells.pop(rid, None)
+                blanks.pop(rid, None)
     if part == 'finance' and problem != 'finance_amount_mismatch':
         source = sources.get(ev.FINANCE)
         # Only the collector's terminal decision for this exact slot can
@@ -316,6 +372,12 @@ def _part(conn, runtime, context, proof, raw, decision, rows, part, now, common)
         missing_nm_ids=verdict['missing_nm_ids'], unknown_scope=verdict['unknown_scope'],
         rules=rules, inputs=_pins(conn, runtime, day, part, keys),
         receipts=digest({key: raw.get(key) for key in sorted(keys)}))
+    if retained:
+        evidence['retained_sources'] = retained
+    if missing_funnel_fields:
+        evidence['missing_funnel_fields'] = {n: sorted(fields) for n, fields in missing_funnel_fields.items()}
+    if omissions:
+        evidence['order_omissions'] = omissions
     excluded = {k: sorted(proof.projected_zeros[k]) for k in keys if proof.projected_zeros.get(k)}
     if excluded:
         evidence['later_creation_zero_rows'] = excluded
@@ -367,11 +429,13 @@ class DayPublicationInputs:
         scope = public['day_scopes'][day]
         context = meta['metric_completeness_by_date'][day]
         raw = meta['day_sources_v1'][day]
+        from packages.application.day_publication_retention import RETAINED
         if context['rules']['version'] != rules_digest(context['rules']['policies']):
             raise DayChanged('day_rules_changed')
         shadow = meta.get('refresh_diagnostics', {}).get('sku_catalog_completeness_shadow', {})
         observations = {n: item['observations'] for n, item in shadow.get('by_date', {}).get(day, {}).items()}
         common = dict(mode=public['mode'], legacy=public.get('legacy_closure_nm_ids', []),
+            retained_sources=meta.get(RETAINED, {}).get(day, {}),
             observations=observations, bundle=state.bundle_version, facilities=context['facilities'],
             fbs_source=ev.FBS if ev.FBS in raw or 'fbs_version' in raw.get(ev.STOCK, {}) else None)
         if (context['day'] != day or context['catalog_version'] != public['catalog_version']
@@ -395,7 +459,8 @@ class DayPublicationInputs:
             from packages.application.metric_day_proxy import recheck_proxy
             context = recheck_proxy(conn, context, meta)
             decision = evaluate_day(context, values={rid: row['fields'][0] for rid, row in rows.items()},
-                                    today=current_business_date_iso(now))
+                                    today=current_business_date_iso(now),
+                                    presentations=meta.get('server_cell_presentation'))
             proof = ev.Evidence(context)
             packed_plan = _pack(_serialize_sheet_vitrina_plan(plan))
             common['plan_id'] = packed_plan[0]

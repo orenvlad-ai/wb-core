@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -71,6 +72,211 @@ def projection(values):
             cell = replace(cell, group_id='group:other')
         result[rid] = asdict(cell)
     return result
+
+
+class OrderCoverageTests(unittest.TestCase):
+    """0309 boundary. Supply its dated verdict without changing the metric evaluator."""
+    duo, left, right = 2363599264, 2180551818, 2180606822
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.runtime = SimpleNamespace(db_path=root / 'test.db', runtime_dir=root,
+            load_temporal_source_closure_state=lambda **kw: None)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn:
+            conn.execute('CREATE TABLE temporal_source_closure_state (state,attempt_count,last_reason,'
+                         'last_attempt_at,source_key,target_date,slot_kind)')
+        self.now = datetime.fromisoformat(STAMP) + timedelta(minutes=1)
+
+    def example(self, *, inactive=True, ordered=False, present=False, legacy=False, other_field=False, change=None,
+                lost_cart=False):
+        from packages.application.cycle_catalog_scopes import CycleCatalogScopes
+        active = tuple(range(101, 195))
+        ids = (*active, self.left, self.right, self.duo)
+        received = (*active, self.duo) if present else active
+        omitted = set(ids) - set(received)
+        states = {n: dict(product_type='other', in_assortment=n != self.duo,
+                      assortment_state='included' if n != self.duo else 'excluded') for n in ids}
+        roster = CycleCatalogScopes('catalog-97', 'unified', ids, active, {DAY: ids[:-1]},
+            (), (), {DAY: states}, {}, tuple(dict(nm_id=n, item_id=str(n)) for n in ids))
+        def fact(x):
+            return dict(known=True, row_present=x is not None, value=x, business_date=DAY,
+                        day_coverage='complete', verified_absence=x is None)
+        facts = {n: dict(orders=fact(1 if n in received or ordered and n == self.duo else None)) for n in ids}
+        if inactive:
+            for n in (self.left, self.right):
+                facts[n].update(wb_stock=fact(0), fbs_stock=fact(None))
+        scope = roster.day_scope(DAY, facts)
+        fields = ('orderCount', 'orderSum')
+        columns = {k: {str(n): 1 if k == 'orderCount' else 469 for n in received} for k in fields}
+        response = list(received)
+        if other_field:
+            response.append(self.duo)
+            columns['cartCount'] = {str(self.duo): 2}
+        raw = dict(observation(ev.ORDERS, list(ids), columns), received_nm_ids=response,
+                   missing_nm_ids=sorted(set(ids) - set(response)), version='sha256:' + digest(columns))
+        if change:
+            raw.update(change)
+        normalized = ev._source_receipt(raw)
+        proof = SimpleNamespace(day=DAY, sources={ev.ORDERS: normalized}, catalog=set(ids),
+            scope_version=scope['scope_version'], order_roster_known=True, original_orders={},
+            covered={ev.ORDERS: set(response)}, ordered=set(scope['ordered_nm_ids']),
+            members={str(n): 'out' if n == self.duo else 'in' for n in ids},
+            activity={n: 'inactive' if inactive and n in (self.left, self.right) else 'unknown' for n in ids},
+            projected_zeros={}, issue=lambda key, nm=None: ev._receipt_issue(key, normalized, DAY, set(ids)))
+        if not legacy:
+            proof.order_omissions = omitted if inactive else {self.duo}
+        policies = {k: dict(role='main', levels=dict(SKU=dict(key=k, inputs=[], sources=[ev.ORDERS])))
+                    for k in fields}
+        context = dict(day=DAY, rules=dict(version='v1', policies=policies), day_scope=scope, fact_nm_ids=list(ids))
+        checks, values = {}, {}
+        for n in ids:
+            for k in fields:
+                rid = f'SKU:{n}|{k}'
+                values[rid] = columns[k].get(str(n))
+                need = n in received or not inactive and n != self.duo
+                missing = need and n not in received
+                checks[rid] = dict(role='main', sources=[ev.ORDERS], required=need,
+                    required_nm_ids=[n] if need else [], received_nm_ids=[n] if n in received else [],
+                    completeness_state='partial' if missing else 'complete', missing_sku_count=int(missing),
+                    quality_reason='' if need else 'no_order_pair',
+                    reasons=[dict(nm_id=n, code='not_covered', source=ev.ORDERS)] if missing else [])
+        verdict = dict(coverage_complete=inactive, reasons=[], unknown_scope=False,
+                       missing_nm_ids=[] if inactive else [self.left, self.right])
+        common = {}
+        if lost_cart:
+            policies['cartCount'] = dict(role='main', levels=dict(
+                SKU=dict(key='cartCount', inputs=[], sources=[ev.ORDERS])))
+            proof.fact = lambda *args: {}
+            for n in ids:
+                rid = f'SKU:{n}|cartCount'
+                values[rid] = 2 if n in received else None
+                checks[rid] = dict(checks[f'SKU:{n}|orderCount'])
+            # The 101 cart is displayed from the preceding Ready. Its field
+            # is missing on this receipt, independent of the three blanks.
+            checks['SKU:101|cartCount'].update(completeness_state='partial', received_nm_ids=[],
+                missing_sku_count=1, reasons=[dict(nm_id=101, source=ev.ORDERS, code='fact_missing')])
+            verdict.update(coverage_complete=False, missing_nm_ids=[101])
+            common['retained_sources'] = {ev.ORDERS: dict(reason='observation_missing')}
+        decision = dict(cells=checks, parts={'main': verdict})
+        with readonly(self.runtime.db_path) as conn, patch.object(bridge, '_rules', return_value=policies), \
+                patch.object(bridge, '_pins', return_value='fixed'):
+            data = bridge._part(conn, self.runtime, context, proof, {ev.ORDERS: raw}, decision,
+                                projection(values), 'main', self.now, common)
+        data['sources'] = {k: pub.Source(**v) for k, v in data['sources'].items()}
+        data['cells'] = {k: pub.Cell(**v) for k, v in data['cells'].items()}
+        return pub.DayInputs(scopes=roster, **data)
+
+    def service(self):
+        # Recreate on each call to exercise persisted decisions after restart.
+        return pub.DayPublication(self.runtime, self.runtime.runtime_dir / 'history',
+            now=lambda: self.now, read_inputs=lambda *args: self.current)
+
+    def observe(self, op):
+        return self.service().observe(DAY, 'main', operation_id=op, planned_at=STAMP,
+                                      started_at=self.now.isoformat())
+
+    def test_only_qualified_pair_leaves_retry_and_receipts_keep_actual_ids(self):
+        self.current = self.example(inactive=False)
+        first = self.observe('partial')
+        source = first['accepted']['sources'][ev.ORDERS]
+        self.assertEqual((len(source['requested'][1:]), len(source['received'][1:])), (97, 94))
+        self.assertEqual(set(first['accepted']['evidence']['order_omissions']), {str(self.duo)})
+        retry, = self.service().due(DAY, 'main')
+        self.assertEqual(retry['missing'], [f'sku:{self.left}', f'sku:{self.right}'])
+        self.assertEqual(retry['coverage'], source['requested'])
+        self.current = self.example()
+        self.now += timedelta(minutes=1)
+        self.assertEqual(self.observe('partial'), first)
+        qualified = self.observe('qualified')['accepted']
+        self.assertFalse(qualified['reason'])
+        self.assertFalse(qualified['gaps'])
+        self.assertEqual(qualified['sources'][ev.ORDERS], source)
+        self.assertEqual(len(qualified['evidence']['order_omissions']), 3)
+        self.assertEqual(self.service().due(DAY, 'main')[0]['action'], 'verify')
+        self.assertIsNone(pub.committed_result(self.runtime, DAY, 'main')['confirmation'])
+
+    def test_actual_order_stays_and_late_blank_cannot_erase_it(self):
+        from packages.application.day_publication_protection import preserve_source
+        self.current = self.example(present=True)
+        first = self.observe('real')
+        real = first['accepted']
+        rid = f'SKU:{self.duo}|orderSum'
+        self.assertFalse(real['reason'])
+        self.assertEqual(real['cells'][rid]['fields'][0], 469)
+        self.assertNotIn(str(self.duo), real['evidence']['order_omissions'])
+        # The process stopped before publishing Ready. A later otherwise
+        # admissible blank pair cannot erase either operand or suppress repair.
+        self.now += timedelta(minutes=1)
+        self.current = self.example()
+        later = self.observe('blank')
+        self.assertEqual(later['accepted']['reason'], 'accepted_value_missing')
+        self.assertEqual(later['retained'], first['retained'])
+        self.assertNotIn(rid, later['accepted']['cells'])
+        retry, = self.service().due(DAY, 'main')
+        self.assertEqual(retry['missing'], ['sku:' + str(self.duo)])
+        self.assertNotIn(str(self.duo), later['accepted']['evidence']['order_omissions'])
+        with readonly(self.runtime.db_path) as conn:
+            self.assertFalse(preserve_source(conn, DAY, ev.ORDERS))
+        self.now += timedelta(minutes=1)
+        self.current = self.example(present=True)
+        restored = self.observe('restored')
+        self.assertEqual(restored['accepted']['cells'][rid]['fields'][0], 469)
+        self.assertEqual(self.service().due(DAY, 'main')[0]['action'], 'verify')
+
+    def test_row_received_for_a_different_field_cannot_override_earlier_orders(self):
+        self.current = self.example(present=True)
+        real = self.observe('real')
+        self.now += timedelta(minutes=1)
+        self.current = self.example(other_field=True)
+        later = self.observe('cart_only')
+        self.assertIn(f'sku:{self.duo}', later['accepted']['sources'][ev.ORDERS]['received'])
+        self.assertEqual(later['retained'], real['retained'])
+        retry, = self.service().due(DAY, 'main')
+        self.assertEqual(retry['missing'], [f'sku:{self.duo}'])
+
+    def test_without_matching_evidence_the_source_stays_incomplete(self):
+        cases = [self.example(legacy=True), self.example(ordered=True)]
+        for change in (dict(response_complete=False), dict(fresh=False), dict(missing_nm_ids=[]),
+                       dict(source_as_of_date=TODAY), dict(unpaired_order_ids=[self.duo])):
+            cases.append(self.example(change=change))
+        original = self.example()
+        for change in (dict(version='foreign'), dict(day=TODAY), dict(scope_version='old')):
+            altered = self.example()
+            altered.evidence['order_omissions'][str(self.duo)].update(change)
+            cases.append(altered)
+        cases.append(replace(original, allowed_blanks={k: v for k, v in original.allowed_blanks.items()
+                                                      if k != f'SKU:{self.duo}|orderSum'}))
+        for candidate in cases:
+            accepted = pub._assessment(candidate)
+            self.assertIn('sku:' + str(self.duo), accepted['gaps'][ev.ORDERS]['missing'])
+            self.assertNotIn('sku:' + str(self.duo), accepted['sources'][ev.ORDERS]['received'])
+
+    def test_retained_cart_retries_only_the_gap_without_excusing_a_prior_order(self):
+        self.current = self.example(lost_cart=True)
+        first = self.observe('retained')
+        accepted = first['accepted']
+        self.assertEqual(accepted['gaps'][ev.ORDERS]['missing'], ['sku:101'])
+        self.assertEqual(accepted['evidence']['missing_funnel_fields'], {'101': ['cartCount']})
+        self.assertEqual(len(accepted['evidence']['order_omissions']), 3)
+        self.assertEqual(len(accepted['sources'][ev.ORDERS]['received'][1:]), 94)
+        self.assertFalse(accepted['cells'])
+        self.assertEqual(self.observe('retained'), first)
+        self.assertEqual(self.service().due(DAY, 'main')[0]['missing'], ['sku:101'])
+        self.assertIsNone(pub.committed_result(self.runtime, DAY, 'main')['confirmation'])
+        self.current = self.example(present=True)
+        self.now += timedelta(minutes=1)
+        good = self.observe('order')
+        self.assertFalse(good['accepted']['reason'])
+        self.current = self.example(lost_cart=True)
+        self.now += timedelta(minutes=1)
+        later = self.observe('retry')
+        self.assertEqual(later['retained'], good['retained'])
+        self.assertEqual(self.service().due(DAY, 'main')[0]['missing'], ['sku:101', f'sku:{self.duo}'])
+        self.assertNotIn(str(self.duo), later['accepted']['evidence']['order_omissions'])
+        self.assertEqual(later['retained'][f'SKU:{self.duo}|orderSum']['cell']['fields'][0], 469)
+        self.assertIsNone(pub.committed_result(self.runtime, DAY, 'main')['confirmation'])
 
 
 class BridgeTests(unittest.TestCase):
@@ -166,6 +372,35 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn('TOTAL|buyoutPercent', coverage['required'])
         self.assertNotIn(ev.FINANCE, coverage['sources'])
 
+    def test_retained_search_is_not_a_new_confirmation_or_an_extra_fetch(self):
+        from packages.application.day_publication_retention import RETAINED
+        initial = self.observe()['accepted']
+        self.now += timedelta(minutes=1)
+        candidate = self.plan()
+        marker = {DAY: {ev.SEARCH: {'reason': 'report_incomplete'}}}
+        candidate = replace(candidate, metadata={**candidate.metadata, RETAINED: marker})
+        main = self.observe('main', candidate, 'retry')
+        finance = self.observe('finance', candidate, 'retry')
+        self.start()
+        for part, body in (('main', main), ('finance', finance)):
+            self.assertEqual(pub.status(self.runtime, DAY, part), body)
+            with readonly(self.runtime.db_path) as conn:
+                rebuilt = self.provider.candidate(conn, DAY, part)
+                self.assertEqual(rebuilt.metadata[RETAINED], marker)
+        accepted = main['accepted']
+        self.assertEqual(accepted['reason'], 'publication_retained')
+        self.assertEqual(set(accepted['cells']), {rid for rid in initial['cells']
+                         if ev.SEARCH not in initial['required'][rid]})
+        self.assertFalse(accepted['gaps'])
+        self.assertEqual(self.service.due(DAY, 'main'), [])
+        self.assertIsNone(pub.committed_result(self.runtime, DAY, 'main')['confirmation'])
+        self.assertFalse(finance['accepted']['reason'])
+        self.assertNotIn('retained_sources', finance['accepted']['evidence'])
+        self.now += timedelta(minutes=1)
+        recovered = self.observe(operation='recovered')['accepted']
+        self.assertFalse(recovered['reason'])
+        self.assertEqual(recovered['cells'], initial['cells'])
+
     def test_missing_sources_and_exhaustion(self):
         self.execute_sql('''INSERT INTO temporal_source_closure_state
             (source_key,target_date,slot_kind,state,attempt_count,last_reason)
@@ -241,6 +476,20 @@ class BridgeTests(unittest.TestCase):
         with readonly(self.runtime.db_path) as conn, self.assertRaisesRegex(pub.DayChanged, 'day_catalog_changed'):
             self.provider(conn, DAY, 'main')
 
+    def test_missing_funnel_field_does_not_turn_a_received_sku_into_an_absent_row(self):
+        report = self.receipts[ev.ORDERS]
+        del report['facts']['101']['cartCount']
+        del report['sku_values']['cartCount']['101']
+        self.values['SKU:101|cartCount'] = None
+        accepted = self.observe()['accepted']
+        self.assertEqual(accepted['sources'][ev.ORDERS]['received'][1:], ['sku:101', 'sku:102'])
+        self.assertEqual(report['received_nm_ids'], IDS)
+        self.assertEqual(accepted['evidence']['missing_funnel_fields'], {'101': ['cartCount']})
+        self.assertEqual(accepted['gaps'][ev.ORDERS]['reason'], 'fact_missing')
+        retry, = self.service.due(DAY, 'main')
+        self.assertEqual(retry['source_key'], ev.ORDERS)
+        self.assertEqual(retry['missing'], ['sku:101'])
+
     def test_report_with_missing_field_queues_only_that_source(self):
         del self.receipts[ev.SELLER]['facts']['101']['view_count']
         del self.receipts[ev.SELLER]['sku_values']['view_count']['101']
@@ -273,6 +522,185 @@ class BridgeTests(unittest.TestCase):
         plan = self.plan()
         plan.metadata['metric_completeness_by_date'][DAY]['sources'][ev.FINANCE]['version'] = 'older'
         self.assertEqual(self.observe('finance', plan=plan, operation='stale')['reason'], 'finance_unreconciled')
+
+    def position_plan(self, weights, version, *, search=True, orders=True, positions=(10, 30)):
+        def report(source, columns):
+            measures = {k: {str(n): v for n, v in zip(IDS, col)} for k, col in columns.items()}
+            return dict(observation(source, IDS, measures), source_observed_at=self.now.isoformat(), version=version)
+        amounts = [weights[0] * 100, weights[1] * 200]
+        self.receipts = {}
+        self.values = {}
+        for source, valid, columns in (
+                (ev.ORDERS, orders, dict(orderCount=weights, orderSum=amounts)),
+                (ev.SEARCH, search, dict(position_avg=positions))):
+            if valid:
+                self.receipts[source] = report(source, columns)
+            for key, col in columns.items():
+                for n, value in zip(IDS, col):
+                    self.values[f'SKU:{n}|{key}'] = value if valid else ''
+        self.values.update({'TOTAL|total_orderCount': sum(weights) if orders else '',
+            'TOTAL|total_orderSum': sum(amounts) if orders else '', 'TOTAL|avg_position_avg': 20 if search else ''})
+        return self.plan()
+
+    @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
+    def test_native_weighted_positions_use_one_ready_across_retry_and_history(self):
+        from datetime import timezone
+        from packages.application.day_publication_protection import preserve_ready
+        from packages.application.day_publication_retention import RETAINED, protect_rolling, ready_evidence
+        from packages.application.owned_history_native_ack import _object
+        CalculationParametersBlock(runtime=self.runtime)
+        ProxyV4ParametersBlock(runtime=self.runtime)
+        keys = ('TOTAL|weighted_search_position', 'GROUP:other|weighted_search_position')
+        old = None
+        for step, wanted in enumerate((15, 15, 15, 25)):
+            retry = step in (1, 2)
+            weights = [1, 3] if step else [3, 1]
+            plan = self.position_plan(weights, str(step), search=not retry)
+            expected = self.runtime.prepare_sheet_vitrina_ready_publication(
+                bundle_version=self.state.bundle_version, as_of_date=DAY)
+            with readonly(self.runtime.db_path) as conn:
+                candidate = preserve_ready(conn, expected, plan, sealed_only=True)
+            with window_read_context(self.runtime.db_path, runtime_dir=self.runtime.runtime_dir):
+                rows = bridge._project(self.runtime, candidate, self.state, STAMP, self.now)
+            self.assertEqual([rows[k]['fields'][0] for k in keys], [wanted, wanted])
+            if retry:
+                self.assertEqual(candidate.metadata[RETAINED][DAY][ev.SEARCH]['reason'], 'report_incomplete')
+                prepared = self.provider.prepare(candidate, self.state, STAMP)
+                status = self.service.observe(DAY, 'main', operation_id=f'failed-{step}', planned_at=STAMP,
+                    started_at=self.now.isoformat(), prepared=prepared)['accepted']
+                self.assertIn(ev.SEARCH, status['gaps'])
+                self.assertFalse(status['cells'].keys() & set(keys))
+                self.assertIsNone(pub.committed_result(self.runtime, DAY, 'main')['confirmation'])
+                for key in keys:
+                    self.assertEqual(rows[key]['fields'][5], 'unconfirmed')
+                    self.assertNotEqual(rows[key]['fields'][11], 'complete')
+            else:
+                self.assertNotIn(RETAINED, candidate.metadata)
+            save_ready_fixture(self.runtime, current_state=self.state, plan=plan, expected=expected,
+                               refreshed_at=self.now.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'))
+            issues, reports = ready_evidence(self.runtime, DAY, (self.state.bundle_version, DAY))
+            with window_read_context(self.runtime.db_path, runtime_dir=self.runtime.runtime_dir):
+                reader = NativeDatedCompiler(self.runtime, self.now, DAY, DAY, group_blocks=True)
+                unit = reader.compile(DAY)
+                self.assertEqual([unit['cells'][k][0] for k in keys], [wanted, wanted])
+                unit = protect_rolling(self.history, old, unit, business_day=TODAY, deadline=None,
+                                       issues=issues, reports=reports)
+                vector = dict(coverage='complete_live_native_v1', epoch='context', dates={DAY: digest([DAY, step])})
+                self.history.update(vector=vector, catalog=reader.catalog, compile_day=lambda day: unit,
+                                    revalidate=lambda: vector, business_date=TODAY)
+            self.history = HistoryStore(self.history.root)
+            old = self.history.edition()
+            stored = _object(self.history, DAY, old['days'][DAY], self.history.day_catalogs(old)[DAY], float('inf'))
+            for key in keys:
+                self.assertEqual(stored['cells'][key][0], wanted)
+                if retry:
+                    self.assertEqual(stored['publication_retention']['reasons'][key], 'report_incomplete')
+            for rid, number in ((A, weights[0]), (B, weights[1]), ('TOTAL|total_orderSum', 700 if step else 500)):
+                self.assertEqual((rows[rid]['fields'][0], stored['cells'][rid][0]), (number, number))
+            self.now += timedelta(hours=3)
+            self.start()
+
+    @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
+    def test_weighted_position_refuses_unknown_previous_pair_and_changed_roster(self):
+        from packages.application.day_publication_protection import preserve_ready
+        from packages.application.ready_publication import ExpectedReady
+        CalculationParametersBlock(runtime=self.runtime)
+        ProxyV4ParametersBlock(runtime=self.runtime)
+        old = self.position_plan([3, 1], 'first')
+        self.now += timedelta(hours=3)
+        for missing, moved in ((True, False), (False, True), (False, False)):
+            previous = asdict(old)
+            if missing:
+                del previous['metadata']['day_sources_v1'][DAY][ev.ORDERS]
+            if moved:
+                previous['metadata']['sku_catalog_scopes']['group_membership_by_date'][DAY]['101'] = 'moved'
+            # Also cover the reverse failure, new search with missing orders.
+            incoming = self.position_plan([1, 3], 'next', search=not (missing or moved), orders=missing or moved,
+                                          positions=(30, 10))
+            expected = ExpectedReady('bundle', DAY, json.dumps(previous))
+            with readonly(self.runtime.db_path) as conn:
+                candidate = preserve_ready(conn, expected, incoming, sealed_only=True)
+            with window_read_context(self.runtime.db_path, runtime_dir=self.runtime.runtime_dir):
+                rows = bridge._project(self.runtime, candidate, self.state, STAMP, self.now)
+            for scope in ('TOTAL', 'GROUP:other'):
+                value = rows[scope + '|weighted_search_position']['fields'][0]
+                if missing or moved and scope != 'TOTAL':
+                    self.assertIn(value, ('', None))
+                else:
+                    self.assertEqual(value, 15)
+
+    @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
+    def test_retained_mean_allows_marker_removal_without_a_new_mean_calculation(self):
+        from datetime import timezone
+        from packages.application.day_publication_protection import check_ready, preserve_ready
+        from packages.application.ready_publication import ReadyPublicationConflict
+        from packages.application.web_vitrina_weighted_position import ANCHOR, RETAINED_POSITION
+        CalculationParametersBlock(runtime=self.runtime)
+        ProxyV4ParametersBlock(runtime=self.runtime)
+        self.values = dict(sorted(self.values.items(), key=lambda item: item[0].endswith('|ctr')))
+        report = self.receipts[ev.SEARCH]
+        for stage in ('initial', 'failure', 'no_mean', 'complete'):
+            self.receipts[ev.SEARCH] = report
+            if stage == 'failure':
+                self.receipts.pop(ev.SEARCH)
+            if stage == 'no_mean':
+                self.receipts[ev.SEARCH] = dict(report, calculations={
+                    k: v for k, v in report['calculations'].items() if k != ANCHOR})
+            plan = self.plan()
+            expected = self.runtime.prepare_sheet_vitrina_ready_publication(
+                bundle_version=self.state.bundle_version, as_of_date=DAY)
+            with readonly(self.runtime.db_path) as conn:
+                candidate = preserve_ready(conn, expected, plan, sealed_only=True)
+            body = self.observe(plan=candidate, operation=stage)
+            self.assertIn(ANCHOR, body['retained'])
+            if stage in ('failure', 'no_mean'):
+                self.assertNotIn(ANCHOR, body['accepted']['cells'])
+                with readonly(self.runtime.db_path) as conn:
+                    protected = asdict(preserve_ready(conn, expected, candidate))
+                    info = protected['metadata']['server_cell_presentation'][ANCHOR][DAY]
+                    self.assertEqual(RETAINED_POSITION in info, stage == 'failure')
+                    if stage == 'failure':
+                        info[RETAINED_POSITION]['pairs']['101'][1] = 700
+                    else:
+                        info['state'] = 'forged'
+                    with self.assertRaises(ReadyPublicationConflict):
+                        check_ready(conn, DAY, json.dumps(protected), expected.plan_json)
+            save_ready_fixture(self.runtime, current_state=self.state, plan=plan, expected=expected,
+                               refreshed_at=self.now.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'))
+            self.now += timedelta(hours=3)
+            self.start()
+        self.assertFalse(body['accepted']['reason'])
+
+    @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
+    def test_older_search_cannot_relabel_equal_retained_position_as_new(self):
+        from packages.application.day_publication_protection import preserve_ready
+        from packages.application.ready_publication import ExpectedReady
+        from packages.application.day_publication_retention import RETAINED
+        CalculationParametersBlock(runtime=self.runtime)
+        ProxyV4ParametersBlock(runtime=self.runtime)
+        self.values = dict(sorted(self.values.items(), key=lambda item: item[0].endswith('|ctr')))
+        prior = asdict(self.plan())
+        prior['metadata']['day_sources_v1'][DAY][ev.SEARCH]['source_observed_at'] = self.now.isoformat()
+        self.now += timedelta(hours=3)
+        expected = ExpectedReady('bundle', DAY, json.dumps(prior))
+        with readonly(self.runtime.db_path) as conn:
+            candidate = preserve_ready(conn, expected, self.plan(), sealed_only=True)
+        self.assertEqual(candidate.metadata[RETAINED][DAY][ev.SEARCH]['reason'], 'report_older')
+        with window_read_context(self.runtime.db_path, runtime_dir=self.runtime.runtime_dir):
+            rows = bridge._project(self.runtime, candidate, self.state, STAMP, self.now)
+        for rid in ('TOTAL|weighted_search_position', 'GROUP:other|weighted_search_position'):
+            fields = rows[rid]['fields']
+            self.assertEqual(fields[0], 1)
+            self.assertEqual(fields[5:7], ['unconfirmed', 'warning'])
+            self.assertIn(DAY, fields[7])
+            self.assertEqual(fields[8], 'stale')
+            self.assertNotIn('Проверены все', fields[10])
+        prepared = self.provider.prepare(candidate, self.state, STAMP)
+        body = self.service.observe(DAY, 'main', operation_id='older', planned_at=STAMP,
+                                    started_at=self.now.isoformat(), prepared=prepared)
+        self.assertTrue(body['accepted']['reason'])
+        self.assertNotIn('TOTAL|weighted_search_position', body['accepted']['cells'])
+        self.assertIsNone(pub.committed_result(self.runtime, DAY, 'main')['confirmation'])
 
     @patch.dict(os.environ, WBC_SKU_CATALOG_CYCLE_MODE='unified')
     def test_real_candidate_projection_reads_pending_plan_without_writing_ready(self):

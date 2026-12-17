@@ -125,10 +125,13 @@ def evening_stock(conn, *, day, nm_ids, now, absences=None, catalog=None, verifi
     wb_day = read_official_wb_day_observations(conn, day=day, nm_ids=requested, now=now, verified_runs=wb_runs)
     fbs_day = dated_stock_observations(conn, business_date=day, nm_ids=requested, verified_runs=fbs_runs,
                                         include_candidates=True)
-    wb = max((row for row in wb_runs if evening(day, row["observed_at"])
-              and stamp(row["observed_at"]) <= now and set(requested) <= set(row["requested_nm_ids"])
-              and set(requested) <= set(row["explicit_nm_ids"])),
-             key=lambda row: stamp(row["observed_at"]), default=None)
+    # The reader already verified the date, pagination, version and raw
+    # digest. Prefer the last full snapshot. With none, retain a single
+    # verified partial observation, never combine snapshots or use dense zeros.
+    selected = set(requested)
+    evening_wb = [r for r in wb_runs if evening(day, r["observed_at"]) and stamp(r["observed_at"]) <= now]
+    wb = max((r for r in evening_wb if selected <= set(r["requested_nm_ids"])),
+             key=lambda r: (selected <= set(r["explicit_nm_ids"]), stamp(r["observed_at"])), default=None)
     absences = {key: proof for key, proof in (absences or {}).items()
                 if isinstance(proof, dict) and (checked := stamp(proof.get("checked_through"))) and checked <= now}
     generations = defaultdict(list)
@@ -145,10 +148,15 @@ def evening_stock(conn, *, day, nm_ids, now, absences=None, catalog=None, verifi
         if at and at <= now and evening(day, run["snapshot_at"]):
             generations[run["registry_run_id"]].append((run, rows))
     fbs = None
+    fbs_issue = "stock_unconfirmed" if generations else "source_missing"
     for key, runs in sorted(generations.items(),
                             key=lambda pair: max(stamp(r["snapshot_at"]) for r, _ in pair[1]), reverse=True):
         generation = runs[0][0].get("observation_generation") or _complete_source_generation(conn, generation_id=key)
         if not generation.get("complete"):
+            continue
+        if any(_version(run.get("generation_digest")) and _version(generation.get("generation_digest"))
+               and run["generation_digest"] != generation["generation_digest"] for run, _ in runs):
+            fbs_issue = "version_conflict"
             continue
         fbs = fbs_snapshot(day, requested, generation, runs, absences=absences)
         if fbs:
@@ -157,10 +165,12 @@ def evening_stock(conn, *, day, nm_ids, now, absences=None, catalog=None, verifi
             p["origin"] == "verified_absence" for w in fbs["facilities"].values()
             for sizes in w["pairs"].values() for p in sizes.values()):
         fbs["verification_version"] = verification_version
-    return stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, catalog=catalog)
+    return stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, catalog=catalog,
+                          wb_issue="coverage_unknown" if evening_wb else "source_missing", fbs_issue=fbs_issue)
 
 
-def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, *, catalog=None):
+def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, *, catalog=None,
+                   wb_issue="source_missing", fbs_issue="source_missing"):
     from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE
     from packages.application.sheet_vitrina_v1_inventory_planning import (
         INVENTORY_WB_TOTAL_KEY, INVENTORY_FBS_TOTAL_KEY, INVENTORY_FBS_FACILITY_PREFIX)
@@ -172,12 +182,12 @@ def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, *, catalog=Non
         if clock:
             times.append(clock)
         last = max(times, key=stamp, default=None)
-        complete = bool(source and evening(day, clock) and stamp(clock) <= now and
-                        all(str(n) in values for n in requested))
+        fresh = bool(source and evening(day, clock) and stamp(clock) <= now)
+        complete = fresh and all(str(n) in values for n in requested)
         return dict(source_key=key, column_date=day, source_as_of_date=day if source else None,
                     source_observed_at=clock, last_observed_at=last, requested_nm_ids=requested,
                     received_nm_ids=sorted(int(n) for n in values), response_complete=complete,
-                    fresh=complete, observation_version=digest(canonical(source)) if source else None,
+                    fresh=fresh, observation_version=digest(canonical(source)) if source else None,
                     positive_nm_ids=sorted(n for n, rows in seen.items() if any(r["value"] > 0 for r in rows)),
                     missing_nm_ids=[n for n in requested if values.get(str(n)) is None],
                     facts={}, calculations={}), seen
@@ -239,6 +249,10 @@ def stock_receipts(day, requested, wb, fbs, wb_day, fbs_day, now, *, catalog=Non
                right["source_observed_at"], fbs_seen.get(n, []), all_pairs)
     right["response_complete"] &= all(
         facts[INVENTORY_FBS_TOTAL_KEY]["latest_complete"] for facts in right["facts"].values())
+    if not left["response_complete"]:
+        left["reason"] = "coverage_unknown" if wb else wb_issue
+    if not right["response_complete"]:
+        right["reason"] = "stock_unconfirmed" if fbs else fbs_issue
     if fbs and fbs.get("request") and catalog:
         public = (catalog.get("day_scopes") or {}).get(day, {})
         if catalog.get("catalog_version") and public.get("scope_version"):

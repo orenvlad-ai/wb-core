@@ -275,6 +275,7 @@ def boundary_checks():
         plan = build_plan_from_paths(pull_request=20, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: (root / p).is_file())
         assert plan['commands'] == [['python3', 'apps/web_vitrina_dated_source_quality_smoke.py'],
+                                    ['python3', 'apps/sheet_vitrina_v1_weighted_seller_price_smoke.py'],
                                     ['python3', 'apps/web_vitrina_history_activation_smoke.py'],
                                     ['python3', 'apps/metric_day_completeness_smoke.py'],
                                     ['python3', 'apps/metric_day_inputs_smoke.py'],

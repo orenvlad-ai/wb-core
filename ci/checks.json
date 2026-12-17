@@ -632,6 +632,13 @@
         ["python3", "apps/day_ad_evidence_smoke.py"],
         ["python3", "apps/day_publication_inputs_smoke.py"],
         ["python3", "apps/day_dated_buyers_smoke.py"],
+        ["python3", "apps/day_buyer_activity_smoke.py"],
+        ["python3", "apps/day_buyer_table_smoke.py"],
+        ["python3", "apps/day_buyer_prior_ready_smoke.py"],
+        ["python3", "apps/day_group_ctr_smoke.py"],
+        ["python3", "apps/day_group_ctr_window_smoke.py"],
+        ["python3", "apps/day_store_ctr_smoke.py"],
+        ["python3", "apps/day_stock_coverage_smoke.py"],
         ["python3", "apps/day_totals_link_smoke.py"],
         ["python3", "apps/day_cycle_recovery_smoke.py"],
         ["python3", "apps/day_indicator_delivery_smoke.py"],
@@ -652,6 +659,11 @@
     "day_publication": {
       "patterns": [
         "apps/day_publication_smoke.py",
+        "apps/day_publication_projection_smoke.py",
+        "apps/day_publication_retention_smoke.py",
+        "packages/application/web_vitrina_history_live_adapter.py",
+        "packages/application/web_vitrina_history_store.py",
+        "packages/application/web_vitrina_history_http_read.py",
         "packages/application/day_publication*.py",
         "packages/application/sheet_vitrina_v1_cycle*.py",
         "packages/application/sheet_vitrina_v1_closed*.py",
@@ -661,7 +673,11 @@
         "packages/application/owned_history_worker.py",
         "apps/web_vitrina_owned_history_worker.py"
       ],
-      "commands": [["python3", "apps/day_publication_smoke.py"]],
+      "commands": [
+        ["python3", "apps/day_publication_smoke.py"],
+        ["python3", "apps/day_publication_projection_smoke.py"],
+        ["python3", "apps/day_publication_retention_smoke.py"]
+      ],
       "pip": ["openpyxl==3.1.5"]
     },
     "sheet_vitrina_cycle": {
@@ -1931,6 +1947,8 @@
         "packages/application/day_publication.py",
         "packages/application/day_publication_inputs.py",
         "packages/application/day_publication_protection.py",
+        "packages/application/day_publication_projection.py",
+        "packages/application/day_publication_retention.py",
         "packages/application/day_publication_readback.py",
         "packages/application/day_source_reader.py",
         "packages/application/fbs_candidate_observations.py",
@@ -1969,6 +1987,8 @@
         "packages/application/stock_catalog_scope.py",
         "packages/application/web_vitrina_dated_source_quality.py",
         "packages/application/web_vitrina_weighted_position.py",
+        "packages/application/sheet_vitrina_v1_weighted_seller_price.py",
+        "apps/sheet_vitrina_v1_weighted_seller_price_smoke.py",
         "packages/application/web_vitrina_history_frozen_adapter.py",
         "packages/application/web_vitrina_source_history_repair.py",
         "packages/application/web_source_snapshot_block.py",
@@ -2037,6 +2057,7 @@
       ],
       "commands": [
         ["python3", "apps/web_vitrina_dated_source_quality_smoke.py"],
+        ["python3", "apps/sheet_vitrina_v1_weighted_seller_price_smoke.py"],
         ["python3", "apps/web_vitrina_history_activation_smoke.py"],
         ["python3", "apps/metric_day_completeness_smoke.py"],
         ["python3", "apps/metric_day_inputs_smoke.py"],

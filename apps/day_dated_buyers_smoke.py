@@ -85,6 +85,53 @@ class BuyerCoverage(TestCase):
         ctx = plan.metadata["metric_completeness_by_date"][DAY]
         return plan, metrics.evaluate_day(ctx, values=t.values, today=TODAY)["cells"]
 
+    def _publish_observed_pair(self, *, replace_reference):
+        from packages.application import vitrina_catalog
+        self.membership(True)
+        t = self.t
+        bridge.CalculationParametersBlock(runtime=t.runtime)
+        bridge.ProxyV4ParametersBlock(runtime=t.runtime)
+        t.values.update({"SKU:102|"+SALE_PRICE: 500, "SKU:102|"+WALLET: 360,
+                         "SKU:102|"+DISCOUNT: .4, TOTAL: .3, GROUP: .3})
+        status = self.collect(both=True, state="completed")
+        # The real compact renderer creates its own derived CTR rows.
+        t.values = {k: v for k, v in t.values.items() if not k.endswith("|ctr")}
+        initial = t.plan()
+        receipt = t.receipts[ev.BUYER]
+        cells = initial.metadata["server_cell_presentation"] = {}
+        for nm in IDS:
+            fact = receipt["facts"][str(nm)][DISCOUNT]
+            obs = dict(measured_at=fact["observed_at"], observation_reference=fact["observation_reference"])
+            proof = dict(receipt["projection_binding"], source_key=ev.BUYER, metric_key=DISCOUNT,
+                         business_date=DAY, metric_observations=[obs], requested_count=1, daily_covered_count=1)
+            cells[f"SKU:{nm}|{DISCOUNT}"] = {DAY: dict(source_provenance=proof)}
+        with patch.object(t, "plan", return_value=initial):
+            plan, _ = self.finish(status)
+        key = "SKU:101|" + DISCOUNT
+        if replace_reference:
+            proof = plan.metadata["server_cell_presentation"][key][DAY]["source_provenance"]
+            proof["metric_observations"][0]["observation_reference"] += "-changed"
+        with patch.object(vitrina_catalog, "reporting_config", return_value=(CONFIG, {})):
+            prepared = t.provider.prepare(plan, t.state, bridge.STAMP)
+        t.service.observe(DAY, "main", operation_id="observed-pair", started_at=t.now.isoformat(),
+                          planned_at=bridge.STAMP, prepared=prepared)
+        accepted = bridge.pub.status(t.runtime, DAY, "main")["accepted"]["cells"]
+        diag = bridge.pub.committed_result(t.runtime, DAY, "main")["diagnostics"]
+        reasons = [r for r in diag["reasons"] if r["source"] == ev.BUYER]
+        self.assertEqual(key in accepted, not replace_reference)
+        if replace_reference:
+            self.assertNotIn(TOTAL, accepted)
+            self.assertTrue(any(r["nm_id"] == 101 and r["code"] == "discount_observation_conflict"
+                                for r in reasons), reasons)
+        else:
+            self.assertEqual(reasons, [])
+
+    def test_publication_uses_final_observation_after_coverage_was_bound(self):
+        self._publish_observed_pair(replace_reference=True)
+
+    def test_publication_accepts_matching_observation(self):
+        self._publish_observed_pair(replace_reference=False)
+
     def test_real_partial_projection_only_excluded_missing(self):
         status = self.collect(age=300)
         self.assertEqual((status.kind, status.missing_nm_ids), ("incomplete", [102]))

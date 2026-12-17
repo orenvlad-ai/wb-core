@@ -17,7 +17,9 @@ from packages.application.sheet_vitrina_v1_buyout_percent import (
     BUYOUT_PERCENT_METRIC_KEY, aggregate_buyout_percent, load_buyout_percent_snapshot_metrics,
     buyout_snapshot_is_mature,
 )
-from packages.application.sheet_vitrina_v1_authenticated_buyer import AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, EFFECTIVE_DISCOUNT_METRIC_KEY
+from packages.application.sheet_vitrina_v1_authenticated_buyer import (
+    AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, EFFECTIVE_DISCOUNT_METRIC_KEY, discount_windows,
+)
 from packages.application.sheet_vitrina_v1_card_rating import TOTAL_METRIC_KEY as RATING_TOTAL, SKU_METRIC_KEY as RATING_SKU
 from packages.application.own_product_capital import OWN_PRODUCT_CAPITAL_STAGES, own_stage_metric_key
 from packages.application.web_vitrina_window_read_context import borrowed_operational_connection
@@ -270,22 +272,33 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
 
     def _accepted_ctr(self, slot):
         pairs, missing = [], []
+        incompatible = False
         for item in self.enabled_config:
             opens = self.resolve_sku('open_card_count', item.nm_id, slot)
             views = self.resolve_sku('view_count', item.nm_id, slot)
-            row = self.accepted.get((item.nm_id, 'open_card_count'))
-            proof = row.presentation_by_date.get(slot, {}).get("funnel_pair") if row else None
-            if proof is not None and not proof.get("display", proof.get("comparable")) and (opens is not None or views is not None):
-                return None
-            if opens is None or views is None or opens < 0 or views < 0:
+            if opens is None and views is None:
                 missing.append(item.nm_id)
-            else:
-                pairs.append((item.nm_id, opens, views))
+                continue
+            # Each component sum includes every available value. Dropping a
+            # one-sided observation here would silently change one of them.
+            inputs = [self.accepted.get((item.nm_id, key)) for key in ('open_card_count', 'view_count')]
+            details = [r.presentation_by_date.get(slot, {}) if r else {} for r in inputs]
+            proof = details[0].get('funnel_pair')
+            if (opens is None or views is None or opens < 0 or views < 0
+                    or any(p.get('source_as_of_date', slot) != slot for p in details)
+                    or proof is not None and (
+                        not isinstance(proof, dict) or proof.get('display', proof.get('comparable')) is not True
+                        or proof.get('api_opens', opens) != opens or proof.get('bot_opens', opens) != opens
+                        or proof.get('views', views) != views)):
+                missing.append(item.nm_id)
+                incompatible = True
+                continue
+            pairs.append((item.nm_id, opens, views))
+        denominator = sum(x[2] for x in pairs)
         self.aggregation_evidence[(slot, 'ctr')] = {
             'eligible_nm_ids': [x[0] for x in pairs], 'missing_nm_ids': missing,
-            'zero_denominator': bool(pairs) and sum(x[2] for x in pairs) == 0}
-        denominator = sum(x[2] for x in pairs)
-        return sum(x[1] for x in pairs) / denominator if denominator > 0 else None
+            'zero_denominator': not incompatible and bool(pairs) and denominator == 0}
+        return sum(x[1] for x in pairs) / denominator if not incompatible and denominator > 0 else None
 
     def _complete_share_inputs(self, stages, slot, field):
         lookup = self._slot_lookups(slot).own_product_capital_lookup
@@ -306,6 +319,91 @@ class AcceptedGroupEvaluator(_MetricEvaluator):
 
     def _aggregate_own_product_capital_confirmed_share(self, slot):
         return super()._aggregate_own_product_capital_confirmed_share(slot) if self._complete_share_inputs(OWN_PRODUCT_CAPITAL_STAGES, slot, "confirmed_qty") else None
+
+
+def _confirmed_funnel_inputs(row, day, info, by_id, context, catalog):
+    from packages.application.day_sources import funnel_roster, matches_funnel_scope
+    from packages.application.metric_day_evidence import ORDERS, SELLER, ids
+    scope = context.get("day_scope") or {}
+    dated = catalog.get("day_scopes", {}).get(day) or {}
+    version = catalog.get("catalog_versions_by_date", {}).get(day, catalog.get("catalog_version"))
+    roster = ids(scope.get("applicable_nm_ids"))
+    group = row.scope_kind == "GROUP"
+    members = {n for n in context["fact_nm_ids"] if context["groups"].get(str(n)) == row.group} if group else None
+    if (not roster or funnel_roster(dated, day, members=members) != roster or version != context.get("catalog_version")
+            or dated.get("scope_version") != context.get("scope_version")
+            or dated.get("group_membership") != context.get("groups")):
+        return False
+    if group:
+        roster &= members
+    labels = {f"SKU:{n}" for n in roster}
+    if group and labels != set(info.get("calculation_scope", [])):
+        return False
+    # Equal ratios can conceal different sums. Equal sums can in turn
+    # conceal a different set of measured SKU, especially optional ones.
+    included = None
+    for key, source in (("open_card_count", ORDERS), ("view_count", SELLER)):
+        if row.metric_key not in ("ctr", "total_" + key):
+            continue
+        total = by_id.get(f"{row.scope_key}|total_{key}")
+        cell = total.presentation_by_date.get(day, {}) if total else {}
+        if cell.get("completeness_state") != "complete" or cell.get("source_as_of_date", day) != day:
+            return False
+        if not matches_funnel_scope(cell, day, key, labels):
+            return False
+        facts = context["sources"][source]["facts"]
+        confirmed = {n: fact["value"] for n in roster
+                     if isinstance(fact := facts.get(str(n), {}).get(key), dict) and fact.get("value") is not None}
+        displayed = {}
+        for n in roster:
+            sku = by_id.get(f"SKU:{n}|{key}")
+            value = accepted_number(sku, day)
+            if value is None:
+                continue
+            detail = sku.presentation_by_date.get(day, {})
+            if detail.get("source_as_of_date", day) != day or value < 0:
+                return False
+            if row.metric_key == "ctr" and key == "open_card_count" and "funnel_pair" in detail:
+                pair = detail["funnel_pair"]
+                if (not isinstance(pair, dict) or pair.get("comparable", pair.get("display")) is not True
+                        or pair.get("display", True) is not True
+                        or pair.get("api_opens", value) != value or pair.get("bot_opens", value) != value
+                        or "views" in pair and pair["views"] != accepted_number(by_id.get(f"SKU:{n}|view_count"), day)):
+                    return False
+            displayed[n] = value
+        if not displayed or confirmed != displayed or sum(displayed.values()) != accepted_number(total, day):
+            return False
+        if included is not None and included != displayed.keys():
+            return False
+        included = displayed.keys()
+    return (not group or row.metric_key != "ctr"
+            or included == set(info.get("aggregation_evidence", {}).get("eligible_nm_ids", [])))
+
+
+def check_funnel_aggregates(rows, by_date, catalog):
+    """Only downgrade a positive day check. Never replace or reweight displayed inputs."""
+    from packages.application.metric_day_evidence import ORDERS, SELLER
+    by_id = {r.row_id: r for r in rows}
+    result = list(rows)
+    for index, row in enumerate(rows):
+        if (row.scope_kind not in ("TOTAL", "GROUP")
+                or row.metric_key not in ("ctr", "total_open_card_count", "total_view_count")):
+            continue
+        source = ORDERS if row.metric_key == "total_open_card_count" else SELLER
+        cells = dict(row.presentation_by_date)
+        for day, info in cells.items():
+            context = by_date.get(day, {})
+            if (not info.get("metric_day_rule") or info.get("completeness_state") != "complete"
+                    or numeric(row.values_by_date.get(day)) is None
+                    or not context.get("sources", {}).get(source, {}).get("scalar_observation")):
+                continue
+            if not _confirmed_funnel_inputs(row, day, info, by_id, context, catalog):
+                reason = "Состав товаров, открытия или показы не совпадают с подтверждениями за день."
+                cells[day] = dict(info, completeness_state="unknown_scope", missing_sku_count=None,
+                                  state="unconfirmed", quality_state="partial", tone="warning",
+                                  quality_reason=reason, reason=reason)
+        result[index] = replace(row, presentation_by_date=cells)
+    return result
 
 
 def published_group_membership(*, catalog_scopes, groups, config, dates):
@@ -338,13 +436,14 @@ def published_group_membership(*, catalog_scopes, groups, config, dates):
     return ordered, by_date
 
 
-def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
+def _buyer_group_provenance(operands, *, selected_ids, day, group_key, covered=None):
     """Fold the exact dated SKU proofs using the published group denominator."""
     by_nm = {row.nm_id: row for row in operands if row.nm_id in selected_ids}
     proofs = {nm: row.presentation_by_date.get(day, {}).get("source_provenance", {}) for nm, row in by_nm.items()}
     bindings = sorted({str(proof.get("frozen_input_digest")) for proof in proofs.values() if proof.get("frozen_input_digest")})
     bound = bool(selected_ids) and len(bindings) == 1 and all(proofs.get(nm, {}).get("frozen_input_digest") == bindings[0] for nm in selected_ids)
-    covered = {nm for nm, row in by_nm.items() if accepted_number(row, day) is not None}
+    if covered is None:
+        covered = {nm for nm, row in by_nm.items() if accepted_number(row, day) is not None}
     slot_starts = {str(proof.get("slot_started_at")) for proof in proofs.values() if proof.get("slot_started_at")}
     fresh_known = bound and len(slot_starts) == 1
     facts, attempts, states, metric_states = [], [], [], []
@@ -372,14 +471,115 @@ def _buyer_group_provenance(operands, *, selected_ids, day, group_key):
         "current_slot_item_states": states, "current_slot_metric_states": metric_states, "unvisited_nm_ids": unvisited}
 
 
+def discount_operands(rows, compact=None):
+    """A compact window can request an average without displaying any SKU rows."""
+    by_nm = {r.nm_id: r for r in rows if r.scope_kind == "SKU" and r.metric_key == EFFECTIVE_DISCOUNT_METRIC_KEY}
+    for key, operand in (compact or {}).items():
+        scope, _, metric = key.partition("|")
+        if metric == EFFECTIVE_DISCOUNT_METRIC_KEY and scope.startswith("SKU:") and scope[4:].isdigit():
+            nm = int(scope[4:])
+            if nm not in by_nm:
+                by_nm[nm] = SimpleNamespace(nm_id=nm, values_by_date=operand["values_by_date"],
+                                            presentation_by_date=operand.get("presentation_by_date", {}))
+    return by_nm
+
+
+def dated_discount_average(by_nm, scope, day, store, *, group=None, members=None):
+    """Use one denominator for the value, missing count and table provenance."""
+    def unavailable():
+        reason = "Состав товаров для СПП или его версия на дату требуют сверки."
+        return "", dict(state="unavailable", tone="warning", quality_state="missing",
+                        reason=reason, quality_reason=reason, completeness_state="unknown_scope",
+                        missing_sku_count=None, calculation_scope=[])
+    if scope is None or (group is not None and members is None):
+        return unavailable()
+    ids = scope.members if group is None else sorted(set(scope.members) & {item.nm_id for item in members})
+    if scope.receipt is not None and scope.receipt["response_complete"]:
+        key = "TOTAL" if group is None else "GROUP:" + group
+        signed = scope.receipt["calculations"].get(key + "|" + AVG_EFFECTIVE_DISCOUNT_METRIC_KEY)
+        if signed and (signed["covered_nm_ids"] != list(ids)
+                       or signed["input_versions"].get("scope_version") != scope.scope_version):
+            return unavailable()
+    operands = [by_nm[n] for n in ids if n in by_nm]
+    available = {n: v for n in ids if (v := accepted_number(by_nm.get(n), day)) is not None}
+    conflicts = set()
+    if scope.receipt is not None:
+        for nm, number in list(available.items()):
+            fact = scope.receipt.get("facts", {}).get(str(nm), {}).get(EFFECTIVE_DISCOUNT_METRIC_KEY, {})
+            if (fact.get("latest_valid") is not True or fact.get("source_value") != number
+                    or not scope.matches_projection(by_nm[nm].presentation_by_date.get(day, {}), day, [nm])):
+                conflicts.add(nm)
+                del available[nm]
+    value = sum(available.values()) / len(available) if available else ""
+    missing = set(ids) - available.keys()
+    unknown = store.get("completeness_state") == "unknown_scope" if group is None else False
+    for row in operands:
+        detail = row.presentation_by_date.get(day, {})
+        if input_incomplete(detail):
+            missing.add(row.nm_id)
+        unknown |= (detail.get("completeness_state") == "unknown_scope"
+                    or "missing_sku_count" in detail and detail["missing_sku_count"] is None)
+    cell = dict(store) if group is None else dict(group_key=group, source="native_reporting_group_v1")
+    proof = dict(cell.get("source_provenance") or {})
+    unchanged = (group is None and proof.get("requested_count") == len(ids)
+                 and proof.get("daily_covered_count") == len(available))
+    if not unchanged:
+        bound = [row for row in operands if row.nm_id not in conflicts]
+        proof.update(_buyer_group_provenance(bound, selected_ids=set(ids), day=day, group_key=group,
+                                            covered=set(available)))
+        if group is None:
+            proof.pop("group_key")
+            proof["scope_kind"] = "TOTAL"
+        for key in ("fresh_in_slot_count", "slot_state", "frozen_input_digest", "metric_observations",
+                    "current_slot_metric_states", "current_slot_item_states", "latest_attempts"):
+            if key in cell or key in ("fresh_in_slot_count", "slot_state", "frozen_input_digest"):
+                cell[key] = proof[key]
+    proof.update(scope.proof(ids), business_date=day, requested_count=len(ids), daily_covered_count=len(available))
+    reason = f"Среднее доступных дневных скидок по {len(available)} из {len(ids)} SKU."
+    if unchanged and cell.get("quality_reason") and not cell.get("aggregation_evidence"):
+        reason += " " + cell["quality_reason"]
+    if group is not None and proof.get("fresh_in_slot_count") is not None:
+        reason += f" Новое измерение окна: {proof['fresh_in_slot_count']}/{len(ids)} SKU."
+    partial = bool(missing) or unknown
+    if scope.receipt is not None:
+        proof.update(response_complete=scope.receipt["response_complete"], source_version=scope.receipt["version"],
+                     observation_version=scope.receipt["observation_version"])
+        if not proof["response_complete"]:
+            reason += " Полнота исходного ответа по магазину не подтверждена."
+            partial = True
+    if group is None:
+        cell["metric_scope_evidence"] = dict(operand_date=day, applicable_scope=proof["calculation_scope"],
+            sku_metric_keys=[EFFECTIVE_DISCOUNT_METRIC_KEY], missing_scope=[f"SKU:{n}" for n in sorted(missing)])
+    cell.update(scope.proof(ids), source_as_of_date=day, source_provenance=proof,
+                requested_count=len(ids), daily_covered_count=len(available),
+                aggregation_evidence={"missing_nm_ids": sorted(missing)},
+                missing_sku_count=None if unknown else len(missing),
+                completeness_state="unknown_scope" if unknown else "partial" if partial else "complete",
+                state="unavailable" if value == "" else "unconfirmed" if partial else "available",
+                quality_state="missing" if value == "" else "partial" if partial else "exact",
+                tone="warning" if partial else "neutral", reason=reason, quality_reason=reason)
+    return value, cell
+
+
 def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                        runtime, today, parameters3, parameters4, quality_resolver=None, source_statuses=(), cost_basis=None,
-                       rating_results=None, catalog_scopes=None, catalog_group_keys=None):
+                       rating_results=None, catalog_scopes=None, catalog_group_keys=None, window_operands=None,
+                       discount_by_day=None):
     totals = [row for row in rows if row.scope_kind == 'TOTAL']
     # Replace any pre-existing legacy GROUP projections with this single path.
     result = [row for row in rows if row.scope_kind != 'GROUP']
     groups, published_members = published_group_membership(
         catalog_scopes=catalog_scopes, groups=groups, config=config, dates=dates)
+    if discount_by_day is None:
+        discount_by_day = discount_windows(rows, dates, catalog_scopes)
+    discounts = discount_operands(rows, window_operands) if discount_by_day else {}
+    discount_by_day = dict(discount_by_day)
+    for day, scope in discount_by_day.items():
+        membership = (catalog_scopes or {}).get("day_scopes", {}).get(day, {}).get("group_membership")
+        if (not isinstance(membership, dict)
+                or membership != (catalog_scopes or {}).get("group_membership_by_date", {}).get(day)
+                or scope and any(not membership.get(str(n)) for n in scope.members)):
+            discount_by_day[day] = None
     conn = borrowed_operational_connection(runtime.db_path)
     if conn is None:
         raise ValueError('group_blocks_requires_pinned_context')
@@ -431,6 +631,11 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     presentation[day] = {"group_key": key, "calculation_scope": []}
                     continue
                 unknown_group_scope = members_by_day[day] is None
+                if metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and day in discount_by_day:
+                    values[day], presentation[day] = dated_discount_average(
+                        discounts, discount_by_day[day], day, total.presentation_by_date.get(day, {}),
+                        group=key, members=members_by_day[day])
+                    continue
                 selected = members_by_day[day] or []
                 selected_ids = {item.nm_id for item in selected}
                 group_rows = [row for row in rows if row.scope_kind == 'SKU' and row.nm_id in selected_ids]
@@ -442,7 +647,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                 scope_proof = catalog_scopes or {}
                 use_dated = (scope_proof.get('mode_by_date', {}).get(day, scope_proof.get('mode')) == 'unified'
                              or scope_proof.get('working_metrics_by_date', {}).get(day) is True)
-                if use_dated and metric in WORKING_FUNNEL_METRICS:
+                if use_dated and (metric in WORKING_FUNNEL_METRICS or metric == 'ctr'):
                     dated = catalog_scopes.get('day_scopes', {}).get(day, {})
                     roster = dated.get('applicable_nm_ids', catalog_scopes.get('working_nm_ids_by_date', {}).get(day))
                     unknown_working_scope = (roster is None or bool(dated.get('unmapped_nm_ids'))

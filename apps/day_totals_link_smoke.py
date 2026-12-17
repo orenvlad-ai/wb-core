@@ -382,6 +382,13 @@ class LinkTests(TestCase):
                            prefix+"weighted_price_seller_discounted": amount/qty})
         values.update({GROUP+"ctr": .12, GROUP+"avg_addToCartConversion": 1/3,
                        TOTAL+"total_open_card_count": 24, TOTAL+"total_view_count": 200, TOTAL+"ctr": .12})
+        # A group needs the dated funnel cohort. A real order outside that
+        # cohort still contributes its weight to the store and its own group.
+        missing_scope = self.check(meta, values)
+        self.assertEqual(missing_scope["cells"][GROUP+"ctr"]["completeness_state"], "unknown_scope")
+        self.accepted(missing_scope, TOTAL+"total_orderSum", "GROUP:Matte|weighted_price_seller_discounted")
+        meta["sku_catalog_scopes"]["day_scopes"][DAY].update(
+            working_nm_ids=[101, 102], applicable_nm_ids=[101, 102])
         self.accepted(self.check(meta, values), *values)
         values["SKU:101|orderSum"], values["SKU:104|orderSum"] = 700, 800
         result = self.check(meta, values)

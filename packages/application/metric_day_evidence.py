@@ -1,5 +1,5 @@
 """Normalize dated coverage supplied with existing live-source statuses. Never read WB."""
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from packages.application import metric_directory
 from packages.application.day_sources import (
-    _hash, _intact, bid_current, buyer_selection, buyer_status_matches, zero_row_digest,
+    _hash, _intact, _receipt_version, bid_current, buyer_selection, buyer_status_matches, zero_row_digest,
 )
 from packages.application.official_fbs_stock_read import OFFICIAL_STOCK_SOURCE as FBS
 from packages.application.personal_ui_store import digest
@@ -23,6 +23,7 @@ STOCK = "stocks"
 ADS = "ads_compact"
 BIDS = "ads_bids"
 BUYER = "wb_buyer_authenticated"
+DISCOUNT = "effective_nonwallet_discount"
 PRICE = "prices_snapshot"
 FINANCE = "fin_report_daily"
 STORAGE = "fin_storage_fee_total"
@@ -53,6 +54,15 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
+def _date_issue(value, day):
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return "" if value == day else "wrong_date"
+    except (ValueError, TypeError):
+        pass
+    return "date_unconfirmed"
+
+
 def _roster(public, scopes, day):
     """Never intersect yesterday's candidates with today's table or visibility."""
     error = public.get("error") or getattr(scopes, "error", None)
@@ -71,6 +81,14 @@ def _roster(public, scopes, day):
         names = {"included": "in", "pending": "new", "excluded": "out"}
         participation = {str(n): "unknown" if n in (unknown or ()) else
                          names.get(str(states.get(str(n))), "unknown") for n in (candidates if members else ())}
+        # A contradictory roster cannot authorize a blank pair. An excluded
+        # SKU can still be in ordered_nm_ids and carry an actual order.
+        outside = {n for n in members or () if states.get(str(n)) == "excluded"}
+        for field in ("working_nm_ids", "pending_nm_ids", "applicable_nm_ids",
+                      "auto_required_nm_ids", "auto_reconciliation_nm_ids"):
+            listed = ids(scope.get(field, []))
+            if listed is None or outside & listed:
+                error = error or "invalid_day_scope"
         return dict(day_scope=scope, scope_version=scope.get("scope_version"), catalog_error=error,
                     members=participation, fact_nm_ids=list(candidates) if members else [],
                     groups=_mapping(scope.get("group_membership")))
@@ -163,7 +181,17 @@ def _source_receipt(raw):
     scalars = (source in (ORDERS, SEARCH, SELLER) and _hash(r.get("version"))
                and "facts" not in r and "calculations" not in r)
     if sealed and (not _hash(r.get("observation_version")) or not _intact(r, source, r.get("column_date"))):
-        return dict(r, complete=False, facts={}, reason="version_conflict")
+        # The producer seals even the negative verdict "no evening snapshot".
+        # An intact negative receipt has no observation date or observation hash.
+        reason = "version_conflict"
+        if r.get("reason") != reason and r.get("version") == _receipt_version(r):
+            if (source in (STOCK, FBS) and not r.get("observation_version")
+                    and not r.get("source_as_of_date") and not r.get("source_observed_at")):
+                reason = "coverage_unknown" if r.get("reason") == "coverage_unknown" else "stock_snapshot_missing"
+            elif _hash(r.get("observation_version")) and r.get("column_date") != r.get("source_as_of_date"):
+                reason = _date_issue(r.get("source_as_of_date"), r.get("column_date"))
+        return dict(r, complete=False, facts={}, covered_nm_ids=[], reason=reason,
+                    sealed_observation=reason in ("stock_snapshot_missing", "coverage_unknown"))
     facts = {}
     if source == CAPITAL and "expected_sku" in r:
         from packages.application.metric_day_calculations import capital_facts
@@ -289,10 +317,20 @@ def _source_receipt(raw):
         for fact in facts.get(str(n), {}).values():
             if fact.get("value") == 0:
                 fact["origin"] = "unconfirmed"
-    return dict(r, sealed_observation=sealed, scalar_observation=scalars, source_fetched_at=r.get("source_observed_at"),
-                expected_nm_ids=r.get("requested_nm_ids"), covered_nm_ids=r.get("received_nm_ids"),
-                complete=valid and r.get("response_complete") is True and not r.get("preview")
-                and r.get("valid_response", True) is True and not r.get("unpaired_order_ids"), facts=facts)
+    valid = valid and not r.get("preview") and r.get("valid_response", True) is True and not r.get("unpaired_order_ids")
+    result = dict(r, sealed_observation=sealed, scalar_observation=scalars, source_fetched_at=r.get("source_observed_at"),
+                  expected_nm_ids=r.get("requested_nm_ids"), covered_nm_ids=r.get("received_nm_ids"),
+                  complete=valid and r.get("response_complete") is True, facts=facts)
+    if source == BUYER:
+        # A verifiable partition is not a complete response. Only the final
+        # dated roster can identify which of the omissions actually matter.
+        result.pop("verified_partition", None)
+        if (valid and sealed and r.get("valid_response") is True and r.get("partial_verified") is True
+                and r.get("transport_kind") == "incomplete" and r.get("response_complete") is False
+                and not r.get("late_positive_nm_ids") and not r.get("reason") and not r.get("calculations")
+                and received and missing and missing == requested - received and set(facts) == covered):
+            result["verified_partition"] = True
+    return result
 
 
 def _inputs(scopes, day, statuses, metadata):
@@ -349,6 +387,10 @@ def _inputs(scopes, day, statuses, metadata):
             capital.update(complete=False, reason="version_conflict")
     else:
         sources = previous
+    buyer = sources.get(BUYER, {})
+    if (buyer.get("verified_partition") and
+            (not dated or not all(buyer_status_matches(s, buyer) for s in buyer_statuses))):
+        sources[BUYER] = {k: v for k, v in buyer.items() if k != "verified_partition"}
     for key, status in failed.items():
         if key in sources:
             r = sources[key]
@@ -364,7 +406,101 @@ def _inputs(scopes, day, statuses, metadata):
     return public, sources, bool(dated or previous or "day_scopes" in public)
 
 
-def _freeze(runtime, state, scopes, day, public, sources):
+def discount_conflicts(context, presentations):
+    """Compare the displayed observation with the sealed fact, including pre-binding Ready."""
+    receipt = context["sources"].get(BUYER, {})
+    binding = _mapping(receipt.get("projection_binding"))
+    if not receipt.get("sealed_observation"):
+        return set()
+    from packages.application.web_vitrina_group_blocks import input_incomplete
+    day = context["day"]
+    conflicts = set()
+    prior = "projection_binding" not in receipt
+    total = _mapping(_mapping(presentations.get("TOTAL|avg_" + DISCOUNT)).get(day))
+    original = _mapping(total.get("source_provenance")) if prior else {}
+    facts = _mapping(receipt.get("facts"))
+    covered = ids(receipt.get("covered_nm_ids")) or set()
+    if prior:
+        # Rebuilding an average without a rejected operand can erase the
+        # original slot digest. Keep the renderer's version-bound rejection.
+        for rid, by_day in presentations.items():
+            if not rid.endswith("|avg_" + DISCOUNT):
+                continue
+            summary = _mapping(_mapping(by_day).get(day))
+            proof = _mapping(summary.get("source_provenance"))
+            if (proof.get("business_date") == day and proof.get("source_key") == BUYER
+                    and proof.get("source_version") == receipt.get("version")
+                    and proof.get("scope_version") == context.get("scope_version")):
+                missing = ids(_mapping(summary.get("aggregation_evidence")).get("missing_nm_ids"))
+                conflicts.update(covered.intersection(missing or ()))
+    for nm in covered:
+        fact = _mapping(_mapping(facts.get(str(nm))).get(DISCOUNT))
+        if fact.get("latest_valid") is not True:
+            continue
+        rid = f"SKU:{nm}|{DISCOUNT}"
+        cell = _mapping(_mapping(presentations.get(rid)).get(day))
+        if not (binding.get("frozen_input_digest") or binding.get("slot_started_at") or original
+                or "source_provenance" in cell or "metric_observations" in cell):
+            # A numbers-only archive cannot attest to a slot. Do not construct
+            # one from the retrieval time, or disregard a conflicting SKU time.
+            if prior and cell.get("source_observed_at", fact.get("observed_at")) != fact.get("observed_at"):
+                conflicts.add(nm)
+            continue
+        proof = _mapping(cell.get("source_provenance"))
+        observations = proof.get("metric_observations")
+        observation = _mapping(observations[0]) if isinstance(observations, list) and len(observations) == 1 else {}
+        expected = dict(binding, requested_count=1, daily_covered_count=1)
+        if prior:
+            # The old receipt signed the ID and clock of each measurement,
+            # but not freshness in a later window. Keep the original window
+            # as a consistency check only when it is still present.
+            expected.update({k: fact[k] for k in ("profile_reference", "auth_run_reference") if fact.get(k)})
+            expected.update({k: original[k] for k in ("frozen_input_digest", "slot_started_at", "publication_cutoff_at")
+                             if original.get(k)})
+        fresh = int(observation.get("fresh_in_slot") is True)
+        slot_conflict = proof.get("slot_started_at") and (
+            cell.get("fresh_in_slot_count") != fresh or proof.get("fresh_in_slot_count") != fresh)
+        if (input_incomplete(cell) or proof.get("business_date") != day or cell.get("source_as_of_date", day) != day
+                or cell.get("source_observed_at", fact.get("observed_at")) != fact.get("observed_at")
+                or proof.get("source_key") != BUYER or proof.get("metric_key") != DISCOUNT
+                or slot_conflict
+                or any(proof.get(k) != v or cell.get(k, v) != v for k, v in expected.items())
+                or proof.get("observation_version", receipt.get("observation_version")) != receipt.get("observation_version")
+                or proof.get("source_version", receipt.get("version")) != receipt.get("version")
+                or cell.get("metric_observations", observations) != observations
+                or not observation.get("observation_reference")
+                or observation["observation_reference"] != fact.get("observation_reference")
+                or observation.get("measured_at") != fact.get("observed_at")
+                or "fresh_in_slot" in fact and (observation.get("fresh_in_slot") is True) != fact["fresh_in_slot"]):
+            conflicts.add(nm)
+    return conflicts
+
+
+def _prior_discount_members(buyer, scope, active, covered):
+    """An older signed average can include measured, inactive working cards."""
+    if ("projection_binding" in buyer or "late_positive_nm_ids" in buyer
+            or buyer.get("response_complete") is not True or buyer.get("valid_response") is not True
+            or not buyer.get("catalog_version") or not buyer.get("scope_version")):
+        return active
+    members = ids(scope.get("applicable_nm_ids"))
+    requested = ids(buyer.get("requested_nm_ids"))
+    total = _mapping(_mapping(buyer.get("calculations")).get("TOTAL|avg_" + DISCOUNT))
+    versions = {BUYER: buyer.get("observation_version"), "scope_version": scope.get("scope_version")}
+    if (not members or not active < members <= covered or ids(buyer.get("buyer_applicable_nm_ids")) != members
+            or not requested or not covered <= requested or ids(buyer.get("missing_nm_ids")) != requested - covered
+            or buyer.get("transport_kind") not in ("success", "incomplete")
+            or buyer["transport_kind"] == "success" and requested != covered
+            or ids(total.get("covered_nm_ids")) != members or total.get("input_versions") != versions):
+        return active
+    for nm in members:
+        fact = _mapping(buyer["facts"].get(str(nm), {}).get(DISCOUNT))
+        if ("fresh_in_slot" in fact or fact.get("latest_valid") is not True
+                or not fact.get("observation_reference") or not instant(fact.get("observed_at"))):
+            return active
+    return members
+
+
+def _freeze(runtime, state, scopes, day, public, sources, metadata=None):
     # Later attachment must not mutate the original scope or receipts in place.
     public, sources = deepcopy(public), deepcopy(sources)
     roster = _roster(public, scopes, day)
@@ -393,16 +529,22 @@ def _freeze(runtime, state, scopes, day, public, sources):
     full = ids(public.get("fact_nm_ids"))
     if not later or not full or full - set(roster["fact_nm_ids"]) != later:
         later = set()
-    return dict(day=day, catalog_version=version, **roster, later_creations=sorted(later),
-                facilities=facilities, sizes=request.get("sizes_by_nm_id", {}), stock_request=request,
-                orders=public.get("orders_by_date", {}).get(day, {}),
-                orders_complete=public.get("orders_complete_by_date", {}).get(day),
-                rules=rules, sources=sources, mode=scopes.mode)
+    context = dict(day=day, catalog_version=version, **roster, later_creations=sorted(later),
+                   facilities=facilities, sizes=request.get("sizes_by_nm_id", {}), stock_request=request,
+                   orders=public.get("orders_by_date", {}).get(day, {}),
+                   orders_complete=public.get("orders_complete_by_date", {}).get(day),
+                   rules=rules, sources=sources, mode=scopes.mode)
+    # The publication decision later reads values alone. Preserve any conflict
+    # already observed at the final pin, without changing the collector's receipt.
+    conflicts = discount_conflicts(context, _mapping((metadata or {}).get("server_cell_presentation")))
+    if conflicts:
+        context["discount_conflicts"] = sorted(conflicts)
+    return context
 
 
 def freeze_day(*, runtime, state, scopes, day, statuses, metadata=None):
     public, sources, _ = _inputs(scopes, day, statuses, metadata or {})
-    return _freeze(runtime, state, scopes, day, public, sources)
+    return _freeze(runtime, state, scopes, day, public, sources, metadata)
 
 
 def plan_coverage(*, runtime, state, scopes, day, current_date, statuses, metadata=None):
@@ -412,7 +554,7 @@ def plan_coverage(*, runtime, state, scopes, day, current_date, statuses, metada
     # Only legacy/shadow records without any dated contract keep the old display.
     if scopes.mode != "unified" and not dated:
         return {}
-    return {day: _freeze(runtime, state, scopes, day, public, sources)}
+    return {day: _freeze(runtime, state, scopes, day, public, sources, metadata)}
 
 
 def finalize_day_coverage(plan, *, runtime, state, scopes, day, current_date, statuses, connection=None):
@@ -498,21 +640,30 @@ def _finance_reconciled(r, catalog):
         return False
 
 
-def _receipt_issue(source, receipt, day, catalog):
+def _receipt_issue(source, receipt, day, catalog, *, allow_partition=False):
     if not isinstance(receipt, dict) or not receipt:
         return "source_missing"
     if "response_complete" in receipt and "covered_nm_ids" not in receipt:
         receipt = _source_receipt(receipt)
     dated = "response_complete" in receipt
-    if (receipt.get("source_key") != source or receipt.get("column_date") != day
-            or ((dated or "source_as_of_date" in receipt) and receipt.get("source_as_of_date") != day)):
-        return "wrong_date"
+    if receipt.get("source_key") != source:
+        return "source_mismatch"
+    if receipt.get("reason") == "version_conflict":
+        return "version_conflict"
+    if receipt.get("column_date") != day:
+        return _date_issue(receipt.get("column_date"), day)
+    if source in (STOCK, FBS) and (receipt.get("reason") == "stock_snapshot_missing" or (
+            dated and receipt.get("response_complete") is False and not receipt.get("source_as_of_date")
+            and not receipt.get("source_observed_at") and not receipt.get("observation_version"))):
+        return "coverage_unknown" if receipt.get("reason") == "coverage_unknown" else "stock_snapshot_missing"
+    if (dated or "source_as_of_date" in receipt) and receipt.get("source_as_of_date") != day:
+        return _date_issue(receipt.get("source_as_of_date"), day)
+    if source in (STOCK, FBS) and dated and receipt.get("response_complete") is False:
+        return "coverage_unknown"
     if receipt.get("fresh") is not True or not receipt.get("version"):
         return "stale"
     if dated and not instant(receipt.get("source_observed_at")):
         return "stale"
-    if receipt.get("reason") == "version_conflict":
-        return "version_conflict"
     if source in (ORDERS, SELLER, SEARCH, ADS):
         cutoff = datetime.fromisoformat(day).replace(tzinfo=TBILISI) + timedelta(days=1, hours=5)
         fetched = instant(receipt.get("source_observed_at", receipt.get("source_fetched_at")))
@@ -520,7 +671,8 @@ def _receipt_issue(source, receipt, day, catalog):
             return "stale"
     expected, covered = ids(receipt.get("expected_nm_ids")), ids(receipt.get("covered_nm_ids"))
     facts = receipt.get("facts")
-    if (receipt.get("complete") is not True or expected is None or covered is None
+    partition = allow_partition and source == BUYER and receipt.get("verified_partition") is True
+    if ((receipt.get("complete") is not True and not partition) or expected is None or covered is None
             or not covered <= expected or not isinstance(facts, dict)
             or not all(isinstance(row, dict) for row in facts.values())):
         return "coverage_unknown"
@@ -739,7 +891,9 @@ class Evidence:
                 or self.scope.get("unknown_assortment_nm_ids") or self.scope.get("unmapped_nm_ids")):
             later = set()
         self.projected_zeros = {s: _dated_zero_rows(s, r, self.catalog, later) for s, r in self.sources.items()}
-        self.header = {s: _receipt_issue(s, r, self.day, self.catalog | self.projected_zeros[s])
+        self.buyer_missing = set()
+        self.header = {s: _receipt_issue(s, r, self.day, self.catalog | self.projected_zeros[s],
+                                        allow_partition=self.known and self.scope is not None)
                        for s, r in self.sources.items()}
         self.covered = {s: (ids(r.get("covered_nm_ids")) or set()) - self.projected_zeros[s]
                         for s, r in self.sources.items()}
@@ -748,7 +902,8 @@ class Evidence:
             unscoped = (key == ADS and receipt.get("sealed_observation") and not receipt.get("omitted_campaign_ids")
                         and not receipt.get("missing_nm_ids") and receipt.get("scope_version") is None)
             fields = ("catalog_version",) if unscoped else ("catalog_version", "scope_version")
-            if not self.header[key] and any(field in receipt and receipt[field] != context.get(field) for field in fields):
+            if self.header[key] in ("", "stock_snapshot_missing", "coverage_unknown") and any(
+                    field in receipt and receipt[field] != context.get(field) for field in fields):
                 self.header[key] = "version_conflict"
         self.fbs_source = FBS if FBS in self.sources or "fbs_version" in self.sources.get(STOCK, {}) else STOCK
         if self.fbs_source == FBS and not self.issue(FBS):
@@ -761,18 +916,39 @@ class Evidence:
             self.ad_exclusions = _campaign_exclusions(ad, context) if self.known else set()
             if not self.ad_exclusions and not (self.known and _all_campaigns_observed(ad, context)):
                 self.header[ADS] = "campaign_unknown"
-        self.orders = _mapping(context["orders"])
+        self.orders = self.original_orders = _mapping(context["orders"])
         complete = context.get("orders_complete")
-        if self.scope is not None:
-            weights = self._dated_weights(complete)
-            self.orders_known = weights is not None
-            self.orders = weights or {}
-        else:
+        if self.scope is None:
             # Previously persisted plans supplied the independent counts directly.
             full = complete is True or (complete is None and set(self.orders) == members)
             self.orders_known = full and set(self.orders) <= members and all(
                 number(qty) and qty >= 0 and int(qty) == qty for qty in self.orders.values())
+        self.order_roster_known = (self.known and self.scope is not None and "ordered_nm_ids" in self.scope
+                                   and (complete is None or complete is True)
+                                   and self.scope.get("orders_complete", True) is True
+                                   and set(self.original_orders) <= members and all(
+                                       number(q) and q >= 0 and int(q) == q for q in self.original_orders.values()))
+        self.blank_orders = self._blank_orders()
+        self.positive_stock = set()
+        for key in {STOCK, self.fbs_source}:
+            # Even without an accepted evening snapshot the signed receipt
+            # can attest to a positive observation earlier on this day.
+            receipt = self.sources.get(key, {})
+            observed = instant(receipt.get("last_observed_at") or receipt.get("source_observed_at"))
+            if (receipt.get("sealed_observation") and observed and observed.date().isoformat() == self.day
+                    and self.issue(key) in ("", "stock_snapshot_missing", "coverage_unknown")):
+                self.positive_stock.update((ids(receipt.get("positive_nm_ids")) or set())
+                                           & (ids(receipt.get("requested_nm_ids")) or set()))
+        self.reconcile = ids((self.scope or {}).get("auto_reconciliation_nm_ids", []))
         self.activity = {n: self._activity(n) for n in self.catalog}
+        self.order_omissions = {n for n in self.blank_orders if self.members.get(str(n)) == "out" or (
+            self.members.get(str(n)) in ("in", "new") and self.activity[n] == "inactive")}
+        if self.scope is not None:
+            weights = self._dated_weights(self.catalog)
+            self.orders_known = weights is not None
+            self.orders = weights or {}
+        price_members = {n for n in self.catalog if self.members.get(str(n)) != "out"
+                         and self.activity[n] != "inactive"}
         seller = self.sources.get(PRICE, {})
         if not self.issue(PRICE) and "response_complete" in seller and self.covered[PRICE] != self.catalog:
             selection = buyer_selection(self.scope, self.day)
@@ -781,21 +957,29 @@ class Evidence:
                     or seller.get("valid_response") is not True or not seller.get("catalog_version")
                     or not seller.get("scope_version") or ids(seller.get("requested_nm_ids")) != self.catalog
                     or ids(seller.get("missing_nm_ids")) != self.catalog - self.covered[PRICE]
-                    or not self.catalog - selection[1] <= self.covered[PRICE]):
+                    or not price_members <= self.covered[PRICE]):
                 self.header[PRICE] = "coverage_unknown"
         buyer = self.sources.get(BUYER, {})
         self.buyer_applicable = None
         if not self.issue(BUYER) and buyer.get("sealed_observation") and self.scope is not None:
             selection = buyer_selection(self.scope, self.day)
+            price_members = _prior_discount_members(buyer, self.scope, price_members, self.covered[BUYER])
+            missing = price_members - self.covered[BUYER]
+            localized = bool(missing and buyer.get("verified_partition") is True and buyer.get("catalog_version")
+                             and buyer.get("scope_version") and selection and selection[0] == price_members
+                             and price_members <= (ids(buyer.get("requested_nm_ids")) or set()))
             legacy_full = ("transport_kind" not in buyer and "buyer_applicable_nm_ids" not in buyer
-                           and selection and selection[0] == self.catalog == self.covered[BUYER])
+                           and selection and selection[0] == self.catalog == self.covered[BUYER] == price_members)
             if (not selection or not self.known
-                    or not legacy_full and ids(buyer.get("buyer_applicable_nm_ids")) != selection[0]
-                    or not self.catalog - selection[1] <= self.covered[BUYER]
+                    or not legacy_full and ids(buyer.get("buyer_applicable_nm_ids")) != price_members
+                    or price_members != self.catalog and (buyer.get("valid_response") is not True
+                        or not buyer.get("catalog_version") or not buyer.get("scope_version"))
+                    or (missing or buyer.get("verified_partition")) and not localized
                     or (buyer.get("transport_kind") == "incomplete" and not buyer.get("partial_verified"))):
                 self.header[BUYER] = "coverage_unknown"
             elif not legacy_full:
-                self.buyer_applicable = selection[0]
+                self.buyer_applicable = price_members
+                self.buyer_missing = missing
         self.dated_economics = bool(self.sources.get(ORDERS, {}).get("scalar_observation")
                                     or self.sources.get(ADS, {}).get("sealed_observation")
                                     or "expected_sku" in self.sources.get(CAPITAL, {}))
@@ -806,8 +990,15 @@ class Evidence:
 
     def _fbs_issue(self, context):
         wb, fbs = self.sources.get(STOCK, {}), self.sources[FBS]
+        # An intact negative WB receipt can still bind an independently
+        # observed FBS generation. Neither WB nor the combined total is known.
+        no_snapshot = (self.issue(STOCK) in ("stock_snapshot_missing", "coverage_unknown")
+                       and wb.get("sealed_observation") and fbs.get("sealed_observation")
+                       and wb.get("source_as_of_date") is None and wb.get("source_observed_at") is None
+                       and wb.get("observation_version") is None and wb.get("response_complete") is False)
         if (wb.get("fbs_version") != fbs["version"] or wb.get("column_date") != self.day
-                or wb.get("source_as_of_date") != self.day):
+                or self.issue(STOCK) == "version_conflict"
+                or (wb.get("source_as_of_date") != self.day and not no_snapshot)):
             return "version_conflict"
         if (ids(wb.get("requested_nm_ids")) != self.catalog or ids(fbs.get("requested_nm_ids")) != self.catalog):
             return "coverage_unknown"
@@ -836,28 +1027,57 @@ class Evidence:
                     return "stock_unconfirmed"
         return ""
 
-    def _dated_weights(self, complete):
+    def _blank_orders(self):
+        """Only a full dated request can explain an entirely missing SKU row.
+
+        Keep the independent positive order list separate from the report and
+        never turn a blank pair into a measured zero or a general SKU exemption.
+        """
+        if not self.known or self.issue(ORDERS):
+            return set()
+        receipt = self.sources[ORDERS]
+        checked = self.covered[ORDERS]
+        if self.scope is not None:
+            if not self.order_roster_known or self.scope.get("unknown_assortment_nm_ids"):
+                return set()
+            absent = self.catalog - checked
+            if (absent and receipt.get("response_complete") is True
+                    and ids(receipt.get("requested_nm_ids")) == self.catalog
+                    and ids(receipt.get("missing_nm_ids")) == absent
+                    and ids(receipt.get("received_nm_ids")) == checked):
+                checked = self.catalog
+        columns = _mapping(receipt.get("sku_values"))
+        blanks = set()
+        for nm in checked - self.ordered:
+            if self.expected_orders(nm) not in (None, 0) or self.scope is not None and self.orders.get(str(nm), 0):
+                continue
+            row = receipt["facts"].get(str(nm), {})
+            if all(field not in row and str(nm) not in _mapping(columns.get(field))
+                   for field in ("orderCount", "orderSum")):
+                blanks.add(nm)
+        return blanks
+
+    def _dated_weights(self, members):
         """0307 supplies independent identities. Only the original 0308 report supplies quantities."""
-        if (not self.known or "ordered_nm_ids" not in self.scope or complete is False
-                or self.scope.get("orders_complete") is False or self.issue(ORDERS)
-                or not self.catalog <= self.covered[ORDERS]):
+        if (not self.order_roster_known or self.issue(ORDERS)
+                or not set(members) <= self.covered[ORDERS] | self.order_omissions):
             return None
         weights = {}
-        for nm in self.catalog:
+        for nm in members:
             count = self.fact(ORDERS, nm, "orderCount")
             amount = self.fact(ORDERS, nm, "orderSum")
-            if not count and not amount and nm not in self.ordered:
-                continue  # Whether an omitted pair is admissible is checked on the original order cell.
+            if nm in self.order_omissions:
+                continue
             qty = count.get("value")
             if (not number(qty) or qty < 0 or int(qty) != qty or (qty > 0) != (nm in self.ordered)
                     or not number(amount.get("value")) or amount["value"] < 0 or (qty == 0 and amount["value"] != 0)
                     or any(f.get("origin") != "observed" and not (
                         f.get("origin") == "verified_zero" and f["value"] == 0) for f in (count, amount))):
                 return None
+            if self.original_orders.get(str(nm), qty) != qty:
+                return None
             if qty:
                 weights[str(nm)] = qty
-        if self.orders and any(weights.get(key, 0) != qty for key, qty in self.orders.items()):
-            return None
         return weights
 
     def value_source(self, spec):
@@ -884,7 +1104,19 @@ class Evidence:
         receipt = self.sources.get(source, {})
         if (receipt.get("sealed_observation") or receipt.get("scalar_observation")
                 or source == CAPITAL and "expected_sku" in receipt):
-            return dated_calculation(self, source, spec, row_id, members, result)
+            proof = self
+            if receipt.get("scalar_observation") and spec["key"] in (
+                    "total_orderCount", "total_orderSum", "weighted_price_seller_discounted", "weighted_search_position"):
+                if self.scope is not None and not self.orders_known:
+                    # A gap in another group must not invalidate this group's
+                    # own weights. Keep the shop and D+6 verdicts unchanged.
+                    weights = self._dated_weights(members) if row_id.startswith("GROUP:") else None
+                    if weights is None:
+                        return {}
+                    proof = copy(self)
+                    proof.orders, proof.orders_known = weights, True
+                members = [n for n in members if n not in self.order_omissions]
+            return dated_calculation(proof, source, spec, row_id, members, result)
         if (not isinstance(result, dict) or result.get("complete") is not True
                 or result.get("column_date") != self.day or result.get("source_versions") != versions
                 or result.get("origin") not in ("calculated", "observed")
@@ -899,8 +1131,14 @@ class Evidence:
                 return {}
         return result
 
+    def scope_issue(self, source):
+        """Only failures without a reliable SKU partition apply to every group."""
+        return self.header.get(source, "source_missing")
+
     def issue(self, source, nm=None):
-        error = self.header.get(source, "source_missing")
+        error = self.scope_issue(source)
+        if source == BUYER and nm is None and self.buyer_missing:
+            return "not_covered"  # Keep the source incomplete for publication.
         if not error and nm is not None and nm not in self.covered[source]:
             if source == ADS and nm in self.ad_exclusions:
                 return ""  # No campaign operand is due. This does not assert a measured spend.
@@ -965,14 +1203,23 @@ class Evidence:
         count = self.fact(ORDERS, nm, "orderCount")
         amount = self.fact(ORDERS, nm, "orderSum")
         ordered = self.expected_orders(nm)
-        if nm in self.required or nm in self.ordered or (number(ordered) and ordered > 0):
+        if (nm in self.required or nm in self.ordered or nm in self.positive_stock
+                or (number(ordered) and ordered > 0)
+                or self.order_roster_known and self.original_orders.get(str(nm), 0) > 0):
             return "active"
         if not self.issue(ORDERS, nm) and number(count.get("value")) and count["value"] > 0:
             return "active"
-        no_orders = (not self.issue(ORDERS, nm) and (ordered is None or ordered == 0)
-                     and ((not count and not amount) or all(
-                         fact.get("origin") == "observed" and number(fact.get("value")) and fact["value"] == 0
-                         for fact in (count, amount))))
+        no_orders = nm in self.blank_orders or (
+            not self.issue(ORDERS, nm) and ordered in (None, 0) and all(
+                fact.get("origin") == "observed" and number(fact.get("value")) and fact["value"] == 0
+                for fact in (count, amount)))
+        # A dated all-day decision is independent of the evening snapshot.
+        # It never validates a missing quantity or overrides positive evidence.
+        scope = self.scope or {}
+        decision = _mapping(_mapping(scope.get("auto_obligation")).get(str(nm)))
+        confirmed = (no_orders and self.order_roster_known and decision.get("state") == "not_required"
+                     and decision.get("reason") == "confirmed_zero_stock_and_orders"
+                     and self.reconcile is not None and nm not in self.reconcile)
         inactive = no_orders and bool(self.facilities) and not self.issue(STOCK, nm)
         sizes = {str(n) for n in ids(self.sizes.get(str(nm))) or ()}
         for key in [WB, *self.facilities]:
@@ -990,4 +1237,4 @@ class Evidence:
                     or (state != "verified_absence" and (
                         not number(fact.get("day_max")) or fact.get("day_max") != 0))):
                 inactive = False
-        return "inactive" if inactive else "unknown"
+        return "inactive" if inactive or confirmed else "unknown"

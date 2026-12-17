@@ -197,6 +197,15 @@ def _price_receipt(source, rows, diagnostics):
     day, observed = source["column_date"], source["source_observed_at"]
     buyer = source["source_key"] == BUYER
     source["facts"] = {}
+    if buyer:
+        # A retained daily value can be identical in two different slots.
+        # Keep the projection binding inside the sealed receipt as well.
+        source["projection_binding"] = dict(
+            frozen_input_digest=diagnostics.get("frozen_input_digest", ""),
+            slot_started_at=diagnostics.get("slot_started_at", ""),
+            publication_cutoff_at=diagnostics.get("cutoff_at", ""),
+            auth_run_reference=diagnostics.get("current_auth_run_reference", ""),
+            profile_reference=diagnostics.get("current_profile_reference", ""))
     if buyer and not observed:
         # A persisted daily projection has no HTTP response time. Never use
         # the projection read clock, slot or accepted_at as a new measurement.
@@ -256,6 +265,8 @@ def _price_receipt(source, rows, diagnostics):
                 origin="inferred_zero" if not valid and value == 0 else None,
                 latest_valid=valid, authenticated=authenticated, same_pair=valid, observation_reference=ref,
                 profile_reference=row.get("profile_reference"), auth_run_reference=row.get("auth_run_reference"), **pair)
+            if prefix == "discount" and isinstance(observations, dict) and isinstance(observations.get(key), dict):
+                facts[key]["fresh_in_slot"] = observations[key].get("fresh_in_slot") is True
     source["fresh"] = bool(supported and any(
         f["latest_valid"] for facts in source["facts"].values() for f in facts.values()))
 
@@ -295,8 +306,8 @@ def _same_ids_if_present(record, key, ids):
     return key not in record or (_ids(record[key]) and set(record[key]) == ids)
 
 
-def buyer_selection(scope, day):
-    """An omitted price can be excused only by an independent dated decision."""
+def seller_selection(scope, day):
+    """Only an explicit dated exclusion can excuse a missing seller price."""
     if (not isinstance(scope, dict) or scope.get("business_date") != day or not _version(scope.get("scope_version"))
             or not _ids(scope.get("candidate_nm_ids")) or not scope["candidate_nm_ids"]
             or scope.get("unknown_assortment_nm_ids") or scope.get("unmapped_nm_ids")):
@@ -317,12 +328,57 @@ def buyer_selection(scope, day):
     return working | set(required), excluded
 
 
+def buyer_selection(scope, day):
+    """Return the discount cohort and permitted omissions for buyer prices.
+
+    A missing activity decision is not an exemption. Use the catalog's
+    all-day decision, never the complement of a list of positive observations.
+    """
+    selection = seller_selection(scope, day)
+    if selection is None:
+        return None
+    _, excluded = selection
+    decisions = scope.get("auto_obligation")
+    ordered = scope.get("ordered_nm_ids")
+    required = scope.get("auto_required_nm_ids")
+    unresolved = scope.get("auto_reconciliation_nm_ids")
+    candidates = set(scope["candidate_nm_ids"])
+    # Coverage already requires every candidate without an explicit exemption.
+    # Keep a pending card with unknown activity in the mean's denominator too.
+    members = candidates - excluded
+    if (not isinstance(decisions, dict) or set(decisions) != set(scope["assortment_state"])
+            or not all(_ids(ids) for ids in (ordered, required, unresolved))
+            or not (set(ordered) | set(unresolved)) <= candidates):
+        return members, excluded
+    inactive = {n for n in candidates - excluded - set(ordered) - set(required) - set(unresolved)
+                if decisions[str(n)] == {"state": "not_required", "reason": "confirmed_zero_stock_and_orders"}}
+    return members - inactive, excluded | inactive
+
+
 def _price_counts_match(status, requested, received):
     missing = getattr(status, "missing_nm_ids", None)
     return (type(getattr(status, "requested_count", None)) is int
             and status.requested_count == len(requested) and type(getattr(status, "covered_count", None)) is int
             and status.covered_count == len(received) and _ids(missing)
             and set(missing) == set(requested) - set(received))
+
+
+def _positive_orders(receipt, day, now):
+    """A later read may disprove inactivity, but only for the report's own day."""
+    clock = stamp(receipt.get("source_observed_at"))
+    if (receipt.get("source_key") != FUNNEL or receipt.get("column_date") != day
+            or receipt.get("source_as_of_date") != day or not clock or clock > now
+            or business_date_iso(clock) < day):
+        return set()
+    if not receipt.get("response_complete"):
+        # The aggregate sku_values no longer carry the dates of individual rows.
+        dated = receipt.get("dated_positive_order_nm_ids")
+        return set(dated) if _ids(dated) else set()
+    values, received = receipt.get("sku_values"), receipt.get("received_nm_ids")
+    if not isinstance(values, dict) or not _ids(received):
+        return set()
+    return {n for k in ("orderCount", "orderSum") if isinstance(values.get(k), dict)
+            for n in received if positive(values[k].get(str(n)))}
 
 
 def buyer_status_matches(status, receipt):
@@ -383,10 +439,14 @@ def _buyer_projection_counts(evidence, rows, expected):
     return True
 
 
-def _qualify_price(source, catalog, day):
+def _qualify_price(source, catalog, day, *, positive_nm_ids=()):
     scopes = catalog.get("day_scopes") if isinstance(catalog, dict) else None
     scope = scopes.get(day) if isinstance(scopes, dict) else None
-    selected = buyer_selection(scope, day)
+    buyer = source["source_key"] == BUYER
+    selected = buyer_selection(scope, day) if buyer else seller_selection(scope, day)
+    if buyer:
+        source.pop("buyer_applicable_nm_ids", None)
+        source.pop("late_positive_nm_ids", None)
     if not source.get("valid_response") or not source.get("fresh"):
         return
     if not selected or not _version(catalog.get("catalog_version")) or catalog.get("error"):
@@ -397,8 +457,20 @@ def _qualify_price(source, catalog, day):
     requested, received = set(source["requested_nm_ids"]), set(source["received_nm_ids"])
     candidates = set(scope["candidate_nm_ids"])
     source.update(catalog_version=catalog["catalog_version"], scope_version=scope["scope_version"])
-    if source["source_key"] == BUYER:
+    if buyer:
         source["buyer_applicable_nm_ids"] = sorted(applicable)
+        # A positive order or physical observation at the final pin
+        # contradicts a previously supplied all-day inactivity decision.
+        ordered = scope.get("ordered_nm_ids")
+        known_active = set(scope.get("auto_required_nm_ids", [])) | (set(ordered) if _ids(ordered) else set())
+        conflicting = {n for n in candidates.intersection(positive_nm_ids)
+                       if scope["assortment_state"][str(n)] != "excluded"
+                       and (n not in applicable or scope["assortment_state"][str(n)] == "pending" and n not in known_active)}
+        if conflicting:
+            source["late_positive_nm_ids"] = sorted(conflicting)
+            source["buyer_applicable_nm_ids"] = sorted(applicable | conflicting)
+            source["response_complete"] = False
+            return
     elif requested != candidates:
         source["response_complete"] = False
         return
@@ -609,6 +681,11 @@ def source_receipt(key, day, requested, status, payload, *, current=False, catal
     if key in (FUNNEL, "sf_period"):
         complete &= (sorted(evidence.get("requested_nm_ids", [])) == expected
                      and (evidence.get("batch_count") or 0) > 0 and set(received) <= set(expected))
+    if (key == FUNNEL and not complete and actual == day == data.get("date_to", day)
+            and status.kind in ("success", "incomplete")):
+        details["dated_positive_order_nm_ids"] = sorted({r["nm_id"] for r in rows
+            if r.get("date") == day and r["nm_id"] in expected and r.get("metric") in ("orderCount", "orderSum")
+            and positive(r.get("value"))})
     if key == PRICE:
         later = set()
         if (not current and catalog and catalog.version and not catalog.error and day in catalog.settings_by_date
@@ -621,7 +698,7 @@ def source_receipt(key, day, requested, status, payload, *, current=False, catal
             saved = evidence.get("requested_nm_ids")
             if _ids(saved):
                 expected = sorted(saved)
-            complete &= bool(buyer_selection(dated, day) and expected == dated["candidate_nm_ids"]
+            complete &= bool(seller_selection(dated, day) and expected == dated["candidate_nm_ids"]
                              and set(requested) - set(expected) <= later)
         complete &= _ids(list(requested)) and _seller_batch(status, data, evidence, expected, received, later)
     clock_conflict = False
@@ -658,7 +735,6 @@ def source_receipt(key, day, requested, status, payload, *, current=False, catal
             details["partial_verified"] = bool(complete and data.get("kind") == "incomplete"
                 and type(data.get("requested_count")) is int and type(data.get("covered_count")) is int
                 and "missing_nm_ids" in data and evidence.get("eligible_scope_source") != "unknown_historical_roster"
-                and evidence.get("latest_run_status") not in ("busy", "error", "auth_unavailable")
                 and buyer_status_matches(status, dict(requested_nm_ids=expected, received_nm_ids=received,
                     missing_nm_ids=data["missing_nm_ids"], transport_kind=status.kind)))
     elif key == "fin_report_daily":
@@ -743,6 +819,15 @@ def source_receipt(key, day, requested, status, payload, *, current=False, catal
             _ad_values(result)
         else:
             _price_receipt(result, rows, evidence)
+            # A later failed slot does not invalidate an earlier measurement.
+            # Require the daily reader's counters and current identity, as
+            # well as the independent per-metric checks in _price_receipt.
+            if (key == BUYER and result.get("partial_verified")
+                    and evidence.get("latest_run_status") in ("busy", "error", "auth_unavailable")):
+                result["partial_verified"] = bool(evidence.get("metric_coverage")
+                    and _version(evidence.get("current_auth_run_reference"))
+                    and _version(evidence.get("current_profile_reference"))
+                    and all(result["metric_times"].values()))
             # A valid measurement can survive a partial projection for a
             # different SKU, but the missing row still blocks full coverage.
             result["response_complete"] &= not result["missing_nm_ids"] and status.kind == "success"
@@ -794,6 +879,73 @@ def _total_pair(selected):
     return {k: bool(present) and all(p.get(k) for p in present) for k in ("comparable", "display")}
 
 
+def funnel_roster(dated, day, *, members=None, active=()):
+    """Check a published selection. Never expand it using a later observation."""
+    if (not isinstance(dated, dict) or dated.get("business_date") != day or not dated.get("scope_version")
+            or dated.get("unknown_assortment_nm_ids") or dated.get("unmapped_nm_ids")):
+        return None
+    for key in ("applicable_nm_ids", "working_nm_ids", "auto_required_nm_ids", "ordered_nm_ids", "candidate_nm_ids"):
+        values = dated.get(key, [])
+        if not _ids(list(values) if isinstance(values, tuple) else values):
+            return None
+    roster = set(dated.get("applicable_nm_ids", []))
+    required = set(dated.get("auto_required_nm_ids", []))
+    conflicts = required - roster
+    if "working_nm_ids" in dated:
+        working = set(dated["working_nm_ids"])
+        conflicts.update(working - roster)
+        if "auto_required_nm_ids" in dated:
+            conflicts.update(roster - (working | required))
+    # A new order or stock fact may invalidate a pending card's omission.
+    # Orders on explicitly excluded cards still belong to the order report.
+    states = dated.get("assortment_state", {})
+    if not isinstance(states, dict):
+        return None
+    if "candidate_nm_ids" in dated:
+        candidates = set(dated["candidate_nm_ids"])
+        conflicts.update(roster - candidates)
+        conflicts.update(n for n in candidates - roster if states.get(str(n)) == "included")
+    conflicts.update(n for n in roster if states.get(str(n)) == "excluded")
+    positive_ids = set(active) | set(dated.get("ordered_nm_ids", []))
+    conflicts.update(n for n in positive_ids - roster if states.get(str(n)) in ("included", "pending"))
+    if members is not None:
+        conflicts.intersection_update(members)
+    return None if conflicts else roster
+
+
+def matches_funnel_scope(cell, day, key, labels):
+    """A missing legacy declaration is allowed. A contradictory one is not."""
+    if "metric_scope_evidence" not in cell:
+        return True
+    declaration = cell["metric_scope_evidence"]
+    if not isinstance(declaration, dict):
+        return False
+    members = declaration.get("applicable_scope")
+    return (declaration.get("operand_date") == day and declaration.get("sku_metric_keys") == [key]
+            and isinstance(members, list) and len(members) == len(labels)
+            and all(isinstance(m, str) for m in members) and set(members) == labels)
+
+
+def _merged_total_pair(metadata, day, pairs):
+    # A partial refresh retains the published sums. Use the same selection
+    # as source_cells, even when the response also contains excluded cards.
+    catalog = metadata.get("sku_catalog_scopes") or {}
+    if catalog.get("mode") != "unified" and catalog.get("working_metrics_by_date", {}).get(day) is not True:
+        return _total_pair(pairs.values())
+    dated = catalog.get("day_scopes", {}).get(day) or {}
+    api = metadata["day_sources_v1"][day].get(FUNNEL, {})
+    clock = stamp(api.get("source_observed_at"))
+    roster = funnel_roster(dated, day, active=_positive_orders(api, day, clock) if clock else ())
+    if not roster:
+        return _total_pair([])
+    labels = {f"SKU:{n}" for n in roster}
+    cells = metadata.get("server_cell_presentation", {})
+    for key in ("open_card_count", "view_count"):
+        if not matches_funnel_scope(cells.get("TOTAL|total_" + key, {}).get(day, {}), day, key, labels):
+            return _total_pair([])
+    return _total_pair(pairs.get(str(n), {}) for n in roster)
+
+
 def recheck_merged_funnel(metadata, day, rows, columns, *, current):
     """Only the two accepted versions may participate in a partial refresh."""
     receipts = metadata["day_sources_v1"][day]
@@ -822,7 +974,7 @@ def recheck_merged_funnel(metadata, day, rows, columns, *, current):
         bot["pairs"] = pairs
     for key in by_key:
         if key.endswith("|open_card_count") or key == "TOTAL|total_open_card_count":
-            proof = _total_pair(pairs.values()) if key.startswith("TOTAL|") else pairs.get(
+            proof = _merged_total_pair(metadata, day, pairs) if key.startswith("TOTAL|") else pairs.get(
                 key.split("|")[0][4:], {"comparable": False, "display": False})
             presentation.setdefault(key, {}).setdefault(day, {}).update(
                 source=FUNNEL, source_as_of_date=day, funnel_pair=proof)
@@ -1195,16 +1347,16 @@ def bind_material_inputs(plan, conn, *, now, business_day, book, evidence_reader
                 _invalid(sources[key])
         if "ads_compact" in sources and sources["ads_compact"].get("version"):
             _qualify_ads(sources["ads_compact"], plan.metadata.get("sku_catalog_scopes", {}), day, independent)
-        for key in (PRICE, BUYER):
-            if key in sources and sources[key].get("version"):
-                _qualify_price(sources[key], plan.metadata.get("sku_catalog_scopes") or {}, day)
-                if key == PRICE:
-                    _seal(sources[key])
-        for key in ("fin_report_daily", BUYER, "ads_compact"):
+        catalog_proof = plan.metadata.get("sku_catalog_scopes") or {}
+        if sources.get(PRICE, {}).get("version"):
+            _qualify_price(sources[PRICE], catalog_proof, day)
+            _seal(sources[PRICE])
+        for key in ("fin_report_daily", "ads_compact"):
             if key in sources:
                 _scoped_calculations(sources[key], plan.metadata.get("sku_catalog_scopes") or {}, day)
         if "ads_bids" in sources:
             _bid_changes(conn, day, sources["ads_bids"], independent.campaign_changes)
+        retained_stock = {}
         if "stocks" in sources or OFFICIAL_STOCK_SOURCE in sources:
             stock = sources.get("stocks") or {}
             catalog = stock.get("requested_nm_ids")
@@ -1213,10 +1365,20 @@ def bind_material_inputs(plan, conn, *, now, business_day, book, evidence_reader
             sources.pop(OFFICIAL_STOCK_SOURCE, None)
             if (_ids(catalog) and catalog and stock.get("column_date", day) == day and
                     ("fbs_version" not in stock or stock.get("version") == _receipt_version(stock))):
-                sources.update(evening_stock(conn, day=day, nm_ids=catalog, now=now, absences=independent.absences,
-                    verification_version=independent.version, catalog=plan.metadata.get("sku_catalog_scopes") or {}))
+                retained_stock = evening_stock(conn, day=day, nm_ids=catalog, now=now, absences=independent.absences,
+                    verification_version=independent.version, catalog=catalog_proof)
+                sources.update(retained_stock)
             elif stock:
                 _invalid(stock)
+        if sources.get(BUYER, {}).get("version"):
+            positives = _positive_orders(sources.get(FUNNEL, {}), day, now)
+            for snapshot in retained_stock.values():
+                positives.update(snapshot["positive_nm_ids"])
+            _qualify_price(sources[BUYER], catalog_proof, day, positive_nm_ids=positives)
+            _scoped_calculations(sources[BUYER], catalog_proof, day)
+            if sources[BUYER].get("late_positive_nm_ids"):
+                from packages.application.sheet_vitrina_v1_authenticated_buyer import bind_late_discount
+                plan = bind_late_discount(plan, day, sources[BUYER])
         if "own_product_capital" in sources and book and book.get("active"):
             base = sources["own_product_capital"]
             binding = plan.metadata.get("fbs_accounting_bindings", {}).get(day, {})
