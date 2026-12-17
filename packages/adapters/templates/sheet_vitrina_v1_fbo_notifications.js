@@ -8,6 +8,10 @@
     const botKey = "wbc:bot-notifications:" + principal;
     const botEndpoint = WEB_VITRINA_CONFIG.wb_bot_notifications_path;
     const feeds = {fbo: [], bots: [], ads: []};
+    const adsKey = "wbc:ads:last:v1";
+    const adsFailure = "Не удалось обновить проверку кампаний.";
+    let lastAds, adsStale = false, prefsVersion = 0, lastFailure = 0;
+    let acceptedPrefs = {version: 0, data: null};
     if (!root || (!botEndpoint && (!endpoint || !allowed) && !tabs.includes("ads"))) return;
     root.hidden = false;
     const bell = root.querySelector("[data-notification-bell]");
@@ -53,9 +57,12 @@
         article.appendChild(detail);
         if (kind === "wb_bot" || kind === "ads") {
           detail.textContent = item.detail;
+          if (kind === "ads" && adsStale) detail.textContent += "\n" + adsFailure;
           const action = document.createElement("button");
           action.type = "button";
-          action.textContent = kind === "ads" ? "Показать товары" : "Войти";
+          action.textContent = kind === "ads" ? "Показать товары" : "Требуется вход";
+          action.disabled = kind === "ads" && adsStale;
+          if (kind === "wb_bot" && detail.textContent === action.textContent) detail.hidden = true;
           action.onclick = () => {
             if (kind === "ads") { openProducts(item); return; }
             const url = new URL(WEB_VITRINA_CONFIG.settings_path, location.origin);
@@ -102,10 +109,12 @@
       const tab = document.querySelector('[data-sku-management-subtab="ads"]');
       const target = document.querySelector('[data-sku-management-subpanel="ads"]');
       if (!tabs.includes("ads") || !tab || tab.disabled || !workspace || !target) return;
+      const scope = lastAds?.scope;
       let current;
       try {
-        const prefs = await get(WEB_VITRINA_CONFIG.notification_prefs_path);
-        current = prefs.channels.ads && prefs.values.ads !== false && prefs.ads?.find(row => row.id === item.id);
+        const prefs = await readPreferences(true);
+        if (!prefs || lastAds?.scope !== scope) return;
+        if (prefs.ads === feeds.ads) current = feeds.ads.find(row => row.id === item.id);
       } catch (_) {}
       if (!current) {
         document.getElementById("notification-products")?.remove();
@@ -128,6 +137,13 @@
     let pending = false;
     async function get(url) {
       const response = await fetch(url, {signal:AbortSignal.timeout(9000), headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
+      // A principal change on either preferences request invalidates even a
+      // newer in-flight read. A bots-only 403 says nothing about ads access.
+      if ([401, 412].includes(response.status) ||
+          (response.status === 403 && url === WEB_VITRINA_CONFIG.notification_prefs_path)) {
+        acceptedPrefs = {version: ++prefsVersion, data: null};
+        updateAds({});
+      }
       if (!response.ok) throw Object.assign(new Error("unavailable"), {status:response.status});
       return response.json();
     }
@@ -144,6 +160,7 @@
     const botState = {};
     const cacheKey = key => "wbc:login:v1:" + principal + ":" + key;
     let botsEnabled = null, botRequest = null, prefsRequest = null, refreshPrefs = false;
+    let refreshBots = false, botRetry;
     function mergeDecision(key, next) {
       if (!next || !Number.isSafeInteger(next.at) || next.at < 0 ||
           !["required","confirmed"].includes(next.status) ||
@@ -173,7 +190,7 @@
       feeds.bots = rows;
       reconcile();
       render();
-      if (!items.length) feedback.textContent = "Нет уведомлений, требующих действия.";
+      if (!items.length) feedback.textContent = adsStale ? adsFailure : "Нет уведомлений, требующих действия.";
       else if (feedback.textContent === "Нет уведомлений, требующих действия.") feedback.textContent = "";
     }
     function acceptBots(data) {
@@ -202,18 +219,94 @@
       renderBots();
     }
     function denied(error) { return [401, 403, 412].includes(error.status); }
-    async function pollBots() {
-      if (!botEndpoint || document.hidden || botRequest) return;
+    function adsTime(value) {
+      // Preserve the server's ISO microseconds across UTC offsets.
+      if (typeof value !== "string") return NaN;
+      const parts = /^(.+T\d\d:\d\d(?::\d\d)?)(?:\.(\d{1,6}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
+      if (!parts) return NaN;
+      return Date.parse(parts[1] + parts[3]) * 1000 + Number((parts[2] || "").padEnd(6, "0"));
+    }
+    function updateAds(prefs, failedSince = false) {
+      const scope = tabs.includes("ads") && prefs.channels?.ads === true && prefs.values &&
+        prefs.values.ads !== false && prefs.ads_scope;
+      // Only a fresh permission and matching server-side user/shop binding
+      // allow a reload to reuse a summary. Never persist the product list.
+      if (scope && lastAds === undefined) {
+        try { lastAds = JSON.parse(sessionStorage.getItem(adsKey)); } catch (_) {}
+      }
+      const sameScope = scope && lastAds?.scope === scope;
+      if (!sameScope || !Array.isArray(lastAds.items)) lastAds = null;
+      // A fresh GET may have read an older backup. Empty results count too.
+      const checkedAt = scope ? adsTime(prefs.ads_checked_at) : NaN;
+      const verified = !prefs.ads_unavailable && Array.isArray(prefs.ads) && Number.isSafeInteger(checkedAt) &&
+        (!Number.isSafeInteger(lastAds?.checkedAt) || checkedAt >= lastAds.checkedAt);
+      if (verified) {
+        const summaries = prefs.ads.map(({id, reason_revision, title, detail}) =>
+          ({id, reason_revision, title, detail, type:"ads"}));
+        lastAds = {scope, checkedAt, items:summaries};
+      }
+      try {
+        if (lastAds) sessionStorage.setItem(adsKey, JSON.stringify(lastAds));
+        else sessionStorage.removeItem(adsKey);
+      } catch (_) {}
+      adsStale = (!verified || failedSince) && Boolean(lastAds || (scope && prefs.ads_unavailable));
+      feeds.ads = verified && !adsStale ? prefs.ads : lastAds?.items || [];
+      const section = document.getElementById("notification-products");
+      if (section) {
+        const current = sameScope && !adsStale && feeds.ads.find(row => row.id === section.dataset.shopKey);
+        if (current) products(current, section);
+        else section.remove();
+      }
+      reconcile();
+      render();
+    }
+    async function readPreferences(forProducts = false) {
+      // A failed product request is not a decision about permissions. Apply
+      // the newest answered preference read and let the bell still load FBO.
+      const version = ++prefsVersion;
+      try {
+        const prefs = await get(WEB_VITRINA_CONFIG.notification_prefs_path);
+        if (version > acceptedPrefs.version) {
+          acceptedPrefs = {version, data:prefs};
+          updateAds(prefs, version < lastFailure);
+        }
+      } catch (error) {
+        if (version === prefsVersion) {
+          lastFailure = version;
+          if (feeds.ads.length) { adsStale = true; render(); }
+          throw error;
+        }
+        if (version > acceptedPrefs.version) return null;
+      }
+      if (forProducts && version !== prefsVersion) return null;
+      return acceptedPrefs.data;
+    }
+    async function pollBots(retry = false) {
+      if (!botEndpoint || document.hidden) return;
       if (botsEnabled === null) { void loadBotPreference(); return; }
       if (!botsEnabled) return;
+      // An earlier GET can predate a login completion or the return to this tab.
+      if (botRequest) { refreshBots = true; return; }
+      clearTimeout(botRetry);
+      const failure = "Не удалось обновить уведомления WB.";
       botRequest = get(botEndpoint);
       try {
         const data = await botRequest;
-        if (botsEnabled) acceptBots(data);
+        if (!botsEnabled) return;
+        acceptBots(data);
+        if (data.unavailable?.length) throw new Error();
+        if (feedback.textContent === failure) feedback.textContent = "";
       } catch (error) {
         if (denied(error)) setBotChannel(false);
-        else if (botsEnabled) feedback.textContent = "Не удалось обновить уведомления WB.";
-      } finally { botRequest = null; }
+        else if (botsEnabled) {
+          feedback.textContent = failure;
+          // One bounded retry of saved evidence only, within the minute.
+          if (!retry && !refreshBots) botRetry = setTimeout(() => pollBots(true), 4000);
+        }
+      } finally {
+        botRequest = null;
+        if (refreshBots) { refreshBots = false; void pollBots(); }
+      }
     }
     async function loadBotPreference() {
       if (!botEndpoint || document.hidden) return;
@@ -253,15 +346,12 @@
       loading = true;
       feedback.textContent = "Читаем уведомления…";
       try {
-        const prefs = WEB_VITRINA_CONFIG.notification_prefs_path ? await get(WEB_VITRINA_CONFIG.notification_prefs_path) : {values:{}};
-        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint};
-        feeds.ads = tabs.includes("ads") && prefs.values.ads !== false ? prefs.ads || [] : [];
-        const section = document.getElementById("notification-products");
-        if (section) {
-          const current = feeds.ads.find(row => row.id === section.dataset.shopKey);
-          if (current) products(current, section);
-          else section.remove();
+        const prefs = WEB_VITRINA_CONFIG.notification_prefs_path ? await readPreferences() : {values:{}};
+        if (!prefs) {
+          if (feedback.textContent === "Читаем уведомления…") feedback.textContent = "";
+          return;
         }
+        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint};
         root.hidden = !allowed && !botEndpoint && !prefs.channels?.ads;
         let failed = false, unavailable = false;
         await Promise.all(Object.entries(urls).map(async ([key, url]) => {
@@ -276,8 +366,8 @@
         reconcile();
         feedback.textContent = failed ? "Не удалось обновить часть уведомлений." :
           items.length ? "" : unavailable ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
-        if (prefs.ads_unavailable) feedback.textContent += " Не удалось прочитать проверку кампаний.";
-        else if (prefs.ads_checked_at === null) feedback.textContent += " Поиск ещё не проверен.";
+        if (adsStale && !feeds.ads.length) feedback.textContent = adsFailure;
+        else if (!adsStale && prefs.ads_checked_at === null) feedback.textContent += " Поиск ещё не проверен.";
         if (!pending) render();
       } catch (_) {
         document.getElementById("notification-products")?.remove();

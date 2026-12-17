@@ -7287,6 +7287,8 @@ def _handle_directory_preferences(handler, parsed, entrypoint, history_root):
                 raise PermissionError
             result = directory.notifications(entrypoint.runtime, user, channels, command)
             if channels.get("ads") and result["values"].get("ads", True):
+                # Keep the scope available even when neither snapshot is readable.
+                result["ads_scope"] = hashlib.sha256(f"{user}\0{shop}".encode("utf-8")).hexdigest()
                 try:
                     from packages.application.search_campaign_alerts import SearchCampaignAlerts
                     provider = SearchCampaignAlerts(shop, entrypoint.runtime.runtime_dir)

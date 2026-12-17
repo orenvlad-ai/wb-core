@@ -425,6 +425,41 @@ def _cycle_event(path, receipt):
                 coverage_digest=(receipt.get("wb_day") or {}).get("proof"))
 
 
+@lru_cache(maxsize=8)
+def _session_times(directory, directory_mtime):
+    # Cycle receipts are replaced atomically. Cache by directory revision and
+    # reuse parsed receipts. No SKU evidence, publication or database reads.
+    times = {key: [] for key in LABELS}
+    for path in directory.glob("*.json"):
+        if not re.fullmatch("[a-f0-9]{32}", path.stem):
+            continue
+        try:
+            stat = path.stat()
+            row = _read(path, stat.st_mtime_ns, stat.st_size)
+            slot = _time(row.get("slot"))
+            if not slot or row.get("manual"):
+                continue
+            for key in LABELS:
+                stamp = (row.get("bots", {}).get(key) or {}).get("last_success")
+                instant = _time(stamp)
+                if instant >= slot:
+                    times[key].append((instant, stamp))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return {key: sorted(rows, reverse=True) for key, rows in times.items()}
+
+
+def last_session_times(runtime, now):
+    """Most recent working reads, independent of access checks and retries."""
+    directory = Path(runtime.runtime_dir) / "sheet-vitrina-cycles"
+    try:
+        times = _session_times(directory, directory.stat().st_mtime_ns)
+    except OSError:
+        return {}
+    cutoff = _time(now)
+    return {key: next((stamp for at, stamp in rows if at <= cutoff), "") for key, rows in times.items()}
+
+
 def recent(runtime):
     """Read each unchanged receipt once. Load detailed SKU evidence for the latest day only."""
     from packages.application.sheet_vitrina_v1_cycle import CycleReceiptStore, CycleConflict

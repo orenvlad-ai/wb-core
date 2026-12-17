@@ -5968,7 +5968,7 @@
       .table-heading-row.is-history .table-heading-left,
       .table-heading-row.is-history .table-heading-right { width: auto; }
     }
-    @media (max-width: 449px) {
+    @media (max-width: 480px) {
       .day-indicator, .table-snapshot-summary { margin-inline-end: 2px; }
       .table-summary-line { padding-inline: 5px; border-radius: 10px; }
       .table-summary-token {
@@ -5978,10 +5978,13 @@
         text-align: center;
         line-height: 1.1;
       }
-      .table-heading-right .table-header-controls { flex: 1 1 128px; max-width: 222px; }
+      .table-heading-right .table-header-controls { flex: 1 1 36%; max-width: 222px; }
       .table-header-controls .toolbar-field-range { min-width: 0; }
       .table-header-controls .history-compact-control { padding: 2px 5px; gap: 4px; min-height: 30px; }
       .table-header-controls .history-control-label { white-space: normal; line-height: 1.1; }
+    }
+    @media (max-width: 340px) {
+      .table-header-controls .history-compact-control { padding-inline: 3px; gap: 2px; }
     }
     @media (max-height: 720px), (max-width: 480px) and (max-height: 820px) {
       .is-history .history-popover { padding: 8px; }

@@ -252,6 +252,8 @@
     .wb-login { width:auto; min-height:34px; background:#ffda66; color:#392600; font-size:14px; font-weight:600; padding:6px 15px; border-radius:8px; border:none; cursor:pointer; }
     .wb-login:hover { background:#ffe38b; }
     .wb-valid { color:#78e0a4; font-size:13px; font-weight:500; }
+    .wb-check, .wb-session { color:#b9bac6; font-size:13px; font-weight:400; }
+    .wb-session { flex-basis:100%; font-size:12px; font-variant-numeric:tabular-nums; text-wrap:balance; }
     #sourcesSessionsMessage:empty { display:none; }
     #sourcesSessionsGroupPanel [hidden] { display:none !important; }
     @container (max-width:654px) { .sources-grid { grid-template-columns:minmax(0,1fr); gap:9px; } }
@@ -760,12 +762,16 @@
           <article id="sellerSourceCard" class="source-card" data-source-card="seller" aria-live="polite">
             <strong>Продавец</strong>
             <span id="sellerSourceBadge" class="wb-valid" hidden>Вход подтверждён</span>
-            <button type="button" id="sellerAction" class="wb-login" aria-haspopup="dialog" aria-controls="sellerViewerDialog" hidden>Войти</button>
+            <button type="button" id="sellerAction" class="wb-login" aria-haspopup="dialog" aria-controls="sellerViewerDialog" hidden>Требуется вход</button>
+            <span id="sellerSourceCheck" class="wb-check">Ожидаем проверки</span>
+            <span id="sellerSession" class="wb-session" hidden></span>
           </article>
           <article id="buyerSourceCard" class="source-card" data-source-card="buyer" aria-live="polite">
             <strong>Покупатель</strong>
             <span id="buyerSourceBadge" class="wb-valid" hidden>Вход подтверждён</span>
-            <button type="button" id="buyerAction" class="wb-login" aria-haspopup="dialog" aria-controls="buyerViewerDialog" hidden>Войти</button>
+            <button type="button" id="buyerAction" class="wb-login" aria-haspopup="dialog" aria-controls="buyerViewerDialog" hidden>Требуется вход</button>
+            <span id="buyerSourceCheck" class="wb-check">Ожидаем проверки</span>
+            <span id="buyerSession" class="wb-session" hidden></span>
           </article>
         </div>
         <dialog id="sellerViewerDialog" class="buyer-viewer-dialog" aria-labelledby="sellerViewerTitle">
@@ -1401,13 +1407,40 @@
       function activeSources() {
         return !sourcePanel.hidden && !document.hidden && !window.frameElement?.closest("[hidden]");
       }
-      function showCards(bots) {
+      const sessionTime = new Intl.DateTimeFormat("ru-RU", {
+        timeZone:"Asia/Tbilisi", day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit"
+      });
+      const validTimers = {};
+      function showCards(bots, elapsed = 0) {
         for (const key of ["seller", "buyer"]) {
-          const card = bots[key];
+          const card = bots?.[key];
           const action = document.getElementById(key + "Action");
-          if (card && !card.unavailable) action.hidden = !card.needs_login;
-          document.getElementById(key + "SourceBadge").hidden =
-            !card || card.access !== "valid" || !card.fresh || card.needs_login || Boolean(viewers[key]);
+          const badge = document.getElementById(key + "SourceBadge");
+          const check = document.getElementById(key + "SourceCheck");
+          const session = document.getElementById(key + "Session");
+          const unavailable = !card || card.unavailable;
+          clearTimeout(validTimers[key]);
+          if (!unavailable) {
+            if (card.needs_login === true) action.hidden = false;
+            else if (card.login_resolved === true) action.hidden = true;
+          }
+          if (card?.last_success || !unavailable) {
+            const date = Date.parse(card.last_success || card.confirmed_at);
+            session.textContent = Number.isFinite(date) ?
+              (card.last_success ? "Последний успешный сеанс · " : "Вход подтверждался · ") + sessionTime.format(date) : "";
+          }
+          function pending() {
+            badge.hidden = true;
+            check.textContent = unavailable ? "Проверка недоступна" : "Ожидаем проверки";
+            check.hidden = !action.hidden;
+            session.hidden = check.hidden || !session.textContent;
+          }
+          const remaining = (card?.valid_for_ms ?? 300000) - elapsed;
+          if (action.hidden && !unavailable && card.fresh && card.access === "valid" && !viewers[key] && remaining > 0) {
+            badge.hidden = false;
+            check.hidden = session.hidden = true;
+            validTimers[key] = setTimeout(pending, remaining);
+          } else pending();
         }
       }
       function scheduleCards(delay, check, token) {
@@ -1417,7 +1450,7 @@
       }
       async function loadSourcesSessions(check = true) {
         if (!activeSources()) return;
-        const token = ++revision;
+        const token = ++revision, started = Date.now();
         clearTimeout(refreshTimer);
         // Only opening/returning can start verification. One delayed retry
         // covers a busy profile or transient outage. Later polls are GET only.
@@ -1437,7 +1470,7 @@
             method: check ? "POST" : "GET", headers, cache:"no-store", signal:AbortSignal.timeout(8000)
           });
           if (token !== revision || !activeSources()) return;
-          showCards(payload.bots);
+          showCards(payload.bots, Date.now() - started);
           const target = new URLSearchParams(location.search).get("bot");
           if (["seller", "buyer"].includes(target)) {
             const button = document.getElementById(target + "Action");
@@ -1457,7 +1490,7 @@
             scheduleCards(100, "retry", token);
           else if (pending.some(([,card]) => !card.fresh) && Date.now() < watchUntil)
             scheduleCards(1500, false, token);
-          else scheduleCards(30000, false, token);
+          else scheduleCards(Math.max(1000, 30000 - (Date.now() - started)), false, token);
         } catch (_) {
           if (token !== revision) return;
           showCards({});

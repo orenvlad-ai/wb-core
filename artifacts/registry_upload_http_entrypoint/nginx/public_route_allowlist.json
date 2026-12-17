@@ -406,6 +406,12 @@
       }
     },
     {
+      "name": "sheet_vitrina_web_vitrina_day_indicator",
+      "match": "exact",
+      "path": "/v1/sheet-vitrina-v1/web-vitrina/day-indicator",
+      "methods": ["GET"]
+    },
+    {
       "name": "sheet_vitrina_web_vitrina_performance",
       "match": "exact",
       "path": "/v1/sheet-vitrina-v1/web-vitrina/performance",

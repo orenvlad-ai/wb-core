@@ -155,7 +155,8 @@ class Fixture:
                 now = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
                 payload = _sources_payload(now)
                 confirmed = self.status in {"completed", "not_needed"}
-                payload["bots"]["seller"].update(access="valid" if confirmed else "login_required", needs_login=not confirmed)
+                payload["bots"]["seller"].update(access="valid" if confirmed else "login_required",
+                                                 needs_login=not confirmed, login_resolved=confirmed)
                 payload["seller_portal"]["authorization"] = {
                     **payload["seller_portal"]["authorization"], **self.recovery(),
                     "session_status": "session_valid_canonical" if self.status in {"idle", "not_needed", "completed"} else "session_invalid",

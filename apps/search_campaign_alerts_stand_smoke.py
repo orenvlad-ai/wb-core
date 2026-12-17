@@ -79,7 +79,9 @@ def configure(t):
     t.case.block.ads_bids_block = stand.AdsBidsBlock(stand.HttpBackedAdsBidsSource(batch_sleep_seconds=0))
     sales = HttpBackedSalesFunnelHistorySource(rate_limit_window_seconds=0)
     def orders(*, date_from, nm_ids, **kwargs):
-        return [dict(product=dict(nmId=nm), history=[dict(date=date_from, orderCount=int(nm in (ids[0], ids[4])))])
+        # Both shapes mean no dated order row. Neither can discard the other products.
+        return [dict(product=dict(nmId=nm),
+                     history=[] if nm == ids[3] else [dict(date=date_from, orderCount=int(nm in (ids[0], ids[4])))])
                 for nm in nm_ids if nm != ids[1]]
     sales._post_history_once = orders
     t.case.block.sales_funnel_history_block = SalesFunnelHistoryBlock(sales)
@@ -91,10 +93,13 @@ def configure(t):
 
 class SearchStand(unittest.TestCase):
     def test_publication(self):
+        from packages import procedure_journal as journal
+        events = []
+        self.enterContext(patch.object(journal, "_send", events.append))
         t = stand.CampaignCycleStand()
         self.addCleanup(t.doCleanups)
         t.setUp()
-        with patch.dict(os.environ, WB_CAMPAIGN_DETAILS_VERSION="v2", SELLER_PORTAL_CANONICAL_SUPPLIER_ID="stand",
+        with patch.dict(os.environ, WBC_PROCEDURE_LOG="1", WB_CAMPAIGN_DETAILS_VERSION="v2", SELLER_PORTAL_CANONICAL_SUPPLIER_ID="stand",
                         WB_API_TOKEN=TOKEN):
             configure(t)
             from packages.application import search_campaign_alerts as alerts
@@ -112,6 +117,9 @@ class SearchStand(unittest.TestCase):
 
             runtime, observation, version, proof, summary, now = hook.call_args.args
             original = feed.snapshot()
+            recorded = [event for event in events if event["kind"] == "search_campaign_alerts"]
+            self.assertTrue(all(e["cycle_id"] == receipt["cycle_id"] for e in recorded))
+            self.assertEqual([e["count"] for e in recorded if e["name"] == "snapshot"], [3])
             from packages.adapters import search_campaign_observation as obs
             with obs.observe(DAY, lambda: now) as broken:
                 count = dict(all=1, adverts=[dict(type=9, status=9, count=1, advert_list=[dict(advertId=1)])])
@@ -128,6 +136,13 @@ class SearchStand(unittest.TestCase):
                 observation.campaigns.update(started=at, checked=at)
                 return alerts.publish(runtime, observation, version, proof, summary, at)
 
+            # If the previous order-only candidate loses its order row, the
+            # incomplete evidence cannot clear or acknowledge that signal.
+            previous = t.case.nm_ids[0]
+            order = observation.orders.pop(previous)
+            self.assertFalse(replay(1))
+            self.assertEqual(feed.snapshot(), original)
+            observation.orders[previous] = order
             observation.campaigns["members"].update(t.case.nm_ids)
             observation.invalid = True
             self.assertFalse(replay(1))
@@ -141,12 +156,22 @@ class SearchStand(unittest.TestCase):
                     replay(4)
             self.assertFalse(alerts.publish(runtime, observation, version, proof, summary, now+timedelta(hours=4)))
             self.assertEqual(feed.snapshot(), original)
+            with patch("packages.application.web_vitrina_snapshot_admission._atomic",
+                       side_effect=OSError("fixture private error")), self.assertRaises(OSError):
+                replay(5)
+            self.assertEqual(feed.snapshot(), original)
+            self.assertEqual(events[-1]["state"], "raised")
+            self.assertEqual(events[-1]["error_kind"], "os")
+            self.assertNotIn("fixture private error", str(events[-1]))
             feed._path.write_bytes(b"corrupt")
             self.assertEqual(feed.snapshot(), original)
             self.assertFalse(replay(0))
             self.assertTrue(replay(5))
             self.assertEqual(json.loads(feed._path.read_bytes())["state"]["rows"], [])
             self.assertEqual(feed.notifications(), [])
+            self.assertEqual(feed.snapshot()[0], (now + timedelta(minutes=5)).isoformat())
+            self.assertEqual([e["count"] for e in events
+                              if e["kind"] == "search_campaign_alerts" and e["name"] == "snapshot"], [3, 0])
             observation.campaigns["members"].clear()
             self.assertFalse(replay(3))
             self.assertTrue(replay(6))
@@ -165,6 +190,30 @@ class SearchStand(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_mixed_order_history_keeps_unknown_distinct_from_zero(self):
+        from packages.adapters import search_campaign_observation as obs
+
+        def product(nm, history):
+            return dict(product=dict(nmId=nm), history=history)
+
+        zero = product(1, [dict(date=DAY, orderCount=0)])
+        gap = product(2, [])
+        order = product(3, [dict(date=DAY, orderCount=1)])
+        with patch.dict(os.environ, SELLER_PORTAL_CANONICAL_SUPPLIER_ID="stand"):
+            with obs.observe(DAY, lambda: stand.fixture.NOW) as value:
+                obs.order_batch(TOKEN, DAY, DAY, [1, 2, 3, 4], [zero, gap, order])
+                self.assertFalse(value.invalid)
+                self.assertEqual(value.requested, {1, 2, 3, 4})
+                self.assertEqual(value.orders, {1: 0, 3: 1})
+            for batch in ([gap], [zero, gap, gap], [zero, gap, product(2, order["history"])],
+                          [order, product(4, [])], [order, product(2, None)],
+                          [order, product(2, [dict(date=DAY)])],
+                          [order, product(2, [dict(date="2026-04-19", orderCount=0)])],
+                          [order, product(2, zero["history"] * 2)]):
+                with self.subTest(batch=batch), obs.observe(DAY, lambda: stand.fixture.NOW) as value:
+                    obs.order_batch(TOKEN, DAY, DAY, [1, 2, 3], batch)
+                    self.assertTrue(value.invalid)
+
     def test_membership_without_bids_overlap_pause_resume(self):
         from packages.adapters.search_campaign_observation import search_members
         def ad(identity, nm, **places):
