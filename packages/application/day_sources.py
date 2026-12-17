@@ -63,6 +63,43 @@ def positive(value):
     return type(value) in (float, int) and isfinite(value) and value > 0
 
 
+def _shared_buyer_observation(item, measured):
+    """The prior v2 writer stored the non-wallet price only on the price pair."""
+    ref = item.get("price_observation_reference")
+    observations = item.get("metric_observations")
+    if not _version(ref) or not isinstance(observations, dict):
+        return False
+    run, _, nm = ref.rpartition(":")
+    proof = observations.get("buyer_nonwallet_price_rub")
+    if (not isinstance(proof, dict) or proof != observations.get("buyer_wallet_price_rub")
+            or proof != observations.get("effective_nonwallet_discount")):
+        return False
+    return (_version(run) and nm == str(item.get("nm_id"))
+            and ref == item.get("discount_observation_reference") and stamp(item.get("measured_at")) == measured
+            and item.get("status") == "observed" and item.get("currency") == "RUB"
+            and item.get("seller_currency") == "RUB"
+            and item.get("effective_discount_reason") == "calculated_current_profile_nonwallet"
+            and item.get("seller_measured_at") == item.get("discount_seller_measured_at")
+            and positive(item.get("seller_discounted_price_rub"))
+            and item["seller_discounted_price_rub"] == item.get("discount_seller_discounted_price_rub")
+            and proof.get("observation_reference") == ref and stamp(proof.get("measured_at")) == measured)
+
+
+def _prior_buyer_window(proof, measured, diagnostics):
+    """Check the original projection clock, including a legitimately retained daily value."""
+    slot = stamp(diagnostics.get("slot_started_at"))
+    cutoff = stamp(diagnostics.get("cutoff_at"))
+    if ((diagnostics.get("slot_started_at") and not slot) or (diagnostics.get("cutoff_at") and not cutoff)
+            or (slot and (business_date_iso(slot) != business_date_iso(measured) or cutoff and slot > cutoff))):
+        return False
+    fresh = slot <= measured < slot + timedelta(hours=3) if slot else None
+    state = "daily" if not slot else "fresh" if fresh else "daily_preserved"
+    age = proof.get("age_seconds")
+    return (proof.get("state") == state and "fresh_in_slot" in proof and proof["fresh_in_slot"] is fresh
+            and "age_seconds" in proof and (age is None if not cutoff else
+                type(age) in (int, float) and age == max(0, (cutoff - measured).total_seconds())))
+
+
 def buyer_times(item, day):
     """Wallet and discount may have different last-good, authenticated pairs."""
     wallet = stamp(item.get("price_measured_at"))
@@ -77,6 +114,9 @@ def buyer_times(item, day):
     if (wallet and business_date_iso(wallet) == day and item.get("price_observation_reference")
             and positive(item.get("buyer_wallet_price_rub")) and positive(item.get("buyer_nonwallet_price_rub"))):
         result["buyer_wallet_price_rub"] = wallet.isoformat()
+    if ("discount_nonwallet_price_rub" not in item and "buyer_wallet_price_rub" in result
+            and buyer == wallet and _shared_buyer_observation(item, buyer)):
+        price = item["buyer_nonwallet_price_rub"]
     if (buyer and seller and business_date_iso(buyer) == day == business_date_iso(seller)
             and abs((buyer - seller).total_seconds()) <= 300 and item.get("discount_observation_reference")
             and positive(base) and positive(price) and price <= base and type(discount) in (float, int)
@@ -198,6 +238,8 @@ def _price_receipt(source, rows, diagnostics):
     buyer = source["source_key"] == BUYER
     source["facts"] = {}
     if buyer:
+        # A missing field on just one current row cannot establish the older format.
+        prior_projection = all("discount_nonwallet_price_rub" not in row for row in rows)
         # A retained daily value can be identical in two different slots.
         # Keep the projection binding inside the sealed receipt as well.
         source["projection_binding"] = dict(
@@ -226,15 +268,18 @@ def _price_receipt(source, rows, diagnostics):
                 latest_valid=valid, origin="inferred_zero" if value == 0 else None, raw_value=value)
             continue
         references = ("profile_reference", "auth_run_reference")
+        prior = "discount_nonwallet_price_rub" not in row
         authenticated = (supported and row.get("status", "observed") == "observed"
             and row.get("currency", "RUB") == "RUB" and row.get("authenticated_session_proof", True) is True
-            and all(_version(row.get(k)) and diagnostics.get("current_" + k, row[k]) == row[k] for k in references))
+            and (not prior or "session_status" not in row or row["session_status"] == "authenticated_surface")
+            and all(_version(row.get(k)) and diagnostics.get("current_" + k, None if prior else row[k]) == row[k]
+                    for k in references))
         times = source["metric_times"][nm]
         observations = row.get("metric_observations")
         shared = row.get("price_observation_reference") == row.get("discount_observation_reference")
         conflict = shared and (
             stamp(row.get("price_measured_at")) != stamp(row.get("discount_measured_at"))
-            or row.get("buyer_nonwallet_price_rub") != row.get("discount_nonwallet_price_rub"))
+            or (not prior and row.get("buyer_nonwallet_price_rub") != row["discount_nonwallet_price_rub"]))
         for key, prefix in (("buyer_wallet_price_rub", "price"), ("effective_nonwallet_discount", "discount")):
             at = row.get(prefix + "_measured_at")
             ref = row.get(prefix + "_observation_reference")
@@ -244,17 +289,24 @@ def _price_receipt(source, rows, diagnostics):
             valid = bool(authenticated and key in times and _version(ref) and not conflict
                          and (":" not in ref or (ref.rsplit(":", 1)[0] and ref.rsplit(":", 1)[1] == nm))
                          and measured and cutoff and measured <= min(clock, cutoff))
-            if observations is not None:
+            if prior or observations is not None:
                 pair_keys = [key, "buyer_nonwallet_price_rub"] if prefix == "price" else [key]
                 for member in pair_keys:
                     proof = observations.get(member) if isinstance(observations, dict) else None
                     valid &= (isinstance(proof, dict) and proof.get("observation_reference") == ref
                               and stamp(proof.get("measured_at")) == measured and proof.get("state") != "missing")
+                    if prior and valid:
+                        valid = _prior_buyer_window(proof, measured, diagnostics)
             if prefix == "discount":
                 seller = row.get("discount_seller_measured_at")
                 valid = bool(valid and stamp(seller) <= min(clock, cutoff))
+                price = row.get("discount_nonwallet_price_rub")
+                if prior:
+                    valid = valid and prior_projection
+                    if valid:
+                        price = row["buyer_nonwallet_price_rub"]
                 pair = dict(seller_at=seller, seller_value=row.get("discount_seller_discounted_price_rub"),
-                            nonwallet_value=row.get("discount_nonwallet_price_rub"))
+                            nonwallet_value=price)
             else:
                 valid &= "measured_at" not in row or stamp(row["measured_at"]) == measured
                 pair = dict(nonwallet_value=row.get("buyer_nonwallet_price_rub"))
@@ -266,7 +318,7 @@ def _price_receipt(source, rows, diagnostics):
                 latest_valid=valid, authenticated=authenticated, same_pair=valid, observation_reference=ref,
                 profile_reference=row.get("profile_reference"), auth_run_reference=row.get("auth_run_reference"), **pair)
             if prefix == "discount" and isinstance(observations, dict) and isinstance(observations.get(key), dict):
-                facts[key]["fresh_in_slot"] = observations[key].get("fresh_in_slot") is True
+                facts[key]["fresh_in_slot"] = (not prior or valid) and observations[key].get("fresh_in_slot") is True
     source["fresh"] = bool(supported and any(
         f["latest_valid"] for facts in source["facts"].values() for f in facts.values()))
 

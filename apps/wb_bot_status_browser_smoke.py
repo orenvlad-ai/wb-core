@@ -483,7 +483,7 @@ def mixed_bell(browser, base, destination=None):
                 if slow and "ads" in route.request.frame.url:
                     blocked["ads"] = route
                     return
-                prefs = dict(channels={"ads": ads_allowed}, values={"fbo": True, "ads": ads_enabled})
+                prefs = dict(channels={"ads": ads_allowed, "fbo": True}, values={"fbo": True, "ads": ads_enabled})
                 if ads_allowed and ads_enabled:
                     prefs["ads_scope"] = ads_scope
                     if ads_failed:
@@ -760,7 +760,7 @@ def mixed_bell(browser, base, destination=None):
         def release(status, payload=None):
             with page.expect_response(base + "/prefs") as old:
                 blocked.pop("prefs").fulfill(status=status, json=payload or {
-                    "channels": {"ads": True}, "values": {}, "ads_scope": "owner-shop",
+                    "channels": {"ads": True, "fbo": True}, "values": {}, "ads_scope": "owner-shop",
                     "ads": [dict(item, title="Старый список")], "ads_checked_at": "2026-12-17T10:00:00+04:00"})
             old.value.body()
             page.clock.run_for(20)
@@ -782,8 +782,8 @@ def mixed_bell(browser, base, destination=None):
         # A failed newer product request must not hide a pending access denial.
         with page.expect_response(base + "/prefs"):
             bell.click()
-        for status, payload in ((200, {"channels": {}, "values": {}}),
-                                (200, {"channels": {"ads": True}, "values": {"ads": False}}),
+        for status, payload in ((200, {"channels": {"fbo": True}, "values": {}}),
+                                (200, {"channels": {"ads": True, "fbo": True}, "values": {"ads": False}}),
                                 (412, {"error": "user_config_principal_changed"})):
             delay(refresh)
             ads_status = 503

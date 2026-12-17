@@ -1,7 +1,7 @@
 """Offline regressions for the last accepted Ready calculation on a failed retry."""
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import timedelta, timezone
+from datetime import date, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -15,11 +15,11 @@ from apps import day_publication_inputs_smoke as fixture
 from apps.ready_publication_fixture import save_ready_fixture
 from apps.ready_publication_smoke import clock
 from packages.application import day_publication_projection as projection
-from packages.application.day_publication_protection import preserve_history, preserve_ready
+from packages.application.day_publication_protection import check_ready, preserve_history, preserve_ready
 from packages.application.day_publication_retention import RETAINED, protect_rolling, ready_evidence
 from packages.application.day_sources import BUYER, FUNNEL, IMPRESSIONS, _seal, recheck_merged_funnel
 from packages.application.owned_history_native_ack import _object
-from packages.application.ready_publication import ExpectedReady, readonly
+from packages.application.ready_publication import ExpectedReady, ReadyPublicationConflict, capture_build_inputs, readonly
 from packages.application.web_vitrina_history_compiler import NativeDatedCompiler, digest
 from packages.application.web_vitrina_history_store import HistoryStore
 from packages.application.web_vitrina_window_read_context import window_read_context
@@ -66,17 +66,21 @@ class ProjectionTests(unittest.TestCase):
         ctx['sources'] = {k: fixture.ev._source_receipt(row) for k, row in t.receipts.items()}
         return plan
 
-    def publish(self, plan, stage):
+    def publish(self, plan, stage, *, unavailable=False):
         t = self.t
         owner = 'abcdef'[stage] * 32
         entry = SimpleNamespace(day_publication_inputs=t.provider, runtime=t.runtime, now_factory=lambda: t.now)
         config = SimpleNamespace(candidate_root=t.runtime.runtime_dir, fingerprint=lambda: 'bound')
         rec = dict(business_date=TODAY, slot_utc=t.now.isoformat(), started_at=t.now.isoformat(),
                    cycle_id=owner, history_config_fingerprint='bound')
-        with clock(t.now.astimezone(timezone.utc)), fixture.pub.reserve_ready(DAY, owner, entry, rec, config):
-            save_ready_fixture(t.runtime, current_state=t.state, plan=plan,
+        with clock(t.now.astimezone(timezone.utc)), fixture.pub.reserve_ready(DAY, 'ready-' + owner, entry, rec, config):
+            save_ready_fixture(t.runtime, current_state=t.state, plan=plan, build_inputs=plan.metadata.get('publication_inputs'),
                                refreshed_at=t.now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
-        self.assertIsNone(rec['day_publication']['main']['confirmed_at'])
+        if unavailable:
+            self.assertEqual(rec['day_publication']['main'],
+                             dict(day=DAY, reason='day_inputs_unavailable', error='DayChanged'))
+        else:
+            self.assertIsNone(rec['day_publication']['main']['confirmed_at'])
         return fixture.pub.status(t.runtime, DAY, 'main')
 
     def read(self, old, new):
@@ -86,6 +90,206 @@ class ProjectionTests(unittest.TestCase):
             candidate = preserve_ready(conn, expected, new, sealed_only=True)
         with window_read_context(t.runtime.db_path, runtime_dir=t.runtime.runtime_dir):
             return fixture.bridge._project(t.runtime, candidate, t.state, fixture.STAMP, t.now)
+
+    def roster_plan(self, included, opens, views, stage):
+        for nm in fixture.IDS:
+            history = [] if included is None else [dict(effective_date=DAY, in_assortment=nm in included)]
+            self.t.execute_sql('UPDATE sheet_vitrina_v1_nomenclature_items SET catalog_settings_json=? WHERE nm_id=?',
+                               (json.dumps(dict(assortment_history=history)), nm))
+        with capture_build_inputs(self.t.runtime.db_path, runtime_dir=self.t.runtime.runtime_dir) as pins:
+            plan = self.plan(opens, views, str(stage))
+        plan.metadata['publication_inputs'] = pins
+        def total(values):
+            return sum(v for n, v in zip(fixture.IDS, values) if n in included) if included and values else ''
+        a, b = total(opens), total(views)
+        totals = {'TOTAL|total_open_card_count': a, 'TOTAL|total_view_count': b, TOTAL: a / b if b else ''}
+        for row in plan.sheets[0].rows:
+            if row[1] in totals:
+                row[2] = totals[row[1]]
+        return plan
+
+    def test_observation_scope_survives_repeated_failures_empty_roster_and_recovery(self):
+        stages = [(fixture.IDS, [1, 2], [10, 40], [3, 50, .06]),
+                  ([101], [1, 2], None, [1, '', '']), ([101], [1, 2], None, [1, '', '']),
+                  ([], [1, 2], [10, 40], ['', '', '']), ([], [1, 2], [10, 40], ['', '', '']),
+                  ([101], [2, 2], [8, 40], [2, 8, .25])]
+        self.run_rosters(stages)
+
+    def test_legacy_history_does_not_relabel_old_sums_after_a_roster_change(self):
+        self.run_rosters([(fixture.IDS, [1, 2], [10, 40], [3, 50, .06]),
+                          ([101], [1, 2], None, [1, '', '']), ([101], [1, 2], None, [1, '', ''])], legacy=True)
+
+    def test_legacy_history_keeps_the_compatible_ready_pair_as_unconfirmed(self):
+        self.run_rosters([(fixture.IDS, [1, 2], [10, 40], [3, 50, .06]),
+                          (fixture.IDS, [1, 2], None, [3, 50, .06]),
+                          (fixture.IDS, [1, 2], None, [3, 50, .06])], legacy=True)
+
+    def legacy_ledger(self, body):
+        for item in body['retained'].values():
+            item.pop('ctr_scope', None)
+        self.t.execute_sql(f'UPDATE {fixture.pub.TABLE} SET body=? WHERE day=? AND part=?',
+                           (json.dumps(body), DAY, 'main'))
+
+    def run_rosters(self, stages, *, legacy=False):
+        t, old = self.t, None
+        for stage, (included, opens, views, expected) in enumerate(stages):
+            body = self.publish(self.roster_plan(included, opens, views, stage), stage)
+            saved = t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY)
+            raw = {r[1]: r[2] for r in saved.sheets[0].rows}
+            issues, reports = ready_evidence(t.runtime, DAY, (t.state.bundle_version, DAY))
+            with window_read_context(t.runtime.db_path, runtime_dir=t.runtime.runtime_dir):
+                rows = fixture.reads.read_visible(t.runtime, DAY, t.now)
+                reader = NativeDatedCompiler(t.runtime, t.now, DAY, DAY, group_blocks=True)
+                incoming = reader.compile(DAY)
+                unit = protect_rolling(t.history, old, deepcopy(incoming), business_day=TODAY, deadline=None,
+                                       issues=issues, reports=reports)
+                if views is None:
+                    self.assertEqual(unit['cells']['TOTAL|total_view_count'][0], expected[1])
+                    self.assertEqual(unit['cells']['GROUP:other|total_view_count'][0], expected[1] or 10)
+                unit = preserve_history(t.runtime, unit, store=t.history, old=old, business_day=TODAY,
+                                        deadline=float('inf'))
+                if legacy and not stage:
+                    unit.pop('publication_ctr_scopes')
+                vector = dict(coverage='complete_live_native_v1', epoch='context', dates={DAY: digest([DAY, stage])})
+                t.history.update(vector=vector, catalog=reader.catalog, compile_day=lambda day: unit,
+                                 revalidate=lambda: vector, business_date=TODAY)
+            if legacy and not stage:
+                self.legacy_ledger(body)
+            t.history = HistoryStore(t.history.root)
+            old = t.history.edition()
+            stored = _object(t.history, DAY, old['days'][DAY], t.history.day_catalogs(old)[DAY], float('inf'))
+            if stage:
+                # No new receipt or Ready write. Advancing the rolling window
+                # must not bring back the last complete but incompatible sum.
+                tomorrow = (date.fromisoformat(TODAY) + timedelta(days=1)).isoformat()
+                archive = protect_rolling(t.history, old, incoming, business_day=tomorrow, deadline=None,
+                                          issues=issues, reports=reports)
+                final = preserve_history(t.runtime, archive, store=t.history, old=old, business_day=tomorrow,
+                                         deadline=float('inf'))
+            for prefix in ('TOTAL', 'GROUP:other'):
+                ids = [prefix + '|' + key for key in ('total_open_card_count', 'total_view_count', 'ctr')]
+                if stage:
+                    for result in (archive, final):
+                        self.assertEqual([result['cells'][r] for r in ids], [stored['cells'][r] for r in ids])
+                        self.assertEqual(result['publication_ctr_scopes'][prefix], stored['publication_ctr_scopes'][prefix])
+                if prefix == 'TOTAL':
+                    self.assertEqual([raw[r] for r in ids], expected)
+                scope = stored.get('publication_ctr_scopes', {}).get(prefix)
+                for rid, value in zip(ids, expected):
+                    if value == '' or views is None and rid != ids[0]:
+                        self.assertNotIn(rid, body['accepted']['cells'])
+                        self.assertTrue(body['accepted']['reason'])
+                        self.assertNotEqual(body['retained'][rid].get('ctr_scope'), scope)
+                    else:
+                        self.assertIn(rid, body['accepted']['cells'])
+                        self.assertEqual(body['retained'][rid].get('ctr_scope'), scope)
+                for fields in ([rows[r]['fields'] for r in ids], [stored['cells'][r] for r in ids]):
+                    if prefix == 'GROUP:other' and views is None and included == [101]:
+                        self.assertEqual([f[0] for f in fields], [1, 10, ''])
+                        self.assertEqual(fields[1][11:13], ['unknown_scope', None])
+                    else:
+                        self.assertEqual([f[0] for f in fields], expected)
+                    if views is None and included == fixture.IDS:
+                        self.assertEqual(fields[2][5:7], ['unconfirmed', 'warning'])
+                if views is None:
+                    self.assertEqual(stored['cells']['SKU:101|view_count'][0], 10)
+            t.now += timedelta(minutes=15)
+            t.start()
+
+    def test_empty_raw_totals_require_the_reserved_day_and_revision_at_cas(self):
+        t = self.t
+        self.publish(self.roster_plan(fixture.IDS, [1, 2], [10, 40], 0), 0)
+        before = json.dumps(asdict(t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY)))
+        t.now += timedelta(minutes=15)
+        t.start()
+        body = self.publish(self.roster_plan([], [1, 2], [10, 40], 1), 1)
+        saved = asdict(t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY))
+        rec = dict(cycle_id=body['operation_id'], business_date=TODAY)
+        with readonly(t.runtime.db_path) as conn, patch(
+                'packages.business_time.current_business_date_iso', return_value='2099-01-01'):
+            with fixture.pub.reserve_ready(DAY, 'reserved-ready', receipt=rec):
+                check_ready(conn, DAY, json.dumps(saved), before)
+                for rid, value in ((TOTAL, .06), ('TOTAL|total_open_card_count', 3),
+                                   ('TOTAL|total_view_count', 50), ('TOTAL|total_view_count', 7)):
+                    changed = deepcopy(saved)
+                    next(r for r in changed['sheets'][0]['rows'] if r[1] == rid)[2] = value
+                    with self.assertRaises(ReadyPublicationConflict):
+                        check_ready(conn, DAY, json.dumps(changed), before)
+                for key in ('day_publication', 'sku_catalog_scopes'):
+                    changed = deepcopy(saved)
+                    del changed['metadata'][key]
+                    with self.assertRaises(ReadyPublicationConflict):
+                        check_ready(conn, DAY, json.dumps(changed), before)
+            for other in (None, dict(rec, cycle_id='different'), dict(rec, business_date='2099-01-01')):
+                with fixture.pub.reserve_ready(DAY, 'unbound', receipt=other):
+                    check_ready(conn, DAY, before, before)
+                    with self.assertRaises(ReadyPublicationConflict):
+                        check_ready(conn, DAY, json.dumps(saved), before)
+
+    def test_changed_roster_cannot_inherit_totals_when_preparation_loses_its_binding(self):
+        t = self.t
+        self.publish(self.roster_plan(fixture.IDS, [1, 2], [10, 40], 0), 0)
+        def snapshot():
+            return asdict(t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY))
+        for stage, opens in ((1, [1, 2]), (3, None)):
+            t.now += timedelta(minutes=15)
+            t.start()
+            ledger = self.publish(self.roster_plan(fixture.IDS, opens, None, stage), stage)
+            before = snapshot()
+            t.now += timedelta(minutes=15)
+            t.start()
+            candidate = self.roster_plan([], opens, [10, 40] if opens else None, stage + 1)
+            catalog = candidate.metadata['sku_catalog_scopes']
+            # The material input pins still match but the owner cannot accept
+            # a plan calculated with a different completeness rule version.
+            candidate.metadata['metric_completeness_by_date'][DAY]['rules']['version'] = 'invalid'
+            with self.assertRaisesRegex(ReadyPublicationConflict, 'day_ctr_binding_changed'):
+                self.publish(candidate, stage + 1)
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(fixture.pub.status(t.runtime, DAY, 'main'), ledger)
+            # Even copying every old raw operand must fail the independent CAS.
+            changed = deepcopy(before)
+            changed['metadata']['sku_catalog_scopes'] = catalog
+            rec = dict(business_date=TODAY, cycle_id='later')
+            with readonly(t.runtime.db_path) as conn, fixture.pub.reserve_ready(DAY, 'ready-later', receipt=rec):
+                with self.assertRaisesRegex(ReadyPublicationConflict, 'day_ctr_binding_changed'):
+                    check_ready(conn, DAY, json.dumps(changed), json.dumps(before))
+        # The same unavailable input with no change to the selection is safe
+        # even if the old ledger predates per-cell selection identities.
+        self.legacy_ledger(ledger)
+        t.now += timedelta(minutes=15)
+        t.start()
+        candidate = self.roster_plan(fixture.IDS, None, None, 5)
+        candidate.metadata['metric_completeness_by_date'][DAY]['rules']['version'] = 'invalid'
+        self.assertEqual(self.publish(candidate, 5, unavailable=True), ledger)
+        values = {r[1]: r[2] for r in snapshot()['sheets'][0]['rows']}
+        self.assertEqual([values['TOTAL|' + k] for k in ('total_open_card_count', 'total_view_count')], [3, 50])
+
+    def test_unbound_legacy_totals_need_a_matching_owner_when_the_selection_becomes_known(self):
+        t = self.t
+        self.legacy_ledger(self.publish(self.roster_plan(fixture.IDS, [1, 2], [10, 40], 0), 0))
+        t.now += timedelta(minutes=15)
+        t.start()
+        ledger = self.publish(self.roster_plan(None, [1, 2], None, 1), 1)
+        before = asdict(t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY))
+        self.assertEqual(projection.ctr_scopes(before['metadata']['sku_catalog_scopes'], DAY), {})
+        ids = ('TOTAL|total_open_card_count', 'TOTAL|total_view_count', TOTAL)
+        self.assertTrue(all(not ledger['retained'][rid].get('ctr_scope') for rid in ids))
+        for stage, included in enumerate(([], [101], None), 2):
+            t.now += timedelta(minutes=15)
+            t.start()
+            candidate = self.roster_plan(included, [1, 2], [10, 40] if included == [] else None, stage)
+            candidate.metadata['metric_completeness_by_date'][DAY]['rules']['version'] = 'invalid'
+            if included is None:
+                self.assertEqual(self.publish(candidate, stage, unavailable=True), ledger)
+                saved = t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY)
+                raw = {r[1]: r[2] for r in saved.sheets[0].rows}
+                self.assertEqual([raw[r] for r in ids[:2]], [3, 50])
+                continue
+            with self.assertRaisesRegex(ReadyPublicationConflict, 'day_ctr_binding_changed'):
+                self.publish(candidate, stage)
+            self.assertEqual(asdict(t.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=DAY)), before)
+            self.assertEqual(fixture.pub.status(t.runtime, DAY, 'main'), ledger)
 
     def test_native_ready_and_history_retry_opposite_failure_restart_and_recovery(self):
         t = self.t

@@ -416,7 +416,7 @@ def check_ready_transition(root, runtime, now):
             broken = deepcopy(contract)
             del broken["rolling_retention_transition"][key]
             assert _ready_dependency(epoch, broken) == epoch
-        for name in ("day_publication_inputs", "day_sources", "metric_day_evidence",
+        for name in ("day_publication_inputs", "day_source_reader", "day_sources", "metric_day_evidence",
                      "metric_day_calculations", "web_vitrina_weighted_position",
                      "sheet_vitrina_v1_authenticated_buyer", "web_vitrina_group_blocks"):
             broken = deepcopy(contract)

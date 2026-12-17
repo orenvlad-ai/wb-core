@@ -19,6 +19,8 @@
     const dot = root.querySelector("[data-notification-dot]");
     const list = root.querySelector("[data-notification-list]");
     const feedback = root.querySelector("[data-notification-feedback]");
+    const notices = {bots:"", botPreferences:"", preferences:"", fbo:"", action:""};
+    let fboRequest = null;
     const readKey = "wbc:operational-notifications:seen:v1:" + String(WEB_VITRINA_CONFIG.user_config_key || "local_operator");
     let items = [], seen = [], loading = false, available = false;
     try { const saved = JSON.parse(localStorage.getItem(readKey) || "[]"); if (Array.isArray(saved)) seen = saved; } catch (_) {}
@@ -36,8 +38,22 @@
       if (restoreFocus) bell.focus();
     }
     function number(value) { return value === null || value === undefined ? "—" : Number(value).toLocaleString("ru-RU"); }
+    function renderFeedback() {
+      // A successful empty reply settles only its own channel.
+      const messages = Object.values(notices).filter(Boolean);
+      if (adsStale && !feeds.ads.length) messages.push(adsFailure);
+      else if (!adsStale && acceptedPrefs.data?.ads_checked_at === null) messages.push("Поиск ещё не проверен.");
+      const reading = loading || (fboRequest && (!fboRequest.cancelled || fboRequest.pending)) ||
+        (botEndpoint && (botsEnabled === null || prefsRequest || (botsEnabled && botRequest)));
+      const settled = available && !reading && !messages.length;
+      root.querySelector("[data-notification-count]").textContent = settled || items.length ?
+        "Требуют действия · " + items.length : "Состояние не загружено";
+      const text = messages.join(" ") || (reading ? "Читаем уведомления…" :
+        settled && !items.length ? "Нет уведомлений, требующих действия." : "");
+      if (feedback.textContent !== text) feedback.textContent = text;
+    }
     function render() {
-      root.querySelector("[data-notification-count]").textContent = available ? "Требуют действия · " + items.length : "Состояние не загружено";
+      renderFeedback();
       list.replaceChildren();
       items.forEach(function(item) {
         const article = document.createElement("article"); article.className = "notification-item";
@@ -118,7 +134,8 @@
       } catch (_) {}
       if (!current) {
         document.getElementById("notification-products")?.remove();
-        feedback.textContent = "Список недоступен. Обновите уведомления.";
+        notices.action = "Список недоступен. Обновите уведомления.";
+        renderFeedback();
         return;
       }
       close(false);
@@ -135,14 +152,15 @@
       section.scrollIntoView({block: "nearest"});
     }
     let pending = false;
-    async function get(url) {
-      const response = await fetch(url, {signal:AbortSignal.timeout(9000), headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
+    async function get(url, timeout = 9000) {
+      const response = await fetch(url, {signal:AbortSignal.timeout(timeout), headers: {Accept: "application/json", "X-WebCore-User-Config-Key": principal}, cache: "no-store"});
       // A principal change on either preferences request invalidates even a
       // newer in-flight read. A bots-only 403 says nothing about ads access.
       if ([401, 412].includes(response.status) ||
           (response.status === 403 && url === WEB_VITRINA_CONFIG.notification_prefs_path)) {
         acceptedPrefs = {version: ++prefsVersion, data: null};
-        updateAds({});
+        notices.preferences = "Не удалось прочитать настройки уведомлений.";
+        applyPreferences({});
       }
       if (!response.ok) throw Object.assign(new Error("unavailable"), {status:response.status});
       return response.json();
@@ -190,8 +208,6 @@
       feeds.bots = rows;
       reconcile();
       render();
-      if (!items.length) feedback.textContent = adsStale ? adsFailure : "Нет уведомлений, требующих действия.";
-      else if (feedback.textContent === "Нет уведомлений, требующих действия.") feedback.textContent = "";
     }
     function acceptBots(data) {
       if (!Array.isArray(data?.notifications) ||
@@ -214,6 +230,7 @@
     }
     function setBotChannel(enabled) {
       botsEnabled = enabled;
+      if (!enabled) notices.bots = notices.botPreferences = "";
       try { sessionStorage.setItem(cacheKey("enabled"), enabled ? "on" : "off"); } catch (_) {}
       if (enabled) restoreBots();
       renderBots();
@@ -226,7 +243,20 @@
       if (!parts) return NaN;
       return Date.parse(parts[1] + parts[3]) * 1000 + Number((parts[2] || "").padEnd(6, "0"));
     }
-    function updateAds(prefs, failedSince = false) {
+    function fboEnabled() {
+      const prefs = acceptedPrefs.data;
+      return allowed && endpoint && prefs?.channels?.fbo === true && prefs.values &&
+        typeof prefs.values === "object" && !Array.isArray(prefs.values) &&
+        (!("fbo" in prefs.values) || prefs.values.fbo === true);
+    }
+    function applyPreferences(prefs, failedSince = false) {
+      // Even a preference read from the ads panel can revoke supply access.
+      // Invalidate the old request and its queued refresh before rendering.
+      if (!fboEnabled()) {
+        if (fboRequest) { fboRequest.cancelled = true; fboRequest.pending = false; }
+        feeds.fbo = [];
+        notices.fbo = "";
+      }
       const scope = tabs.includes("ads") && prefs.channels?.ads === true && prefs.values &&
         prefs.values.ads !== false && prefs.ads_scope;
       // Only a fresh permission and matching server-side user/shop binding
@@ -267,8 +297,11 @@
       try {
         const prefs = await get(WEB_VITRINA_CONFIG.notification_prefs_path);
         if (version > acceptedPrefs.version) {
-          acceptedPrefs = {version, data:prefs};
-          updateAds(prefs, version < lastFailure);
+          const valid = [prefs?.channels, prefs?.values].every(
+            part => part && typeof part === "object" && !Array.isArray(part));
+          acceptedPrefs = {version, data:valid ? prefs : null};
+          if (!valid) notices.preferences = "Не удалось прочитать настройки уведомлений.";
+          applyPreferences(valid ? prefs : {}, version < lastFailure);
         }
       } catch (error) {
         if (version === prefsVersion) {
@@ -288,24 +321,24 @@
       // An earlier GET can predate a login completion or the return to this tab.
       if (botRequest) { refreshBots = true; return; }
       clearTimeout(botRetry);
-      const failure = "Не удалось обновить уведомления WB.";
       botRequest = get(botEndpoint);
       try {
         const data = await botRequest;
         if (!botsEnabled) return;
         acceptBots(data);
         if (data.unavailable?.length) throw new Error();
-        if (feedback.textContent === failure) feedback.textContent = "";
+        notices.bots = "";
       } catch (error) {
         if (denied(error)) setBotChannel(false);
         else if (botsEnabled) {
-          feedback.textContent = failure;
+          notices.bots = "Не удалось обновить уведомления WB.";
           // One bounded retry of saved evidence only, within the minute.
           if (!retry && !refreshBots) botRetry = setTimeout(() => pollBots(true), 4000);
         }
       } finally {
         botRequest = null;
         if (refreshBots) { refreshBots = false; void pollBots(); }
+        renderFeedback();
       }
     }
     async function loadBotPreference() {
@@ -321,6 +354,7 @@
         if (prefs?.channels?.bots === false || prefs?.values?.bots === false) return setBotChannel(false);
         if (prefs?.channels?.bots !== true || !prefs.values || typeof prefs.values !== "object" ||
             Array.isArray(prefs.values) || ("bots" in prefs.values && prefs.values.bots !== true)) throw new Error();
+        notices.botPreferences = "";
         setBotChannel(prefs.values.bots ?? legacy);
         void pollBots();
       } catch (error) {
@@ -333,54 +367,63 @@
               setBotChannel(true);
           } catch (_) {}
         }
-        feedback.textContent = "Не удалось прочитать настройки уведомлений WB.";
+        notices.botPreferences = "Не удалось прочитать настройки уведомлений WB.";
         if (botsEnabled) void pollBots();
       } finally {
         prefsRequest = null;
         if (refreshPrefs) { refreshPrefs = false; void loadBotPreference(); }
+        renderFeedback();
       }
     }
-    async function load() {
+    async function loadFbo() {
+      if (!fboEnabled()) return;
+      // Coalesce real refresh events without blocking ads or WB. A disabled
+      // channel must not be repopulated by an older in-flight response.
+      if (fboRequest) { fboRequest.pending = true; return; }
+      const request = fboRequest = {};
+      try {
+        const payload = await get(endpoint, 18000);
+        if (request.cancelled) return;
+        if (!Array.isArray(payload.notifications)) throw new Error("missing feed");
+        feeds.fbo = payload.notifications;
+        notices.fbo = ["disabled", "schema_absent"].includes(payload.status) ? "Уведомления FBO пока недоступны." : "";
+      } catch (error) {
+        if (request.cancelled) return;
+        if (denied(error)) { feeds.fbo = []; request.pending = false; }
+        notices.fbo = "Не удалось обновить уведомления FBO.";
+      } finally {
+        fboRequest = null;
+        if (request.pending) void loadFbo();
+        if (!request.cancelled) { reconcile(); render(); }
+        else renderFeedback();
+      }
+    }
+    async function load(opening = false) {
       void loadBotPreference();
-      if (loading) { pending = true; return; }
+      if (loading) { if (!opening) pending = true; return; }
+      const joinFbo = opening && fboRequest && !fboRequest.cancelled;
       loading = true;
-      feedback.textContent = "Читаем уведомления…";
+      notices.action = "";
+      renderFeedback();
       try {
         const prefs = WEB_VITRINA_CONFIG.notification_prefs_path ? await readPreferences() : {values:{}};
-        if (!prefs) {
-          if (feedback.textContent === "Читаем уведомления…") feedback.textContent = "";
-          return;
-        }
-        const urls = {fbo: allowed && prefs.values.fbo !== false && endpoint};
+        if (!prefs) { notices.preferences = "Не удалось прочитать настройки уведомлений."; return; }
+        notices.preferences = "";
         root.hidden = !allowed && !botEndpoint && !prefs.channels?.ads;
-        let failed = false, unavailable = false;
-        await Promise.all(Object.entries(urls).map(async ([key, url]) => {
-          if (!url) { feeds[key] = []; return; }
-          try {
-            const payload = await get(url);
-            if (!Array.isArray(payload.notifications)) throw new Error("missing feed");
-            if (key === "fbo") unavailable = ["disabled", "schema_absent"].includes(payload.status);
-            feeds[key] = payload.notifications;
-          } catch (_) { failed = true; } // Keep known unresolved work from this feed on transient failure.
-        }));
-        reconcile();
-        feedback.textContent = failed ? "Не удалось обновить часть уведомлений." :
-          items.length ? "" : unavailable ? "Уведомления FBO пока недоступны." : "Нет уведомлений, требующих действия.";
-        if (adsStale && !feeds.ads.length) feedback.textContent = adsFailure;
-        else if (!adsStale && prefs.ads_checked_at === null) feedback.textContent += " Поиск ещё не проверен.";
-        if (!pending) render();
-      } catch (_) {
+        if (!joinFbo) void loadFbo();
+      } catch (error) {
         document.getElementById("notification-products")?.remove();
-        feedback.textContent = "Не удалось прочитать настройки уведомлений.";
+        notices.preferences = "Не удалось прочитать настройки уведомлений.";
       } finally {
         loading = false;
         if (pending) { pending = false; void load(); }
+        renderFeedback();
       }
     }
     function openSupply(supplyId) {
       const button = document.querySelector('[data-unified-tab-button="factory-order"]');
       const frame = document.querySelector('[data-operator-embed-frame="factory-order"]');
-      if (!button || !frame) { feedback.textContent = "Раздел поставок недоступен."; return; }
+      if (!button || !frame) { notices.action = "Раздел поставок недоступен."; renderFeedback(); return; }
       close(false); button.click();
       let operatorReady = false;
       try {
@@ -403,7 +446,7 @@
     }
     bell.addEventListener("click", function() {
       if (!panel.hidden) { close(false); return; }
-      panel.hidden = false; bell.setAttribute("aria-expanded", "true"); render(); void load();
+      panel.hidden = false; bell.setAttribute("aria-expanded", "true"); render(); void load(true);
     });
     root.querySelector("[data-notification-close]").addEventListener("click", function() { close(true); });
     document.addEventListener("pointerdown", function(event) { if (!root.contains(event.target)) close(false); });
