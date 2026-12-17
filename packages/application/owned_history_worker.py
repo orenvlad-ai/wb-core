@@ -424,7 +424,17 @@ class _OwnedHistoryWorker:
                 tuple(self._supplier_binding['dates']),observed['current'],supplier['native'],observed['source_stamp'])
             self._ack_started = True
             self._supplier_receipt._acknowledge_verified_native(self._supplier_proof)
-        return {"status": "unchanged" if observed["current"]["current"] == self._anchor["base"] else "published",
+        day_evidence = {}
+        if self.operation == "cycle":
+            from packages.application.day_publication_readback import native_binding
+            day = (datetime.fromisoformat(self._anchor["window_to"]) - timedelta(days=1)).date().isoformat()
+            vector = self._anchor["vector"]
+            day_evidence["day_binding"] = native_binding(day,
+                {"epoch": vector["epoch"], "token": vector["dates"][day]},
+                observed["completed"][day], self._anchor["fence"], observed["source_stamp"], self.runtime.db_path)
+            if 'day_catalog_revisions' in observed:
+                day_evidence['day_catalog_revisions'] = observed['day_catalog_revisions']
+        return {**day_evidence, "status": "unchanged" if observed["current"]["current"] == self._anchor["base"] else "published",
                 "edition_id": observed["current"]["current"], "vector_digest": fingerprint(self._anchor["vector"]),
                 "window_from": self._anchor["window_from"], "window_to": self._anchor["window_to"],
                 "portions": portions, "completed": len(observed["completed"]),
@@ -531,6 +541,11 @@ class _OwnedHistoryWorker:
                 "formula_epoch": config.formula_epoch,
                 "inner_seconds": min(float(config.budget_seconds), seconds - PARENT_GRACE_SECONDS),
                 "max_recomputes": config.max_recomputes, "anchor": anchor}
+            if self.operation == "cycle" and mode == "capture":
+                from packages.application.day_publication import history_operation
+                claim = history_operation(self.cycle_owner)
+                if claim:
+                    cap["day_operation"] = claim
             if self.operation == "cycle" and self._supplier_receipt is not None:
                 cap["supplier_phase_protocol"] = SUPPLIER_PHASE_PROTOCOL
             pass_fds = (child.fileno(), *self.lock_fds)

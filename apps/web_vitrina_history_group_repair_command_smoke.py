@@ -19,6 +19,17 @@ from packages.application.web_vitrina_group_repair_inputs import SCHEMA
 
 
 def main():
+    config = Path(__file__).resolve().parents[1] / "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json"
+    actual = json.loads(config.read_text())["repair_code_hashes"]
+    assert command.code_proof({"repair_code_hashes": actual}) == digest(actual)
+    for name in actual:
+        for candidate in ({k: v for k, v in actual.items() if k != name}, {**actual, name: '0' * 64}):
+            try:
+                command.code_proof({"repair_code_hashes": candidate})
+            except ValueError as error:
+                assert str(error) == ("group_repair_code_drift" if name in candidate else "group_repair_code_contract_missing")
+            else:
+                raise AssertionError(name)
     with tempfile.TemporaryDirectory() as directory:
         root=Path(directory)
         source,base,old=fixture(root)

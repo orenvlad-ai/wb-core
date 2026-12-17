@@ -68,10 +68,8 @@ SKU_CUMULATIVE_METRIC_FIELDS = (
     "ads_cpc",
     "ads_ctr",
     "ads_cr",
-    "proxy_profit_3_rub",
-    "proxy_profit_rub",
-    "proxy_margin_3_pct",
-    "proxy_margin_pct",
+    "proxy_profit_4_rub",
+    "proxy_margin_4_pct",
 )
 SKU_SNAPSHOT_METRIC_FIELDS = (
     "seller_price",
@@ -1090,8 +1088,8 @@ class SkuManagementBlock:
                     "funnel": {key: metrics.get(key) for key in ("view_count", "openCount", "cartCount", "addToCartConversion", "cartToOrderConversion")},
                     "orders": metrics.get("orderCount"),
                     "sales_rub": metrics.get("orderSum"),
-                    "profit_rub": metrics.get("proxy_profit_3_rub", metrics.get("proxy_profit_rub")),
-                    "margin_pct": metrics.get("proxy_margin_3_pct", metrics.get("proxy_margin_pct")),
+                    "profit_rub": metrics.get("proxy_profit_4_rub"),
+                    "margin_pct": metrics.get("proxy_margin_4_pct"),
                     "last_price_change_at": str((latest.get(PRICE_PARAMETER) or {}).get("confirmed_at") or ""),
                     "last_bid_change_at": str((latest.get(BID_PARAMETER) or {}).get("confirmed_at") or ""),
                 }

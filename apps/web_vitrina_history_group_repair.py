@@ -36,6 +36,7 @@ def code_proof(contract):
         'packages/application/web_vitrina_history_group_repair.py',
         'packages/application/web_vitrina_group_repair_inputs.py',
         'packages/application/web_vitrina_history_live_adapter.py',
+        'packages/application/owned_history_mismatch_diagnostics.py',
         'packages/application/web_vitrina_group_blocks.py'}
     if set(hashes) != required:
         raise ValueError('group_repair_code_contract_missing')

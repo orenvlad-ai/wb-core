@@ -163,6 +163,7 @@ def _assert_public_catalog_retirement() -> None:
     from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
     retired = {
         *RETIRED_REGIONAL_METRIC_KEYS,
+        OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY, OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
         *INCIDENT_STOCK_METRIC_KEYS,
         *INVENTORY_PLANNING_LEGACY_METRIC_KEYS,
         *LEGACY_COST_PROXY_1_ARCHIVED_METRIC_KEYS,
@@ -186,8 +187,6 @@ def _assert_public_catalog_retirement() -> None:
         "stock_total",
         "total_stock_total",
         OUR_WB_UNIT_COST_RUB_METRIC_KEY,
-        OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
-        OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
         OWN_TOTAL_CAPITAL_RUB_METRIC_KEY,
     }
     missing = sorted(required - active_keys)

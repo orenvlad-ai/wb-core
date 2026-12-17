@@ -37,3 +37,10 @@ class SfPeriodEnvelope:
     """Общий результат блока."""
 
     result: SfPeriodSuccess
+
+
+@dataclass(frozen=True)
+class ObservedSfPeriodSuccess(SfPeriodSuccess):
+    """Transport evidence travels with the accepted snapshot, including rollover."""
+
+    diagnostics: dict

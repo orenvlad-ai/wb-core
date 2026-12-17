@@ -178,7 +178,12 @@ class RegistryUploadDbBackedRuntime:
         *,
         operational_db_path: Path | None = None,
         store_registry: StoreRegistry | None = None,
+        day_source_reader=None,
     ) -> None:
+        if day_source_reader is None:
+            from packages.application.day_source_reader import read_day_evidence
+            day_source_reader = read_day_evidence
+        self.day_source_reader = day_source_reader
         self.runtime_dir = Path(runtime_dir)
         self.store_registry = store_registry or StoreRegistry(self.runtime_dir)
         self.db_path = (
@@ -502,6 +507,7 @@ class RegistryUploadDbBackedRuntime:
             raise ReadyPublicationConflict("ready_current_book_operand_unavailable")
         from packages.application import ready_rollover
         from packages.business_time import default_business_as_of_date
+        day_input_pins = {}
         with readonly(self.db_path) as conn:
             check_expected(conn, expected)
             check_build_inputs(conn, build_inputs)
@@ -533,6 +539,14 @@ class RegistryUploadDbBackedRuntime:
                 plan = materialize(plan, runtime_dir=self.runtime_dir, now=publication_now,
                                    book=book, book_version=(fingerprint(book) if _prepared_book else expected_book),
                                    ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
+                from packages.application.day_sources import bind_material_inputs
+                def read_bound(c, *, day):
+                    proof = self.day_source_reader(c, day=day) if self.day_source_reader else None
+                    day_input_pins[day] = getattr(proof, "version", None)
+                    return proof
+                plan = bind_material_inputs(plan, conn, now=publication_now, business_day=publication_date,
+                                            book=book if degraded is None else None,
+                                            evidence_reader=read_bound)
                 from packages.application.fbo_forward_cost_consumers import load_effects
                 forward_effects = load_effects(conn)
                 if forward_effects:
@@ -588,6 +602,27 @@ class RegistryUploadDbBackedRuntime:
             if management_cutoff is not None and not _retained_closed_replay:
                 plan, management_history_donor = retain_management_cost_history(
                     conn, plan=plan, expected=expected, cutoff=management_cutoff)
+            from packages.application.day_publication_protection import preserve_ready
+            # A previous gap must not mask this cycle's fresh value, including zero.
+            # Freeze sealed dates now and evaluate the incoming evidence on its own.
+            plan = preserve_ready(conn, expected, plan, sealed_only=True)
+            if not _retained_closed_replay:
+                from packages.application.day_material_coverage import attach_final_coverage
+                plan = attach_final_coverage(plan, runtime=self, state=current_state, connection=conn,
+                                             business_day=publication_date)
+        # The acceptance transaction must start after the material reader is released.
+        from packages.application.day_publication import finish_candidate
+        plan = finish_candidate(plan, current_state, refreshed_at)
+        # Retention is determined by the new acceptance. Do not carry a lost
+        # cell forward until its absence has been recorded. All downstream
+        # projections, including the ready-only writer, see the protected plan.
+        with readonly(self.db_path) as conn:
+            check_expected(conn, expected)
+            check_build_inputs(conn, build_inputs)
+            check_material(conn, material_inputs)
+            if capture_history(conn) != history_inputs:
+                raise ReadyPublicationConflict("ready_history_changed")
+            plan = preserve_ready(conn, expected, plan)
             rollover = [] if _retained_closed_replay else ready_rollover.prepare(
                 conn, plan=plan, expected=expected,
                 default_date=default_business_as_of_date(publication_now), degraded=degraded)
@@ -613,7 +648,8 @@ class RegistryUploadDbBackedRuntime:
         from packages.application import operator_policy_current_proxy
         current_proxy = [] if _retained_closed_replay else operator_policy_current_proxy.prepare(
             self.db_path, serialized_plan, day=publication_date, date_columns=plan.date_columns)
-        operation_id, attempt_id = "ready-" + uuid4().hex, "1"
+        from packages.application.day_publication import ready_operation
+        operation_id, attempt_id = ready_operation(plan.as_of_date) or "ready-" + uuid4().hex, "1"
         from packages.application.warehouse_business_projection import materialize_warehouse_business_projection_reconciliation
         with warehouse_functional_write_lock(self.runtime_dir, timeout_seconds=5), writer_lock(self.runtime_dir), _connect(self.db_path) as conn:
             conn.execute("PRAGMA busy_timeout=0")
@@ -621,6 +657,10 @@ class RegistryUploadDbBackedRuntime:
             check_expected(conn, expected)
             if management_history_donor is not None:
                 check_expected(conn, management_history_donor)
+            for source_day, version in day_input_pins.items():
+                actual = self.day_source_reader(conn, day=source_day) if self.day_source_reader else None
+                if getattr(actual, "version", None) != version:
+                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
             ready_rollover.check(conn, rollover)
             check_material(conn, material_inputs)
             check_build_inputs(conn, build_inputs)
@@ -8386,7 +8426,8 @@ class RegistryUploadDbBackedRuntime:
             statuses = source_statuses(conn)
             items = []
             for row in snapshot.items:
-                raw = {k: v for k, v in row.items() if k not in {"visible_in_table", "tags", "assortment_history"}}
+                projected = sku_catalog.public_settings(row)
+                raw = {k: v for k, v in row.items() if k not in projected}
                 items.append({**_nomenclature_item_to_dict(raw), **statuses.get(raw["item_id"], {}),
                               "operator_source_revision": digest(raw)})
             counts = Counter(row.get("product_type") for row in snapshot.items)
@@ -8637,7 +8678,7 @@ class RegistryUploadDbBackedRuntime:
                     prior = existing.get(item["item_id"])
                     settings = sku_catalog.merge_settings(
                         dict(prior) if prior is not None else {}, item.get("_catalog_patch", {}),
-                        hidden=bool(item.get("is_hidden")),
+                        hidden=bool(item.get("is_hidden")), item=item,
                     )
                     if prior is None and settings == "{}":
                         continue

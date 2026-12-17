@@ -70,10 +70,12 @@ def prepare(db_path, encoded, *, day, date_columns):
     with closing(policy.readonly(db_path)) as conn:
         if not policy.exists(conn):
             return []
+        # The catalog now recomputes only V4. Copied V3 cells cannot prove a
+        # new publication. Keep V3 in VERSIONS for already committed receipts.
         rows = list(conn.execute(f"""
             SELECT c.*,b.attempt,b.native_json FROM {policy.TABLE} c JOIN {policy.BINDINGS} b
               ON c.operation_id=b.operation_id AND b.role='source'
-            WHERE c.effective_date=? AND c.kind IN ('legacy_proxy','proxy_v4_tax') AND c.state IN ('pending','native_applied')
+            WHERE c.effective_date=? AND c.kind='proxy_v4_tax' AND c.state IN ('pending','native_applied')
               AND b.attempt=(SELECT max(t.attempt) FROM {policy.BINDINGS} t
                              WHERE t.operation_id=c.operation_id AND t.role='source')
               AND NOT EXISTS (SELECT 1 FROM {policy.BINDINGS} x WHERE x.operation_id=b.operation_id

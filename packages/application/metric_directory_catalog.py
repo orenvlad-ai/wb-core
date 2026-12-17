@@ -4,9 +4,14 @@ from collections.abc import Iterable
 
 from packages.application import sheet_vitrina_v1_authenticated_buyer as buyer
 from packages.application import promo_observations as promo
-from packages.application.sheet_vitrina_v1_archived_metrics import ARCHIVED_PUBLIC_METRIC_KEYS
+from packages.application.sheet_vitrina_v1_archived_metrics import (
+    ARCHIVED_PUBLIC_METRIC_KEYS, RETIRED_REGIONAL_METRIC_KEYS,
+)
 from packages.application.sheet_vitrina_v1_sku_actions import ADVERTISING_BID_CHANGE_RUB_METRIC_KEY
-from packages.application.sheet_vitrina_v1_inventory_planning import INVENTORY_FBS_FACILITY_PREFIX
+from packages.application.sheet_vitrina_v1_inventory_planning import (
+    INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_FBS_TOTAL_KEY, INVENTORY_WB_TOTAL_KEY,
+    inventory_planning_facility_metric_key, inventory_planning_total_metric_key,
+)
 
 GROUPS = {
     "funnel": "Заказы и воронка", "search": "Поиск", "ads": "Реклама", "prices": "Цены и СПП",
@@ -29,8 +34,8 @@ GROUP_BY_SOURCE = {
 DESCRIPTIONS = {
     "ctr": ("funnel", "Воронка WB · открытия карточки / показы в выдаче."),
     "buyoutPercent": ("funnel", "Воронка WB · процент выкупа. В итоге вес товара равен числу заказов."),
-    "addToCartConversion": ("funnel", "Воронка WB · добавления в корзину / открытия. В итоге среднее по SKU."),
-    "cartToOrderConversion": ("funnel", "Воронка WB · заказы / добавления в корзину. В итоге среднее по SKU."),
+    "addToCartConversion": ("funnel", "Воронка WB · добавления в корзину / открытия. В итоге отношение сумм."),
+    "cartToOrderConversion": ("funnel", "Воронка WB · заказы / добавления в корзину. В итоге отношение сумм."),
     "weighted_search_position": ("search", "Поиск WB и заказы · сумма позиций с весом по заказанным единицам / все единицы."),
     "ctr_current": ("search", "Поиск WB · CTR по SKU, в итоге среднее с весом по показам."),
     "position_avg": ("search", "Поиск WB · средняя позиция SKU. В итоге среднее по товарам с позицией."),
@@ -39,12 +44,12 @@ DESCRIPTIONS = {
     "effective_nonwallet_discount": ("prices", "API WB и бот покупателя · (цена продавца − цена без кошелька) / цена продавца. В итоге среднее по SKU."),
     "ads_drr": ("ads", "Расход по кампаниям WB / сумма всех заказов из воронки."),
     "ads_drr_attributed": ("ads", "Рекламная статистика WB · расход / рекламная выручка."),
-    "ads_cpc": ("ads", "Реклама WB · расход / клики по SKU. Итого и группы · среднее по SKU."),
-    "ads_cr": ("ads", "Реклама WB · заказы / клики по SKU. Итого и группы · среднее по SKU."),
-    "ads_ctr": ("ads", "Реклама WB · клики / показы по SKU. Итого и группы · среднее по SKU."),
+    "ads_cpc": ("ads", "Реклама WB · расход / клики по SKU. Итого и группы · отношение сумм."),
+    "ads_cr": ("ads", "Реклама WB · заказы / клики по SKU. Итого и группы · отношение сумм."),
+    "ads_ctr": ("ads", "Реклама WB · клики / показы по SKU. Итого и группы · отношение сумм."),
     "ads_bid_search": ("ads", "API рекламы WB · замер ставки в поиске. В итоге среднее по замерам."),
     "feedbackRating": ("rating", "Периодная аналитика WB · рейтинг по отзывам."),
-    "card_rating": ("rating", "Карточка WB · рейтинг товара. Итог учитывает оценки товаров."),
+    "card_rating": ("rating", "Рейтинг карточки из воронки WB. В группе расчёт по звёздам, в магазине официальный рейтинг продавца WB."),
     "stock_total": ("stock", "Физический остаток на складах WB + доступный остаток FBS."),
     "inventory_wb_total_qty_v1": ("stock", "Снимок остатков складов WB за дату."),
     "inventory_fbs_total_qty_v1": ("stock", "Сумма доступных остатков складов FBS за дату."),
@@ -54,6 +59,122 @@ DESCRIPTIONS = {
     promo.COUNT: ("promo", "Акции WB и цена продавца · количество подходящих пар товара и акции."),
     promo.PRICE: ("promo", "Выгрузка WB · наибольшая цена входа для товара. В итоге среднее по SKU с предложениями, включая пока не подходящие по цене."),
 }
+
+
+# Extend the existing logical row. Level keys here are the public metric IDs,
+# including the special pairs which do not use a total_ prefix.
+DEADLINES = {
+    "main": "Цикл 05:00 следующего дня по Тбилиси",
+    "finance": "По готовности отчёта WB, контроль в 18:00 следующего дня",
+    "deferred": "Через шесть календарных дней",
+    "reference": "По готовности",
+    "retired": "Вне проверки",
+    "unknown": "Требуется сверка",
+}
+RATIOS = {
+    "ctr": ("open_card_count", "view_count"),
+    "addToCartConversion": ("cartCount", "open_card_count"),
+    "cartToOrderConversion": ("orderCount", "cartCount"),
+    "ads_ctr": ("ads_clicks", "ads_views"),
+    "ads_cr": ("ads_orders", "ads_clicks"),
+    "ads_cpc": ("ads_sum", "ads_clicks"),
+    "ads_drr": ("ads_sum", "orderSum"),
+    "ads_drr_attributed": ("ads_sum", "ads_sum_price"),
+}
+
+
+def day_policy(sku, total, group):
+    """The same policy is displayed in the directory and frozen for the day."""
+    key = sku or total
+    role, scope, gap, inputs = "main", "all", "", ()
+    order, search = "sales_funnel_history", "web_source_snapshot"
+    sources = ()
+    if key in RETIRED_REGIONAL_METRIC_KEYS or key in {"proxy_profit_3_rub", "proxy_margin_3_pct"}:
+        role, scope = "retired", "none"
+    elif key == "buyoutPercent":
+        role, scope, sources, gap = "deferred", "ordered", (order,), "no_orders"
+    elif key in {"orderCount", "orderSum"}:
+        sources, gap = (order,), "no_orders_in_full_report"
+    elif key in RATIOS:
+        inputs = RATIOS[key]
+        if key.startswith("ads_"):
+            sources = ("ads_compact", order) if key == "ads_drr" else ("ads_compact",)
+            scope, gap = "campaigns", "zero_denominator"
+        else:
+            sources = ("seller_funnel_snapshot", order) if key == "ctr" else (order,)
+            scope, gap = "active", "verified_ctr" if key == "ctr" else "both_zero"
+    elif key in COMPATIBLE:
+        scope, gap = "active", "inactive"
+        sources = ((search,) if group == "search" else
+                   ("seller_funnel_snapshot",) if key == "view_count" else (order,))
+        if key == "ctr_current":
+            inputs, gap = ("views_current",), "zero_impressions"
+    elif key == "weighted_search_position":
+        sources, inputs, scope, gap = (search, order), ("orderCount", "position_avg"), "ordered", "no_orders"
+    elif key == "ads_bid_search":
+        sources, scope, gap = ("ads_bids",), "bids", "no_campaign"
+    elif group == "ads":
+        sources, scope, gap = ("ads_compact",), "campaigns", "verified_inactive_campaign"
+    elif group == "prices":
+        scope, gap = "active", "inactive"
+        sources = (("prices_snapshot",) if key == "price_seller_discounted" else ("wb_buyer_authenticated",))
+        if key == "effective_nonwallet_discount":
+            sources += ("prices_snapshot",)
+    elif group == "promo":
+        role, sources = "reference", ("promo_by_price",)
+        if key == promo.PRICE:
+            gap = "no_offer"
+    elif group == "stock":
+        sources = ("stocks",)
+        if key == "stock_total":
+            inputs = (INVENTORY_WB_TOTAL_KEY, INVENTORY_FBS_TOTAL_KEY)
+        elif key == INVENTORY_FBS_TOTAL_KEY:
+            inputs = ("facilities",)
+        elif key.startswith(INVENTORY_FBS_FACILITY_PREFIX):
+            gap = "verified_absence"
+    elif group == "capital":
+        sources = ("own_product_capital",)
+        if key == "our_wb_unit_cost_rub":
+            sources, gap = ("stocks",), "zero_quantity"
+        elif key.endswith("_unit_cost_rub") or key == "own_avg_product_cost_rub":
+            base = "own_total_product" if key == "own_avg_product_cost_rub" else key.removesuffix("_unit_cost_rub")
+            inputs, gap = (base + "_qty", base + "_capital_rub"), "zero_quantity"
+        elif key.endswith("_capital_rub"):
+            inputs = (key.removesuffix("_capital_rub") + "_qty",)
+    elif group == "finance":
+        role, sources, scope = "finance", ("fin_report_daily",), "operations"
+    elif key == "sales_without_cost_rub":
+        role, sources, scope = "reference", ("fin_report_daily",), "operations"
+    elif group == "economy":
+        sources, scope, gap = (order, "ads_compact", "own_product_capital"), "economic", "no_activity"
+        inputs = ("orderCount", "orderSum", "ads_sum") if key == "proxy_profit_4_rub" else ("proxy_profit_4_rub",)
+    elif group == "rating":
+        role, sources = "reference", ("sf_period",) if key == "feedbackRating" else ("card_rating",)
+    else:
+        role = "unknown"
+
+    deadline = DEADLINES[role]
+    if group == "stock" and role == "main":
+        deadline += " · снимок за день с 20:00 до 23:00, не включая 23:00"
+    elif key == "ads_bid_search":
+        deadline += " · последний полный замер до 23:00"
+    elif group == "prices":
+        deadline += " · замер SKU за сам день"
+    elif group == "rating":
+        deadline = "Раз в сутки"
+    detail = dict(sources=list(sources), scope=scope, gap=gap, inputs=list(inputs))
+    levels = {}
+    if role != "retired":
+        if sku and key != "card_rating":
+            levels["SKU"] = dict(detail, key=sku)
+        if total:
+            if key == "price_seller_discounted":
+                detail = dict(sources=[order], scope="ordered", gap="no_orders", inputs=["orderCount", "orderSum"])
+            levels["TOTAL"] = dict(detail, key=total)
+            # Storage is an unallocated account charge. Its group row is a placeholder.
+            if key != "fin_storage_fee_total":
+                levels["GROUP"] = dict(detail, key=total)
+    return dict(role=role, deadline=deadline, levels=levels)
 
 
 def source_info(key, source_map, names):
@@ -123,6 +244,7 @@ def logical_catalog(options: Iterable[dict], source_metrics, names):
         logical = f"pair::{t}::{s}" if t and s else f"total::{t}" if t else f"sku::{s}"
         active = bool(s and s in COMPATIBLE)
         result.append(dict(id=logical, name=label, total=t, sku=s, source=source, group=group,
+                           policy=day_policy(s, t, group),
                            compatible=active, archivable=group != "other", default=default_display(t or s, total)))
     return sorted(result, key=lambda row: (list(GROUPS).index(row["group"]) if row["group"] in GROUPS
                                           else len(GROUPS), row["name"].casefold()))
@@ -136,7 +258,7 @@ def default_display(key, total):
     return "collapsed" if key.startswith(("wb_stock_", "total_wb_stock_")) else "shown"
 
 
-def catalog(runtime, history_root):
+def catalog(runtime, history_root, *, state=None, facilities=None):
     from packages.application.registry_upload_http_entrypoint import (
         WEB_VITRINA_SOURCE_METRIC_KEYS, WEB_VITRINA_ACTIVITY_ITEM_COPY,
     )
@@ -149,11 +271,19 @@ def catalog(runtime, history_root):
         from packages.application.sheet_vitrina_v1_web_vitrina import (
             _effective_web_vitrina_metrics, FUNNEL_DUPLICATE_VIEW_METRIC_KEYS,
         )
-        state = runtime.load_current_state(read_only=True)
+        if state is None:
+            state = runtime.load_current_state(read_only=True)
         options = []
         for m in _effective_web_vitrina_metrics(state.metrics_v2):
             if m.enabled and m.show_in_data and m.metric_key not in FUNNEL_DUPLICATE_VIEW_METRIC_KEYS:
                 options.append(dict(value=m.metric_key, label=m.label_ru, scope_group_id=m.scope.lower()))
                 if m.metric_key in {"ctr", "buyoutPercent"} and m.scope == "SKU":
                     options.append(dict(options[-1], scope_group_id="total"))
+        if facilities is not None:
+            # Inventory components are added by the presentation layer, not in the registry.
+            stock = {INVENTORY_WB_TOTAL_KEY: "Остатки WB", INVENTORY_FBS_TOTAL_KEY: "Остатки FBS"}
+            stock.update({inventory_planning_facility_metric_key(f): "Остатки FBS · " + f for f in facilities})
+            for key, label in stock.items():
+                for level, value in (("sku", key), ("total", inventory_planning_total_metric_key(key))):
+                    options.append(dict(value=value, label=label, scope_group_id=level))
     return logical_catalog(options, WEB_VITRINA_SOURCE_METRIC_KEYS, WEB_VITRINA_ACTIVITY_ITEM_COPY)

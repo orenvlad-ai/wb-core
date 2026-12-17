@@ -52,9 +52,16 @@ RETIRED_REGIONAL_METRIC_KEYS = frozenset({
 })
 
 
+RETIRED_DAY_METRIC_KEYS = frozenset({
+    "proxy_profit_3_rub", "total_proxy_profit_3_rub", "proxy_margin_3_pct", "proxy_margin_3_pct_total",
+    "feedbackRating",
+})
+
+
 ARCHIVED_PUBLIC_METRIC_KEYS = frozenset(
     (
         "buyer_price_rub", "spp_proxy", "avg_spp_proxy",
+        *RETIRED_DAY_METRIC_KEYS,
         *RETIRED_REGIONAL_METRIC_KEYS,
         *ONEC_STOCKS_ARCHIVED_METRIC_KEYS,
         *OUR_WB_ARCHIVED_METRIC_KEYS,

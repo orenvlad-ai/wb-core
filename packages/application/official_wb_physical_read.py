@@ -90,13 +90,14 @@ def _validated_observation(snapshot, ids, day):
         quantity_basis='physical_quantity_only',skus=quantities,total=sum(quantities.values()))
 
 
-def read_official_wb_day_observations(conn, *, day, nm_ids, now=None):
+def read_official_wb_day_observations(conn, *, day, nm_ids, now=None, verified_runs=None):
     """Retained, integrity-checked physical observations across the whole date.
 
     Their maximum proves any positive observation. Even many zero snapshots do
     not prove continuous all-day absence; their actual timestamps are retained.
     """
-    observations = {int(nm): [] for nm in nm_ids}
+    # None requests every observed identity, including cards missing from the current directory.
+    observations = {int(nm): [] for nm in nm_ids} if nm_ids is not None else {}
     tables = {'sheet_vitrina_v1_warehouse_wb_snapshots', 'sheet_vitrina_v1_warehouse_functional_versions'}
     if not tables <= {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
         return observations
@@ -119,9 +120,12 @@ def read_official_wb_day_observations(conn, *, day, nm_ids, now=None):
                 continue
             ids = sorted(json.loads(row['requested_nm_ids_json']))
             proof = _validated_observation(row, ids, day)
+            if verified_runs is not None:
+                verified_runs.append({**proof, "requested_nm_ids": ids,
+                                      "explicit_nm_ids": sorted({raw["nmId"] for raw in json.loads(row["raw_rows_json"])})})
             for nm, quantity in proof['skus'].items():
-                if int(nm) in observations:
-                    observations[int(nm)].append({'value': quantity, 'observed_at': row['fetched_at'],
+                if nm_ids is None or int(nm) in observations:
+                    observations.setdefault(int(nm), []).append({'value': quantity, 'observed_at': row['fetched_at'],
                         'snapshot_id': row['snapshot_id'], 'version_id': row['version_id'],
                         'source_digest': proof['source_digest'], 'quantity_basis': 'physical_quantity_only',
                         'scope': 'confirmed_snapshot_observation', 'day_coverage': 'observations_only'})

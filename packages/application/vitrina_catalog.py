@@ -10,7 +10,9 @@ def legacy_reporting_config(db_path, configured, *, canonical_groups=False):
     from packages.application.web_vitrina_window_read_context import borrowed_operational_connection
     from packages.application.stock_catalog_scope import read_stock_catalog_scope
     conn = borrowed_operational_connection(db_path)
-    scope = read_stock_catalog_scope(conn) if conn is not None else require_stock_catalog_scope(db_path)
+    candidates = catalog_read_mode() != 'legacy'
+    scope = (read_stock_catalog_scope(conn, include_candidates=candidates) if conn is not None
+             else require_stock_catalog_scope(db_path, include_candidates=candidates))
     if not scope['complete']:
         raise ValueError('reporting_nomenclature_identity_incomplete')
     existing = {item.nm_id: item for item in configured}

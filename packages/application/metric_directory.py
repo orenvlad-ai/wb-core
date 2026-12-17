@@ -1,12 +1,16 @@
-"""Versioned UI preferences. No cycle, SKU or reporting writer consumes these projects."""
+"""Versioned directory. Day checks consume global assignments only."""
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import re
+import sqlite3
 from uuid import uuid4
 
 from packages.application import personal_ui_store as personal
-from packages.application.metric_directory_catalog import GROUPS, RETIRED, catalog
+from packages.application.metric_directory_catalog import (
+    GROUPS, RETIRED, INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_FBS_TOTAL_KEY, catalog,
+)
 
 BUILTIN = {"stock": {"name": "Остаток или заказ", "condition": "stock"}}
 EMPTY = {"groups": {}, "assignments": {}, "archived": [], "rules": BUILTIN}
@@ -50,6 +54,62 @@ def archived_keys(runtime):
     with personal.session(runtime) as db:
         _, state = read(db, GLOBAL)
         return sorted({k for identity in state["archived"] for k in identity.split("::")[1:]})
+
+
+def _global_rules(runtime):
+    """No activation, migration or creation of a preferences store by a cycle."""
+    if not (runtime.runtime_dir / personal.MARKER).exists():
+        if (runtime.runtime_dir / personal.WITNESS).exists() or any(runtime.runtime_dir.glob("personal_ui.*.sqlite3")):
+            raise personal.StoreError("missing directory marker")
+        return EMPTY
+    with personal.lifecycle(runtime, False):
+        state = personal.marker(runtime)
+        if not state or state["phase"] != "active":
+            raise personal.StoreError("directory unavailable")
+        path = personal.db_path(runtime, state)
+        personal.safe_file(path)
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            if db.execute("SELECT id,format FROM identity").fetchall() != [(state["id"], personal.FORMAT)]:
+                raise personal.StoreError("directory identity changed")
+            db.row_factory = sqlite3.Row
+            return read(db, GLOBAL)[1]
+
+
+def day_rules(runtime, *, state, facilities, fbs_source=None):
+    """Freeze effective semantics. A display edit, group rename or archive is not a rule change."""
+    from packages.application.registry_upload_http_entrypoint import WEB_VITRINA_ACTIVITY_ITEM_COPY
+    rows = catalog(runtime, None, state=state, facilities=facilities)
+    try:
+        common = _global_rules(runtime)
+    except (OSError, sqlite3.Error, personal.StoreError, ValueError, KeyError):
+        common = None
+    policies = {}
+    labels = {k: source["label_ru"] for k, source in WEB_VITRINA_ACTIVITY_ITEM_COPY.items()}
+    labels.update(catalog="Ассортимент", activity="Активность товара")
+    for row in rows:
+        identity = row["id"]
+        rule = dict(row["policy"], group=row["group"])
+        assigned = common["assignments"].get(identity) if common is not None else None
+        condition = common["rules"].get(assigned, {}).get("condition") if assigned else ""
+        if common is None or condition not in ("", "stock") or (condition and not row["compatible"]):
+            condition = "unknown"
+        rule["condition"] = condition or "auto"
+        if fbs_source and rule["group"] == "stock":
+            # Older snapshots bundled both warehouses with WB. Keep the actual
+            # dependency set in the rule version and in every published cell.
+            key = row["sku"]
+            if key == INVENTORY_FBS_TOTAL_KEY or key.startswith(INVENTORY_FBS_FACILITY_PREFIX):
+                for level in rule["levels"].values():
+                    level["sources"] = [fbs_source]
+            elif key == "stock_total":
+                for level in rule["levels"].values():
+                    level["sources"] = ["stocks", fbs_source]
+        policies[identity] = rule
+        for level in rule["levels"].values():
+            labels[level["key"]] = row["name"]
+    return dict(version=personal.digest(policies), policies=policies, labels=labels)
 
 
 def _display(config, row):

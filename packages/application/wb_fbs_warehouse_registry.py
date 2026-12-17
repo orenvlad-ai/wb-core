@@ -20,7 +20,7 @@ from packages.adapters.wb_content import (
     HttpBackedWbContentSource,
     WbContentCatalogSnapshot,
 )
-from packages.adapters.wb_fbs_orders import HttpBackedWbFbsOrdersSource
+from packages.adapters.wb_fbs_orders import HttpBackedWbFbsOrdersSource, stock_integer
 from packages.application.ff_pool_foundation import BALANCES_TABLE, FACILITIES_TABLE
 from packages.application.wb_fbs_mapping_evidence import (
     effective_mapping_official_evidence,
@@ -38,6 +38,7 @@ REGISTRY_RUNS_TABLE = "sheet_vitrina_v1_wb_fbs_warehouse_registry_runs"
 REGISTRY_ROWS_TABLE = "sheet_vitrina_v1_wb_fbs_warehouse_registry_rows"
 STOCK_RUNS_TABLE = "sheet_vitrina_v1_wb_fbs_stock_snapshot_runs"
 STOCK_ROWS_TABLE = "sheet_vitrina_v1_wb_fbs_stock_snapshot_rows"
+CANDIDATE_OBSERVATIONS = "sheet_vitrina_v1_wb_fbs_candidate_observations"
 BINDING_REQUESTS_TABLE = "sheet_vitrina_v1_wb_fbs_binding_requests"
 BINDING_CONFIRMATIONS_TABLE = "sheet_vitrina_v1_wb_fbs_binding_confirmations"
 MAX_STOCK_CHUNK = 1000
@@ -321,6 +322,21 @@ def ensure_wb_fbs_warehouse_registry_schema(conn: sqlite3.Connection) -> None:
         BEFORE DELETE ON {REGISTRY_RUNS_TABLE}
         BEGIN SELECT RAISE(ABORT,'WB FBS registry runs are append-only'); END;
 
+        CREATE TABLE IF NOT EXISTS {CANDIDATE_OBSERVATIONS}(
+            registry_run_id TEXT PRIMARY KEY REFERENCES {REGISTRY_RUNS_TABLE}(run_id),
+            snapshot_at TEXT NOT NULL,
+            evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
+            evidence_digest TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS wb_fbs_candidates_by_date
+        ON {CANDIDATE_OBSERVATIONS}(julianday(snapshot_at));
+        CREATE TRIGGER IF NOT EXISTS wb_fbs_candidates_no_update
+        BEFORE UPDATE ON {CANDIDATE_OBSERVATIONS}
+        BEGIN SELECT RAISE(ABORT,'WB FBS candidate observations are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS wb_fbs_candidates_no_delete
+        BEFORE DELETE ON {CANDIDATE_OBSERVATIONS}
+        BEGIN SELECT RAISE(ABORT,'WB FBS candidate observations are append-only'); END;
+
         CREATE TABLE IF NOT EXISTS {REGISTRY_ROWS_TABLE}(
             run_id TEXT NOT NULL REFERENCES {REGISTRY_RUNS_TABLE}(run_id),
             seller_warehouse_id INTEGER NOT NULL CHECK(seller_warehouse_id>0),
@@ -362,6 +378,10 @@ def ensure_wb_fbs_warehouse_registry_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS wb_fbs_stock_runs_recent
         ON {STOCK_RUNS_TABLE}(seller_warehouse_id,run_sequence DESC);
+        CREATE TRIGGER IF NOT EXISTS wb_fbs_candidates_same_capture
+        BEFORE INSERT ON {CANDIDATE_OBSERVATIONS}
+        WHEN EXISTS(SELECT 1 FROM {STOCK_RUNS_TABLE} WHERE registry_run_id=NEW.registry_run_id)
+        BEGIN SELECT RAISE(ABORT,'WB FBS candidate observations require a new capture'); END;
         CREATE TRIGGER IF NOT EXISTS wb_fbs_stock_runs_no_update
         BEFORE UPDATE ON {STOCK_RUNS_TABLE}
         BEGIN SELECT RAISE(ABORT,'WB FBS stock runs are immutable'); END;
@@ -519,7 +539,8 @@ class WbFbsWarehouseRegistry:
             )
             office_count = len(offices_before)
             catalog_before = self.catalog_source.fetch_catalog_snapshot()
-            chrt_to_nm, catalog_scope = self._exact_catalog_scope(catalog_before)
+            candidates, candidates_after, observed, confirmed = {}, {}, {}, {}
+            chrt_to_nm, catalog_scope = self._exact_catalog_scope(catalog_before, candidates=candidates)
             warehouse_scope = self._active_exact_warehouse_scope(registry_rows)
             snapshot_at = self._now()
             for warehouse in warehouse_scope.get("warehouses") or []:
@@ -545,13 +566,27 @@ class WbFbsWarehouseRegistry:
                     identity_scope=catalog_scope,
                 ))
             confirmation_proofs = _stock_confirmation_proofs(stock_runs, stock_confirmation_runs)
+            # Both accounting reads keep their original requests and priority.
+            # Do not mix an unassigned size into a batch of owned stock. An
+            # error invalidates only the optional, separately verified receipt.
+            if candidates:
+                extra = [chrt for chrt, _ in candidates["mapping"]]
+                for measurements in (observed, confirmed):
+                    try:
+                        for warehouse in warehouse_scope.get("warehouses") or []:
+                            key = int(warehouse["seller_warehouse_id"])
+                            amounts = self._read_amounts(key, extra)
+                            measurements[key] = [amounts.get(c) for c in extra]
+                    except Exception:
+                        measurements.clear()
+                        break
             warehouses_after = self.source.list_seller_warehouses()
             offices_after = self.source.list_offices()
             _, registry_after_digest, registry_after_complete = (
                 _normalize_official_registry(warehouses_after, offices_after)
             )
             catalog_after = self.catalog_source.fetch_catalog_snapshot()
-            _, catalog_scope_after = self._exact_catalog_scope(catalog_after)
+            _, catalog_scope_after = self._exact_catalog_scope(catalog_after, candidates=candidates_after)
             warehouse_scope_after = self._active_exact_warehouse_scope(
                 _normalize_official_registry(warehouses_after, offices_after)[0]
             )
@@ -620,9 +655,22 @@ class WbFbsWarehouseRegistry:
                 "stability": stability,
                 "complete": source_complete,
             }
+            # The official catalog can be empty. A complete observation of
+            # candidates does not turn that into a successful accounting run.
+            observation = None
+            if (candidates and candidates == candidates_after and observed == confirmed
+                    and set(observed) == {w["seller_warehouse_id"] for w in warehouse_scope["warehouses"]}
+                    and registry_complete and registry_after_complete
+                    and warehouse_scope["complete"] and warehouse_scope_after["complete"]
+                    and all(stability[k] for k in ("registry_stable", "catalog_stable", "warehouse_scope_stable"))
+                    and (source_complete or not catalog_scope["requested_nm_ids"])):
+                observation = dict(request=candidates, snapshot_at=snapshot_at, registry_run_id=run_id,
+                    generation_digest=_fingerprint(generation_material), amounts={str(k): v for k, v in observed.items()},
+                    confirmation_digest=_fingerprint([candidates_after, {str(k): v for k, v in confirmed.items()}]))
             self._persist(
                 registry={
                     "run_id": run_id,
+                    "candidate_observation": observation,
                     "status": "success" if source_complete else "partial",
                     "complete": source_complete,
                     "started_at": started_at,
@@ -679,7 +727,7 @@ class WbFbsWarehouseRegistry:
         return self.read_model()
 
     def _exact_catalog_scope(
-        self, snapshot: WbContentCatalogSnapshot
+        self, snapshot: WbContentCatalogSnapshot, *, candidates=None,
     ) -> tuple[dict[int, int], dict[str, Any]]:
         if not self.db_path.exists():
             return {}, {
@@ -696,16 +744,37 @@ class WbFbsWarehouseRegistry:
                     "requested_chrt_count": 0,
                     "complete": False,
                 }
-            from packages.application.stock_catalog_scope import read_stock_catalog_scope
+            from packages.application.sku_catalog import catalog_read_mode, ITEMS
+            from packages.application.stock_catalog_scope import read_stock_catalog_scope, snapshot_stock_scope
 
-            query_scope = read_stock_catalog_scope(conn)
-            active_rows = sorted(({key: row[key] for key in ("nm_id", "is_active", "is_hidden")}
-                                  for row in query_scope["identities"]), key=lambda row: row["nm_id"] or 0)
+            # Legacy shadow catalogs predate dated assortment decisions.
+            mode = catalog_read_mode()
+            expanded = candidates is not None and (mode == "unified" or
+                mode == "shadow" and "catalog_settings_json" in _column_names(conn, ITEMS))
+            query_scope = read_stock_catalog_scope(conn, include_candidates=expanded)
+        if expanded:
+            # Both projections must refer to the same SQLite catalog revision.
+            physical = snapshot_stock_scope(query_scope["catalog_version"], query_scope["items"],
+                                            include_candidates=False)
+            if len(physical["items"]) < len(query_scope["items"]):
+                mapping, scope = self._map_catalog(snapshot, query_scope)
+                if scope["complete"]:
+                    owned = set(physical["nm_ids"])
+                    candidates.update(mapping=[[c, nm] for c, nm in sorted(mapping.items()) if nm not in owned],
+                        scope={k: scope[k] for k in ("complete", "requested_nm_ids", "requested_chrt_count",
+                            "mapping_digest", "scope_digest", "query_scope_policy")})
+            query_scope = physical
+        return self._map_catalog(snapshot, query_scope)
+
+    @staticmethod
+    def _map_catalog(snapshot, query_scope):
+        active_rows = sorted(({key: row[key] for key in ("nm_id", "is_active", "is_hidden")}
+                              for row in query_scope["identities"]), key=lambda row: row["nm_id"] or 0)
         positive_nm_ids = set(query_scope["nm_ids"])
         cards_by_nm: dict[int, list[Any]] = {}
         for card in snapshot.cards:
-            if card.nm_id is not None:
-                cards_by_nm.setdefault(int(card.nm_id), []).append(card)
+            if type(card.nm_id) is int and 0 < card.nm_id < 2**63:
+                cards_by_nm.setdefault(card.nm_id, []).append(card)
         missing_nm_ids = sorted(positive_nm_ids - set(cards_by_nm))
         duplicate_nm_ids = sorted(
             nm_id for nm_id in positive_nm_ids if len(cards_by_nm.get(nm_id) or []) != 1
@@ -716,10 +785,13 @@ class WbFbsWarehouseRegistry:
             cards = cards_by_nm.get(nm_id) or []
             if len(cards) != 1:
                 continue
-            if not cards[0].chrt_ids:
+            sizes = cards[0].chrt_ids
+            if (not sizes or any(type(c) is not int or not 0 < c < 2**63 for c in sizes)
+                    or len(set(sizes)) != len(sizes)):
                 empty_size_nm_ids.append(nm_id)
-            for chrt_id in cards[0].chrt_ids:
-                chrt_candidates.setdefault(int(chrt_id), set()).add(nm_id)
+                continue
+            for chrt_id in sizes:
+                chrt_candidates.setdefault(chrt_id, set()).add(nm_id)
         ambiguous_chrt_ids = sorted(
             chrt_id for chrt_id, owners in chrt_candidates.items() if len(owners) != 1
         )
@@ -945,16 +1017,8 @@ class WbFbsWarehouseRegistry:
                 ),
                 "error": "" if scope_complete else "exact chrtId scope incomplete",
             }
-        returned: dict[int, int] = {}
         try:
-            for offset in range(0, len(chrt_ids), MAX_STOCK_CHUNK):
-                chunk = chrt_ids[offset : offset + MAX_STOCK_CHUNK]
-                for item in self.source.list_stocks(
-                    warehouse_id=seller_warehouse_id, chrt_ids=chunk
-                ):
-                    if int(item.chrt_id) in returned:
-                        raise _DuplicateStockIdentity("duplicate chrtId across stock chunks")
-                    returned[int(item.chrt_id)] = int(item.amount)
+            returned = self._read_amounts(seller_warehouse_id, chrt_ids)
         except Exception as exc:
             return {
                 "run_id": run_id,
@@ -1030,6 +1094,18 @@ class WbFbsWarehouseRegistry:
             ),
         }
 
+    def _read_amounts(self, warehouse, requested):
+        returned = {}
+        for offset in range(0, len(requested), MAX_STOCK_CHUNK):
+            chunk = requested[offset : offset + MAX_STOCK_CHUNK]
+            expected = set(chunk)
+            for item in self.source.list_stocks(warehouse_id=warehouse, chrt_ids=chunk):
+                chrt = stock_integer(item.chrt_id, "stock chrt_id", minimum=1)
+                if chrt in returned or chrt not in expected:
+                    raise _DuplicateStockIdentity("unexpected or duplicate chrtId across stock chunks")
+                returned[chrt] = stock_integer(item.amount, "stock amount", minimum=0)
+        return returned
+
     def _persist(
         self, *, registry: Mapping[str, Any], stock_runs: list[Mapping[str, Any]]
     ) -> None:
@@ -1039,7 +1115,7 @@ class WbFbsWarehouseRegistry:
             conn.execute("PRAGMA foreign_keys=ON")
             ensure_wb_fbs_warehouse_registry_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
+            inserted = conn.execute(
                 f"""INSERT OR IGNORE INTO {REGISTRY_RUNS_TABLE}(
                        run_id,status,complete,started_at,completed_at,warehouse_count,
                        office_count,source_digest,error,policy_version,
@@ -1059,6 +1135,10 @@ class WbFbsWarehouseRegistry:
                     str(registry.get("generation_digest") or ""),
                 ),
             )
+            observation = registry.get("candidate_observation")
+            if inserted.rowcount == 1 and observation:
+                conn.execute(f"INSERT INTO {CANDIDATE_OBSERVATIONS} VALUES(?,?,?,?)",
+                    (registry["run_id"], observation["snapshot_at"], _json(observation), _fingerprint(observation)))
             for row in registry.get("warehouses") or []:
                 conn.execute(
                     f"""INSERT OR IGNORE INTO {REGISTRY_ROWS_TABLE}(
@@ -1918,7 +1998,7 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def dated_stock_observations(conn, *, business_date, nm_ids):
+def dated_stock_observations(conn, *, business_date, nm_ids, verified_runs=None, include_candidates=False):
     """All confirmed per-warehouse FBS observations on a business date.
 
     A positive observation proves applicability even if another warehouse is
@@ -1930,7 +2010,10 @@ def dated_stock_observations(conn, *, business_date, nm_ids):
     day = date.fromisoformat(business_date)
     start = datetime.combine(day, time(), tzinfo=CANONICAL_BUSINESS_TIMEZONE)
     end = start + timedelta(days=1)
-    observations = {int(nm): [] for nm in nm_ids}
+    # None requests every observed identity, including cards missing from the current directory.
+    observations = {int(nm): [] for nm in nm_ids} if nm_ids is not None else {}
+    if include_candidates and verified_runs is None:
+        verified_runs = []
     if not {REGISTRY_RUNS_TABLE, STOCK_RUNS_TABLE, STOCK_ROWS_TABLE} <= _table_names(conn):
         return observations
     if not {'generation_digest', 'catalog_digest', 'policy_version'} <= _column_names(conn, REGISTRY_RUNS_TABLE):
@@ -1965,12 +2048,21 @@ def dated_stock_observations(conn, *, business_date, nm_ids):
                 if type(amount) is not int or amount < 0:
                     raise ValueError('invalid_fbs_observation_quantity')
                 totals[row['nm_id']] = totals.get(row['nm_id'], 0) + amount
+            if verified_runs is not None:
+                mapping = [{"chrt_id": row["chrt_id"], "nm_id": row["nm_id"]} for row in rows]
+                if (scope.get("mapping_digest") == _fingerprint(mapping) and
+                        all(row["seller_warehouse_id"] == run["seller_warehouse_id"] for row in rows)):
+                    verified_runs.append((run, rows))
             for nm, quantity in totals.items():
-                if nm in observations:
-                    observations[nm].append({'value': quantity, 'observed_at': run['snapshot_at'],
+                if nm_ids is None or nm in observations:
+                    observations.setdefault(nm, []).append({'value': quantity, 'observed_at': run['snapshot_at'],
                         'run_id': run['run_id'], 'generation_id': run['registry_run_id'], 'generation_digest': run['generation_digest'],
                         'seller_warehouse_id': run['seller_warehouse_id'], 'source_digest': run['source_digest'],
                         'scope': 'confirmed_warehouse_observation', 'day_coverage': 'observations_only'})
         except (KeyError, TypeError, ValueError):
             continue
+    if include_candidates and CANDIDATE_OBSERVATIONS in _table_names(conn):
+        from packages.application.fbs_candidate_observations import extend_observations
+        extend_observations(conn, start=start.isoformat(), end=end.isoformat(), observations=observations,
+                            runs=verified_runs, all_skus=nm_ids is None)
     return observations

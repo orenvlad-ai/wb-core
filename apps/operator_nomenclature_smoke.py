@@ -261,6 +261,27 @@ class Tests(unittest.TestCase):
             actor='tester',request_id=self.identity())
         self.assertEqual(rejected['status'],'error');self.assertNotIn('acceptance',rejected)
         self.assertEqual(self.runtime.load_nomenclature_item(source['item_id'])['purchase_price_yuan'],2)
+    def test_import_old_rule_column_preserves_membership_only(self):
+        item = self.create()["item"]
+        body, name, _ = self.supplier.export_nomenclature_xlsx()
+        book = load_workbook(BytesIO(body))
+        sheet = book.active
+        index = next(cell.column for cell in sheet[1] if cell.value == "Ассортимент по датам JSON")
+        sheet.cell(1, index).value = "Правила по датам JSON"
+        sheet.cell(2, index).value = json.dumps([
+            dict(effective_date="2026-12-03", in_assortment=True, completeness_rule="never"),
+            dict(effective_date="2026-12-04", completeness_rule="always")])
+        output = BytesIO()
+        book.save(output)
+        accepted = self.entry.handle_nomenclature_import_request(output.getvalue(), uploaded_filename=name,
+             actor="tester", request_id=self.identity(),
+             expected_revision={item["item_id"]: item["operator_source_revision"]})
+        self.assertIn("acceptance", accepted)
+        saved = self.runtime.load_nomenclature_item(item["item_id"])
+        self.assertEqual(saved["assortment_history"], [dict(effective_date="2026-12-03", in_assortment=True)])
+        body, _, _ = self.supplier.export_nomenclature_xlsx()
+        self.assertNotIn("completeness_rule", load_workbook(BytesIO(body)).active.cell(2, index).value)
+
     def test_concurrent_same_before_version_only_one_source_is_saved(self):
         first=self.create();source=self.runtime.load_nomenclature_item(first['item']['item_id'])
         barrier=Barrier(2);native=self.runtime.save_nomenclature_item
@@ -337,7 +358,7 @@ class Tests(unittest.TestCase):
         from packages.application.ready_publication import readonly
         item = self.create(tags=["ручная"], visible_in_table=False,
                            assortment_change={"effective_date": "2026-12-03",
-                                              "in_assortment": True, "completeness_rule": "stock_or_order"})["item"]
+                                              "in_assortment": True})["item"]
         def edit(day, **changes):
             old = self.runtime.load_nomenclature_item(item["item_id"])
             payload = {"_operator_request_id": self.identity(),
@@ -350,18 +371,22 @@ class Tests(unittest.TestCase):
         with readonly(self.runtime.db_path) as conn:
             original = sku_catalog.read_catalog_snapshot(conn)
         edit("2026-12-07", in_assortment=False)
-        edit("2026-12-03", completeness_rule="always")
+        with self.assertRaisesRegex(ValueError, "invalid assortment_change"):
+            edit("2026-12-03", completeness_rule="always")
+        with self.assertRaisesRegex(ValueError, "Правило полноты"):
+            self.create(nm_id=102, completeness_rule="never")
         edit("2026-12-01", in_assortment=False)
         with readonly(self.runtime.db_path) as conn:
             updated = sku_catalog.read_catalog_snapshot(conn)
         self.assertNotEqual(original.version, updated.version)
-        self.assertEqual([101], [r["nm_id"] for r in original.select("unresolved", "2026-12-01")])
+        self.assertEqual("pending", original.settings_on(original.items[0], "2026-12-01")["assortment_state"])
         self.assertEqual([], list(updated.select("visible")))
         self.assertEqual([], list(updated.select("working", "2026-12-02")))
         r, = updated.select("working", "2026-12-06")
-        self.assertEqual((["ручная"], "always"), (r["tags"], updated.settings_on(r, "2026-12-06")["completeness_rule"]))
+        self.assertEqual(["ручная"], r["tags"])
+        self.assertNotIn("completeness_rule", updated.settings_on(r, "2026-12-06"))
         self.assertEqual([], list(updated.select("working", "2026-12-07")))
-        self.assertEqual("stock_or_order", original.settings_on(original.items[0], "2026-12-06")["completeness_rule"])
+        self.assertTrue(original.settings_on(original.items[0], "2026-12-06")["in_assortment"])
 
     def test_wb_operator_sync_retries_only_unavailable_stock_source(self):
         self.provider.cards = [{"nm_id": 101, "vendor_code": "Clean iPhone 17",

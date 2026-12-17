@@ -8,6 +8,7 @@ from packages.contracts.sf_period_block import (
     SfPeriodItem,
     SfPeriodRequest,
     SfPeriodSuccess,
+    ObservedSfPeriodSuccess,
 )
 
 
@@ -25,7 +26,8 @@ def transform_legacy_payload(payload: Mapping[str, Any]) -> SfPeriodEnvelope:
 
     items = [_build_item(product) for product in products]
     return SfPeriodEnvelope(
-        result=SfPeriodSuccess(
+        result=(ObservedSfPeriodSuccess if payload.get("observation") else SfPeriodSuccess)(
+            **({"diagnostics": payload["observation"]} if payload.get("observation") else {}),
             kind="success",
             snapshot_date=snapshot_date,
             count=len(items),

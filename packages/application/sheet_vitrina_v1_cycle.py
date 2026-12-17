@@ -318,6 +318,12 @@ class CycleReceiptStore:
                 fields.update(diagnostic_truncated=True, diagnostic_omitted_count=1)
         if len(raw.encode()) > 256 * 1024:
             raise CycleConflict('cycle_receipt_size')
+        if receipt.get('trigger_kind') == 'manual' and receipt.get('day_publication'):
+            from packages.application.vitrina_day_journal import JOURNAL_ERRORS, index_manual_receipt
+            try:
+                index_manual_receipt(self, receipt)
+            except JOURNAL_ERRORS:
+                pass  # Auxiliary pointer failure must not replace the cycle outcome.
         _atomic(self.root / (receipt['cycle_id'] + '.json'), receipt)
         if evidence is not None:
             try:
@@ -368,7 +374,7 @@ class CycleReceiptStore:
         receipt.update(business_date=observed_date, rollover=rollover, status='running', current_stage='',
                        finished_at=None, error_code='', final_versions={},
                        stages=[dict(stage=name, status='pending', versions={}, warnings=[]) for name in STAGES])
-        for key in ('summary', 'error_diagnostic', 'history_failure', 'fbs_failure', 'fbs_source_failure', 'epoch_transition'):
+        for key in ('summary', 'error_diagnostic', 'history_failure', 'fbs_failure', 'fbs_source_failure', 'epoch_transition', 'day_publication'):
             receipt.pop(key, None)
         self.write(receipt)
 
@@ -672,6 +678,16 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         cycle_start(entrypoint, receipt)
         if recovery_day is not None:
             return StageProof({'closed_backlog_policy': 'preserved_for_regular_cycle'})
+        if getattr(entrypoint, 'day_publication_inputs', None):
+            from packages.application.day_publication import resume_day, unresolved
+            day = entrypoint._cycle_as_of_date()
+            if getattr(entrypoint, 'day_publication_recovery', None):
+                resume_day(entrypoint, day, before_cycle=True)
+            elif hasattr(entrypoint.day_publication_inputs, 'candidate'):
+                from packages.application.day_cycle_recovery import CycleRecovery
+                receipt['day_resolution'] = CycleRecovery(entrypoint, store, receipt, history_config).run(day)
+            if unresolved(entrypoint.runtime, day):
+                raise CycleStageFailure('day_readback_required')
         value = closed.collect(receipt['cycle_id'], include_retained=False)
         warnings = []
         for day, item in value['dates'].items():
@@ -734,7 +750,15 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         entrypoint._cycle_validate_predecessors(finance, fbs, receipt['final_versions'])
         plan = source_adapter.derive_collected(handle)
         require_cycle_business_date(receipt['business_date'], entrypoint.now_factory())
-        with bot_status.publication_scope() as verified:
+        reservation = nullcontext()
+        if recovery_day is None:
+            from packages.application.day_publication import bind_day_inputs, cycle_evidence, reserve_ready
+            ready_id = 'ready-' + uuid4().hex
+            receipt['day_publication'] = cycle_evidence(entrypoint, receipt, history_config, ready_id=ready_id)
+            plan = bind_day_inputs(plan, receipt)
+            if getattr(entrypoint, 'day_publication_inputs', None):
+                reservation = reserve_ready(plan.as_of_date, ready_id, entrypoint, receipt, history_config)
+        with bot_status.publication_scope() as verified, reservation:
             ready, proof = entrypoint._cycle_publish_ready(plan, **(
                 {'execution_mode': 'manual_operator'} if recovery_day else {}))
         if verified and buyer and not recovery_day:
@@ -789,6 +813,9 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
     def history():
         if history_config.fingerprint() != receipt['history_config_fingerprint']:
             raise CycleStageFailure('cycle_history_contract_changed')
+        if recovery_day is None and getattr(entrypoint, 'day_publication_inputs', None):
+            from packages.application.day_publication import cycle_evidence
+            receipt['day_publication'] = cycle_evidence(entrypoint, receipt, history_config, history=True)
         from packages.application.fbs_accounting_historical_history import pending_receipt
         historical = (None if receipt['final_versions'].get('fbs_accounting_status') == 'unavailable'
                       else pending_receipt(entrypoint.runtime))
@@ -806,7 +833,9 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             from datetime import datetime,timedelta
             yesterday=(datetime.fromisoformat(receipt['business_date'])-timedelta(days=1)).date().isoformat()
             kwargs.update(historical_receipt=historical,backfill_dates=tuple(sorted(set(backfill_dates)|{d for d in historical.publication_dates() if d<yesterday})))
-        proof = entrypoint._cycle_history(history_config, receipt, ready, **kwargs)
+        from packages.application.day_publication import reserve_history
+        with reserve_history(receipt):
+            proof = entrypoint._cycle_history(history_config, receipt, ready, **kwargs)
         if backfill_dates:
             value = closed.status()
             if not value or any(value['dates'][day]['state'] != 'acknowledged' for day in backfill_dates):
@@ -885,6 +914,15 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             finished_at=store.timestamp_factory(), current_stage='')
         _observe_terminal(receipt)
         store.write(receipt)
+        if recovery_day is None and getattr(entrypoint, 'day_publication_inputs', None):
+            from packages.application.day_publication import cycle_evidence
+            # The terminal receipt already exists. A partial day or a failed
+            # projection may not turn durable cycle success into a retry.
+            receipt['day_publication'] = cycle_evidence(entrypoint, receipt, history_config)
+            try:
+                store.write(receipt)
+            except Exception:
+                journal_log.event("cycle", "day_publication", "unconfirmed")
         return receipt
     except CycleDateRollover as exc:
         # Keep the canonical request running. A transient terminal status can
@@ -932,3 +970,8 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
             journal_log.event("history_failure", history_failure["reason_code"], history_failure["outcome"],
                               cycle_id=receipt["cycle_id"], job_id=receipt.get("job_id"))
         raise
+    finally:
+        if (recovery_day is None and receipt['status'] not in ACTIVE
+                and getattr(entrypoint, 'day_publication_inputs', None)):
+            from packages.application.day_indicator_delivery import after_publication
+            after_publication(entrypoint, terminal=True)

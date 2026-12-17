@@ -31,6 +31,10 @@ from packages.application.sheet_vitrina_v1_incident_stocks import (
     incident_stock_metric_key,
 )
 from packages.application.sheet_vitrina_v1_proxy_v4 import (
+    PROXY_V4_MARGIN_PCT_METRIC_KEY,
+    PROXY_V4_PROFIT_RUB_METRIC_KEY,
+    PROXY_V4_TOTAL_MARGIN_PCT_METRIC_KEY,
+    PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY,
     PROXY_V4_MARGIN_PER_UNIT_LABEL_RU,
     PROXY_V4_MARGIN_PER_UNIT_RUB_METRIC_KEY,
     PROXY_V4_TOTAL_MARGIN_PER_UNIT_RUB_METRIC_KEY,
@@ -287,27 +291,38 @@ def main() -> None:
                 "one blank row per enabled SKU without inventing missing V4 evidence"
             )
         total_cost_row = rows_by_id[f"TOTAL|{TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY}"]
-        total_proxy3_row = rows_by_id[f"TOTAL|{OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY}"]
-        total_margin3_row = rows_by_id[f"TOTAL|{OUR_WB_PROXY_MARGIN_3_PCT_TOTAL_METRIC_KEY}"]
-        sku_proxy3_row = rows_by_id[f"SKU:{enabled[0].nm_id}|{OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY}"]
-        sku_margin3_row = rows_by_id[f"SKU:{enabled[0].nm_id}|{OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY}"]
         sku_cost_row = rows_by_id[f"SKU:{enabled[0].nm_id}|{OUR_WB_UNIT_COST_RUB_METRIC_KEY}"]
         if total_cost_row.metric_label != "Себестоимость наша, ₽/шт" or total_cost_row.format != "rub":
             raise AssertionError(f"TOTAL our WB cost metadata mismatch, got {total_cost_row}")
-        if sku_proxy3_row.metric_label != "proxy прибыль 3" or sku_proxy3_row.format != "rub":
-            raise AssertionError(f"SKU proxy3 metadata mismatch, got {sku_proxy3_row}")
-        if (
-            total_margin3_row.metric_label != "Прокси маржинальность 3 всего, %"
-            or total_margin3_row.format != "percent"
+        archived_proxy_keys = {
+            OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
+            OUR_WB_PROXY_MARGIN_3_PCT_TOTAL_METRIC_KEY,
+            OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
+            OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
+        }
+        if any(row.metric_key in archived_proxy_keys for row in payload.rows):
+            raise AssertionError("retired proxy 3 leaked from an older snapshot into the web contract")
+        ordered_ids = [row.row_id for row in payload.rows]
+        for scope, profit_key, margin_key in (
+            ("TOTAL", PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY, PROXY_V4_TOTAL_MARGIN_PCT_METRIC_KEY),
+            (f"SKU:{enabled[0].nm_id}", PROXY_V4_PROFIT_RUB_METRIC_KEY, PROXY_V4_MARGIN_PCT_METRIC_KEY),
         ):
-            raise AssertionError(f"TOTAL proxy margin 3 metadata mismatch, got {total_margin3_row}")
-        if sku_margin3_row.metric_label != "Прокси маржинальность 3, %" or sku_margin3_row.format != "percent":
-            raise AssertionError(f"SKU proxy margin 3 metadata mismatch, got {sku_margin3_row}")
-        row_ids = [row.row_id for row in payload.rows]
-        if row_ids.index(total_margin3_row.row_id) != row_ids.index(total_proxy3_row.row_id) + 1:
-            raise AssertionError("TOTAL proxy margin 3 row must immediately follow TOTAL proxy profit 3")
-        if row_ids.index(sku_margin3_row.row_id) != row_ids.index(sku_proxy3_row.row_id) + 1:
-            raise AssertionError("SKU proxy margin 3 row must immediately follow SKU proxy profit 3")
+            profit_row = rows_by_id[f"{scope}|{profit_key}"]
+            margin_row = rows_by_id[f"{scope}|{margin_key}"]
+            if (
+                profit_row.metric_label != "Proxy прибыль 4"
+                or profit_row.format != "rub"
+                or margin_row.metric_label != "Прокси маржинальность 4"
+                or margin_row.format != "percent"
+                # This old snapshot carries arbitrary values but has no dated V4 inputs.
+                or any(
+                    row.values_by_date != {"2026-04-19": "", "2026-04-20": ""}
+                    or any(row.presentation_by_date[day]["state"] != "unavailable" for day in row.values_by_date)
+                    for row in (profit_row, margin_row)
+                )
+                or ordered_ids.index(margin_row.row_id) != ordered_ids.index(profit_row.row_id) + 1
+            ):
+                raise AssertionError(f"invalid active proxy 4 pair for {scope}: {profit_row}, {margin_row}")
         if sku_cost_row.metric_label != "Себестоимость наша, ₽/шт" or sku_cost_row.format != "rub":
             raise AssertionError(f"SKU our WB cost metadata mismatch, got {sku_cost_row}")
         for archived_row_id in (
@@ -725,6 +740,10 @@ def _build_plan(
                         0.12,
                         "",
                     ],
+                    ["Итого: Proxy прибыль 4", f"TOTAL|{PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY}", 345.67, ""],
+                    ["Итого: Прокси маржинальность 4", f"TOTAL|{PROXY_V4_TOTAL_MARGIN_PCT_METRIC_KEY}", 0.17, ""],
+                    ["SKU A: Proxy прибыль 4", f"SKU:{first_nm_id}|{PROXY_V4_PROFIT_RUB_METRIC_KEY}", 112.34, ""],
+                    ["SKU A: Прокси маржинальность 4", f"SKU:{first_nm_id}|{PROXY_V4_MARGIN_PCT_METRIC_KEY}", 0.11, ""],
                     [
                         "SKU A: Себестоимость наша, ₽/шт",
                         f"SKU:{first_nm_id}|{OUR_WB_UNIT_COST_RUB_METRIC_KEY}",

@@ -12,7 +12,7 @@ from packages.adapters.wb_finance_api import (
 )
 from packages.contracts.fin_report_daily_block import FinReportDailyRequest
 from packages.domain.finance_daily_report import (
-    FinanceReportBasis, project_finance_daily_report, validate_finance_daily_request,
+    FinanceReportBasis, explain_day_totals, project_finance_daily_report, validate_finance_daily_request,
 )
 from packages.contracts.source_attempt_diagnostics import (
     SourceAttemptError, new_attempt, unknown_diagnostics,
@@ -121,6 +121,9 @@ class HttpBackedFinReportDailySource:
         diagnostics.update(projected.diagnostics)
         if diagnostics["finance_report"]["projection_status"] != "complete":
             raise SourceAttemptError("finance_daily_report_unusable", diagnostics)
+        diagnostics["day_reconciliation"] = explain_day_totals(
+            fetched.rows, projection=projected, snapshot_date=request.snapshot_date,
+            nm_ids=request.nm_ids, source=diagnostics, basis=self._report_basis)
         diagnostics["attempt_status"] = "returned"
         return {
             "snapshot_date": request.snapshot_date,

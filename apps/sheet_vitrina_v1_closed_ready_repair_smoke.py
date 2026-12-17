@@ -16,6 +16,7 @@ from unittest.mock import patch
 from apps import sheet_vitrina_v1_closed_backlog_smoke as backlog_fixture
 from apps.sheet_vitrina_v1_closed_backlog_smoke import Source, CYCLE
 from packages.application import sheet_vitrina_v1_live_plan as live
+from packages.application import sheet_vitrina_v1_archived_metrics as archived
 from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
 from packages.application.sheet_vitrina_v1_closed_backlog import ClosedBacklog, ClosedBacklogConflict
 from packages.application.ready_publication import canonical, digest, readonly, ReadyPublicationConflict
@@ -24,6 +25,8 @@ from packages.application.registry_upload_db_backed_runtime import _serialize_sh
 DAY = '2026-10-10'
 NOW = datetime(2026, 10, 12, 8, tzinfo=timezone.utc)
 STAMP = NOW.isoformat().replace('+00:00', 'Z')
+LEGACY_VALUES = {'total_proxy_profit_3_rub': 3300, 'proxy_profit_3_rub': 100,
+                 'proxy_margin_3_pct_total': .2, 'proxy_margin_3_pct': .2, 'feedbackRating': 4.8}
 
 
 class DatedSales(Source):
@@ -86,7 +89,12 @@ class RetainedRepairFixture(unittest.TestCase):
             conn.execute('DELETE FROM temporal_source_closure_state')
         self.block.now_factory = lambda: datetime(2026, 10, 10, 8, tzinfo=timezone.utc)
         handle = self.sources.collect_sources(as_of_date='2026-10-09', execution_mode='auto_daily')
-        original = self.sources.derive_collected(handle)
+        # The donor predates retirement of Proxy 3 and feedbackRating. Restore
+        # its five blocks in registry order only while producing the fixture.
+        prior = archived.ARCHIVED_PUBLIC_METRIC_KEYS.difference(LEGACY_VALUES)
+        with patch.object(archived, 'ARCHIVED_PUBLIC_METRIC_KEYS', prior), patch.object(
+                live, 'ARCHIVED_PUBLIC_METRIC_KEYS', prior):
+            original = self.sources.derive_collected(handle)
         # A native current envelope is promoted by the historical publisher:
         # as_of_date changes, while the accepted current column stays byte-exact.
         sheets = []
@@ -96,6 +104,7 @@ class RetainedRepairFixture(unittest.TestCase):
                 rows = deepcopy(sheet.rows); index = sheet.header.index(DAY)
                 for row in rows:
                     metric = row[1].split('|')[-1]
+                    if metric in LEGACY_VALUES: row[index] = LEGACY_VALUES[metric]
                     if metric == 'orderCount' and row[index] not in ('', None): row[index] = 1
                     if metric == 'orderSum' and row[index] not in ('', None): row[index] = 500
                     if metric.startswith('fin_') or metric.startswith('total_fin_'): row[index] = ''
@@ -173,6 +182,19 @@ class RetainedRepairTests(RetainedRepairFixture):
             "preserved_row_ids": ["TOTAL|ads_drr_total"], "preserved_row_count": 1})
         self.assertNotIn("previous_header_slots_v1", self.original.metadata)
         self.assertEqual(plan.metadata["previous_header_slots_v1"], [*range(40, 47), *range(95, 102)])
+        from packages.application.web_vitrina_history_live_adapter import _previous_header_for_proof
+        def labels(source):
+            return [r[:2] for s in source.sheets if s.sheet_name == 'DATA_VITRINA' for r in s.rows]
+        metrics = {m.metric_key: (m.scope, m.label_ru, m.display_order)
+                   for m in self.runtime.load_current_state().metrics_v2 if m.enabled and m.show_in_data}
+        self.assertEqual(_previous_header_for_proof(labels(plan), metrics, plan.metadata['previous_header_slots_v1'],
+                         plan.metadata['previous_header_hashes_v1']), labels(self.original))
+        original = next(s for s in self.original.sheets if s.sheet_name == 'DATA_VITRINA')
+        index = original.header.index(DAY)
+        previous = {r[1]: r[index] for r in original.rows if r[1].split('|')[-1] in LEGACY_VALUES}
+        self.assertEqual(len(previous), 2 + 3 * len(self.nm_ids))
+        self.assertTrue(all(value not in ('', None) for value in previous.values()))
+        self.assertEqual(canonical({identity: rows[identity] for identity in previous}), canonical(previous))
         self.assertFalse(any(k.rsplit('|', 1)[-1] in RETIRED_REGIONAL_METRIC_KEYS for k in rows))
         self.assertNotIn("TOTAL|avg_localizationPercent", rows)
         self.assertNotIn("TOTAL|avg_localizationPercent", plan.metadata["server_cell_presentation"])

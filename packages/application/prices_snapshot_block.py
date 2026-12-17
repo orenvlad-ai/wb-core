@@ -9,6 +9,7 @@ from packages.contracts.prices_snapshot_block import (
     PricesSnapshotItem,
     PricesSnapshotRequest,
     PricesSnapshotSuccess,
+    ObservedPricesSnapshotSuccess,
 )
 
 
@@ -37,7 +38,8 @@ def transform_legacy_payload(payload: Mapping[str, Any]) -> PricesSnapshotEnvelo
 
     items = [_build_item(good) for good in goods]
     return PricesSnapshotEnvelope(
-        result=PricesSnapshotSuccess(
+        result=(ObservedPricesSnapshotSuccess if payload.get("observation") else PricesSnapshotSuccess)(
+            **({"diagnostics": payload["observation"]} if payload.get("observation") else {}),
             kind="success",
             snapshot_date=snapshot_date,
             count=len(items),

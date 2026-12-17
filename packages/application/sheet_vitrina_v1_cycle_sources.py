@@ -16,6 +16,61 @@ from packages.application.sheet_vitrina_v1_live_plan import (
 )
 
 
+class DayProtectedLivePlan(SheetVitrinaV1LivePlanBlock):
+    """For sealed inputs, consume only their existing exact dated slot."""
+
+    def collect_due_current(self, day, states):
+        """A current-only legacy retry must not refresh its managed neighbour."""
+        from packages.application import sheet_vitrina_v1_live_plan as live
+        from packages.application.cycle_catalog_scopes import load_cycle_scopes
+        from packages.application.vitrina_economics import EFFECTIVE_DATE
+        now = self.now_factory()
+        keys = {s.source_key for s in states if s.target_date == day and
+                s.slot_kind == live.TEMPORAL_SLOT_TODAY_CURRENT and
+                s.source_key in live.CURRENT_SNAPSHOT_ONLY_SOURCE_KEYS and
+                s.state in live.CLOSURE_PENDING_STATES and live._closure_attempt_is_due(s, now)}
+        if not keys or day != live.current_business_date_iso(now):
+            return []
+        config = self.runtime.load_current_state().config_v2
+        enabled = (live.reporting_config(self.runtime.db_path, config)[0] if day >= EFFECTIVE_DATE
+                   else sorted((row for row in config if row.enabled), key=lambda row: row.display_order))
+        scopes = load_cycle_scopes(self.runtime.db_path, legacy_config=enabled, registry_config=config, dates=[day])
+        slot = live.TEMPORAL_SLOT_TODAY_CURRENT
+        self._load_live_sources(scopes.config('full') if scopes.mode == 'unified' else enabled,
+            [live.SheetVitrinaV1TemporalSlot(slot, slot, day)], None, closure_config=enabled,
+            execution_mode=live.EXECUTION_MODE_PERSISTED_RETRY, source_keys=keys)
+        return sorted(keys)
+
+    def list_due_closed_day_retries(self):
+        from packages.application.day_publication import unmanaged
+        from packages.application.sheet_vitrina_v1_live_plan import CLOSURE_STATE_EXHAUSTED
+        due = super().list_due_closed_day_retries()
+        legacy = unmanaged(self.runtime, {item.target_date for item in due})
+        return [item for item in due if item.target_date in legacy and item.state != CLOSURE_STATE_EXHAUSTED]
+
+    def _capture_temporal_source_with_acceptance(self, **kwargs):
+        from packages.application import sheet_vitrina_v1_live_plan as live
+        if kwargs['temporal_slot'] == live.TEMPORAL_SLOT_YESTERDAY_CLOSED:
+            from packages.application.day_publication_protection import preserve_source
+            from packages.application.ready_publication import readonly
+            day, key = kwargs['column_date'], kwargs['source_key']
+            with readonly(self.runtime.db_path) as conn:
+                frozen = preserve_source(conn, day, key)
+            if frozen:
+                cached = self._load_slot_snapshot_status(source_key=key, temporal_slot=kwargs['temporal_slot'],
+                    temporal_policy=kwargs['temporal_policy'], column_date=day, requested_nm_ids=kwargs['requested_nm_ids'],
+                    snapshot_role=kwargs['accepted_role'], require_closed_day_fresh=True)
+                if cached is None:
+                    missing = live._build_closure_retry_status(closure_state=None, **{
+                        name: kwargs[name] for name in ('source_key', 'temporal_slot', 'temporal_policy',
+                                                        'column_date', 'requested_nm_ids')})
+                    return live._append_status_note(missing, 'day_closed_snapshot_unavailable'), None
+                status, payload, observed = cached
+                return live._append_status_note(status,
+                    f'resolution_rule=accepted_closed_snapshot_preserved; accepted_at={observed}'), payload
+        return super()._capture_temporal_source_with_acceptance(**kwargs)
+
+
 class CollectedLivePlanSources:
     """Opaque invocation lifetime, never a persistence or raw-outcome API."""
     __slots__ = ('__weakref__',)
@@ -99,9 +154,11 @@ class SheetVitrinaCycleSources:
                             as_of_date=collected.scope[1], authority=inputs["authority"])
                     if self.expected_business_date is not None:
                         require_cycle_business_date(self.expected_business_date, self.block.now_factory())
+                    collected.coverage_inputs = None
                     plan = self.block._build_plan(*args, **kwargs, _collection=collected,
                         **({'_cycle_business_date': self.expected_business_date}
                            if self.expected_business_date is not None else {}))
+                    plan = collected.finalize_coverage(plan)
                     with readonly(self.block.runtime.db_path) as conn:
                         check_build_inputs(conn, inputs)
                         check_expected(conn, expected)

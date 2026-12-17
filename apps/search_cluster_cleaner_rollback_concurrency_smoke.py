@@ -106,20 +106,30 @@ class RollbackConcurrencyTests(unittest.TestCase):
 
     def test_sql_budget_interrupt_preserves_pending_rollback_receipt(self):
         from packages.application import search_cluster_cleaner_audit_stage as stage
-        def interrupt(conn, **event):
-            conn.set_progress_handler(lambda: 1, 1)
-            conn.execute("SELECT 1")
+        from packages.application import search_cluster_cleaner_audit_transport as transport
 
         with fixture() as f:
             self.accepted_restored_receiver(f)
-            with patch.object(stage, "publish", interrupt), self.assertRaises(CleanerError) as waiting:
-                rollback(f.store, f.guard, evidence="interrupt receiver publication")
-            self.assertEqual(waiting.exception.code, "audit_backlog")
-            self.assertTrue(waiting.exception.transition_id)
-            self.assertTrue(waiting.exception.external_hold)
-            self.assertFalse(waiting.exception.owner_transferred)
-            self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
-            self.assert_recovered_rollback(f)
+            publish = stage.publish
+
+            def timed_publish(conn, **event):
+                f.clock.advance(sql_seconds)
+                return publish(conn, **event)
+
+            # Keep the real SQLite progress handler. The 250 ms transaction
+            # reserves 50 ms for commit or rollback.
+            with patch.object(transport, "time", f.clock), patch.object(stage, "publish", timed_publish):
+                sql_seconds = .201
+                with self.assertRaises(CleanerError) as waiting:
+                    rollback(f.store, f.guard, evidence="interrupt receiver publication")
+                self.assertEqual(waiting.exception.code, "audit_backlog")
+                self.assertEqual(waiting.exception.__cause__.__cause__.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                self.assertTrue(waiting.exception.transition_id)
+                self.assertTrue(waiting.exception.external_hold)
+                self.assertFalse(waiting.exception.owner_transferred)
+                self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
+                sql_seconds = .200
+                self.assert_recovered_rollback(f)
             self.assertEqual(json.loads(f.store.manifest_path.read_text())["transition_id"],
                              waiting.exception.transition_id)
 

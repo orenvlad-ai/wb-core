@@ -58,10 +58,13 @@ def main() -> None:
         for expected_label in (
             "Себестоимость наша, ₽/шт",
             "Продажи без себестоимости, ₽",
-            "proxy прибыль 3",
+            "Proxy прибыль 4",
+            "Прокси маржинальность 4",
         ):
             if expected_label not in labels:
                 raise AssertionError(f"new our WB cost metric label missing from DATA_VITRINA: {expected_label}")
+        if "proxy прибыль 3" in labels.casefold() or "прокси маржинальность 3" in labels.casefold():
+            raise AssertionError("retired proxy 3 metrics leaked into the new ready snapshot")
         refresh_result = save_ready_fixture(runtime,
             current_state=current_state,
             refreshed_at=REFRESHED_AT,

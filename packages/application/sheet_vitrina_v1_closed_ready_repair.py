@@ -32,10 +32,12 @@ def retained_candidates(backlog, *, yesterday):
     # Bound identities before any JSON work. Close each SQLite reader before
     # parsing so an archive cannot hold a long shared lock in DELETE mode.
     with readonly(runtime.db_path) as conn:
+        from packages.application.day_publication import legacy_date_filter
         rows = conn.execute("""SELECT as_of_date,length(CAST(plan_json AS BLOB)) AS size
             FROM sheet_vitrina_v1_ready_snapshots
             WHERE bundle_version=? AND as_of_date<?
-            ORDER BY as_of_date DESC LIMIT 32""", (bundle, yesterday)).fetchall()
+            """ + legacy_date_filter(conn, 'as_of_date') +
+            " ORDER BY as_of_date DESC LIMIT 32", (bundle, yesterday)).fetchall()
     result = {}
     current = runtime.load_current_state()
     from packages.application.vitrina_economics import EFFECTIVE_DATE

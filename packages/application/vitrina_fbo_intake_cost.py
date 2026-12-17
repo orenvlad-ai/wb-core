@@ -1,4 +1,4 @@
-"""Display-only valuation of initial WB stock from verified FBO dispatches."""
+"""Management-only valuation of initial WB stock from verified FBO dispatches."""
 
 from contextlib import nullcontext
 from dataclasses import replace
@@ -334,7 +334,7 @@ def _witness(conn, version, nm, wb, day, issues, *, gaps=None):
     return costs.pop(), revisions
 
 
-def estimate_cells(conn, shared, wb, day, *, issues=None, gaps=None):
+def estimate_cells(conn, shared, wb, day, *, issues=None, gaps=None, valuations=None):
     issues = {} if issues is None else issues
     gaps = {} if gaps is None else gaps
     if (shared.get("business_date") != day or wb.get("business_date") != day or shared.get("reason")
@@ -379,6 +379,11 @@ def estimate_cells(conn, shared, wb, day, *, issues=None, gaps=None):
             total_qty += qty
             total_capital += capital
             result[f"SKU:{nm}|{COST}"] = (capital / qty, revisions)
+            if valuations is not None:
+                valuations[nm] = {"basis": PROOF, "supply_revisions": revisions, "warehouse_version": wb["version_id"],
+                                  "wb_quantity": str(stock["quantity"]), "wb_unit_cost": str(cost),
+                                  "quantity": str(qty), "capital_rub": str(capital),
+                                  "management_value": str(capital / qty), "unconfirmed_intake": gaps.get(nm)}
             if any(sid in supplies and supplies[sid] != rev for sid, rev in revisions.items()):
                 issues[nm] = "не совпадают версии одной поставки"
                 complete = False

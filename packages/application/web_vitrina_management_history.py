@@ -348,9 +348,16 @@ def dated_parameters(conn: Any, day: str) -> tuple[Any, Any] | None:
     for table, block, parse in (("sheet_vitrina_v1_calculation_parameter_versions", PROXY_BLOCK_KEY, parse3),
         ("sheet_vitrina_v1_proxy_v4_parameter_versions", PROXY_V4_BLOCK_KEY, parse4)):
         if not conn.execute('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone():
+            if block == PROXY_BLOCK_KEY:
+                results.append(None)
+                continue
             return None
         record = conn.execute('SELECT * FROM ' + table + ' WHERE block_key=? AND effective_date<=? ORDER BY effective_date DESC,revision DESC,created_at DESC LIMIT 1', (block, day)).fetchone()
-        if record is None: return None
+        if record is None:
+            if block == PROXY_BLOCK_KEY:
+                results.append(None)
+                continue
+            return None
         from packages.application.management_tax import for_proxy
         results.append(for_proxy(conn, day, parse(record)))
     return tuple(results)
@@ -466,8 +473,6 @@ def ensure_current_proxy_rows(
         return rows
     from packages.application.vitrina_economics import METRICS, EFFECTIVE_DATE
     specs = {
-        'proxy_profit_3_rub': ('Proxy прибыль 3', 'rub'),
-        'proxy_margin_3_pct': ('Прокси маржинальность 3', 'percent'),
         'proxy_profit_4_rub': ('Proxy прибыль 4', 'rub'),
         'proxy_margin_4_pct': ('Прокси маржинальность 4', 'percent'),
         'proxy_margin_per_unit_rub': ('Средняя маржа на единицу', 'rub_per_unit'),
@@ -535,7 +540,8 @@ def recalculate_dated_proxy(plan: dict[str, Any], *, day: str,
         return {'plan': working, 'changes': [], 'remaining': []}
     index = sheet['header'].index(day)
     rows = {r[1]: r for r in sheet['rows']}
-    scopes = sorted(k.split('|')[0] for k in rows if k.startswith('SKU:') and k.endswith('|proxy_profit_3_rub'))
+    scopes = sorted({k.split('|')[0] for k in rows if k.startswith('SKU:')
+                     and k.endswith(('|proxy_profit_3_rub', '|proxy_profit_4_rub'))})
     # Catalog rows introduced today have no dated evidence in the legacy period.
     # Merely adding their empty economic rows must not invalidate that period.
     # A real dated order/cost/advertising gap remains in the legacy calculation.

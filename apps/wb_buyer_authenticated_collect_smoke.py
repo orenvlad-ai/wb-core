@@ -36,7 +36,7 @@ class Seller:
                  "techSizeName": "private"}]}]}}
 
 
-def _check_catalog_sweep(root: Path) -> None:
+def _check_catalog_sweep(root: Path, *, mapped=False) -> None:
     runtime = RegistryUploadDbBackedRuntime(runtime_dir=root / "catalog")
     roster = list(range(1, 98))
     bundle = vitrina._bundle()
@@ -52,7 +52,15 @@ def _check_catalog_sweep(root: Path) -> None:
         raise AssertionError("incomplete nomenclature silently limited collection to 33")
     # ID 1 exists only in the enabled registry. Include 37 No Frame and 21
     # retained hidden entries, exactly as the reporting catalog does.
-    _seed_nomenclature(runtime, roster[1:])
+    if mapped:
+        runtime.save_nomenclature_items_atomic([
+            dict(item_id=f"nom_{nm}", nm_id=nm, nomenclature_name=f"Glass {nm}", product_type="clear",
+                 is_hidden=False, is_active=True, barcode=f"460{nm}", barcodes=[f"460{nm}"],
+                 created_at="2026-11-30T04:00:00Z", updated_at="2026-11-30T04:00:00Z",
+                 _catalog_patch=dict(assortment_change=dict(effective_date="2026-11-30", in_assortment=True)))
+            for nm in roster])
+    else:
+        _seed_nomenclature(runtime, roster[1:])
     with sqlite3.connect(runtime.db_path) as conn:
         conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET product_type='no_frame_clean' WHERE nm_id BETWEEN 40 AND 76")
         conn.execute("UPDATE sheet_vitrina_v1_nomenclature_items SET is_hidden=1 WHERE nm_id>=77")
@@ -114,7 +122,20 @@ def _check_catalog_sweep(root: Path) -> None:
         for metric, value in (("buyer_wallet_price_rub", 140), ("buyer_nonwallet_price_rub", 150),
                               ("effective_nonwallet_discount", 0.25), ("authenticated_spp", "")):
             assert vitrina._today_value(data[f"SKU:{nm}|{metric}"]) == value
-    assert vitrina._today_value(data["TOTAL|avg_effective_nonwallet_discount"]) == 0.25
+    scope = ready.metadata["sku_catalog_scopes"]["day_scopes"]["2026-12-01"]
+    if mapped:
+        assert scope["working_nm_ids"] == roster
+        assert vitrina._today_value(data["TOTAL|avg_effective_nonwallet_discount"]) == 0.25
+    else:
+        # This fixture also returns orders for two other IDs during collection.
+        # Keep the original 97-price request, expose all new facts, and withhold
+        # the assortment average until membership can be established.
+        prior = ready.metadata["refresh_diagnostics"]["sku_catalog_scope_at_request"]["2026-12-01"]
+        assert prior["candidate_nm_ids"] == roster
+        assert scope["candidate_nm_ids"] == sorted(roster + vitrina.REQUESTED_NM_IDS)
+        assert scope["unmapped_nm_ids"] == [1, *vitrina.REQUESTED_NM_IDS]
+        assert scope["ordered_nm_ids"] == vitrina.REQUESTED_NM_IDS
+        assert vitrina._today_value(data["TOTAL|avg_effective_nonwallet_discount"]) == ""
     status = next(sheet for sheet in ready.sheets if sheet.sheet_name == "STATUS")
     assert next(row for row in status.rows if row[0] == "wb_buyer_authenticated[today_current]")[7:9] == [97, 97]
 
@@ -274,6 +295,8 @@ def main() -> None:
         assert _recent_configured_slot(root, datetime(2026, 9, 28, 19, 0, tzinfo=timezone.utc)) is None
 
         _check_catalog_sweep(root)
+        with patch.object(vitrina, "REQUESTED_NM_IDS", [1, 2]):
+            _check_catalog_sweep(root / "mapped", mapped=True)
         _check_midnight_and_failed_head(root)
 
         rotation_db = root / "rotation.sqlite"

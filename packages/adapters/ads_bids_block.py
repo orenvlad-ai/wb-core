@@ -1,6 +1,7 @@
 """Адаптерная граница блока ads bids."""
 
 import json
+from datetime import datetime, timezone
 import time
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -8,7 +9,7 @@ from urllib import error, request as urllib_request
 
 from packages.adapters.official_api_runtime import DEFAULT_WB_API_TOKEN_ENV, load_runtime_config
 from packages.adapters.wb_campaign_details import (
-    campaign_details_version, count_statuses, read_campaign_batch, read_campaign_list,
+    CampaignDetailsError, campaign_details_version, count_statuses, read_campaign_batch, read_campaign_list,
 )
 from packages.contracts.ads_bids_block import AdsBidsRequest
 
@@ -91,20 +92,36 @@ class HttpBackedAdsBidsSource:
                 observation.check_page(page, ids[offset:offset + size])
                 if isinstance(page.get("adverts"), list):
                     adverts.extend(page["adverts"])
-        rows = self._raw_rows(adverts, snapshot_date=request.snapshot_date, nm_ids=request.nm_ids)
+        observed = datetime.now(timezone.utc).isoformat()
+        rows = self._raw_rows(adverts, snapshot_date=request.snapshot_date, nm_ids=request.nm_ids,
+                              fetched_at=observed)
+        try:
+            # Validate the entire campaign first, then project the requested SKU.
+            # Other products still participate in the independent full scan below.
+            members = sorted(observation.search_members(count_payload, adverts).intersection(request.nm_ids))
+        except (KeyError, AttributeError, ValueError, TypeError, CampaignDetailsError):
+            members = None
+        search = {(r["advertId"], r["nmId"]) for r in rows
+                  if r["placement"] == "search" and r["bid_kopecks"] > 0}
+        expected = {(ad["id"], nm["nm_id"]) for ad in adverts
+                    if ad["settings"]["placements"].get("search") or ad["settings"]["placements"].get("combined")
+                    for nm in ad["nm_settings"] if nm["nm_id"] in request.nm_ids} if members is not None else None
         observation.campaigns(runtime.token, request.snapshot_date, self.campaign_version,
                               count_payload, adverts, started)
         return {
             "snapshot_date": request.snapshot_date,
             "requested_nm_ids": request.nm_ids,
+            "observation": {"source_observed_at": observed, "requested_nm_ids": request.nm_ids,
+                            "campaign_roster_complete": members is not None and expected == search,
+                            "active_search_nm_ids": members, "search_pairs": sorted(map(list, search))},
             "data": {
                 "rows": rows,
             },
         }
 
-    def _raw_rows(self, adverts: Sequence[Mapping[str, Any]], *, snapshot_date: str, nm_ids: list[int]) -> list[Mapping[str, Any]]:
+    def _raw_rows(self, adverts: Sequence[Mapping[str, Any]], *, snapshot_date: str, nm_ids: list[int], fetched_at=None) -> list[Mapping[str, Any]]:
         wanted = set(nm_ids)
-        fetched_at = f"{snapshot_date} 21:30:00"
+        fetched_at = fetched_at or datetime.now(timezone.utc).isoformat()
         rows: list[Mapping[str, Any]] = []
         for advert in adverts:
             advert_id = advert.get("id") or advert.get("advertId")

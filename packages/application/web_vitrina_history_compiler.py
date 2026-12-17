@@ -172,9 +172,11 @@ class NativeDatedCompiler:
                 self.catalog["group_identity_contract"] = "current_nomenclature_group_key_v1"
 
     @staticmethod
-    def _table(block, start: str, end: str, *, members: set[str] | None = None) -> dict:
+    def _table(block, start: str, end: str, *, members: set[str] | None = None,
+               verification=False) -> dict:
         contract = block.build(page_route="/sheet-vitrina-v1/vitrina",
-            read_route="/v1/sheet-vitrina-v1/web-vitrina", date_from=start, date_to=end)
+            read_route="/v1/sheet-vitrina-v1/web-vitrina", date_from=start, date_to=end,
+            **({"_verification_rows": True} if verification else {}))
         if members is not None:
             from dataclasses import replace
             contract = replace(contract, rows=[row for row in contract.rows if row.row_id in members])
@@ -188,6 +190,9 @@ class NativeDatedCompiler:
                 groups=[replace(g, label=labels.get(g.group_id, g.label)) for g in model.groups])
         table = compact_adapter_payload(build_web_vitrina_gravity_table_adapter(model))
         table["fulfillment"] = contract.meta.warehouse_business_projection.get("fulfillment", {})
+        for field in ("dated_group_ids", "hidden_row_ids"):
+            if field in contract.meta.warehouse_business_projection:
+                table[field] = contract.meta.warehouse_business_projection[field]
         # Source-owned, dated evidence stays outside the fixed 16-field cell
         # encoding. Legacy objects with no evidence retain their exact hash.
         provenance = {row.row_id: {day: details["source_provenance"]
@@ -196,6 +201,12 @@ class NativeDatedCompiler:
         provenance = {row_id: dated for row_id, dated in provenance.items() if dated}
         if provenance:
             table["source_metric_provenance"] = provenance
+        # A day with pinned rules already has exact-date counters from the
+        # shared row builder. The legacy all-members overlay must not replace them.
+        ruled = {day for row in contract.rows
+                 for day, details in row.presentation_by_date.items() if details.get("metric_day_rule")}
+        if ruled:
+            table["metric_rule_dates"] = sorted(ruled)
         return table
 
     def compile(self, day: str) -> dict:
@@ -218,13 +229,26 @@ class NativeDatedCompiler:
             membership = []
         dated_cells = {row_id: by_date[day] for row_id, by_date in cells.items()}
         source_quality = None
-        if self.source_scope_reader is not None:
+        if self.source_scope_reader is not None and day not in table.get("metric_rule_dates", ()):
             from packages.application.web_vitrina_dated_source_quality import verified_source_quality
             dated_cells, source_quality = verified_source_quality(
                 self.runtime, day, dated_cells, self.source_scope_reader(day))
         provenance = {row_id: dated[day] for row_id, dated in table.get("source_metric_provenance", {}).items()
                       if row_id in dated_cells and day in dated}
+        # Keep completeness independent of display settings. Suppressed
+        # rows are only part of the signed day object, never the page catalog.
+        hidden = {}
+        from packages.application.sku_catalog import catalog_read_mode
+        if (self.group_blocks and self.availability[day] and catalog_read_mode() == "unified"
+                and day == default_business_as_of_date(self.now)):
+            from packages.application.day_publication_readback import read_visible
+            visible = set(membership)
+            hidden = read_visible(self.runtime, day, self.now, hidden_only=True)
+            if hidden.keys() & visible:
+                raise ValueError("conflicting hidden membership")
         return {"contract": CONTRACT, "date": day,
+            **({"verification_rows": hidden} if hidden else {}),
+            **({"dated_group_ids": table["dated_group_ids"]} if table.get("dated_group_ids") else {}),
             "context_epoch": self.context_epoch,
             "accepted_ready_available": self.availability[day],
             **({"fulfillment": table["fulfillment"][day]} if day in table.get("fulfillment", {}) else {}),

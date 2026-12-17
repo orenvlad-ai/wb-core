@@ -275,7 +275,10 @@ def boundary_checks():
         plan = build_plan_from_paths(pull_request=20, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: (root / p).is_file())
         assert plan['commands'] == [['python3', 'apps/web_vitrina_dated_source_quality_smoke.py'],
-                                    ['python3', 'apps/web_vitrina_history_activation_smoke.py']], plan
+                                    ['python3', 'apps/web_vitrina_history_activation_smoke.py'],
+                                    ['python3', 'apps/metric_day_completeness_smoke.py'],
+                                    ['python3', 'apps/metric_day_inputs_smoke.py'],
+                                    ['python3', 'apps/metric_day_transfer_smoke.py']], plan
         assert plan['pip'] == ['openpyxl==3.1.5'], plan
     # Every newly pinned policy formula input must select the existing guard.
     pinned_policy = ("packages/application/historical_dated_inputs.py",
@@ -886,7 +889,9 @@ def buyout_percent_dependency_checks():
         verify_plan(plan)
         expected_groups = ["buyout_percent"]
         if path == source:
-            expected_groups.append("web_vitrina_history_activation")
+            expected_groups.extend(["day_closure_integration", "day_metric_sources", "web_vitrina_history_activation"])
+            for script in ("day_bundle_cycle", "day_sources", "day_source_reader", "day_publication_inputs"):
+                assert plan["commands"].count(["python3", f"apps/{script}_smoke.py"]) == 1, plan
         assert plan["groups"] == expected_groups, plan
         assert plan["pip"] == ["openpyxl==3.1.5"], plan
         assert plan["commands"].count(["python3", smoke]) == 1, plan

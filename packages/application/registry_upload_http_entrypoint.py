@@ -479,7 +479,7 @@ WEB_VITRINA_ACTIVITY_TONE_RANK = {
     "neutral": 3,
 }
 WEB_VITRINA_ACTIVITY_ITEM_COPY = {
-    "card_rating": {"label_ru": "Рейтинг карточки", "description_ru": "Рейтинг SKU из отчёта WB, из 5; TOTAL и группы — среднее по всем накопленным оценкам на D−1 с учётом числа оценок каждой звёздности."},
+    "card_rating": {"label_ru": "Рейтинг карточки", "description_ru": "Рейтинг продавца WB по магазину и распределение оценок по звёздам в группах."},
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: {
         "label_ru": "WebCore",
         "description_ru": "Наш оплаченный товарный капитал по пяти физическим стадиям.",
@@ -502,7 +502,7 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
     },
     "sf_period": {
         "label_ru": "Периодная аналитика WB",
-        "description_ru": "Локализация, рейтинг и другие периодные показатели WB.",
+        "description_ru": "Рейтинг карточки из воронки WB.",
     },
     "spp": {
         "label_ru": "СПП",
@@ -542,16 +542,14 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
     },
 }
 WEB_VITRINA_SOURCE_METRIC_KEYS = {
-    "card_rating": ("card_rating", "avg_card_rating"),
+    "card_rating": ("avg_card_rating",),
     "seller_funnel_snapshot": (
         "total_view_count",
-        "total_open_card_count",
         "view_count",
         "ctr",
-        "open_card_count",
     ),
     "sales_funnel_history": (
-        "total_orderCount",
+        "total_open_card_count", "open_card_count", "total_orderCount",
         "total_orderSum",
         "total_openCount",
         "avg_addToCartConversion",
@@ -585,7 +583,7 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         "price_seller",
     ),
     "sf_period": (
-        "feedbackRating",
+        "card_rating",
     ),
     "spp": (
         "avg_spp",
@@ -606,12 +604,10 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         "stock_total",
         TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
         TOTAL_OUR_WB_COST_CONFIRMED_SHARE_PCT_METRIC_KEY,
-        OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
-        OUR_WB_PROXY_MARGIN_3_PCT_TOTAL_METRIC_KEY,
+        "total_proxy_profit_4_rub", "proxy_margin_4_pct_total", "proxy_margin_per_unit_rub_total",
         OUR_WB_UNIT_COST_RUB_METRIC_KEY,
         OUR_WB_COST_CONFIRMED_SHARE_PCT_METRIC_KEY,
-        OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
-        OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
+        "proxy_profit_4_rub", "proxy_margin_4_pct", "proxy_margin_per_unit_rub",
     ),
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: OWN_PRODUCT_CAPITAL_METRIC_KEYS,
     "ads_compact": (
@@ -1071,12 +1067,18 @@ class RegistryUploadHttpEntrypoint:
         change_registry_read_surface: ChangeRegistryReadSurface | None = None,
         change_registry_observer_factory: Callable[[], ChangeRegistryObserver] | None = None,
         promo_artifact_gc_runner: PromoArtifactGcRunner | None = None,
+        day_publication_inputs: Callable | None = None,
+        day_publication_recovery=None,
     ) -> None:
         self.runtime = runtime or RegistryUploadDbBackedRuntime(runtime_dir=runtime_dir)
         self.cleaner_web = cleaner_web if cleaner_web is not None else CleanerWeb.from_env(self.runtime.runtime_dir)
         self.activated_at_factory = activated_at_factory or _default_activated_at_factory
         self.refreshed_at_factory = refreshed_at_factory or _default_activated_at_factory
         self.now_factory = now_factory or _default_now_factory
+        from packages.application.day_publication_inputs import DayPublicationInputs
+        self.day_publication_inputs = (DayPublicationInputs(self.runtime, self.now_factory)
+            if day_publication_inputs is None else day_publication_inputs)
+        self.day_publication_recovery = day_publication_recovery
         registry_seller_id = str(
             os.environ.get("SELLER_PORTAL_CANONICAL_SUPPLIER_ID") or ""
         ).strip()
@@ -1111,7 +1113,8 @@ class RegistryUploadHttpEntrypoint:
         self.promo_artifact_gc_runner = promo_artifact_gc_runner or run_promo_campaign_archive_light_gc
         self._sheet_cycle_lock = threading.RLock()
         self._health_recovery_lock = threading.RLock()
-        self.sheet_plan_block = SheetVitrinaV1LivePlanBlock(
+        from packages.application.sheet_vitrina_v1_cycle_sources import DayProtectedLivePlan
+        self.sheet_plan_block = DayProtectedLivePlan(
             runtime=self.runtime,
             promo_live_source_block=PromoLiveSourceBlock(runtime_dir=self.runtime.runtime_dir),
         )
@@ -4605,6 +4608,8 @@ class RegistryUploadHttpEntrypoint:
         scheduled_dates = sorted(set(requested_dates) | set(due_closed_dates))
         if due_current_states:
             scheduled_dates = sorted(set(scheduled_dates) | {default_visible_as_of_date})
+        from packages.application.day_publication import resume_day, unmanaged
+        scheduled_dates = unmanaged(self.runtime, scheduled_dates)
 
         emit(
             _format_log_event(
@@ -4621,6 +4626,14 @@ class RegistryUploadHttpEntrypoint:
 
         refresh_results: list[dict[str, Any]] = []
         with self._sheet_cycle_lock:
+            recovery = {}
+            if (not requested_dates or default_visible_as_of_date in requested_dates) and getattr(
+                    self, 'day_publication_recovery', None):
+                recovery = resume_day(self, default_visible_as_of_date)
+            scheduled_dates = unmanaged(self.runtime, scheduled_dates)
+            if due_current_states and default_visible_as_of_date not in scheduled_dates:
+                recovery['today_current'] = self.sheet_plan_block.collect_due_current(
+                    current_business_date, due_current_states)
             for as_of_date in scheduled_dates:
                 emit(
                     _format_log_event(
@@ -4658,6 +4671,7 @@ class RegistryUploadHttpEntrypoint:
             payload = {
                 "status": "success",
                 "operation": "temporal_closure_retry_cycle",
+                "day_publication": recovery,
                 "requested_dates": requested_dates,
                 "due_closed_dates": due_closed_dates,
                 "due_current_capture_date": current_business_date if due_current_states else "",
@@ -13739,6 +13753,8 @@ def _metric_keys_for_source_keys(
     metrics: Iterable[Any], *, source_keys: Iterable[str], column_date: str = "",
 ) -> list[str]:
     source_key_set = {str(item).strip() for item in source_keys if str(item).strip()}
+    if "card_rating" in source_key_set:
+        source_key_set.add("sf_period")
     allowed_metric_keys: set[str] = set()
     for source_key in source_key_set:
         allowed_metric_keys.update(WEB_VITRINA_SOURCE_METRIC_KEYS.get(source_key, ()))
@@ -13958,10 +13974,28 @@ def _merge_source_group_ready_snapshot(
     previous_metadata = dict(getattr(previous_plan, "metadata", {}) or {})
     # The changed cell and its dated coverage travel together in a group refresh.
     previous_metadata.pop("weighted_seller_price_history_preserved_dates", None)
+    from packages.application.day_sources import FUNNEL, IMPRESSIONS, recheck_merged_funnel
+    changed_funnel_dates = set()
+    dated_sources = deepcopy(previous_metadata.get("day_sources_v1", {}))
+    for day, sources in (partial_plan.metadata.get("day_sources_v1") or {}).items():
+        if (selected_date and selected_date != day) or day not in previous_plan.date_columns:
+            continue
+        for key, proof in sources.items():
+            if key not in source_key_set:
+                continue
+            if key in (FUNNEL, IMPRESSIONS) and not any(
+                    _metric_key_from_row_id(row) in WEB_VITRINA_SOURCE_METRIC_KEYS[key] for row in merged_row_ids):
+                continue
+            if _source_date_allows_cell_merge(partial_cell_statuses, source_key=key, as_of_date=day):
+                dated_sources.setdefault(day, {})[key] = deepcopy(proof)
+                if key in (FUNNEL, IMPRESSIONS):
+                    changed_funnel_dates.add(day)
+    if dated_sources:
+        previous_metadata["day_sources_v1"] = dated_sources
     presentation_row_ids = {
         row_id for row_id in merged_row_ids
         if row_id == WEIGHTED_PRICE_ROW_ID
-        or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating"}
+        or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating", "open_card_count", "total_open_card_count"}
         or _metric_key_from_row_id(row_id) in AUTHENTICATED_BUYER_METRIC_KEYS
     }
     if presentation_row_ids:
@@ -13975,6 +14009,9 @@ def _merge_source_group_ready_snapshot(
                 else:
                     cells.pop(day, None)
         previous_metadata["server_cell_presentation"] = presentation
+    for day in changed_funnel_dates:
+        recheck_merged_funnel(previous_metadata, day, merged_data_rows,
+                              _sheet_header_indexes(previous_data.header, day), current=day == business_date)
     if "weighted_seller_price_formula" in partial_plan.metadata:
         previous_metadata["weighted_seller_price_formula"] = deepcopy(partial_plan.metadata["weighted_seller_price_formula"])
     merged_base = preserve_seller_price_history(

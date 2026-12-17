@@ -5911,13 +5911,65 @@
     }
 
     .table-heading-row, .table-heading-row.is-history { grid-template-columns: minmax(130px, 1fr) auto; }
-    .table-snapshot-summary { margin-inline-end: 4px; font-variant-numeric: tabular-nums; }
+    .day-summary { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+    .day-indicator, .table-snapshot-summary { margin-inline-end: 4px; }
+    .table-snapshot-summary { font-variant-numeric: tabular-nums; }
+    .day-indicator {
+      position: relative;
+      appearance: none;
+      width: 16px;
+      height: 10px;
+      box-sizing: border-box;
+      flex: none;
+      min-height: 0;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      background: linear-gradient(to right, var(--day-main, #A6A9AF) 70%, var(--day-finance, #A6A9AF) 70%);
+    }
+    .day-indicator::before { content: ""; position: absolute; inset: -8px -5px; }
+    .day-tooltip {
+      position: fixed;
+      z-index: 5000;
+      width: max-content;
+      max-width: calc(100vw - 16px);
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      background: var(--control-bg);
+      box-shadow: 0 3px 6px #0003;
+      font-size: 12px;
+      line-height: 1.6;
+      pointer-events: none;
+      overflow-wrap: anywhere;
+    }
+    .day-tooltip > div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .day-dialog {
+      width: min(520px, calc(100vw - 32px));
+      max-height: 82vh;
+      background: var(--control-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      text-align: left;
+    }
+    .day-dialog::backdrop { background: #0007; }
+    .day-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .day-dialog h2 { margin: 0; font-size: 18px; }
+    .day-dialog section { margin-top: 16px; border-top: 1px solid var(--border); }
+    .day-dialog h3 { margin: 14px 0 8px; font-size: 14px; }
+    .day-dialog p, .day-dialog dl { margin: 6px 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+    .day-dialog dl { display: grid; grid-template-columns: 36% 1fr; gap: 5px 8px; }
+    .day-dialog dt { color: var(--muted); }
+    .day-dialog dd { margin: 0; }
     @media (min-width: 651px) and (max-width: 900px) {
       .table-heading-row.is-history .table-heading-left,
       .table-heading-row.is-history .table-heading-right { width: auto; }
     }
     @media (max-width: 449px) {
-      .table-snapshot-summary { margin-inline-end: 2px; }
+      .day-indicator, .table-snapshot-summary { margin-inline-end: 2px; }
       .table-summary-line { padding-inline: 5px; border-radius: 10px; }
       .table-summary-token {
         max-width: calc(17ch + 1px);
@@ -6043,8 +6095,11 @@
               <span class="table-object-indicator" data-table-object-label hidden>Итого</span>
             </div>
             <div class="table-heading-right" data-table-heading-right>
-              <div class="table-snapshot-summary" data-table-snapshot-summary hidden>
-                <p class="table-summary-line" data-table-summary-line hidden></p>
+              <div class="day-summary">
+                <button type="button" class="day-indicator" data-day-indicator aria-label="Полнота дня" aria-describedby="day-tooltip" aria-haspopup="dialog" aria-controls="day-dialog"></button>
+                <div class="table-snapshot-summary" data-table-snapshot-summary hidden>
+                  <p class="table-summary-line" data-table-summary-line hidden></p>
+                </div>
               </div>
               <div class="table-header-controls" data-table-header-controls>
                 <div class="toolbar-field toolbar-field-range">
@@ -7543,6 +7598,14 @@
     </section>
   </div>
 
+  <div id="day-tooltip" class="day-tooltip" role="tooltip" hidden></div>
+  <dialog class="day-dialog" id="day-dialog" aria-labelledby="day-heading">
+    <header>
+      <h2 id="day-heading">Полнота дня</h2>
+      <form method="dialog"><button class="button secondary" type="submit">Закрыть</button></form>
+    </header>
+    <div data-day-details></div>
+  </dialog>
   <script>
     const WEB_VITRINA_CONFIG = __SHEET_VITRINA_V1_WEB_VITRINA_CONFIG_JSON__;
     // CNY belongs to supply. The cash frame always requires its own explicit grant.
@@ -10499,6 +10562,7 @@
       if (!vitrinaRuntimeReady || !isVitrinaTabActive()) {
         return;
       }
+      if (!wasVitrinaActive || !vitrinaRuntimeStarted) dayIndicator.refresh();
       if (!vitrinaRuntimeStarted) {
         vitrinaRuntimeStarted = true;
         loadInitialVitrinaComposition();
@@ -12813,7 +12877,8 @@
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
       if (metricKey === "avg_position_avg") return "У всех карточек с известной позицией за день одинаковый вес.";
       if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. Карточки с нулём заказов не влияют на результат.";
-      if (["avg_addToCartConversion","avg_cartToOrderConversion"].includes(metricKey)) return "Среднее значение по SKU с доступными данными.";
+      if (metricKey === "avg_addToCartConversion") return "Сумма добавлений в корзину / сумма открытий одних и тех же карточек.";
+      if (metricKey === "avg_cartToOrderConversion") return "Сумма заказов / сумма добавлений в корзину одних и тех же карточек.";
       if (metricKey === AUTH_DISCOUNT_SKU_KEY || metricKey === AUTH_DISCOUNT_TOTAL_KEY) return AUTH_DISCOUNT_EXPLANATION;
       return "";
     }
@@ -18869,6 +18934,8 @@
       const previousDay = shiftIsoDate(day, -1);
       const previous = row.values["date:" + previousDay];
       const boundary = row.rating_predecessor;
+      const formula = (item) => String((item && item.quality_label) || "");
+      if (formula(cell) !== formula(previous || boundary)) return "";
       const priorValue = previous
         ? (previous.presentation_state === "unavailable" ? null : previous.value)
         : (boundary && boundary.date === previousDay ? boundary.value : null);
@@ -30103,6 +30170,7 @@
       const page=Math.floor(state.skuManagement.historyOffset/state.skuManagement.historyLimit)+1;if(skuManagementHistoryPageNode)skuManagementHistoryPageNode.textContent=String(page);if(skuManagementHistoryPrevButton)skuManagementHistoryPrevButton.disabled=state.skuManagement.historyOffset<=0;if(skuManagementHistoryNextButton)skuManagementHistoryNextButton.disabled=state.skuManagement.historyOffset+state.skuManagement.historyLimit>=state.skuManagement.historyTotal;
     }
 
+    /* VITRINA_DAY_INDICATOR */
     /* BIDDER_SCRIPT */
     /* KEYWORD_CLEANER_SCRIPT */
 
