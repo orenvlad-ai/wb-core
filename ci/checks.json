@@ -1,6 +1,14 @@
 {
   "schema": "wb-core.check-map/v1",
   "command_dependencies": {
+    "hosted_deploy_barrier_imports": {
+      "scripts": [
+        "apps/hosted_runtime_deploy_barrier_smoke.py",
+        "apps/hosted_runtime_deploy_barrier_protection_smoke.py"
+      ],
+      "commands": [],
+      "pip": ["openpyxl==3.1.5"]
+    },
     "procedure_journal_timer_imports": {
       "scripts": ["apps/procedure_journal_smoke.py"],
       "commands": [],
@@ -558,6 +566,11 @@
       ],
       "commands": [["python3", "apps/business_data_cycle_dispatch_smoke.py"]],
       "pip": ["openpyxl==3.1.5"]
+    },
+    "business_data_deploy_protection": {
+      "patterns": ["packages/application/business_data_deploy_protection.py"],
+      "commands": [["python3", "apps/hosted_runtime_deploy_barrier_smoke.py"]],
+      "pip": []
     },
     "business_data_schedule_profile": {
       "patterns": [
@@ -2233,7 +2246,7 @@
       "commands": [
         ["python3", "apps/wb_buyer_held_transfer_smoke.py"]
       ],
-      "pip": ["openpyxl==3.1.5"]
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "wb_buyer_authenticated_observations": {
       "patterns": [
@@ -2450,7 +2463,7 @@
         ],
         [
           "python3",
-          "apps/hosted_runtime_deploy_barrier_protection_smoke.py"
+          "apps/hosted_runtime_deploy_barrier_smoke.py"
         ],
         [
           "python3",
