@@ -7,6 +7,7 @@ from contextlib import closing
 import hashlib
 import json
 import sqlite3
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -60,6 +61,7 @@ def main() -> int:
         )
         _assert_read_only(gateway)
         _assert_tool_list(gateway)
+        _assert_audit_rotation(gateway, audit_log_path)
         _assert_direct_tools(gateway)
         _assert_sku_selectors(gateway, db_path)
         _assert_http_server(db_path, audit_log_path)
@@ -718,6 +720,25 @@ def _assert_http_server(db_path: Path, audit_log_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def _assert_audit_rotation(gateway: WebCoreDataMcpGateway, audit_log_path: Path) -> None:
+    def check_call(request_id: str) -> None:
+        gateway.call_tool("freshness", correlation_id=request_id)
+        mode = stat.S_IMODE(audit_log_path.stat().st_mode)
+        if mode != 0o600:
+            raise AssertionError(f"{request_id}: expected private MCP audit log, got {mode:#o}")
+        calls = gateway.ops_diagnostics.get_runtime_health_summary()["mcp_calls"]
+        events = [(row["request_id"], row["event"], row["status"]) for row in calls["recent_events"]]
+        if events != [(request_id, "start", "started"), (request_id, "finish", "ok")] or calls["in_flight_count"]:
+            raise AssertionError(f"{request_id}: incomplete MCP audit lifecycle")
+
+    check_call("before-rotation")
+    original = audit_log_path.read_bytes()
+    rotated = audit_log_path.rename(audit_log_path.with_suffix(".jsonl.1"))
+    check_call("after-rotation")
+    if rotated.read_bytes() != original:
+        raise AssertionError("rotated MCP audit log was modified")
 
 
 def _assert_audit(audit_log_path: Path) -> None:
