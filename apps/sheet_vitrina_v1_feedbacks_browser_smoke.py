@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, unquote, urlparse
@@ -111,6 +113,13 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
     history_reload_before_activation: dict[str, object] = {}
     page_url = base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH
     with sync_playwright() as playwright:
+        # The trusted PR plan can prioritize a changed smoke ahead of the
+        # shared browser setup. Keep using the pinned Playwright build.
+        if os.environ.get("GITHUB_ACTIONS") == "true" and not Path(playwright.chromium.executable_path).is_file():
+            subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
+                check=True, timeout=600,
+            )
         browser = playwright.chromium.launch(headless=True)
         # Seed the corrupt values once. An init script runs on every document
         # and child frame, including frames created during the reload under test.
