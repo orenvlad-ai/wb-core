@@ -327,14 +327,20 @@ def _navigation_summary(nav):
 def _status_tabs(page, config: ScoutConfig, seller_id: str, *, targets=(), exact_id="") -> dict[str, Any]:
     """Use WB's own list only when the seller is confirmed and the DOM has no review IDs."""
     headers: dict[str, str] = {}
-    observed_lk = set()
+    binding_conflict = False
 
-    def check_binding():
-        # seller-lk may be an opaque session value. Never use it as proof of
-        # identity or replay it into the read. Conflicting values still veto.
-        if len(observed_lk) > 1:
-            raise ValueError("complaints_supplier_mismatch")
-        for value in observed_lk:
+    def observe(request):
+        nonlocal binding_conflict
+        current: dict[str, str] = {}
+        capture_seller_portal_feedback_headers(request, current, complaints=True)
+        if not current:
+            return
+        # WB rotates opaque seller-lk values between the two list requests.
+        # Conflicting aliases on one request or any foreign ID veto the run.
+        values = {current.pop(k) for k in ("seller-lk", "wb-seller-lk") if k in current}
+        if len(values) > 1:
+            binding_conflict = True
+        for value in values:
             try:
                 header_id = str(UUID(value))
             except ValueError:
@@ -342,16 +348,15 @@ def _status_tabs(page, config: ScoutConfig, seller_id: str, *, targets=(), exact
                     continue
                 header_id = value
             if header_id != seller_id:
-                raise ValueError("complaints_supplier_mismatch")
-
-    def observe(request):
-        capture_seller_portal_feedback_headers(request, headers, complaints=True)
-        observed_lk.update(headers[k] for k in ("seller-lk", "wb-seller-lk") if headers.get(k))
+                binding_conflict = True
+        headers.clear()
+        headers.update(current)
 
     if seller_id:
         page.on("request", observe)
     tabs = dict(scout_my_complaints(page, config))
-    check_binding()
+    if binding_conflict:
+        raise ValueError("complaints_supplier_mismatch")
     if tabs.get("blocker"):
         tabs["blocker"] = "complaints_navigation_unavailable"
     tabs["warm_up"] = _navigation_summary(tabs.get("warm_up") or {})
@@ -374,11 +379,11 @@ def _status_tabs(page, config: ScoutConfig, seller_id: str, *, targets=(), exact
     # Keep session headers out of the report, including on failure. Read both
     # tabs before the caller is allowed to change even one journal record.
     _supplier_identity(page.context, page, seller_id)
-    read_headers = {k: v for k, v in headers.items() if k not in ("seller-lk", "wb-seller-lk")}
-    result = _read_status_pages(page, tabs, read_headers, seller_id, config.max_complaint_rows,
+    result = _read_status_pages(page, tabs, dict(headers), seller_id, config.max_complaint_rows,
                                 targets=targets, exact_id=exact_id)
     _supplier_identity(page.context, page, seller_id)
-    check_binding()
+    if binding_conflict:
+        raise ValueError("complaints_supplier_mismatch")
     return result
 
 
