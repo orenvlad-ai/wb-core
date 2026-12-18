@@ -68,6 +68,7 @@ def safe_path(path: str, *, allow_legacy: bool = False) -> str:
     suffix = Path(normalized).suffix.lower()
     if (
         not allow_legacy
+        and normalized != ".gitignore"
         and suffix not in KNOWN_SUFFIXES
         and normalized != FINANCE_PILOT_ENV_PATH
         and not (suffix == ".mjs" and normalized.startswith(AUTOANSWERS_MJS_PREFIX))

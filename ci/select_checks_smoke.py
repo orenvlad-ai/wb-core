@@ -918,6 +918,26 @@ def exists(_head: str, path: str) -> bool:
     }
 
 
+def root_ignore_checks() -> None:
+    def select(paths):
+        return build_plan_from_paths(pull_request=1, base=BASE, head=HEAD,
+                                     paths=paths, file_exists=lambda _, path: path in paths)
+
+    ignore = select([".gitignore"])
+    verify_plan(ignore)
+    assert ignore["release_kind"] == "repo_only" and not ignore["commands"]
+    module = "apps/example.py"
+    before = select([module])
+    mixed = select([".gitignore", module])
+    assert mixed["release_kind"] == "live_runtime" and mixed["commands"] == before["commands"]
+    for other in (".gitignore.local", "apps/.gitignore", ".env", "apps/.env", "apps/no_extension"):
+        try:
+            select([other])
+        except PlanError:
+            continue
+        raise AssertionError(other)
+
+
 def documentation_only_checks() -> None:
     boundaries = {
         "docs/runbooks/sheet_vitrina_v1_closed_backlog.md": "packages/application/sheet_vitrina_v1_closed_backlog.py",
@@ -1220,6 +1240,7 @@ def ordering_and_notifications_checks() -> None:
 def main() -> None:
     ordering_and_notifications_checks()
     documentation_only_checks()
+    root_ignore_checks()
     autoanswers_mjs_checks()
     cleaner_command_checks()
     yesterday_refetch_group_checks()

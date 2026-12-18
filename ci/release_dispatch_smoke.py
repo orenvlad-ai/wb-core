@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -181,7 +182,17 @@ def workflow_checks() -> None:
     # Ruby is already required by PR Gate's workflow syntax check.
     paths = [".github/workflows/pr-gate.yml", ".github/workflows/release-runner.yml"]
     source = 'require "yaml"; require "json"; puts JSON.generate(ARGV.map { |p| YAML.safe_load(File.read(p), aliases: true) })'
-    gate, release = json.loads(subprocess.check_output(["ruby", "-e", source, *paths], cwd=ROOT, text=True))
+    paths += [".github/workflows/production-apply.yml", ".github/workflows/release-recovery.yml"]
+    workflows = json.loads(subprocess.check_output(["ruby", "-e", source, *paths], cwd=ROOT, text=True))
+    for path, workflow in zip(paths, workflows):
+        for job in workflow["jobs"].values():
+            for step in job.get("steps", []):
+                action = step.get("uses")
+                if action and not action.startswith("./"):
+                    assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", action), (path, action)
+    gate, release = workflows[:2]
+    assert release["jobs"]["route"]["permissions"] == {
+        "actions": "read", "contents": "read", "pull-requests": "read"}
     jobs = gate["jobs"]
     assert set(jobs) == {"plan", "core", "checks", "gate"}
     assert [jobs[k]["name"] for k in ("plan","core","checks","gate")] == ["Plan","Core","Checks","pr-gate"]
