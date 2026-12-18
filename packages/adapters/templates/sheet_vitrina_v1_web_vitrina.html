@@ -22655,10 +22655,25 @@
       renderFeedbacksAutomationPanel();
     }
 
+    function feedbacksMaintenanceActive() {
+      return document.getElementById("wbCoreMaintenanceBarrier")?.dataset.tone === "warning";
+    }
+
+    let feedbacksWasPaused = feedbacksMaintenanceActive();
+    window.addEventListener("wb-core-maintenance-visual", function() {
+      const paused = feedbacksMaintenanceActive();
+      if (paused === feedbacksWasPaused) return;
+      feedbacksWasPaused = paused;
+      renderFeedbacksAutomationPanel();
+    });
+
     function renderFeedbacksAutomationPanel() {
       const automation = state.feedbacks.automation || {};
       const runtimeProcess = processMonitoringItem("feedback_complaints");
-      const runtimePresentation = processOperationalPresentation(runtimeProcess);
+      const paused = feedbacksMaintenanceActive();
+      const runtimePresentation = paused
+        ? {label: "Пауза на время обслуживания", tone: "warning"}
+        : processOperationalPresentation(runtimeProcess);
       if (feedbacksAutoRuntimeStateNode) {
         feedbacksAutoRuntimeStateNode.textContent = runtimePresentation.label;
         feedbacksAutoRuntimeStateNode.className = "prices-badge " + runtimePresentation.tone;
@@ -22666,7 +22681,7 @@
       if (feedbacksAutoRuntimeMetaNode) {
         const runtime = runtimeProcess || {};
         feedbacksAutoRuntimeMetaNode.innerHTML = [
-          sppTestFact("Источник управления", runtime.control_location || "Жалобы на отзывы → Автоподача"),
+          sppTestFact("Источник управления", "Жалобы на отзывы → Автоподача"),
           sppTestFact("В настройках", runtime.desired === true ? "Включено" : runtime.desired === false ? "Выключено" : "Не подтверждено"),
           sppTestFact("Таймер запусков", runtime.actual === true ? "Работает" : runtime.actual === false ? "Не работает" : "Не подтверждено"),
           sppTestFact("Последний запуск", formatTimestampDisplay(runtime.last_run || "") || "—"),
@@ -22696,16 +22711,16 @@
         feedbacksAutoErrorNode.classList.toggle("is-error", !!automation.error);
       }
       if (feedbacksAutoAddButton) {
-        feedbacksAutoAddButton.disabled = !!automation.loading || !!automation.saving || !!automation.running;
+        feedbacksAutoAddButton.disabled = paused || !!automation.loading || !!automation.saving || !!automation.running;
       }
       if (feedbacksAutoSaveButton) {
-        feedbacksAutoSaveButton.disabled = !!automation.loading || !!automation.saving || !!automation.running;
+        feedbacksAutoSaveButton.disabled = paused || !!automation.loading || !!automation.saving || !!automation.running;
         feedbacksAutoSaveButton.textContent = automation.saving ? "Сохранение…" : "Сохранить";
       }
       if (feedbacksAutoRunNowButton) {
         const canRunNow = !!automation.loaded && !automation.dirty && !!(automation.schedules || []).length;
-        feedbacksAutoRunNowButton.disabled = !!automation.loading || !!automation.saving || !!automation.running || !!automation.nativeRunActive || complaintRunPending() || !canRunNow;
-        feedbacksAutoRunNowButton.textContent = complaintRunPending() ? "Проверяется прежний запрос" : automation.nativeRunActive ? "Запуск выполняется" : automation.running ? "Запуск…" : automation.dirty ? "Сначала сохраните расписание" : "Запустить сейчас";
+        feedbacksAutoRunNowButton.disabled = paused || !!automation.loading || !!automation.saving || !!automation.running || !!automation.nativeRunActive || complaintRunPending() || !canRunNow;
+        feedbacksAutoRunNowButton.textContent = paused ? "Запуск на паузе" : complaintRunPending() ? "Проверяется прежний запрос" : automation.nativeRunActive ? "Запуск выполняется" : automation.running ? "Запуск…" : automation.dirty ? "Сначала сохраните расписание" : "Запустить сейчас";
       }
       if (feedbacksAutoReloadButton) {
         feedbacksAutoReloadButton.disabled = !!automation.loading || !!automation.saving || !!automation.running;
@@ -22752,6 +22767,11 @@
           "</tr>"
         ].join("");
       }).join("");
+      if (feedbacksMaintenanceActive()) {
+        feedbacksAutoSchedulesBodyNode.querySelectorAll(
+          "input, [data-feedbacks-auto-delete], [data-feedbacks-auto-off]"
+        ).forEach(function(control) { control.disabled = true; });
+      }
     }
 
     function renderFeedbacksAutomationLog() {

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
 import sys
 from typing import Any, Mapping
 
@@ -25,7 +27,12 @@ from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     check_session,
     scout_my_complaints,
 )
-from apps.seller_portal_feedbacks_matching_replay import safe_text  # noqa: E402
+from apps.seller_portal_feedbacks_matching_replay import (  # noqa: E402
+    MAX_NETWORK_PAGES,
+    capture_seller_portal_feedback_headers,
+    fetch_seller_portal_feedbacks_page,
+    safe_text,
+)
 from apps.seller_portal_relogin_session import (  # noqa: E402
     DEFAULT_STORAGE_STATE_PATH,
     DEFAULT_WB_BOT_PYTHON,
@@ -39,8 +46,10 @@ from apps.seller_portal_automation_guard import (  # noqa: E402
     seller_portal_storage_state_path,
     validate_storage_state_path_for_runtime,
 )
+from packages.adapters.seller_portal_web_source_collector import _supplier_identity  # noqa: E402
 from packages.application.feedback_complaints_readback import (  # noqa: E402
     answered_status,
+    complaint_seller_ids,
     feedback_ids,
     seller_ids,
     verified_statuses,
@@ -256,7 +265,9 @@ def run_status_sync_for_runtime(
                 try:
                     if lock:
                         lock.heartbeat()
-                    my = scout_my_complaints(page, scout_config)
+                    targets = {str(r["feedback_id"]) for r in target_records if r.get("feedback_id")}
+                    my = _status_tabs(page, scout_config, expected_seller_id if seller_confirmed else "",
+                                      targets=targets, exact_id=exact_feedback_id)
                     report["my_complaints"] = my
                     report["session_capabilities"] = _status_sync_capabilities(session, my)
                     report["navigation"] = {
@@ -295,13 +306,157 @@ def run_status_sync_for_runtime(
                     context.close()
                     browser.close()
         except Exception as exc:  # pragma: no cover - live fallback
-            report["errors"].append({"stage": "browser_status_sync", "code": exc.__class__.__name__, "message": safe_text(str(exc), 800)})
+            report["errors"].append({"stage": "browser_status_sync", "code": exc.__class__.__name__,
+                                     "message": "complaints_readback_failed"})
         report["finished_at"] = _iso_now()
         _maybe_write(report, output_dir, write_artifacts)
         return report
     finally:
         if lock is not None:
             lock.release()
+
+
+def _navigation_summary(nav):
+    url = urlsplit(str(nav.get("final_url") or ""))
+    safe = "https://seller.wildberries.ru" + url.path if (
+        url.scheme == "https" and url.netloc == "seller.wildberries.ru"
+    ) else ""
+    return {"ok": nav.get("ok") is True, "final_url": safe}
+
+
+def _status_tabs(page, config: ScoutConfig, seller_id: str, *, targets=(), exact_id="") -> dict[str, Any]:
+    """Use WB's own list only when the seller is confirmed and the DOM has no review IDs."""
+    headers: dict[str, str] = {}
+    observed_lk = set()
+
+    def check_binding():
+        # seller-lk may be an opaque session value. Never use it as proof of
+        # identity or replay it into the read. Conflicting values still veto.
+        if len(observed_lk) > 1:
+            raise ValueError("complaints_supplier_mismatch")
+        for value in observed_lk:
+            try:
+                header_id = str(UUID(value))
+            except ValueError:
+                if not value.isdecimal():
+                    continue
+                header_id = value
+            if header_id != seller_id:
+                raise ValueError("complaints_supplier_mismatch")
+
+    def observe(request):
+        capture_seller_portal_feedback_headers(request, headers, complaints=True)
+        observed_lk.update(headers[k] for k in ("seller-lk", "wb-seller-lk") if headers.get(k))
+
+    if seller_id:
+        page.on("request", observe)
+    tabs = dict(scout_my_complaints(page, config))
+    check_binding()
+    if tabs.get("blocker"):
+        tabs["blocker"] = "complaints_navigation_unavailable"
+    tabs["warm_up"] = _navigation_summary(tabs.get("warm_up") or {})
+    for name in ("pending", "answered"):
+        group = tabs.get(name) or {}
+        tabs[name] = {**group, "navigation": _navigation_summary(group.get("navigation") or {})}
+    if not seller_id or not headers or not tabs.get("success") or tabs.get("blocker"):
+        return tabs
+    for tab in ("pending", "answered"):
+        section = tabs.get(tab) or {}
+        stats = section.get("collection_stats") or {}
+        if not (section.get("navigation") or {}).get("ok"):
+            return tabs
+        if stats.get("overflow_feedback_ids") or any(
+            feedback_ids(row) or row.get("identity_incomplete") or
+            complaint_seller_ids(row) - {seller_id}
+            for row in section.get("rows") or []
+        ):
+            return tabs
+    # Keep session headers out of the report, including on failure. Read both
+    # tabs before the caller is allowed to change even one journal record.
+    _supplier_identity(page.context, page, seller_id)
+    read_headers = {k: v for k, v in headers.items() if k not in ("seller-lk", "wb-seller-lk")}
+    result = _read_status_pages(page, tabs, read_headers, seller_id, config.max_complaint_rows,
+                                targets=targets, exact_id=exact_id)
+    _supplier_identity(page.context, page, seller_id)
+    check_binding()
+    return result
+
+
+def _check_seller(source, seller_id):
+    if complaint_seller_ids(source) - {seller_id} or any(
+        field in source and str(source[field]) != seller_id
+        for field in ("supplierId", "sellerId", "supplierUUID")
+    ):
+        raise ValueError("complaints_supplier_mismatch")
+
+
+def _read_status_pages(page, tabs, headers, seller_id, limit, *, targets, exact_id):
+    result = dict(tabs, source="seller_portal_v3")
+    for key, answered in (("pending", False), ("answered", True)):
+        rows = []
+        cursor = ""
+        visited = set()
+        # The report cap may hide a second occurrence of a visible ID.
+        # Scan both streams to the end or fail without applying any status.
+        while True:
+            if cursor in visited or len(visited) >= MAX_NETWORK_PAGES:
+                raise ValueError("complaints_incomplete_pagination")
+            if visited:
+                page.wait_for_timeout(1000)
+            visited.add(cursor)
+            take = 100
+            response = fetch_seller_portal_feedbacks_page(
+                page, cursor=cursor, is_answered=answered, limit=take,
+                request_headers=headers, complaints=True,
+            )
+            payload = response.get("json") or {}
+            if (not response.get("ok") or response.get("status") != 200 or
+                    payload.get("error") is not False or payload.get("errorText") or payload.get("additionalErrors")):
+                raise ValueError("complaints_list_unavailable")
+            data = payload.get("data") or {}
+            _check_seller(payload, seller_id)
+            _check_seller(data, seller_id)
+            items = data.get("feedbacks")
+            pages = data.get("pages")
+            if not isinstance(items, list) or not isinstance(pages, dict) or len(items) > take:
+                raise ValueError("complaints_list_schema")
+            for item in items:
+                complaints = item.get("supplierComplaints") or {}
+                complaint = complaints.get("feedbackComplaint") or {}
+                identity = item.get("id")
+                if not isinstance(identity, str) or not identity or identity != identity.strip():
+                    raise ValueError("complaints_feedback_id_missing")
+                for source in (payload, data, item, complaints, complaint):
+                    _check_seller(source, seller_id)
+                    if feedback_ids(source) - {identity} or any(
+                        field in source and source[field] != identity for field in ("feedbackId", "reviewId")
+                    ):
+                        raise ValueError("complaints_feedback_id_conflict")
+                status = complaint.get("status")
+                if (complaint.get("isAvailable") is not False or
+                        status not in (("approved", "rejected") if answered else ("review",))):
+                    raise ValueError("complaints_unknown_status")
+                # feedbackComplaint.id repeats by reason, not by feedback.
+                rows.append({"feedback_id": identity, "decision_label": status if answered else "",
+                             "displayed_status": status, "source": "seller_portal_v3"})
+            cursor = pages.get("next")
+            if cursor is None or cursor == "":
+                break
+            if not isinstance(cursor, str) or not cursor.strip() or not items or cursor in visited:
+                raise ValueError("complaints_incomplete_pagination")
+        # Prefer requested records even if they were on an older page.
+        # Duplicates outside the returned slice still veto confirmation.
+        rows.sort(key=lambda r: (r["feedback_id"] != exact_id, r["feedback_id"] not in targets))
+        visible = rows[:limit]
+        result[key] = {
+            **tabs[key], "rows": visible, "visible_rows": len(visible),
+            "collection_stats": {
+                "pages": len(visited), "collected_unique_rows": len({r["feedback_id"] for r in rows}),
+                "overflow_feedback_ids": sorted({r["feedback_id"] for r in rows[limit:]}),
+            },
+        }
+        result[key + "_count_visible"] = len(visible)
+    return result
 
 
 def _normalize_record_statuses(raw: Any) -> set[str] | None:

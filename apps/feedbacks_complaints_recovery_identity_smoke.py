@@ -183,7 +183,7 @@ def real_status_transport(runtime, my, session=None):
         "status": "session_valid",
         "supplier_context": {"current_supplier_id": "fixture"},
     }
-    page = SimpleNamespace(set_default_timeout=lambda *args: None)
+    page = SimpleNamespace(set_default_timeout=lambda *args: None, on=lambda *args: None)
     context = SimpleNamespace(new_page=lambda: page, close=lambda: None)
     browser = SimpleNamespace(new_context=lambda **kwargs: context, close=lambda: None)
 
