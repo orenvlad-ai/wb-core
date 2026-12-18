@@ -3735,7 +3735,7 @@ def _validate_historical_correction_matches_derived(
 
 
 def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_costs, cost_map,
-                         boundary, expected_quantities):
+                         boundary, expected_quantities, verified_dispatches=()):
     """Pure native Decimal fold, shared by current and dated cost consumers.
 
     Callers supply the immutable opening, actual operation prefix and exact
@@ -3744,6 +3744,11 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
     from copy import deepcopy
     ff_pools = deepcopy(opening_pools)
     ff_outbound_wac_by_supply_nm = {}
+    addressed = {(v['operation_id'], v['nm_id']): v for v in verified_dispatches}
+    if len(addressed) != len(verified_dispatches):
+        raise WarehouseFunctionalError("duplicate verified FBO dispatch line")
+    separate_basis = set()
+    valued_supplies = set()
     ff_lines_by_operation: defaultdict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in lines:
         ff_lines_by_operation[str(row.get("operation_id") or "")].append(row)
@@ -3767,6 +3772,19 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                 if delta != ZERO
                 else None
             )
+            dispatch = addressed.pop((operation_id, nm_id), None)
+            dispatch_details = {}
+            if dispatch is not None:
+                snapshot = _loads(raw_line.get('raw_json'), {}).get('cost_snapshot')
+                if (not exact_cost or delta >= ZERO or delta != dispatch['quantity_delta']
+                        or source_type != 'wb_supply' or source_object_id != dispatch['supply_id']
+                        or snapshot != dispatch['accounting'] or 'raw' in raw_line
+                        or (source_object_id, nm_id) in ff_outbound_wac_by_supply_nm):
+                    raise WarehouseFunctionalError("verified FBO dispatch changed before replay")
+                separate_basis.add(nm_id)
+                valued_supplies.add((source_object_id, nm_id))
+            elif nm_id in separate_basis and delta != ZERO and exact_cost is None:
+                raise WarehouseFunctionalError("addressed FF movement requires its own frozen cost")
             pool = ff_pools.setdefault(
                 nm_id,
                 {"quantity": ZERO, "capital": ZERO, "operations": [], "opening_version_id": ""},
@@ -3850,7 +3868,10 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                     raise WarehouseFunctionalError(
                         f"canonical FF replay would be negative for nmId {nm_id} at {operation_id}"
                     )
-                if exact_cost is None:
+                if exact_cost is None or dispatch is not None:
+                    # The legacy fold never received every facility overhead.
+                    # Consume its own capital only. The real stock comes from
+                    # facility balances, and WB keeps the exact book debit.
                     (
                         remaining_qty,
                         remaining_capital,
@@ -3860,6 +3881,13 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                         capital=current_capital,
                         outbound_quantity=outbound,
                     )
+                    if dispatch is not None:
+                        outbound_wac = exact_cost["unit_cost_rub"]
+                        dispatch_details = {
+                            "capital_delta_rub": dispatch["accounting"]["capital_delta_rub"],
+                            "physical_capital_delta_rub": dispatch["physical"]["capital_delta_rub"],
+                            "dispatch_fingerprint": dispatch["document_fingerprint"],
+                        }
                 else:
                     outbound_wac = exact_cost["unit_cost_rub"]
                     remaining_qty = current_qty - outbound
@@ -3890,6 +3918,8 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                     else {"quality": "proportional_wac_outbound"}
                 )
                 if source_type in {"wb_supply", "wb_supply_targeted_reconciliation"} and source_object_id:
+                    if dispatch is None and (source_object_id, nm_id) in valued_supplies:
+                        raise WarehouseFunctionalError("duplicate verified FBO supply debit")
                     ff_outbound_wac_by_supply_nm[(source_object_id, nm_id)] = outbound_wac
             pool["operations"].append(
                 {
@@ -3899,11 +3929,14 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                     "source_object_id": source_object_id,
                     "quantity_delta": _text(delta),
                     "unit_cost_rub": _text(inbound_wac),
+                    **dispatch_details,
                     **({"capital_delta_rub": format(exact_cost["capital_delta_rub"], "f")}
                        if exact_cost is not None and exact_cost["provenance"].get("contract") == "current_fbo_supply_close_v1" else {}),
                     "source": inbound_provenance,
                 }
             )
+    if addressed:
+        raise WarehouseFunctionalError("verified FBO dispatch absent from replay")
     for nm_id, expected_quantity in expected_quantities.items():
         actual_quantity = _decimal((ff_pools.get(nm_id) or {}).get("quantity"))
         if expected_quantity < ZERO or actual_quantity != expected_quantity:
@@ -6591,6 +6624,7 @@ class WarehouseFunctionalBlock:
             ff_pools, ff_outbound_wac_by_supply_nm = replay_ff_cost_pools(
                 opening_pools=ff_pools, operations=capture["ff_operations"], lines=capture["ff_lines"],
                 supplier_flow_costs=supplier_flow_costs, cost_map=cost_map,
+                verified_dispatches=(capture.get("ff_verified_dispatches", ()) if current_pool_projection is not None else ()),
                 boundary=str((cutover or {}).get("cutover_at") or ""), expected_quantities=ff_qty)
             projection_pools = (
                 {
@@ -8405,8 +8439,8 @@ def _source_rows(
     }
     from packages.application.supplier_invoice_versions import select_sources
     select_sources(conn, result, day=recovery_end_date)
-    from packages.application.fbo_dispatch_valuation import normalize_warehouse_lines
-    result['ff_lines'] = normalize_warehouse_lines(conn, result['ff_lines'])
+    from packages.application.fbo_dispatch_valuation import capture_warehouse_replay
+    capture_warehouse_replay(conn, result)
     from packages.application.fbo_supply_lifecycle import pending_warehouse_dispatches
     pending_dispatches = pending_warehouse_dispatches(conn)
     if pending_dispatches:
@@ -10283,6 +10317,9 @@ def _expand_ff_ledger_evidence_record(
         delta = _optional_decimal(operation.get("quantity_delta"))
         unit_cost = _optional_decimal(operation.get("unit_cost_rub"))
         explicit_capital_delta = _optional_decimal(operation.get("capital_delta_rub"))
+        if (raw.get("physical_projection_source") == "current_facility_pool_exact_projection"
+                and operation.get("dispatch_fingerprint")):
+            explicit_capital_delta = _decimal(operation["physical_capital_delta_rub"])
         capital_delta = (
             explicit_capital_delta
             if explicit_capital_delta is not None
