@@ -2406,7 +2406,7 @@ class WebCoreDataMcpGateway:
         with self._audit_lock:
             if self.audit_log_path is not None:
                 self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.audit_log_path.open("a", encoding="utf-8") as fh:
+                with open(self.audit_log_path, "a", encoding="utf-8", opener=_open_private_audit_log) as fh:
                     fh.write(serialized + "\n")
             if self.emit_audit_to_stdout:
                 print(serialized, flush=True)
@@ -5230,6 +5230,10 @@ def _snapshot_missing_flags(snapshot: Mapping[str, Any] | None, metrics: list[di
     if snapshot is not None and not metrics:
         flags.append("stable_metric_projection_missing")
     return flags
+
+
+def _open_private_audit_log(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 def _estimate_row_count(result: Mapping[str, Any]) -> int:
