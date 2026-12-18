@@ -15,3 +15,26 @@ logs/
 *.swp
 *.swo
 *~
+
+# Local operations, browser sessions and exports
+/operations/
+/output/
+/outputs/
+.playwright-mcp/
+playwright/.auth/
+.clasprc.json
+storage_state.json
+storage_state.*.json
+*.har
+*.key
+*.p12
+*.pfx
+*.pem
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite-journal
+*.sqlite3-journal

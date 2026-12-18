@@ -531,7 +531,7 @@ def _sheet_vitrina_ui_system_css() -> str:
     return UI_SYSTEM_CSS_PATH.read_text(encoding="utf-8")
 
 
-def _inject_sheet_vitrina_ui_system(template: str) -> str:
+def _inject_sheet_vitrina_ui_system(template: str, *, operator_script: bool = True) -> str:
     """Append the shared visual-system cascade to a complete HTML document."""
 
     marker = 'data-sheet-vitrina-ui-system="v1"'
@@ -540,12 +540,11 @@ def _inject_sheet_vitrina_ui_system(template: str) -> str:
     if "</head>" not in template:
         raise ValueError("sheet_vitrina_v1 HTML template must contain </head>")
     css = _sheet_vitrina_ui_system_css()
-    acceptance = UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_operator_acceptance.js").read_text(encoding="utf-8")
-    return template.replace(
-        "</head>",
-        f'  <style {marker}>\n{css}\n  </style>\n<script data-operator-acceptance="v1">\n{acceptance}\n</script>\n</head>',
-        1,
-    )
+    assets = f'  <style {marker}>\n{css}\n  </style>\n'
+    if operator_script:
+        acceptance = UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_operator_acceptance.js").read_text(encoding="utf-8")
+        assets += f'<script data-operator-acceptance="v1">\n{acceptance}\n</script>\n'
+    return template.replace("</head>", assets + "</head>", 1)
 
 
 @lru_cache(maxsize=1)
@@ -594,7 +593,7 @@ def _render_sheet_vitrina_message_page(
   </main>
 </body>
 </html>"""
-    return _inject_sheet_vitrina_ui_system(document)
+    return _inject_sheet_vitrina_ui_system(document, operator_script=False)
 
 
 def load_registry_upload_http_entrypoint_config() -> RegistryUploadHttpEntrypointConfig:
@@ -9363,7 +9362,18 @@ def _write_html_response(
     body = body_text.encode("utf-8")
     handler.send_response(status.value)
     handler.send_header("Content-Type", "text/html; charset=utf-8")
-    if parsed_path == DEFAULT_SHEET_WEB_VITRINA_UI_PATH:
+    # WebCore embeds its own sections. The login form only needs inline CSS.
+    is_login = parsed_path == DEFAULT_WEB_AUTH_LOGIN_PATH
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "SAMEORIGIN")
+    handler.send_header("Referrer-Policy", "no-referrer" if is_login else "same-origin")
+    handler.send_header(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
+        if is_login else "frame-ancestors 'self'; base-uri 'self'",
+    )
+    if is_login or parsed_path == DEFAULT_SHEET_WEB_VITRINA_UI_PATH or status != HTTPStatus.OK:
         handler.send_header("Cache-Control", "private, no-store")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
@@ -10602,7 +10612,7 @@ def _write_login_form_response(
     _write_html_response(
         handler,
         HTTPStatus.OK,
-        _inject_sheet_vitrina_ui_system(body),
+        _inject_sheet_vitrina_ui_system(body, operator_script=False),
     )
 
 
@@ -11235,6 +11245,8 @@ def _write_redirect_response(
     body = b""
     handler.send_response(status.value)
     handler.send_header("Location", location)
+    handler.send_header("Cache-Control", "private, no-store")
+    handler.send_header("Referrer-Policy", "no-referrer")
     for key, value in (headers or {}).items():
         handler.send_header(str(key), str(value))
     handler.send_header("Content-Length", "0")
