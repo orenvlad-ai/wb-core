@@ -1,7 +1,7 @@
 """Минимальный shared runtime helper для official-API family."""
 
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from typing import Optional, Tuple
 
@@ -18,7 +18,7 @@ class OfficialApiRuntimeError(RuntimeError):
 class OfficialApiRuntimeConfig:
     """Минимальная runtime-конфигурация для official-API adapter."""
 
-    token: str
+    token: str = field(repr=False)
     base_url: str
     timeout_seconds: float
 

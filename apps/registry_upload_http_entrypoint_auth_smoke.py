@@ -143,6 +143,8 @@ def main() -> None:
                 )
                 if html_code != 303 or "/login" not in html_headers.get("Location", ""):
                     raise AssertionError(f"unauthenticated HTML route must redirect to login: {html_code} {html_headers}")
+                assert html_headers["Cache-Control"] == "private, no-store"
+                assert html_headers["Referrer-Policy"] == "no-referrer"
                 json_code, json_payload = _get_json(f"{base_url}{DEFAULT_SHEET_FEEDBACKS_COMPLAINTS_PATH}")
                 if json_code != 401 or json_payload.get("error") != "authentication_required":
                     raise AssertionError(f"unauthenticated JSON route must return 401 JSON: {json_code} {json_payload}")
@@ -290,9 +292,19 @@ def main() -> None:
                 buyer_launcher_code, buyer_launcher_payload = _get_json(f"{base_url}{DEFAULT_WB_BUYER_RECOVERY_LAUNCHER_PATH}")
                 if buyer_launcher_code != 401 or buyer_launcher_payload.get("error") != "authentication_required":
                     raise AssertionError(f"unauthenticated buyer launcher must return 401 JSON: {buyer_launcher_code} {buyer_launcher_payload}")
-                login_code, _, login_body = _request_text(f"{base_url}/login", headers={"Accept": "text/html"})
+                login_code, login_headers, login_body = _request_text(f"{base_url}/login", headers={"Accept": "text/html"})
                 if login_code != 200 or "Вход в WebCore" not in login_body:
                     raise AssertionError("login form must be rendered")
+                assert login_headers["Cache-Control"] == "private, no-store"
+                assert login_headers["X-Content-Type-Options"] == "nosniff"
+                assert login_headers["X-Frame-Options"] == "SAMEORIGIN"
+                assert login_headers["Referrer-Policy"] == "no-referrer"
+                directives = set(login_headers["Content-Security-Policy"].split("; "))
+                assert {"default-src 'none'", "base-uri 'none'", "frame-ancestors 'self'",
+                        "form-action 'self'", "style-src 'unsafe-inline'"} <= directives
+                assert "<script" not in login_body.lower()
+                assert 'data-sheet-vitrina-ui-system="v1"' in login_body
+                assert int(login_headers["Content-Length"]) == len(login_body.encode("utf-8"))
                 opener = urllib_request.build_opener(urllib_request.HTTPCookieProcessor(CookieJar()))
                 login_data = urllib_parse.urlencode(
                     {"username": username, "password": password, "next": DEFAULT_SHEET_WEB_VITRINA_UI_PATH}
@@ -307,6 +319,10 @@ def main() -> None:
                     if response.status != 200:
                         raise AssertionError(f"login redirect target must load after successful auth: {response.status}")
                     body = response.read().decode("utf-8")
+                    assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+                    assert response.headers["Referrer-Policy"] == "same-origin"
+                    assert response.headers["Content-Security-Policy"] == "frame-ancestors 'self'; base-uri 'self'"
+                    assert 'data-operator-acceptance="v1"' in body
                     if password in body:
                         raise AssertionError("login password must not be reflected in HTML")
                 complaints_request = urllib_request.Request(
@@ -609,7 +625,7 @@ def main() -> None:
                 with opener.open(f"{base_url}/logout", timeout=5) as response:
                     if response.status != 200:
                         raise AssertionError("logout redirect target must render login form")
-                logout_code, logout_payload = _get_json(f"{base_url}{DEFAULT_SHEET_FEEDBACKS_COMPLAINTS_PATH}")
+                logout_code, logout_payload = _get_json(f"{base_url}{DEFAULT_SHEET_FEEDBACKS_COMPLAINTS_PATH}", opener=opener)
                 if logout_code != 401 or logout_payload.get("error") != "authentication_required":
                     raise AssertionError(f"logout must clear auth session: {logout_code} {logout_payload}")
             finally:
@@ -653,10 +669,10 @@ def _request_text(url: str, *, headers: dict[str, str] | None = None, follow_red
         return exc.code, dict(exc.headers), exc.read().decode("utf-8")
 
 
-def _get_json(url: str) -> tuple[int, dict[str, object]]:
+def _get_json(url: str, *, opener: urllib_request.OpenerDirector | None = None) -> tuple[int, dict[str, object]]:
     request = urllib_request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with urllib_request.urlopen(request, timeout=5) as response:
+        with (opener.open if opener else urllib_request.urlopen)(request, timeout=5) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib_error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8"))

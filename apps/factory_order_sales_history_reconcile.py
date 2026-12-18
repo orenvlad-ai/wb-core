@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -296,7 +296,9 @@ def _fetch_sheet_values(
         "&valueRenderOption=UNFORMATTED_VALUE"
         "&dateTimeRenderOption=SERIAL_NUMBER"
     )
-    payload = _curl_json(url, access_token=access_token)
+    if not access_token or any(c.isspace() or c == "\x00" for c in access_token):
+        raise ValueError("invalid Google access token")
+    payload = _google_json(url, "--header", f"Authorization: Bearer {access_token}\n")
     return list(payload.get("values") or [])
 
 
@@ -306,59 +308,43 @@ def _refresh_access_token() -> str:
     profile = config.get("tokens", {}).get("default")
     if not isinstance(profile, dict):
         raise ValueError("missing default clasp profile in ~/.clasprc.json")
-    payload = json.loads(
-        _run_command(
-            [
-                "curl",
-                "-sS",
-                "https://oauth2.googleapis.com/token",
-                "-d",
-                f"client_id={profile['client_id']}",
-                "-d",
-                f"client_secret={profile['client_secret']}",
-                "-d",
-                f"refresh_token={profile['refresh_token']}",
-                "-d",
-                "grant_type=refresh_token",
-            ]
-        )
-    )
+    form = urlencode({
+        "client_id": profile["client_id"],
+        "client_secret": profile["client_secret"],
+        "refresh_token": profile["refresh_token"],
+        "grant_type": "refresh_token",
+    })
+    payload = _google_json("https://oauth2.googleapis.com/token", "--data-binary", form)
     token = payload.get("access_token")
     if not isinstance(token, str) or not token:
-        raise ValueError(f"unable to refresh Google access token: {payload}")
+        raise ValueError("unable to refresh Google access token")
     return token
 
 
-def _curl_json(url: str, *, access_token: str) -> dict[str, Any]:
-    raw = _run_command(
-        [
-            "curl",
-            "-sS",
-            "-H",
-            f"Authorization: Bearer {access_token}",
-            "-w",
-            "\\nHTTP_STATUS:%{http_code}",
-            url,
-        ]
-    )
-    body, status = raw.rsplit("\nHTTP_STATUS:", 1)
-    code = int(status)
-    if code >= 400:
-        raise RuntimeError(f"HTTP {code}: {body.strip()}")
-    if not body.strip():
-        return {}
-    return json.loads(body)
-
-
-def _run_command(args: list[str]) -> str:
+def _google_json(url: str, option: str, private_input: str) -> dict[str, Any]:
+    # Pass the form or header via stdin. Keep curl defaults and provider bodies
+    # out of the command line, exceptions and CLI journal.
     completed = subprocess.run(
-        args,
+        ["curl", "-q", "-sS", "--globoff", option, "@-", "-w", "\n%{http_code}", url],
         cwd=ROOT,
-        text=True,
+        input=private_input.encode("utf-8"),
         capture_output=True,
-        check=True,
+        check=False,
     )
-    return completed.stdout
+    if completed.returncode:
+        raise RuntimeError(f"Google request failed (curl {completed.returncode})")
+    body, separator, status = completed.stdout.rpartition(b"\n")
+    if not separator or not status.isdigit() or len(status) != 3:
+        raise RuntimeError("invalid HTTP status from Google")
+    if not 200 <= int(status) < 300:
+        raise RuntimeError(f"Google request failed (HTTP {int(status)})")
+    try:
+        payload = json.loads(body)
+    except (UnicodeError, ValueError):
+        raise RuntimeError("invalid Google response") from None
+    if not isinstance(payload, dict):
+        raise RuntimeError("unexpected Google response")
+    return payload
 
 
 if __name__ == "__main__":
