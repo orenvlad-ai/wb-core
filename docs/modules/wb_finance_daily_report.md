@@ -34,6 +34,30 @@ retained but is not presented as freshly checked. The latest days remain
 preliminary until a second unchanged fetch. No synthetic daily report is made
 by slicing a weekly report or using operational sales.
 
+## Dated management tax
+
+WebCore maintains the shared schedule under `Настройки → Расчёты → Налоги`.
+The opening rate is 6% from 2025-12-29, followed by 8% from 2026-12-01.
+An operator can add a future rate or supersede one before its start date.
+A revision check, an immutable operation identity and a transaction keep
+retries and simultaneous edits from creating a second change. The latest
+effective rate continues until the next scheduled date.
+
+Finance resolves the rate by operation date on signed sales less returns.
+The projection checks gross sales, refunds and the resulting net separately.
+A quantity-free monetary adjustment requires a full daily revenue breakdown
+independent of unit-cost coverage. Only old v3 weekly aggregates lacking
+daily rows can use a single rate across the entire interval. Missing evidence
+leaves the affected result blank. The Partner report keeps its covered revenue
+basis. Both V3 and V4 use the same calendar at the date being calculated.
+
+Daily HTTP and weekly report reads expose `management_tax`, `profit_after_tax`,
+`margin_after_tax_pct` and the rate breakdown. `profit_after_cogs` and
+`final_margin_pct` retain their pre-tax meaning. Raw reports, stored cost,
+the WB payout and the cycle's original daily proof stay unchanged. Older
+images without a calendar keep their original projections. Reopening
+a report uses the schedule without a new request to Wildberries.
+
 ## Calculation and presentation
 
 Daily and weekly periods share the Finance row classifier, monetary formulas,

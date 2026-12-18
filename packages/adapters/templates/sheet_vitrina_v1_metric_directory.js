@@ -8,7 +8,9 @@ window.WbcMetricDirectory = (() => {
   const pageSize = 12;
   const display = {shown: "Показано", collapsed: "Свёрнуто", hidden: "Скрыто"};
   const labels = {display: "Моя витрина", group: "Группа", rule: "Правило полноты"};
-  const stock = "Товар в ассортименте на дату. Достаточно положительного остатка WB, FBS или заказа за день.";
+  const stock = "Достаточно остатка WB или FBS в любой момент дня либо заказа. Учитываем ассортимент на дату и новые SKU до решения.";
+  const roles = {main: "Основные данные", finance: "Финансы WB", deferred: "Отдельная проверка выкупа",
+    reference: "Справочно", retired: "Выводится из работы", unknown: "Требуется сверка"};
   const selected = new Set();
   let data, page = 0, result = [], sorting = "", reverse = false, busy = false, rulesTab = false;
   let prefBusy = false;
@@ -124,7 +126,7 @@ window.WbcMetricDirectory = (() => {
     el("rbody").innerHTML = Object.entries(data.rules).map(([key, rule]) =>
       '<tr><td><button type="button" class="name" data-rule="' + esc(key) + '">' + esc(rule.name) +
       '</button></td><td class="rdesc">' + (rule.condition ? stock : "Условие не задано") +
-      '</td><td>Не задано</td><td><button type="button" class="link" data-linked="' + esc(key) +
+      '</td><td>По метрике</td><td><button type="button" class="link" data-linked="' + esc(key) +
       '" aria-label="' + esc("Связанные метрики · " + rule.name) + '">' + linked(key).length + "</button></td></tr>").join("");
     updateSelection();
   }
@@ -137,7 +139,7 @@ window.WbcMetricDirectory = (() => {
     feedback();
   }
   function dialog(title, body, actions) {
-    el("tip").hidden = true;
+    hideTooltip();
     el("title").textContent = title;
     el("edit").innerHTML = body;
     el("actions").replaceChildren(...actions);
@@ -147,11 +149,14 @@ window.WbcMetricDirectory = (() => {
   }
   const dismiss = () => button("Отмена", () => box.close());
   function card(row) {
-    const levels = [row.total && "Итого и группы", row.sku && "SKU"].filter(Boolean).join(" · ");
+    const policy = row.policy;
+    const levels = [policy.levels.TOTAL && "Итого", policy.levels.GROUP && "Группы",
+      policy.levels.SKU && "SKU"].filter(Boolean).join(" · ");
     const actions = [button(row.archived ? "Вернуть из архива" : "В архив", () =>
       preview({action: row.archived ? "restore" : "archive", ids: [row.id]}), "danger")];
     actions[0].disabled = !data.admin;
-    dialog(row.name, '<p class="dtext">' + esc(levels) + '</p><p class="dtext">' + esc(row.source) +
+    dialog(row.name, '<p class="dtext">' + esc([roles[policy.role], levels, policy.deadline].filter(Boolean).join(" · ")) +
+      '</p><p class="dtext">' + esc(row.source) +
       '</p><div class="fields">' + ["group", "rule", "display"].map(key =>
       "<label>" + labels[key] + field(row, key) + "</label>").join("") + "</div>", actions);
   }
@@ -171,7 +176,7 @@ window.WbcMetricDirectory = (() => {
       esc((copy ? "Копия · " : "") + rule.name) + '"' + (canEdit ? "" : " disabled") +
       '></label><label>Условие<select id="mt-condition"' + (canEdit && !copy ? "" : " disabled") + ">" +
       options({"": "Не задано", stock: "Остаток или заказ"}, rule.condition) +
-      '</select></label></div><p class="dtext" id="mt-condition-hint"></p><p class="dtext">Действие при пропуске и срок не заданы.</p>' +
+      '</select></label></div><p class="dtext" id="mt-condition-hint"></p><p class="dtext">Срок и влияние пропуска указаны в карточке метрики.</p>' +
       (key && !copy ? linkedList(linked(key).map(r => r.name)) : ""), actions);
     el("condition").onchange = () => { el("condition-hint").textContent = el("condition").value ? stock : ""; };
     el("condition").onchange();
@@ -274,9 +279,15 @@ window.WbcMetricDirectory = (() => {
         box.close(); tab(false); el("rule").value = key; el("group").value = el("find").value = el("view").value = ""; filtered();
       })]);
   });
+  let tooltipOwner = null;
+  function hideTooltip() {
+    tooltipOwner = null;
+    el("tip").hidden = true;
+  }
   function tooltip(event) {
     const node = event.target.closest("[data-tooltip]");
     if (!node || box.open) return;
+    tooltipOwner = node;
     const tip = el("tip"), rect = node.getBoundingClientRect();
     tip.textContent = node.dataset.tooltip;
     tip.hidden = false;
@@ -284,7 +295,13 @@ window.WbcMetricDirectory = (() => {
     tip.style.top = (rect.bottom + tip.offsetHeight + 12 < innerHeight ? rect.bottom + 5 : rect.top - tip.offsetHeight - 5) + "px";
   }
   for (const key of ["mouseover", "focusin"]) root.addEventListener(key, tooltip);
-  for (const key of ["mouseout", "focusout", "keydown", "scroll"]) root.addEventListener(key, () => el("tip").hidden = true, true);
+  root.addEventListener("mouseout", event => {
+    // A layout change can deliver a sibling's mouseout after keyboard focus moved.
+    if (!tooltipOwner?.contains(event.target) || tooltipOwner.contains(event.relatedTarget) ||
+        tooltipOwner.contains(document.activeElement)) return;
+    hideTooltip();
+  }, true);
+  for (const key of ["focusout", "keydown", "scroll"]) root.addEventListener(key, hideTooltip, true);
   document.querySelector('[data-settings-tab-button="metrics"]').hidden = !config.metric_directory_path;
 
   const descriptions = {

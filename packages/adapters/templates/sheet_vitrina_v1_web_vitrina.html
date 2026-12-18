@@ -3987,6 +3987,28 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .daily-sales-cell {
+      font: inherit; font-variant-numeric: tabular-nums; color: inherit;
+      background: none; cursor: pointer; border: 0; padding: 3px 4px; border-radius: 4px;
+    }
+    .daily-sales-cell:hover, .daily-sales-cell:focus-visible { background: var(--accent-soft); }
+    .daily-sales-cell[data-sales-state="missing_cost"] { color: var(--error-text); background: var(--error-bg); font-weight: 700; }
+    .daily-sales-cell[data-sales-state="partial"], .daily-sales-cell[data-sales-state="error"],
+    .daily-sales-cell[data-sales-state="stale"], .daily-sales-cell[data-sales-state="scope"],
+    .daily-sales-cell[data-sales-state="preliminary"] { color: var(--warning-text); }
+    #daily-sales-dialog {
+      background: var(--panel-bg); color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 14px; padding: 22px; width: min(510px, 94vw); max-height: 80vh; box-shadow: var(--shadow);
+    }
+    #daily-sales-dialog::backdrop { background: rgba(0,0,0,.58); }
+    #daily-sales-dialog h3 { margin: 0; font-size: 17px; }
+    #daily-sales-dialog p { font-size: 13px; line-height: 1.5; color: var(--muted-strong); }
+    #daily-sales-dialog strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+    #daily-sales-dialog article { border-top: 1px solid var(--border); padding: 14px 0; font-size: 14px; }
+    #daily-sales-dialog article b { display: flex; justify-content: space-between; gap: 15px; overflow-wrap: anywhere; }
+    #daily-sales-dialog article small { display: block; margin-top: 6px; color: var(--muted); font-size: 13px; }
+    #daily-sales-dialog form { text-align: right; margin-top: 12px; }
+
     .card-rating-value {
       display: inline-flex;
       align-items: center;
@@ -4540,6 +4562,7 @@
       color: var(--success-text);
     }
 
+    #notification-products ~ * { display: none !important; }
     .ads-panel {
       display: grid;
       gap: 14px;
@@ -5968,13 +5991,65 @@
     }
 
     .table-heading-row, .table-heading-row.is-history { grid-template-columns: minmax(130px, 1fr) auto; }
-    .table-snapshot-summary { margin-inline-end: 4px; font-variant-numeric: tabular-nums; }
+    .day-summary { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+    .day-indicator, .table-snapshot-summary { margin-inline-end: 4px; }
+    .table-snapshot-summary { font-variant-numeric: tabular-nums; }
+    .day-indicator {
+      position: relative;
+      appearance: none;
+      width: 16px;
+      height: 10px;
+      box-sizing: border-box;
+      flex: none;
+      min-height: 0;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      background: linear-gradient(to right, var(--day-main, #A6A9AF) 70%, var(--day-finance, #A6A9AF) 70%);
+    }
+    .day-indicator::before { content: ""; position: absolute; inset: -8px -5px; }
+    .day-tooltip {
+      position: fixed;
+      z-index: 5000;
+      width: max-content;
+      max-width: calc(100vw - 16px);
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      background: var(--control-bg);
+      box-shadow: 0 3px 6px #0003;
+      font-size: 12px;
+      line-height: 1.6;
+      pointer-events: none;
+      overflow-wrap: anywhere;
+    }
+    .day-tooltip > div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .day-dialog {
+      width: min(520px, calc(100vw - 32px));
+      max-height: 82vh;
+      background: var(--control-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      text-align: left;
+    }
+    .day-dialog::backdrop { background: #0007; }
+    .day-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .day-dialog h2 { margin: 0; font-size: 18px; }
+    .day-dialog section { margin-top: 16px; border-top: 1px solid var(--border); }
+    .day-dialog h3 { margin: 14px 0 8px; font-size: 14px; }
+    .day-dialog p, .day-dialog dl { margin: 6px 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+    .day-dialog dl { display: grid; grid-template-columns: 36% 1fr; gap: 5px 8px; }
+    .day-dialog dt { color: var(--muted); }
+    .day-dialog dd { margin: 0; }
     @media (min-width: 651px) and (max-width: 900px) {
       .table-heading-row.is-history .table-heading-left,
       .table-heading-row.is-history .table-heading-right { width: auto; }
     }
-    @media (max-width: 449px) {
-      .table-snapshot-summary { margin-inline-end: 2px; }
+    @media (max-width: 480px) {
+      .day-indicator, .table-snapshot-summary { margin-inline-end: 2px; }
       .table-summary-line { padding-inline: 5px; border-radius: 10px; }
       .table-summary-token {
         max-width: calc(17ch + 1px);
@@ -5983,10 +6058,13 @@
         text-align: center;
         line-height: 1.1;
       }
-      .table-heading-right .table-header-controls { flex: 1 1 128px; max-width: 222px; }
+      .table-heading-right .table-header-controls { flex: 1 1 36%; max-width: 222px; }
       .table-header-controls .toolbar-field-range { min-width: 0; }
       .table-header-controls .history-compact-control { padding: 2px 5px; gap: 4px; min-height: 30px; }
       .table-header-controls .history-control-label { white-space: normal; line-height: 1.1; }
+    }
+    @media (max-width: 340px) {
+      .table-header-controls .history-compact-control { padding-inline: 3px; gap: 2px; }
     }
     @media (max-height: 720px), (max-width: 480px) and (max-height: 820px) {
       .is-history .history-popover { padding: 8px; }
@@ -6044,6 +6122,11 @@
 <!-- OPERATOR_POLICY_ASSET -->
 </head>
 <body>
+  <dialog id="daily-sales-dialog" aria-labelledby="daily-sales-heading">
+    <h3 id="daily-sales-heading">Продажи без себестоимости</h3>
+    <div id="daily-sales-content"></div>
+    <form method="dialog"><button class="button ghost">Закрыть</button></form>
+  </dialog>
   <main class="page" data-web-vitrina-page="web_vitrina_page_composition">
     <header class="shell-header">
       <nav class="unified-tab-strip" role="tablist" aria-label="Разделы WebCore">
@@ -6096,8 +6179,11 @@
               <span class="table-object-indicator" data-table-object-label hidden>Итого</span>
             </div>
             <div class="table-heading-right" data-table-heading-right>
-              <div class="table-snapshot-summary" data-table-snapshot-summary hidden>
-                <p class="table-summary-line" data-table-summary-line hidden></p>
+              <div class="day-summary">
+                <button type="button" class="day-indicator" data-day-indicator aria-label="Полнота дня" aria-describedby="day-tooltip" aria-haspopup="dialog" aria-controls="day-dialog"></button>
+                <div class="table-snapshot-summary" data-table-snapshot-summary hidden>
+                  <p class="table-summary-line" data-table-summary-line hidden></p>
+                </div>
               </div>
               <div class="table-header-controls" data-table-header-controls>
                 <div class="toolbar-field toolbar-field-range">
@@ -7592,6 +7678,14 @@
     </section>
   </div>
 
+  <div id="day-tooltip" class="day-tooltip" role="tooltip" hidden></div>
+  <dialog class="day-dialog" id="day-dialog" aria-labelledby="day-heading">
+    <header>
+      <h2 id="day-heading">Полнота дня</h2>
+      <form method="dialog"><button class="button secondary" type="submit">Закрыть</button></form>
+    </header>
+    <div data-day-details></div>
+  </dialog>
   <script>
     const WEB_VITRINA_CONFIG = __SHEET_VITRINA_V1_WEB_VITRINA_CONFIG_JSON__;
     // CNY belongs to supply. The cash frame always requires its own explicit grant.
@@ -8033,6 +8127,8 @@
     const METRIC_DISPLAY_STATUSES = new Set(["shown", "collapsed", "hidden"]);
     const METRIC_PRESENTATION_VERSION = 5;
     const retiredMetricKeys = new Set(WEB_VITRINA_CONFIG.retired_metric_keys || []);
+    // Keep dormant choices in the personal document without exposing the rows.
+    const preservedRetiredPreferences = new Set(WEB_VITRINA_CONFIG.preserved_retired_preferences || []);
     let archiveUnavailable = false;
     let archivedMetricKeys = new Set(WEB_VITRINA_CONFIG.archived_metric_keys || []);
     function metricExcluded(key) {
@@ -8530,6 +8626,7 @@
           pendingBaseRevision: null,
           pendingBaseConfig: null,
           desiredConfig: null,
+          pendingMetricEdits: null,
           materializedConfig: null,
           dirty: false,
           retryCount: 0,
@@ -9075,6 +9172,11 @@
     }
     if (tableBodyNode) {
       tableBodyNode.addEventListener("click", function(event) {
+        const salesButton = event.target.closest(".daily-sales-cell");
+        if (salesButton) {
+          openDailySales(salesButton.closest("td"));
+          return;
+        }
         const skuButton = event.target.closest("[data-open-vitrina-sku]");
         if (skuButton) {
           event.preventDefault();
@@ -10081,6 +10183,7 @@
     function initialUnifiedTab() {
       const params = new URLSearchParams(window.location.search);
       const tab = params.get("tab") || window.location.hash.slice(1);
+      if (tab === "sources-sessions") return normalizeUnifiedTab(SETTINGS_UNIFIED_TAB);
       if (tab) return normalizeUnifiedTab(tab);
       if (WEB_VITRINA_CONFIG.initial_tab_is_route_explicit === true) return defaultAllowedUnifiedTab();
       return normalizeUnifiedTab(readPersistedUnifiedTab() || defaultAllowedUnifiedTab());
@@ -10526,6 +10629,7 @@
       if (!vitrinaRuntimeReady || !isVitrinaTabActive()) {
         return;
       }
+      if (!wasVitrinaActive || !vitrinaRuntimeStarted) dayIndicator.refresh();
       if (!vitrinaRuntimeStarted) {
         vitrinaRuntimeStarted = true;
         loadInitialVitrinaComposition();
@@ -12496,6 +12600,7 @@
     function ensureSettingsEmbed() {
       if (settingsEmbedFrame?.getAttribute("src")) {
         settingsEmbedFrame.contentWindow?.postMessage({type: "wbc_refresh_directory"}, location.origin);
+        settingsEmbedFrame.contentWindow?.postMessage({type: "wbc_refresh_login"}, location.origin);
       }
       if (!settingsEmbedFrame || settingsEmbedFrame.getAttribute("src")) {
         return;
@@ -12504,6 +12609,11 @@
       url.searchParams.set("wbc_diagnostics", canOpenWorkspace("vitrina") ? "1" : "0");
       url.searchParams.set("wbc_fbs_archive", canOpenWorkspace("warehouses") ? "1" : "0");
       url.searchParams.set("embedded", "1");
+      const bot = new URLSearchParams(location.search).get("bot");
+      if (location.hash === "#sources-sessions" || ["buyer", "seller"].includes(bot)) {
+        url.hash = "sources-sessions";
+        if (["buyer", "seller"].includes(bot)) url.searchParams.set("bot", bot);
+      }
       settingsEmbedFrame.setAttribute("src", url.toString());
     }
 
@@ -12834,7 +12944,8 @@
       if (metricKey === "ctr") return WB_OPEN_IMPRESSION_EXPLANATION;
       if (metricKey === "avg_position_avg") return "У всех карточек с известной позицией за день одинаковый вес.";
       if (metricKey === "weighted_search_position") return "Вес каждой позиции — все заказы карточки за день в штуках. Карточки с нулём заказов не влияют на результат.";
-      if (["avg_addToCartConversion","avg_cartToOrderConversion"].includes(metricKey)) return "Среднее значение по SKU с доступными данными.";
+      if (metricKey === "avg_addToCartConversion") return "Сумма добавлений в корзину / сумма открытий одних и тех же карточек.";
+      if (metricKey === "avg_cartToOrderConversion") return "Сумма заказов / сумма добавлений в корзину одних и тех же карточек.";
       if (metricKey === AUTH_DISCOUNT_SKU_KEY || metricKey === AUTH_DISCOUNT_TOTAL_KEY) return AUTH_DISCOUNT_EXPLANATION;
       return "";
     }
@@ -13044,9 +13155,17 @@
         state.metricPresentation.highlightMetricKeys,
         SKU_METRIC_HIGHLIGHT_PALETTE.length
       );
-      const next = sanitizeSkuMetricHighlightKeys(previous);
+      const visible = new Set(sanitizeSkuMetricHighlightKeys(previous));
+      const selection = state.metricPresentation.skuMetricSelection;
+      const preset = selection.mode === "preset" ? skuMetricPresetById(selection.presetId) : null;
+      const next = previous.filter(function(key) {
+        if (visible.has(key) || preservedRetiredPreferences.has(key)) return true;
+        const onPage = state.metricPresentation.logicalIdByScopedKey.has(scopedMetricLookupKey("sku", key));
+        return !onPage && !retiredMetricKeys.has(key)
+          && (preset ? preset.metricKeys.includes(key) : selection.all || selection.metricKeys.includes(key));
+      });
       state.metricPresentation.highlightMetricKeys = next;
-      return !sameMetricKeyList(previous, next);
+      return sameMetricKeyList(previous, next) ? null : {highlights: {before: previous, after: next}};
     }
 
     function reconcileDraftSkuMetricHighlightKeys() {
@@ -13106,19 +13225,13 @@
         ? new Set()
         : new Set(selectedKeys);
       state.filters.metric = ALL_VALUE;
-      state.metricPresentation.skuMetricSelection = {
-        mode: selectionMode,
-        presetId: presetId,
-        all: selectedKeys.length >= metricKeys.length,
-        metricKeys: selectionMode === "manual" ? selectedKeys.slice() : []
-      };
+      // selectedKeys is the visible subset. The saved selection changes only on Apply.
       state.filters.draftHighlightMetricKeys = uniqueMetricKeys(
         state.metricPresentation.highlightMetricKeys,
         SKU_METRIC_HIGHLIGHT_PALETTE.length
       );
-      if (reconcileSkuMetricHighlightKeys()) {
-        persistMetricPresentation();
-      }
+      const highlightEdit = reconcileSkuMetricHighlightKeys();
+      if (highlightEdit) persistMetricPresentation({metricEdits: [highlightEdit]});
       syncDraftMetricHighlightsFromApplied();
     }
 
@@ -13143,7 +13256,7 @@
       };
     }
 
-    function refreshSkuMetricFilterState(payload) {
+    function refreshSkuMetricFilterState(payload, persistHighlights = true) {
       const nextMetricKeys = metricFilterKeys(payload);
       const previousMetricKeys = state.filters.metricKeys || [];
       const previousSelected = state.filters.selectedMetricKeys || new Set(previousMetricKeys);
@@ -13198,9 +13311,7 @@
       reconcileDraftSkuMetricHighlightKeys();
       state.filters.metric = ALL_VALUE;
       renderSkuMetricOptions(payload);
-      if (highlightChanged) {
-        persistMetricPresentation();
-      }
+      if (highlightChanged && persistHighlights) persistMetricPresentation({metricEdits: [highlightChanged]});
     }
 
     function buildMetricPresentationStorageKey(payload) {
@@ -14263,6 +14374,7 @@
         serverConfig.updatedAt = String((payload && payload.updated_at) || "");
         serverConfig.config = normalizedConfig;
         serverConfig.desiredConfig = null;
+        serverConfig.pendingMetricEdits = null;
         serverConfig.pendingBaseConfig = null;
         serverConfig.materializedConfig = null;
         serverConfig.dirty = false;
@@ -14555,22 +14667,24 @@
       return result;
     }
 
+    function metricIdOnPage(model, id) {
+      if (model.logicalById.has(id)) return id;
+      const [kind, first, second] = String(id).split("::");
+      const lookup = (scope, key) => model.logicalIdByScopedKey.get(scopedMetricLookupKey(scope, key));
+      if (kind === "pair") {
+        const total = lookup("total", first), sku = lookup("sku", second);
+        if (total && !sku && total === "total::" + first) return total;
+        if (sku && !total && sku === "sku::" + second) return sku;
+      } else if (kind === "sku" || kind === "total") {
+        return lookup(kind, first) || id;
+      }
+      return id;
+    }
+
     function alignPersistedMetricScopes(model, saved) {
       // The directory sees the complete catalog. A bounded initial page may have only one side.
       if (!saved || !saved.presentation || saved.version < 4) return saved;
-      const current = id => {
-        if (model.logicalById.has(id)) return id;
-        const [kind, first, second] = String(id).split("::");
-        const lookup = (scope, key) => model.logicalIdByScopedKey.get(scopedMetricLookupKey(scope, key));
-        if (kind === "pair") {
-          const total = lookup("total", first), sku = lookup("sku", second);
-          if (total && !sku && total === "total::" + first) return total;
-          if (sku && !total && sku === "sku::" + second) return sku;
-        } else if (kind === "sku" || kind === "total") {
-          return lookup(kind, first) || id;
-        }
-        return id;
-      };
+      const current = id => metricIdOnPage(model, id);
       const prior = saved.presentation;
       const display = {};
       for (const [id, value] of Object.entries(prior.display || {})) {
@@ -14587,7 +14701,8 @@
     function savedMetricsOutsidePage(model, saved) {
       if (!saved) return null;
       // Permanent retirements are distinct from a reversible directory archive.
-      const retained = id => !id.split("::").slice(1).some(key => retiredMetricKeys.has(key));
+      const retained = id => !id.split("::").slice(1).some(key =>
+        retiredMetricKeys.has(key) && !preservedRetiredPreferences.has(key));
       const absent = id => !model.logicalById.has(id) && retained(id);
       const {order = [], display = {}} = saved.presentation || {};
       const outside = {
@@ -14817,7 +14932,7 @@
           groupKeys.push("weighted_search_position");
         }
       }
-      pruneExpandedMetricPresentationAnchors();
+      // A saved anchor can temporarily have no children in this page or row filter.
       if (options?.projectConfig) return metricPresentationStoragePayload();
       persistMetricPresentation({skipServer: true});
       if (
@@ -14948,8 +15063,27 @@
     function persistMetricPresentation(options) {
       const normalizedOptions = options || {};
       const storageKey = state.metricPresentation.storageKey;
-      const payload = metricPresentationStoragePayload();
-      writeMetricPresentationLocalCache(storageKey, payload);
+      const serverConfig = state.metricPresentation.serverConfig;
+      // Replay explicit edits on the complete document, including after a 409.
+      // Page defaults and partial SKU selections are only used to render the table.
+      if (!normalizedOptions.skipServer) {
+        const canEditStored = normalizedOptions.metricEdits
+          && serverConfig.config?.version === METRIC_PRESENTATION_VERSION
+          && (!serverConfig.dirty || serverConfig.pendingMetricEdits);
+        serverConfig.pendingMetricEdits = canEditStored
+          ? (serverConfig.pendingMetricEdits || []).concat(normalizedOptions.metricEdits)
+          : null;
+      }
+      const payload = serverConfig.pendingMetricEdits
+        ? applyStoredMetricEdits(serverConfig.config, serverConfig.pendingMetricEdits)
+        : metricPresentationStoragePayload();
+      // A render may add page-only defaults. Keep the last complete document for offline reads.
+      let cache = payload;
+      if (normalizedOptions.skipServer && !serverConfig.dirty) {
+        const stored = serverConfig.config || (!serverConfig.available && readPersistedMetricPresentation(storageKey));
+        if (stored?.version === METRIC_PRESENTATION_VERSION) cache = serializeMetricPresentationConfig(stored);
+      }
+      writeMetricPresentationLocalCache(storageKey, cache);
       if (normalizedOptions.skipServer) {
         if (!state.metricPresentation.serverConfig.dirty) {
           state.metricPresentation.serverConfig.materializedConfig = payload;
@@ -14958,7 +15092,6 @@
         }
         return;
       }
-      const serverConfig = state.metricPresentation.serverConfig || {};
       if (!serverConfig.dirty) {
         serverConfig.pendingBaseConfig = serverConfig.materializedConfig
           || serverConfig.config
@@ -15092,6 +15225,7 @@
         : null;
       serverConfig.pendingBaseRevision = null;
       const baseRevision = explicitBaseRevision === null ? (Number(serverConfig.revision) || 0) : explicitBaseRevision;
+      const sentMetricEdits = serverConfig.pendingMetricEdits;
       const configPayloadNormalized = metricPresentationConfigOrEmpty(serverConfig.desiredConfig);
       const configPayload = serializeMetricPresentationConfig(configPayloadNormalized);
       const baseConfigPayload = metricPresentationConfigOrEmpty(
@@ -15124,14 +15258,15 @@
           const project = config => state.composition && config
             ? initializeMetricPresentation(state.composition, {projectConfig: config})
             : config;
-          const base = project(baseConfigPayload);
-          const remote = project(serverConfig.config);
-          serverConfig.desiredConfig = rebaseMetricPresentationConfig(
-            base,
-            latestLocalPayload,
-            remote
-          );
-          serverConfig.pendingBaseConfig = remote;
+          if (serverConfig.pendingMetricEdits && serverConfig.config) {
+            serverConfig.desiredConfig = applyStoredMetricEdits(serverConfig.config, serverConfig.pendingMetricEdits);
+            serverConfig.pendingBaseConfig = serverConfig.config;
+          } else {
+            const base = project(baseConfigPayload);
+            const remote = project(serverConfig.config);
+            serverConfig.desiredConfig = rebaseMetricPresentationConfig(base, latestLocalPayload, remote);
+            serverConfig.pendingBaseConfig = remote;
+          }
           serverConfig.pendingBaseRevision = Number(serverConfig.revision) || 0;
           serverConfig.dirty = true;
           if (state.composition && serverConfig.config) {
@@ -15149,9 +15284,14 @@
         serverConfig.config = normalizePersistedMetricPresentation(payload && payload.config) || configPayloadNormalized;
         serverConfig.status = "ok";
         serverConfig.lastError = "";
+        if (sentMetricEdits && serverConfig.pendingMetricEdits) {
+          // Edits made after dispatch still belong to the next revision.
+          serverConfig.pendingMetricEdits = serverConfig.pendingMetricEdits.slice(sentMetricEdits.length);
+        }
         const latestLocalPayload = metricPresentationConfigOrEmpty(serverConfig.desiredConfig || configPayloadNormalized);
         if (metricPresentationJsonEqual(latestLocalPayload, configPayloadNormalized)) {
           serverConfig.desiredConfig = null;
+          serverConfig.pendingMetricEdits = null;
           serverConfig.pendingBaseConfig = null;
           serverConfig.materializedConfig = serverConfig.config;
           serverConfig.dirty = false;
@@ -15160,11 +15300,9 @@
           serverConfig.retryExhausted = false;
           serverConfig.saveStatus = "saved";
         } else {
-          serverConfig.desiredConfig = rebaseMetricPresentationConfig(
-            configPayloadNormalized,
-            latestLocalPayload,
-            serverConfig.config
-          );
+          serverConfig.desiredConfig = serverConfig.pendingMetricEdits
+            ? applyStoredMetricEdits(serverConfig.config, serverConfig.pendingMetricEdits)
+            : rebaseMetricPresentationConfig(configPayloadNormalized, latestLocalPayload, serverConfig.config);
           serverConfig.pendingBaseConfig = serverConfig.config;
           serverConfig.pendingBaseRevision = Number(serverConfig.revision) || 0;
           serverConfig.savePending = true;
@@ -15189,6 +15327,64 @@
     function normalizeRowMetricAllowlists(candidate) {
       const source = candidate && typeof candidate === "object" ? candidate : {};
       return {group: uniqueMetricKeys(source.group, 500), sku: uniqueMetricKeys(source.sku, 500)};
+    }
+
+    function metricRowEdits(draft) {
+      const edits = [];
+      for (const level of ["group", "sku"]) {
+        const before = draft.base.row_metric_allowlists[level];
+        const after = draft.rowMetricAllowlists[level];
+        const clear = draft.clearedLevels.has(level);
+        const add = clear ? after.slice() : after.filter(key => !before.includes(key));
+        const remove = clear ? [] : before.filter(key => !after.includes(key));
+        if (clear || add.length || remove.length) edits.push({level, clear, add, remove});
+      }
+      return edits;
+    }
+
+    function applyStoredMetricEdits(stored, edits) {
+      const payload = serializeMetricPresentationConfig(stored);
+      for (const edit of edits) {
+        if (edit.presentation) {
+          applyStoredPresentationEdit(payload.presentation, edit.presentation);
+        } else if (edit.highlights) {
+          payload.sku_highlight_metric_keys = mergeMetricPresentationOrderedValues(
+            edit.highlights.before, edit.highlights.after, payload.sku_highlight_metric_keys,
+            SKU_METRIC_HIGHLIGHT_PALETTE.length
+          );
+        } else if (edit.anchors) {
+          payload.expanded_anchors = mergeMetricPresentationOrderedValues(
+            edit.anchors.before, edit.anchors.after, payload.expanded_anchors, 500
+          );
+        } else {
+          const keys = new Set(edit.clear ? [] : payload.row_metric_allowlists[edit.level]);
+          for (const key of edit.remove) keys.delete(key);
+          for (const key of edit.add) keys.add(key);
+          payload.row_metric_allowlists[edit.level] = Array.from(keys);
+        }
+      }
+      return payload;
+    }
+
+    function applyStoredPresentationEdit(stored, {before, after}) {
+      // A single visible scope may stand for a stored pair. Touch only the IDs
+      // represented by an edited row, preserving other slots and absent settings.
+      const aliases = new Map();
+      for (const id of new Set(stored.order.concat(Object.keys(stored.display)))) {
+        const visible = metricIdOnPage(state.metricPresentation, id);
+        if (!aliases.has(visible)) aliases.set(visible, []);
+        aliases.get(visible).push(id);
+      }
+      for (const [id, status] of Object.entries(after.display)) {
+        if (status !== before.display[id]) {
+          for (const target of aliases.get(id) || [id]) stored.display[target] = status;
+        }
+      }
+      if (!metricPresentationJsonEqual(before.order, after.order)) {
+        const storedOrder = ids => ids.flatMap(id => aliases.get(id) || [id]);
+        stored.order = mergeMetricPresentationOrderedValues(storedOrder(before.order), storedOrder(after.order), stored.order, 500);
+      }
+      if (before.manual !== after.manual) stored.manual = after.manual;
     }
 
     function metricPresentationEditingState() {
@@ -15264,6 +15460,7 @@
         unifiedDisplay: Object.assign({}, base.presentation.display),
         unifiedManual: base.presentation.manual,
         rowMetricAllowlists: normalizeRowMetricAllowlists(base.row_metric_allowlists),
+        clearedLevels: new Set(),
         reset: false
       };
       state.metricPresentation.listFilter = "except_hidden";
@@ -15319,6 +15516,11 @@
         local.expanded_anchors = [];
         local.sku_highlight_metric_keys = [];
       }
+      const metricEdits = metricRowEdits(draft);
+      const presentationChanged = !metricPresentationJsonEqual(draft.base.presentation, local.presentation);
+      if (presentationChanged) {
+        metricEdits.push({presentation: {before: draft.base.presentation, after: local.presentation}});
+      }
       const merged = rebaseMetricPresentationConfig(draft.base, local, buildMetricPresentationPersistedPayload());
       state.metricPresentation.unifiedOrder = merged.presentation.order;
       state.metricPresentation.unifiedDisplay = merged.presentation.display;
@@ -15327,9 +15529,17 @@
       state.metricPresentation.expandedAnchors = new Set(merged.expanded_anchors);
       state.metricPresentation.highlightMetricKeys = merged.sku_highlight_metric_keys;
       closeMetricPresentationModal();
-      pruneExpandedMetricPresentationAnchors();
-      if (state.composition) { refreshSkuMetricFilterState(state.composition); }
-      persistMetricPresentation();
+      if (presentationChanged || draft.reset) pruneExpandedMetricPresentationAnchors();
+      if (state.composition) { refreshSkuMetricFilterState(state.composition, false); }
+      if (presentationChanged) {
+        const applied = buildMetricPresentationPersistedPayload();
+        for (const [edit, field] of [["anchors", "expanded_anchors"], ["highlights", "sku_highlight_metric_keys"]]) {
+          if (!metricPresentationJsonEqual(draft.base[field], applied[field])) {
+            metricEdits.push({[edit]: {before: draft.base[field], after: applied[field]}});
+          }
+        }
+      }
+      persistMetricPresentation({metricEdits: draft.reset ? null : metricEdits});
       renderTable();
     }
 
@@ -15501,7 +15711,9 @@
       const clear = event.target.closest("[data-metric-level-clear]");
       if (clear && state.metricPresentation.draft) {
         event.preventDefault();
-        state.metricPresentation.draft.rowMetricAllowlists[clear.getAttribute("data-metric-level-clear")] = [];
+        const level = clear.getAttribute("data-metric-level-clear");
+        state.metricPresentation.draft.rowMetricAllowlists[level] = [];
+        state.metricPresentation.draft.clearedLevels.add(level);
         renderMetricPresentationPanel(state.composition);
         return;
       }
@@ -18662,6 +18874,16 @@
         title += " · " + label + " по сравнению с предыдущим днём";
         content = '<span class="card-rating-value">' + content + '<span data-rating-trend="' + trend + '" aria-hidden="true"></span></span>';
       }
+      if (cellDate && (metricKey === "sales_without_cost_rub" || metricKey === "total_sales_without_cost_rub")
+          && !cell.ui_load_state) {
+        const info = dailySalesInfo(row, cell, cellDate);
+        const symbol = {missing_cost:"! ", stale:"! ", error:"! ", scope:"? ", partial:"? ", preliminary:"≈ ", waiting:"… "}[info.status] || "";
+        const shown = cell.value == null || cell.value === "" ? "—" : dailySalesRub(cell.value);
+        title = [shown, cell.presentation_reason, info.note, "Открыть расшифровку"].filter(Boolean)
+          .filter(function(v, i, all) { return all.indexOf(v) === i; }).join(" · ");
+        content = '<button type="button" class="daily-sales-cell" data-sales-state="' + escapeHtml(info.status)
+          + '" aria-haspopup="dialog" aria-label="' + escapeHtml(title) + '">' + escapeHtml(symbol + shown) + '</button>';
+      }
       const ariaLabel = title || formatCellValue(cell, row);
       return (
         '<td class="' +
@@ -18694,10 +18916,93 @@
       );
     }
 
+    function dailySalesRub(value) {
+      return Number(value).toLocaleString("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " ₽";
+    }
+
+    function dailySalesInfo(row, cell, day) {
+      const proof = cell.dailySales || (row.source_provenance_by_date || {})[day];
+      if (proof && proof.contract === "wb_daily_sales_coverage_v1" && proof.day === day) return proof;
+      return {status:"legacy", note:"Сохранённая ячейка прежней версии. Дневная расшифровка недоступна."};
+    }
+
+    function openDailySales(td) {
+      const day = td.dataset.cellDate;
+      const windowed = state.windowV3.manifest;
+      const rows = windowed ? state.windowV3.catalogRows : state.composition.table_surface.rows;
+      const index = rows.findIndex(function(row) { return row.row_id === td.dataset.rowId; });
+      if (index < 0) return;
+      const row = rows[index];
+      const cell = windowed ? windowV3CellForPaint(index, windowed.dates.findIndex(function(d) { return d.date === day; }))
+        : row.values["date:" + day];
+      const info = dailySalesInfo(row, cell, day);
+      const body = document.getElementById("daily-sales-content");
+      body.replaceChildren();
+      function add(parent, tag, text) {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        parent.appendChild(el);
+        return el;
+      }
+      const scope = row.row_kind === "total" ? "Весь магазин" : windowed ? scopeKindLabel(row.row_kind) : cellDisplay(row, "scope_label");
+      add(body, "p", day.split("-").reverse().join(".") + " · " + scope);
+      if (info.amount != null) add(body, "strong", dailySalesRub(info.amount) + " · " + info.units + " шт.");
+      if (info.note) add(body, "p", info.note);
+      if (info.preliminary) add(body, "p", "Дневной отчёт WB предварительный.");
+      if (info.estimated) add(body, "p", "Есть предварительно оценённые продажи. Их сумма сюда не входит.");
+      if (info.units === 0 && !info.note) add(body, "p", "Продаж без оценки нет.");
+      const list = add(body, "div", "");
+      function showIssue(item) {
+        const line = add(list, "article", "");
+        const name = item.nm_id ? "WB " + item.nm_id : "Артикул не распознан";
+        const label = add(line, "b", item.sku && item.sku !== item.nm_id ? item.sku + " · " + name : name);
+        add(label, "span", item.units + " шт." + (item.rub == null ? "" : " · " + dailySalesRub(item.rub)));
+        add(line, "small", item.reason);
+      }
+      (info.issues || []).forEach(showIssue);
+      if (info.issue_count) {
+        const edition = historySnapshotState.edition;
+        const more = add(body, "button", "Загрузка…");
+        more.type = "button";
+        more.className = "button ghost";
+        let offset = 0;
+        async function loadIssues() {
+          more.disabled = true;
+          const url = new URL(WEB_VITRINA_CONFIG.read_path, window.location.origin);
+          url.search = new URLSearchParams({
+            surface: WEB_VITRINA_CONFIG.page_composition_surface, history_snapshot:"1", scope:"daily_sales",
+            date_from:day, date_to:day, edition_id:edition, sales_row_id:row.row_id, offset:String(offset), limit:"100"
+          });
+          try {
+            const response = await fetch(url, {cache:"no-store", headers:{Accept:"application/json"}});
+            const result = await response.json();
+            if (!response.ok || result.edition_id !== edition || result.row_id !== row.row_id ||
+                result.day !== day || result.version !== info.version || result.offset !== offset ||
+                result.count !== info.issue_count || !Array.isArray(result.issues) || !result.issues.length) {
+              throw new Error("Не удалось подтвердить версию расшифровки.");
+            }
+            result.issues.forEach(showIssue);
+            offset += result.issues.length;
+            more.hidden = offset >= result.count;
+            more.disabled = false;
+            more.textContent = "Показать ещё · " + offset + " из " + result.count;
+          } catch (error) {
+            more.replaceWith("Расшифровка этой версии недоступна. Обновите витрину.");
+          }
+        }
+        more.addEventListener("click", loadIssues);
+        loadIssues();
+      }
+      add(body, "p", "Сумма продаж по дневному отчёту WB без возвратов. На закрытие дня не влияет.");
+      document.getElementById("daily-sales-dialog").showModal();
+    }
+
     function cardRatingTrend(row, day, cell) {
       const previousDay = shiftIsoDate(day, -1);
       const previous = row.values["date:" + previousDay];
       const boundary = row.rating_predecessor;
+      const formula = (item) => String((item && item.quality_label) || "");
+      if (formula(cell) !== formula(previous || boundary)) return "";
       const priorValue = previous
         ? (previous.presentation_state === "unavailable" ? null : previous.value)
         : (boundary && boundary.date === previousDay ? boundary.value : null);
@@ -18713,7 +19018,8 @@
         return -1;
       }
       const metricKey = String(cellValue(row, "metric_key") || "");
-      const highlightIndex = (state.metricPresentation.highlightMetricKeys || []).indexOf(metricKey);
+      const highlightIndex = (state.metricPresentation.highlightMetricKeys || [])
+        .filter(key => !preservedRetiredPreferences.has(key)).indexOf(metricKey);
       if (highlightIndex < 0 || highlightIndex >= SKU_METRIC_HIGHLIGHT_PALETTE.length) {
         return -1;
       }
@@ -26238,7 +26544,9 @@
                 if (!Array.isArray(entry) || !Number.isInteger(entry[0]) || entry[0] < 0 || entry[0] >= dates.length || byDate.has(entry[0])) {
                   throw new Error("Некорректный индекс ячейки окна.");
                 }
-                byDate.set(entry[0], windowV3CompactCell(fields, defaults, entry));
+                const decoded = windowV3CompactCell(fields, defaults, entry);
+                if (packedRow.daily_sales) decoded.dailySales = packedRow.daily_sales[dates[entry[0]]];
+                byDate.set(entry[0], decoded);
               });
               coveredIndexes.forEach(function(dateIndex, index) {
                 if (currentPair.includes(dateIndex)) {
@@ -28886,7 +29194,7 @@
       skuManagementSubtabButtons.forEach(function(button){const active=button.getAttribute("data-sku-management-subtab")===normalized;button.classList.toggle("is-active",active);button.setAttribute("aria-selected",active?"true":"false");});
       skuManagementSubpanels.forEach(function(panel){panel.hidden=panel.getAttribute("data-sku-management-subpanel")!==normalized;});
       const url=new URL(window.location.href);url.searchParams.set("sku_tab",normalized);window.history.replaceState({},"",url);
-      if(normalized==="inventory-balance")loadInventoryBalance({force:true});else if(normalized==="change-registry")loadChangeRegistry();else if(normalized==="prices")ensurePricesLoaded();else if(normalized==="ads")activateAdsSection(new URL(window.location.href).searchParams.get("ads_tab"));
+      if(normalized==="inventory-balance")loadInventoryBalance({force:true});else if(normalized==="change-registry")loadChangeRegistry();else if(normalized==="prices")ensurePricesLoaded();else if(normalized==="ads"&&!document.getElementById("notification-products"))activateAdsSection(new URL(window.location.href).searchParams.get("ads_tab"));
     }
 
 
@@ -29959,6 +30267,7 @@
       const page=Math.floor(state.skuManagement.historyOffset/state.skuManagement.historyLimit)+1;if(skuManagementHistoryPageNode)skuManagementHistoryPageNode.textContent=String(page);if(skuManagementHistoryPrevButton)skuManagementHistoryPrevButton.disabled=state.skuManagement.historyOffset<=0;if(skuManagementHistoryNextButton)skuManagementHistoryNextButton.disabled=state.skuManagement.historyOffset+state.skuManagement.historyLimit>=state.skuManagement.historyTotal;
     }
 
+    /* VITRINA_DAY_INDICATOR */
     /* BIDDER_SCRIPT */
     /* KEYWORD_CLEANER_SCRIPT */
 

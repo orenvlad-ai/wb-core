@@ -31,6 +31,7 @@
     "operator_next_imports": {"scripts": ["apps/operator_supplier_release_scope_smoke.py", "apps/operator_settings_facilities_smoke.py", "apps/operator_settings_facilities_http_smoke.py", "apps/operator_facility_journal_cycle_smoke.py","apps/operator_manual_ff_stock_smoke.py","apps/operator_manual_ff_stock_http_smoke.py","apps/operator_facility_mappings_smoke.py", "apps/operator_facility_mappings_http_smoke.py", "apps/operator_supplier_contracts_smoke.py", "apps/operator_supplier_contracts_http_smoke.py", "apps/operator_nomenclature_smoke.py", "apps/operator_nomenclature_journal_smoke.py", "apps/operator_compat_uploads_smoke.py", "apps/operator_supplier_shipments_smoke.py", "apps/operator_supplier_shipments_http_smoke.py", "apps/operator_supplier_factual_dates_smoke.py", "apps/fbs_accounting_historical_revision_smoke.py", "apps/fbs_accounting_historical_revision_writer_smoke.py", "apps/fbs_accounting_historical_cohort_smoke.py", "apps/fbs_accounting_historical_stages_smoke.py", "apps/fbs_accounting_historical_publication_smoke.py", "apps/fbs_accounting_historical_history_smoke.py", "apps/business_data_formula_resume_smoke.py", "apps/operator_supplier_processing_smoke.py", "apps/operator_supplier_processing_cohort_smoke.py", "apps/operator_supplier_journal_http_smoke.py", "apps/operator_policy_smoke.py", "apps/operator_policy_http_smoke.py", "apps/operator_policy_history_smoke.py", "apps/operator_external_operations_smoke.py", "apps/operator_policy_journal_smoke.py", "apps/operator_supplier_financial_journal_smoke.py", "apps/operator_feedback_operations_smoke.py", "apps/operator_feedback_forms_browser_smoke.py", "apps/operator_supplier_financial_http_smoke.py", "apps/operator_supplier_financial_native_smoke.py", "apps/operator_supplier_financial_processing_smoke.py", "apps/operator_cny_documents_smoke.py", "apps/operator_cny_documents_processing_smoke.py", "apps/operator_cny_documents_http_smoke.py", "apps/operator_cny_journal_smoke.py", "apps/operator_trade_documents_smoke.py", "apps/operator_trade_documents_http_smoke.py", "apps/operator_trade_journal_smoke.py"], "commands": [], "pip": ["openpyxl==3.1.5"]},
     "payment_pdf_fixtures": {
       "scripts": [
+        "apps/ff_pool_overhead_apply_smoke.py",
         "apps/russian_payment_orders_smoke.py",
         "apps/ff_pool_surfaces_smoke.py",
         "apps/operator_ff_overhead_smoke.py",
@@ -205,6 +206,8 @@
   "groups": {
     "wb_campaign_details": {
       "patterns": [
+        "packages/adapters/search_campaign_observation.py", "packages/application/search_campaign_alerts.py",
+        "apps/search_campaign_alerts_stand_smoke.py",
         "packages/adapters/wb_campaign_details.py", "packages/adapters/ads_bids_block.py",
         "packages/adapters/wb_promotion.py", "packages/adapters/search_cluster_cleaner_wb.py",
         "packages/application/wb_terminal_campaign_archive.py", "packages/application/change_registry_source_acquisition.py",
@@ -214,6 +217,7 @@
       "commands": [
         ["python3", "apps/wb_campaign_details_smoke.py"],
         ["python3", "apps/wb_campaign_cycle_stand_smoke.py"],
+        ["python3", "apps/search_campaign_alerts_stand_smoke.py"],
         ["python3", "apps/wb_terminal_campaign_archive_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
@@ -325,8 +329,8 @@
       "pip": []
     },
     "fbo_notifications_ui": {
-      "patterns": ["packages/adapters/templates/sheet_vitrina_v1_fbo_notifications.js", "packages/adapters/templates/sheet_vitrina_v1_fbo_notification_target.js", "packages/adapters/templates/sheet_vitrina_v1_operator.html", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/adapters/registry_upload_http_entrypoint.py"],
-      "commands": [["python3", "apps/fbo_notifications_ui_http_smoke.py"], ["python3", "apps/fbo_notifications_domain_integration_smoke.py"], ["python3", "apps/webcore_parallel_reads_smoke.py"]],
+      "patterns": ["apps/fbo_notifications_concurrency_smoke.py", "packages/adapters/templates/sheet_vitrina_v1_fbo_notifications.js", "packages/adapters/templates/sheet_vitrina_v1_fbo_notification_target.js", "packages/adapters/templates/sheet_vitrina_v1_operator.html", "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html", "packages/adapters/registry_upload_http_entrypoint.py"],
+      "commands": [["python3", "apps/fbo_notifications_concurrency_smoke.py"], ["python3", "apps/fbo_notifications_ui_http_smoke.py"], ["python3", "apps/fbo_notifications_domain_integration_smoke.py"], ["python3", "apps/webcore_parallel_reads_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
     },
     "fbo_supply_lifecycle": {
@@ -420,7 +424,8 @@
       "commands": [
         ["python3", "apps/sku_catalog_groups_smoke.py"], ["python3", "apps/sku_catalog_consumers_smoke.py"],
         ["python3", "apps/sku_catalog_ui_browser_smoke.py"],
-        ["python3", "apps/cycle_catalog_scopes_smoke.py"], ["python3", "apps/sku_cycle_review_smoke.py"], ["python3", "apps/sku_catalog_snapshot_ui_smoke.py"],
+        ["python3", "apps/cycle_catalog_scopes_smoke.py"], ["python3", "apps/sku_catalog_day_scope_smoke.py"],
+        ["python3", "apps/sku_cycle_review_smoke.py"], ["python3", "apps/sku_catalog_snapshot_ui_smoke.py"],
         ["python3", "apps/operator_nomenclature_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
@@ -606,6 +611,74 @@
         "apps/cycle_memory_smoke.py"
       ],
       "commands": [["python3", "apps/cycle_memory_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "day_closure_integration": {
+      "patterns": [
+        "apps/day_*_smoke.py",
+        "apps/vitrina_day_indicator*_smoke.py",
+        "apps/fbs_candidate_observations_smoke.py",
+        "packages/application/day_*.py",
+        "packages/application/vitrina_day_*.py",
+        "packages/application/metric_day_*.py",
+        "packages/application/wb_fbs_warehouse_registry.py",
+        "packages/application/fbs_candidate_observations.py",
+        "packages/application/cycle_catalog_scopes.py",
+        "packages/application/sheet_vitrina_v1_buyout_percent.py"
+      ],
+      "commands": [
+        ["python3", "apps/day_bundle_cycle_smoke.py"],
+        ["python3", "apps/day_source_reader_smoke.py"],
+        ["python3", "apps/day_ad_evidence_smoke.py"],
+        ["python3", "apps/day_publication_inputs_smoke.py"],
+        ["python3", "apps/day_dated_buyers_smoke.py"],
+        ["python3", "apps/day_buyer_activity_smoke.py"],
+        ["python3", "apps/day_buyer_table_smoke.py"],
+        ["python3", "apps/day_buyer_prior_ready_smoke.py"],
+        ["python3", "apps/day_group_ctr_smoke.py"],
+        ["python3", "apps/day_group_ctr_window_smoke.py"],
+        ["python3", "apps/day_store_ctr_smoke.py"],
+        ["python3", "apps/day_stock_coverage_smoke.py"],
+        ["python3", "apps/day_search_totals_smoke.py"],
+        ["python3", "apps/day_totals_link_smoke.py"],
+        ["python3", "apps/day_cycle_recovery_smoke.py"],
+        ["python3", "apps/day_indicator_delivery_smoke.py"],
+        ["python3", "apps/vitrina_day_indicator_smoke.py"],
+        ["python3", "apps/fbs_candidate_observations_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "day_closure_browser": {
+      "patterns": [
+        "apps/vitrina_day_indicator_browser_smoke.py",
+        "packages/application/vitrina_day_indicator.py",
+        "packages/adapters/templates/sheet_vitrina_v1_web_vitrina.html"
+      ],
+      "commands": [["python3", "apps/vitrina_day_indicator_browser_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0"]
+    },
+    "day_publication": {
+      "patterns": [
+        "apps/day_publication_smoke.py",
+        "apps/day_publication_projection_smoke.py",
+        "apps/day_publication_retention_smoke.py",
+        "packages/application/web_vitrina_history_live_adapter.py",
+        "packages/application/web_vitrina_history_store.py",
+        "packages/application/web_vitrina_history_http_read.py",
+        "packages/application/day_publication*.py",
+        "packages/application/sheet_vitrina_v1_cycle*.py",
+        "packages/application/sheet_vitrina_v1_closed*.py",
+        "packages/application/ready_publication.py",
+        "packages/application/registry_upload_db_backed_runtime.py",
+        "packages/application/registry_upload_http_entrypoint.py",
+        "packages/application/owned_history_worker.py",
+        "apps/web_vitrina_owned_history_worker.py"
+      ],
+      "commands": [
+        ["python3", "apps/day_publication_smoke.py"],
+        ["python3", "apps/day_publication_projection_smoke.py"],
+        ["python3", "apps/day_publication_retention_smoke.py"]
+      ],
       "pip": ["openpyxl==3.1.5"]
     },
     "sheet_vitrina_cycle": {
@@ -842,7 +915,8 @@
         "apps/cleaner_storage_presync_transition.py",
         "apps/registry_upload_http_entrypoint_hosted_runtime.py",
         "packages/application/search_cluster_cleaner_storage_registration.py",
-        "ci/pr1696_presync_assessment_smoke.py"
+        "ci/pr1696_presync_assessment_smoke.py",
+        "ci/fixtures/pr1697/root_storage_policy_v1.json"
       ],
       "commands": [
         ["python3", "ci/pr1696_presync_assessment_smoke.py"]
@@ -933,6 +1007,9 @@
     },
     "warehouse_targeted_operations": {
       "patterns": [
+        "packages/application/warehouse_wb_receipt_cost.py",
+        "packages/application/shared_sku_cost.py",
+        "apps/warehouse_wb_receipt_cost_smoke.py",
         "packages/application/wb_initial_fbs_cost.py",
         "packages/application/wb_initial_fbs_cost_sources.py",
         "apps/warehouse_wb_initial_valuation_smoke.py",
@@ -946,6 +1023,7 @@
         "packages/application/supplier_shipment_factual_correction.py"
       ],
       "commands": [
+        ["python3", "apps/warehouse_wb_receipt_cost_smoke.py"],
         ["python3", "apps/warehouse_functional_smoke.py"],
         ["python3", "apps/warehouse_wb_initial_valuation_smoke.py"],
         ["python3", "apps/warehouse_targeted_replay_smoke.py"]
@@ -957,11 +1035,20 @@
         "packages/application/canonical_wb_cost_resolver.py",
         "packages/application/sheet_vitrina_v1_live_plan.py",
         "apps/finance_daily_absence_smoke.py",
+        "apps/vitrina_daily_sales_smoke.py",
+        "apps/vitrina_daily_sales_history_smoke.py",
+        "packages/application/vitrina_daily_sales.py",
+        "packages/application/vitrina_daily_sales_history.py",
+        "packages/application/vitrina_daily_sales_receipt.py",
+        "packages/application/wb_finance_daily.py",
+        "packages/application/wb_finance_weekly.py",
         "apps/finance_absence_publication.py",
         "apps/finance_absence_publication_smoke.py"
       ],
       "commands": [
         ["python3", "apps/finance_daily_absence_smoke.py"],
+        ["python3", "apps/vitrina_daily_sales_smoke.py"],
+        ["python3", "apps/vitrina_daily_sales_history_smoke.py"],
         ["python3", "apps/finance_absence_publication_smoke.py"],
         ["python3", "apps/our_wb_costs_smoke.py"]
       ],
@@ -1032,6 +1119,13 @@
     },
     "fbs_accounting_sources": {
       "patterns": [
+        "apps/sheet_vitrina_v1_inventory_quantity_smoke.py",
+        "packages/application/inventory_quantity.py",
+        "packages/application/fbs_accounting_historical_history.py",
+        "packages/application/sheet_vitrina_v1_web_vitrina.py",
+        "apps/fulfillment_capital_smoke.py",
+        "packages/application/fulfillment_capital.py",
+        "packages/application/fulfillment_history.py",
         "packages/application/fbs_snapshot_cost_sources.py",
         "packages/application/shared_sku_cost_sources.py",
         "packages/application/fbs_inventory_presentation.py",
@@ -1041,7 +1135,9 @@
       "commands": [
         ["python3", "apps/fbs_snapshot_cost_sources_smoke.py"],
         ["python3", "apps/shared_sku_cost_sources_smoke.py"],
-        ["python3", "apps/fbs_inventory_presentation_smoke.py"]
+        ["python3", "apps/fbs_inventory_presentation_smoke.py"],
+        ["python3", "apps/sheet_vitrina_v1_inventory_quantity_smoke.py"],
+        ["python3", "apps/fulfillment_capital_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
     },
@@ -1247,8 +1343,10 @@
     },
     "operator_policy": {
       "patterns": [
+        "apps/management_tax_smoke.py",
         "packages/application/operator_policy.py",
         "packages/application/operator_policy_history.py",
+        "packages/application/management_tax.py",
         "packages/application/operator_operations.py",
         "packages/adapters/registry_upload_http_entrypoint.py",
         "packages/application/calculation_parameters.py",
@@ -1273,6 +1371,10 @@
         [
           "python3",
           "apps/operator_policy_history_smoke.py"
+        ],
+        [
+          "python3",
+          "apps/management_tax_smoke.py"
         ],
         [
           "python3",
@@ -1361,6 +1463,76 @@
         "packages/application/registry_upload_db_backed_runtime.py"
       ],
       "commands": [["python3", "apps/supplier_financial_documents_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
+    },
+    "ff_pool_overhead_apply": {
+      "patterns": [
+        "packages/application/ff_pool_overhead_apply.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/operator_ff_overhead.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/fulfillment_payment_proof.py",
+        "packages/application/fbs_overhead_presentation.py",
+        "apps/production_apply_launcher.py",
+        "apps/production_apply_adapters.py",
+        "apps/ff_pool_overhead_apply_smoke.py"
+      ],
+      "commands": [["python3", "apps/ff_pool_overhead_apply_smoke.py"], ["python3", "apps/production_apply_adapters_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "supplier_ff_bank_fees": {
+      "patterns": [
+        "packages/application/supplier_ff_bank_fees.py",
+        "packages/application/our_wb_costs.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/operator_warehouse_documents.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/ff_pool_documents_xlsx.py",
+        "packages/application/warehouse_functional.py",
+        "packages/application/operator_supplier_cost_proof.py",
+        "packages/application/supplier_preparation_intents.py",
+        "apps/supplier_ff_bank_fees_smoke.py"
+      ],
+      "commands": [["python3", "apps/supplier_ff_bank_fees_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
+    },
+    "supplier_payment_fee_intake_integration": {
+      "patterns": [
+        "apps/supplier_payment_fee_intake_integration_smoke.py",
+        "apps/supplier_payment_fees_apply_smoke.py",
+        "apps/warehouse_ff_acceptance_form_smoke.py",
+        "packages/application/supplier_payment_fees_apply.py",
+        "packages/application/supplier_ff_bank_fees.py",
+        "packages/application/operator_supplier_financial.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/supplier_preparation_intents.py",
+        "packages/application/our_wb_costs.py",
+        "packages/application/operator_warehouse_documents.py",
+        "packages/application/ff_pool_documents_xlsx.py",
+        "packages/application/warehouse_functional.py",
+        "packages/application/operator_supplier_cost_proof.py",
+        "apps/supplier_ff_bank_fees_smoke.py",
+        "packages/application/supplier_financial_documents.py",
+        "packages/application/supplier_payment_parts.py",
+        "apps/production_apply_launcher.py",
+        "apps/production_apply_adapters.py",
+        "packages/application/operator_supplier_processing.py"
+      ],
+      "commands": [["python3", "apps/supplier_payment_fee_intake_integration_smoke.py"]],
+      "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
+    },
+    "supplier_payment_fees_apply": {
+      "patterns": [
+        "packages/application/supplier_payment_fees_apply.py",
+        "packages/application/supplier_financial_documents.py",
+        "packages/application/operator_supplier_financial.py",
+        "packages/application/supplier_payment_parts.py",
+        "apps/production_apply_launcher.py",
+        "apps/production_apply_adapters.py",
+        "apps/supplier_payment_fees_apply_smoke.py"
+      ],
+      "commands": [["python3", "apps/supplier_payment_fees_apply_smoke.py"], ["python3", "apps/production_apply_adapters_smoke.py"]],
       "pip": ["openpyxl==3.1.5", "pypdf==6.4.1"]
     },
     "supplier_payment_distribution": {
@@ -1540,6 +1712,19 @@
         ["python3", "apps/spp_metric_recompute_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
+    },
+    "wb_bot_receipts": {
+      "patterns": ["packages/application/wb_bot_status.py", "apps/wb_bot_status_smoke.py"],
+      "commands": [["python3", "apps/wb_bot_status_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "web_source_session_queue": {
+      "patterns": [
+        "packages/adapters/web_source_current_sync.py",
+        "apps/seller_portal_automation_guard.py",
+        "apps/web_source_session_queue_smoke.py"
+      ],
+      "commands": [["python3", "apps/web_source_session_queue_smoke.py"]]
     },
     "web_source_scoped_publication": {
       "patterns": [
@@ -1759,8 +1944,47 @@
       ],
       "pip": ["openpyxl==3.1.5"]
     },
+    "day_metric_sources": {
+      "patterns": [
+        "apps/day_sources_smoke.py", "packages/application/day_*sources.py",
+        "packages/application/sheet_vitrina_v1_live_plan.py",
+        "packages/application/sheet_vitrina_v1_buyout_percent.py",
+        "packages/application/vitrina_economics.py",
+        "packages/domain/finance_daily_report.py"
+      ],
+      "commands": [["python3", "apps/day_sources_smoke.py"]]
+    },
     "web_vitrina_history_activation": {
       "patterns": [
+        "packages/application/day_ad_evidence.py",
+        "packages/application/day_material_coverage.py",
+        "packages/application/day_publication.py",
+        "packages/application/day_publication_inputs.py",
+        "packages/application/day_publication_protection.py",
+        "packages/application/day_publication_projection.py",
+        "packages/application/day_publication_retention.py",
+        "packages/application/day_publication_readback.py",
+        "packages/application/day_source_reader.py",
+        "packages/application/fbs_candidate_observations.py",
+        "packages/application/metric_day_calculations.py",
+        "packages/application/metric_day_proxy.py",
+        "packages/application/metric_completeness.py",
+        "packages/application/metric_day_evidence.py",
+        "packages/application/metric_directory.py",
+        "packages/application/metric_directory_catalog.py",
+        "apps/metric_day_completeness_smoke.py",
+        "apps/metric_day_inputs_smoke.py",
+        "apps/metric_day_transfer_smoke.py",
+        "packages/application/day_sources.py",
+        "packages/application/day_stock_sources.py",
+        "packages/application/day_capital_sources.py",
+        "packages/domain/finance_daily_report.py",
+        "packages/application/vitrina_daily_sales_receipt.py",
+        "packages/application/vitrina_daily_sales.py",
+        "packages/application/vitrina_daily_sales_history.py",
+        "packages/application/wb_finance_daily.py",
+        "packages/application/wb_finance_weekly.py",
+        "packages/application/web_vitrina_history_store.py",
         "packages/application/fbo_intake_evidence.py",
         "packages/application/fbo_intake_reporting.py",
         "packages/application/fbo_intake_sales.py",
@@ -1777,6 +2001,8 @@
         "packages/application/stock_catalog_scope.py",
         "packages/application/web_vitrina_dated_source_quality.py",
         "packages/application/web_vitrina_weighted_position.py",
+        "packages/application/sheet_vitrina_v1_weighted_seller_price.py",
+        "apps/sheet_vitrina_v1_weighted_seller_price_smoke.py",
         "packages/application/web_vitrina_history_frozen_adapter.py",
         "packages/application/web_vitrina_source_history_repair.py",
         "packages/application/web_source_snapshot_block.py",
@@ -1807,6 +2033,9 @@
         "packages/application/card_rating.py",
         "packages/application/rating_star_history.py",
         "packages/application/web_vitrina_history_compiler.py",
+        "packages/application/fulfillment_capital.py",
+        "packages/application/fulfillment_history.py",
+        "packages/application/owned_history_native_ack.py",
         "packages/application/sheet_vitrina_v1_web_vitrina.py",
         "packages/application/sheet_vitrina_v1_inventory_planning.py",
         "packages/application/management_inventory_history.py",
@@ -1836,12 +2065,17 @@
         "packages/application/promo_historical_recovery.py",
         "packages/application/historical_dated_inputs.py",
         "packages/application/operator_policy_history.py",
+        "packages/application/management_tax.py",
         "packages/application/vitrina_incident_rematerialization.py",
         "packages/application/wb_incident_policy.py"
       ],
       "commands": [
         ["python3", "apps/web_vitrina_dated_source_quality_smoke.py"],
-        ["python3", "apps/web_vitrina_history_activation_smoke.py"]
+        ["python3", "apps/sheet_vitrina_v1_weighted_seller_price_smoke.py"],
+        ["python3", "apps/web_vitrina_history_activation_smoke.py"],
+        ["python3", "apps/metric_day_completeness_smoke.py"],
+        ["python3", "apps/metric_day_inputs_smoke.py"],
+        ["python3", "apps/metric_day_transfer_smoke.py"]
       ],
       "pip": ["openpyxl==3.1.5"]
     },

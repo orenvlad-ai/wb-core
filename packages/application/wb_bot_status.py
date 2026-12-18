@@ -31,8 +31,8 @@ PROBE = ContextVar("seller_probe", default=None)
 
 
 @contextmanager
-def capture_seller(receipt, now):
-    token = PROBE.set((receipt, now))
+def capture_seller(receipt, now, root=None):
+    token = PROBE.set((receipt, now, root))
     try:
         yield
     finally:
@@ -45,17 +45,19 @@ def _decision(access):
     return "login_required" if access in HUMAN else "no_login_request"
 
 
-def seller_evidence(access, *, retry=False):
+def seller_evidence(access, *, retry=False, generation="", checked=""):
     context = PROBE.get()
     if context is None:
         return
-    receipt, now = context
+    receipt, now, root = context
     row = receipt.setdefault("wb_bots", {}).setdefault("seller", {})
-    at = now().isoformat()
+    at = checked or now().isoformat()
+    if root:
+        from packages.application.wb_login import observe
+        observe(root, "seller", access, at, generation, "source")
     row.update(access=access, checked_at=at, notification_policy=_decision(access))
     checks = row.setdefault("checks", [])
     checks.append(dict(at=at, result=access, retry_scheduled=retry))
-    del checks[:-8]
     if retry:
         row["retried"] = True
 
@@ -84,7 +86,7 @@ def buyer_evidence(result):
     missing = expected - observed
     last = max((r["last_observation_at"] for r in items), key=_time, default="")
     access = (step if step in HUMAN else "unknown" if reason in {"session_unavailable", "context_changed"}
-              else "valid" if _time(verified) or last else "unknown")
+              else "valid" if _time(verified) else "unknown")
     # A later login request can stop the remaining queue. It cannot erase a
     # failed card attempt already recorded for another SKU in the same batch.
     failed_cards = [r for r in rows if r.get("nm_id") in missing and current(r.get("attempted_at"))
@@ -97,7 +99,9 @@ def buyer_evidence(result):
     if unavailable and reason.startswith("buyer_source_"):
         reason = "buyer_source_failure"
     failures = result.get("session_probe_failures") or 0
-    checked = max((verified, last), key=_time) if access == "valid" else result.get("finished_at", "")
+    checked = verified if access == "valid" else result.get("finished_at", "")
+    if access in HUMAN:
+        checked = result.get("session_requested_at", checked)
     return dict(access=access, checked_at=checked,
                 verified_at=verified, retried=bool(failures), probe_failures=failures, result=status,
                 notification_policy=_decision(access),
@@ -363,8 +367,15 @@ def _time(stamp):
         return 0
 
 
+def _read(path):
+    # A receipt is atomically replaced. Size and mtime can both survive a
+    # replacement, so include the file identity when caching its projection.
+    stat = path.stat()
+    return _read_revision(path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns), stat.st_size)
+
+
 @lru_cache(maxsize=4096)
-def _read(path, mtime, length):
+def _read_revision(path, revision, length):
     if length > 256 * 1024:
         return {}
     receipt = json.loads(path.read_text())
@@ -421,6 +432,40 @@ def _cycle_event(path, receipt):
                 coverage_digest=(receipt.get("wb_day") or {}).get("proof"))
 
 
+@lru_cache(maxsize=8)
+def _session_times(directory, directory_mtime):
+    # Cycle receipts are replaced atomically. Cache by directory revision and
+    # reuse parsed receipts. No SKU evidence, publication or database reads.
+    times = {key: [] for key in LABELS}
+    for path in directory.glob("*.json"):
+        if not re.fullmatch("[a-f0-9]{32}", path.stem):
+            continue
+        try:
+            row = _read(path)
+            slot = _time(row.get("slot"))
+            if not slot or row.get("manual"):
+                continue
+            for key in LABELS:
+                stamp = (row.get("bots", {}).get(key) or {}).get("last_success")
+                instant = _time(stamp)
+                if instant >= slot:
+                    times[key].append((instant, stamp))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return {key: sorted(rows, reverse=True) for key, rows in times.items()}
+
+
+def last_session_times(runtime, now):
+    """Most recent working reads, independent of access checks and retries."""
+    directory = Path(runtime.runtime_dir) / "sheet-vitrina-cycles"
+    try:
+        times = _session_times(directory, directory.stat().st_mtime_ns)
+    except OSError:
+        return {}
+    cutoff = _time(now)
+    return {key: next((stamp for at, stamp in rows if at <= cutoff), "") for key, rows in times.items()}
+
+
 def recent(runtime):
     """Read each unchanged receipt once. Load detailed SKU evidence for the latest day only."""
     from packages.application.sheet_vitrina_v1_cycle import CycleReceiptStore, CycleConflict
@@ -433,8 +478,7 @@ def recent(runtime):
             if directory == store.root and not re.fullmatch("[a-f0-9]{32}", path.stem):
                 continue
             try:
-                stat = path.stat()
-                row = _read(path, stat.st_mtime_ns, stat.st_size)
+                row = _read(path)
                 if row and row.get("execution") in {"accepted", "running"}:
                     # Detect a lost owner even if the file itself has not changed.
                     row = _cycle_event(path, store.read(path.stem))
@@ -463,7 +507,6 @@ def manual_evidence(key, source):
         evidence = source.get("probe_evidence") or source.get("reason")
         state = ("valid" if status == "session_valid_canonical" and source.get("organization_confirmed") else
                  "wrong_org" if status == "session_valid_wrong_org" else
-                 "login_required" if status == "session_missing" and source.get("checked_at") else
                  evidence if evidence in {"two_factor_required", "security_challenge"} else
                  "login_required" if status == "session_invalid" and evidence in {"login_page", "login_redirect"}
                  else "unknown")
@@ -515,6 +558,8 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
         proofs = []
         for event in history:
             row = event.get("bots", {}).get(key) or {}
+            proofs.extend((check["at"], check["result"]) for check in row.get("checks", [])
+                          if _time(check.get("at")) and check.get("result") in HUMAN | {"unknown", "valid"})
             if row.get("access") and _time(row.get("checked_at")):
                 proofs.append((row["checked_at"], row["access"]))
             if _time(row.get("verified_at")):
@@ -551,10 +596,8 @@ def project(history, *, seller=None, buyer=None, now=None, schedule=None):
         # timestamps, explicit human evidence wins over that earlier proof.
         for checked, state in sorted(proofs, key=lambda item: (_time(item[0]), item[1] in HUMAN)):
             if state == "read":
-                incident = ""
-                awaiting_read = False
-                if card["access"] in HUMAN:
-                    card.update(access="valid", checked_at=checked, verified_at=checked)
+                if not incident:
+                    awaiting_read = False
                 continue
             card.update(access=state, checked_at=checked)
             if state in HUMAN:

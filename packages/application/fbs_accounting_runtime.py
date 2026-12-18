@@ -794,13 +794,14 @@ def materialize(plan, *, runtime_dir, now=None, book=_UNSET, book_version=None, 
     return replace(plan, sheets=sheets, metadata=metadata)
 
 
-def load_management_inventory(runtime_dir, plan, *, now):
+def load_management_inventory(runtime_dir, plan, *, now, current=_UNSET, bases=None, db_path=None, dated=None):
     """Resolve only the book revision accepted by this management column.
 
     Legacy ready keeps its dated materialized cells; it cannot select latest.
     Standalone FF/Finance/planning continue to use their own book contracts.
     """
-    current, _ = load(runtime_dir)
+    if current is _UNSET:
+        current, _ = load(runtime_dir)
     if not current or not current["active"]:
         return None
     day = current_business_date_iso(now)
@@ -824,7 +825,23 @@ def load_management_inventory(runtime_dir, plan, *, now):
     if current.get("publication_error"):
         return None
     inventory = inventory_from_book(book, now=now, runtime_dir=runtime_dir)
-    return inventory if inventory.payload().get("quality") != "unavailable" else None
+    if inventory.payload().get("quality") == "unavailable":
+        if bases is not None:
+            from packages.application.fulfillment_capital import Basis
+            bases[day] = Basis.missing(day, "stale_or_unavailable")
+        return None
+    if bases is not None and day in bases:
+        from packages.application.fulfillment_capital import Basis, dated_basis
+        from packages.application.inventory_quantity import _verified_book_quantities
+        try:
+            _verified_book_quantities(book=book, book_version=version, binding=binding,
+                                      target=target, day=day, require_closed=False)
+        except ValueError as exc:
+            bases[day] = Basis.missing(day, str(exc))
+        else:
+            bases[day] = dated_basis(db_path=db_path, day=day, binding=binding, data=payload,
+                                     dated=dated, closed=False)
+    return inventory
 
 
 def publication_status(runtime_dir, *, operation_id, attempt_id="1"):

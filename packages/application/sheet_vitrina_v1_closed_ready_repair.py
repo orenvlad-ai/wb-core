@@ -32,10 +32,12 @@ def retained_candidates(backlog, *, yesterday):
     # Bound identities before any JSON work. Close each SQLite reader before
     # parsing so an archive cannot hold a long shared lock in DELETE mode.
     with readonly(runtime.db_path) as conn:
+        from packages.application.day_publication import legacy_date_filter
         rows = conn.execute("""SELECT as_of_date,length(CAST(plan_json AS BLOB)) AS size
             FROM sheet_vitrina_v1_ready_snapshots
             WHERE bundle_version=? AND as_of_date<?
-            ORDER BY as_of_date DESC LIMIT 32""", (bundle, yesterday)).fetchall()
+            """ + legacy_date_filter(conn, 'as_of_date') +
+            " ORDER BY as_of_date DESC LIMIT 32", (bundle, yesterday)).fetchall()
     result = {}
     current = runtime.load_current_state()
     from packages.application.vitrina_economics import EFFECTIVE_DATE
@@ -168,7 +170,8 @@ def validate_retained_candidate(plan, expected, *, business_date, runtime):
     require(bool(expected.plan_json) and expected.as_of_date == day and day < business_date)
     require(isinstance(keys, list) and bool(keys) and sorted(set(keys)) == keys and set(keys) == set(SOURCES))
     require(marker == dict(date=day, sources=keys, before_ready_digest=digest(expected.plan_json)))
-    original = _deserialize_sheet_vitrina_plan(expected.plan_json)
+    from packages.application.sheet_vitrina_v1_archived_metrics import without_retired_regional_rows
+    original = without_retired_regional_rows(_deserialize_sheet_vitrina_plan(expected.plan_json))
     require(original.as_of_date == day and any(s.column_date == day and s.slot_key == live.TEMPORAL_SLOT_TODAY_CURRENT for s in original.temporal_slots))
     # Exact dated bindings win over covering/default Ready in the native
     # selector. Do not remove the sole available column for another date.

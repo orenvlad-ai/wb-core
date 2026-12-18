@@ -9,7 +9,7 @@ replace the last good version.
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
@@ -149,6 +149,10 @@ WAREHOUSE_QUALITY_PRESENTATIONS: Mapping[str, tuple[str, str]] = {
     "snapshot_fbs_wb_initial_provisional": (
         "Предварительная оценка по принятой стоимости FBS",
         "Стоимость взята из принятого снимка учёта FBS. Количество сообщает WB; эта оценка не подтверждает физическое перемещение товара.",
+    ),
+    "wb_receipt_wac_estimate": (
+        "Предварительная средняя при приёмке WB",
+        "Количество подтверждено снимком WB. Цена уточняется при сверке поставки и порядка движений.",
     ),
     "wb_cost_unavailable": (
         "Количество известно, себестоимость не определена",
@@ -3731,7 +3735,7 @@ def _validate_historical_correction_matches_derived(
 
 
 def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_costs, cost_map,
-                         boundary, expected_quantities):
+                         boundary, expected_quantities, verified_dispatches=()):
     """Pure native Decimal fold, shared by current and dated cost consumers.
 
     Callers supply the immutable opening, actual operation prefix and exact
@@ -3740,6 +3744,11 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
     from copy import deepcopy
     ff_pools = deepcopy(opening_pools)
     ff_outbound_wac_by_supply_nm = {}
+    addressed = {(v['operation_id'], v['nm_id']): v for v in verified_dispatches}
+    if len(addressed) != len(verified_dispatches):
+        raise WarehouseFunctionalError("duplicate verified FBO dispatch line")
+    separate_basis = set()
+    valued_supplies = set()
     ff_lines_by_operation: defaultdict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in lines:
         ff_lines_by_operation[str(row.get("operation_id") or "")].append(row)
@@ -3763,6 +3772,19 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                 if delta != ZERO
                 else None
             )
+            dispatch = addressed.pop((operation_id, nm_id), None)
+            dispatch_details = {}
+            if dispatch is not None:
+                snapshot = _loads(raw_line.get('raw_json'), {}).get('cost_snapshot')
+                if (not exact_cost or delta >= ZERO or delta != dispatch['quantity_delta']
+                        or source_type != 'wb_supply' or source_object_id != dispatch['supply_id']
+                        or snapshot != dispatch['accounting'] or 'raw' in raw_line
+                        or (source_object_id, nm_id) in ff_outbound_wac_by_supply_nm):
+                    raise WarehouseFunctionalError("verified FBO dispatch changed before replay")
+                separate_basis.add(nm_id)
+                valued_supplies.add((source_object_id, nm_id))
+            elif nm_id in separate_basis and delta != ZERO and exact_cost is None:
+                raise WarehouseFunctionalError("addressed FF movement requires its own frozen cost")
             pool = ff_pools.setdefault(
                 nm_id,
                 {"quantity": ZERO, "capital": ZERO, "operations": [], "opening_version_id": ""},
@@ -3846,7 +3868,10 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                     raise WarehouseFunctionalError(
                         f"canonical FF replay would be negative for nmId {nm_id} at {operation_id}"
                     )
-                if exact_cost is None:
+                if exact_cost is None or dispatch is not None:
+                    # The legacy fold never received every facility overhead.
+                    # Consume its own capital only. The real stock comes from
+                    # facility balances, and WB keeps the exact book debit.
                     (
                         remaining_qty,
                         remaining_capital,
@@ -3856,6 +3881,13 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                         capital=current_capital,
                         outbound_quantity=outbound,
                     )
+                    if dispatch is not None:
+                        outbound_wac = exact_cost["unit_cost_rub"]
+                        dispatch_details = {
+                            "capital_delta_rub": dispatch["accounting"]["capital_delta_rub"],
+                            "physical_capital_delta_rub": dispatch["physical"]["capital_delta_rub"],
+                            "dispatch_fingerprint": dispatch["document_fingerprint"],
+                        }
                 else:
                     outbound_wac = exact_cost["unit_cost_rub"]
                     remaining_qty = current_qty - outbound
@@ -3886,6 +3918,8 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                     else {"quality": "proportional_wac_outbound"}
                 )
                 if source_type in {"wb_supply", "wb_supply_targeted_reconciliation"} and source_object_id:
+                    if dispatch is None and (source_object_id, nm_id) in valued_supplies:
+                        raise WarehouseFunctionalError("duplicate verified FBO supply debit")
                     ff_outbound_wac_by_supply_nm[(source_object_id, nm_id)] = outbound_wac
             pool["operations"].append(
                 {
@@ -3895,11 +3929,14 @@ def replay_ff_cost_pools(*, opening_pools, operations, lines, supplier_flow_cost
                     "source_object_id": source_object_id,
                     "quantity_delta": _text(delta),
                     "unit_cost_rub": _text(inbound_wac),
+                    **dispatch_details,
                     **({"capital_delta_rub": format(exact_cost["capital_delta_rub"], "f")}
                        if exact_cost is not None and exact_cost["provenance"].get("contract") == "current_fbo_supply_close_v1" else {}),
                     "source": inbound_provenance,
                 }
             )
+    if addressed:
+        raise WarehouseFunctionalError("verified FBO dispatch absent from replay")
     for nm_id, expected_quantity in expected_quantities.items():
         actual_quantity = _decimal((ff_pools.get(nm_id) or {}).get("quantity"))
         if expected_quantity < ZERO or actual_quantity != expected_quantity:
@@ -4292,6 +4329,8 @@ class WarehouseFunctionalBlock:
                                     capture["wb_snapshot"], events, unmatched, self.runtime.runtime_dir)
                 lines, forward_cost_updates = apply_pending(lines, forward_state,
                     snapshot=capture["wb_snapshot"], posted_at=captured_at, business_date=effective_date)
+                from packages.application.warehouse_wb_receipt_cost import record_fees
+                record_fees(capture["watermarks"], forward_cost_updates)
             for effect in forward_cost_updates:
                 if effect["status"] == "posted":
                     saved = _loads(effect["snapshot_json"], {})
@@ -4930,7 +4969,9 @@ class WarehouseFunctionalBlock:
                         ),
                     )
                 for event in normalized.get("new_events") or []:
-                    conn.execute(
+                    # A repeated plan already returned above. Never publish a
+                    # changed balance if its acceptance journal insert collides.
+                    inserted = conn.execute(
                         """INSERT OR IGNORE INTO sheet_vitrina_v1_warehouse_functional_events(
                                event_id,version_id,event_type,source_id,source_fingerprint,
                                business_date,nm_id,quantity,capital_rub,provenance_json,created_at
@@ -4949,6 +4990,9 @@ class WarehouseFunctionalBlock:
                             now,
                         ),
                     )
+                    if (not inserted.rowcount and kind == "hourly_wb_sync"
+                            and event["event_type"] == "wb_final_acceptance"):
+                        raise WarehouseFunctionalError("duplicate WB acceptance journal transition")
                 from packages.application.fbo_forward_costs import commit_updates as commit_forward_cost_updates
                 commit_forward_cost_updates(conn, normalized.get("fbo_forward_cost_updates") or [])
                 conn.execute(
@@ -6580,6 +6624,7 @@ class WarehouseFunctionalBlock:
             ff_pools, ff_outbound_wac_by_supply_nm = replay_ff_cost_pools(
                 opening_pools=ff_pools, operations=capture["ff_operations"], lines=capture["ff_lines"],
                 supplier_flow_costs=supplier_flow_costs, cost_map=cost_map,
+                verified_dispatches=(capture.get("ff_verified_dispatches", ()) if current_pool_projection is not None else ()),
                 boundary=str((cutover or {}).get("cutover_at") or ""), expected_quantities=ff_qty)
             projection_pools = (
                 {
@@ -6669,7 +6714,11 @@ class WarehouseFunctionalBlock:
         transitional_unmatched: list[dict[str, Any]] = []
         new_events: list[dict[str, Any]] = []
         final_layers = defaultdict(dict)
+        from packages.application import warehouse_wb_receipt_cost as receipt_cost
+        receipt_observations = defaultdict(dict)
+        forward_receipts = bool(forward_state and not cutover_mode)
         accepted_event_totals = self._accepted_event_totals()
+        open_movements = _open_wb_movements(previous) if forward_receipts else {}
         pending_dispatches = capture.get("pending_fbo_dispatches", {})
         for raw in _wb_supplies_for_current_replay(capture):
             record = _normalized_wb_record(raw)
@@ -6679,10 +6728,45 @@ class WarehouseFunctionalBlock:
             status_id = int(record.get("status_id") or 0)
             is_doprinato = _is_doprinato(record)
             goods = _validated_wb_goods(record)
-            if _awaits_fbo_dispatch(record, goods, pending_dispatches.get(supply_id)):
-                continue
+            expected = open_movements.pop(supply_id, set())
+            incomplete = (raw.get("enrichment_status") or record.get("enrichment_status")) in ("partial", "failed")
+            # An omitted SKU never visits the per-row checks. Compare the
+            # entire prior movement before replacing the accepted version.
+            if expected and (incomplete or expected.difference(g["nm_id"] for g in goods)):
+                raise WarehouseFunctionalError(f"unconfirmed WB composition would erase open movement {supply_id}")
+            waiting = _awaits_fbo_dispatch(record, goods, pending_dispatches.get(supply_id))
+            business_date = _supply_business_date(record, raw)
+            before_boundary = bool(
+                cutover and business_date
+                and business_date < business_date_from_timestamp(str(cutover["cutover_at"]))
+            )
+            receiving = status_id in (4, 5, 6) or (status_id == 3 and (
+                record.get("fact_date") or record.get("actual_acceptance_date")
+                or any(_decimal(g.get("accepted_quantity")) > ZERO for g in goods)))
+            monitor = forward_receipts and not absorbed and not before_boundary and not is_doprinato and receiving
+            if monitor:
+                goods = receipt_cost.receipt_goods(goods)
             for good in goods:
                 nm_id = int(good["nm_id"])
+                if monitor:
+                    # The snapshot can already include the delivery while
+                    # its FF debit is waiting for the current book.
+                    observation = {
+                        "fact_at": record.get("fact_date") or record.get("actual_acceptance_date"),
+                        "revision": revision, "accepted": None, "unit": None, "priced": False,
+                        "closed": False, "watch": True,
+                    }
+                    receipt_observations[nm_id][supply_id] = observation
+                    if incomplete or good.get("unconfirmed_quantity"):
+                        if nm_id in expected:
+                            raise WarehouseFunctionalError(
+                                f"unconfirmed WB quantity would erase open movement {supply_id}:{nm_id}")
+                        continue
+                    observation["packed"] = int(_decimal(good["quantity"]))
+                    observation["accepted"] = min(observation["packed"],
+                                                  int(_decimal(good["accepted_quantity"])))
+                if waiting:
+                    continue
                 packed = _decimal(good.get("quantity"))
                 accepted = _decimal(good.get("accepted_quantity"))
                 wb_supply_id = str(record.get("wb_supply_id") or "")
@@ -6695,12 +6779,8 @@ class WarehouseFunctionalBlock:
                     "accepted_quantity": _text(accepted),
                     **({"wb_identity_confirmation": good["wb_identity_confirmation"]} if "wb_identity_confirmation" in good else {}),
                 }
-                business_date = _supply_business_date(record, raw)
-                before_boundary = bool(
-                    cutover
-                    and business_date
-                    and business_date < business_date_from_timestamp(str(cutover["cutover_at"]))
-                )
+                if "barcode_rows" in good:
+                    provenance["barcode_rows"] = good["barcode_rows"]
                 needs_supply_cost = bool(
                     not is_doprinato
                     and (
@@ -6803,6 +6883,11 @@ class WarehouseFunctionalBlock:
                             provenance.update(cost_freshness="preliminary", downstream_cost_status="partially_available",
                                 missing_cost_components=list(component["missing_cost_components"]))
                         supply_cost_covered = True
+                if monitor:
+                    observation.update(unit=_text(accepted_cost) if supply_cost_covered else None,
+                                       closed=status_id == WB_FINAL_ACCEPTED_STATUS_ID and not reservation_only,
+                                       priced=provenance.get("cost_freshness") == "current",
+                                       watch=status_id != WB_FINAL_ACCEPTED_STATUS_ID or reservation_only)
                 source_fingerprint = _hash(
                     {
                         "revision": revision,
@@ -6901,6 +6986,11 @@ class WarehouseFunctionalBlock:
                                 "provenance": {**provenance, "paid_acceptance_excluded": True},
                             }
                         )
+                    if monitor and not supply_cost_covered and observation["accepted"]:
+                        # Quantity belongs to the snapshot. Never stage a
+                        # zero-capital receipt or erase a previously priced one.
+                        observation["watch"] = True
+                        continue
                     previous_event = accepted_event_totals.get(
                         (source_id, nm_id),
                         {"quantity": ZERO, "capital": ZERO},
@@ -6935,6 +7025,11 @@ class WarehouseFunctionalBlock:
                     current_pool_capital_delta = (
                         quantity_capital_delta + cost_correction_delta * retained_ratio
                     )
+                    # A -> B -> A is a new transition even when the source
+                    # fingerprint returns to the exact original value.
+                    if previous_event.get("event_id"):
+                        provenance["previous_event_id"] = previous_event["event_id"]
+                        source_fingerprint = _hash([source_fingerprint, previous_event["event_id"]])
                     event_key = ("wb_final_acceptance", source_fingerprint, nm_id, _text(accepted_delta))
                     if not before_boundary and (accepted_delta != ZERO or accepted_capital_delta_value != ZERO):
                         event_id = "whfe_" + _hash(event_key)[:24]
@@ -6964,6 +7059,9 @@ class WarehouseFunctionalBlock:
                             }
                         )
 
+        closed = {r["supply_id"] for r in capture.get("current_fbo_warehouse_closures") or []}
+        if missing := set(open_movements) - closed:
+            raise WarehouseFunctionalError(f"absent WB supply would erase open movement {sorted(missing)}")
         doprinato_audit: list[dict[str, Any]] = []
         discrepancy_balances, unmatched = reconcile_discrepancies(
             discrepancies=discrepancy_receipts,
@@ -6997,6 +7095,13 @@ class WarehouseFunctionalBlock:
                 },
             )
 
+        decisions = {}
+        if forward_receipts:
+            with closing(_connect_readonly(self.runtime.db_path)) as receipt_conn:
+                receipt_conn.execute("BEGIN")
+                decisions = receipt_cost.calculate(
+                    receipt_conn, capture, previous, receipt_observations,
+                    wb_items, new_events, cost_map)
         inbound_by_nm: defaultdict[int, tuple[Decimal, Decimal]] = defaultdict(lambda: (ZERO, ZERO))
         for event in new_events:
             qty, capital = inbound_by_nm[int(event["nm_id"])]
@@ -7028,7 +7133,10 @@ class WarehouseFunctionalBlock:
                 previous_capital = previous_line.capital if valid_previous else ZERO
                 inbound_qty, inbound_capital = inbound_by_nm[nm_id]
                 unresolved_opening = previous_line is not None and previous_line.quantity > ZERO and not valid_previous
-                if unresolved_opening:
+                decision = decisions.get(nm_id)
+                if decision:
+                    rolled = decision[0]
+                elif unresolved_opening:
                     if previous_line.quantity + inbound_qty < ZERO:
                         raise WarehouseFunctionalError(f"WB correction exceeds unresolved quantity for nmId {nm_id}")
                     rolled = None
@@ -7039,9 +7147,9 @@ class WarehouseFunctionalBlock:
                         quantity_delta=inbound_qty,
                         capital_delta=inbound_capital,
                     )
-                wac = rolled if rolled is not None and rolled > ZERO and not unresolved_opening else None
+                wac = rolled if rolled is not None and rolled > ZERO else None
                 seed = cost_map.get(nm_id)
-                if wac is None and seed is not None:
+                if wac is None and seed is not None and not unresolved_opening and not decision:
                     wac = seed.wb_unit_cost
                 quality = "periodic_snapshot_wac"
                 provenance = {
@@ -7049,8 +7157,15 @@ class WarehouseFunctionalBlock:
                     "previous_capital": _text(previous_capital),
                     "new_accepted_quantity": _text(inbound_qty),
                     "new_accepted_capital": _text(inbound_capital),
-                    "last_valid_wac_fallback": rolled is None,
+                    "last_valid_wac_fallback": rolled is None and wac is not None,
                 }
+                if decision:
+                    provenance[receipt_cost.REGISTER] = decision[1]
+                    if decision[1]["reasons"]:
+                        quality = receipt_cost.ESTIMATE
+                elif valid_previous and previous_line.quality == receipt_cost.ESTIMATE:
+                    quality = receipt_cost.ESTIMATE
+                    provenance[receipt_cost.REGISTER] = {"reasons": ["prior_receipt_estimate"]}
                 prior_anchor = _initial_valuation_anchor(previous_line.provenance) if valid_previous else None
                 if prior_anchor:
                     provenance["initial_valuation_anchor"] = prior_anchor
@@ -7059,8 +7174,15 @@ class WarehouseFunctionalBlock:
                         previous_line, final_layers.get(nm_id, {}), contour, inbound_qty, provenance,
                         runtime_dir=self.runtime.runtime_dir, day=capture["wb_snapshot"]["snapshot_date"],
                         events=new_events):
+                    # A failed initial-intake verification must be recovered
+                    # by its own evidence, even on the next hourly refresh.
+                    capture["watermarks"].get(receipt_cost.REGISTER, {}).pop(str(nm_id), None)
+                    decision = None
                     wac = None
-                if wac is None:
+                if wac is None and decision:
+                    quality = "wb_cost_unavailable"
+                    provenance["missing_cost_reason"] = "wb_receipt_cost_unproved"
+                elif wac is None:
                     from packages.application.wb_initial_fbs_cost import resolve as resolve_initial_fbs_cost
                     fbo_source_present = any(
                         int(good["nm_id"]) == nm_id
@@ -7692,19 +7814,20 @@ class WarehouseFunctionalBlock:
             ).fetchall()
         return {(str(row[0]), str(row[1]), int(row[2])) for row in rows}
 
-    def _accepted_event_totals(self) -> dict[tuple[str, int], dict[str, Decimal]]:
+    def _accepted_event_totals(self) -> dict[tuple[str, int], dict[str, Any]]:
         with _connect(self.runtime.db_path) as conn:
             rows = conn.execute(
-                """SELECT source_id,nm_id,quantity,capital_rub
+                """SELECT source_id,nm_id,quantity,capital_rub,event_id
                    FROM sheet_vitrina_v1_warehouse_functional_events
                    WHERE event_type='wb_final_acceptance'
-                   ORDER BY created_at,event_id"""
+                   ORDER BY rowid"""
             ).fetchall()
-        totals: defaultdict[tuple[str, int], dict[str, Decimal]] = defaultdict(
+        totals: defaultdict[tuple[str, int], dict[str, Any]] = defaultdict(
             lambda: {"quantity": ZERO, "capital": ZERO}
         )
         for row in rows:
             item = totals[(str(row["source_id"]), int(row["nm_id"]))]
+            item["event_id"] = str(row["event_id"])
             item["quantity"] += _decimal(row["quantity"])
             item["capital"] += _decimal(row["capital_rub"])
         return {key: dict(value) for key, value in totals.items()}
@@ -8316,8 +8439,8 @@ def _source_rows(
     }
     from packages.application.supplier_invoice_versions import select_sources
     select_sources(conn, result, day=recovery_end_date)
-    from packages.application.fbo_dispatch_valuation import normalize_warehouse_lines
-    result['ff_lines'] = normalize_warehouse_lines(conn, result['ff_lines'])
+    from packages.application.fbo_dispatch_valuation import capture_warehouse_replay
+    capture_warehouse_replay(conn, result)
     from packages.application.fbo_supply_lifecycle import pending_warehouse_dispatches
     pending_dispatches = pending_warehouse_dispatches(conn)
     if pending_dispatches:
@@ -8992,6 +9115,22 @@ def _ff_reservation_public_state_from_snapshot(
     }
 
 
+def _open_wb_movements(previous):
+    pending = defaultdict(set)
+    for (stage, nm), line in previous.items():
+        if stage not in (STAGE_FF_TO_WB, STAGE_DISCREPANCY):
+            continue
+        for row in line.provenance.get("source_records", []):
+            if stage == STAGE_FF_TO_WB and row.get("supply_id"):
+                pending[row["supply_id"]].add(nm)
+            elif stage == STAGE_DISCREPANCY:
+                for item in row.get("receipts", []):
+                    sid = item.get("provenance", {}).get("supply_id")
+                    if sid:
+                        pending[sid].add(nm)
+    return pending
+
+
 def _active_ff_reservation_index(
     operations: Iterable[Mapping[str, Any]],
     lines: Iterable[Mapping[str, Any]],
@@ -9216,6 +9355,11 @@ def _wb_valuation_report(lines: Iterable[WarehouseLine]) -> dict[str, Any]:
             for record in records:
                 if record.get("fbo_intake_discrepancy"):
                     missing[-1]["fbo_intake_discrepancy"] = dict(record["fbo_intake_discrepancy"])
+        elif line.quality == "wb_receipt_wac_estimate":
+            record = line.provenance["source_records"][0]
+            provisional.append({"nm_id": line.nm_id, "quantity": _text(line.quantity), "quality": line.quality,
+                                "reasons": record["wb_receipt_valuation_v1"]["reasons"],
+                                "proof_digest": "sha256:" + _hash(record)})
         elif anchor := _initial_valuation_anchor(line.provenance):
             provisional.append({"nm_id": line.nm_id, "quantity": _text(line.quantity),
                 "quality": anchor["quality"], "proof_digest": anchor["proof_digest"],
@@ -10173,6 +10317,9 @@ def _expand_ff_ledger_evidence_record(
         delta = _optional_decimal(operation.get("quantity_delta"))
         unit_cost = _optional_decimal(operation.get("unit_cost_rub"))
         explicit_capital_delta = _optional_decimal(operation.get("capital_delta_rub"))
+        if (raw.get("physical_projection_source") == "current_facility_pool_exact_projection"
+                and operation.get("dispatch_fingerprint")):
+            explicit_capital_delta = _decimal(operation["physical_capital_delta_rub"])
         capital_delta = (
             explicit_capital_delta
             if explicit_capital_delta is not None
@@ -10623,6 +10770,8 @@ def _calculation_digest(plan: Mapping[str, Any]) -> str:
         "summaries": plan.get("summaries") or {},
         "unmatched_doprinato": unmatched,
         "new_events": events,
+        **({"wb_receipts": plan["source_watermarks"]["wb_receipt_valuation_v1"]}
+           if "wb_receipt_valuation_v1" in (plan.get("source_watermarks") or {}) else {}),
         "movement_documents": movement_documents,
         "supplier_cost_states": plan.get("supplier_cost_states") or [],
         "ff_reservations": plan.get("ff_reservations") or [],

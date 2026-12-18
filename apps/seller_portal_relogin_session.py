@@ -44,6 +44,7 @@ from apps.seller_portal_automation_guard import (  # noqa: E402
 )
 
 from packages.adapters.web_source_current_sync import _SELLER_PORTAL_SESSION_PROBE_SCRIPT
+from packages.application import wb_login
 
 
 UTC = timezone.utc
@@ -290,7 +291,11 @@ def _start_relogin_session_locked(
             **viewer_fields,
         },
     )
-    current_probe = probe_storage_state(config.storage_state_path, wb_bot_python=config.wb_bot_python)
+    current_probe = _saved_probe(config)
+    if current_probe.get("reason") == "seller_portal_automation_busy":
+        _write_status(config, {"run_id": run_id, "status": "error", "run_failure_code": "profile_busy",
+                               "finished_at": _iso_now(), **viewer_fields})
+        return read_session_status(config, with_probe=False)
     if request_id and _cancel_intent_matches(config, request_id=request_id, viewer_owner=viewer_owner):
         _write_status(config, {"run_id": run_id, "status": "stopped", "started_at": started_at,
                                "finished_at": _iso_now(), "message": "seller login cancelled during preflight",
@@ -312,7 +317,7 @@ def _start_relogin_session_locked(
                 **viewer_fields,
             },
         )
-        return read_session_status(config, with_probe=True)
+        return read_session_status(config, with_probe=False)
     if bool(current_probe.get("ok")) and _probe_matches_canonical_supplier(current_probe, config):
         _write_status(
             config,
@@ -327,7 +332,7 @@ def _start_relogin_session_locked(
                 **viewer_fields,
             },
         )
-        return read_session_status(config, with_probe=True)
+        return read_session_status(config, with_probe=False)
 
     _write_status(
         config,
@@ -464,7 +469,7 @@ def read_session_status(
         )
         payload.setdefault("finished_at", _iso_now())
     if with_probe:
-        payload["current_storage_probe"] = probe_storage_state(config.storage_state_path, wb_bot_python=config.wb_bot_python)
+        payload["current_storage_probe"] = _saved_probe(config)
         _append_session_probe_history(config, payload["current_storage_probe"])
     if requested_run_id and requested_run_id != current_run_id:
         payload = _build_requested_run_mismatch_payload(payload, requested_run_id=requested_run_id)
@@ -490,7 +495,7 @@ def supervise_relogin_session(config: ReloginSessionConfig) -> int:
         lock_run_id = str(status_before_lock.get("run_id") or _new_recovery_run_id())
         try:
             automation_lock = acquire_seller_portal_automation_lock(
-                runtime_dir=DEFAULT_STATE_DIR.parent,
+                runtime_dir=config.state_dir.parent,
                 owner="seller_portal_relogin_session",
                 purpose="seller_portal_relogin_recovery",
                 run_id=lock_run_id,
@@ -601,29 +606,9 @@ def supervise_relogin_session(config: ReloginSessionConfig) -> int:
         if capture_result["status"] != "capture_completed":
             _write_status(config, capture_result)
             return 1
-        _write_status(
-            config,
-            {
-                **capture_result,
-                "status": "triggering_refresh",
-                "message": "seller session saved and validated; post-login refresh is starting",
-            },
-        )
-
-        refresh_result = trigger_refresh_and_wait(config)
-        final_status = "completed" if refresh_result["status"] == "success" else "error"
-        _write_status(
-            config,
-            {
-                **capture_result,
-                "status": final_status,
-                "run_failure_code": "" if final_status == "completed" else "refresh_failed",
-                "message": refresh_result["message"],
-                "refresh_result": refresh_result,
-                "finished_at": _iso_now(),
-            },
-        )
-        return 0 if final_status == "completed" else 1
+        # A confirmed login is not permission to start a refresh or close a day.
+        _write_status(config, {**capture_result, "status": "completed", "finished_at": _iso_now()})
+        return 0
     except Exception as exc:
         _write_status(
             config,
@@ -659,8 +644,9 @@ def run_login_capture(
     monotonic_fn: Callable[[], float] = time.monotonic,
     visual_ready_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    probe = probe_fn or (lambda path: probe_storage_state(path, wb_bot_python=config.wb_bot_python))
+    probe = probe_fn or (lambda path: probe_storage_state(path, wb_bot_python=config.wb_bot_python, expected=str(config.canonical_supplier_id or "")))
     visual_ready = visual_ready_fn or _display_has_visible_content
+    original = wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id)
     deadline = monotonic_fn() + config.timeout_sec
     run_status = _read_status(config.status_path)
     viewer_expires_at = run_status.get("viewer_expires_at")
@@ -700,7 +686,7 @@ def run_login_capture(
                             )
                             organization_switch_applied = True
                     probe_payload = probe(config.candidate_state_path)
-                    if bool(probe_payload.get("ok")):
+                    if probe_payload.get("ok") is True:
                         organization_confirmed = _probe_matches_canonical_supplier(probe_payload, config)
                         if config.canonical_supplier_configured and not organization_confirmed:
                             return {
@@ -728,67 +714,33 @@ def run_login_capture(
                                 "supplier_context": read_storage_state_supplier_context(config.candidate_state_path),
                             },
                         )
-                        backup_path: Path | None = None
-                        if config.storage_state_path.exists():
-                            backup_path = config.backup_state_path
-                            shutil.copy2(config.storage_state_path, backup_path)
-                        staged_path = config.state_dir / f"storage_state.staged.{uuid4().hex}.json"
-                        shutil.copy2(config.candidate_state_path, staged_path)
-                        staged_path.replace(config.storage_state_path)
-                        _write_status(
-                            config,
-                            {
-                                "status": "validating_session",
-                                "message": "seller storage_state.json saved; validating the updated seller session",
-                                "supplier_context": read_storage_state_supplier_context(config.storage_state_path),
-                                "storage_state_write": {
-                                    "protocol": "validated_candidate_atomic_replace",
-                                    "backup_path": str(backup_path or ""),
-                                    "candidate_path": str(config.candidate_state_path),
-                                },
-                            },
-                        )
-                        validated_payload = probe(config.storage_state_path)
-                        if not bool(validated_payload.get("ok")):
-                            rollback_payload: dict[str, Any] = {}
-                            if backup_path is not None and backup_path.exists():
-                                shutil.copy2(backup_path, config.storage_state_path)
-                                rollback_payload = probe(config.storage_state_path)
-                            raise RuntimeError(
-                                "saved seller storage_state.json did not pass validation after relogin"
-                                + (
-                                    "; previous storage_state restored from backup"
-                                    if rollback_payload
-                                    else "; no previous backup was available"
-                                )
-                            )
-                        _write_status(
-                            config,
-                            {
-                                "status": "checking_canonical_supplier",
-                                "message": "seller session is valid; checking canonical supplier before finishing the recovery run",
-                                "last_probe": validated_payload,
-                                "supplier_context": read_storage_state_supplier_context(config.storage_state_path),
-                            },
-                        )
-                        organization_confirmed = _probe_matches_canonical_supplier(validated_payload, config)
-                        if config.canonical_supplier_configured and not organization_confirmed:
-                            return {
-                                "status": "error",
-                                "run_failure_code": "wrong_organization",
-                                "message": _wrong_organization_message(config, validated_payload),
-                                "authenticated_at": _iso_now(),
-                                "storage_state_path": str(config.storage_state_path),
-                                "last_probe": validated_payload,
-                                "supplier_context": read_storage_state_supplier_context(config.storage_state_path),
-                                "organization_confirmed": False,
-                                "organization_switch_applied": organization_switch_applied,
-                                "canonical_supplier_id": str(config.canonical_supplier_id or ""),
-                                "canonical_supplier_label": str(config.canonical_supplier_label or ""),
-                                "novnc_url": config.novnc_url,
-                                "ssh_tunnel_command": config.ssh_tunnel_command,
-                                "human_step": _build_macos_human_step(config),
-                            }
+                        # Reopen an exact copy with a fresh browser first. Cancellation,
+                        # a failed reopen or a supplier mismatch leaves the live file intact.
+                        staged = config.storage_state_path.with_name(".seller-" + uuid4().hex + ".json")
+                        try:
+                            shutil.copy2(config.candidate_state_path, staged)
+                            staged.chmod(0o600)
+                            _write_status(config, {"status": "validating_session",
+                                                   "message": "checking saved seller session"})
+                            order = wb_login.check_order()
+                            validated_payload = probe(staged)
+                            _write_status(config, {"status": "checking_canonical_supplier",
+                                "message": "checking the active organization", "last_probe": validated_payload})
+                            organization_confirmed = _probe_matches_canonical_supplier(validated_payload, config)
+                            if monotonic_fn() >= deadline:
+                                break
+                            if validated_payload.get("ok") is not True or not organization_confirmed:
+                                return {"status": "error", "run_failure_code": "reopen_unconfirmed",
+                                        "message": "seller session reopen unconfirmed", "finished_at": _iso_now()}
+                            if original != wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id):
+                                return {"status": "error", "run_failure_code": "profile_changed",
+                                        "message": "seller profile changed", "finished_at": _iso_now()}
+                            if config.storage_state_path.exists():
+                                shutil.copy2(config.storage_state_path, config.backup_state_path)
+                            staged.replace(config.storage_state_path)
+                            _publish_probe(config, validated_payload, order)
+                        finally:
+                            staged.unlink(missing_ok=True)
                         return {
                             "status": "capture_completed",
                             "message": (
@@ -858,7 +810,44 @@ def run_login_capture(
     }
 
 
-def probe_storage_state(storage_state_path: Path, *, wb_bot_python: Path) -> dict[str, Any]:
+def _publish_probe(config, result, order):
+    checked = result.setdefault("checked_at", wb_login.utc())
+    profile = wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id)
+    reason = result.get("reason")
+    if result.get("ok") is True and config.canonical_supplier_configured:
+        context = result.get("supplier_context")
+        ids = {str(context.get(k) or "").strip() for k in (
+            "current_supplier_id", "current_supplier_external_id", "analytics_supplier_id")} - {""} if isinstance(context, dict) else set()
+        expected = str(config.canonical_supplier_id).strip()
+        access = "valid" if ids == {expected} else "wrong_org" if ids and expected not in ids else "unknown"
+    elif reason in {"login_redirect", "login_page"}:
+        access = "login_required"
+    elif reason in {"two_factor_required", "security_challenge"}:
+        access = reason
+    else:
+        access = "unknown"
+    wb_login.observe(config.state_dir.parent, "seller", access, checked, profile, "saved_session",
+                     order=order, current=True)
+
+
+def _saved_probe(config):
+    from apps.seller_portal_automation_guard import seller_portal_automation_lock
+    try:
+        with seller_portal_automation_lock(runtime_dir=config.state_dir.parent, owner="wb_login",
+                purpose="saved_session", run_id=uuid4().hex, expected_max_seconds=62, inherit_operation=True):
+            profile = wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id)
+            order = wb_login.check_order()
+            result = probe_storage_state(config.storage_state_path, wb_bot_python=config.wb_bot_python,
+                                         expected=str(config.canonical_supplier_id or ""))
+            if profile != wb_login.seller_profile(config.storage_state_path, config.canonical_supplier_id):
+                return {"ok": False, "reason": "profile_changed"}
+            _publish_probe(config, result, order)
+            return result
+    except SellerPortalAutomationBusy:
+        return {"ok": False, "reason": "seller_portal_automation_busy"}
+
+
+def probe_storage_state(storage_state_path: Path, *, wb_bot_python: Path, expected: str = "") -> dict[str, Any]:
     if not storage_state_path.exists():
         return {
             "ok": False,
@@ -876,14 +865,14 @@ def probe_storage_state(storage_state_path: Path, *, wb_bot_python: Path) -> dic
                 str(wb_bot_python),
                 "-c",
                 _SELLER_PORTAL_SESSION_PROBE_SCRIPT,
-                str(storage_state_path),
+                str(storage_state_path), expected,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=60,
         )
-    except (FileNotFoundError, PermissionError) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         payload = _build_storage_probe_unavailable_payload(wb_bot_python, detail=str(exc))
         payload["storage_state_meta"] = _public_storage_state_metadata(storage_state_path)
         return payload
@@ -898,10 +887,12 @@ def probe_storage_state(storage_state_path: Path, *, wb_bot_python: Path) -> dic
             "status": "seller_portal_session_probe_failed",
             "message": "probe did not return valid JSON",
         }
+    if not isinstance(payload, dict) or probe.returncode:
+        payload = {"ok": False, "status": "seller_portal_session_probe_failed"}
     payload["returncode"] = probe.returncode
     if stderr:
         payload["stderr_tail"] = stderr[-1000:]
-    payload.setdefault("supplier_context", read_storage_state_supplier_context(storage_state_path))
+    payload.setdefault("supplier_context", {})
     payload.setdefault("storage_state_meta", _public_storage_state_metadata(storage_state_path))
     return payload
 
@@ -1974,9 +1965,7 @@ def _probe_matches_canonical_supplier(
         return True
     payload = probe_payload or {}
     supplier_context = payload.get("supplier_context")
-    if isinstance(supplier_context, dict):
-        return _supplier_context_matches_canonical_supplier(supplier_context, config)
-    return _supplier_context_matches_canonical_supplier(read_storage_state_supplier_context(config.storage_state_path), config)
+    return isinstance(supplier_context, dict) and _supplier_context_matches_canonical_supplier(supplier_context, config)
 
 
 def _wrong_organization_message(config: ReloginSessionConfig, probe_payload: dict[str, Any] | None) -> str:

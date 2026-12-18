@@ -19,7 +19,6 @@ class SfPeriodItem:
     """Элемент snapshot-выдачи на уровне nmId."""
 
     nm_id: int
-    localization_percent: int
     feedback_rating: float
 
 
@@ -38,3 +37,10 @@ class SfPeriodEnvelope:
     """Общий результат блока."""
 
     result: SfPeriodSuccess
+
+
+@dataclass(frozen=True)
+class ObservedSfPeriodSuccess(SfPeriodSuccess):
+    """Transport evidence travels with the accepted snapshot, including rollover."""
+
+    diagnostics: dict

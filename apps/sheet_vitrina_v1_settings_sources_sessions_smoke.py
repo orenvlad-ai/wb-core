@@ -30,30 +30,15 @@ def main() -> None:
         'data-settings-group-panel="sources-sessions"',
         'data-source-card="seller"',
         'data-source-card="buyer"',
-        'data-source-check="access"',
-        'data-source-check="transit"',
-        'id="buyerStop"',
-        'id="sellerStop"',
-        "Продавец", "Покупатель",
-        "Проверка",
-        "Автовход",
-        "Человек",
-        "Валидация",
-        "Готово",
-        "sourceCheckPromises",
-        'String(window.location.hash || "").replace(/^#/, "")',
-        "data-status-reload",
-        "window.setTimeout(poll, 2000)",
-        DEFAULT_SOURCES_SESSIONS_PATH,
-        DEFAULT_WB_SUPPLIES_TRANSIT_COST_CHECK_PATH,
+        'id="sellerViewerCancel"', 'id="buyerViewerCancel"',
+        "Продавец", "Покупатель", "Вход подтверждён", ">Требуется вход</button>",
+        "Последний успешный сеанс", "Ожидаем проверки", "Asia/Tbilisi",
+        "scope=login", DEFAULT_SOURCES_SESSIONS_PATH, 'id="botAlertsEnabled"',
     )
-    missing = [item for item in required if item not in html]
-    if missing:
-        raise AssertionError(f"centralized sources/session UI contract is incomplete: {missing}")
-    assert 'data-source-card="public"' not in html and "spp-proxy/check" not in html
-    for source in ("seller", "buyer"):
-        if f'data-source-check="{source}"' not in html or f'data-source-recover="{source}"' not in html:
-            raise AssertionError(f"{source} must expose centralized exact check and recovery actions")
+    assert not [item for item in required if item not in html]
+    for obsolete in ('data-source-card="public"', "spp-proxy/check", 'data-source-check=', 'data-status-reload',
+                     'id="sourceDetails"', "ViewerFinish", "Я вошёл", ">Войти</button>"):
+        assert obsolete not in html, obsolete
     if DEFAULT_SETTINGS_UI_PATH != "/sheet-vitrina-v1/settings":
         raise AssertionError("settings route changed unexpectedly")
     _check_cached_status_composition()

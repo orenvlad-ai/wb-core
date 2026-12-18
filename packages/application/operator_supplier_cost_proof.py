@@ -14,9 +14,8 @@ from packages.application import operator_supplier_shipments as source
 from packages.application import operator_supplier_processing as processing
 
 
-def numerical_supplier_state(conn, shipment_id, *, business_day=None):
-    """Use the exact native allocator on its real complete SQL operands."""
-    from packages.application.warehouse_functional import _supplier_cost_allocations
+def supplier_cost_operands(conn, shipment_id, *, business_day=None):
+    """Project shared payments and invoice revisions in the caller's snapshot."""
     queries = {
         "shipments": ("supplier_shipments", "shipment_id", "shipment_id"),
         "shipment_lines": ("supplier_shipment_lines", "shipment_id", "shipment_id,sort_order,line_id"),
@@ -35,6 +34,13 @@ def numerical_supplier_state(conn, shipment_id, *, business_day=None):
         operands.update(shared, invoice_parts_projected=True)
     from packages.application.supplier_invoice_versions import select_sources
     select_sources(conn, operands, day=business_day)
+    return operands
+
+
+def numerical_supplier_state(conn, shipment_id, *, business_day=None):
+    """Use the exact native allocator on its real complete SQL operands."""
+    from packages.application.warehouse_functional import _supplier_cost_allocations
+    operands = supplier_cost_operands(conn, shipment_id, business_day=business_day)
     allocation = _supplier_cost_allocations(operands).get(shipment_id)
     state = {"shipment_id": shipment_id, "source_fingerprint": allocation["source_fingerprint"],
              "calculation_fingerprint": allocation["calculation_fingerprint"],

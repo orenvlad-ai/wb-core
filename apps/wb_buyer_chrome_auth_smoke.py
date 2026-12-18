@@ -149,11 +149,9 @@ def _manual_chrome_and_finish_are_owner_latched() -> None:
         ):
             auth._write({"run_id": run_id, "unit": f"wbc-{run_id}.service", "invocation_id": "fixture",
                          "status": "awaiting_human", "viewer_owner": "owner", "session": {"valid": False}})
-            calls: list[list[str]] = []
-            with patch.object(auth, "_spawn", side_effect=lambda command, *_args, **_kwargs: calls.append(list(command)) or object()):
-                auth._launch_manual_chrome(Path("/fixture/chrome"), {"PATH": "/usr/bin"})
-            assert calls and calls[0][0] == "/fixture/chrome"
-            assert not any("debugging" in part or "playwright" in part.lower() for part in calls[0])
+            with patch.object(auth, "_launch_chrome", return_value=("browser", "private-pipe")) as launch:
+                assert auth._launch_manual_chrome(Path("/fixture/chrome"), {}, run_id) == ("browser", "private-pipe")
+                launch.assert_called_once_with(Path("/fixture/chrome"), {}, run_id=run_id, generation=0, diagnostic=False)
             assert auth.finish(requested_run_id="foreign")["reason"] == "buyer_recovery_run_not_current"
             first = auth.finish(requested_run_id=run_id)
             second = auth.finish(requested_run_id=run_id)

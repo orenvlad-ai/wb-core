@@ -156,7 +156,11 @@ class CampaignCycleStand(unittest.TestCase):
     def run_slot(self, key, hour=0):
         now = fixture.NOW + timedelta(hours=hour)
         self.entry.now_factory = self.case.block.now_factory = lambda: now
-        with patch.object(self.entry.source_adapter, 'collect_sources', wraps=self.entry.source_adapter.collect_sources) as collect:
+        # The HTTP adapter stamps the response independently from the cycle.
+        # Keep the observation on the fixture clock, including the later slot.
+        with patch('packages.adapters.ads_bids_block.datetime') as bid_clock, patch.object(
+                self.entry.source_adapter, 'collect_sources', wraps=self.entry.source_adapter.collect_sources) as collect:
+            bid_clock.now.return_value = now
             accepted = self.entry._start_sheet_cycle_job(request_key=key, slot_utc=now.isoformat(), history_config=self.config)
             worker = self.entry.operator_jobs._threads[accepted['job_id']]
             worker.join(180)
@@ -201,6 +205,10 @@ class CampaignCycleStand(unittest.TestCase):
             self.assertEqual(self.ads_slot(receipt)['policy'], 'accepted_complete')
             self.assert_positive_bids()
             accepted, _ = self.accepted_ads()
+            evidence = live._payload_diagnostics(accepted)
+            self.assertEqual(evidence['source_observed_at'], fixture.NOW.isoformat())
+            self.assertIs(evidence['campaign_roster_complete'], True)
+            self.assertCountEqual(evidence['active_search_nm_ids'], self.case.nm_ids)
             self.assertEqual(len(accepted.items), len(self.case.nm_ids))
             self.assertEqual(len(self.entry.history_store.edition()['days']), 16)
             before = deepcopy(self.http.calls)

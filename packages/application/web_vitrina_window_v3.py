@@ -1848,7 +1848,11 @@ class WindowV3Service:
             source_payload = self._date_source(source)
             entries = [[position, *self._date_cell(column, source_payload)]
                        for position, column in enumerate(columns)]
-            rows.append({"row_index": index, "values": entries})
+            row = {"row_index": index, "values": entries}
+            if getattr(source, "metric_key", "") in {"sales_without_cost_rub", "total_sales_without_cost_rub"}:
+                row["daily_sales"] = {d: source.presentation_by_date[d]["source_provenance"] for d in days
+                                      if "source_provenance" in source.presentation_by_date.get(d, {})}
+            rows.append(row)
         payload = {
             "response_schema_version": SCHEMA_VERSION, "window_format": WINDOW_FORMAT,
             "kind": "chunk", "state": "ready", "session_id": session.session_id,

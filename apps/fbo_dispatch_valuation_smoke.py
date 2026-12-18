@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Canonical FBO dispatch cost, native CAS and both downstream consumers."""
+from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -15,6 +16,7 @@ from apps import fbs_document_cost_smoke as fixture
 from packages.application import fbo_dispatch_valuation as valuation
 from packages.application import fbo_dispatch_cost_source as source
 from packages.application import fbo_supply_lifecycle as lifecycle
+from packages.application import warehouse_functional as warehouse
 from packages.application.fbs_snapshot_cost import initialize_candidate, evaluate_candidate, fingerprint
 from packages.application.warehouse_functional import _ff_ledger_line_cost_snapshot
 
@@ -40,6 +42,200 @@ class ValuationTests(unittest.TestCase):
         with patch('packages.application.fbs_accounting_runtime.load', return_value=(book or self.book, fingerprint(book or self.book))), \
              patch('packages.application.fbs_snapshot_cost_sources._documents', return_value=documents or []):
             return self.fixture.service.reconcile('1')
+
+    @staticmethod
+    def _warehouse_rows(conn, operation_id):
+        # Isolate one addressed balance and the actual SQLite debit. The shared
+        # lifecycle fixture enables the writer but has no warehouse manifest.
+        def rows(sql, *args):
+            return [dict(row) for row in conn.execute(sql, args)]
+
+        return dict(
+            ff_operations=rows(f'SELECT * FROM {lifecycle.AGGREGATE} WHERE operation_id=?', operation_id),
+            ff_lines=rows(f'SELECT * FROM {lifecycle.AGGREGATE_LINES} WHERE operation_id=?', operation_id),
+            ff_pool_feature_epochs=rows('SELECT * FROM sheet_vitrina_v1_ff_pool_feature_epochs'),
+            ff_pool_cutover_manifests=[dict(cutover_id='fixture', cutover_at='2026-11-02T00:00:00Z', feature_epoch=1)],
+            ff_pool_balances=rows(f'SELECT * FROM {lifecycle.BALANCES_TABLE} WHERE facility_id=? AND pool=? AND nm_id=?',
+                                  'facility-a', 'FBO', 101),
+        )
+
+    @staticmethod
+    def _replay(capture, *, remaining=4, capital=90):
+        return warehouse.replay_ff_cost_pools(
+            opening_pools={101: dict(quantity=Decimal(10), capital=Decimal(capital), operations=[])},
+            operations=capture['ff_operations'], lines=capture['ff_lines'],
+            supplier_flow_costs={}, cost_map={}, boundary='2026-11-01T00:00:00Z',
+            expected_quantities={101: Decimal(remaining)},
+            verified_dispatches=capture.get('ff_verified_dispatches', ()),
+        )
+
+    def _assert_dispatch_replay(self, quantity, remaining, legacy, physical, book_delta):
+        self.fixture.seed('1', [(101, quantity)], 6)
+        result = self.dispatch()
+        self.assertEqual(result['status'], 'debited')
+        with closing(self.fixture.conn()) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            capture = self._warehouse_rows(conn, result['operation_id'])
+            valuation.capture_warehouse_replay(conn, capture)
+            self.assertEqual(len(capture['ff_verified_dispatches']), 1)
+            before = deepcopy(capture)
+            pools, outbound = self._replay(capture, remaining=remaining)
+            self.assertEqual(capture, before)
+            self.assertEqual(source.capture_documents(conn)[0]['cost_document']['lines'], result['frozen_costs'])
+
+        self.assertEqual((pools[101]['quantity'], pools[101]['capital']), (remaining, legacy))
+        self.assertEqual(outbound, {('1', 101): Decimal(20)})
+        self.assertEqual(self.fixture.balance(), (remaining, physical))
+        projection = warehouse._current_ff_pool_projection(capture)['by_nm']
+        if remaining:
+            self.assertEqual((projection[101]['quantity'], Decimal(projection[101]['capital'])), (remaining, physical))
+        else:
+            self.assertNotIn(101, projection)
+        frozen = _ff_ledger_line_cost_snapshot(capture['ff_lines'][0])
+        self.assertEqual(frozen['capital_delta_rub'], Decimal(book_delta))
+        operation, = pools[101]['operations']
+        self.assertEqual((operation['unit_cost_rub'], operation['capital_delta_rub']), ('20', book_delta))
+        self.assertEqual(Decimal(operation['physical_capital_delta_rub']), physical - 100)
+        # Warehouse drill-down must reconstruct the physical opening, even
+        # though WB consumes the same operation at its immutable book value.
+        opening, debit = warehouse._warehouse_evidence_records(
+            dict(physical_projection_source='current_facility_pool_exact_projection', operations=[operation]),
+            aggregate_quantity=remaining, aggregate_capital=physical)
+        self.assertEqual((opening['flow_quantity'], opening['flow_capital_rub']), ('10', '100'))
+        self.assertEqual(Decimal(debit['flow_capital_rub']), physical - 100)
+
+    def test_partial_dispatch_separates_legacy_physical_and_book_capital(self):
+        self._assert_dispatch_replay(6, remaining=4, legacy=36, physical=40, book_delta='-120')
+
+    def test_full_dispatch_depletes_legacy_and_physical_at_their_own_cost(self):
+        self._assert_dispatch_replay(10, remaining=0, legacy=0, physical=0, book_delta='-200')
+
+    def test_dispatch_capture_rejects_conflicting_warehouse_evidence(self):
+        op = self.dispatch()['operation_id']
+        with closing(self.fixture.conn()) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            original = self._warehouse_rows(conn, op)
+            for section, change in (
+                ('ff_pool_feature_epochs', dict(writer_enabled=0)),
+                ('ff_pool_cutover_manifests', dict(cutover_at=DAY+'T12:00:00Z')),
+                ('ff_pool_cutover_manifests', dict(cutover_at=DAY+'T12:00:00.001Z')),
+                ('ff_pool_balances', dict(capital_rub='41')),
+                ('ff_operations', dict(source_object_id='2')),
+            ):
+                with self.subTest(section=section):
+                    capture = deepcopy(original)
+                    capture[section][0].update(change)
+                    with self.assertRaisesRegex(ValueError, 'fbo_dispatch_replay'):
+                        valuation.capture_warehouse_replay(conn, capture)
+                    self.assertNotIn('ff_verified_dispatches', capture)
+
+            changed = deepcopy(original)
+            row = changed['ff_lines'][0]
+            raw = json.loads(row['raw_json'])
+            raw['cost_snapshot']['capital_delta_rub'] = '-59'
+            row['raw_json'] = json.dumps(raw)
+            with self.assertRaisesRegex(ValueError, 'fbo_dispatch_replay_conservation'):
+                valuation.capture_warehouse_replay(conn, changed)
+
+            original.update(ff_pool_cutover_manifests=[], ff_pool_balances=[])
+            valuation.capture_warehouse_replay(conn, original)
+            self.assertNotIn('ff_verified_dispatches', original)
+            self.assertEqual(_ff_ledger_line_cost_snapshot(original['ff_lines'][0])['capital_delta_rub'], -120)
+            with self.assertRaisesRegex(warehouse.WarehouseFunctionalError, 'capital non-positive'):
+                self._replay(original)
+
+    def test_dispatch_capture_rejects_orphaned_valuation(self):
+        op = self.dispatch()['operation_id']
+        for missing in ('current_table', 'native_header'):
+            # Corrupt only the disposable SQLite fixture, rolling each case
+            # back on connection close. Both still have the immutable valuation.
+            with self.subTest(missing=missing), closing(self.fixture.conn()) as conn:
+                conn.execute('BEGIN')
+                if missing == 'current_table':
+                    conn.execute(f'DROP TABLE {lifecycle.CURRENT}')
+                else:
+                    conn.execute('DROP TRIGGER warehouse_business_operations_no_delete')
+                    conn.execute(f'DELETE FROM {lifecycle.OPERATIONS_TABLE} WHERE operation_id=?', (op,))
+                self.assertIsNotNone(conn.execute(f'SELECT 1 FROM {valuation.TABLE} WHERE operation_id=?', (op,)).fetchone())
+                capture = self._warehouse_rows(conn, op)
+                with self.assertRaisesRegex(ValueError, 'fbo_dispatch_replay_orphan_valuation'):
+                    valuation.capture_warehouse_replay(conn, capture)
+                self.assertNotIn('ff_verified_dispatches', capture)
+
+    def test_dispatch_capture_follows_only_the_actual_later_movements_at_its_address(self):
+        from packages.application.ff_pool_documents import _apply_balance_movement
+        op = self.dispatch()['operation_id']
+        with closing(self.fixture.conn()) as conn:
+            # Two real receipts at the selected address and one at a different
+            # warehouse at the exact same time as the final valid movement.
+            for identity, facility, stamp in (
+                ('earlier', 'facility-a', DAY+'T12:30:00Z'),
+                ('latest', 'facility-a', DAY+'T13:00:00Z'),
+                ('elsewhere', 'facility-b', DAY+'T13:00:00Z'),
+            ):
+                conn.execute(f'INSERT INTO {lifecycle.OPERATIONS_TABLE} VALUES(?,?,?,?,?,?,?,?,?,?)',
+                             (identity, 'inventory_surplus', 'fixture', 'ff_pool_document:receipt',
+                              identity, 'revision', 1, DAY, stamp, '{}'))
+                _apply_balance_movement(conn, operation_id=identity, line_no=1, epoch=1, posted_at=stamp,
+                    movement=dict(facility_id=facility, pool='FBO', nm_id=101, quantity_delta=1,
+                                  capital_delta_cents=1300, wac_snapshot='13'))
+            original = self._warehouse_rows(conn, op)
+            capture = deepcopy(original)
+            valuation.capture_warehouse_replay(conn, capture)
+            projection = warehouse._current_ff_pool_projection(capture)['by_nm'][101]
+            self.assertEqual((projection['quantity'], Decimal(projection['capital'])), (6, 66))
+            self.assertEqual(self._replay(capture)[1], {('1', 101): Decimal(20)})
+
+            for marker in ('missing', 'elsewhere', 'earlier', op):
+                with self.subTest(marker=marker):
+                    changed = deepcopy(original)
+                    changed['ff_pool_balances'][0]['source_watermark'] = marker
+                    with self.assertRaisesRegex(ValueError, 'fbo_dispatch_replay_watermark'):
+                        valuation.capture_warehouse_replay(conn, changed)
+            for change in (dict(quantity=5), dict(capital_rub='65')):
+                with self.subTest(change=change):
+                    changed = deepcopy(original)
+                    changed['ff_pool_balances'][0].update(change)
+                    with self.assertRaisesRegex(ValueError, 'fbo_dispatch_replay_terminal_balance'):
+                        valuation.capture_warehouse_replay(conn, changed)
+
+    def test_dispatch_replay_binds_proof_to_amount_supply_and_quantity(self):
+        op = self.dispatch()['operation_id']
+        with closing(self.fixture.conn()) as conn:
+            capture = self._warehouse_rows(conn, op)
+            valuation.capture_warehouse_replay(conn, capture)
+        changed = deepcopy(capture)
+        row = changed['ff_lines'][0]
+        raw = json.loads(row['raw_json'])
+        # This replacement conserves quantity * price and fits the legacy
+        # balance. Only the verified book snapshot rules it out.
+        raw['cost_snapshot'].update(capital_delta_rub='-48', unit_cost_rub='8')
+        row['raw_json'] = json.dumps(raw)
+        with self.assertRaisesRegex(warehouse.WarehouseFunctionalError, 'verified FBO dispatch'):
+            self._replay(changed)
+        other = dict(capture, ff_operations=[dict(capture['ff_operations'][0], source_object_id='2')])
+        with self.assertRaisesRegex(warehouse.WarehouseFunctionalError, 'verified FBO dispatch'):
+            self._replay(other, capital=250)
+        with self.assertRaisesRegex(warehouse.WarehouseFunctionalError, 'absent from replay'):
+            self._replay(dict(capture, ff_lines=[]), remaining=10)
+        with self.assertRaisesRegex(warehouse.WarehouseFunctionalError, 'replay mismatch'):
+            self._replay(capture, remaining=3)
+
+    def test_ordinary_frozen_wb_debit_keeps_its_exact_amount_after_cutover(self):
+        self.fixture.runtime.create_ff_stock_operation(
+            operation_id='ordinary', operation_type='auto_writeoff', source_type='wb_supply',
+            source_key='wb_supply_debit:supply:2', source_object_id='2', created_at=DAY+'T12:00:00Z',
+            lines=[dict(nm_id=101, quantity_delta=-6, raw=dict(cost_snapshot=dict(
+                unit_cost_rub='10', capital_delta_rub='-60', quality='exact')))])
+        with closing(self.fixture.conn()) as conn:
+            capture = self._warehouse_rows(conn, 'ordinary')
+            before = deepcopy(capture)
+            valuation.capture_warehouse_replay(conn, capture)
+            self.assertEqual(capture, before)
+        pools, outbound = self._replay(capture)
+        self.assertEqual((pools[101]['quantity'], pools[101]['capital']), (4, 30))
+        self.assertEqual(outbound, {('2', 101): Decimal(10)})
+        self.assertNotIn('physical_capital_delta_rub', pools[101]['operations'][0])
 
     def test_canonical_partial_cost_native_cas_get_and_consumer_parity(self):
         result = self.dispatch()

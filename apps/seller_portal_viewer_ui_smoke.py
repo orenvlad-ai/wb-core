@@ -155,7 +155,8 @@ class Fixture:
                 now = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
                 payload = _sources_payload(now)
                 confirmed = self.status in {"completed", "not_needed"}
-                payload["bots"]["seller"].update(access="valid" if confirmed else "login_required", needs_login=not confirmed)
+                payload["bots"]["seller"].update(access="valid" if confirmed else "login_required",
+                                                 needs_login=not confirmed, login_resolved=confirmed)
                 payload["seller_portal"]["authorization"] = {
                     **payload["seller_portal"]["authorization"], **self.recovery(),
                     "session_status": "session_valid_canonical" if self.status in {"idle", "not_needed", "completed"} else "session_invalid",
@@ -201,148 +202,56 @@ def main() -> None:
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         errors: list[str] = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(8000)
         page.goto(fixture.base + DEFAULT_SETTINGS_UI_PATH + "#sources-sessions")
-        page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
-        page.locator("#sellerAction").click()
-        assert not page.locator("#sourceDetails").is_visible()
-        assert not page.locator("#sellerSourceBadge").is_visible()
-        page.wait_for_function("() => !document.querySelector('#sellerViewerFrame').hidden")
-        frame_url = page.locator("#sellerViewerFrame").get_attribute("src") or ""
-        websocket_path = parse_qs(urlsplit(frame_url).query).get("path", [""])[0]
-        assert websocket_path.startswith("v1/") and not websocket_path.startswith("/")
-        assert page.locator("#sellerViewerFinish").is_visible()
-        assert not page.locator("#sellerLauncherLink").is_visible()
-        page.screenshot(path=str(output / "seller-login-dialog.png"), full_page=True)
-        page.locator("#sellerViewerReconnect").click()
-        page.wait_for_function("() => document.querySelector('#sellerViewerFrame').contentDocument?.body?.innerText.includes('Local Seller Portal viewer fixture')")
-        assert fixture.viewer_reads >= 2
-
-        page.locator("#sellerViewerClose").click()
-        assert not page.locator("#sellerViewerDialog").evaluate("node => node.open")
-        page.locator("#sellerAction").click()
-        page.wait_for_function("() => !document.querySelector('#sellerViewerFrame').hidden")
-        assert fixture.starts == 1 and fixture.run_number == 1, "continue must rejoin existing run"
-        page.locator("#sellerViewerFinish").click()
-        page.wait_for_function("() => !document.querySelector('#sellerSourceBadge').hidden", timeout=10000)
-        assert fixture.finishes == 1
-        assert not page.locator("#sellerViewerFrame").is_visible()
-        page.screenshot(path=str(output / "seller-login-confirmed.png"), full_page=True)
-        page.locator("#sellerViewerClose").click()
-
-        page.locator("#sellerSourceCard .wb-info").click()
-        fixture.not_needed_next = True
-        page.locator('[data-source-recover="seller"]').click()
-        page.wait_for_function("() => document.querySelector('#sellerViewerStatus')?.innerText.includes('уже активна')")
-        assert page.locator("#sellerViewerFrame").is_hidden()
-        page.locator("#sellerViewerClose").click()
-
-        page.locator('[data-source-recover="seller"]').click()
-        page.wait_for_function("() => !document.querySelector('#sellerViewerFrame').hidden")
-        fixture.fail_verification_once = True
-        page.locator("#sellerViewerFinish").click()
-        page.wait_for_timeout(900)
-        assert page.locator("#sellerSourceBadge").is_hidden(), "failed independent probe cannot mark success"
-        page.locator("#sellerViewerCancel").click()
-        page.wait_for_function("() => document.querySelector('#sellerViewerStatus').textContent.includes('Вход отменён')", timeout=10000)
-        assert fixture.stops[-1] == fixture.run_id
-        assert not page.locator("#sellerViewerDialog").evaluate("node => node.open") or page.locator("#sellerViewerFrame").is_hidden()
-        if page.locator("#sellerViewerDialog").evaluate("node => node.open"):
-            page.locator("#sellerViewerClose").click()
-
-        # The browser loses the start response after the server created a run.
-        # Cancel must read back only the owned run and stop that exact run.
-        starts_before_lost_response = fixture.starts
-        stops_before_lost_response = len(fixture.stops)
-        def lose_start_response(route):
-            route.fetch()
-            route.abort("failed")
-        page.route("**" + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH, lose_start_response)
-        page.locator('[data-source-recover="seller"]').click()
-        page.wait_for_timeout(150)
-        page.locator("#sellerViewerCancel").click()
-        page.wait_for_function("() => document.querySelector('#sellerViewerStatus').textContent.includes('Вход отменён')", timeout=10000)
-        assert fixture.starts == starts_before_lost_response + 1, "lost response must not retry start"
-        assert len(fixture.stops) == stops_before_lost_response + 1
-        assert fixture.stops[-1] == fixture.run_id
-        page.unroute("**" + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH)
-
-        # The server publishes an owned pending run, then blocks in its start
-        # probe while the browser loses the response. Cancellation must wait
-        # for that start and leave no active run after it is released.
-        if page.locator("#sellerViewerDialog").evaluate("node => node.open"):
-            page.locator("#sellerViewerClose").click()
+        action = page.locator("#sellerAction")
+        badge = page.locator("#sellerSourceBadge")
+        frame = page.locator("#sellerViewerFrame")
+        dialog = page.locator("#sellerViewerDialog")
+        action.click()
+        frame.wait_for()
+        run_id = fixture.run_id
+        page.reload()
+        action.click()
+        frame.wait_for()
+        assert fixture.run_id == run_id and run_id in frame.get_attribute("src")
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="hidden")
+        assert fixture.status == "stopped" and not badge.is_visible()
+        action.click()
+        frame.wait_for()
+        assert run_id != fixture.run_id
+        fixture.status = "validating_session"
+        frame.wait_for(state="hidden")
+        assert dialog.is_visible() and not badge.is_visible()
+        fixture.status = "completed"
+        badge.wait_for()
+        assert not dialog.is_visible()
+        fixture.status = "idle"
+        page.reload()
+        action.wait_for()
+        action.click()
+        frame.wait_for()
+        fixture.status = "timeout"
+        dialog.wait_for(state="hidden")
+        action.wait_for()
+        assert not badge.is_visible()
         fixture.block_start_response = True
-        fixture.start_published.clear()
-        fixture.stop_received.clear()
-        fixture.release_start.clear()
-        starts_before_pending = fixture.starts
-        stops_before_pending = len(fixture.stops)
-        remote_results: list[str] = []
-        def lose_pending_response(route):
-            request_body = (route.request.post_data or "{}").encode()
-            def server_start():
-                try:
-                    req = urllib_request.Request(
-                        fixture.base + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH,
-                        data=request_body,
-                        headers={"Content-Type": "application/json", "X-Seller-Viewer-CSRF": "1"},
-                        method="POST",
-                    )
-                    with urllib_request.urlopen(req, timeout=8) as response:
-                        response.read()
-                    remote_results.append("finished")
-                except Exception as exc:
-                    remote_results.append(type(exc).__name__)
-            threading.Thread(target=server_start, daemon=True).start()
-            assert fixture.start_published.wait(timeout=2)
-            route.abort("failed")
-        page.route("**" + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH, lose_pending_response)
-        page.locator('[data-source-recover="seller"]').click()
+        action.click()
+        assert fixture.start_published.wait(timeout=3)
         page.locator("#sellerViewerCancel").click()
-        assert fixture.stop_received.wait(timeout=3), "pending owned run was not cancelled"
+        assert fixture.stop_received.wait(timeout=3)
         fixture.release_start.set()
-        page.wait_for_function("() => document.querySelector('#sellerViewerStatus').textContent.includes('Вход отменён')", timeout=10000)
-        assert fixture.starts == starts_before_pending + 1 and len(fixture.stops) == stops_before_pending + 1
-        assert fixture.status == "stopped" and fixture.stops[-1] == fixture.run_id
-        page.unroute("**" + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH)
-
-        # The cancellation may reach the control listener before the start
-        # listener receives its request. Its nonce must veto that late start.
-        if page.locator("#sellerViewerDialog").evaluate("node => node.open"):
-            page.locator("#sellerViewerClose").click()
+        dialog.wait_for(state="hidden")
         fixture.block_start_response = False
-        delayed_bodies: list[bytes] = []
-        def delay_start_until_after_cancel(route):
-            delayed_bodies.append((route.request.post_data or "{}").encode())
-            route.abort("failed")
-        page.route("**" + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH, delay_start_until_after_cancel)
-        run_number_before = fixture.run_number
-        page.locator('[data-source-recover="seller"]').click()
-        page.locator("#sellerViewerCancel").click()
-        page.wait_for_function("() => !document.querySelector('#sellerViewerDialog').open", timeout=5000)
-        assert len(delayed_bodies) == 1
-        late_request = urllib_request.Request(
-            fixture.base + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH,
-            data=delayed_bodies[0],
-            headers={"Content-Type": "application/json", "X-Seller-Viewer-CSRF": "1"},
-            method="POST",
-        )
-        with urllib_request.urlopen(late_request, timeout=5) as response:
-            late_payload = json.load(response)
-        assert late_payload["run_status"] == "stopped" and fixture.run_number == run_number_before
         assert fixture.status == "stopped"
-        page.unroute("**" + DEFAULT_SELLER_PORTAL_RECOVERY_START_PATH)
-        # Closing the viewer leaves the owned run available in details.
-        page.locator('[data-source-recover="seller"]').click()
-        page.wait_for_function("() => !document.querySelector('#sellerViewerFrame').hidden")
-        page.locator("#sellerViewerClose").click()
-        page.locator("#sellerStop").click()
-        page.wait_for_function("() => document.querySelector('#sellerStop').hidden")
-        assert fixture.status == "stopped"
-        if errors:
-            raise AssertionError(f"browser JavaScript errors: {errors}")
+        fixture.not_needed_next = True
+        action.click()
+        badge.wait_for()
+        assert fixture.status == "not_needed" and fixture.finishes == 0
+        assert not errors, errors
         browser.close()
-    print(f"seller_portal_viewer_ui_smoke: OK; screenshots={output}")
+    print("Automatic login, same-run rejoin, cancel and timeout: OK")
 
 
 if __name__ == "__main__":

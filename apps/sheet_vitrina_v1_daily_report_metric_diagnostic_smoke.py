@@ -123,12 +123,12 @@ def main() -> None:
         diagnostics = payload.get("metric_ranking_diagnostics") or {}
         if payload.get("status") != "available":
             raise AssertionError(f"daily report must be available, got {payload}")
-        if diagnostics.get("raw_candidate_count") != 10:
-            raise AssertionError(f"raw metric candidate count must stay 10 after pool cleanup, got {diagnostics}")
-        if diagnostics.get("present_after_none_filter_count") != 9:
-            raise AssertionError(f"present metric count must stay 9 after pool cleanup, got {diagnostics}")
-        if diagnostics.get("negative_count") != 3:
-            raise AssertionError(f"negative metric count must stay 3, got {diagnostics}")
+        if diagnostics.get("raw_candidate_count") != 9:
+            raise AssertionError(f"raw metric candidate count must stay 9 after pool cleanup, got {diagnostics}")
+        if diagnostics.get("present_after_none_filter_count") != 8:
+            raise AssertionError(f"present metric count must stay 8 after pool cleanup, got {diagnostics}")
+        if diagnostics.get("negative_count") != 2:
+            raise AssertionError(f"negative metric count must stay 2, got {diagnostics}")
         if diagnostics.get("positive_count") != 6:
             raise AssertionError(f"positive metric count must stay 6, got {diagnostics}")
         if diagnostics.get("flat_or_unknown_count") != 0:
@@ -145,10 +145,10 @@ def main() -> None:
         )
         if missing_bid is None or missing_bid.get("reason") != "missing_both_closed_day_values":
             raise AssertionError(f"avg_ads_bid_search must be excluded due to missing closed-day values, got {excluded}")
-        if len(payload.get("top_metric_declines") or []) != 3:
-            raise AssertionError(f"decline list must truthfully expose only 3 negative metrics, got {payload}")
+        if len(payload.get("top_metric_declines") or []) != 2:
+            raise AssertionError(f"decline list must truthfully expose only 2 negative metrics, got {payload}")
 
-        print("daily_report_metric_diagnostic: ok -> raw=10 present=9 negative=3 positive=6")
+        print("daily_report_metric_diagnostic: ok -> raw=9 present=8 negative=2 positive=6")
         print("daily_report_metric_missing: ok ->", missing_bid["metric_key"], missing_bid["reason"])
         print("daily_report_metric_decline_count: ok ->", len(payload["top_metric_declines"]))
 

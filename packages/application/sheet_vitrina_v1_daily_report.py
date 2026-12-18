@@ -32,7 +32,6 @@ TOTAL_METRIC_POOL_KEYS = (
     "avg_ads_bid_search",
     "total_ads_views",
     "total_ads_sum",
-    "avg_localizationPercent",
 )
 FACTOR_DIRECTIONAL_METRIC_KEYS = (
     "view_count",
@@ -42,18 +41,11 @@ FACTOR_DIRECTIONAL_METRIC_KEYS = (
     "cartToOrderConversion",
     "ads_sum",
 )
-LOW_STOCK_DISTRICTS = (
-    ("stock_ru_central", "Центральный ФО"),
-    ("stock_ru_northwest", "Северо-Западный ФО"),
-    ("stock_ru_volga", "Приволжский ФО"),
-    ("stock_ru_ural", "Уральский ФО"),
-    ("stock_ru_south_caucasus", "Юг и СКФО"),
-)
 REPORT_NOTES = (
     "Сравнение строится только по двум последним closed business day через persisted yesterday_closed ready snapshots.",
     "В daily-report участвует только CTR в поиске: CTR открытия карточки и метрика открытий карточки исключены из current pool, чтобы не дублировать верх воронки.",
     "В ranked common factors участвуют только deterministic sign-safe signals: показы, просмотры в поиске, CTR в поиске, конверсии, AdSum, цена и stock warnings.",
-    "В ranked common factors не участвуют SPP, рекламная ставка и локализация: current repo не фиксирует для них однозначный good/bad sign.",
+    "В ranked common factors не участвуют SPP и рекламная ставка: current repo не фиксирует для них однозначный good/bad sign.",
     "В списках SKU показываются display_name и nmId из current registry config; article/vendor code в этом read path не стабилизирован.",
 )
 
@@ -611,18 +603,6 @@ def _collect_factor_observations(
                 )
             )
             return observations
-        for metric_key, district_label in LOW_STOCK_DISTRICTS:
-            district_stock = newer_sku.get(metric_key)
-            if district_stock is not None and district_stock < FACTOR_LOW_STOCK_THRESHOLD:
-                observations.append(
-                    FactorObservation(
-                        factor_key=f"district_stock:{metric_key}:low",
-                        label=f"Низкий остаток: {district_label} (<20)",
-                        direction="down",
-                        aggregate_kind="district_stock_level",
-                        current_value=district_stock,
-                    )
-                )
     return observations
 
 
@@ -648,7 +628,7 @@ def _build_factor_summary(
             if median_pct is not None:
                 aggregate_summary = f"{aggregate_summary} ({_format_signed_percent(median_pct)})"
             aggregate_sort_value = abs(median_pct) if median_pct is not None else abs(median_delta)
-    elif first.aggregate_kind in {"stock_level", "district_stock_level"}:
+    elif first.aggregate_kind == "stock_level":
         median_stock = _median_or_none([value.current_value for value in observations])
         if median_stock is not None:
             aggregate_summary = f"медиана остатка {_format_quantity(median_stock)}"

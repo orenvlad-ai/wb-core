@@ -1809,6 +1809,8 @@ def render_nginx_public_route_block(
             f"        proxy_read_timeout {'25s' if is_max_webhook else read_timeout};",
             f"        proxy_send_timeout {'10s' if is_max_webhook else send_timeout};",
         ]
+        if route["name"] == "sheet_vitrina_web_vitrina_day_indicator":
+            route_lines.append("        if ($request_method != GET) { return 405; }")
         if is_max_webhook:
             route_lines.extend([
                 "        if ($request_method != POST) { return 405; }",

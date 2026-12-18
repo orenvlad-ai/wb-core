@@ -216,7 +216,7 @@ class FactoryOrderCalculationResult:
     datasets: dict[str, FactoryOrderDatasetState]
     manual_stock_ff_dataset: FactoryOrderDatasetState
     manual_factory_inbound_dataset: FactoryOrderDatasetState
-    onec_stock_ff_summary: FactoryOrderStockFfOnecState
+    onec_stock_ff_summary: FactoryOrderStockFfOnecState | None
     supplier_registry_inbound_summary: FactoryOrderSupplierRegistryInboundState
     effective_inbound_factory_to_ff: list[FactoryOrderEffectiveInboundRow]
     summary: FactoryOrderSummary
@@ -236,7 +236,7 @@ class FactoryOrderStatus:
     datasets: dict[str, FactoryOrderDatasetState]
     manual_stock_ff_dataset: FactoryOrderDatasetState
     manual_factory_inbound_dataset: FactoryOrderDatasetState
-    onec_stock_ff_summary: FactoryOrderStockFfOnecState
+    onec_stock_ff_summary: FactoryOrderStockFfOnecState | None
     supplier_registry_inbound_summary: FactoryOrderSupplierRegistryInboundState
     last_result: FactoryOrderCalculationResult | None
     legacy_scenario: bool = True

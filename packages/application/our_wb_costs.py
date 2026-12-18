@@ -6,15 +6,19 @@ implements a management proxy model, not strict accounting FIFO/cost truth.
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any, Callable, Iterable, Mapping
 
 from packages.application import sku_catalog
+from packages.application.canonical_rub_money import exact_rub_decimal
+from packages.application.supplier_ff_bank_fees import decimal_amount, receipt_decimals
 from packages.adapters.seller_portal_transit_costs import (
     SELLER_PORTAL_SUPPLY_COST_ENDPOINT_PATH,
     SELLER_PORTAL_TRANSIT_COST_EVIDENCE_TYPE,
@@ -26,7 +30,6 @@ from packages.application.registry_upload_db_backed_runtime import (
     _connect,
     _ensure_schema,
 )
-from packages.application.sheet_vitrina_v1_onec_stocks import ONEC_STOCKS_WB_UNIT_COST_RUB_METRIC_KEY
 from packages.application.sheet_vitrina_v1_our_wb_costs import OUR_WB_COST_OPENING_DATE
 from packages.contracts.supplier_shipments import ORDER_STATUS_ACCEPTED_FF
 
@@ -125,6 +128,18 @@ class OurWbCostBlock:
         shipment_id = str(shipment_id or "").strip()
         if not shipment_id:
             raise ValueError("supplier_shipment_id is required")
+        if isinstance(self.runtime, RegistryUploadDbBackedRuntime):
+            from packages.application.ff_pool_surfaces import _PinnedSupplierCostSources
+            from packages.application.operator_supplier_shipments import readonly
+
+            with closing(readonly(self.runtime.db_path)) as conn:
+                return OurWbCostBlock(
+                    runtime=_PinnedSupplierCostSources(conn), timestamp_factory=self.timestamp_factory,
+                ).preview_supplier_ff_cost_layer(
+                    shipment_id,
+                    accepted_quantities_by_nm=accepted_quantities_by_nm,
+                    accepted_capital_cents_by_nm=accepted_capital_cents_by_nm,
+                )
         detail = self.runtime.load_supplier_shipment(shipment_id)
         if detail is None:
             raise ValueError(f"supplier shipment not found: {shipment_id}")
@@ -152,7 +167,11 @@ class OurWbCostBlock:
             for item in self.runtime.list_supplier_financial_expense_lines(shipment_id)
             if str(item.get("financial_document_id") or "") in active_document_ids
         ]
+        from packages.application.supplier_ff_bank_fees import bank_fee_proof
+
+        proof = bank_fee_proof(self.runtime.connection, shipment_id, source_shipment=detail)
         calculation = self._calculate_supplier_ff_layer(
+            bank_fee=proof,
             header=header,
             lines=lines,
             financial_documents=financial_documents,
@@ -187,8 +206,19 @@ class OurWbCostBlock:
                 "expense_lines": [_selected_expense_line_inputs(item) for item in expense_lines],
             }
         )
-        inputs_hash = _stable_hash(hash_payload)
-        return {**calculation, "inputs_hash": inputs_hash}
+        if proof is not None:
+            hash_payload["bank_fee"] = proof
+        # Factual acceptance changes date and order status, not the approved price.
+        pricing = {
+            "header": {key: value for key, value in hash_payload["header"].items()
+                       if key not in ("actual_ff_acceptance_date", "order_status")},
+            "lines": [_selected_supplier_line_inputs(line) for line in source_lines],
+            "financial_documents": hash_payload["financial_documents"],
+            "expense_lines": hash_payload["expense_lines"],
+            "bank_fee": proof,
+        }
+        calculation["source_status"]["pricing_hash"] = _stable_hash(pricing)
+        return {**calculation, "inputs_hash": _stable_hash(hash_payload)}
 
     def materialize_supplier_ff_cost_layer(
         self,
@@ -198,19 +228,21 @@ class OurWbCostBlock:
         accepted_capital_cents_by_nm: Mapping[int, int] | None = None,
     ) -> dict[str, Any] | None:
         shipment_id = str(shipment_id or "").strip()
-        calculation = self.preview_supplier_ff_cost_layer(
-            shipment_id,
-            accepted_quantities_by_nm=accepted_quantities_by_nm,
-            accepted_capital_cents_by_nm=accepted_capital_cents_by_nm,
-        )
-        inputs_hash = str(calculation["inputs_hash"])
-        header = dict((self.runtime.load_supplier_shipment(shipment_id) or {}).get("header") or {})
         now = self.timestamp_factory()
         with _connect(self.runtime.db_path) as conn:
             _ensure_schema(conn)
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            header = conn.execute(
+                "SELECT actual_ff_acceptance_date FROM sheet_vitrina_v1_supplier_shipments WHERE shipment_id=?",
+                (shipment_id,),
+            ).fetchone()
+            if header is None:
+                raise ValueError(f"supplier shipment not found: {shipment_id}")
+            receipt = _posted_supplier_receipt(conn, shipment_id)
             existing = conn.execute(
                 """
-                SELECT layer_id, inputs_hash, version
+                SELECT layer_id, inputs_hash, version, accepted_ff_date, status, source_status_json
                 FROM sheet_vitrina_v1_supplier_ff_cost_layers
                 WHERE supplier_shipment_id = ? AND is_current = 1
                 ORDER BY version DESC
@@ -218,13 +250,56 @@ class OurWbCostBlock:
                 """,
                 (shipment_id,),
             ).fetchone()
-            if existing is not None and str(existing["inputs_hash"]) == inputs_hash:
-                return {
+            # During deferred replay only the accepted minor-unit plan may create its layer.
+            if receipt is not None and accepted_capital_cents_by_nm is None and not existing:
+                return {"layer_id": None, "materialized": False, "status": "awaiting_guided_replay"}
+
+            from packages.application.ff_pool_surfaces import _PinnedSupplierCostSources
+
+            if receipt is not None and accepted_capital_cents_by_nm is not None and receipt.get("supplier_ff_cost_preview"):
+                calculation = _posted_supplier_calculation(
+                    conn, receipt, accepted_quantities_by_nm, accepted_capital_cents_by_nm,
+                )
+            else:
+                calculation = OurWbCostBlock(
+                    runtime=_PinnedSupplierCostSources(conn), timestamp_factory=self.timestamp_factory,
+                ).preview_supplier_ff_cost_layer(
+                    shipment_id,
+                    accepted_quantities_by_nm=accepted_quantities_by_nm,
+                    accepted_capital_cents_by_nm=accepted_capital_cents_by_nm,
+                )
+            inputs_hash = str(calculation["inputs_hash"])
+            # A source repair can refresh the card, never the historical receipt.
+            if existing is not None and (
+                existing["accepted_ff_date"]
+                or (receipt is not None and accepted_capital_cents_by_nm is None)
+                or str(existing["inputs_hash"]) == inputs_hash
+            ):
+                status = json.loads(existing["source_status_json"] or "{}")
+                pricing = calculation["source_status"]
+                result = {
                     "layer_id": str(existing["layer_id"]),
                     "materialized": False,
-                    "status": calculation["status"],
-                    "inputs_hash": inputs_hash,
+                    "status": existing["status"],
+                    "inputs_hash": str(existing["inputs_hash"]),
                 }
+                if status.get("pricing_hash") != pricing["pricing_hash"] and existing["inputs_hash"] != inputs_hash:
+                    booked = status.get("bank_fee", {})
+                    current = pricing.get("bank_fee", {})
+                    accepted = conn.execute(
+                        """SELECT supplier_line_id, qty FROM sheet_vitrina_v1_supplier_ff_cost_layer_lines
+                           WHERE layer_id=? ORDER BY supplier_line_id""", (existing["layer_id"],),
+                    ).fetchall()
+                    same_scope = _accepted_bank_fee(current, accepted) if current and accepted else {}
+                    result["receipt_review"] = {
+                        "reason": "late_supplier_cost_change" if status.get("pricing_hash") else "legacy_receipt_basis_unverified",
+                        "booked_bank_fee_rub": booked.get("accepted_rub"),
+                        "current_bank_fee_rub": same_scope.get("accepted_rub"),
+                        "booked_invoice_bank_fee_rub": booked.get("total_rub"),
+                        "current_invoice_bank_fee_rub": current.get("total_rub"),
+                        "blockers": current.get("blockers", []),
+                    }
+                return result
             version_row = conn.execute(
                 """
                 SELECT COALESCE(MAX(version), 0) AS max_version
@@ -276,7 +351,7 @@ class OurWbCostBlock:
                     layer_id,
                     shipment_id,
                     calculation["status"],
-                    _optional_text(header.get("actual_ff_acceptance_date")),
+                    _optional_text(header["actual_ff_acceptance_date"]),
                     now,
                     calculation["effective_cny_rate"],
                     calculation["invoice_amount_total_cny"],
@@ -331,7 +406,7 @@ class OurWbCostBlock:
                         line["allocated_common_expenses_per_unit_rub"],
                         line["sku_ff_unit_cost_rub"],
                         line["line_total_cost_rub"],
-                        SUPPLIER_FF_ALLOCATION_METHOD,
+                        calculation["source_status"]["allocation_method"],
                         line["source_status"],
                         line["missing_reason"],
                     ),
@@ -543,6 +618,16 @@ class OurWbCostBlock:
         return count
 
     def materialize_opening_baseline(self, *, opening_date: str = OUR_WB_COST_OPENING_DATE) -> int:
+        # Freeze the whole legacy opening as in rebuild_all. Replaying just
+        # part would mix old WB components and newly computed FF prices.
+        with _connect(self.runtime.db_path) as conn:
+            _ensure_schema(conn)
+            if conn.execute(
+                "SELECT 1 FROM sheet_vitrina_v1_wb_opening_baseline "
+                "WHERE as_of_date=? AND source_status='metric11_2026_07_01_fallback' LIMIT 1",
+                (opening_date,),
+            ).fetchone():
+                return 0
         if opening_date not in set(
             self.runtime.list_sheet_vitrina_ready_snapshot_dates_any_bundle(
                 date_from=opening_date,
@@ -553,7 +638,6 @@ class OurWbCostBlock:
             return 0
         current_ff_lines_by_nm = self._load_current_supplier_ff_cost_lines_grouped_by_nm()
         opening_stock = self._load_snapshot_sku_metric(opening_date, "stock_total")
-        metric11 = self._load_snapshot_sku_metric(opening_date, ONEC_STOCKS_WB_UNIT_COST_RUB_METRIC_KEY)
         active_names = self._load_active_sku_names()
         now = self.timestamp_factory()
         count = 0
@@ -572,7 +656,6 @@ class OurWbCostBlock:
                     opening_stock_qty=stock_qty,
                     ff_line=ff_line,
                     component_estimate=component_estimate,
-                    metric11_value=metric11.get(nm_id),
                     opening_date=opening_date,
                 )
                 inputs_hash = _stable_hash({"schema": "opening_baseline_v1", **baseline})
@@ -866,6 +949,7 @@ class OurWbCostBlock:
         lines: Iterable[Mapping[str, Any]],
         financial_documents: Iterable[Mapping[str, Any]],
         expense_lines: Iterable[Mapping[str, Any]],
+        bank_fee: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         product_lines = [dict(line) for line in lines if str(line.get("line_type") or "") == "product"]
         product_qty_total = _positive_number(header.get("product_qty_total"))
@@ -876,8 +960,14 @@ class OurWbCostBlock:
         invoice_total_cny = _positive_number(header.get("invoice_amount_total"))
         if invoice_total_cny <= 0:
             invoice_total_cny = invoice_product_amount_cny + invoice_extras_cny
-        cny_payment_rub = _positive_number(header.get("cny_payment_currency_rub_cost"))
-        approx_rate = _positive_number(header.get("approx_yuan_rate"))
+        # An applied supplier advance is a supplier_payment component in its own
+        # carrying value. The cash-only header can omit it or predate a replay.
+        header_payment = _positive_number(header.get("cny_payment_currency_rub_cost"))
+        historical = bool(header.get("actual_ff_acceptance_date"))
+        cny_payment_rub = (float(bank_fee["payment_total_rub"]) if bank_fee is not None
+                           else header_payment if historical else 0.0)
+        corrected_payments = bank_fee.get("payment_by_line_rub") if bank_fee is not None else None
+        approx_rate = _positive_number(header.get("approx_yuan_rate")) if historical else 0.0
         if cny_payment_rub > 0 and invoice_total_cny > 0:
             effective_cny_rate = cny_payment_rub / invoice_total_cny
             fx_status = "confirmed"
@@ -887,21 +977,35 @@ class OurWbCostBlock:
         else:
             effective_cny_rate = None
             fx_status = "missing"
-        bank_fee_rub = _number_or_zero(header.get("cny_bank_fee_rub"))
-        logistics_invoice_rub = 0.0
-        customs_declaration_rub = 0.0
+        # The ledger header already includes the CNY fee. Only pre-journal
+        # imports use this legacy scalar in the quantity pool.
+        bank_fee_rub = (float(bank_fee["total_rub"]) if bank_fee is not None
+                        else _number_or_zero(header.get("cny_bank_fee_rub")) if historical else 0.0)
+        # Preserve pre-journal estimates. Prospective receipts use decimal
+        # source amounts through the single document-level kopeck boundary.
+        valued = bank_fee is not None and fx_status == "confirmed"
+        logistics_invoice_rub = Decimal(0) if valued else 0.0
+        customs_declaration_rub = Decimal(0) if valued else 0.0
         document_types_by_id = {
             str(item.get("document_id") or ""): str(item.get("document_type") or "")
             for item in financial_documents
         }
         for line in expense_lines:
             document_type = document_types_by_id.get(str(line.get("financial_document_id") or ""))
-            amount_rub = _number_or_zero(line.get("amount_rub"))
+            customs = document_type == "customs_declaration" and bool(int(line.get("included_in_customs_total") or 0))
+            if document_type != "logistics_invoice" and not customs:
+                continue
+            amount_rub = (exact_rub_decimal(line.get("amount_rub") or 0, field="amount_rub") if valued
+                          else _number_or_zero(line.get("amount_rub")))
             if document_type == "logistics_invoice":
                 logistics_invoice_rub += amount_rub
-            elif document_type == "customs_declaration" and bool(int(line.get("included_in_customs_total") or 0)):
+            else:
                 customs_declaration_rub += amount_rub
         missing_reasons: list[str] = []
+        if bank_fee is not None and bank_fee["blockers"]:
+            missing_reasons.append("supplier_bank_fee_incomplete")
+        elif bank_fee is None and (not historical or (cny_payment_rub > 0 and bank_fee_rub <= 0)):
+            missing_reasons.append("supplier_bank_fee_incomplete")
         if not product_lines:
             missing_reasons.append("missing_product_lines")
         if product_qty_total <= 0:
@@ -909,12 +1013,25 @@ class OurWbCostBlock:
         if effective_cny_rate is None:
             missing_reasons.append("missing_effective_cny_rate")
         valid_lines: list[dict[str, Any]] = []
+        exact_shares = {}
         common_expense_pool_rub = None
         common_per_unit = None
-        if effective_cny_rate is not None and product_qty_total > 0:
+        if valued and product_qty_total > 0:
+            total_units = Decimal(str(product_qty_total))
+            payment = Decimal(bank_fee["payment_total_rub"])
+            invoice = (Decimal(str(header["invoice_amount_total"])) if _positive_number(header.get("invoice_amount_total"))
+                       else Decimal(str(invoice_product_amount_cny)) + Decimal(str(invoice_extras_cny)))
+            other_rub = logistics_invoice_rub + customs_declaration_rub
+            # The corrected card already spreads packaging and compensation
+            # by piece before distributing the payment and the advance.
+            extras = Decimal(str(invoice_extras_cny)) if corrected_payments is None else Decimal(0)
+            common = other_rub + payment * extras / invoice
+            common_expense_pool_rub = float(common)
+            common_per_unit = float(common / total_units)
+        elif effective_cny_rate is not None and product_qty_total > 0:
             common_expense_pool_rub = (
-                invoice_extras_cny * effective_cny_rate
-                + bank_fee_rub
+                (invoice_extras_cny * effective_cny_rate if corrected_payments is None else 0.0)
+                + (bank_fee_rub if bank_fee is None else 0.0)
                 + logistics_invoice_rub
                 + customs_declaration_rub
             )
@@ -938,10 +1055,38 @@ class OurWbCostBlock:
             sku_purchase_cost_rub = None
             sku_ff_unit_cost_rub = None
             line_total_cost_rub = None
-            if not line_missing:
+            exact_total = None
+            if bank_fee is not None and (line_id not in bank_fee["by_line_rub"]
+                                         or corrected_payments is not None and line_id not in corrected_payments):
+                line_missing.append("missing_bank_fee_allocation")
+            if not line_missing and valued:
+                invoice_qty = Fraction(bank_fee["invoice_quantities"][line_id])
+                fee = Fraction(bank_fee.get("fee_fractions", {}).get(line_id, bank_fee["by_line_rub"][line_id]))
+                units = Fraction(str(qty))
+                if corrected_payments is not None:
+                    purchase = Fraction(bank_fee.get("payment_fractions", {}).get(line_id, corrected_payments[line_id]))
+                    sku_purchase_cost_rub = float(purchase / invoice_qty)
+                else:
+                    price = Decimal(str(line["unit_price"]))
+                    sku_purchase_cost_rub = float(payment * price / invoice)
+                    # Keep a recurring exchange rate exact through allocation.
+                    rate = Fraction(payment) / Fraction(invoice)
+                    purchase = rate * (Fraction(price) + Fraction(extras) / Fraction(total_units)) * invoice_qty
+                full_line = purchase + fee + Fraction(other_rub) * invoice_qty / Fraction(total_units)
+                accepted_share = full_line * units / invoice_qty
+                exact_shares[nm_id, line_id] = accepted_share
+                line_total_cost_rub = float(accepted_share)
+                sku_ff_unit_cost_rub = float(accepted_share / units)
+            elif not line_missing:
                 sku_purchase_cost_rub = unit_price_cny * float(effective_cny_rate)
                 sku_ff_unit_cost_rub = sku_purchase_cost_rub + float(common_per_unit)
                 line_total_cost_rub = sku_ff_unit_cost_rub * qty
+                if bank_fee is not None:
+                    invoice_qty = Decimal(bank_fee["invoice_quantities"][line_id])
+                    allocated = Decimal(bank_fee["by_line_rub"][line_id]) * Decimal(str(qty)) / invoice_qty
+                    exact_total = Decimal(str(line_total_cost_rub)) + allocated
+                    line_total_cost_rub = float(exact_total)
+                    sku_ff_unit_cost_rub = line_total_cost_rub / qty
             if line_missing:
                 missing_reasons.extend(line_missing)
             valid_lines.append(
@@ -956,18 +1101,36 @@ class OurWbCostBlock:
                     "allocated_common_expenses_per_unit_rub": common_per_unit,
                     "sku_ff_unit_cost_rub": sku_ff_unit_cost_rub,
                     "line_total_cost_rub": line_total_cost_rub,
+                    **({"exact_total_rub": str(exact_total)} if exact_total is not None else {}),
                     "source_status": SUPPLIER_FF_STATUS_NEEDS_REVIEW if line_missing else SUPPLIER_FF_STATUS_CONFIRMED,
                     "missing_reason": ",".join(sorted(set(line_missing))) if line_missing else None,
                 }
             )
+        if exact_shares:
+            amounts = receipt_decimals(exact_shares)
+            for row in valid_lines:
+                key = row["nm_id"], row["supplier_line_id"]
+                if key in amounts:
+                    row["exact_total_rub"] = str(amounts[key])
+                    if amounts[key] != exact_shares[key]:
+                        row["exact_total_fraction"] = str(exact_shares[key])
         weighted_avg = _weighted_avg(
             (
                 (_optional_float(line.get("sku_ff_unit_cost_rub")), _number_or_zero(line.get("qty")))
                 for line in valid_lines
             )
         )
+        accepted_fee = _accepted_bank_fee(bank_fee, valid_lines) if bank_fee is not None else None
         expected_avg = None
-        if effective_cny_rate is not None and product_qty_total > 0:
+        if valued and product_qty_total > 0:
+            expected_avg = float((payment + Decimal(bank_fee["total_rub"]) + other_rub) / total_units)
+            if corrected_payments is not None and not missing_reasons:
+                accepted_qty = sum(line["qty"] for line in valid_lines)
+                if accepted_qty < product_qty_total:
+                    # A shortage may change the mix of high and low cost SKUs.
+                    accepted_cost = Decimal(accepted_fee["accepted_payment_rub"]) + Decimal(accepted_fee["accepted_rub"])
+                    expected_avg = float(accepted_cost / Decimal(str(accepted_qty)) + common / total_units)
+        elif effective_cny_rate is not None and product_qty_total > 0:
             expected_avg = (
                 invoice_total_cny * effective_cny_rate
                 + bank_fee_rub
@@ -979,6 +1142,8 @@ class OurWbCostBlock:
         if weighted_avg is not None and expected_avg is not None:
             reconciliation_delta = weighted_avg - expected_avg
             reconciliation_status = "ok" if abs(reconciliation_delta) <= 0.000001 else "mismatch"
+            if corrected_payments is not None and reconciliation_status == "mismatch":
+                missing_reasons.append("supplier_bank_fee_incomplete")
         has_factual_docs = logistics_invoice_rub > 0 or customs_declaration_rub > 0 or bank_fee_rub > 0
         if missing_reasons:
             status = SUPPLIER_FF_STATUS_NEEDS_REVIEW
@@ -990,14 +1155,20 @@ class OurWbCostBlock:
             status = SUPPLIER_FF_STATUS_CONFIRMED
         source_status = {
             "fx_status": fx_status,
-            "allocation_method": SUPPLIER_FF_ALLOCATION_METHOD,
+            "payment_source": "invoice_card" if bank_fee is not None else "legacy_header" if historical else "missing",
+            "payment_header_rub": header_payment or None,
+            "allocation_method": ("invoice_card_payment_and_bank_fee" if corrected_payments is not None
+                                  else "qty_common_pool_bank_by_invoice_value" if bank_fee is not None
+                                  else SUPPLIER_FF_ALLOCATION_METHOD),
+            **({"bank_fee": accepted_fee} if bank_fee is not None else {}),
             "missing_reasons": sorted(set(missing_reasons)),
         }
         component_status = {
             "invoice_lines": "confirmed" if product_lines and not missing_reasons else "needs_review",
             "cny_rate": fx_status,
             "invoice_extras": "confirmed" if invoice_extras_cny >= 0 else "needs_review",
-            "bank_fee_rub": "confirmed" if bank_fee_rub > 0 else "absent_or_zero",
+            "bank_fee_rub": (bank_fee["status"] if bank_fee is not None
+                             else "legacy_header" if bank_fee_rub > 0 else "missing"),
             "logistics_invoice_rub": "confirmed" if logistics_invoice_rub > 0 else "absent_or_pending",
             "customs_declaration_rub": "confirmed" if customs_declaration_rub > 0 else "absent_or_pending",
         }
@@ -1124,7 +1295,6 @@ class OurWbCostBlock:
         opening_stock_qty: float,
         ff_line: Mapping[str, Any] | None,
         component_estimate: float,
-        metric11_value: float | None,
         opening_date: str,
     ) -> dict[str, Any]:
         if ff_line is not None and _optional_float(ff_line.get("sku_ff_unit_cost_rub")) is not None:
@@ -1815,6 +1985,79 @@ def _canonical_seller_portal_transit_enrichment(
     )
 
 
+def _accepted_bank_fee(bank_fee, lines):
+    accepted = Fraction(0)
+    payments = bank_fee.get("payment_by_line_rub")
+    accepted_payment = Fraction(0)
+    for line in lines:
+        key = line["supplier_line_id"]
+        qty = Fraction(str(line["qty"]))
+        invoice_qty = Fraction(bank_fee["invoice_quantities"].get(key, 0))
+        if (key not in bank_fee["by_line_rub"] or invoice_qty <= 0 or qty > invoice_qty
+                or payments is not None and key not in payments):
+            return {**bank_fee, "accepted_rub": None, **({"accepted_payment_rub": None} if payments is not None else {})}
+        accepted += Fraction(bank_fee.get("fee_fractions", {}).get(key, bank_fee["by_line_rub"][key])) * qty / invoice_qty
+        if payments is not None:
+            accepted_payment += Fraction(bank_fee.get("payment_fractions", {}).get(key, payments[key])) * qty / invoice_qty
+    return {**bank_fee, "accepted_rub": str(decimal_amount(accepted)),
+            **({"accepted_payment_rub": str(decimal_amount(accepted_payment))} if payments is not None else {})}
+
+
+def _posted_supplier_receipt(conn, shipment_id):
+    """A physically posted document is authoritative even before its deferred replay."""
+    from packages.application.ff_pool_documents import DOCUMENTS_TABLE, GUIDED_RECOVERIES_TABLE
+
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (DOCUMENTS_TABLE,)).fetchone():
+        return None
+    row = conn.execute(
+        f"""SELECT receipt.operation_id, receipt.diagnostics_json
+            FROM {DOCUMENTS_TABLE} AS document
+            LEFT JOIN {GUIDED_RECOVERIES_TABLE} AS recovery ON recovery.target_request_id=document.request_id
+            LEFT JOIN sheet_vitrina_v1_ff_stock_operations AS receipt
+              ON receipt.source_type='supplier_shipment_acceptance' AND receipt.source_object_id=document.source_id
+             AND json_extract(receipt.diagnostics_json,'$.request_id')=document.request_id
+            WHERE document.source_id=? AND document.document_kind='china_acceptance'
+              AND document.source_type IN ('china_acceptance_form','china_acceptance_workbook')
+              AND recovery.target_request_id IS NULL LIMIT 1""",
+        (shipment_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {**json.loads(row["diagnostics_json"] or "{}"), "operation_id": row["operation_id"]}
+
+
+def _posted_supplier_calculation(conn, receipt, quantities, cents):
+    """Restore original evidence even if a new statement arrived before replay."""
+    from packages.application.canonical_rub_money import canonical_rub_minor_units
+
+    posted = conn.execute(
+        """SELECT nm_id, quantity_delta, json_extract(raw_json, '$.cost_snapshot.capital_delta_rub') AS capital
+           FROM sheet_vitrina_v1_ff_stock_operation_lines WHERE operation_id=?""",
+        (receipt["operation_id"],),
+    ).fetchall()
+    posted_qty = {row["nm_id"]: row["quantity_delta"] for row in posted}
+    posted_cents = {row["nm_id"]: canonical_rub_minor_units(row["capital"], field="capital_delta_rub")
+                    for row in posted}
+    if (not posted or len(posted_qty) != len(posted) or posted_cents != cents
+            or (quantities is not None and quantities != posted_qty)):
+        raise ValueError("Supplier replay differs from the posted receipt")
+    quantities = {nm_id: int(value) for nm_id, value in posted_qty.items()}
+    result = receipt["supplier_ff_cost_preview"]
+    ordered = {line["nm_id"]: line["qty"] for line in result["lines"]}
+    if len(ordered) != len(result["lines"]) or any(qty > ordered.get(nm, 0) for nm, qty in quantities.items()):
+        raise ValueError("Supplier replay has ambiguous rows or quantities exceeding the invoice")
+    result["lines"] = [
+        {**line, "qty": quantities[line["nm_id"]]}
+        for line in result["lines"] if line["nm_id"] in quantities
+    ]
+    result = _apply_accepted_capital_boundary(result, accepted_capital_cents_by_nm=cents)
+    result["inputs_hash"] = _stable_hash({
+        "receipt": receipt["request_id"], "pricing": result["inputs_hash"],
+        "quantities": quantities, "capital_cents": cents,
+    })
+    return result
+
+
 def _supplier_lines_with_accepted_quantities(
     source_lines: Iterable[Mapping[str, Any]],
     *,
@@ -1844,6 +2087,8 @@ def _supplier_lines_with_accepted_quantities(
             raise ValueError("accepted quantity mapping requires one exact supplier line per nmId")
         seen.add(nm_id)
         quantity = accepted[nm_id]
+        if quantity > _positive_number(line.get("qty")):
+            raise ValueError("accepted quantity exceeds the supplier invoice")
         if quantity > 0:
             result.append({**line, "qty": quantity})
     if seen != set(accepted):
@@ -1965,6 +2210,8 @@ def _apply_accepted_capital_boundary(
             qty = Decimal(str(_positive_number(line.get("qty"))))
             total = Decimal(cents) / Decimal(100)
             line["line_total_cost_rub"] = float(total)
+            line.pop("exact_total_rub", None)
+            line.pop("exact_total_fraction", None)
             line["sku_ff_unit_cost_rub"] = float(total / qty)
             line["capital_boundary"] = "guided_acceptance_minor_unit"
     total_cents = sum(expected.values())
@@ -1974,6 +2221,8 @@ def _apply_accepted_capital_boundary(
         float((Decimal(total_cents) / Decimal(100)) / total_qty) if total_qty > 0 else None
     )
     source_status = dict(result.get("source_status") or {})
+    if "bank_fee" in source_status:
+        source_status["bank_fee"] = _accepted_bank_fee(source_status["bank_fee"], lines)
     source_status["capital_boundary"] = "guided_acceptance_minor_unit"
     result["source_status"] = source_status
     component_status = dict(result.get("component_status") or {})

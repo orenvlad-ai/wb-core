@@ -51,6 +51,7 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     AUTHENTICATED_SPP_METRIC_KEY,
     AVG_EFFECTIVE_DISCOUNT_METRIC_KEY,
     EFFECTIVE_DISCOUNT_METRIC_KEY,
+    discount_windows,
     extend_metrics_with_authenticated_buyer,
     visible_authenticated_buyer_metrics, HIDDEN_BUYER_ROWS,
 )
@@ -321,6 +322,7 @@ class SheetVitrinaV1WebVitrinaBlock:
         date_from: str | None = None,
         date_to: str | None = None,
         output_row_ids: frozenset[str] | None = None,
+        _verification_rows: bool = False,
     ) -> WebVitrinaContractV1:
         now = self.now_factory()
         fbs_lifecycle_fallback = load_owner_paused_fallback(
@@ -344,11 +346,33 @@ class SheetVitrinaV1WebVitrinaBlock:
                 raise ValueError('group_blocks_requires_pinned_context')
             self.reporting_groups = reporting_groups(conn)
             if self.reporting_groups:
-                config, _ = reporting_config(self.runtime.db_path, current_state.config_v2, canonical_groups=True)
+                config, reporting = reporting_config(self.runtime.db_path, current_state.config_v2, canonical_groups=True)
                 keys = {g['group_key'] for g in self.reporting_groups}
                 if any(x.group not in keys for x in config):
                     raise ValueError('reporting_group_identity_unmapped')
                 current_state = replace(current_state, config_v2=config)
+        from packages.application.fulfillment_capital import Basis, KEYS, OTHER, TOTAL_KEYS, apply_capital, seal
+        requested = output_row_ids
+        if self.group_blocks and output_row_ids is not None and any(
+            rid.startswith("GROUP:") and rid.partition("|")[2] in (
+                FUNNEL_CTR_METRIC_KEY, FUNNEL_TOTAL_OPEN_CARD_METRIC_KEY, FUNNEL_TOTAL_VIEW_METRIC_KEY)
+            for rid in output_row_ids
+        ):
+            # Group rows are built from TOTAL templates and individual SKU
+            # observations. Keep both through period selection and normalization
+            # even when this page has no day policies or visible SKU rows.
+            output_row_ids = output_row_ids.union(
+                (f"TOTAL|{key}" for key in (FUNNEL_TOTAL_OPEN_CARD_METRIC_KEY, FUNNEL_TOTAL_VIEW_METRIC_KEY)),
+                (f"SKU:{item.nm_id}|{key}" for item in current_state.config_v2 if item.enabled
+                 for key in (FUNNEL_OPEN_CARD_METRIC_KEY, FUNNEL_VIEW_METRIC_KEY)))
+        if output_row_ids is not None and any(k.split("|")[-1] in KEYS for k in output_row_ids):
+            # A one-row window needs the same five dated operands as a full day.
+            output_row_ids = output_row_ids.union(
+                (f"SKU:{item.nm_id}|{key}" for item in current_state.config_v2 for pair in OTHER for key in pair),
+                ("TOTAL|" + key for key in TOTAL_KEYS))
+        if output_row_ids is not None:
+            from packages.application.day_capital_sources import with_wb_quantities
+            output_row_ids = with_wb_quantities(output_row_ids)
         source_row_ids = (
             _window_source_row_ids(output_row_ids, current_state.config_v2)
             if output_row_ids is not None else None
@@ -430,6 +454,10 @@ class SheetVitrinaV1WebVitrinaBlock:
             status_loader=window_status_loader if date_from and date_to else None,
         )
         data_sheet = _require_data_sheet(snapshot)
+        day_coverage = (snapshot.metadata or {}).get("metric_completeness_by_date", {})
+        if day_coverage and output_row_ids is not None:
+            from packages.application.metric_completeness import coverage_operands
+            output_row_ids = coverage_operands(day_coverage, output_row_ids)
 
         config_by_nm_id = {
             int(item.nm_id): item
@@ -501,6 +529,7 @@ class SheetVitrinaV1WebVitrinaBlock:
             window_operands=window_operands,
             preserve_materialized_sku_rows=self.dated_cell_context is not None,
             )
+        buyout_weights = {}
         if output_row_ids is None or any(
             row_id.endswith("|" + BUYOUT_PERCENT_METRIC_KEY)
             for row_id in output_row_ids
@@ -514,6 +543,7 @@ class SheetVitrinaV1WebVitrinaBlock:
             metric=metrics_by_key[BUYOUT_PERCENT_METRIC_KEY],
             current_business_date=date.fromisoformat(current_business_date_iso(now)),
             output_row_ids=output_row_ids,
+            weights=buyout_weights if day_coverage else None,
             )
         inventory_planning_model = InventoryPlanningReadModel(
             db_path=self.runtime.db_path
@@ -588,8 +618,20 @@ class SheetVitrinaV1WebVitrinaBlock:
         from packages.application.fbs_accounting_runtime import load as load_accounting, load_management_inventory
         accounting_book, _ = load_accounting(self.runtime.runtime_dir)
         management_book_mode = accounting_book is not None and self._fbs_inventory_snapshot is None
-        inventory_snapshot = (load_management_inventory(self.runtime.runtime_dir, snapshot, now=now)
-                              if management_book_mode else self.fbs_inventory_snapshot)
+        today = current_business_date_iso(now)
+        accounting_metadata = dict(snapshot.metadata or {})
+        bases = {day: Basis.missing(day, "missing_book")
+                 for day in accounting_metadata.get("fbs_accounting_bindings", {})
+                 if self._fbs_inventory_snapshot is None and day in snapshot.date_columns and day <= today}
+        if management_book_mode:
+            bases = {day: Basis.missing(day) for day in snapshot.date_columns
+                     if accounting_book["effective_date"] <= day <= today
+                     and (accounting_book["active"] or day < today)}
+            inventory_snapshot = load_management_inventory(self.runtime.runtime_dir, snapshot, now=now,
+                current=accounting_book, bases=bases, db_path=self.runtime.db_path,
+                dated=inventory_history["dates"].get(today))
+        else:
+            inventory_snapshot = self.fbs_inventory_snapshot
         rows = restore_materialized_official_fbs_estimates(
             rows,
             presentation=dict(snapshot.metadata or {}).get("server_cell_presentation", {}),
@@ -601,7 +643,7 @@ class SheetVitrinaV1WebVitrinaBlock:
         if management_book_mode:
             from packages.application.fbs_accounting_historical_history import restore_revision_rows
             rows=restore_revision_rows(rows,runtime=self.runtime,plan=snapshot,
-                inventory_history=inventory_history,business_date=current_business_date_iso(now))
+                inventory_history=inventory_history, business_date=today, bases=bases)
         if current_business_date_iso(now) in snapshot.date_columns:
             if inventory_snapshot is not None:
                 rows = inventory_snapshot.apply_rows(rows, business_date=current_business_date_iso(now))
@@ -671,10 +713,13 @@ class SheetVitrinaV1WebVitrinaBlock:
         rows = aggregate_counters(
             rows, dates=snapshot.date_columns, compact_operands=window_operands,
         )
+        discounts = discount_windows(rows, snapshot.date_columns,
+            (snapshot.metadata or {}).get("sku_catalog_scopes"), (snapshot.metadata or {}).get("day_sources_v1") or {})
         rows = _include_authenticated_discount_total_row(
             rows, date_columns=snapshot.date_columns,
             metric=metrics_by_key[AVG_EFFECTIVE_DISCOUNT_METRIC_KEY],
             window_operands=window_operands,
+            discount_by_day=discounts,
         )
         from packages.application.rating_star_history import TOTAL_ROW, apply_rating_total, dated_rating_results
         rating_results = {}
@@ -685,7 +730,16 @@ class SheetVitrinaV1WebVitrinaBlock:
         if self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_group_blocks import include_group_rows, accepted_source_statuses, accepted_cost_basis
             from packages.application.calculation_parameters import CalculationParametersBlock
-            rows = include_group_rows(rows, groups=self.reporting_groups,
+            # Native history uses one row template for every date. A move of
+            # the last SKU must not delete the group's earlier rows or create
+            # cells in unrelated, never-used groups on a day with no evidence.
+            group_keys = None
+            if self.dated_cell_context is not None:
+                group_keys = {item.group for item in current_state.config_v2 if item.enabled}
+                group_keys.update(move["previous_group"] for row in reporting["items"]
+                                  for move in row.get("group_history", []))
+            rows = include_group_rows(rows, groups=self.reporting_groups, catalog_group_keys=group_keys,
+                window_operands=window_operands, discount_by_day=discounts,
                 catalog_scopes=dict(snapshot.metadata or {}).get("sku_catalog_scopes"),
                 config=[x for x in current_state.config_v2 if x.enabled], metrics=metrics_by_key,
                 formulas={x.formula_id: x for x in current_state.formulas_v2},
@@ -719,6 +773,7 @@ class SheetVitrinaV1WebVitrinaBlock:
                 now=now, quantity_only=True,
             )
             rows = apply_current_official_fbs_estimate(rows, estimate=quantity, compact_operands=window_operands)
+        group_members = {}
         if management_book_mode and self.group_blocks and self.reporting_groups:
             from packages.application.web_vitrina_official_fbs import restore_official_quantity_groups
             from packages.application.web_vitrina_group_blocks import published_group_membership
@@ -728,10 +783,26 @@ class SheetVitrinaV1WebVitrinaBlock:
                     catalog_scopes=quantity_scopes,
                     groups=self.reporting_groups, config=[x for x in current_state.config_v2 if x.enabled],
                     dates=[quantity_day])
+                group_members.update(quantity_members)
+                # Before the dated catalog, published_group_membership returns
+                # today's config. A later SKU is not a missing historical asset.
+                basis = bases.get(quantity_day)
+                if (basis and basis.data and quantity_members[quantity_day] is not None
+                        and quantity_day not in (quantity_scopes or {}).get("group_membership_by_date", {})):
+                    group_members[quantity_day] = [item for item in quantity_members[quantity_day]
+                        if str(item.nm_id) in basis.data["rows"]]
                 if quantity_members[quantity_day] is not None:
                     rows = restore_official_quantity_groups(rows, groups=quantity_groups,
                         config=quantity_members[quantity_day], metrics=metrics_by_key,
                         runtime=self.runtime, day=quantity_day, catalog_scopes=quantity_scopes)
+        if bases:
+            from packages.application.fbs_accounting_degraded import degraded_dates
+            for day, cell in degraded_dates(accounting_metadata.get("server_cell_presentation", {})).items():
+                if day in bases:
+                    bases[day] = Basis.missing(day, cell["reason_code"])
+        from packages.application.day_capital_sources import apply_wb_estimates
+        rows, bases = apply_wb_estimates(rows, metadata=snapshot.metadata or {}, bases=bases, group_members=group_members)
+        rows, capital_proofs = apply_capital(rows, bases=bases, group_members=group_members)
         from packages.application.ads_spend_presentation import verified_presentation
         from packages.application.ads_spend_verification import verified_days
         from packages.application.ready_publication import readonly
@@ -739,10 +810,6 @@ class SheetVitrinaV1WebVitrinaBlock:
         with readonly(self.runtime.db_path) as spend_conn:
             proofs = verified_days(spend_conn, canonical_seller_id(), snapshot.date_columns)
         rows = verified_presentation(rows, proofs)
-        from packages.application.vitrina_catalog import filter_visible_rows
-        rows = filter_visible_rows(self.runtime.db_path, rows)
-        if output_row_ids is not None:
-            rows = [row for row in rows if row.row_id in output_row_ids]
         from packages.application.vitrina_fbo_intake_cost import apply_rows as apply_intake_cost
         intake_dates = [
             day for day in snapshot.date_columns
@@ -751,6 +818,25 @@ class SheetVitrinaV1WebVitrinaBlock:
         if management_book_mode:
             rows = apply_intake_cost(rows, runtime=self.runtime, metadata=snapshot.metadata or {},
                                      dates=intake_dates)
+        if day_coverage:
+            from packages.application.metric_completeness import apply_day_coverage
+            rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),
+                                      compact_operands=window_operands, buyout_by_date=buyout_weights)
+            from packages.application.web_vitrina_group_blocks import check_funnel_aggregates
+            rows = check_funnel_aggregates(rows, day_coverage, (snapshot.metadata or {}).get("sku_catalog_scopes") or {})
+        from packages.application.day_publication_projection import apply_retained
+        rows = apply_retained(rows, snapshot.metadata)
+        from packages.application.vitrina_catalog import filter_visible_rows
+        visible_rows = filter_visible_rows(self.runtime.db_path, rows)
+        if not _verification_rows:
+            rows = visible_rows
+        if requested is not None:
+            rows = [row for row in rows if row.row_id in requested]
+        if capital_proofs:
+            visible = {row.row_id for row in rows}
+            for day, proof in capital_proofs.items():
+                expected = proof.pop("expected")
+                capital_proofs[day] = seal(proof, {k: v for k, v in expected.items() if k in visible})
         source_temporal_policies = effective_source_temporal_policies(snapshot.source_temporal_policies)
         current_incident_policy = get_policy_state(
             self.runtime,
@@ -758,6 +844,25 @@ class SheetVitrinaV1WebVitrinaBlock:
         )
 
         projection_metadata = deepcopy(dict(snapshot.metadata or {}).get("warehouse_business_projection") or {})
+        projection_metadata.pop("dated_group_ids", None)
+        projection_metadata.pop("hidden_row_ids", None)
+        if _verification_rows:
+            projection_metadata["hidden_row_ids"] = sorted(
+                {r.row_id for r in rows} - {r.row_id for r in visible_rows})
+        if self.group_blocks and len(snapshot.date_columns) == 1:
+            # The table has one current group label, but its totals use the
+            # roster published for each date. Bind the latter to the day unit.
+            from packages.application.web_vitrina_view_model import _group_id
+            day = snapshot.date_columns[0]
+            proof = (snapshot.metadata or {}).get("sku_catalog_scopes") or {}
+            roster = proof.get("group_membership_by_date", {}).get(day)
+            dated = proof.get("day_scopes", {}).get(day, {})
+            if (dated.get("business_date") == day and dated.get("scope_version")
+                    and not dated.get("unmapped_nm_ids") and roster and roster == dated.get("group_membership")):
+                projection_metadata["dated_group_ids"] = {
+                    str(n): _group_id(g) for n, g in roster.items() if g}
+        if capital_proofs:
+            projection_metadata["fulfillment"] = capital_proofs
         if inventory_snapshot is not None and current_business_date_iso(now) in snapshot.date_columns:
             candidate = inventory_snapshot.payload()
             projection_metadata["fbs_inventory_candidate"] = {
@@ -1079,9 +1184,23 @@ def _build_period_snapshot(
             or runtime.load_sheet_vitrina_ready_snapshot_any_bundle(as_of_date=binding.snapshot_as_of_date),
         )
     materialized_bindings = [binding for binding in period_date_bindings if not binding.missing]
+    from packages.application.day_publication_projection import KEY as retained_key
+    retained = {}
+    day_coverage = {}
+    for binding in materialized_bindings:
+        if binding.requested_date == binding.column_date:
+            source = snapshots_by_as_of_date[binding.storage_key]
+            if calculation := (source.metadata or {}).get(retained_key, {}).get(binding.column_date):
+                retained[binding.column_date] = calculation
+            coverage = (source.metadata or {}).get("metric_completeness_by_date", {})
+            if binding.column_date in coverage:
+                day_coverage[binding.column_date] = coverage[binding.column_date]
     if not materialized_bindings and dated_cell_context is None:
         raise ValueError("web_vitrina period window has no materialized row template")
     if source_row_ids is not None and output_row_ids is not None:
+        if day_coverage:
+            from packages.application.metric_completeness import coverage_operands
+            source_row_ids = source_row_ids | coverage_operands(day_coverage, output_row_ids)
         source_row_ids = _window_discovered_source_row_ids(
             source_row_ids, output_row_ids,
             snapshots=snapshots_by_as_of_date.values(),
@@ -1124,8 +1243,8 @@ def _build_period_snapshot(
             column_date=binding.column_date, requested_date=binding.requested_date)]
 
     catalog_scopes = {"mode": "legacy", "mode_by_date": {}, "catalog_versions_by_date": {},
-                      "working_nm_ids_by_date": {}, "unknown_assortment_nm_ids_by_date": {},
-                      "group_membership_by_date": {}, "groups_by_date": {}}
+                      "working_nm_ids_by_date": {}, "unknown_assortment_nm_ids_by_date": {}, "working_metrics_by_date": {},
+                      "group_membership_by_date": {}, "groups_by_date": {}, "day_scopes": {}}
     for binding in materialized_bindings:
         proof = dict(snapshots_by_as_of_date[binding.storage_key].metadata or {}).get("sku_catalog_scopes") or {}
         day = binding.requested_date
@@ -1136,7 +1255,7 @@ def _build_period_snapshot(
             catalog_scopes["catalog_versions_by_date"][day] = proof["catalog_version"]
             # Covering data does not establish an assortment or group on another date.
             if binding.column_date == day:
-                for key in ("working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date"):
+                for key in ("working_metrics_by_date", "working_nm_ids_by_date", "unknown_assortment_nm_ids_by_date", "group_membership_by_date", "groups_by_date", "day_scopes"):
                     if day in proof.get(key, {}):
                         catalog_scopes[key][day] = proof[key][day]
 
@@ -1180,8 +1299,15 @@ def _build_period_snapshot(
         ],
         metadata={
             "server_cell_presentation": combined_presentation,
+            **({retained_key: retained} if retained else {}),
+            **({"metric_completeness_by_date": day_coverage} if day_coverage else {}),
             "group_source_statuses": group_source_statuses,
             "sku_catalog_scopes": catalog_scopes,
+            "day_sources_v1": {
+                b.requested_date: deepcopy(snapshots_by_as_of_date[b.storage_key].metadata["day_sources_v1"][b.requested_date])
+                for b in materialized_bindings if b.column_date == b.requested_date
+                and b.requested_date in ((snapshots_by_as_of_date[b.storage_key].metadata or {}).get("day_sources_v1") or {})
+            },
             "fbs_accounting_bindings": {
                 binding.requested_date: dict(snapshots_by_as_of_date[binding.storage_key].metadata or {})
                     .get("fbs_accounting_bindings", {})[binding.requested_date]
@@ -1231,7 +1357,9 @@ def _window_source_row_ids(
     all_proxy_scopes = any(scope == "TOTAL" or scope.startswith("GROUP:")
                            for scope, _ in selected_proxy)
     selected_sku_proxy_scopes = {scope for scope, _ in selected_proxy if scope.startswith("SKU:")}
-    need_discount_total = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}" in output_row_ids
+    need_discount_total = any(metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY for _, metric in parsed)
+    if need_discount_total:
+        included.add(f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}")
     need_position = any(metric == search_position.WEIGHTED for _, metric in parsed)
     if need_position:
         included.add("TOTAL|" + search_position.MEAN)
@@ -1289,6 +1417,8 @@ def _window_source_row_ids(
 def _window_normalized_row_ids(output_row_ids: frozenset[str]) -> frozenset[str]:
     """Only displayed rows and same-scope CTR operands become contract rows."""
     included = set(output_row_ids)
+    if any(r.endswith("|" + AVG_EFFECTIVE_DISCOUNT_METRIC_KEY) for r in output_row_ids):
+        included.add(f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}")
     if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
         included.add("TOTAL|avg_card_rating")
     if any(r.endswith("|" + search_position.WEIGHTED) for r in output_row_ids):
@@ -1318,7 +1448,7 @@ def _window_discovered_source_row_ids(
     parsed = [row_id.split("|", 1) for row_id in output_row_ids if "|" in row_id]
     need_proxy_total = any(scope == "TOTAL" and "proxy_" in metric for scope, metric in parsed)
     need_v4_marker = f"TOTAL|{PROXY_V4_TOTAL_MARGIN_PER_UNIT_RUB_METRIC_KEY}" in output_row_ids
-    need_discount = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}" in output_row_ids
+    need_discount = any(metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY for _, metric in parsed)
     need_planning = any(
         metric.startswith(("inventory_", "total_inventory_"))
         or metric in {"stock_total", "total_stock_total"}
@@ -2065,6 +2195,7 @@ def _include_authenticated_discount_total_row(
     date_columns: list[str],
     metric: MetricV2Item,
     window_operands: Mapping[str, Mapping[str, Any]] | None = None,
+    discount_by_day=None,
 ) -> list[WebVitrinaContractRow]:
     """Expose the existing SKU facts as a mean even in pre-catalog ready snapshots."""
     result = list(rows)
@@ -2080,7 +2211,18 @@ def _include_authenticated_discount_total_row(
         and row_id not in represented
     ]
     values_by_date: dict[str, Any] = {}
+    row_id = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}"
+    existing = next((row for row in result if row.row_id == row_id), None)
+    presentation = dict(existing.presentation_by_date) if existing is not None else {}
+    discounts = None
     for column_date in date_columns:
+        if column_date in (discount_by_day or {}):
+            from packages.application.web_vitrina_group_blocks import discount_operands, dated_discount_average
+            if discounts is None:
+                discounts = discount_operands(source_rows, window_operands)
+            values_by_date[column_date], presentation[column_date] = dated_discount_average(
+                discounts, discount_by_day[column_date], column_date, presentation.get(column_date, {}))
+            continue
         numeric = [
             value for row in source_rows
             if (value := _numeric_value(row.values_by_date.get(column_date))) is not None
@@ -2090,8 +2232,6 @@ def _include_authenticated_discount_total_row(
             if (value := _numeric_value(operand["values_by_date"].get(column_date))) is not None
         )
         values_by_date[column_date] = sum(numeric) / len(numeric) if numeric else ""
-    row_id = f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}"
-    existing = next((row for row in result if row.row_id == row_id), None)
     total = WebVitrinaContractRow(
         row_id=row_id,
         row_order=existing.row_order if existing is not None else len(result) + 1,
@@ -2111,7 +2251,7 @@ def _include_authenticated_discount_total_row(
         nm_id=None,
         format=metric.format,
         values_by_date=values_by_date,
-        presentation_by_date=dict(existing.presentation_by_date) if existing is not None else {},
+        presentation_by_date=presentation,
     )
     if existing is not None:
         result[result.index(existing)] = total
@@ -2483,6 +2623,7 @@ def _include_buyout_percent_rows(
     metric: MetricV2Item,
     current_business_date: date,
     output_row_ids: frozenset[str] | None = None,
+    weights: dict | None = None,
 ) -> list[WebVitrinaContractRow]:
     """Complete SKU rows and derive the paired daily TOTAL from exact-date source truth."""
 
@@ -2508,6 +2649,14 @@ def _include_buyout_percent_rows(
 
     total_values_by_date: dict[str, Any] = {}
     total_captured_at_values: list[str] = []
+    if weights is not None:
+        for nm, dated in metrics_by_nm_id.items():
+            for day, observation in dated.items():
+                if observation.order_count is not None:
+                    weights.setdefault(day, {})[str(nm)] = dict(
+                        order_count=float(observation.order_count),
+                        value=float(observation.buyout_percent) if observation.buyout_percent is not None else None,
+                        origin="observed", captured_at=observation.captured_at)
     for column_date in date_columns:
         if not buyout_snapshot_is_mature(
             snapshot_date=column_date,
@@ -2516,8 +2665,7 @@ def _include_buyout_percent_rows(
             total_values_by_date[column_date] = ""
             continue
         date_metrics = [
-            metrics_by_nm_id.get(int(config.nm_id), {}).get(column_date)
-            for config in enabled_config
+            by_day[column_date] for by_day in metrics_by_nm_id.values() if column_date in by_day
         ]
         aggregation = aggregate_buyout_percent(
             (
@@ -2742,6 +2890,11 @@ def _is_funnel_ctr_row(row: WebVitrinaContractRow) -> bool:
     return row.metric_key == FUNNEL_CTR_METRIC_KEY
 
 
+def _display_funnel(row, day):
+    pair = row.presentation_by_date.get(day, {}).get("funnel_pair", {})
+    return pair.get("display", pair.get("comparable", True))
+
+
 def _build_funnel_ctr_row(
     template_row: WebVitrinaContractRow,
     *,
@@ -2766,7 +2919,7 @@ def _build_funnel_ctr_row(
         column_date: _funnel_ctr_value(
             numerator=numerator_row.values_by_date.get(column_date),
             denominator=denominator_row.values_by_date.get(column_date),
-        )
+        ) if _display_funnel(numerator_row, column_date) else ""
         for column_date in date_columns
     }
 
@@ -2778,6 +2931,8 @@ def _build_funnel_ctr_row(
         scope_label=template_row.scope_label,
         metric_key=metric_key,
         metric_label=FUNNEL_CTR_LABEL,
+        presentation_by_date={day: {"funnel_pair": info["funnel_pair"], "source_as_of_date": day}
+                              for day, info in numerator_row.presentation_by_date.items() if "funnel_pair" in info},
         row_last_updated_at=numerator_row.row_last_updated_at or denominator_row.row_last_updated_at,
         section=FUNNEL_SECTION_LABEL,
         group=template_row.group,

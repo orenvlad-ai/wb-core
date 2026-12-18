@@ -90,6 +90,7 @@ def main() -> None:
         _seed_financial_inputs(runtime)
         _seed_supplier_shipment(runtime, shipment_id="sup_preview", actual_ff_acceptance_date="")
         _seed_financial_inputs(runtime, shipment_id="sup_preview")
+        _seed_guided_payment(runtime, "sup_preview")
 
         block = OurWbCostBlock(runtime=runtime, timestamp_factory=lambda: NOW)
         _shipment, acceptance_lines, _revision = FfPoolSurface(
@@ -413,6 +414,43 @@ def _supplier_line_payload(line_id: str) -> dict[str, object]:
         "reference_purchase_price_yuan_snapshot": 90.0,
         "raw": {},
     }
+
+
+def _seed_guided_payment(runtime, shipment_id, *, cny=1000, rub=11000, fee=100, day="2026-06-21"):
+    """A real synthetic journal entry and either a RUB expense or confirmed zero."""
+    from packages.application.supplier_financial_documents import supplier_payment_fee_fingerprint
+    from packages.application.supplier_preparation_intents import begin_source_change, finish_source_change
+
+    doc = shipment_id + "_payment"
+    statement = shipment_id + "_bank"
+    with _connect(runtime.db_path) as conn:
+        before = begin_source_change(conn, [shipment_id])
+        conn.execute("""INSERT INTO sheet_vitrina_v1_cny_documents(
+            document_id,source_order_id,document_type,source,natural_key,uploaded_at,created_at,updated_at,
+            operation_date,status,currency,cny_amount)
+            VALUES(?,?,'supplier_cny_payment','fixture',?,?,?,?,?,'posted','CNY',?)""",
+            (doc, shipment_id, doc, NOW, NOW, NOW, day, str(cny)))
+        conn.execute("""INSERT INTO sheet_vitrina_v1_cny_ledger_operations(
+            operation_id,source_document_id,source_order_id,operation_type,operation_date,sequence_key,
+            cny_delta,rub_value_delta,status,created_at,updated_at)
+            VALUES(?,?,?,'supplier_payment_out',?,?,?,?,'posted',?,?)""",
+            (doc, doc, shipment_id, day, doc, str(-cny), str(-rub), NOW, NOW))
+        if fee:
+            conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_financial_documents(
+                document_id,supplier_order_id,document_type,original_filename,stored_file_path,file_content_type,
+                file_sha256,uploaded_at,updated_at,parse_status) VALUES(?,?,'bank_fee_statement','fixture',
+                'mock','application/pdf',?,?,?,'confirmed')""", (statement, shipment_id, statement, NOW, NOW))
+            conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_financial_expense_lines(
+                line_id,financial_document_id,supplier_order_id,sort_order,category,amount,currency,amount_rub,status,raw_json)
+                VALUES(?,?,?,1,'bank_transfer_fee',?,'RUB',?,'confirmed','{}')""",
+                (statement, statement, shipment_id, fee, fee))
+        else:
+            payment = dict(conn.execute("SELECT * FROM sheet_vitrina_v1_cny_documents WHERE document_id=?", (doc,)).fetchone())
+            conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_payment_fee_confirmations(
+                confirmation_id,supplier_order_id,payment_document_id,payment_fingerprint,confirmation_type,
+                status,reason,actor,created_at,updated_at) VALUES(?,?,?,?,'zero_fee','active','checked','fixture',?,?)""",
+                (doc, shipment_id, doc, supplier_payment_fee_fingerprint(payment), NOW, NOW))
+        finish_source_change(conn, before)
 
 
 def _seed_financial_inputs(runtime: RegistryUploadDbBackedRuntime, *, shipment_id: str = "sup_smoke") -> None:
@@ -1090,6 +1128,9 @@ def _assert_confirmed_share_partial_bucket_math() -> None:
                 unit_cost=130,
                 source_status=WB_COST_STATUS_ESTIMATED,
             )
+        original = block._load_opening_baseline("2026-07-01")
+        assert block.materialize_opening_baseline(opening_date="2026-07-01") == 0
+        assert block._load_opening_baseline("2026-07-01") == original
         daily_rows = block.materialize_daily_state(opening_date="2026-07-01")
         if daily_rows < 8:
             raise AssertionError(f"partial-share daily state must materialize fixture rows, got {daily_rows}")
@@ -1613,6 +1654,10 @@ def _assert_proxy_profit_3_evaluator() -> None:
     uncovered_lookup.our_wb_cost_lookup[497413001][
         "sales_without_cost_rub"
     ] = "500"
+    uncovered_lookup.daily_sales_roster = frozenset(item.nm_id for item in config)
+    uncovered_lookup.daily_sales = dict(status="accepted", amount="500", units=1, estimated="0",
+        version="daily", batch="batch", report_preliminary=False,
+        items=[["497413001", "B", "missing", 1, "500"]])
     uncovered_evaluator = _MetricEvaluator(
         enabled_config=config,
         metrics_by_key=metrics_by_key,
@@ -1661,6 +1706,7 @@ def _assert_proxy_profit_3_evaluator() -> None:
     uncovered_lookup.our_wb_cost_lookup[497413001].pop(
         "sales_without_cost_rub"
     )
+    uncovered_lookup.daily_sales = {"status": "stale"}
     missing_uncovered_total = _MetricEvaluator(
         enabled_config=config,
         metrics_by_key=metrics_by_key,
@@ -1676,7 +1722,7 @@ def _assert_proxy_profit_3_evaluator() -> None:
         TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY,
         "missing-uncovered",
     ) is not None:
-        raise AssertionError("TOTAL uncovered sales must fail closed on missing SKU coverage")
+        raise AssertionError("TOTAL uncovered sales must reject a stale daily projection")
 
     partial_lookup = _slot_lookup(column_date="2026-07-02", onec_cost=100.0, our_cost=80.0)
     partial_lookup.our_wb_cost_lookup.pop(497413001)

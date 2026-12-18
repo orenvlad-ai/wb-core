@@ -464,9 +464,23 @@ def _extract_card_barcodes(card: Mapping[str, Any]) -> list[str]:
     return barcodes
 
 
+def _card_identity(row: Mapping[str, Any], *aliases: str) -> int | None:
+    values = set()
+    for name in aliases:
+        if name not in row:
+            continue
+        raw = row[name]
+        if isinstance(raw, str) and len(raw) <= 19 and raw.isascii() and raw.isdecimal():
+            raw = int(raw)
+        if type(raw) is not int or not 0 < raw < 2**63:
+            return None
+        values.add(raw)
+    return values.pop() if len(values) == 1 else None
+
+
 def _normalize_card(card: Mapping[str, Any]) -> WbContentCard:
     return WbContentCard(
-        nm_id=_optional_int(card.get("nmID") or card.get("nmId") or card.get("nm_id")),
+        nm_id=_card_identity(card, "nmID", "nmId", "nm_id"),
         vendor_code=_optional_str(card.get("vendorCode") or card.get("vendor_code") or card.get("sellerArticle")),
         title=_optional_str(card.get("title") or card.get("imtName") or card.get("name")),
         subject_name=_optional_str(card.get("subjectName") or card.get("subject_name") or card.get("object")),
@@ -478,14 +492,15 @@ def _normalize_card(card: Mapping[str, Any]) -> WbContentCard:
 
 def _extract_card_chrt_ids(card: Mapping[str, Any]) -> list[int]:
     result: set[int] = set()
+    # A partial list would make a zero for one size prove the whole card.
+    # An empty list is the registry's incomplete-size signal for this SKU.
     for size in card.get("sizes") or []:
         if not isinstance(size, Mapping):
-            continue
-        parsed = _optional_int(
-            size.get("chrtID") or size.get("chrtId") or size.get("chrt_id")
-        )
-        if parsed is not None and parsed > 0:
-            result.add(parsed)
+            return []
+        parsed = _card_identity(size, "chrtID", "chrtId", "chrt_id")
+        if parsed is None or parsed in result:
+            return []
+        result.add(parsed)
     return sorted(result)
 
 

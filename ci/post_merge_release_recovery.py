@@ -522,7 +522,7 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725, 1726, 1730, 1733} and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725, 1726, 1730, 1733, 1746, 1748, 1751} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
                 raise RecoveryError(f'pr{pr}-untrusted-release-marker')
@@ -561,6 +561,15 @@ def installed_completion(release_run_id):
     if release_run_id == 49325270878:
         from ci import pr1733_completion
         return pr1733_completion
+    if release_run_id == 49627555498:
+        from ci import pr1746_completion
+        return pr1746_completion
+    if release_run_id == 49672904667:
+        from ci import pr1748_completion
+        return pr1748_completion
+    if release_run_id == 49688804199:
+        from ci import pr1751_completion
+        return pr1751_completion
     return None
 
 
@@ -832,6 +841,12 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
     manual_release = _canonical_manual_release(run, release_run_id)
     if release_run_id == 49256332570:
         from ci.pr1724_completion import verify_attempts
+        verify_attempts(client, run)
+    elif release_run_id == 49672904667:
+        from ci.pr1748_completion import verify_attempts
+        verify_attempts(client, run)
+    elif release_run_id == 49688804199:
+        from ci.pr1751_completion import verify_attempts
         verify_attempts(client, run)
     elif (run.get("event") != "workflow_run" and not manual_release) or run.get("run_attempt") != 1:
         reasons.append("release-provenance-invalid")

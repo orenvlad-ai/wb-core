@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import groupby
+import re
 from typing import Any, Iterable, Mapping
 
+from packages.application.ready_publication import canonical, digest
 from packages.application.sheet_vitrina_v1_onec_stocks import (
     ONEC_STOCKS_ARCHIVED_METRIC_KEYS,
     ONEC_STOCKS_SOURCE_KEY,
@@ -22,6 +26,7 @@ from packages.application.sheet_vitrina_v1_weighted_seller_price import (
     LEGACY_AVG_SELLER_PRICE_DISCOUNTED_METRIC_KEY,
 )
 from packages.contracts.registry_upload_bundle_v1 import MetricV2Item
+from packages.contracts.sheet_vitrina_v1 import SheetVitrinaV1Envelope
 
 
 LEGACY_COST_PROXY_1_ARCHIVED_METRIC_KEYS = (
@@ -35,9 +40,29 @@ LEGACY_COST_PROXY_1_ARCHIVED_METRIC_KEYS = (
 )
 
 
+# The warehouse planning fields remain available to independent logistics
+# consumers. They no longer define public metrics, even on older registries.
+REGIONAL_STOCK_KEYS = frozenset({
+    "stock_ru_central", "stock_ru_northwest", "stock_ru_volga",
+    "stock_ru_south_caucasus", "stock_ru_ural", "stock_ru_far_siberia",
+})
+RETIRED_REGIONAL_METRIC_KEYS = frozenset({
+    *REGIONAL_STOCK_KEYS, *("total_" + key for key in REGIONAL_STOCK_KEYS),
+    "localizationPercent", "avg_localizationPercent", "localization_percent",
+})
+
+
+RETIRED_DAY_METRIC_KEYS = frozenset({
+    "proxy_profit_3_rub", "total_proxy_profit_3_rub", "proxy_margin_3_pct", "proxy_margin_3_pct_total",
+    "feedbackRating",
+})
+
+
 ARCHIVED_PUBLIC_METRIC_KEYS = frozenset(
     (
         "buyer_price_rub", "spp_proxy", "avg_spp_proxy",
+        *RETIRED_DAY_METRIC_KEYS,
+        *RETIRED_REGIONAL_METRIC_KEYS,
         *ONEC_STOCKS_ARCHIVED_METRIC_KEYS,
         *OUR_WB_ARCHIVED_METRIC_KEYS,
         *OWN_PRODUCT_CAPITAL_ARCHIVED_METRIC_KEYS,
@@ -54,6 +79,69 @@ def filter_archived_public_metrics(metrics: Iterable[MetricV2Item]) -> list[Metr
     """Hide superseded rows without deleting their source/evaluator contracts."""
 
     return [item for item in metrics if item.metric_key not in ARCHIVED_PUBLIC_METRIC_KEYS]
+
+
+def previous_header_slots(metric_keys: Iterable[str]) -> list[int]:
+    """Positions of omitted metric blocks for the one-way history proof.
+
+    Empty on a layout that never contained them. No IDs, labels or values
+    from the omitted blocks are included in the published plan.
+    """
+    return [i for i, key in enumerate(metric_keys) if key in RETIRED_REGIONAL_METRIC_KEYS]
+
+
+def previous_header_hash(block):
+    """Fingerprint the ordered labels and identities only, never dated values."""
+    return digest(canonical([row[:2] for row in block]))
+
+
+def without_retired_regional_rows(plan: SheetVitrinaV1Envelope) -> SheetVitrinaV1Envelope:
+    """Project an old Ready into a public response or a new partial publication."""
+    def retained(identity):
+        return str(identity).rsplit("|", 1)[-1] not in RETIRED_REGIONAL_METRIC_KEYS
+
+    metadata = dict(plan.metadata or {})
+    sheets = []
+    for sheet in plan.sheets:
+        if sheet.sheet_name == "DATA_VITRINA":
+            rows = [row for row in sheet.rows if len(row) < 2 or retained(row[1])]
+            if len(rows) != len(sheet.rows):
+                # A pre-transition capital refresh could carry a different
+                # bundle's layout. Preserve evidence of exactly those blocks.
+                # A marked Ready with old rows is contradictory, never evidence.
+                marked = "previous_header_slots_v1" in metadata or "previous_header_hashes_v1" in metadata
+                blocks = groupby(sheet.rows, key=lambda row: str(row[1]).rsplit("|", 1)[-1]
+                                 if len(row) >= 2 else "")
+                omitted = [(i, previous_header_hash(block)) for i, (key, block) in enumerate(blocks)
+                           if key in RETIRED_REGIONAL_METRIC_KEYS]
+                metadata["previous_header_slots_v1"] = [i for i, _ in omitted]
+                metadata["previous_header_hashes_v1"] = [] if marked else [h for _, h in omitted]
+                rect = re.sub(r"(?<=[A-Z])[0-9]+$", str(len(rows) + 1), sheet.write_rect)
+                sheet = replace(sheet, rows=rows, row_count=len(rows), write_rect=rect)
+        sheets.append(sheet)
+    for key in ("server_cell_presentation", "row_last_updated_at_by_row_id"):
+        if isinstance(metadata.get(key), Mapping):
+            metadata[key] = {k: v for k, v in metadata[key].items() if retained(k)}
+    preservation = metadata.get("last_full_refresh_preservation")
+    if isinstance(preservation, Mapping):
+        ids = preservation.get("preserved_row_ids", [])
+        remaining = [identity for identity in ids if retained(identity)]
+        if len(remaining) != len(ids):
+            # Legacy receipts count cells across dates, without counts per row.
+            # Keep the exact remaining identities without inventing a cell count.
+            summary = dict(preservation, preserved_row_ids=remaining, preserved_row_count=len(remaining))
+            summary.pop("preserved_cell_count", None)
+            metadata["last_full_refresh_preservation"] = summary
+    partial = metadata.get("last_partial_group_refresh")
+    if isinstance(partial, Mapping):
+        partial = dict(partial)
+        if "metric_keys" in partial:
+            partial["metric_keys"] = [key for key in partial["metric_keys"] if retained(key)]
+        if "updated_cells" in partial:
+            partial["updated_cells"] = [cell for cell in partial["updated_cells"]
+                                        if retained(cell.get("row_id")) and retained(cell.get("metric_key"))]
+        metadata["last_partial_group_refresh"] = partial
+    return replace(plan, sheets=sheets, metadata=metadata)
 
 
 def active_refresh_summary(refresh_status: Any) -> dict[str, Any]:

@@ -10,13 +10,16 @@ from __future__ import annotations
 from contextlib import closing, nullcontext, ExitStack
 from dataclasses import asdict
 from datetime import datetime, date, timedelta
+from itertools import groupby
 from pathlib import Path
 import json
+import re
 import sqlite3
 import sys
 import time
 import zlib
 
+from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
 from packages.application.ready_publication import (
     MATERIAL_TABLES, INVENTORY_PREPARATION_TABLES, ensure_publication_schema,
     capture_authority, check_pinned_authority,
@@ -139,20 +142,250 @@ def _verify_revision_triggers(conn, tables: set[str]) -> None:
                 raise LiveSourceUnavailable("native_revision_trigger_unknown:" + name)
 
 
+def _active_labels(rows):
+    return [row for row in rows if str(row[1]).rsplit("|", 1)[-1] not in RETIRED_REGIONAL_METRIC_KEYS]
+
+
+def _registry_stock_anchor(blocks, key, suffix, slots):
+    """Use only the registry roster when proving the old regional labels.
+
+    Accounting appends stock_total for additional SKUs after materializing
+    the registry. Those rows belong to both headers, but never had regions.
+    """
+    matches = [(i, group) for i, (metric, group) in enumerate(blocks) if metric == key]
+    if not suffix or not matches:
+        return None
+    _, anchor = matches[0]
+    pattern = r"SKU:[1-9][0-9]*[|]stock_total" if key == "stock_total" else r"TOTAL[|]total_stock_total"
+    seen = set()
+    for index, group in matches:
+        for label, identity in group:
+            if identity in seen or not re.fullmatch(pattern, identity):
+                return None
+            seen.add(identity)
+            if group is anchor:
+                if not label.endswith(": " + suffix):
+                    return None
+            elif (key != "stock_total" or label != "Товарный капитал"
+                  or index + len(slots) <= slots[-1]):
+                return None
+    return anchor
+
+
+def _previous_header_for_proof(rows, metrics, slots, hashes=None, donors=()):
+    """Reconstruct only the dependency fingerprint, never the active catalog.
+
+    Fresh full plans omit every displayed regional block. A partial refresh
+    of an unmarked legacy plan records the actual removed block hashes: its
+    donor may have come from a different registry during a capital refresh.
+    """
+    if not slots and hashes is None:
+        return rows
+    if (not slots or any(type(i) is not int for i in slots)
+            or list(slots) != sorted(set(slots)) or len(_active_labels(rows)) != len(rows)):
+        raise LiveSourceUnavailable("previous_ready_header_unproven")
+    blocks = [(key, list(group)) for key, group in
+              groupby(rows, key=lambda row: str(row[1]).rsplit("|", 1)[-1])]
+    anchors = {key: _registry_stock_anchor(blocks, key, metrics[key][1], slots)
+               for key in ('stock_total', 'total_stock_total') if key in metrics}
+    candidates = []
+    for metric, (scope, name, _) in sorted(metrics.items(), key=lambda item: item[1][2]):
+        if metric not in RETIRED_REGIONAL_METRIC_KEYS:
+            continue
+        key = {"SKU": "stock_total", "TOTAL": "total_stock_total"}.get(scope)
+        suffix = metrics[key][1] if key in metrics else None
+        if not anchors.get(key):
+            if hashes is not None:
+                continue  # Only an exact hash match can admit a transferred block.
+            raise LiveSourceUnavailable("previous_ready_header_unproven")
+        block = [[label[:-len(suffix)] + name, identity.rsplit("|", 1)[0] + "|" + metric]
+                 for label, identity in anchors[key]]
+        candidates.append((metric, block))
+    if hashes is not None:
+        if len(hashes) != len(slots) or len(hashes) != len(set(hashes)):
+            raise LiveSourceUnavailable("previous_ready_header_unproven")
+        # Verify independently with the versioned compiler digest. A later
+        # bundle may have hidden or renamed even the exact block we need.
+        proven = {"sha256:" + digest(block): (metric, block) for metric, block in candidates}
+        missing = set(hashes) - proven.keys()
+        if missing:
+            for donor in donors:
+                for metric, group in groupby(donor, key=lambda row: str(row[1]).rsplit("|", 1)[-1]):
+                    if metric in RETIRED_REGIONAL_METRIC_KEYS:
+                        block = list(group)
+                        signature = "sha256:" + digest(block)
+                        if signature in missing:
+                            proven[signature] = (metric, block)
+                            missing.remove(signature)
+                if not missing:
+                    break
+        if missing:
+            raise LiveSourceUnavailable("previous_ready_header_unproven")
+        candidates = [proven[h] for h in hashes]
+    if len(candidates) != len(slots):
+        raise LiveSourceUnavailable("previous_ready_header_unproven")
+    for slot, candidate in zip(slots, candidates):
+        if not 0 <= slot <= len(blocks):
+            raise LiveSourceUnavailable("previous_ready_header_unproven")
+        blocks.insert(slot, candidate)
+    return [row for _, block in blocks for row in block]
+
+
 def accepted_ready_dependency(epoch):
-    """One forward-only change of READY inputs, never a backfill of accepted dates.
+    """Preserve accepted READY objects across a reviewed, forward-only change.
 
     The current code epoch still protects activation, capture caches and leases. Only the
-    dependency shared by immutable READY objects stays stable for this reviewed pair.
+    dependency shared by immutable READY objects stays stable across the verified transitions.
     New READY snapshots invalidate their own dates through their normal source tokens.
     """
     contract = json.loads((Path(__file__).resolve().parents[2] /
         "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
-    transition = contract.get("promo_ready_transition", {})
+    return _ready_dependency(epoch, contract)
+
+
+def _ready_dependency(epoch, contract):
     prefix = "wbc0069k16-reviewed-native-v1:"
     hashes = contract["formula_code_hashes"]
-    if (epoch != transition.get("to") or epoch != contract["formula_epoch"]
-            or epoch != prefix + digest(hashes)):
+    if epoch != contract["formula_epoch"] or epoch != prefix + digest(hashes):
+        return epoch
+    # Unwind only the reviewed changes to immutable READY inputs. The daily
+    # diagnostic uses separate receipts, never a new native history epoch.
+    sales = contract.get("daily_sales_transition", {})
+    regional = contract.get("regional_ready_transition", {})
+    reader = contract.get("buyer_history_reader_transition", {})
+    revision = epoch
+    guard = contract.get("rolling_retention_transition", {})
+    if revision == guard.get("to"):
+        prior = guard.get("previous_hashes", {})
+        added = ["packages/application/day_publication_projection.py",
+                 "packages/application/day_publication_retention.py",
+                 "packages/application/sheet_vitrina_v1_weighted_seller_price.py"]
+        expected = {"packages/application/" + name + ".py" for name in (
+            "day_publication", "day_publication_inputs", "day_publication_protection",
+            "day_source_reader", "day_sources", "day_stock_sources", "metric_completeness", "metric_day_calculations",
+            "metric_day_evidence", "web_vitrina_weighted_position",
+            "sheet_vitrina_v1_authenticated_buyer", "sheet_vitrina_v1_live_plan",
+            "sheet_vitrina_v1_web_vitrina", "web_vitrina_group_blocks",
+            "web_vitrina_history_live_adapter", "web_vitrina_history_store")}
+        if (not isinstance(prior, dict) or set(prior) != expected or guard.get("added") != added
+                or not hashes.keys() >= expected.union(added)):
+            return epoch
+        hashes = {k: v for k, v in {**hashes, **prior}.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != guard.get("from") or revision != contract.get("day_closure_transition", {}).get("to"):
+            return epoch
+    # A fresh READY carries the new FF basis. Do not invalidate frozen READY
+    # objects solely because the compiler now protects their old capital.
+    ff = contract.get("fulfillment_transition", {})
+    # One reviewed transition from the installed fulfillment epoch. Only
+    # immutable Ready objects keep the earlier dependency. Reconstruct the
+    # full predecessor hash map, including removed entries for new readers.
+    bundle = contract.get("day_closure_transition", {})
+    if revision == bundle.get("to"):
+        prior = bundle.get("previous_hashes", {})
+        expected = {
+            "packages/application/card_rating.py",
+            "packages/application/cycle_catalog_scopes.py",
+            "packages/application/official_wb_physical_read.py",
+            "packages/application/operator_policy_history.py",
+            "packages/application/owned_history_native_ack.py",
+            "packages/application/rating_star_history.py",
+            "packages/application/sheet_vitrina_v1_buyout_percent.py",
+            "packages/application/sheet_vitrina_v1_card_rating.py",
+            "packages/application/sheet_vitrina_v1_live_plan.py",
+            "packages/application/sheet_vitrina_v1_web_vitrina.py",
+            "packages/application/sku_catalog.py",
+            "packages/application/stock_catalog_scope.py",
+            "packages/application/vitrina_catalog.py",
+            "packages/application/vitrina_economics.py",
+            "packages/application/vitrina_fbo_intake_cost.py",
+            "packages/application/wb_buyer_authenticated_observations.py",
+            "packages/application/wb_fbs_warehouse_registry.py",
+            "packages/application/web_vitrina_group_blocks.py",
+            "packages/application/web_vitrina_history_compiler.py",
+            "packages/application/web_vitrina_history_live_adapter.py",
+            "packages/application/web_vitrina_management_history.py",
+            "packages/application/web_vitrina_weighted_position.py",
+        }
+        added = [
+            "packages/application/day_ad_evidence.py",
+            "packages/application/day_capital_sources.py",
+            "packages/application/day_material_coverage.py",
+            "packages/application/day_publication.py",
+            "packages/application/day_publication_inputs.py",
+            "packages/application/day_publication_protection.py",
+            "packages/application/day_publication_readback.py",
+            "packages/application/day_source_reader.py",
+            "packages/application/day_sources.py",
+            "packages/application/day_stock_sources.py",
+            "packages/application/fbs_candidate_observations.py",
+            "packages/application/metric_completeness.py",
+            "packages/application/metric_day_calculations.py",
+            "packages/application/metric_day_evidence.py",
+            "packages/application/metric_day_proxy.py",
+            "packages/application/metric_directory.py",
+            "packages/application/metric_directory_catalog.py",
+            "packages/domain/finance_daily_report.py",
+        ]
+        if (not isinstance(prior, dict) or set(prior) != expected
+                or bundle.get("added") != added or not hashes.keys() >= expected.union(added)):
+            return epoch
+        hashes = {k: v for k, v in {**hashes, **prior}.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != bundle.get("from") or revision != ff.get("to"):
+            return epoch
+    if revision == ff.get("to"):
+        prior = ff.get("previous_hashes", {})
+        added = ["packages/application/" + name + ".py" for name in (
+            "fulfillment_capital", "fulfillment_history", "owned_history_native_ack")]
+        if (ff.get("added") != added or not hashes.keys() >= set(added)
+                or set(prior) != {"packages/application/" + name + ".py" for name in (
+                    "web_vitrina_history_compiler", "sheet_vitrina_v1_web_vitrina",
+                    "fbs_accounting_historical_history", "fbs_accounting_runtime",
+                    "fbs_inventory_presentation", "inventory_quantity", "fbs_accounting_degraded",
+                    "historical_receipt_completion", "web_vitrina_history_live_adapter",
+                    "web_vitrina_history_store")} or not hashes.keys() >= prior.keys()):
+            return epoch
+        hashes = {k: prior.get(k, v) for k, v in hashes.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != ff.get("from") or revision != sales.get("to"):
+            return epoch
+    if revision == sales.get("to"):
+        prior = sales.get("previous_hashes", {})
+        added = ["packages/application/" + name + ".py" for name in (
+            "vitrina_daily_sales", "vitrina_daily_sales_history", "vitrina_daily_sales_receipt",
+            "wb_finance_daily", "wb_finance_weekly", "web_vitrina_history_store")]
+        if (sales.get("added") != added or not hashes.keys() >= set(added)
+                or set(prior) != {"packages/application/" + name + ".py" for name in (
+                    "sheet_vitrina_v1_live_plan", "web_vitrina_group_blocks", "web_vitrina_history_live_adapter")}):
+            return epoch
+        hashes = {**hashes, **prior}
+        for key in added:
+            del hashes[key]
+        revision = prefix + digest(hashes)
+        if revision != sales.get("from") or revision != regional.get("to"):
+            return epoch
+    if revision == regional.get("to"):
+        prior = regional.get("previous_hashes", {})
+        if set(prior) != {"packages/application/sheet_vitrina_v1_live_plan.py",
+                          "packages/application/web_vitrina_history_live_adapter.py"}:
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != regional.get("from") or revision != reader.get("to"):
+            return epoch
+    # The reader changes how it verifies the same signed payload. Only its
+    # revision and this dependency check may differ from the previous epoch.
+    if revision == reader.get("to"):
+        prior = reader.get("previous_hashes", {})
+        if set(prior) == {"packages/application/wb_buyer_projection_history.py",
+                          "packages/application/web_vitrina_history_live_adapter.py"}:
+            old = prefix + digest({**hashes, **prior})
+            if old == reader.get("from"):
+                return old
+        return epoch
+    transition = contract.get("promo_ready_transition", {})
+    if epoch != transition.get("to"):
         return epoch
     prior = transition.get("previous_hashes", {})
     if set(prior) != {"packages/application/" + name + ".py" for name in (
@@ -168,13 +401,21 @@ class LiveNativeAdapter:
     def __init__(self, *, db_path: Path, runtime_dir: Path, cache_dir: Path,
                  now: datetime, date_from: str, date_to: str, formula_epoch: str,
                  max_read_bytes: int = 32 * 1024**2, max_capture_seconds: float = 20,
-                 max_cache_bytes: int = 128 * 1024**2):
+                 max_cache_bytes: int = 128 * 1024**2, historical_receipt=None):
         self.db_path = Path(db_path).resolve()
         self.runtime_dir, self.cache_dir = Path(runtime_dir).resolve(), Path(cache_dir).resolve()
         if self.cache_dir.is_relative_to(self.runtime_dir) or not formula_epoch or now.tzinfo is None:
             raise ValueError("separate private cache, formula epoch and explicit timezone required")
         self.now, self.days, self.formula_epoch = now, dates_between(date_from, date_to), formula_epoch
         self.ready_dependency = accepted_ready_dependency(formula_epoch)
+        self.historical_receipt = historical_receipt
+        self._historical_binding = None
+        if historical_receipt is not None:
+            from packages.application.fbs_accounting_historical_history import HistoricalReceipt
+            if type(historical_receipt) is not HistoricalReceipt or (
+                    Path(historical_receipt.runtime.runtime_dir).resolve() != self.runtime_dir):
+                raise ValueError("history_receipt_runtime_mismatch")
+            self._historical_binding = historical_receipt.binding()
         self.max_read_bytes, self.max_capture_seconds = max_read_bytes, max_capture_seconds
         self.max_cache_bytes = max_cache_bytes
         self.context = self.availability = None
@@ -261,6 +502,8 @@ class LiveNativeAdapter:
                             self._cache_reserve(len(json.dumps(labels, ensure_ascii=False).encode()))
                             _atomic(label_path, labels)
                         cache["headers"][key] = {"dates": native_plan.date_columns, "book": plan.get("metadata", {}).get("fbs_accounting_bindings", {}),
+                            "slots": native_plan.metadata.get("previous_header_slots_v1", []),
+                            "hashes": native_plan.metadata.get("previous_header_hashes_v1"),
                             "labels": label_id, "legacy": any(str(r[1]).endswith(("|stock_total", "|total_stock_total")) and any(v not in (None, "") for v in r[2:]) for r in raw)}
                         self.stats["plans_loaded"] += 1
                     node = cache["headers"][key]
@@ -269,10 +512,38 @@ class LiveNativeAdapter:
                 bindings, default = _select_bindings(conn, headers, self.days, current[0][0], default_business_as_of_date(self.now))
                 by_key = {h.key: h for h in headers}
                 nodes = {h.key: cache["headers"][digest([h.bundle_version, h.as_of_date, h.snapshot_id, h.activated_at, h.refreshed_at, h.revision])] for h in headers}
+                static, metrics = {}, {}
+                for name in sorted(STATIC_TABLES & tables):
+                    registry = name.startswith("registry_upload_")
+                    rows = self._rows(conn, "SELECT * FROM " + name +
+                        (" WHERE bundle_version=? ORDER BY 1" if registry else " ORDER BY 1"),
+                        (current[0][0],) if registry else ())
+                    static[name] = digest(rows)
+                    if name == "registry_upload_metrics_v2" and self.ready_dependency != self.formula_epoch:
+                        metrics = {r[1]: (r[3], r[4], r[9]) for r in rows if r[2] and r[7]}
                 labels, seen = [], set()
                 keys = _row_header_keys(bindings, default)
+                # Reuse pinned same-date historical headers only on a proof
+                # miss. Never fetch operational values or trust the date alone.
+                donors_by_day = {}
+                for (bundle, day), node in nodes.items():
+                    if bundle != current[0][0]:
+                        donors_by_day.setdefault(day, set()).add(node["labels"])
+                layouts = {}
                 for key in keys:
-                    for row in _read(self.cache_dir / (nodes[key]["labels"] + ".rows.json")):
+                    node = nodes[key]
+                    slots, hashes = (), None
+                    if key[0] == current[0][0] and self.ready_dependency != self.formula_epoch:
+                        slots = tuple(node["slots"])
+                        if node["hashes"] is not None:
+                            hashes = tuple(node["hashes"])
+                    donors = layouts.setdefault((node["labels"], slots, hashes), set())
+                    if hashes:
+                        donors.update(donors_by_day.get(key[1], ()))
+                for (layout, slots, hashes), donor_ids in layouts.items():
+                    rows = _read(self.cache_dir / (layout + ".rows.json"))
+                    headers_for_proof = (_read(self.cache_dir / (item + ".rows.json")) for item in sorted(donor_ids))
+                    for row in _previous_header_for_proof(rows, metrics, slots, hashes, headers_for_proof):
                         if row[1] not in seen:
                             labels.append(row)
                             seen.add(row[1])
@@ -287,6 +558,7 @@ class LiveNativeAdapter:
                             for nm, v in decisions.items()
                         })
                 publications = self._publication_proofs(conn, tables, bindings)
+                self.ready_keys = {b.date: b.source_key for b in bindings if b.source_key}
                 for binding in bindings:
                     per_day[binding.date]["ready"] = asdict(by_key[binding.source_key]) if binding.source_key else None
                     if binding.source_key in publications:
@@ -343,12 +615,19 @@ class LiveNativeAdapter:
                         applicable = name in tables and (name != PARAMETERS[1] or day >= "2026-08-01")
                         rows = self._rows(conn, "SELECT * FROM " + name + " WHERE block_key=? AND effective_date<=? ORDER BY effective_date DESC,revision DESC,created_at DESC LIMIT 1", (block, day)) if applicable else []
                         per_day[day][name] = digest(rows)
+                from packages.application.management_tax import TABLE as tax_table, calendar
+                schedule = calendar(conn) if tax_table in tables else None
+                if schedule:
+                    for day in self.days:
+                        rate = schedule.at(day)
+                        if rate is not None:
+                            per_day[day][tax_table] = digest(rate.public())
                 self._temporal(conn, tables, cache, per_day, business_day)
                 self._finance(conn, tables, per_day)
                 self._archival(conn, tables, per_day)
                 self._breakglass(conn, tables, per_day)
                 self._book(context, nodes, bindings, cache, per_day, business_day)
-                current_alarms = {k: v for k, v in alarms.items() if k not in STATIC_TABLES | set(DATED_TABLES) | set(PARAMETERS) | {components} and not k.startswith("registry_upload_")}
+                current_alarms = {k: v for k, v in alarms.items() if k not in STATIC_TABLES | set(DATED_TABLES) | set(PARAMETERS) | {components, tax_table} and not k.startswith("registry_upload_")}
                 yesterday = (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()
                 current_headers, planning_day = self._current_evidence(conn, tables)
                 supplier = _current_supplier_certification_material(conn, tables,
@@ -369,19 +648,29 @@ class LiveNativeAdapter:
                 # following compiler portion, including its natural guard.
                 self._bind_quality_resolver(conn, context, cache)
                 self._quality(conn, cache, captures, per_day, alarms)
-                static = {name: digest(self._rows(conn, "SELECT * FROM " + name +
-                    (" WHERE bundle_version=? ORDER BY 1" if name.startswith("registry_upload_") else " ORDER BY 1"),
-                    (current[0][0],) if name.startswith("registry_upload_") else ())) for name in sorted(STATIC_TABLES & tables)}
                 policies = {name: digest((context.read_file_once(self.runtime_dir / name) or b"").hex()) for name in POLICIES}
+                active_labels = _active_labels(labels)
                 epoch_parts = {"formula": self.ready_dependency, "static": static, "policies": policies,
                                 "labels": labels, "facilities": facilities, "identities": history_identities,
                                 "scopes": sorted(scope_ids), "legacy": any(nodes[k]["legacy"] for k in keys)}
                 epoch = digest(epoch_parts)
-                self.context = {"template_rows": labels, "facilities": list(facilities.values()),
+                # The proof above retains original Ready identities. New day objects
+                # get a distinct structural catalog even with an old Ready donor.
+                # Old PENDING objects were compiled without dated retention.
+                # Change the compiler context, not the accepted Ready dependency.
+                self.context = {"publication_retention": 1,
+                    "template_rows": active_labels, "facilities": list(facilities.values()),
                     "history_scope_keys": sorted(scope_ids), "history_scope_identities": history_identities,
                     "inventory_catalog_present": bool(captures), "legacy_wb_present": any(nodes[k]["legacy"] for k in keys),
                     "static_config": {"proof": static, "dependency_epoch": epoch}}
                 self.availability = {b.date: b.coverage != "missing" for b in bindings}
+                # Retention and a native historical operation have different
+                # authority even on identical Ready inputs. Neither an already
+                # published day nor a pending checkpoint is interchangeable.
+                if self._historical_binding:
+                    for day in self._historical_binding["dates"]:
+                        if day in per_day:
+                            per_day[day]["historical_receipt"] = digest(self._historical_binding)
                 vector = {"coverage": "complete_live_native_v1", "epoch": epoch,
                           "dates": {day: digest(per_day[day]) for day in self.days}}
                 self.stats["seconds"] = self.max_capture_seconds - (self.deadline - time.monotonic())
@@ -815,6 +1104,10 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
     old = store.edition() if pointer else None
     rolling_status = store.rolling_status(vector, business_day, backfill_dates or []) if rolling14 else None
     writable_days = store.rolling_scope(vector, business_day, backfill_dates or []) if rolling14 else set(adapter.days)
+    if rolling14:
+        from packages.application.vitrina_daily_sales_history import prepare_writer
+        store.daily_sales_writer = prepare_writer(runtime, adapter.now, old,
+                                                  writable_days, rolling_status["dirty_dates"], store=store)
     if old:
         for day, available in adapter.availability.items():
             if not available and day in writable_days and day in old["days"]:
@@ -865,7 +1158,18 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
                 batch.close()
                 current = adapter.capture()
                 return current if adapter.fence == initial_fence else {**current, "publication_fence": "changed"}
-            result = store.update(vector=vector, catalog=compiler.catalog, compile_day=compiler.compile,
+            def compile_day(day):
+                from packages.application.fulfillment_history import protect_past
+                unit = protect_past(store, old, compiler.compile(day), business_day=business_day,
+                                    deadline=deadline_monotonic, historical_receipt=adapter.historical_receipt)
+                if not rolling14 or day >= business_day:
+                    return unit
+                from packages.application.day_publication_retention import protect_rolling, ready_evidence
+                issues, reports = ready_evidence(runtime, day, adapter.ready_keys.get(day))
+                return protect_rolling(store, old, unit, business_day=business_day, deadline=deadline_monotonic,
+                                       issues=issues, reports=reports)
+
+            result = store.update(vector=vector, catalog=compiler.catalog, compile_day=compile_day,
                 revalidate=revalidate, max_recomputes=max_recomputes,
                 deadline_monotonic=deadline_monotonic, expected_base=pointer["current"] if pointer else None,
                 business_date=business_day if rolling14 else None, backfill_dates=backfill_dates,

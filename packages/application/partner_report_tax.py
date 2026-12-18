@@ -25,15 +25,18 @@ def week_tax(
     coverage: Mapping[str, Any], week_end: date,
 ) -> tuple[Decimal, list[dict[str, str]]]:
     changes = parameters.get("tax_rate_changes", [])
-    rates = [{"effective_from": "", "rate_pct": parameters["tax_rate_pct"]}, *changes]
+    first = parameters.get("tax_effective_from", "")
+    rates = [{"effective_from": first, "rate_pct": parameters["tax_rate_pct"]}, *changes]
     base = _amount(metrics.get("profit_revenue_covered", metrics.get("net_revenue")))
     daily = coverage.get("daily_rows")
     bases: dict[int, Decimal] = {}
 
     def index_for(day: str) -> int:
+        if day < first:
+            raise TaxCoverageError("На дату операции нет подтверждённой ставки налога")
         return next(i for i in reversed(range(len(rates))) if rates[i]["effective_from"] <= day)
 
-    if not changes:
+    if not changes and not first:
         bases[0] = base
     else:
         if not isinstance(daily, list):

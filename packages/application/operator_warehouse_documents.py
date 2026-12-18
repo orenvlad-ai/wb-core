@@ -180,12 +180,15 @@ def assert_effect(conn, request, plan, *, before_physical=True):
             raise FfPoolDocumentError("operator_authorized_effect_changed", "Количество, стоимость или основание подтверждённого движения изменились")
 
 
-def assert_supplier_inputs(conn, request):
+def assert_supplier_inputs(conn, request, *, preflight_snapshot):
+    from packages.application.ff_pool_documents import FfPoolDocumentError
+    current = _supplier_input_snapshot(conn, request["source_id"])
+    if current != preflight_snapshot:
+        raise FfPoolDocumentError("supplier_source_revision_changed", "Стоимость поставки изменилась до проведения")
     if not exists(conn) or not conn.execute(f'SELECT 1 FROM {TABLE} WHERE request_id=?',(request['request_id'],)).fetchone():
         return
     source=assert_source(conn,request)
-    if source.get('supplier_input_snapshot') and _supplier_input_snapshot(conn,request['source_id']) != source['supplier_input_snapshot']:
-        from packages.application.ff_pool_documents import FfPoolDocumentError
+    if source.get('supplier_input_snapshot') and current != source['supplier_input_snapshot']:
         raise FfPoolDocumentError('supplier_source_revision_changed','Поставка или её стоимость изменились после подтверждения')
 
 
@@ -274,7 +277,10 @@ def _supplier_input_snapshot(conn, shipment_id):
     # Canonical resolver checks only used identities and their barcode owners.
     # An unrelated SKU/name/time change does not become a source revision.
     identities=_canonical_nomenclature_identities(catalog,target_nm_ids=target_nm_ids)
-    return _fingerprint({'header':_selected_supplier_header_inputs(_supplier_shipment_header_to_dict(header)),
+    from packages.application.supplier_ff_bank_fees import bank_fee_inputs
+    _, bank = bank_fee_inputs(conn, shipment_id)
+    return _fingerprint({**({"bank_fee": bank} if bank is not None else {}),
+        'header':_selected_supplier_header_inputs(_supplier_shipment_header_to_dict(header)),
         'state':{k:header[k] for k in ('shipment_id','updated_at','archived_at','order_status','actual_ff_acceptance_date')},
         'lines':[_selected_supplier_line_inputs(_supplier_shipment_line_to_dict(r)) for r in lines],
         'documents':[_selected_financial_document_inputs(d) for d in documents],
@@ -298,7 +304,7 @@ def confirm_source(surface, identity, *, actor=None):
     if _is_guided_china_request(request):
         with closing(readonly(surface.db_path)) as conn:
             supplier_snapshot = _supplier_input_snapshot(conn,request['source_id'])
-        shipment, _lines, revision = surface.supplier_shipment_source(request["source_id"])
+            shipment, _lines, revision = surface.supplier_shipment_source(request["source_id"], connection=conn)
         if request["source_revision"] != _guided_request_source_revision(supplier_source_revision=revision, source_sha256=request["source_sha256"]):
             raise FfPoolDocumentError("supplier_source_revision_changed", "Поставка или её стоимость изменились после проверки")
         verified_shipment = shipment

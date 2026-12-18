@@ -36,6 +36,34 @@ def seed_legacy_review(f,query):
 
 
 class WriteTests(unittest.TestCase):
+    def test_semantic_rescan_returns_exact_minus_and_waits_for_statistics_on_add(self):
+        with fixture() as f:
+            match='iPhone 16 Pro Max  Screen Protector'
+            keep=['iphone 16 pro screen protector','apple watch screen protector',
+                  'iphone 16 pro max screen protector removal tool','iphone 16 pro max back screen protector']
+            broad='стекло обычное'
+            waiting='чистое стекло'
+            allowed='стекло обычное на iphone 16 pro max'
+            archived='защитное стекло на iphone 16 pro max с авто установкой'
+            target=f.fake.targets[11]
+            target.update(minus=[match,*keep],active=[broad,waiting,allowed],
+                          stats=[broad,allowed],archived=[archived])
+            f.start()
+            with f.worker() as (worker,_,__):first=worker.tick()
+            self.assertEqual(first['summary']['returned'],1)
+            self.assertEqual(first['summary']['confirmed_automatic'],1)
+            self.assertEqual(target['minus'],sorted([*keep,broad]))
+            target['active'].append(match)
+            f.clock.advance(30);f.start()
+            with f.worker() as (worker,_,__):worker.tick()
+            self.assertEqual(len(f.fake.writes),1)
+            target['stats'].append(waiting)
+            f.clock.advance(30);f.start()
+            with f.worker() as (worker,_,__):worker.tick()
+            self.assertEqual(len(f.fake.writes),2)
+            self.assertEqual(target['minus'],sorted([*keep,broad,waiting]))
+            self.assertEqual(f.count('change_registry_facts'),3)
+
     def test_mixed_add_return_one_full_set_and_second_scan_no_change(self):
         with fixture() as f:
             ambiguous='стекло iphone 16 pro max непонятное'

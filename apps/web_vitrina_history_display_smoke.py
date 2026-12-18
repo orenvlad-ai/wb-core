@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
+from apps.web_vitrina_history_http_smoke import _expected_dated_cell
 from apps.web_vitrina_snapshot_pilot_smoke import _build, _dense
 from packages.application.web_vitrina_history_store import HistoryStore, import_finished_table
 from packages.application.web_vitrina_history_http_read import read_history_page
@@ -122,7 +123,8 @@ def main():
         assert {r["formatter_id"] for r in payload["table_surface"]["formatters"]} >= {s[2] for s in specs}
         reference = {r["row_id"]: r for r in _dense(table["rows"], table["columns"])}
         for row in _dense(payload["table_surface"]["rows"], payload["table_surface"]["columns"]):
-            assert row["values"]["date:" + dates[-1]] == reference[row["row_id"]]["values"]["date:" + dates[-1]]
+            expected = _expected_dated_cell(reference[row["row_id"]], dates[-1], payload["history_snapshot"])
+            assert row["values"]["date:" + dates[-1]] == expected, (row["row_id"], dates[-1])
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page(timezone_id="Asia/Tbilisi")
@@ -168,13 +170,20 @@ def main():
                 assert all(geometry["textLeft"] >= clip["left"] and geometry["textRight"] <= clip["right"]
                            for clip in geometry["clips"]), geometry
 
-            for width in (1280, 1600, 1440, 960, 760, 450, 449, 390, 360, 325, 320):
+            for width in (1280, 1600, 1440, 960, 760, 481, 480, 461, 450, 449, 390, 360, 341, 340, 325, 320):
                 page.set_viewport_size({"width": width, "height": 720})
                 for font in ("", "Arial, sans-serif", "monospace"):
                     page.locator(".table-heading-row").evaluate("(node,font) => node.style.fontFamily=font", font)
                     assert_badge_visible()
+                    marker = page.locator("[data-day-indicator]").bounding_box()
                     badge = page.locator("[data-table-summary-line]").bounding_box()
                     picker = page.locator("[data-history-toggle]").bounding_box()
+                    assert (marker["width"], marker["height"]) == (16, 10), (width, font, marker)
+                    assert marker["x"] >= 0 and picker["x"] + picker["width"] <= width, (width, font, picker)
+                    left_gap = badge["x"] - marker["x"] - marker["width"]
+                    right_gap = picker["x"] - badge["x"] - badge["width"]
+                    assert left_gap == right_gap == (8 if width <= 480 else 10), (width, font, left_gap, right_gap)
+                    assert abs(marker["y"] + marker["height"]/2 - badge["y"] - badge["height"]/2) <= 2
                     assert badge["x"] + badge["width"] < picker["x"], (width, font, badge, picker)
                     assert page.locator("[data-history-label]").evaluate(
                         "el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight"

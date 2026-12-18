@@ -604,6 +604,7 @@ def _read_daily_projection(runtime: Any, business_date: str, wanted: list[int], 
         item["account_identity"] = "unverified"
         item["price_measured_at"] = str(price["measured_at"])
         item["discount_measured_at"] = str(discount.get("measured_at") or "")
+        item["discount_nonwallet_price_rub"] = discount.get("buyer_nonwallet_price_rub")
         item["discount_seller_measured_at"] = str(discount.get("seller_measured_at") or "")
         item["discount_seller_discounted_price_rub"] = discount.get("seller_discounted_price_rub")
         item["price_observation_reference"] = f"{price_row['run_id']}:{nm_id}"

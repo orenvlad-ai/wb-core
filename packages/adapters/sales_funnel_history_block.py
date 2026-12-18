@@ -78,7 +78,7 @@ class HttpBackedSalesFunnelHistorySource:
             timeout_seconds=runtime.timeout_seconds,
         )
         rows: list[list[Any]] = []
-        fetched_at = f"{request.date_to} 21:30:00"
+        fetched_at = datetime.now(timezone.utc).isoformat()
         if isinstance(payload, list):
             for item in payload:
                 if not isinstance(item, Mapping):
@@ -102,6 +102,9 @@ class HttpBackedSalesFunnelHistorySource:
             "date_from": request.date_from,
             "date_to": request.date_to,
             "requested_nm_ids": request.nm_ids,
+            "observation": {"source_observed_at": fetched_at, "requested_nm_ids": request.nm_ids,
+                            "batch_count": len(self._iter_nm_id_batches(request.nm_ids)) *
+                            len(self._iter_date_batches(request.date_from, request.date_to))},
             "data": {"rows": rows},
         }
 
@@ -128,8 +131,23 @@ class HttpBackedSalesFunnelHistorySource:
                     timeout_seconds=timeout_seconds,
                     request_timestamps=request_timestamps,
                 )
-                if isinstance(payload, list):
-                    merged_payload.extend(payload)
+                from packages.adapters.search_campaign_observation import order_batch
+                order_batch(token, batch_date_from, batch_date_to, batch_nm_ids, payload)
+                if not isinstance(payload, list):
+                    raise ValueError("sales_funnel_history_batch_not_a_list")
+                seen = set()
+                for product in payload:
+                    nm = (product.get("product") or {}).get("nmId")
+                    if type(nm) is not int or nm not in batch_nm_ids or nm in seen:
+                        raise ValueError("sales_funnel_history_unexpected_or_duplicate_product")
+                    seen.add(nm)
+                    days = set()
+                    for point in product["history"]:
+                        day = point["date"]
+                        if not batch_date_from <= day <= batch_date_to or day in days:
+                            raise ValueError("sales_funnel_history_unexpected_or_duplicate_day")
+                        days.add(day)
+                merged_payload.extend(payload)
         return merged_payload
 
     def _post_history_batch_with_retry(

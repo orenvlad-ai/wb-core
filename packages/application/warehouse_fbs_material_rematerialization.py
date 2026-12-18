@@ -2919,6 +2919,9 @@ def _ready_updates_for_candidate(
         proxy_v4_params = (
             None if proxy_v4_row is None else _proxy4_parameters_from_row(proxy_v4_row)
         )
+    from packages.application.management_tax import for_proxy
+    params = for_proxy(conn, target_date, params)
+    proxy_v4_params = for_proxy(conn, target_date, proxy_v4_params)
     source_fingerprint = _fingerprint(
         {
             "candidate_fingerprint": candidate["candidate_fingerprint"],

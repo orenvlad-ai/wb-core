@@ -38,7 +38,6 @@ from packages.application.supply_calculation_registry import (
 )
 from packages.application.wb_incident_policy import build_incident_stock_projection
 from packages.application.stock_ff_onec_source import (
-    ONEC_FF_STOCK_QTY_METRIC_KEY,
     build_onec_stock_ff_state,
     resolve_onec_stock_ff_rows,
 )
@@ -142,9 +141,7 @@ _COVERAGE_CONTRACT_NOTE = (
     "до полного target window: производство + фабрика→ФФ + ФФ→WB + safety MP + safety ФФ + цикл заказа. "
     "В пути ФФ -> Wildberries учитываются только из отдельного загруженного шаблона, "
     "потому что в текущем wb-core нет другого authoritative source для этого члена формулы. "
-    "Для «Остатки ФФ» оператор может выбрать manual Excel, read-only 1C source "
-    f"по materialized metric {ONEC_FF_STOCK_QTY_METRIC_KEY} или серверный ledger «Остатки ФФ»; "
-    "общий onec_total_qty не используется. "
+    "Остатки ФФ берутся из загруженного Excel или складского учёта WebCore. "
     "Для «Товары в пути от фабрики» оператор может выбрать manual Excel или read-only source из supplier registry; "
     "supplier registry uses only production/in_transit orders, excludes accepted_ff orders, "
     "and applies shipment_date + 30 days as current bounded factory-to-FF acceptance default. "
@@ -204,7 +201,6 @@ class FactoryOrderSupplyBlock:
         datasets = {dataset_type: self._load_dataset_state(dataset_type) for dataset_type in _DATASET_LABELS}
         last_result = self._load_last_result()
         supplier_registry_state = self._build_supplier_registry_inbound_state()
-        onec_stock_ff_state = self.build_onec_stock_ff_check()
         factory_inbound_source = (
             last_result.factory_inbound_source
             if last_result is not None
@@ -247,7 +243,7 @@ class FactoryOrderSupplyBlock:
             datasets=datasets,
             manual_stock_ff_dataset=datasets[DATASET_STOCK_FF],
             manual_factory_inbound_dataset=datasets[DATASET_INBOUND_FACTORY_TO_FF],
-            onec_stock_ff_summary=onec_stock_ff_state,
+            onec_stock_ff_summary=None,
             supplier_registry_inbound_summary=supplier_registry_state,
             last_result=last_result,
             legacy_scenario=True,
@@ -324,8 +320,7 @@ class FactoryOrderSupplyBlock:
         )
 
     def build_onec_stock_ff_check(self) -> FactoryOrderStockFfOnecState:
-        active_skus = self._load_active_skus()
-        return build_onec_stock_ff_state(runtime=self.runtime, active_skus=active_skus)
+        return build_onec_stock_ff_state(runtime=self.runtime)
 
     def download_onec_stock_ff_workbook(self) -> tuple[bytes, str]:
         rows, state = self._load_onec_stock_ff_rows(require_ready=True)
@@ -454,7 +449,7 @@ class FactoryOrderSupplyBlock:
             and state.status != "uploaded"
             and not (
                 state.dataset_type == DATASET_STOCK_FF
-                and stock_ff_source in {STOCK_FF_SOURCE_ONEC_FF_STOCK, STOCK_FF_SOURCE_LEDGER}
+                and stock_ff_source == STOCK_FF_SOURCE_LEDGER
             )
         ]
         if missing_required:
@@ -462,11 +457,8 @@ class FactoryOrderSupplyBlock:
                 "Для расчёта не хватает загруженных файлов: " + ", ".join(missing_required)
             )
 
-        onec_stock_ff_state = self.build_onec_stock_ff_check()
         ledger_stock_ff_state: Mapping[str, Any] = {}
-        if stock_ff_source == STOCK_FF_SOURCE_ONEC_FF_STOCK:
-            stock_ff_rows = self._load_onec_stock_ff_rows(require_ready=True)[0]
-        elif stock_ff_source == STOCK_FF_SOURCE_LEDGER:
+        if stock_ff_source == STOCK_FF_SOURCE_LEDGER:
             stock_ff_rows, ledger_stock_ff_state = self._load_ledger_stock_ff_rows(active_skus)
         else:
             stock_ff_rows = self._load_stock_ff_rows()
@@ -692,7 +684,7 @@ class FactoryOrderSupplyBlock:
             datasets=datasets,
             manual_stock_ff_dataset=datasets[DATASET_STOCK_FF],
             manual_factory_inbound_dataset=datasets[DATASET_INBOUND_FACTORY_TO_FF],
-            onec_stock_ff_summary=onec_stock_ff_state,
+            onec_stock_ff_summary=None,
             supplier_registry_inbound_summary=supplier_registry_state,
             effective_inbound_factory_to_ff=effective_inbound_factory_rows,
             summary=summary,
@@ -831,7 +823,7 @@ class FactoryOrderSupplyBlock:
         *,
         require_ready: bool,
     ) -> tuple[list[FactoryOrderStockFfRow], FactoryOrderStockFfOnecState]:
-        result = resolve_onec_stock_ff_rows(runtime=self.runtime, active_skus=self._load_active_skus())
+        result = resolve_onec_stock_ff_rows(runtime=self.runtime)
         if require_ready and result.state.status != "ready":
             details = list(result.state.errors) + list(result.state.warnings)
             if not details:
@@ -1310,14 +1302,19 @@ def _normalize_factory_inbound_source(value: Any) -> str:
 
 def _parse_stock_ff_source(value: Any) -> str:
     normalized = str(value or "").strip() or STOCK_FF_SOURCE_MANUAL_EXCEL
-    if normalized not in {STOCK_FF_SOURCE_MANUAL_EXCEL, STOCK_FF_SOURCE_ONEC_FF_STOCK, STOCK_FF_SOURCE_LEDGER}:
+    if normalized == STOCK_FF_SOURCE_ONEC_FF_STOCK:
+        raise ValueError("Остатки 1С доступны только в архиве. Выберите Excel или складской учёт ФФ.")
+    if normalized not in {STOCK_FF_SOURCE_MANUAL_EXCEL, STOCK_FF_SOURCE_LEDGER}:
         raise ValueError(
-            "Источник остатков ФФ должен быть manual_excel, onec_ff_stock или ff_stock_ledger"
+            "Источник остатков ФФ должен быть manual_excel или ff_stock_ledger"
         )
     return normalized
 
 
 def _normalize_stock_ff_source(value: Any) -> str:
+    # Previously saved reports retain their actual stock source.
+    if str(value or "").strip() == STOCK_FF_SOURCE_ONEC_FF_STOCK:
+        return STOCK_FF_SOURCE_ONEC_FF_STOCK
     try:
         return _parse_stock_ff_source(value)
     except ValueError:
@@ -1567,7 +1564,9 @@ def _parse_supplier_registry_inbound_state(value: Any) -> FactoryOrderSupplierRe
     )
 
 
-def _parse_onec_stock_ff_state(value: Any) -> FactoryOrderStockFfOnecState:
+def _parse_onec_stock_ff_state(value: Any) -> FactoryOrderStockFfOnecState | None:
+    if value is None:
+        return None
     if not isinstance(value, Mapping):
         return _empty_onec_stock_ff_state()
     sample_rows = []

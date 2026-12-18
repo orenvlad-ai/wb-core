@@ -342,14 +342,54 @@ def native_bridge(root):
             assert not status["compiler_constructed"] and status["recomputes"] == 0
             assert store.edition()["days"] == unchanged_refs
             assert store.read(date_from="2026-04-01", date_to="2026-04-01")["archive_status"]["backfill_required"] == ["2026-04-01"]
-            check_promo_ready_transition(root, runtime, now)
+            check_regional_header_transition()
+            check_ready_transition(root, runtime, now)
             return {"native_recomputes": len(calls), "nochange_compiler_constructed": False,
                     "adapter_metadata_without_compiler": True,
                     "archive_refs_preserved": len(baseline_days) - len(calls)}
 
 
 
-def check_promo_ready_transition(root, runtime, now):
+def check_regional_header_transition():
+    from packages.application.web_vitrina_history_live_adapter import (
+        LiveSourceUnavailable, _active_labels, _previous_header_for_proof)
+    metrics = {"stock_total": ("SKU", "WB", 1), "stock_ru_central": ("SKU", "Центр", 2),
+               "localizationPercent": ("SKU", "Локализация", 3)}
+    def legacy(roster):
+        return [[f"{nm}: {label}", f"SKU:{nm}|{key}"]
+                for key, (_, label, _) in metrics.items() for nm in roster]
+    def union(*headers):
+        by_id = {}
+        for rows in headers:
+            for row in rows:
+                by_id.setdefault(row[1], row)
+        return list(by_id.values())
+
+    newer, older = legacy([2, 3]), legacy([1, 2])
+    current = _active_labels(newer)
+    headers = union(_previous_header_for_proof(current, metrics, [1, 2]), _previous_header_for_proof(older, metrics, []))
+    assert headers == union(newer, older)
+    assert _active_labels(headers) == union(current, _active_labels(older))
+    rating = ["2: Rating", "SKU:2|feedbackRating"]
+    interleaved = [current[0], rating, *legacy([2])[1:]]
+    assert _previous_header_for_proof(interleaved[:2], metrics, [2, 3]) == interleaved
+    assert _previous_header_for_proof(interleaved[:2], metrics, []) == interleaved[:2]
+    # A book can have SKUs outside the registry. Its appended stock_total
+    # must survive verbatim without gaining a regional row or replacing the roster.
+    accounting = ["Товарный капитал", "SKU:1|stock_total"]
+    tail = [rating, accounting]
+    assert _previous_header_for_proof(current + tail, metrics, [1, 2]) == newer + tail
+    for extra in (["1: WB", accounting[1]], ["Товарный капитал", current[0][1]],
+                  ["unknown", accounting[1]], ["Товарный капитал", "TOTAL|stock_total"]):
+        expect_error(lambda: _previous_header_for_proof(current + [rating, extra], metrics, [1, 2]),
+                     LiveSourceUnavailable, "previous_ready_header_unproven")
+    expect_error(lambda: _previous_header_for_proof(current + tail, metrics, [1, 4]),
+                 LiveSourceUnavailable, "previous_ready_header_unproven")
+    current[0] = ["New name: WB", current[0][1]]
+    assert union(_previous_header_for_proof(current, metrics, [1, 2]), older) != headers
+
+
+def check_ready_transition(root, runtime, now):
     """The reviewed READY-only change preserves accepted dates; one fresh input changes one day."""
     from dataclasses import replace
     from apps.ready_publication_fixture import save_ready_fixture
@@ -358,15 +398,98 @@ def check_promo_ready_transition(root, runtime, now):
     repo = Path(__file__).resolve().parents[1]
     contract = json.loads((repo / "artifacts/registry_upload_http_entrypoint/input/web_vitrina_history_runtime.json").read_text())
     epoch = contract["formula_epoch"]
-    transition = contract.get("promo_ready_transition", {})
-    if epoch != transition.get("to"):
+    transitions = [contract.get(key, {}) for key in (
+        "promo_ready_transition", "buyer_history_reader_transition", "regional_ready_transition",
+        "daily_sales_transition", "fulfillment_transition", "day_closure_transition", "rolling_retention_transition")]
+    active = [transition for transition in transitions if epoch == transition.get("to")]
+    if not active:
         # A later formula release must get its own ordinary invalidation.
         return
+    transition, = active
+    dependency = transition["from"]
+    if transition == contract.get("rolling_retention_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        transition = contract["day_closure_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
+        for key in ("previous_hashes", "added", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["rolling_retention_transition"][key]
+            assert _ready_dependency(epoch, broken) == epoch
+        for name in ("day_publication_inputs", "day_source_reader", "day_sources", "metric_day_evidence",
+                     "metric_day_calculations", "web_vitrina_weighted_position",
+                     "sheet_vitrina_v1_authenticated_buyer", "web_vitrina_group_blocks"):
+            broken = deepcopy(contract)
+            previous = broken["rolling_retention_transition"]["previous_hashes"]
+            previous[f"packages/application/{name}.py"] = "0" * 64
+            assert _ready_dependency(epoch, broken) == epoch
+        for path in contract["rolling_retention_transition"]["added"]:
+            broken = deepcopy(contract)
+            broken["rolling_retention_transition"]["added"].remove(path)
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["rolling_retention_transition"]["previous_hashes"]["unreviewed.py"] = "0" * 64
+        assert _ready_dependency(epoch, broken) == epoch
+    if transition == contract.get("day_closure_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        transition = contract["fulfillment_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
+        for key in ("previous_hashes", "added", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["day_closure_transition"][key]
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["day_closure_transition"]["previous_hashes"]["packages/application/sku_catalog.py"] = "0" * 64
+        assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["day_closure_transition"]["added"].pop()
+        assert _ready_dependency(epoch, broken) == epoch
+    if transition == contract.get("fulfillment_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        transition = contract["daily_sales_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
+        for key in ("added", "previous_hashes", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["fulfillment_transition"][key]
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["fulfillment_transition"]["previous_hashes"]["packages/application/web_vitrina_history_store.py"] = "0" * 64
+        assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["fulfillment_transition"]["from"] = dependency
+        assert _ready_dependency(epoch, broken) == epoch
+    if transition == contract.get("daily_sales_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        transition = contract["regional_ready_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
+        for key in ("added", "previous_hashes", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["daily_sales_transition"][key]
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["daily_sales_transition"]["previous_hashes"]["packages/application/web_vitrina_group_blocks.py"] = "0" * 64
+        assert _ready_dependency(epoch, broken) == epoch
+    if transition == contract.get("regional_ready_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        reader = contract["buyer_history_reader_transition"]
+        assert dependency == reader["to"]
+        dependency = reader["from"]
+        assert _ready_dependency(epoch, contract) == dependency
+        for key in ("regional_ready_transition", "buyer_history_reader_transition"):
+            broken = deepcopy(contract)
+            broken[key]["previous_hashes"]["packages/application/web_vitrina_history_live_adapter.py"] = "0" * 64
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["regional_ready_transition"]["from"] = dependency
+        assert _ready_dependency(epoch, broken) == epoch
     def source(revision):
         return LiveNativeAdapter(db_path=runtime.db_path, runtime_dir=runtime.runtime_dir, cache_dir=root/"promo-proofs",
             now=now, date_from="2026-04-18", date_to="2026-04-20", formula_epoch=revision)
     store = HistoryStore(root / "promo-ready")
-    initial = update_live_history(adapter=source(transition["from"]), runtime=runtime, store=store, rolling14=True)
+    initial = update_live_history(adapter=source(dependency), runtime=runtime, store=store, rolling14=True)
     assert initial["recomputes"] == 3
     before = store.edition()
     updated = source(epoch)

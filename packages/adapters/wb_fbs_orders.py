@@ -354,7 +354,7 @@ class HttpBackedWbFbsOrdersSource:
             )
         normalized_chrt_ids = sorted(
             {
-                _bounded_int(item, "chrt_id", minimum=1, maximum=2**63 - 1)
+                stock_integer(item, "chrt_id", minimum=1)
                 for item in chrt_ids
             }
         )
@@ -405,12 +405,8 @@ class HttpBackedWbFbsOrdersSource:
         for item in stocks:
             if not isinstance(item, Mapping):
                 continue
-            chrt_id = _bounded_int(
-                item.get("chrtId"), "stock chrt_id", minimum=1, maximum=2**63 - 1
-            )
-            amount = _bounded_int(
-                item.get("amount"), "stock amount", minimum=0, maximum=2**63 - 1
-            )
+            chrt_id = stock_integer(item.get("chrtId"), "stock chrt_id", minimum=1)
+            amount = stock_integer(item.get("amount"), "stock amount", minimum=0)
             if chrt_id not in requested:
                 raise WbFbsOrdersTransportError(
                     "WB FBS stock readback returned an unrequested chrtId"
@@ -562,6 +558,13 @@ class HttpBackedWbFbsOrdersSource:
             self._rate_budget.defer(bounded)
         else:
             self._sleep(bounded)
+
+
+def stock_integer(value: Any, name: str, *, minimum: int) -> int:
+    """Reject JSON booleans and fractional IDs or amounts before any coercion."""
+    if type(value) is not int and not (isinstance(value, str) and value.isascii() and value.isdecimal()):
+        raise ValueError(f"{name} must be an integer")
+    return _bounded_int(value, name, minimum=minimum, maximum=2**63 - 1)
 
 
 def _bounded_int(value: Any, name: str, *, minimum: int, maximum: int) -> int:

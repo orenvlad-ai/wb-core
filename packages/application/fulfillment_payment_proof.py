@@ -116,7 +116,10 @@ def assert_not_claimed_by_fulfillment(conn, payment_fingerprint):
         _require(not found, 'payment_already_attached_to_fulfillment')
 
 
-def _assert_available(conn, fingerprint, upload_id):
+def _assert_available(conn, fingerprint, upload_id, *, invoice_number=''):
+    from packages.application.operator_ff_overhead import confirmed_manual_payment
+    _require(not confirmed_manual_payment(conn, fingerprint, invoice_number),
+             'fulfillment_payment_already_used_for_overhead')
     if receipts._exists(conn, OVERHEAD):
         found = conn.execute(f'SELECT request_id FROM {OVERHEAD} WHERE payment_fingerprint=?', (fingerprint,)).fetchone()
         _require(not found, 'fulfillment_payment_already_used_for_overhead')
@@ -164,7 +167,7 @@ def preview(runtime, upload_id, pdf_bytes, *, filename, expected_invoice_number,
         source = _source(conn, upload_id, expected_invoice_number)
         _validate_parser(parsed, source, data)
         fingerprint = parsed['payment_fingerprint']
-        _assert_available(conn, fingerprint, upload_id)
+        _assert_available(conn, fingerprint, upload_id, invoice_number=source['expected_invoice_number'])
         operation_id = 'ffpay_' + receipts.digest([upload_id, source['source_sha256'], fingerprint]).removeprefix('sha256:')[:32]
         existing = conn.execute(f'SELECT * FROM {PREVIEWS} WHERE operation_id=?', (operation_id,)).fetchone()
         if existing:
@@ -194,7 +197,7 @@ def confirm(runtime, upload_id, *, operation_id, preview_fingerprint, actor=''):
         _verify_saved(row)
         source = json.loads(row['source_json'])
         _require(_source(conn, upload_id, source['expected_invoice_number']) == source, 'fulfillment_payment_preview_stale')
-        _assert_available(conn, row['payment_fingerprint'], upload_id)
+        _assert_available(conn, row['payment_fingerprint'], upload_id, invoice_number=source['expected_invoice_number'])
         conn.execute(f'INSERT OR IGNORE INTO {CONFIRMATIONS} VALUES(?,?,?,?,?)',
                      (operation_id, upload_id, row['payment_fingerprint'], _now(), actor))
         confirmation = conn.execute(f'SELECT * FROM {CONFIRMATIONS} WHERE operation_id=?', (operation_id,)).fetchone()

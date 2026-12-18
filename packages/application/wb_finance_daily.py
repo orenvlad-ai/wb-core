@@ -144,7 +144,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             )
             operational.commit()
 
-    def _connect_daily_read(self, *, report_read: bool = False):
+    def _connect_daily_read(self, *, report_read: bool = False, pin_cost: bool = True):
         if report_read and not self.shared_cost_is_candidate:
             from packages.application.report_read_sources import load_report_cost_book
             self._shared_cost_snapshot = load_report_cost_book(self.runtime_dir)
@@ -155,7 +155,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
                 with closing(connect_report_operational(self.store_registry,
                         operation="finance_approved_cost_estimates")) as estimates:
                     self._shared_cost_snapshot = approved_snapshot_for_report(self._shared_cost_snapshot, estimates, runtime_dir=self.runtime_dir)
-        else:
+        elif pin_cost:
             self._pin_active_cost()
         manifest = self.store_registry.load()
         conn = self.store_registry.connect(
@@ -328,7 +328,11 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             raise ValueError("daily Finance current raw membership mismatch")
         rows = [json.loads(row["raw_json"]) for row in stored]
         allocation_dependency_hash = self._allocation_dependency_hash(reader, day)
-        metrics, coverage, unknown = self._aggregate_rows(reader, rows, day)
+        from packages.application.vitrina_daily_sales import SalesBreakdown
+        sales = SalesBreakdown()
+        # Keep the normal daily aggregation, including tax rows for monetary
+        # adjustments without units. Observe sales during its single cost pass.
+        metrics, coverage, unknown = self._aggregate_rows(reader, rows, day, daily_sales=sales)
         cost_source_hash = self._cost_source_hash(reader, day, cost_snapshot)
         cost_state_hash = str(coverage["cost_state_hash"])
         spp = project_spp(rows)
@@ -338,6 +342,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
                 "allocation_dependency_hash": allocation_dependency_hash,
                 "cost_source_hash": cost_source_hash, "cost_state_hash": cost_state_hash,
                 "metrics": metrics, "coverage": coverage, "unknown": unknown,
+                "sales_breakdown": sales.finish(rows, pointer["batch_id"], cost_state_hash),
                 "spp": spp, "report_ids": sorted({str(row["reportId"]) for row in rows}),
                 "report_types": sorted({int(row.get("reportType") or 0) for row in rows})}
 
@@ -448,7 +453,8 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
              DAILY_FORMULA_VERSION, CLASSIFIER_VERSION, allocation_dependency_hash,
              cost_state_hash, cost_source_hash,
              json.dumps(metrics, ensure_ascii=False, sort_keys=True),
-             json.dumps({**coverage, "spp": spp}, ensure_ascii=False, sort_keys=True, default=str),
+             json.dumps({**coverage, "spp": spp, "vitrina_sales": prepared.get("sales_breakdown")},
+                        ensure_ascii=False, sort_keys=True, default=str),
              json.dumps(unknown, ensure_ascii=False),
              json.dumps(report_ids, ensure_ascii=False),
              json.dumps(report_types, ensure_ascii=False), now),
@@ -627,12 +633,58 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
     def build_daily_payload(self, *, report_read: bool = False) -> dict[str, Any]:
         """Light read-only payload; never fetch or recalculate on HTTP GET."""
 
+        from packages.application import management_tax
+        if not report_read:
+            from packages.application.vitrina_daily_sales import begin_admission, remember_admission
+            before = begin_admission(self)  # Includes the book pinned on opening the reader.
         with closing(self._connect_daily_read(report_read=True) if report_read
                      else self._connect_daily_read()) as reader:
             reader.execute("BEGIN")
-            pointer_table = self._raw_pointer_table(reader)
+            # Cycle proofs compare the exact stored metrics. Only the report
+            # presentation adds the dated tax and after-tax totals.
+            schedule = management_tax.calendar(reader) if report_read else None
             first_displayed = closed_daily_dates(self.now_factory())[0].isoformat()
-            rows = reader.execute(
+            rows = self.projection_rows(reader, since=first_displayed)
+            dependency_hash = self._allocation_dependency_hash(reader, self.now_factory().date())
+            snapshot = CanonicalChannelCostSnapshot.from_connection(reader) if rows else None
+            checks = [self.projection_current(reader, row, dependency_hash, snapshot) for row in rows]
+            if not report_read:
+                remember_admission(self, rows, checks, before)
+            reader.rollback()
+        days = []
+        for row, admitted in zip(rows, checks, strict=True):
+            # The informational breakdown is not a financial operand. Keep the
+            # existing cycle proof, supplier transition and report API unchanged.
+            coverage = json.loads(row["coverage_json"]) if admitted else {}
+            coverage.pop("vitrina_sales", None)
+            days.append({
+                "day": row["report_day"],
+                "status": (row["status"] if admitted or row["pointer_batch"] is None
+                           else "stale_projection"),
+                "metrics": json.loads(row["metrics_json"]) if admitted else {},
+                "cost_coverage": coverage,
+                "unknown_reasons": json.loads(row["unknown_reasons_json"]) if admitted else [],
+                "report_ids": json.loads(row["report_ids_json"]) if admitted else [],
+                "report_types": json.loads(row["report_types_json"]) if admitted else [],
+                "raw_row_count": row["raw_row_count"] if admitted else 0,
+                "report_count": len(json.loads(row["report_ids_json"])) if admitted else 0,
+                "last_synced_at": row["last_synced_at"], "last_error": row["last_error"],
+            })
+            if schedule is not None:
+                management_tax.enrich_period(days[-1], schedule, row["report_day"], row["report_day"])
+        return {"status": "ok", "contract_version": DAILY_CONTRACT_VERSION,
+                "days": days, "day_count": len(days),
+                "generated_at": self.now_factory().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+
+    def projection_rows(self, reader, *, since=None, dates=None):
+        if since:
+            predicate, params = "s.report_day>=?", (since,)
+        elif dates:
+            predicate, params = "s.report_day IN (%s)" % ",".join("?" for _ in dates), dates
+        else:
+            raise ValueError("daily projection date range missing")
+        pointer_table = self._raw_pointer_table(reader)
+        return reader.execute(
                 f"""SELECT s.*,a.metrics_json,a.coverage_json,a.unknown_reasons_json,
                            a.report_ids_json,a.report_types_json,a.formula_version,
                            a.classifier_version,a.allocation_dependency_hash,
@@ -647,50 +699,28 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
                         ON a.seller_id=s.seller_id AND a.report_day=s.report_day
                       LEFT JOIN {pointer_table} AS p
                         ON p.seller_id=s.seller_id AND p.report_day=s.report_day
-                     WHERE s.seller_id=? AND s.report_day>=? ORDER BY s.report_day""",
-                (self.seller_id, first_displayed),
-            ).fetchall()
-            dependency_hash = self._allocation_dependency_hash(reader, self.now_factory().date())
-            snapshot = CanonicalChannelCostSnapshot.from_connection(reader) if rows else None
-            cost_source_hashes = {
-                str(row["report_day"]): self._cost_source_hash(
-                    reader, date.fromisoformat(str(row["report_day"])), snapshot
-                ) for row in rows if row["pointer_batch"] is not None
-            }
-            reader.rollback()
-        days = []
-        for row in rows:
-            admitted = (
-                row["pointer_batch"] is not None
-                and row["pointer_batch"] == row["batch_id"]
-                and row["pointer_hash"] == row["content_hash"]
-                and row["pointer_count"] == row["raw_row_count"]
-                and row["aggregate_batch"] == row["pointer_batch"]
-                and row["aggregate_hash"] == row["pointer_hash"]
-                and row["aggregate_count"] == row["pointer_count"]
-                and row["formula_version"] == DAILY_FORMULA_VERSION
-                and row["classifier_version"] == CLASSIFIER_VERSION
-                and row["allocation_dependency_hash"] == dependency_hash
-                and row["cost_state_hash"]
-                and row["cost_source_hash"] == cost_source_hashes.get(str(row["report_day"]))
-                and row["metrics_json"] is not None
-            )
-            days.append({
-                "day": row["report_day"],
-                "status": (row["status"] if admitted or row["pointer_batch"] is None
-                           else "stale_projection"),
-                "metrics": json.loads(row["metrics_json"]) if admitted else {},
-                "cost_coverage": json.loads(row["coverage_json"]) if admitted else {},
-                "unknown_reasons": json.loads(row["unknown_reasons_json"]) if admitted else [],
-                "report_ids": json.loads(row["report_ids_json"]) if admitted else [],
-                "report_types": json.loads(row["report_types_json"]) if admitted else [],
-                "raw_row_count": row["raw_row_count"] if admitted else 0,
-                "report_count": len(json.loads(row["report_ids_json"])) if admitted else 0,
-                "last_synced_at": row["last_synced_at"], "last_error": row["last_error"],
-            })
-        return {"status": "ok", "contract_version": DAILY_CONTRACT_VERSION,
-                "days": days, "day_count": len(days),
-                "generated_at": self.now_factory().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+                     WHERE s.seller_id=? AND {predicate} ORDER BY s.report_day""",
+            (self.seller_id, *params),
+        ).fetchall()
+
+    def projection_current(self, reader, row, dependency_hash, snapshot):
+        """Use identical raw, allocation, classifier and valuation admission on one read pin."""
+        return (
+            row["pointer_batch"] is not None
+            and row["pointer_batch"] == row["batch_id"]
+            and row["pointer_hash"] == row["content_hash"]
+            and row["pointer_count"] == row["raw_row_count"]
+            and row["aggregate_batch"] == row["pointer_batch"]
+            and row["aggregate_hash"] == row["pointer_hash"]
+            and row["aggregate_count"] == row["pointer_count"]
+            and row["formula_version"] == DAILY_FORMULA_VERSION
+            and row["classifier_version"] == CLASSIFIER_VERSION
+            and row["allocation_dependency_hash"] == dependency_hash
+            and row["cost_state_hash"]
+            and row["cost_source_hash"] == self._cost_source_hash(
+                reader, date.fromisoformat(row["report_day"]), snapshot)
+            and row["metrics_json"] is not None
+        )
 
 
 def daily_block_from_env(runtime_dir: Path) -> WbFinanceDailyBlock:

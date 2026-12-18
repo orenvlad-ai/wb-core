@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from packages.application import promo_observations as promo
+from packages.application import promo_observations as promo, vitrina_daily_sales as daily_sales
 
 import ast
 from copy import deepcopy
@@ -21,8 +21,8 @@ from packages.adapters.ads_bids_block import HttpBackedAdsBidsSource
 from packages.adapters.ads_compact_block import HttpBackedAdsCompactSource
 from packages.adapters.fin_report_daily_block import HttpBackedFinReportDailySource
 from packages.adapters.wb_finance_api import FinanceApiError, FinanceRateLimited
-from packages.adapters.onec_stocks_block import HttpBackedOnecStocksSource
 from packages.adapters.card_rating import HttpBackedCardRatingSource
+from packages.application import day_sources
 from packages.application.card_rating import CardRatingBlock, normalize_rating_star_groups, fold_rating_star_groups, rating_from_stars
 from packages.contracts.card_rating import CardRatingRequest
 from packages.application.sheet_vitrina_v1_card_rating import extend_metrics_with_card_rating, card_rating_presentation
@@ -55,7 +55,6 @@ from packages.application.inventory_cost_blend import (
     build_inventory_cost_blend_lookup,
     inventory_cost_evidence_reason,
 )
-from packages.application.onec_stocks_block import OnecStocksBlock
 from packages.application.own_product_capital import OwnProductCapitalBlock
 from packages.application.promo_live_source import PromoLiveSourceBlock
 from packages.application.prices_snapshot_block import PricesSnapshotBlock
@@ -70,9 +69,12 @@ from packages.application.sheet_vitrina_v1 import build_sheet_write_plan
 from packages.application.sheet_vitrina_v1_archived_metrics import (
     ARCHIVED_ONLY_SOURCE_KEYS,
     ARCHIVED_PUBLIC_METRIC_KEYS,
+    RETIRED_REGIONAL_METRIC_KEYS, RETIRED_DAY_METRIC_KEYS,
     filter_archived_public_metrics,
+    previous_header_slots,
 )
 from packages.application.sheet_vitrina_v1_buyout_percent import (
+    BUYOUT_PERCENT_MATURITY_DAYS, BUYOUT_PERCENT_UPSTREAM_DEPTH_DAYS,
     capture_mature_buyout_percent_snapshots,
     extend_metrics_with_buyout_percent,
 )
@@ -80,6 +82,8 @@ from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     SOURCE_KEY as AUTHENTICATED_BUYER_SOURCE_KEY,
     METRIC_KEYS as AUTHENTICATED_BUYER_METRIC_KEYS,
     AUTHENTICATED_SPP_METRIC_KEY,
+    AVG_EFFECTIVE_DISCOUNT_METRIC_KEY,
+    discount_scope,
     extend_metrics_with_authenticated_buyer,
     authenticated_buyer_presentation,
     projection_payload as authenticated_buyer_projection_payload,
@@ -89,25 +93,21 @@ from packages.application.wb_buyer_authenticated_observations import (
     load_source_requested_nm_ids as load_authenticated_buyer_source_scope,
 )
 from packages.application.sheet_vitrina_v1_onec_stocks import (
-    DEFAULT_ONEC_STAGE_MAPPING,
     ONEC_INVENTORY_CAPITAL_RETURN_PCT_METRIC_KEY,
     ONEC_INVENTORY_CAPITAL_RETURN_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_PROFIT_2_RUB_METRIC_KEY,
     ONEC_STOCKS_SOURCE_KEY,
+    ONEC_STOCKS_SOURCE_GROUP_ID,
+    ONEC_STOCKS_ARCHIVED_METRIC_KEYS,
     ONEC_STOCKS_SKU_TOTAL_COST_RUB_METRIC_KEY,
     ONEC_STOCKS_TOTAL_COST_RUB_METRIC_KEY,
     ONEC_STOCKS_WB_UNIT_COST_RUB_METRIC_KEY,
     ONEC_TOTAL_PROXY_PROFIT_2_RUB_METRIC_KEY,
-    build_onec_stocks_lookup,
-    extend_metrics_with_onec_stock_metrics,
     is_onec_stock_sku_metric_key,
-    normalize_onec_stage_code,
     onec_weighted_unit_cost_components,
     resolve_onec_stock_metric_value,
-    resolve_onec_stocks_account_id,
-    summarize_onec_stage_bucket_coverage,
 )
 from packages.application.sheet_vitrina_v1_incident_stocks import (
     INCIDENT_STOCK_FIELDS,
@@ -214,7 +214,6 @@ from packages.contracts.cost_price_upload import CostPriceCurrentState, CostPric
 from packages.contracts.ads_bids_block import AdsBidsRequest
 from packages.contracts.ads_compact_block import AdsCompactRequest
 from packages.contracts.fin_report_daily_block import FinReportDailyRequest
-from packages.contracts.onec_stocks_block import OnecStocksRequest
 from packages.contracts.promo_live_source import PromoLiveSourceRequest
 from packages.contracts.promo_live_source import (
     PromoLiveSourceEnvelope,
@@ -266,13 +265,12 @@ HISTORICAL_CLOSED_DAY_SOURCE_KEYS = STRICT_CLOSED_DAY_SOURCE_KEYS | {
     "stocks",
     "ads_compact",
     "fin_report_daily",
-    ONEC_STOCKS_SOURCE_KEY,
     OWN_PRODUCT_CAPITAL_SOURCE_KEY,
 }
 CURRENT_SNAPSHOT_ONLY_SOURCE_KEYS = {"card_rating", "prices_snapshot", "ads_bids", "promo_by_price"}
 CURRENT_SNAPSHOT_ONLY_ROLLOVER_SOURCE_KEYS = {"card_rating", "prices_snapshot", "ads_bids", "spp"}
 ACCEPTED_CURRENT_SOURCE_KEYS = HISTORICAL_CLOSED_DAY_SOURCE_KEYS | CURRENT_SNAPSHOT_ONLY_SOURCE_KEYS
-EXACT_DATE_RUNTIME_CACHE_SOURCE_KEYS = {"sales_funnel_history", "stocks", "promo_by_price", ONEC_STOCKS_SOURCE_KEY}
+EXACT_DATE_RUNTIME_CACHE_SOURCE_KEYS = {"sales_funnel_history", "stocks", "promo_by_price"}
 TEMPORAL_ROLE_PROVISIONAL_CURRENT = "provisional_current_snapshot"
 TEMPORAL_ROLE_CLOSED_DAY_CANDIDATE = "closed_day_candidate_snapshot"
 TEMPORAL_ROLE_ACCEPTED_CLOSED = "accepted_closed_day_snapshot"
@@ -304,7 +302,6 @@ SOURCE_CLASSIFICATION_GROUPS = {
     "spp": "C_seller_portal_current_snapshot_with_accepted_current_rollover",
     AUTHENTICATED_BUYER_SOURCE_KEY: "G_wb_buyer_authenticated_persisted_daily_observation",
     "stocks": "B_wb_api_date_period_capable",
-    ONEC_STOCKS_SOURCE_KEY: "E_onec_product_capital_date_capable",
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: "F_webcore_product_capital_persisted_events",
     "ads_compact": "B_wb_api_date_period_capable",
     "fin_report_daily": "B_wb_api_date_period_capable",
@@ -314,12 +311,12 @@ SOURCE_CLASSIFICATION_GROUPS = {
     "promo_by_price": "D_other_non_wb_or_browser_collector",
     SKU_ACTION_SOURCE_KEY: "F_webcore_confirmed_operator_events",
 }
-PERCENT_SOURCE_KEYS = {"ctr", "ctr_current", "localizationPercent"}
+PERCENT_SOURCE_KEYS = {"ctr", "ctr_current"}
 SEARCH_CTR_AVG_TOTAL_METRIC_KEY = "avg_ctr_current"
 SEARCH_CTR_SKU_METRIC_KEY = "ctr_current"
 SEARCH_VIEWS_SKU_METRIC_KEY = "views_current"
 DECISION_SUMMARY = {
-    "alias_zone": "openCount and open_card_count remain distinct metrics from different sources",
+    "alias_zone": "API openCount supplies opens; seller report opens qualify CTR",
     "total_avg_policy": "preserve all total_/avg_ uploaded rows; total_=sum, avg_=arithmetic_mean",
     "section_dictionary": "uploaded section values are authoritative and are not remapped",
     "config_service_values": "CONFIG!H:I service block is preserved across prepare/reprepare",
@@ -391,12 +388,6 @@ SOURCE_DIAGNOSTIC_SPECS = {
             "GET /api/v2/nm-report/downloads/file/{downloadId} "
             "[reportType=STOCK_HISTORY_DAILY_CSV]"
         ),
-    },
-    ONEC_STOCKS_SOURCE_KEY: {
-        "module": "packages.application.onec_stocks_block",
-        "block": "OnecStocksBlock",
-        "adapter": "HttpBackedOnecStocksSource",
-        "endpoint": "GET /hs/soykasoft/stocks_wb?account_id=<account_id>&date=<YYYY-MM-DD>&nmId=<nmId>",
     },
     "ads_compact": {
         "module": "packages.application.ads_compact_block",
@@ -475,7 +466,8 @@ class SlotLookups:
     rating_requested_groups: dict[str, list[int]] = field(default_factory=dict)
     authenticated_buyer_lookup: dict[int, Any] = field(default_factory=dict)
     our_wb_cost_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
-    finance_no_operation_skus: set[int] = field(default_factory=set)
+    daily_sales: dict = field(default_factory=dict)
+    daily_sales_roster: frozenset[int] = frozenset()
     own_product_capital_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
     own_product_capital_cutover_date: str = ""
     sku_action_lookup: dict[int, dict[str, float]] = field(default_factory=dict)
@@ -483,6 +475,8 @@ class SlotLookups:
     column_date: str = ""
     order_price_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
     fin_report_daily_result: Any = None
+    positive_wb_stock: dict[int, dict] = field(default_factory=dict)
+    day_sources: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1042,7 +1036,16 @@ class _CollectedBuildSources:
     effects: dict[str, Any] = field(default_factory=dict)
     slots: dict[tuple, Any] = field(default_factory=dict)
     inputs: dict[str, Any] = field(default_factory=dict)
+    coverage_inputs: dict[str, Any] | None = None
     capital_reader: OwnProductCapitalBlock | None = None
+
+    def finalize_coverage(self, plan):
+        """Both scheduled and direct derives end here after the final attachments."""
+        params, self.coverage_inputs = self.coverage_inputs, None
+        if params is None:
+            return plan
+        from packages.application.metric_day_evidence import finalize_day_coverage
+        return finalize_day_coverage(plan, **params)
 
 
 def _registry_state_fingerprint(current_state):
@@ -1100,7 +1103,6 @@ class SheetVitrinaV1LivePlanBlock:
         spp_block: SppBlock | None = None,
         ads_bids_block: AdsBidsBlock | None = None,
         stocks_block: StocksBlock | None = None,
-        onec_stocks_block: OnecStocksBlock | None = None,
         ads_compact_block: AdsCompactBlock | None = None,
         fin_report_daily_block: FinReportDailyBlock | None = None,
         promo_live_source_block: PromoLiveSourceProtocol | None = None,
@@ -1129,10 +1131,6 @@ class SheetVitrinaV1LivePlanBlock:
                     _persisted_stocks_warehouse_region_map(runtime)
                 )
             )
-        )
-        self.onec_stocks_block = onec_stocks_block or OnecStocksBlock(
-            HttpBackedOnecStocksSource(),
-            stage_mapping=DEFAULT_ONEC_STAGE_MAPPING,
         )
         self.ads_compact_block = ads_compact_block or AdsCompactBlock(HttpBackedAdsCompactSource(
             complete_catalog=True, partial_from_date="2026-09-11"))
@@ -1179,7 +1177,9 @@ class SheetVitrinaV1LivePlanBlock:
                         check_build_inputs(conn, inputs)
                         expected = capture_expected(conn, bundle_version=collected.scope[0],
                             as_of_date=collected.scope[1], authority=inputs["authority"])
+                    collected.coverage_inputs = None
                     plan = self._build_plan(*args, **kwargs, _collection=collected)
+                    plan = collected.finalize_coverage(plan)
                     with readonly(self.runtime.db_path) as conn:
                         check_build_inputs(conn, inputs)
                         check_expected(conn, expected)
@@ -1213,6 +1213,17 @@ class SheetVitrinaV1LivePlanBlock:
             if not selected_source_keys:
                 raise ValueError("WB Card больше не используется. Обновите список источников.")
         selected_metric_keys = {str(item).strip() for item in (metric_keys or []) if str(item).strip()}
+        if (selected_source_keys.intersection({ONEC_STOCKS_SOURCE_KEY, ONEC_STOCKS_SOURCE_GROUP_ID})
+                or selected_metric_keys.intersection(ONEC_STOCKS_ARCHIVED_METRIC_KEYS)):
+            raise ValueError("Сбор 1С отключён. Исторические данные доступны только для чтения.")
+        if selected_metric_keys & RETIRED_DAY_METRIC_KEYS:
+            selected_metric_keys -= RETIRED_DAY_METRIC_KEYS
+            if not selected_metric_keys:
+                raise ValueError("Выбранные показатели сняты с расчёта.")
+        if selected_metric_keys & RETIRED_REGIONAL_METRIC_KEYS:
+            selected_metric_keys -= RETIRED_REGIONAL_METRIC_KEYS
+            if not selected_metric_keys:
+                raise ValueError("Выбранные показатели остатков и локализации сняты с расчёта.")
         if _include_archived_metrics_for_audit and (
             not selected_source_keys
             or not selected_source_keys.issubset(ARCHIVED_ONLY_SOURCE_KEYS)
@@ -1261,22 +1272,36 @@ class SheetVitrinaV1LivePlanBlock:
                                     key=lambda item: item.display_order)
         if not enabled_config:
             raise ValueError("current registry config_v2 does not contain enabled rows")
-        buyout_fetch_nm_ids, buyout_confirmation_nm_ids = _buyout_capture_scopes(
-            reporting_config_items=enabled_config,
-            registry_config_items=current_state.config_v2,
-        )
         from packages.application.cycle_catalog_scopes import load_cycle_scopes
         cycle_catalog = load_cycle_scopes(
             self.runtime.db_path, legacy_config=enabled_config,
             registry_config=current_state.config_v2,
             dates=[slot.column_date for slot in temporal_slots],
+            observed_at=self.now_factory(), runtime_dir=self.runtime.runtime_dir,
         )
-        diagnostics["sku_catalog_scopes"] = cycle_catalog.public()
+        if current_date >= EFFECTIVE_DATE and catalog_scope["catalog_version"] != cycle_catalog.version and cycle_catalog.version:
+            from packages.application.ready_publication import ReadyPublicationConflict
+            raise ReadyPublicationConflict("ready_collection_catalog_version_changed")
+        request_catalog = cycle_catalog
+        if _collection is not None and not _collect_only:
+            # Reproduce the actual request with its original independent evidence.
+            # New facts belong to the resulting coverage and the next collection.
+            initial = _collection.effects["request_facts"]
+            request_catalog = replace(cycle_catalog, retained_by_date=initial)
+            cycle_catalog = cycle_catalog.with_request_facts(initial)
+            request_scope = _collection.effects["collection_diagnostics"]["sku_catalog_scopes"]
+        else:
+            request_scope = cycle_catalog.public()
+        diagnostics["sku_catalog_scopes"] = request_scope
         closure_config = enabled_config
         if cycle_catalog.mode == "unified":
             enabled_config = cycle_catalog.config("full")
-            buyout_fetch_nm_ids = [item.nm_id for item in enabled_config]
-
+        if cycle_catalog.version and current_date >= EFFECTIVE_DATE:
+            enabled_config = request_catalog.request_config(enabled_config)
+        buyout_fetch_nm_ids, buyout_confirmation_nm_ids = _buyout_capture_scopes(
+            reporting_config_items=enabled_config,
+            registry_config_items=current_state.config_v2,
+        )
         diagnostics["buyout_confirmation_scope"] = {
             "nm_ids": buyout_confirmation_nm_ids,
             "policy": "registry_enabled_config_v1",
@@ -1291,7 +1316,10 @@ class SheetVitrinaV1LivePlanBlock:
             if _collect_only:
                 _collection.scope = scope
                 _collection.effects['sku_catalog_version'] = (cycle_catalog.mode, cycle_catalog.version)
-            elif _collection.effects.get('sku_catalog_version') != (cycle_catalog.mode, cycle_catalog.version):
+                _collection.effects['catalog_collection_version'] = cycle_catalog.collection_version
+                _collection.effects['request_facts'] = cycle_catalog.retained_by_date
+            elif (_collection.effects['sku_catalog_version'][0] != cycle_catalog.mode
+                  or _collection.effects['catalog_collection_version'] != cycle_catalog.collection_version):
                 raise ReadyPublicationConflict("ready_collection_catalog_version_changed")
             elif _collection.scope != scope:
                 if _cycle_business_date is not None and _collection.scope[2] != current_date:
@@ -1306,16 +1334,27 @@ class SheetVitrinaV1LivePlanBlock:
         )
         if _collection is not None and not _collect_only:
             diagnostics["mature_buyout_capture"] = deepcopy(_collection.effects["mature_buyout_capture"])
+            diagnostics["buyout_confirmation_scope"] = deepcopy(_collection.effects["buyout_confirmation_scope"])
             _finish_refresh_phase(diagnostics, mature_buyout_started,
                 finished_at=self._diagnostic_timestamp(), status="skipped",
                 note_kind="retained_source_collection")
         elif not selected_source_keys or "sales_funnel_history" in selected_source_keys:
             try:
+                from packages.application.cycle_catalog_scopes import dated_order_rosters
+                ordered_by_date = dated_order_rosters(self.runtime.db_path, [
+                    (date.fromisoformat(current_date) - timedelta(days=age)).isoformat()
+                    for age in range(BUYOUT_PERCENT_MATURITY_DAYS, BUYOUT_PERCENT_UPSTREAM_DEPTH_DAYS + 1)
+                ]) if cycle_catalog.version else {}
+                if ordered_by_date:
+                    diagnostics["buyout_confirmation_scope"].update(
+                        ordered_nm_ids_by_date=ordered_by_date, policy="registry_and_original_day_orders_v1")
                 mature_buyout_capture = capture_mature_buyout_percent_snapshots(
                     runtime=self.runtime,
                     sales_funnel_history_block=self.sales_funnel_history_block,
                     enabled_nm_ids=buyout_fetch_nm_ids,
                     required_confirmation_nm_ids=buyout_confirmation_nm_ids,
+                    ordered_nm_ids_by_date=ordered_by_date,
+                    independent_orders=True,
                     now=self.now_factory(),
                     captured_at_factory=self._diagnostic_timestamp,
                 ).public()
@@ -1362,6 +1401,7 @@ class SheetVitrinaV1LivePlanBlock:
 
         if _collection is not None and _collect_only:
             _collection.effects["mature_buyout_capture"] = deepcopy(diagnostics["mature_buyout_capture"])
+            _collection.effects["buyout_confirmation_scope"] = deepcopy(diagnostics["buyout_confirmation_scope"])
         proxy_v4_rollover = (deepcopy(_collection.effects["proxy_v4_rollover"])
             if _collection is not None and not _collect_only else (
             self.proxy_v4_parameters_block.materialize_latest_confirmed_window(
@@ -1396,9 +1436,7 @@ class SheetVitrinaV1LivePlanBlock:
                         extend_metrics_with_own_product_capital_metrics(
                             extend_metrics_with_proxy_v4(
                                 extend_metrics_with_our_wb_cost_metrics(
-                                    extend_metrics_with_onec_stock_metrics(
-                                        current_state.metrics_v2
-                                    )
+                                    current_state.metrics_v2
                                 )
                             )
                         )
@@ -1501,13 +1539,41 @@ class SheetVitrinaV1LivePlanBlock:
             _collection=_collection,
             _collect_only=_collect_only,
             closure_config=closure_config,
+            catalog=cycle_catalog if current_date >= EFFECTIVE_DATE and cycle_catalog.version else None,
         )
         if _collect_only:
             diagnostics["finished_at"] = self._diagnostic_timestamp()
             _collection.effects["collection_diagnostics"] = deepcopy(diagnostics)
             return None
+        daily_sales.bind_slots(self.runtime, live_sources, temporal_slots, enabled_config)
         from packages.application.cycle_catalog_scopes import shadow_completeness
-        diagnostics["sku_catalog_completeness_shadow"] = shadow_completeness(cycle_catalog, live_sources, db_path=self.runtime.db_path)
+        shadow = shadow_completeness(cycle_catalog, live_sources)
+        diagnostics["sku_catalog_completeness_shadow"] = shadow
+        catalog_proof = cycle_catalog.public({
+            day: {int(nm): row["observations"] for nm, row in items.items()}
+            for day, items in shadow["by_date"].items()})
+        diagnostics["sku_catalog_scope_at_request"] = {
+            day: proof for day, proof in request_scope["day_scopes"].items()
+            if day in cycle_catalog.settings_by_date}
+        diagnostics["sku_catalog_scopes"] = catalog_proof
+        working = None
+        discounts = {}
+        if cycle_catalog.mode in ("unified", "shadow"):
+            from packages.application.vitrina_economics import EFFECTIVE_DATE
+            working = {}
+            for slot in temporal_slots:
+                day = slot.column_date
+                dated = catalog_proof["day_scopes"].get(day)
+                if cycle_catalog.mode == "shadow" and not (
+                        day >= EFFECTIVE_DATE and day >= effective_date and dated and catalog_proof["catalog_version"]):
+                    working[slot.slot_key] = enabled_config
+                    continue
+                # Only newly materialized dates use the dated working roster.
+                # Keep the commercial order, money and buyout inputs intact.
+                catalog_proof.setdefault("working_metrics_by_date", {})[day] = True
+                working[slot.slot_key] = (None if not dated or dated["unknown_assortment_nm_ids"] or dated["unmapped_nm_ids"]
+                    else cycle_catalog.config("working", day, selected_ids=dated["applicable_nm_ids"]))
+                discounts[slot.slot_key] = _discount_config(cycle_catalog, catalog_proof, day)
         evaluator = _MetricEvaluator(
             enabled_config=enabled_config,
             metrics_by_key=metrics_by_key,
@@ -1515,10 +1581,8 @@ class SheetVitrinaV1LivePlanBlock:
             live_sources=live_sources,
             proxy_parameters_resolver=self.calculation_parameters_block.parameters_for_date,
             proxy_v4_parameters_resolver=self.proxy_v4_parameters_block.parameters_for_date,
-            working_config_by_slot=({slot.slot_key: (
-                None if any(values.get("in_assortment") is None for values in cycle_catalog.settings_by_date[slot.column_date].values())
-                else cycle_catalog.config("working", slot.column_date)) for slot in temporal_slots}
-                if cycle_catalog.mode == "unified" else None),
+            working_config_by_slot=working,
+            discount_by_slot=discounts,
         )
 
         materialize_data_started = _start_refresh_phase(
@@ -1629,11 +1693,18 @@ class SheetVitrinaV1LivePlanBlock:
         diagnostics["source_summary"] = _build_refresh_source_summary(
             diagnostics.get("source_slots"),
         )
-        return replace(
+        plan = replace(
             plan,
             metadata={
                 **dict(getattr(plan, "metadata", {}) or {}),
-                "sku_catalog_scopes": cycle_catalog.public(),
+                "previous_header_slots_v1": previous_header_slots(
+                    item.metric_key for item in sorted(effective_metrics, key=lambda item: item.display_order)
+                    if item.enabled and item.show_in_data and (
+                        item.metric_key not in ARCHIVED_PUBLIC_METRIC_KEYS
+                        or item.metric_key in RETIRED_REGIONAL_METRIC_KEYS)
+                ) if not selected_metric_keys else [],
+                "sku_catalog_scopes": catalog_proof,
+                "day_sources_v1": day_sources.receipts(temporal_slots, live_sources),
                 "local_derive_registry_fingerprint": _registry_state_fingerprint(current_state),
                 "weighted_seller_price_formula": {
                     "effective_from": ORDER_PRICE_EFFECTIVE_FROM,
@@ -1656,10 +1727,12 @@ class SheetVitrinaV1LivePlanBlock:
                 "server_cell_presentation": _merge_cell_presentations(
                     evaluator_scope_presentation(rows=data_rows, slots=temporal_slots,
                         evaluator=evaluator, current_date=current_date),
+                    day_sources.source_cells(data_rows, temporal_slots, evaluator),
                     card_rating_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     authenticated_buyer_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, evaluator=evaluator),
                     promo.offer_evidence(data_rows, temporal_slots, evaluator),
+                    daily_sales.plan_presentation(data_rows, temporal_slots, evaluator),
                     _promo_composite_cell_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     _finance_daily_cell_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, nm_ids=[item.nm_id for item in enabled_config]),
@@ -1689,6 +1762,19 @@ class SheetVitrinaV1LivePlanBlock:
                 ),
             },
         )
+
+        if selected_metric_keys or selected_source_keys:
+            return plan
+        from packages.application.day_material_coverage import keep_source_outcomes
+        plan = keep_source_outcomes(plan, live_sources.statuses, effective_date, current_date)
+        coverage_inputs = dict(
+            runtime=self.runtime, state=current_state, scopes=cycle_catalog,
+            day=effective_date, current_date=current_date, statuses=live_sources.statuses)
+        if _collection is not None:
+            _collection.coverage_inputs = coverage_inputs
+            return plan
+        from packages.application.metric_day_evidence import finalize_day_coverage
+        return finalize_day_coverage(plan, **coverage_inputs)
 
     def list_due_closed_day_retries(self) -> list[TemporalSourceClosureState]:
         now = self.now_factory()
@@ -1747,23 +1833,27 @@ class SheetVitrinaV1LivePlanBlock:
         _collection: _CollectedBuildSources | None = None,
         _collect_only: bool = False,
         closure_config: list[ConfigV2Item] | None = None,
+        catalog=None,
     ) -> TemporalLiveSources:
         emit = log or _noop_live_plan_log
         selected_source_keys = _expand_selected_source_keys_for_dependencies(
             {str(item).strip() for item in (source_keys or set()) if str(item).strip()}
         )
+        if "card_rating" in selected_source_keys and isinstance(
+                getattr(self.card_rating_block, "source", None), HttpBackedCardRatingSource):
+            selected_source_keys.add("sf_period")
         requested_nm_ids = [item.nm_id for item in enabled_config]
         closure_nm_ids = [item.nm_id for item in closure_config] if closure_config is not None else requested_nm_ids
         requested_groups = sorted({item.group for item in enabled_config})
         card_rating_groups = {group: [item.nm_id for item in enabled_config if item.group == group]
                               for group in requested_groups}
         from packages.application.vitrina_economics import EFFECTIVE_DATE
-        if current_business_date_iso(self.now_factory()) >= EFFECTIVE_DATE and (
+        if catalog is None and current_business_date_iso(self.now_factory()) >= EFFECTIVE_DATE and (
                 not selected_source_keys or "card_rating" in selected_source_keys):
             # Other metrics keep their current display groups. Rating evidence
             # uses nomenclature identities so dated groups survive relabelling.
-            catalog = require_stock_catalog_scope(self.runtime.db_path)
-            canonical = {item["nm_id"]: item.get("product_type") or "other" for item in catalog["items"]}
+            stock_catalog = require_stock_catalog_scope(self.runtime.db_path)
+            canonical = {item["nm_id"]: item.get("product_type") or "other" for item in stock_catalog["items"]}
             card_rating_groups = {}
             for item in enabled_config:
                 card_rating_groups.setdefault(canonical.get(item.nm_id, f"legacy_nm:{item.nm_id}"), []).append(item.nm_id)
@@ -1818,6 +1908,15 @@ class SheetVitrinaV1LivePlanBlock:
         )
         for slot in temporal_slots:
             current_lookups = slot_lookups[slot.slot_key]
+            if catalog is not None:
+                card_rating_groups = {}
+                entries = catalog.settings_by_date[slot.column_date]
+                for nm in requested_nm_ids:
+                    group = entries[nm]["product_type"] if nm in entries else f"legacy_nm:{nm}"
+                    card_rating_groups.setdefault(group, []).append(nm)
+            if not _collect_only and slot.column_date in (
+                    current_business_date_iso(self.now_factory()), default_business_as_of_date(self.now_factory())):
+                current_lookups.day_sources = {}
             for source_key, loader in [
                 (
                     "seller_funnel_snapshot",
@@ -1910,17 +2009,6 @@ class SheetVitrinaV1LivePlanBlock:
                 ),
                 ("stocks", None),  # Bound below after the current catalog read.
                 (
-                    ONEC_STOCKS_SOURCE_KEY,
-                    lambda slot=slot: self.onec_stocks_block.execute(
-                        OnecStocksRequest(
-                            snapshot_type=ONEC_STOCKS_SOURCE_KEY,
-                            account_id=resolve_onec_stocks_account_id(),
-                            nm_ids=requested_nm_ids,
-                            date=slot.column_date,
-                        )
-                    ).result,
-                ),
-                (
                     "ads_compact",
                     lambda slot=slot: self.ads_compact_block.execute(
                         AdsCompactRequest(
@@ -1979,7 +2067,17 @@ class SheetVitrinaV1LivePlanBlock:
                         )
                 if source_key == "stocks":
                     try:
-                        stock_scope = require_stock_catalog_scope(self.runtime.db_path)
+                        # A composed older slot was loaded from the pre-existing
+                        # warehouse scope. Never attribute today's request to it.
+                        historical = (_collection is not None and not _collect_only
+                                      and slot.column_date not in _collection.effects["request_facts"])
+                        if catalog is None or historical:
+                            stock_scope = require_stock_catalog_scope(self.runtime.db_path)
+                        else:
+                            from packages.application.stock_catalog_scope import snapshot_stock_scope
+                            stock_scope = snapshot_stock_scope(catalog.version, catalog.rows, include_candidates=True)
+                            if not stock_scope["complete"]:
+                                raise ValueError("stock_nomenclature_scope_incomplete")
                         source_nm_ids = list(stock_scope["nm_ids"])
                     except Exception as exc:
                         source_nm_ids = []
@@ -2052,6 +2150,11 @@ class SheetVitrinaV1LivePlanBlock:
                     if slot_identity not in _collection.slots:
                         raise ReadyPublicationConflict("ready_collection_source_scope_changed:" + source_key)
                     status, payload = deepcopy(_collection.slots[slot_identity])
+                elif (source_key == "card_rating" and slot.slot_key == TEMPORAL_SLOT_TODAY_CURRENT
+                      and (rating := self._daily_rating(slot, temporal_policy, source_nm_ids, card_rating_groups))):
+                    from packages.application.ready_publication import consume_source
+                    status, payload = rating
+                    consume_source(source_key=source_key, snapshot_date=slot.column_date)
                 elif stock_scope_error is not None:
                     status, payload = _capture_live_source(**capture_kwargs)
                     status, payload = self._preserve_closed_stocks_without_catalog(status)
@@ -2090,6 +2193,12 @@ class SheetVitrinaV1LivePlanBlock:
                     ),
                 )
                 _emit_source_status_log(emit, status)
+                if current_lookups.day_sources is not None:
+                    current_lookups.day_sources[source_key] = day_sources.source_receipt(
+                        source_key, slot.column_date,
+                        source_nm_ids if source_key in ("stocks", AUTHENTICATED_BUYER_SOURCE_KEY) else requested_nm_ids,
+                        status, payload, current=slot.column_date == current_business_date_iso(self.now_factory()),
+                        catalog=catalog)
                 if source_key == "seller_funnel_snapshot":
                     current_lookups.seller_funnel_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "sales_funnel_history":
@@ -2124,13 +2233,17 @@ class SheetVitrinaV1LivePlanBlock:
                     warehouse_granularity_complete = bool(
                         getattr(payload, "warehouse_granularity_complete", True)
                     )
-                    current_lookups.stocks_lookup = _stocks_vitrina_lookup(
-                        payload,
-                        warehouse_granularity_complete=(
-                            warehouse_granularity_complete
-                        ),
-                    )
+                    # Keep warehouse evidence on the source; the public evaluator
+                    # needs only the WB total, even if detailed rows return.
+                    current_lookups.stocks_lookup = {
+                        nm_id: {"stock_total": getattr(item, "stock_total", None)}
+                        for nm_id, item in _index_items_by_nm_id(payload).items()
+                    }
                     stock_items = list(getattr(payload, "items", []) or [])
+                    if not _collect_only and status.kind == "success":
+                        from packages.application.cycle_catalog_scopes import confirmed_wb_quantities
+                        current_lookups.positive_wb_stock = confirmed_wb_quantities(
+                            vars(payload), slot.column_date, self.now_factory())
                     if not _collect_only and all(hasattr(item, "stock_total") for item in stock_items):
                         projection = build_vitrina_incident_stock_projection(
                             self.runtime,
@@ -2153,11 +2266,6 @@ class SheetVitrinaV1LivePlanBlock:
                         current_lookups.incident_projection_quality = dict(
                             projection.get("quality") or {}
                         )
-                elif source_key == ONEC_STOCKS_SOURCE_KEY:
-                    current_lookups.onec_stocks_lookup = build_onec_stocks_lookup(
-                        payload,
-                        expected_nm_ids=requested_nm_ids,
-                    )
                 elif source_key == "ads_compact":
                     current_lookups.ads_compact_lookup = _index_items_by_nm_id(payload)
                 elif source_key == "fin_report_daily":
@@ -2188,11 +2296,6 @@ class SheetVitrinaV1LivePlanBlock:
                 )
             except Exception:
                 current_lookups.own_product_capital_lookup = {}
-            from packages.application.canonical_wb_cost_resolver import proven_finance_no_operation_skus
-            from packages.application.ready_publication import readonly as finance_readonly
-            with finance_readonly(self.runtime.db_path) as finance_conn:
-                current_lookups.finance_no_operation_skus = proven_finance_no_operation_skus(
-                    finance_conn, as_of_date=date.fromisoformat(slot.column_date))
             current_lookups.our_wb_cost_lookup = build_inventory_cost_blend_lookup(
                 as_of_date=slot.column_date,
                 wb_compat_lookup=current_lookups.our_wb_cost_lookup,
@@ -2231,6 +2334,9 @@ class SheetVitrinaV1LivePlanBlock:
                         else "source=WebCore; no materialized paid-event capital rows"
                     ),
                 )
+                if current_lookups.day_sources is not None:
+                    current_lookups.day_sources[OWN_PRODUCT_CAPITAL_SOURCE_KEY] = day_sources.capital_receipt(
+                        slot.column_date, requested_nm_ids, current_lookups.own_product_capital_lookup)
                 statuses.append(own_status)
                 _emit_source_status_log(emit, own_status)
 
@@ -2387,6 +2493,21 @@ class SheetVitrinaV1LivePlanBlock:
             **dict(status.diagnostics or {}), "stock_catalog_scope_unknown": True,
             "preserved_display_nm_ids": [item.nm_id for item in payload.items],
         }), payload
+
+    def _daily_rating(self, slot, policy, requested, groups):
+        accepted = self._load_slot_snapshot_status(
+            source_key="card_rating", temporal_slot=slot.slot_key, temporal_policy=policy,
+            column_date=slot.column_date, requested_nm_ids=requested, snapshot_role=TEMPORAL_ROLE_ACCEPTED_CURRENT)
+        if accepted is None:
+            return None
+        status, payload, _ = accepted
+        observed = day_sources.stamp(getattr(payload, "observed_at", None))
+        actual = normalize_rating_star_groups(getattr(payload, "rating_star_groups", None))
+        if (status.kind == "success" and observed and current_business_date_iso(observed) == slot.column_date
+                and day_sources.positive(getattr(payload, "seller_rating", None))
+                and {k: r["nm_ids"] for k, r in actual.items()} == {k: sorted(v) for k, v in groups.items()}):
+            return _append_status_note(status, "resolution_rule=accepted_daily_rating"), payload
+        return None
 
     def _capture_slot_source(self, **kwargs):
         from packages.application.ready_publication import consume_source
@@ -2830,17 +2951,6 @@ class SheetVitrinaV1LivePlanBlock:
                     captured_at=now_iso,
                     payload=payload,
                 )
-            if source_key == ONEC_STOCKS_SOURCE_KEY:
-                payload, status = self._preserve_onec_missing_stage_buckets(
-                    status=status,
-                    payload=payload,
-                    temporal_slot=temporal_slot,
-                    temporal_policy=temporal_policy,
-                    column_date=column_date,
-                    requested_nm_ids=requested_nm_ids,
-                    accepted_snapshot=accepted_snapshot,
-                    accepted_role=accepted_role,
-                )
 
         candidate_valid = not sync_error and not (source_key in STRICT_CLOSED_DAY_SOURCE_KEYS and current_web_source_sync_note and source_state is None) and _is_valid_temporal_candidate(
             source_key=source_key,
@@ -2848,6 +2958,7 @@ class SheetVitrinaV1LivePlanBlock:
             payload=payload,
             column_date=column_date,
             temporal_slot=temporal_slot,
+            issued_nm_ids=validation_nm_ids,
         )
         if refresh_yesterday and accepted_snapshot is not None and candidate_valid:
             _, old_payload, _ = accepted_snapshot
@@ -3154,73 +3265,6 @@ class SheetVitrinaV1LivePlanBlock:
         if admitted_payload is None:
             return None
         return cached_status, admitted_payload, cached_at
-
-    def _preserve_onec_missing_stage_buckets(
-        self,
-        *,
-        status: LiveSourceStatus,
-        payload: Any | None,
-        temporal_slot: str,
-        temporal_policy: str,
-        column_date: str,
-        requested_nm_ids: list[int],
-        accepted_snapshot: tuple[LiveSourceStatus, Any, str | None] | None,
-        accepted_role: str,
-    ) -> tuple[Any | None, LiveSourceStatus]:
-        if status.source_key != ONEC_STOCKS_SOURCE_KEY or payload is None:
-            return payload, status
-        missing_buckets = _missing_onec_stage_buckets_from_status(status)
-        if not missing_buckets:
-            return payload, status
-
-        fallback_candidates: list[tuple[str, LiveSourceStatus, Any, str | None]] = []
-        if accepted_snapshot is not None:
-            fallback_status, fallback_payload, fallback_at = accepted_snapshot
-            fallback_candidates.append((accepted_role, fallback_status, fallback_payload, fallback_at))
-        if temporal_slot == TEMPORAL_SLOT_YESTERDAY_CLOSED:
-            accepted_current = self._load_slot_snapshot_status(
-                source_key=ONEC_STOCKS_SOURCE_KEY,
-                temporal_slot=temporal_slot,
-                temporal_policy=temporal_policy,
-                column_date=column_date,
-                requested_nm_ids=requested_nm_ids,
-                snapshot_role=TEMPORAL_ROLE_ACCEPTED_CURRENT,
-            )
-            if accepted_current is not None:
-                fallback_status, fallback_payload, fallback_at = accepted_current
-                fallback_candidates.append(
-                    (TEMPORAL_ROLE_ACCEPTED_CURRENT, fallback_status, fallback_payload, fallback_at)
-                )
-
-        for fallback_role, _fallback_status, fallback_payload, fallback_at in fallback_candidates:
-            merged_payload, preserved_buckets = _merge_onec_missing_stage_buckets_from_payload(
-                payload=payload,
-                fallback_payload=fallback_payload,
-                missing_stage_buckets=missing_buckets,
-            )
-            if merged_payload is None or not preserved_buckets:
-                continue
-            diagnostics = dict(status.diagnostics or {})
-            diagnostics["onec_stage_bucket_fallback"] = {
-                "role": fallback_role,
-                "captured_at": fallback_at or "",
-                "stage_buckets": preserved_buckets,
-                "source": "server_side_accepted_snapshot",
-            }
-            note = _format_note(
-                {
-                    "accepted_fallback_stage_buckets": ",".join(preserved_buckets),
-                    "accepted_fallback_role": fallback_role,
-                    "accepted_fallback_captured_at": fallback_at or "",
-                    "missing_stage_bucket_rows": "filled_from_server_side_accepted_snapshot",
-                }
-            )
-            return merged_payload, replace(
-                status,
-                note=_append_invalid_payload_note(status.note, note),
-                diagnostics=diagnostics,
-            )
-        return payload, status
 
     def _capture_cached_temporal_source(
         self,
@@ -3556,6 +3600,16 @@ class SheetVitrinaV1LivePlanBlock:
         ), None
 
 
+def _discount_config(catalog, proof, day):
+    scope = discount_scope(proof, day)
+    if scope is None:
+        return None, None
+    config = sorted(catalog.config("working", day, selected_ids=scope.members), key=lambda item: item.nm_id)
+    if tuple(item.nm_id for item in config) != scope.members:
+        return None, None
+    return scope, config
+
+
 class _MetricEvaluator:
     def __init__(
         self,
@@ -3567,9 +3621,11 @@ class _MetricEvaluator:
         proxy_parameters_resolver: Callable[[str], ProxyParameters] | None = None,
         proxy_v4_parameters_resolver: Callable[[str], ProxyV4Parameters | None] | None = None,
         working_config_by_slot: dict[str, list[ConfigV2Item] | None] | None = None,
+        discount_by_slot=None,
     ) -> None:
         self.enabled_config = enabled_config
         self.working_config_by_slot = working_config_by_slot
+        self.discount_by_slot = discount_by_slot or {}
         self._working_evaluators = {}
         self.metrics_by_key = metrics_by_key
         self.formulas_by_id = formulas_by_id
@@ -3624,6 +3680,8 @@ class _MetricEvaluator:
 
     def config_for_metric(self, metric_key, temporal_slot):
         from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
+        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+            return self.discount_by_slot[temporal_slot][1]
         if self.working_config_by_slot is not None and metric_key in WORKING_FUNNEL_METRICS:
             return self.working_config_by_slot.get(temporal_slot)
         return self.enabled_config
@@ -3638,10 +3696,20 @@ class _MetricEvaluator:
                 proxy_v4_parameters_resolver=self.proxy_v4_parameters_resolver)
         return self._working_evaluators[temporal_slot]
 
+    def sales_cell(self, slot, members=None):
+        lookup = self._slot_lookups(slot)
+        if members is None:
+            ids = {item.nm_id for item in self.enabled_config}
+            if ids != getattr(lookup, "daily_sales_roster", frozenset()):
+                members = ids
+        return daily_sales.cell(getattr(lookup, "daily_sales", {}), lookup.column_date, members)
+
     def resolve_total(self, metric_key: str, temporal_slot: str) -> float | None:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
             return None
+        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+            return self._aggregate_avg(self.metrics_by_key[metric_key].calc_ref, selected, temporal_slot)
         if selected is not self.enabled_config:
             return self._working_evaluator(temporal_slot).resolve_total(metric_key, temporal_slot)
         cache_key = (temporal_slot, metric_key)
@@ -3653,7 +3721,11 @@ class _MetricEvaluator:
             raise ValueError(f"metric_key missing in current registry: {metric_key}")
 
         if metric.calc_type == "metric":
-            if metric_key in promo.TOTALS:
+            if metric_key in day_sources.RATIOS:
+                value = self._aligned_ratio(*day_sources.RATIOS[metric_key], self.enabled_config, temporal_slot)
+            elif metric_key == "avg_card_rating" and day_sources.split_rating(self._slot_lookups(temporal_slot)):
+                value = self._slot_lookups(temporal_slot).day_sources.get("card_rating", {}).get("seller_rating")
+            elif metric_key in promo.TOTALS:
                 value, _ = promo.aggregate(metric_key, (x.nm_id for x in self.enabled_config),
                                            self._slot_lookups(temporal_slot).promo_lookup)
             elif metric.metric_key == "fin_storage_fee_total":
@@ -3688,11 +3760,7 @@ class _MetricEvaluator:
                     expected_revenue,
                 )
             elif metric.metric_key == TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY:
-                value = self._aggregate_complete_sum(
-                    SALES_WITHOUT_COST_RUB_METRIC_KEY,
-                    self.enabled_config,
-                    temporal_slot,
-                )
+                value = self.sales_cell(temporal_slot)[0]
             elif metric.metric_key in {
                 PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY,
                 PROXY_V4_TOTAL_MARGIN_PCT_METRIC_KEY,
@@ -3745,7 +3813,7 @@ class _MetricEvaluator:
                     self.total_cache[cache_key] = None
                     return None
                 value = _divide_or_none(
-                    self.resolve_total(OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY, temporal_slot),
+                    self.resolve_total(PROXY_V4_TOTAL_PROFIT_RUB_METRIC_KEY, temporal_slot),
                     self.resolve_total(OWN_TOTAL_CAPITAL_RUB_TOTAL_METRIC_KEY, temporal_slot),
                 )
             elif metric.metric_key == OWN_UNDERACCEPTED_WB_QTY_TOTAL_METRIC_KEY:
@@ -3880,6 +3948,9 @@ class _MetricEvaluator:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
             return None
+        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+            return self._aggregate_avg(self.metrics_by_key[metric_key].calc_ref,
+                                       (item for item in selected if item.group == group_name), temporal_slot)
         if selected is not self.enabled_config:
             return self._working_evaluator(temporal_slot).resolve_group(metric_key, group_name, temporal_slot)
         cache_key = (temporal_slot, group_name, metric_key)
@@ -3891,7 +3962,9 @@ class _MetricEvaluator:
             raise ValueError(f"metric_key missing in current registry: {metric_key}")
         group_items = self.grouped_config.get(group_name, [])
         if metric.calc_type == "metric":
-            if metric_key in promo.TOTALS:
+            if metric_key in day_sources.RATIOS:
+                value = self._aligned_ratio(*day_sources.RATIOS[metric_key], group_items, temporal_slot)
+            elif metric_key in promo.TOTALS:
                 value, _ = promo.aggregate(metric_key, (x.nm_id for x in group_items),
                                            self._slot_lookups(temporal_slot).promo_lookup)
             elif metric.metric_key in {
@@ -3904,11 +3977,7 @@ class _MetricEvaluator:
                     temporal_slot,
                 )
             elif metric.metric_key == SALES_WITHOUT_COST_RUB_METRIC_KEY:
-                value = self._aggregate_complete_sum(
-                    metric.metric_key,
-                    group_items,
-                    temporal_slot,
-                )
+                value = self.sales_cell(temporal_slot, [x.nm_id for x in group_items])[0]
             elif metric.metric_key in {
                 OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
                 PROXY_V4_MARGIN_PCT_METRIC_KEY,
@@ -4071,7 +4140,7 @@ class _MetricEvaluator:
                 )
             )
             expected_qty = float(inputs["order_count"]) * float(parameters.buyout_rate)
-            if expected_qty > 0:
+            if expected_qty > 0 or getattr(self._slot_lookups(temporal_slot), "day_sources", None) is not None:
                 unit_eligible.append((float(profit), expected_qty))
         if not eligible:
             return {
@@ -4160,6 +4229,8 @@ class _MetricEvaluator:
             .our_wb_cost_lookup.get(nm_id, {})
             .get("our_wb_unit_cost_rub")
         )
+        if order_count == 0 and order_sum == 0:
+            unit_cost = 0.0
         if None in {order_sum, order_count, ads_sum, unit_cost}:
             return None
         return {
@@ -4270,6 +4341,8 @@ class _MetricEvaluator:
                 lookup.rating_star_groups, [item.nm_id for item in config_items]))
         values = [self.resolve_sku(metric_key, item.nm_id, temporal_slot) for item in config_items]
         numeric = [value for value in values if value is not None]
+        if metric_key == "position_avg":
+            numeric = [value for value in numeric if value > 0]
         return float(sum(numeric)) / len(numeric) if numeric else None
 
     def _aggregate_weighted_avg(
@@ -4452,6 +4525,28 @@ class _MetricEvaluator:
         return None if not has_rows or qty <= 0 else confirmed / qty
 
     def _resolve_direct_sku(self, metric_key: str, nm_id: int, temporal_slot: str) -> float | None:
+        lookup = self._slot_lookups(temporal_slot)
+        if getattr(lookup, "day_sources", None) is not None:
+            if "avg_" + metric_key in day_sources.RATIOS and metric_key.startswith("ads_"):
+                num, den = day_sources.RATIOS["avg_" + metric_key]
+                return _divide_or_none(self.resolve_sku(num, nm_id, temporal_slot),
+                                       self.resolve_sku(den, nm_id, temporal_slot))
+            if metric_key in ("addToCartConversion", "cartToOrderConversion"):
+                num, den = day_sources.RATIOS["avg_" + metric_key]
+                return _divide_or_none(self.resolve_sku(num, nm_id, temporal_slot),
+                                       self.resolve_sku(den, nm_id, temporal_slot))
+            if metric_key == "open_card_count":
+                return lookup.history_lookup.get(nm_id, {}).get("openCount")
+            if metric_key == "card_rating" and day_sources.split_rating(lookup):
+                rating = _lookup_attr(lookup, "sf_period_lookup", nm_id, "feedback_rating", 1.0)
+                return rating if rating and 0 < rating <= 5 else None
+            if metric_key in ("price_seller_discounted", "ads_bid_search"):
+                source = "prices_lookup" if metric_key == "price_seller_discounted" else "ads_bids_lookup"
+                value = _lookup_attr(lookup, source, nm_id, metric_key, 1.0)
+                return value if day_sources.positive(value) else None
+            if metric_key == "ctr":
+                pair = day_sources.funnel_pair(lookup, nm_id)
+                return _divide_or_none(pair["api_opens"], pair["views"]) if pair.get("display") else None
         if metric_key == AUTHENTICATED_SPP_METRIC_KEY:
             return None  # Buyer and seller prices do not identify the WB SPP component.
         if metric_key in AUTHENTICATED_BUYER_METRIC_KEYS:
@@ -4508,14 +4603,7 @@ class _MetricEvaluator:
                 self._slot_lookups(temporal_slot).our_wb_cost_lookup.get(nm_id, {}).get("confirmed_share_pct")
             )
         if metric_key == SALES_WITHOUT_COST_RUB_METRIC_KEY:
-            observed = _optional_float(
-                self._slot_lookups(temporal_slot)
-                .our_wb_cost_lookup.get(nm_id, {})
-                .get("sales_without_cost_rub")
-            )
-            if observed is not None:
-                return observed
-            return 0.0 if nm_id in self._slot_lookups(temporal_slot).finance_no_operation_skus else None
+            return self.sales_cell(temporal_slot, [nm_id])[0]
         if metric_key == OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY:
             inputs = self._proxy_inputs(nm_id, temporal_slot)
             if inputs is None:
@@ -4597,7 +4685,7 @@ class _MetricEvaluator:
             if self._partial_ads_slot(temporal_slot):
                 return None
             return _divide_or_none(
-                self.resolve_sku(OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY, nm_id, temporal_slot),
+                self.resolve_sku(PROXY_V4_PROFIT_RUB_METRIC_KEY, nm_id, temporal_slot),
                 self.resolve_sku(OWN_TOTAL_CAPITAL_RUB_METRIC_KEY, nm_id, temporal_slot),
             )
         if metric_key == "inventory_value_retail_rub":
@@ -4636,18 +4724,11 @@ class _MetricEvaluator:
             ("card_rating_lookup", "card_rating", 1.0),
             ("prices_lookup", "price_seller", 1.0),
             ("prices_lookup", "price_seller_discounted", 1.0),
-            ("sf_period_lookup", "localization_percent", 0.01),
             ("sf_period_lookup", "feedback_rating", 1.0),
             ("spp_lookup", "spp", 1.0),
             ("ads_bids_lookup", "ads_bid_search", 1.0),
             ("ads_bids_lookup", "ads_bid_recommendations", 1.0),
             ("stocks_lookup", "stock_total", 1.0),
-            ("stocks_lookup", "stock_ru_central", 1.0),
-            ("stocks_lookup", "stock_ru_northwest", 1.0),
-            ("stocks_lookup", "stock_ru_volga", 1.0),
-            ("stocks_lookup", "stock_ru_south_caucasus", 1.0),
-            ("stocks_lookup", "stock_ru_ural", 1.0),
-            ("stocks_lookup", "stock_ru_far_siberia", 1.0),
             ("ads_compact_lookup", "ads_views", 1.0),
             ("ads_compact_lookup", "ads_clicks", 1.0),
             ("ads_compact_lookup", "ads_atbs", 1.0),
@@ -4679,8 +4760,6 @@ class _MetricEvaluator:
             "addToWishlistCount",
         }:
             return slot_lookups.history_lookup.get(nm_id, {}).get(metric_key)
-        if metric_key == "localizationPercent":
-            return _lookup_attr(slot_lookups, "sf_period_lookup", nm_id, "localization_percent", 0.01)
         if metric_key == "feedbackRating":
             return _lookup_attr(slot_lookups, "sf_period_lookup", nm_id, "feedback_rating", 1.0)
         if metric_key in {"promo_participation", "promo_count_by_price", "promo_entry_price_best"}:
@@ -4722,14 +4801,20 @@ def _build_metric_rows(
     sheet_value = (lambda value: "" if value is None else float(value)) if metric.format == "rating" else _to_sheet_value
     rows: list[list[Any]] = []
     if metric.scope == "TOTAL":
+        def total_value(slot):
+            value = evaluator.resolve_total(metric.metric_key, slot.slot_key)
+            # The source already rounded each discount. Keep the exact mean
+            # for a dated slot without changing the precision of legacy cells.
+            if (metric.metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY
+                    and slot.slot_key in evaluator.discount_by_slot):
+                return "" if value is None else float(value)
+            return sheet_value(value)
+
         rows.append(
             [
                 f"Итого: {metric.label_ru}",
                 f"TOTAL|{metric.metric_key}",
-                *[
-                    sheet_value(evaluator.resolve_total(metric.metric_key, slot.slot_key))
-                    for slot in temporal_slots
-                ],
+                *[total_value(slot) for slot in temporal_slots],
             ]
         )
         return rows
@@ -4887,8 +4972,6 @@ def _build_status_rows(
 
 
 def _metric_key_from_lookup(lookup_name: str, attribute: str) -> str:
-    if lookup_name == "sf_period_lookup" and attribute == "localization_percent":
-        return "localizationPercent"
     if lookup_name == "sf_period_lookup" and attribute == "feedback_rating":
         return "feedbackRating"
     return attribute
@@ -4913,7 +4996,7 @@ def _expand_selected_source_keys_for_dependencies(source_keys: set[str]) -> set[
     if not source_keys:
         return set()
     expanded = set(source_keys)
-    if "prices_snapshot" in expanded:
+    if expanded & {"seller_funnel_snapshot", "prices_snapshot"}:
         expanded.add("sales_funnel_history")
     return expanded
 
@@ -5087,10 +5170,7 @@ def _capture_live_source(
             note=str(getattr(payload, "detail", "") or ""),
             diagnostics=payload_diagnostics,
         )
-        return (
-            _with_onec_stage_bucket_coverage_status(status, payload),
-            payload,
-        )
+        return status, payload
 
     items = list(getattr(payload, "items", []) or [])
     covered_nm_ids = {getattr(item, "nm_id", None) for item in items if isinstance(getattr(item, "nm_id", None), int)}
@@ -5131,180 +5211,7 @@ def _capture_live_source(
                 + "stock_catalog_coverage_incomplete"
                 + f"; duplicate_nm_ids={duplicate_nm_ids}; invalid_item_identity={invalid_items}",
             )
-    return (
-        _with_onec_stage_bucket_coverage_status(status, payload),
-        payload,
-    )
-
-
-def _with_onec_stage_bucket_coverage_status(
-    status: LiveSourceStatus,
-    payload: Any | None,
-) -> LiveSourceStatus:
-    if status.source_key != ONEC_STOCKS_SOURCE_KEY or status.kind not in {"success", "incomplete"}:
-        return status
-    coverage = summarize_onec_stage_bucket_coverage(payload)
-    if not coverage or int(coverage.get("item_count") or 0) <= 0:
-        return status
-
-    diagnostics = dict(status.diagnostics or {})
-    diagnostics["onec_stage_bucket_coverage"] = coverage
-    missing_stage_buckets = [
-        str(item)
-        for item in (coverage.get("missing_stage_buckets") or [])
-        if str(item).strip()
-    ]
-    if not missing_stage_buckets:
-        return replace(status, diagnostics=diagnostics)
-
-    covered_stage_buckets = [
-        str(item)
-        for item in (coverage.get("covered_stage_buckets") or [])
-        if str(item).strip()
-    ]
-    if _onec_missing_stage_buckets_are_zero_stock(status, coverage):
-        diagnostics["onec_zero_stock_stage_buckets"] = {
-            "stage_buckets": missing_stage_buckets,
-            "reason": "empty_bucket_after_active_sku_filter",
-            "materialization": "zero_stock_rows",
-        }
-        coverage_note = _format_note(
-            {
-                "zero_stock_stage_buckets": ",".join(missing_stage_buckets),
-                "covered_stage_buckets": ",".join(covered_stage_buckets),
-                "missing_stage_bucket_rows": "materialized_as_zero_stock",
-                "zero_stock_reason": "empty_bucket_after_active_sku_filter",
-            }
-        )
-        return replace(
-            status,
-            kind="success",
-            note=_append_invalid_payload_note(status.note, coverage_note),
-            diagnostics=diagnostics,
-        )
-    coverage_note = _format_note(
-        {
-            "missing_stage_buckets": ",".join(missing_stage_buckets),
-            "covered_stage_buckets": ",".join(covered_stage_buckets),
-            "missing_stage_bucket_rows": "left_blank_without_fake_zeros",
-        }
-    )
-    return replace(
-        status,
-        kind="incomplete",
-        note=_append_invalid_payload_note(status.note, coverage_note),
-        diagnostics=diagnostics,
-    )
-
-
-def _onec_missing_stage_buckets_are_zero_stock(
-    status: LiveSourceStatus,
-    coverage: Mapping[str, Any],
-) -> bool:
-    if status.kind != "success":
-        return False
-    if int(status.requested_count or 0) <= 0:
-        return False
-    if int(status.covered_count or 0) < int(status.requested_count or 0):
-        return False
-    if status.missing_nm_ids:
-        return False
-    if coverage.get("unmapped_stage_names"):
-        return False
-    return True
-
-
-def _missing_onec_stage_buckets_from_status(status: LiveSourceStatus) -> list[str]:
-    if _note_csv_values(status.note, "zero_stock_stage_buckets"):
-        return []
-    diagnostics = status.diagnostics if isinstance(status.diagnostics, Mapping) else {}
-    zero_stock = diagnostics.get("onec_zero_stock_stage_buckets") if isinstance(diagnostics, Mapping) else None
-    if isinstance(zero_stock, Mapping) and zero_stock.get("stage_buckets"):
-        return []
-    coverage = status.diagnostics.get("onec_stage_bucket_coverage") if isinstance(status.diagnostics, Mapping) else None
-    if isinstance(coverage, Mapping):
-        missing = [
-            str(item).strip()
-            for item in (coverage.get("missing_stage_buckets") or [])
-            if str(item).strip()
-        ]
-        if missing:
-            return sorted(set(missing))
-    return _note_csv_values(status.note, "missing_stage_buckets")
-
-
-def _merge_onec_missing_stage_buckets_from_payload(
-    *,
-    payload: Any,
-    fallback_payload: Any,
-    missing_stage_buckets: Iterable[str],
-) -> tuple[Any | None, list[str]]:
-    missing = {str(item).strip() for item in missing_stage_buckets if str(item).strip()}
-    if not missing:
-        return None, []
-    current_items = list(getattr(payload, "items", []) or [])
-    fallback_items = list(getattr(fallback_payload, "items", []) or [])
-    existing_keys = {
-        (
-            getattr(item, "nm_id", None),
-            normalize_onec_stage_code(
-                getattr(item, "canonical_stage_code", None)
-                or getattr(item, "stage_name", None)
-            ),
-        )
-        for item in current_items
-    }
-    preserved_items: list[Any] = []
-    preserved_buckets: set[str] = set()
-    for item in fallback_items:
-        stage_key = normalize_onec_stage_code(
-            getattr(item, "canonical_stage_code", None)
-            or getattr(item, "stage_name", None)
-        )
-        if stage_key not in missing:
-            continue
-        dedupe_key = (getattr(item, "nm_id", None), stage_key)
-        if dedupe_key in existing_keys:
-            continue
-        preserved_items.append(item)
-        preserved_buckets.add(str(stage_key))
-        existing_keys.add(dedupe_key)
-    if not preserved_items:
-        return None, []
-
-    dynamic_stage_names = [
-        str(item)
-        for item in (getattr(payload, "dynamic_stage_names", []) or [])
-        if str(item).strip()
-    ]
-    seen_dynamic = set(dynamic_stage_names)
-    for item in preserved_items:
-        stage_name = str(getattr(item, "stage_name", "") or "").strip()
-        if stage_name and stage_name not in seen_dynamic:
-            dynamic_stage_names.append(stage_name)
-            seen_dynamic.add(stage_name)
-
-    merged_items = [*current_items, *preserved_items]
-    return (
-        replace(
-            payload,
-            items=merged_items,
-            stage_count=len(merged_items),
-            dynamic_stage_names=dynamic_stage_names,
-        ),
-        sorted(preserved_buckets),
-    )
-
-
-def _note_csv_values(note: str, key: str) -> list[str]:
-    prefix = f"{key}="
-    for part in str(note or "").split(";"):
-        text = part.strip()
-        if not text.startswith(prefix):
-            continue
-        raw = text[len(prefix):].strip()
-        return sorted({item.strip() for item in raw.split(",") if item.strip()})
-    return []
+    return status, payload
 
 
 def _build_temporal_gap_status(
@@ -5543,6 +5450,7 @@ def _is_valid_temporal_candidate(
     payload: Any | None,
     column_date: str,
     temporal_slot: str,
+    issued_nm_ids=None,
 ) -> bool:
     if payload is None or not _is_exact_snapshot_payload(payload, column_date):
         return False
@@ -5591,13 +5499,6 @@ def _is_valid_temporal_candidate(
     if temporal_slot == TEMPORAL_SLOT_YESTERDAY_CLOSED and not _web_source_observation_is_closed(source_key, payload, column_date):
         return False
     if status.kind != "success":
-        if not (
-            source_key == ONEC_STOCKS_SOURCE_KEY
-            and status.kind == "incomplete"
-            and status.covered_count > 0
-        ):
-            return False
-    if status.kind == "incomplete" and source_key not in {ONEC_STOCKS_SOURCE_KEY}:
         return False
     if source_key == "fin_report_daily":
         diagnostics = status.diagnostics if isinstance(status.diagnostics, Mapping) else {}
@@ -5631,6 +5532,17 @@ def _is_valid_temporal_candidate(
             for item in items
         )
     if source_key == "ads_bids":
+        evidence = _payload_diagnostics(payload)
+        if "campaign_roster_complete" in evidence:
+            observed = day_sources.stamp(evidence.get("source_observed_at"))
+            issued = evidence.get("requested_nm_ids", [])
+            bids = {item.nm_id for item in payload.items if day_sources.positive(item.ads_bid_search)}
+            active = evidence.get("active_search_nm_ids")
+            return bool(evidence["campaign_roster_complete"] and observed and observed.hour < 23
+                        and business_date_from_timestamp(observed.isoformat()) == column_date
+                        and len(set(issued)) == len(issued) and len(issued) >= status.requested_count
+                        and (issued_nm_ids is None or set(issued) == set(issued_nm_ids))
+                        and active is not None and set(active) == bids and bids <= set(issued))
         items = getattr(payload, "items", None)
         if not isinstance(items, list) or not items:
             return False
@@ -5836,6 +5748,10 @@ def _is_invalid_temporal_web_source_payload(
     if not _is_exact_snapshot_payload(payload, column_date):
         return False
     items = getattr(payload, "items", None)
+    if source_key == "ads_bids" and items == []:
+        proof = _payload_diagnostics(payload)
+        return not (proof.get("campaign_roster_complete") is True and proof.get("requested_nm_ids")
+                    and not set(proof["requested_nm_ids"]).intersection(proof.get("active_search_nm_ids") or ()))
     if source_key == "card_rating" and isinstance(items, list):
         # A successful empty report is an observed all-missing result. It must
         # supersede the previous rating rather than preserve it as stale.
@@ -5850,7 +5766,8 @@ def _is_invalid_temporal_web_source_payload(
         )
     if source_key == "web_source_snapshot":
         if not any(
-            _numeric_payload_value(getattr(item, "views_current", None)) > 0
+            _numeric_payload_value(getattr(item, "position_avg", None)) > 0
+            or _numeric_payload_value(getattr(item, "views_current", None)) > 0
             or _numeric_payload_value(getattr(item, "ctr_current", None)) > 0
             or _numeric_payload_value(getattr(item, "orders_current", None)) > 0
             for item in items
@@ -6154,49 +6071,6 @@ def _persisted_stocks_warehouse_region_map(
                 continue
             mapping.setdefault(warehouse_name, region_name)
     return mapping
-
-
-def _stocks_vitrina_lookup(
-    payload: Any | None,
-    *,
-    warehouse_granularity_complete: bool,
-) -> dict[int, Any]:
-    lookup = _index_items_by_nm_id(payload)
-    if warehouse_granularity_complete:
-        return lookup
-    regional_fields = {
-        "stock_ru_central",
-        "stock_ru_northwest",
-        "stock_ru_volga",
-        "stock_ru_south_caucasus",
-        "stock_ru_ural",
-        "stock_ru_far_siberia",
-        "stock_ru_central_north",
-        "stock_ru_central_east",
-        "stock_ru_central_south",
-    }
-    safe_lookup: dict[int, Any] = {}
-    for nm_id, item in lookup.items():
-        if isinstance(item, Mapping):
-            row = dict(item)
-        elif hasattr(item, "__dict__"):
-            row = dict(vars(item))
-        else:
-            row = {
-                field_name: getattr(item, field_name, None)
-                for field_name in (
-                    "nm_id",
-                    "stock_total",
-                    "in_way_to_client",
-                    "in_way_from_client",
-                    "wb_contour_total",
-                    *sorted(regional_fields),
-                )
-            }
-        for field_name in regional_fields:
-            row[field_name] = None
-        safe_lookup[int(nm_id)] = row
-    return safe_lookup
 
 
 def _resolve_as_of_date(value: str | None, *, now: datetime | None = None) -> str:

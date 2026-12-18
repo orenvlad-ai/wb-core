@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window
 from apps.search_cluster_cleaner_separation_smoke import split, common_count, drain_audit
 from packages.application.search_cluster_cleaner_audit_transport import audit_status, deliver_audit
 from packages.application.search_cluster_cleaner_migration import rollback
@@ -48,6 +48,7 @@ class RollbackConcurrencyTests(unittest.TestCase):
         self.assertEqual(audit_status(f.store)["pending"], 0)
         self.assertEqual(common_count(f, "change_registry_facts"), 0)
         self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
+        return hold_fixture_rollback_window(f.store.registry.runtime_dir)
 
     def assert_busy_rollback(self, f):
         started = time.monotonic()
@@ -69,22 +70,66 @@ class RollbackConcurrencyTests(unittest.TestCase):
         self.assertEqual(common_count(f, "cleaner_audit_inbox"), 2)
         self.assertEqual(len(f.fake.writes), 1)
 
+    def test_full_pause_precedes_delivery_and_any_transfer_of_ownership(self):
+        from packages.application.search_cluster_cleaner_audit_transport import audit_delivery_lock
+        from packages.application.warehouse_functional_lock import (
+            warehouse_functional_job_lock, warehouse_functional_write_lock,
+        )
+        from packages.application.business_data_procedure_admission import LOCK_FILENAME
+        import fcntl
+
+        with fixture() as f:
+            split(f)
+            runtime = f.store.registry.runtime_dir
+            files = (f.guard.path, f.store.manifest_path, runtime / "cleaner_storage_transition.json")
+            saved = [path.read_bytes() for path in files]
+
+            def waiting(reason):
+                with self.assertRaises(CleanerError) as raised:
+                    rollback(f.store, f.guard, evidence="guarded rollback")
+                self.assertEqual(raised.exception.code, reason)
+                self.assertIsNone(raised.exception.transition_id)
+                self.assertFalse(raised.exception.external_hold)
+                self.assertEqual([path.read_bytes() for path in files], saved)
+
+            with audit_delivery_lock(f.store):
+                waiting("rollback_maintenance_wait")
+            hold_fixture_rollback_window(runtime)
+            for lock in (warehouse_functional_job_lock, warehouse_functional_write_lock):
+                with self.subTest(lock=lock.__name__), lock(runtime):
+                    waiting("rollback_warehouse_busy")
+            with (runtime / LOCK_FILENAME).open("rb") as active:
+                fcntl.flock(active, fcntl.LOCK_SH)
+                waiting("rollback_warehouse_busy")
+            self.assertEqual(rollback(f.store, f.guard, evidence="quiet held pause")["state"], "rollback")
+            self.assertEqual(f.fake.writes, [])
+
     def test_sql_budget_interrupt_preserves_pending_rollback_receipt(self):
         from packages.application import search_cluster_cleaner_audit_stage as stage
-        def interrupt(conn, **event):
-            conn.set_progress_handler(lambda: 1, 1)
-            conn.execute("SELECT 1")
+        from packages.application import search_cluster_cleaner_audit_transport as transport
 
         with fixture() as f:
             self.accepted_restored_receiver(f)
-            with patch.object(stage, "publish", interrupt), self.assertRaises(CleanerError) as waiting:
-                rollback(f.store, f.guard, evidence="interrupt receiver publication")
-            self.assertEqual(waiting.exception.code, "audit_backlog")
-            self.assertTrue(waiting.exception.transition_id)
-            self.assertTrue(waiting.exception.external_hold)
-            self.assertFalse(waiting.exception.owner_transferred)
-            self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
-            self.assert_recovered_rollback(f)
+            publish = stage.publish
+
+            def timed_publish(conn, **event):
+                f.clock.advance(sql_seconds)
+                return publish(conn, **event)
+
+            # Keep the real SQLite progress handler. The 250 ms transaction
+            # reserves 50 ms for commit or rollback.
+            with patch.object(transport, "time", f.clock), patch.object(stage, "publish", timed_publish):
+                sql_seconds = .201
+                with self.assertRaises(CleanerError) as waiting:
+                    rollback(f.store, f.guard, evidence="interrupt receiver publication")
+                self.assertEqual(waiting.exception.code, "audit_backlog")
+                self.assertEqual(waiting.exception.__cause__.__cause__.sqlite_errorcode, sqlite3.SQLITE_INTERRUPT)
+                self.assertTrue(waiting.exception.transition_id)
+                self.assertTrue(waiting.exception.external_hold)
+                self.assertFalse(waiting.exception.owner_transferred)
+                self.assertEqual(common_count(f, "cleaner_audit_inbox"), 0)
+                sql_seconds = .200
+                self.assert_recovered_rollback(f)
             self.assertEqual(json.loads(f.store.manifest_path.read_text())["transition_id"],
                              waiting.exception.transition_id)
 
@@ -152,9 +197,12 @@ with open(sys.argv[1], 'a+b') as lock:
 
     def test_completed_retry_does_not_touch_active_owner_or_delivery_lock(self):
         from packages.application.search_cluster_cleaner_audit_transport import audit_delivery_lock
+        from packages.application import business_data_maintenance_pause as pause
         with fixture() as f:
-            self.accepted_restored_receiver(f)
+            window = self.accepted_restored_receiver(f)
             self.assert_recovered_rollback(f)
+            with patch.object(pause, "_cron_entries", return_value=[]):
+                self.assertTrue(pause.resume(f.store.registry.runtime_dir, **window)["exact_prior_state_restored"])
             f.guard.activate(account=f.account, generation="g1", evidence="resume legacy")
             before = f.guard._load()
             self.assertFalse(before["hold"])

@@ -4867,6 +4867,13 @@ def _test_functional_economics_backfill(*, runtime: RegistryUploadDbBackedRuntim
         cutover_business_date="2026-07-18",
         operation_business_date="2026-07-21",
     )
+    original_rows = {row[1]: row for row in newly_closed_payload["sheets"][0]["rows"]}
+    repeated_rows = {row[1]: row for row in json.loads(
+        newly_closed_repeat["after_plan_json"])["sheets"][0]["rows"]}
+    for key in ("SKU:104|proxy_profit_3_rub", "SKU:104|proxy_margin_3_pct",
+                "TOTAL|total_proxy_profit_3_rub", "TOTAL|proxy_margin_3_pct_total"):
+        _assert(original_rows[key][2] not in ("", None) and repeated_rows.get(key) == original_rows[key],
+                f"closed historical Proxy 3 value must survive subsequent passes: {key}")
     _assert(
         newly_closed_repeat["changed_cells"] == 0
         and newly_closed_repeat["presentation_changes"] == 0
@@ -6045,6 +6052,16 @@ def _test_functional_economics_backfill(*, runtime: RegistryUploadDbBackedRuntim
         "penalties_adjustments_rate": "0",
         "other_expense_rate": "0",
     }
+    # The migrated runtime must never preview a private 10% rate and
+    # then silently publish a different profit with the shared 6% rate.
+    try:
+        parameters.preview_version(changed_payload)
+    except ValueError as exc:
+        _assert("Ставка изменилась" in str(exc), "stale rate rejected before publishing")
+    else:
+        raise AssertionError("V3 accepted a tax rate different from the shared calendar")
+    # Keep the original 40% expense total and the exact expected profit.
+    changed_payload.update(tax_rate="0.06", wb_agent_and_other_rate="0.34")
     preview = parameters.preview_version(changed_payload)
     saved = parameters.create_version(
         changed_payload,

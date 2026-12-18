@@ -259,54 +259,20 @@ def main() -> None:
             onec_check = onec_block.build_onec_stock_ff_check()
             if onec_check.status != "ready" or onec_check.positive_stock_sku_count != 1 or onec_check.zero_stock_sku_count != len(onec_active_nm_ids) - 1:
                 raise AssertionError(f"1C FF_STOCK check must treat zero qty as covered, got {onec_check}")
-            onec_result = onec_block.calculate(
-                {
-                    "prod_lead_time_days": 10,
-                    "lead_time_factory_to_ff_days": 5,
-                    "lead_time_ff_to_wb_days": 2,
-                    "safety_days_mp": 3,
-                    "safety_days_ff": 2,
-                    "cycle_order_days": 14,
-                    "order_batch_qty": 50,
-                    "report_date_override": "2026-04-18",
-                    "sales_avg_period_days": 3,
-                    "stock_ff_source": STOCK_FF_SOURCE_ONEC_FF_STOCK,
-                }
-            )
-            onec_rows = {item.nm_id: item for item in onec_result.rows}
-            if onec_result.stock_ff_source != STOCK_FF_SOURCE_ONEC_FF_STOCK:
-                raise AssertionError("1C stock_ff source must be persisted in calculation result")
-            if onec_rows[onec_active_nm_ids[0]].stock_ff != 17.0:
-                raise AssertionError("1C source must use onec_FF_STOCK_qty, not onec_total_qty")
-            if onec_rows[onec_active_nm_ids[1]].stock_ff != 0.0:
-                raise AssertionError("1C source must treat explicit zero FF_STOCK as valid stock_ff=0")
-            if onec_result.manual_stock_ff_dataset.status != "missing":
-                raise AssertionError("1C source must not require or write a manual stock_ff upload")
-            _seed_wb_supply_overlay_fixture(
-                onec_runtime,
-                active_nm_ids=onec_active_nm_ids,
-                supply_id="wb-overlay-onec",
-                supply_date="2026-04-20",
-                qty_by_nm={onec_active_nm_ids[0]: 12.0},
-            )
-            onec_overlay_result = onec_block.calculate(
-                {
-                    "prod_lead_time_days": 10,
-                    "lead_time_factory_to_ff_days": 5,
-                    "lead_time_ff_to_wb_days": 2,
-                    "safety_days_mp": 3,
-                    "safety_days_ff": 2,
-                    "cycle_order_days": 14,
-                    "order_batch_qty": 50,
-                    "report_date_override": "2026-04-18",
-                    "sales_avg_period_days": 3,
-                    "stock_ff_source": STOCK_FF_SOURCE_ONEC_FF_STOCK,
-                    "selected_wb_supply_ids": ["wb-overlay-onec"],
-                }
-            )
-            onec_overlay_row = {item.nm_id: item for item in onec_overlay_result.rows}[onec_active_nm_ids[0]]
-            if onec_overlay_row.stock_ff != 5.0 or onec_overlay_row.inbound_ff_to_wb != 12.0:
-                raise AssertionError("selected WB supply overlay must apply to 1C stock_ff source")
+            from packages.application.wb_regional_supply import WbRegionalSupplyBlock
+            for service in (onec_block, WbRegionalSupplyBlock(runtime=onec_runtime)):
+                for overlay in ([], ["wb-overlay-onec"]):
+                    try:
+                        service.calculate(dict(prod_lead_time_days=10, lead_time_factory_to_ff_days=5,
+                            lead_time_ff_to_wb_days=2, safety_days_mp=3, safety_days_ff=2, cycle_order_days=14,
+                            safety_days=2, order_batch_qty=50, report_date_override="2026-04-18",
+                            sales_avg_period_days=3, stock_ff_source=STOCK_FF_SOURCE_ONEC_FF_STOCK,
+                            selected_wb_supply_ids=overlay))
+                    except ValueError as exc:
+                        if "архив" not in str(exc):
+                            raise
+                    else:
+                        raise AssertionError("retired stock source must not start a calculation")
 
             partial_runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(onec_tmp) / "partial-runtime")
             partial_runtime.ingest_bundle(bundle, activated_at=ACTIVATED_AT)
@@ -340,7 +306,7 @@ def main() -> None:
                     }
                 )
             except ValueError as exc:
-                if "1С / Фулфилмент" not in str(exc) or "does not cover active SKU" not in str(exc):
+                if "архив" not in str(exc) or partial_block.build_onec_stock_ff_check().status != "partial":
                     raise
             else:
                 raise AssertionError("partial 1C FF_STOCK active SKU coverage must block calculation")
@@ -1119,7 +1085,7 @@ def main() -> None:
             raise AssertionError("status must persist row-level demand diagnostics")
 
         print(f"scenario_without_inbound: ok -> total_qty={result_without_inbound.summary.total_qty}")
-        print("scenario_onec_stock_ff_source: ok -> calc without manual stock_ff upload, zero qty covered, partial coverage blocked")
+        print("scenario_onec_stock_ff_source: ok -> archive readable, new calculations refused")
         print("scenario_zero_only_inbound: ok -> accepted_row_count=0, coverage=0")
         print(f"scenario_multi_inbound: ok -> sku_one_inbound_factory={sku_one.inbound_factory_to_ff}")
         print(f"scenario_delete_then_zero: ok -> sku_one_coverage={sku_one_after_delete.coverage_qty}")

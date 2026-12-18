@@ -52,3 +52,10 @@ class PricesSnapshotEnvelope:
     """Общий результат блока поверх success/empty."""
 
     result: PricesSnapshotResult
+
+
+@dataclass(frozen=True)
+class ObservedPricesSnapshotSuccess(PricesSnapshotSuccess):
+    """Transport evidence travels with the accepted snapshot, including rollover."""
+
+    diagnostics: dict

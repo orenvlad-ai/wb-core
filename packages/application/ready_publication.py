@@ -85,6 +85,10 @@ def replace_ready(conn, *, expected: ExpectedReady, plan_json: str,
     if not conn.in_transaction:
         raise ValueError("ready_publication_requires_owner_transaction")
     check_expected(conn, expected)
+    from packages.application.day_publication_protection import check_ready
+    check_ready(conn, expected.as_of_date, plan_json, expected.plan_json)
+    from packages.application.onec_archive import protect_first_write
+    protect_first_write(conn)
     values = {"plan_json": plan_json, "activated_at": activated_at, "snapshot_id": snapshot_id,
               "plan_version": plan_version, "refreshed_at": refreshed_at}
     if expected.exists:
@@ -110,6 +114,10 @@ def delete_ready(conn, *, expected: ExpectedReady):
     if not conn.in_transaction or not expected.exists:
         raise ValueError("ready_delete_requires_owner_transaction_and_after_image")
     check_expected(conn, expected)
+    from packages.application.day_publication_protection import check_ready
+    check_ready(conn, expected.as_of_date, None, expected.plan_json)
+    from packages.application.onec_archive import protect_first_write
+    protect_first_write(conn)
     result = conn.execute(f"DELETE FROM {TABLE} WHERE bundle_version=? AND as_of_date=? AND plan_json=?",
                          (expected.bundle_version, expected.as_of_date, expected.plan_json))
     if result.rowcount != 1:
@@ -134,7 +142,7 @@ MATERIAL_TABLES = (
         "fbo_forward_cost_effects", "fbo_forward_cost_config",
         "warehouse_archival_estimate_versions", "warehouse_archival_estimate_rows", "warehouse_archival_estimate_active",
         "warehouse_functional_read_models", "warehouse_wb_snapshots", "warehouse_business_projection_current_rows",
-        "calculation_parameter_versions", "proxy_v4_parameter_versions",
+        "calculation_parameter_versions", "proxy_v4_parameter_versions", "management_tax_parameter_versions",
         "sku_action_events",
         "inventory_history_captures", "inventory_history_components", "inventory_history_finalizations",
     )],
@@ -456,6 +464,7 @@ def pin_proxy_repair_sources(conn):
     """Exact compact source boundary before the existing bounded V4 rebuild."""
     tables = ("registry_upload_current_state", "registry_upload_config_v2",
         "sheet_vitrina_v1_calculation_parameter_versions", "sheet_vitrina_v1_proxy_v4_parameter_versions",
+        "sheet_vitrina_v1_management_tax_parameter_versions",
         "wb_finance_weekly_aggregates", "wb_finance_weekly_sync")
     placeholders = ",".join("?" for _ in tables)
     queries = [(f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders}) ORDER BY name", tables),

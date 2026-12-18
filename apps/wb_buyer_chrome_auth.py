@@ -1,7 +1,7 @@
 """Owner-scoped manual WB Buyer login in ordinary sandboxed Chrome on the VPS.
 
-The manual window has no DevTools connection. A private pipe is used only
-after the operator finishes, to verify the saved profile after a restart.
+A private pipe classifies the visible page and verifies a cold restart.
+No network capture, automatic input or submission in the manual window.
 """
 
 from __future__ import annotations
@@ -642,10 +642,10 @@ def _report_failure(stage: str, error: Exception) -> None:
     )
 
 
-def _launch_manual_chrome(chrome_path: Path, env: Mapping[str, str]) -> subprocess.Popen[Any]:
-    # Exactly the browser used in the successful fresh-login pilot: no CDP,
-    # Playwright flags, profile export, automatic clicks, or surface polling.
-    return _spawn([str(chrome_path), f"--user-data-dir={runtime.PROFILE}", LOGIN_URL], "chrome.log", env=env, capture=False)
+def _launch_manual_chrome(chrome_path: Path, env: Mapping[str, str], run_id: str):
+    # Observe only the existing surface classifier over private descriptors.
+    # No Network domain, credential extraction, key events or automatic submit.
+    return _launch_chrome(chrome_path, env, run_id=run_id, generation=0, diagnostic=False)
 
 
 def _start_viewer(env: Mapping[str, str], xauth: Path) -> tuple[subprocess.Popen[Any], subprocess.Popen[Any]]:
@@ -691,9 +691,12 @@ def supervise(run_id: str, chrome_path: Path) -> int:
         xvfb = _spawn(["Xvfb", DISPLAY, "-screen", "0", "1600x900x24", "-nolisten", "tcp", "-auth", str(xauth)], "xvfb.log", env=env)
         _wait_display(xvfb)
         openbox = _spawn(["openbox", "--sm-disable"], "openbox.log", env=env)
-        chrome = _launch_manual_chrome(chrome_path, env)
+        from apps.wb_buyer_chrome_price import HOSTED_RUNTIME, _generation_without_probe
+        initial_refs = _generation_without_probe()
+        chrome, pipe = _launch_manual_chrome(chrome_path, env, run_id)
         vnc, web = _start_viewer(env, xauth)
         _safe_status_update(run_id, status="awaiting_human", reason="buyer_chrome_manual_login_ready")
+        restarts = 0
         while not stop_event.wait(1):
             if _now() >= deadline:
                 final_status, final_reason = "timeout", "buyer_login_timeout"
@@ -707,15 +710,24 @@ def supervise(run_id: str, chrome_path: Path) -> int:
             if stop_event.is_set() or current.get("status") == "stopping":
                 final_status, final_reason = "stopped", "buyer_recovery_stopped"
                 break
-            if current.get("status") != "validating_session" or current.get("reason") != "buyer_chrome_manual_finish_requested":
+            if current.get("run_id") != run_id:
+                break
+            try:
+                surface = pipe.visible_surface()
+            except (OSError, TimeoutError, RuntimeError, ValueError):
                 continue
-            # The operator declared completion. Revoke the viewer immediately,
-            # flush the manual Chrome profile, then verify one cold restart.
+            if surface != "account":
+                continue
+            _safe_status_update(run_id, status="validating_session", reason="buyer_chrome_auto_verify")
+            restarts += 1
+            # Revoke the viewer, flush the profile, then verify a cold restart.
             _stop_process(web)
             _stop_process(vnc)
             web = vnc = None
             _stop_chrome(chrome)
             chrome = None
+            pipe.close()
+            pipe = None
             if stop_event.is_set() or _read().get("status") == "stopping":
                 final_status, final_reason = "stopped", "buyer_recovery_stopped"
                 break
@@ -728,6 +740,7 @@ def supervise(run_id: str, chrome_path: Path) -> int:
                 try:
                     if pipe.visible_surface() == "account":
                         confirmed = True
+                        checked_at = _now().isoformat()
                         break
                 except (OSError, TimeoutError, RuntimeError, ValueError):
                     pass
@@ -739,13 +752,16 @@ def supervise(run_id: str, chrome_path: Path) -> int:
             if stop_event.is_set() or _read().get("status") == "stopping":
                 final_status, final_reason = "stopped", "buyer_recovery_stopped"
                 break
-            if confirmed:
+            if confirmed and _now() < deadline:
                 final_status, final_reason = "completed", "buyer_chrome_login_confirmed"
                 break
             if _now() >= deadline:
                 final_status, final_reason = "timeout", "buyer_login_timeout"
                 break
-            chrome = _launch_manual_chrome(chrome_path, env)
+            if restarts >= 2:
+                final_status, final_reason = "error", "buyer_chrome_verification_unavailable"
+                break
+            chrome, pipe = _launch_manual_chrome(chrome_path, env, run_id)
             vnc, web = _start_viewer(env, xauth)
             _safe_status_update(run_id, status="awaiting_human", reason="buyer_chrome_verification_unavailable")
         else:
@@ -777,19 +793,30 @@ def supervise(run_id: str, chrome_path: Path) -> int:
             except Exception as error:
                 _report_failure(stage, error)
                 cleanup_ok = False
-        profile_guard.__exit__(None, None, None)
         if not cleanup_ok:
             final_status, final_reason = "error", "buyer_chrome_cleanup_failed"
-        if final_status == "completed":
-            # Account page evidence survived a full Chrome restart, but no
-            # expected-account fingerprint has been compared here.
-            _safe_status_update(
-                run_id, status="completed", reason=final_reason, finished_at=_now().isoformat(), login_confirmed=True,
-                session={"status": "authenticated_surface", "valid": False, "login_confirmed": True, "account_confirmed": False, "checked_at": _now().isoformat()},
-                price={"status": "not_checked"},
-            )
-        else:
-            _safe_status_update(run_id, status=final_status, reason=final_reason, finished_at=_now().isoformat())
+        try:
+            if final_status == "completed" and not stop_event.is_set():
+                # Account-page evidence survived a restart. It proves neither
+                # a particular account fingerprint nor availability of prices.
+                from packages.application.wb_login import chrome_observation, chrome_scope
+                with _status_lock(), chrome_scope(HOSTED_RUNTIME, initial_refs):
+                    current = _read()
+                    if current.get("run_id") == run_id and current.get("status") == "validating_session":
+                        if initial_refs != _generation_without_probe():
+                            _write_unlocked(dict(current, status="error", reason="buyer_profile_generation_changed",
+                                                 finished_at=_now().isoformat()))
+                            return 1
+                        _write_unlocked(dict(current, status="completed", reason=final_reason,
+                            finished_at=_now().isoformat(), login_confirmed=True,
+                            session={"status": "authenticated_surface", "valid": False, "login_confirmed": True,
+                                     "account_confirmed": False, "checked_at": checked_at},
+                            price={"status": "not_checked"}))
+                        chrome_observation("valid", checked_at, "recovery")
+            else:
+                _safe_status_update(run_id, status=final_status, reason=final_reason, finished_at=_now().isoformat())
+        finally:
+            profile_guard.__exit__(None, None, None)
     return 0 if final_status in {"completed", "stopped"} else 1
 
 

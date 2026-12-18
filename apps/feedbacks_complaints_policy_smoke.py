@@ -297,6 +297,90 @@ class Complaints(TestCase):
                         dict(method="GET"), dict(error=True), dict(error=None), dict(status=400)):
             self.assertEqual(proof(**changes), "")
 
+    def test_exact_identity_before_opening_a_menu(self):
+        from apps.seller_portal_feedbacks_complaint_dry_run_plan import find_visible_actionable_row
+        api = feedback("target-A", nm_id=12345678)
+        fields = {"review_datetime": "08.05.2026 в 10:00", "rating": 1, "nm_id": "12345678"}
+        expected = dict(fields, feedback_id=api["feedback_id"])
+        foreign = dict(fields, hidden_feedback_id="foreign-B", text_snippet="Чужой текст")
+        right = dict(fields, hidden_feedback_id="target-A", text_snippet=api["text"])
+        no_id = dict(fields, text_snippet=api["text"])
+        conflict = dict(right, identity_cells=[{"data-review-id": "foreign-B"}])
+        def resolve(rows, cursor=expected):
+            return find_visible_actionable_row(api, rows, expected_ui=cursor)["row"]
+        self.assertIs(resolve([foreign, right]), right)
+        self.assertIs(resolve([no_id]), no_id)
+        for rows in ([foreign], [dict(fields, text_snippet="Чужой текст")], [conflict], [right, conflict],
+                     [right, right.copy()], [no_id, no_id.copy()], [dict(right, identity_incomplete=True)]):
+            self.assertFalse(resolve(rows), rows)
+        self.assertFalse(resolve([right], foreign))
+
+    def test_resolver_never_opens_a_collected_row(self):
+        from contextlib import ExitStack
+        from apps import seller_portal_feedbacks_actionable_resolver as resolver
+        from apps.seller_portal_feedbacks_matching_replay import match_one_api_row
+        api = feedback("target-A")
+        stale = {"hidden_feedback_id": "target-A", "dom_scout_id": "stale"}
+        fresh = dict(stale, dom_scout_id="current")
+        wrong = dict(stale, hidden_feedback_id="foreign", text_snippet=api["text"])
+        self.assertNotEqual(match_one_api_row(api, [wrong])["match_status"], "exact")
+        for search in (True, False):
+            for unique in (True, False):
+                rows = [fresh] if unique else [fresh, dict(fresh, dom_scout_id="duplicate")]
+                scans = ([[], []] if search else []) + [[], rows]
+                with ExitStack() as ctx:
+                    for name in ("_wait_settle", "_wait_for_feedback_rows", "open_seller_portal_feedback_status_tab",
+                                 "apply_target_filters", "apply_article_search_for_candidate"):
+                        ctx.enter_context(patch.object(resolver, name, return_value={"ok": search if name.startswith("apply_article") else True}))
+                    ctx.enter_context(patch.object(resolver, "extract_visible_feedback_rows", side_effect=scans))
+                    ctx.enter_context(patch.object(resolver, "collect_filtered_dom_rows", return_value=([stale], {})))
+                    menu = ctx.enter_context(patch.object(resolver, "confirm_and_maybe_draft", return_value={}))
+                    resolver.resolve_in_tab(None, None, api, expected_ui={}, tab_label="Есть ответ",
+                                            preferred_category="", description_text="")
+                    if unique:
+                        self.assertEqual(menu.call_args.args[2]["row"]["dom_scout_id"], "current")
+                    else:
+                        menu.assert_not_called()
+
+    def test_recycled_row_and_direct_tab_redirects(self):
+        from apps import seller_portal_feedbacks_complaint_dry_run_plan as plan
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8",
+                body="<h1>Отзывы</h1>Ждут ответа · Есть ответ"))
+            with patch.object(plan, "_wait_settle"), patch.object(plan, "_wait_for_feedback_rows"):
+                page.goto("https://seller.wildberries.ru/feedbacks/answered")
+                with patch.object(page, "goto"):
+                    def opened():
+                        return plan.open_seller_portal_feedback_status_tab(page, plan.FEEDBACKS_ANSWERED_TAB_LABEL)["ok"]
+                    self.assertTrue(opened())
+                    page.set_content("Войти по номеру телефона")
+                    self.assertFalse(opened())
+                page.goto("https://example.invalid/feedbacks/feedbacks-tab/answered")
+                with patch.object(page, "goto"):
+                    self.assertFalse(opened())
+            page.set_content("""<table><tr data-testid="Base-table-row" role="button">
+              <td data-feedback-id="target-A">Комментарий покупателя о защитном стекле</td>
+              <td><button onclick="window.count++">Меню</button></td></tr></table>
+              <style>td{height:40px;min-width:180px}</style><script>window.count=0</script>""")
+            def read():
+                rows = scout.extract_visible_feedback_rows(page, max_rows=20)
+                self.assertEqual(len(rows), 1)
+                return rows[0]
+            first = read()
+            self.assertEqual(first["identity_cells"], [{"data-feedback-id": "target-A"}])
+            page.locator("td").first.evaluate("el => el.dataset.feedbackId='other-B'")
+            self.assertFalse(scout._click_safe_row_menu(page, first["dom_scout_id"])["ok"])
+            second = read()
+            page.locator("td").first.evaluate("el => el.textContent='Комментарий заменён во время работы с отзывами'")
+            self.assertFalse(scout._click_safe_row_menu(page, second["dom_scout_id"])["ok"])
+            current = read()
+            self.assertFalse(scout._click_safe_row_menu(page, first["dom_scout_id"])["ok"])
+            self.assertTrue(scout._click_safe_row_menu(page, current["dom_scout_id"])["ok"])
+            self.assertEqual(page.evaluate("window.count"), 1)
+            browser.close()
+
     def test_direct_navigation_and_strict_receipts(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
@@ -318,7 +402,7 @@ class Complaints(TestCase):
         self.assertEqual(row["decision_label"], "rejected")
         spoof = scout.parse_complaint_candidate({"text": "Отзыв\nОдобрена\nРешение\nЗапрошены сведения"})
         self.assertEqual(spoof["decision_label"], "")
-        self.assertEqual(scout._guess_decision("Не одобрена"), "rejected")
+        self.assertEqual(scout._guess_decision("Не одобрена"), "")
         self.assertEqual(scout._guess_decision("Отказ от заказа"), "")
         self.assertEqual(scout._extract_feedback_id({}, [], "feedbackId=wb_abc-deF12"), "")
         journal = self.complaints.journal
@@ -336,7 +420,7 @@ class Complaints(TestCase):
                               "pending":{"rows":[row]}}, run_id="duplicate", strict_identity=True)
         self.assertEqual(report["aggregate"]["statuses_updated"], 0)
         self.assertEqual(report["aggregate"]["ambiguous_targets"], 1)
-        for observed in ([unknown], [dict(row, hidden_ids={})], [row, dict(row, decision_label="approved")], [row]):
+        for observed in ([unknown], [dict(row, hidden_ids={}, identity_cells=[], data_attributes={})], [row, dict(row, decision_label="approved")], [row]):
             report = {"session":{"live_supplier_context":{"supplier_id":"seller"}}}
             _apply_status_updates(report, journal, journal.list_records(), {"answered":{"rows":observed}},
                                   run_id="check", strict_identity=True)

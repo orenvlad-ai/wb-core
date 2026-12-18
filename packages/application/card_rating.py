@@ -136,6 +136,7 @@ class CardRatingBlock:
         report_end = payload.get("rating_report_end")
         expected_end = (date.fromisoformat(request.snapshot_date) - timedelta(days=1)).isoformat()
         star_groups = _collect_star_groups(payload, request) if report_end == expected_end and period and period["end"] == report_end else {}
+        seller, reason = (seller_rating(payload["seller_ratings"]) if "seller_ratings" in payload else (None, "legacy"))
         return CardRatingEnvelope(CardRatingSnapshot(
             kind="success", snapshot_date=payload["snapshot_date"], items=items,
             requested_count=len(requested), covered_count=len(available),
@@ -143,8 +144,19 @@ class CardRatingBlock:
             request_period=period,
             request_period_policy=payload.get("request_period_policy"),
             source_endpoint=payload.get("source_endpoint"), source_field=payload.get("source_field"),
+            seller_rating=seller,
+            seller_rating_reason=reason,
             rating_star_groups=star_groups,
             rating_report_end=report_end if report_end == expected_end and period and period["end"] == report_end else None,
             rating_requested_groups={group: sorted(ids) for group, ids in
                                      (request.nm_ids_by_group or {"__requested__": sorted(requested)}).items()},
         ))
+
+
+def seller_rating(observations):
+    """Seller rating is repeated per page, never a mean over groups."""
+    if not observations or any(type(x) not in (int, float, Decimal) or not math.isfinite(x) or not 0 < x <= 5 for x in observations):
+        return None, "seller_rating_missing"
+    if len(set(observations)) != 1:
+        return None, "seller_rating_conflict"
+    return float(observations[0]), ""

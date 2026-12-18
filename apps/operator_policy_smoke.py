@@ -40,7 +40,20 @@ class Tests(unittest.TestCase):
     def read(self,identity):return op.read(self.runtime.db_path,identity,actor='operator')
     def count(self,kind):
         with sqlite3.connect(self.runtime.db_path) as conn:return conn.execute('SELECT COUNT(*) FROM '+op.NATIVE[kind]).fetchone()[0]
-    def test_catalog_ready_consumes_both_bound_rates_once_for_todays_column(self):
+    def test_retirement_cannot_partially_acknowledge_a_mixed_range(self):
+        from datetime import date, timedelta
+        from packages.application import operator_policy_history as history
+        from packages.application.vitrina_economics import EFFECTIVE_DATE
+        prior = (date.fromisoformat(EFFECTIVE_DATE) - timedelta(days=1)).isoformat()
+        legacy = SimpleNamespace(kind='legacy_proxy')
+        history._require_calculated_version(legacy, [prior])
+        for dates in ([EFFECTIVE_DATE], [prior, EFFECTIVE_DATE]):
+            with self.assertRaisesRegex(ValueError, "^policy_history_proxy3_retired$"):
+                history._require_calculated_version(legacy, dates)
+            for kind in ('proxy_v4_tax', 'wb_incident_policy'):
+                history._require_calculated_version(SimpleNamespace(kind=kind), dates)
+
+    def test_catalog_ready_consumes_only_bound_v4_once_for_todays_column(self):
         from packages.application import operator_policy_current_proxy as current, ready_publication as ready
         from packages.application import vitrina_economics as catalog
         from packages.application.web_vitrina_management_history import dated_parameters
@@ -60,6 +73,9 @@ class Tests(unittest.TestCase):
             self.assertEqual((queued['status'], queued['deferred_request_count']), ('deferred', 1))
             backfill.assert_not_called()
         self.assertEqual([self.read(i)['state'] for i in (v3, v4)], ['processing', 'processing'])
+        legacy = self.read(v3)['processing_receipt']['native']
+        legacy_keys = ('SKU:101|proxy_profit_3_rub', 'SKU:101|proxy_margin_3_pct',
+                       'TOTAL|total_proxy_profit_3_rub', 'TOTAL|proxy_margin_3_pct_total')
 
         bundle = 'catalog-visible'
         plan = {'date_columns': [previous, day], 'metadata': {}, 'sheets': [{
@@ -73,16 +89,26 @@ class Tests(unittest.TestCase):
                        (bundle, stamp))
             ready.ensure_publication_schema(db)
             prior = catalog.project_catalog_economics(plan, day=previous, parameters=dated_parameters(db, previous))
+            self.assertFalse(any(row[1] in legacy_keys for row in prior['sheets'][0]['rows']))
+            # A retained V3 column can carry the exact version. Its copied values
+            # are not an independent recalculation of today's command.
+            for key in legacy_keys:
+                prior['sheets'][0]['rows'].append(['Архив', key, 123, -999])
+                prior['metadata']['server_cell_presentation'][key] = {day: {
+                    'calculation_contract': 'catalog_economics_v1', 'source_as_of_date': day,
+                    'evidence': {'parameter_version': legacy['identity']}}}
             saved = catalog.project_catalog_economics(prior, day=day, parameters=dated_parameters(db, day))
             db.commit()
         encoded = op.canonical(saved)
         candidates = current.prepare(self.runtime.db_path, encoded, day=day, date_columns=saved['date_columns'])
-        self.assertEqual({c.operation_id for c, _, _ in candidates}, {v3, v4})
+        self.assertEqual([c.operation_id for c, _, _ in candidates], [v4])
+        self.assertEqual([r for r in saved['sheets'][0]['rows'] if r[1] in legacy_keys],
+                         [r for r in prior['sheets'][0]['rows'] if r[1] in legacy_keys])
         self.assertEqual([row[2] for row in saved['sheets'][0]['rows']], [row[2] for row in prior['sheets'][0]['rows']])
         corrupted = json.loads(encoded)
         next(r for r in corrupted['sheets'][0]['rows'] if r[1] == 'SKU:101|proxy_profit_4_rub')[3] = -999
-        self.assertEqual([c.operation_id for c, _, _ in current.prepare(self.runtime.db_path, op.canonical(corrupted),
-                                                                        day=day, date_columns=plan['date_columns'])], [v3])
+        self.assertEqual(current.prepare(self.runtime.db_path, op.canonical(corrupted),
+                                         day=day, date_columns=plan['date_columns']), [])
         expected = ready.ExpectedReady(bundle, previous, None)
         with closing(sqlite3.connect(self.runtime.db_path)) as db:
             db.row_factory = sqlite3.Row
@@ -110,12 +136,40 @@ class Tests(unittest.TestCase):
                 else:
                     db.rollback()
                     self.assertEqual([self.read(i)['state'] for i in (v3, v4)], ['processing', 'processing'])
-            self.assertEqual(db.execute("SELECT count(*) FROM sheet_vitrina_v1_proxy_targeted_recalc_queue WHERE status='complete'").fetchone()[0], 1)
-        for identity, cells in ((v3, 4), (v4, 6)):
-            result = self.read(identity)
-            self.assertEqual(result['state'], 'completed')
-            self.assertEqual(result['processing_receipt']['publication']['cell_count'], cells)
+            self.assertEqual([tuple(r) for r in db.execute(
+                'SELECT request_id,settings_version_id,status FROM sheet_vitrina_v1_proxy_targeted_recalc_queue')],
+                [(legacy['queue_id'], legacy['identity'], 'pending')])
+        archived = self.read(v3)
+        self.assertEqual(archived['state'], 'processing')
+        self.assertIsNone(archived['processing_receipt']['publication'])
+        result = self.read(v4)
+        self.assertEqual(result['state'], 'completed')
+        proof = result['processing_receipt']['publication']
+        self.assertEqual(proof['cell_count'], 6)
+        self.assertEqual(proof['exact_version'], result['source_ref']['native_identity'])
         self.assertEqual(current.prepare(self.runtime.db_path, encoded, day=day, date_columns=plan['date_columns']), [])
+
+        # On the next date, the history owner must not turn the same copied
+        # cells into a successful publication or replace the retained snapshot.
+        from packages.application import operator_policy_history as history
+        with closing(op.readonly(self.runtime.db_path)) as db:
+            row = db.execute(f"SELECT * FROM {op.TABLE} WHERE operation_id=?", (v3,)).fetchone()
+            command = op.command_from_row(row, 1)
+            with self.assertRaisesRegex(ValueError, "^policy_history_proxy3_retired$"):
+                history.transform(db, command, encoded, [day])
+        tomorrow = datetime(2026, 12, 2, 10, tzinfo=timezone.utc)
+        with heavy_admitted(self.runtime.runtime_dir, operation="cycle"):
+            self.assertIsNone(history.pending(self.runtime, now=tomorrow))
+        unresolved = self.read(v3)
+        self.assertEqual((unresolved['state'], unresolved['reason_code']),
+                         ('needs_attention', 'policy_history_proxy3_retired'))
+        self.assertIsNone(unresolved['processing_receipt']['publication'])
+        self.assertEqual(self.read(v4)['state'], 'completed')
+        with closing(op.readonly(self.runtime.db_path)) as db:
+            self.assertEqual(db.execute("SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots WHERE "
+                                        "bundle_version=? AND as_of_date=?", (bundle, previous)).fetchone()[0], encoded)
+            self.assertIsNone(db.execute("SELECT 1 FROM sheet_vitrina_v1_ready_publications WHERE operation_id=?",
+                                         ("policy-history:" + v3,)).fetchone())
 
     def test_busy_final_acceptance_has_no_native_or_heavy_effect_then_real_proof(self):
         before=self.count('legacy_proxy')

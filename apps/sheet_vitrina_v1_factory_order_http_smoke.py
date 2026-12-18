@@ -201,9 +201,8 @@ def main() -> None:
                 "Общее количество товаров",
                 "Источник «Товары в пути от фабрики»",
                 "Источник «Остатки ФФ»",
-                "1С / Фулфилмент",
-                "Проверить данные 1С",
-                "Скачать Excel для проверки",
+                'name="stockFfSource" value="ff_stock_ledger"',
+                'id="stockFfSelectionRequired"',
                 "Товары в пути из реестра поставщика",
                 "refreshSupplierRegistryInboundButton",
                 "Обновить",
@@ -211,6 +210,8 @@ def main() -> None:
             ):
                 if expected not in operator_html:
                     raise AssertionError(f"operator page must expose {expected!r}")
+            if 'value="onec_ff_stock"' in operator_html or 'checkStockFfOnecButton' in operator_html:
+                raise AssertionError("1C controls remain available")
             if "window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30000)" not in operator_html:
                 raise AssertionError("operator XLSX downloads must keep blob URLs alive long enough for browser save")
             if "https://docs.google.com/spreadsheets/d/" in operator_html:
@@ -288,13 +289,10 @@ def main() -> None:
                     "stock_ff_source": "onec_ff_stock",
                 },
             )
-            if onec_calc_status != 200:
-                raise AssertionError(f"1C FF_STOCK calc must not require manual stock_ff upload, got {onec_calc_status} {onec_calc_payload}")
-            onec_calc_sku = next(item for item in onec_calc_payload.get("rows", []) if item.get("nm_id") == active_nm_ids[0])
-            if onec_calc_payload.get("stock_ff_source") != "onec_ff_stock" or onec_calc_sku.get("stock_ff") != 17.0:
-                raise AssertionError(f"1C FF_STOCK calc must use selected source and FF_STOCK qty, got {onec_calc_payload}")
-            if onec_calc_payload.get("manual_stock_ff_dataset", {}).get("status") != "missing":
-                raise AssertionError("1C FF_STOCK calc must not write or require manual stock_ff upload")
+            if onec_calc_status != 422 or "архив" not in onec_calc_payload.get("error", ""):
+                raise AssertionError((onec_calc_status, onec_calc_payload))
+            if runtime.load_factory_order_result_state() is not None:
+                raise AssertionError("a rejected source must not create a calculation")
 
             stock_upload_rows = [list(row) for row in stock_rows]
             for row in stock_upload_rows[1:]:
@@ -527,8 +525,8 @@ def main() -> None:
                 raise AssertionError("status must expose the 1C FF_STOCK check route")
             if status_payload.get("stock_ff_onec_xlsx_path") != DEFAULT_FACTORY_ORDER_STOCK_FF_ONEC_XLSX_PATH:
                 raise AssertionError("status must expose the 1C FF_STOCK XLSX route")
-            if status_payload.get("onec_stock_ff_summary", {}).get("status") != "ready":
-                raise AssertionError("status must expose current 1C FF_STOCK summary")
+            if status_payload.get("onec_stock_ff_summary") is not None:
+                raise AssertionError("status must not check 1C automatically")
 
             current_inbound_status, _, current_inbound_headers = _get_bytes(
                 f"{base_url}{DEFAULT_FACTORY_ORDER_UPLOADED_INBOUND_FACTORY_PATH}"
@@ -958,7 +956,7 @@ def main() -> None:
                 raise AssertionError("HTTP calc must expose insufficient-history demand warning")
 
             print(f"scenario_without_inbound_http: ok -> total_qty={calc_without_inbound_payload['summary']['total_qty']}")
-            print("scenario_onec_stock_ff_http: ok -> check route, XLSX route and calc without manual stock_ff upload")
+            print("scenario_onec_stock_ff_http: ok -> archived check, XLSX and rejected calculation")
             print("scenario_zero_only_inbound_http: ok -> accepted_row_count=0, coverage=0")
             print(f"scenario_current_file_lifecycle_http: ok -> {inbound_factory_state['uploaded_filename']}")
             print(

@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Iterable, Mapping
 
-from packages.adapters.onec_stocks_block import ONEC_STOCKS_SMOKE_ACCOUNT_ID_ENV
 from packages.contracts.registry_upload_bundle_v1 import MetricV2Item
 
 ONEC_STOCKS_SOURCE_KEY = "onec_stocks"
 ONEC_STOCKS_SOURCE_GROUP_ID = "onec_product_capital"
 ONEC_STOCKS_SOURCE_GROUP_LABEL_RU = "1С"
-ONEC_STOCKS_ACCOUNT_ID_ENV = "ONEC_STOCKS_ACCOUNT_ID"
-DEFAULT_ONEC_STOCKS_ACCOUNT_ID = "000000001"
 
 ONEC_STOCKS_SECTION_RU = "1С"
 ONEC_STOCKS_STAGE_KEYS: tuple[str, ...] = (
@@ -113,14 +109,6 @@ DEFAULT_ONEC_STAGE_MAPPING: Mapping[str, str] = {
     "WB": "WB_STOCK",
 }
 _ONEC_ALLOWED_STAGE_SET = set(ONEC_STOCKS_STAGE_KEYS)
-
-
-def resolve_onec_stocks_account_id() -> str:
-    return (
-        os.environ.get(ONEC_STOCKS_ACCOUNT_ID_ENV, "").strip()
-        or os.environ.get(ONEC_STOCKS_SMOKE_ACCOUNT_ID_ENV, "").strip()
-        or DEFAULT_ONEC_STOCKS_ACCOUNT_ID
-    )
 
 
 def extend_metrics_with_onec_stock_metrics(metrics: Iterable[MetricV2Item]) -> list[MetricV2Item]:

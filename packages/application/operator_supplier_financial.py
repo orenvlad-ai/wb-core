@@ -97,6 +97,19 @@ def account_guard(conn):
             'dependencies':cny._dependencies(conn,owners)}
 
 
+_IMPORT_CHECK = ContextVar('supplier_statement_precondition', default=None)
+
+
+@contextmanager
+def statement_precondition(check):
+    """Bind an internal preview to the native statement transaction, never to HTTP payload fields."""
+    token = _IMPORT_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _IMPORT_CHECK.reset(token)
+
+
 def before_write(conn, *, kind, subject_id, owners):
     context = active()
     if context is None or context.get('saved') or context['kind'] != kind:
@@ -109,6 +122,9 @@ def before_write(conn, *, kind, subject_id, owners):
     prior = conn.execute(f'SELECT operation_id FROM {CHILDREN} WHERE request_scope=? AND request_id=? AND child_key=?', (context['request_scope'], context['request_id'], context['child_key'])).fetchone()
     if prior:
         raise source.AlreadySaved()
+    condition = _IMPORT_CHECK.get()
+    if condition is not None and context['action'] == 'confirm_import' and kind == 'financial':
+        condition(conn, context, subject_id)
     guarded = capture_owners(conn, context['expected_owners'])
     if source.digest(guarded) != source.digest(context['expected_owners']):
         raise ValueError('financial source changed before native save; request new previews')

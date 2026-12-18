@@ -69,10 +69,20 @@ def parameters_for_date(conn,day):
     result=[]
     for table,block,parse in ((op.NATIVE['legacy_proxy'],PROXY_BLOCK_KEY,parse3),(op.NATIVE['proxy_v4_tax'],PROXY_V4_BLOCK_KEY,parse4)):
         row=conn.execute('SELECT * FROM '+table+' WHERE block_key=? AND effective_date<=? ORDER BY effective_date DESC,revision DESC,created_at DESC LIMIT 1',(block,day)).fetchone()
-        result.append(parse(row) if row else None)
+        from packages.application.management_tax import for_proxy
+        result.append(for_proxy(conn, day, parse(row) if row else None))
     return tuple(result)
 
+def _require_calculated_version(command, dates):
+    # Since the catalog cutover, the projector only carries retained V3 cells.
+    # They cannot attest a new command, even on the following day's replay.
+    if command.kind == 'legacy_proxy':
+        from packages.application.vitrina_economics import EFFECTIVE_DATE
+        require(all(day < EFFECTIVE_DATE for day in dates), 'proxy3_retired')
+
+
 def transform(conn,command,encoded,dates):
+    _require_calculated_version(command, dates)
     from packages.application.registry_upload_db_backed_runtime import _deserialize_sheet_vitrina_plan,_serialize_sheet_vitrina_plan
     from packages.application.web_vitrina_management_history import dated_parameters,recalculate_dated_proxy
     from packages.application.vitrina_incident_rematerialization import _rematerialize_snapshot,_non_target_digest
@@ -161,6 +171,7 @@ def prepare(runtime,command,*,today,created_at):
     with ready.readonly(runtime.db_path) as conn:
         native=op.actual_bound(conn,command);dates=scope(conn,command,today)
         require(dates,'no_effective_dates')
+        _require_calculated_version(command, dates)
         targets=[]
         for row,days in selected(conn,dates,today):
             after,evidence=transform(conn,working,row['plan_json'],days)
@@ -338,7 +349,7 @@ def pending(runtime,*,now):
             reason=str(exc)
             # The native source owner checks immutable accepted -> actual bound
             # equality. Supersession cannot enroll an old receipt in History.
-            if reason=='policy_history_formula_changed':
+            if reason in ('policy_history_formula_changed', 'policy_history_proxy3_retired'):
                 op.progress(runtime,command.operation_id,state='needs_attention',reason=reason,data=progress);continue
             if reason=='operator_policy_source_version_changed':
                 op.progress(runtime,command.operation_id,state='needs_attention',reason='native_source_drift',data={**progress,'error':reason});continue

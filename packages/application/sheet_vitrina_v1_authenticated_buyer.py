@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from math import isfinite
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
@@ -175,6 +176,215 @@ def _plain_projection_value(value):
     return value
 
 
+_PROJECTION_FIELDS = ("frozen_input_digest", "slot_started_at", "publication_cutoff_at",
+                      "auth_run_reference", "profile_reference")
+
+
+@dataclass(frozen=True)
+class DiscountScope:
+    members: tuple[int, ...]
+    scope_version: str
+    catalog_version: str
+    receipt: dict | None = None
+    legacy_binding: dict | None = None
+
+    def proof(self, members=None):
+        ids = self.members if members is None else sorted(members)
+        return dict(scope_version=self.scope_version, catalog_version=self.catalog_version,
+                    calculation_scope=[f"SKU:{nm}" for nm in ids])
+
+    def matches_projection(self, cell, day, members):
+        """The same value, including zero, can belong to a different run."""
+        proof = cell.get("source_provenance") or {}
+        if (not isinstance(proof, dict) or proof.get("business_date") != day
+                or proof.get("source_key") != SOURCE_KEY or proof.get("metric_key") != EFFECTIVE_DISCOUNT_METRIC_KEY
+                or cell.get("source_as_of_date", day) != day):
+            return False
+        binding = self.legacy_binding or self.receipt.get("projection_binding")
+        if not isinstance(binding, dict) or binding.keys() != set(_PROJECTION_FIELDS):
+            return False
+        for key, value in binding.items():
+            if proof.get(key) != value or cell.get(key, value) != value:
+                return False
+        observations = proof.get("metric_observations")
+        if not isinstance(observations, list) or cell.get("metric_observations", observations) != observations:
+            return False
+        if (proof.get("requested_count") != len(members) or proof.get("daily_covered_count") != len(observations)
+                or proof.get("observation_version", self.receipt["observation_version"]) != self.receipt["observation_version"]
+                or any(not isinstance(obs, dict) for obs in observations)):
+            return False
+        if proof.get("slot_started_at"):
+            fresh = sum(obs.get("fresh_in_slot") is True for obs in observations)
+            if proof.get("fresh_in_slot_count") != fresh or cell.get("fresh_in_slot_count") != fresh:
+                return False
+        facts = [self.receipt["facts"].get(str(n), {}).get(EFFECTIVE_DISCOUNT_METRIC_KEY, {}) for n in members]
+        expected = [f for f in facts if f.get("latest_valid") is True]
+        return len(observations) == len(expected) and all(
+            fact.get("observation_reference") and obs.get("observation_reference") == fact["observation_reference"]
+            and fact.get("observed_at") and obs.get("measured_at") == fact["observed_at"]
+            and all(binding[k] and fact.get(k) == binding[k] for k in ("profile_reference", "auth_run_reference"))
+            and ("fresh_in_slot" not in fact or (obs.get("fresh_in_slot") is True) == fact["fresh_in_slot"])
+            for obs, fact in zip(observations, expected))
+
+
+def _legacy_discount_scope(dated, day, version, receipt, cell):
+    """Read a sealed pre-binding Ready only with its original TOTAL and dated roster."""
+    from packages.application.day_sources import _ids, seller_selection
+    # Before discount rosters were introduced, this was the exact working
+    # selection. Never apply today's inactivity exemptions to a saved mean.
+    original = seller_selection(dated, day)
+    ids = receipt.get("buyer_applicable_nm_ids")
+    proof = cell.get("source_provenance")
+    evidence = cell.get("metric_scope_evidence")
+    new_fields = {"scope_version", "catalog_version", "calculation_scope", "observation_version", "source_version"}
+    if (not original or not _ids(ids) or ids != sorted(original[0])
+            or not _ids(dated.get("applicable_nm_ids")) or set(dated["applicable_nm_ids"]) != set(ids)
+            or "late_positive_nm_ids" in receipt or receipt.get("valid_response") is not True
+            or receipt.get("fresh") is not True or not isinstance(receipt.get("response_complete"), bool)
+            or not isinstance(proof, dict) or not isinstance(evidence, dict)
+            or new_fields.intersection(cell) or new_fields.intersection(proof)
+            or cell.get("source") != SOURCE_KEY or cell.get("source_as_of_date") != day
+            or cell.get("projection_policy") != "authenticated_daily_independent_v2"
+            or not proof.get("frozen_input_digest") or not all(k in proof for k in _PROJECTION_FIELDS)
+            or cell.get("metric_observations") != proof.get("metric_observations")
+            or any(cell.get(k) != proof[k] for k in ("frozen_input_digest", "slot_started_at", "publication_cutoff_at"))
+            or evidence.get("operand_date") != day or evidence.get("sku_metric_keys") != [EFFECTIVE_DISCOUNT_METRIC_KEY]):
+        return None
+    requested, received, missing = (receipt.get(k + "_nm_ids") for k in ("requested", "received", "missing"))
+    facts = receipt.get("facts")
+    if (not all(_ids(x) for x in (requested, received, missing))
+            or not set(received) <= set(requested) <= set(dated["candidate_nm_ids"])
+            or set(missing) != set(requested) - set(received)
+            or receipt.get("transport_kind") not in ("success", "incomplete")
+            or receipt["transport_kind"] == "success" and missing
+            or receipt["response_complete"] != (
+                set(dated["candidate_nm_ids"]) - original[1] <= set(received)
+                and (receipt["transport_kind"] == "success" or receipt.get("partial_verified") is True))
+            or set(facts) != set(map(str, received))
+            or any("fresh_in_slot" in row[EFFECTIVE_DISCOUNT_METRIC_KEY] for row in facts.values())):
+        return None
+    # The archived observation list follows the original config order, which
+    # can differ from the sorted receipt IDs and from today's table order.
+    roster = {f"SKU:{n}": n for n in ids}
+    ordered = evidence.get("applicable_scope")
+    if (not isinstance(ordered, list) or len(ordered) != len(ids)
+            or not all(isinstance(r, str) for r in ordered) or set(ordered) != roster.keys()):
+        return None
+    absent = [r for r in ordered if not facts.get(str(roster[r]), {}).get(EFFECTIVE_DISCOUNT_METRIC_KEY, {}).get("latest_valid")]
+    if (evidence.get("missing_scope") != absent or cell.get("requested_count") != len(ids)
+            or cell.get("daily_covered_count") != len(ids) - len(absent)):
+        return None
+    binding = {k: proof[k] for k in _PROJECTION_FIELDS}
+    scope = DiscountScope(tuple(ids), dated["scope_version"], version, receipt, binding)
+    return scope if scope.matches_projection(cell, day, [roster[r] for r in ordered]) else None
+
+
+def discount_scope(catalog, day, total_cell=None, receipt=None):
+    """Resolve the same dated buyer roster before materialization and on read."""
+    from packages.application.day_sources import _ids, _intact, buyer_selection
+    dated = catalog.get("day_scopes", {}).get(day)
+    version = catalog.get("catalog_versions_by_date", {}).get(day, catalog.get("catalog_version"))
+    if (not isinstance(dated, dict) or not dated.get("scope_version")
+            or catalog.get("error") or not isinstance(version, str) or not version.strip()
+            or catalog.get("unknown_assortment_nm_ids_by_date", {}).get(day)):
+        return None
+    cell = total_cell or {}
+    if receipt is not None:
+        if (not isinstance(receipt, dict) or not _intact(receipt, SOURCE_KEY, day)
+                or receipt.get("scope_version") != dated.get("scope_version") or receipt.get("catalog_version") != version):
+            return None
+        # The source seal covers the entire response, but the archived
+        # calculations independently name the input versions they used.
+        versions = {SOURCE_KEY: receipt["observation_version"], "scope_version": receipt["scope_version"]}
+        calculations = receipt.get("calculations")
+        facts = receipt.get("facts")
+        if (not isinstance(calculations, dict) or not isinstance(facts, dict)
+                or any(not isinstance(row, dict) or not isinstance(row.get(EFFECTIVE_DISCOUNT_METRIC_KEY), dict)
+                       for row in facts.values())
+                or any(not isinstance(calc, dict) or calc.get("input_versions") != versions
+                       or not _ids(calc.get("covered_nm_ids")) for calc in calculations.values())):
+            return None
+        if "projection_binding" not in receipt:
+            return _legacy_discount_scope(dated, day, version, receipt, cell)
+    selection = buyer_selection(dated, day)
+    if selection is None:
+        return None
+    # Only the final pin may contradict an early absence. It can add required
+    # cards, never remove a missing observation or certify a complete answer.
+    members = selection[0]
+    if receipt is not None:
+        late = receipt.get("late_positive_nm_ids", [])
+        ids = receipt.get("buyer_applicable_nm_ids")
+        if (not _ids(late) or late and receipt.get("response_complete") is not False
+                or any(dated["assortment_state"].get(str(n)) not in ("pending", "included") for n in late)
+                or not _ids(ids) or ids != sorted(members | set(late))):
+            return None
+        members = set(ids)
+    scope = DiscountScope(tuple(sorted(members)), dated["scope_version"], version, receipt)
+    # A different day/version must not be used to reinterpret a frozen total.
+    if receipt is not None and total_cell is not None:
+        if (not scope.matches_projection(cell, day, scope.members)
+                or cell["source_provenance"].get("observation_version") != receipt["observation_version"]
+                or any(proof.get(k) != v for proof in (cell, cell["source_provenance"]) for k, v in scope.proof().items())):
+            return None
+    for proof in (cell, cell.get("source_provenance") or {}):
+        if (not isinstance(proof, dict) or proof.get("business_date", day) != day
+                or proof.get("source_as_of_date", day) != day
+                or any(key in proof and proof[key] != value for key, value in scope.proof().items())):
+            return None
+    return scope
+
+
+def bind_late_discount(plan, day, receipt):
+    """Recompute only this open Ready cell if a late positive enlarged its roster."""
+    from packages.application.web_vitrina_group_blocks import dated_discount_average
+    row_id = "TOTAL|" + AVG_EFFECTIVE_DISCOUNT_METRIC_KEY
+    cells = plan.metadata.get("server_cell_presentation", {})
+    total = cells.get(row_id, {}).get(day, {})
+    catalog = plan.metadata.get("sku_catalog_scopes", {})
+    if not total.get("scope_version") or day not in plan.date_columns or not discount_scope(catalog, day, total):
+        return plan
+    scope = discount_scope(catalog, day, receipt=receipt)
+    sheet = next((s for s in plan.sheets if s.sheet_name == "DATA_VITRINA"), None)
+    if not scope or not sheet:
+        return plan
+    index = 2 + plan.date_columns.index(day)
+    rows = {row[1]: row for row in sheet.rows if len(row) > index}
+    if row_id not in rows:
+        return plan
+    operands = {}
+    for nm in scope.members:
+        key = f"SKU:{nm}|" + EFFECTIVE_DISCOUNT_METRIC_KEY
+        if key in rows:
+            operands[nm] = SimpleNamespace(nm_id=nm, values_by_date={day: rows[key][index]},
+                                           presentation_by_date=cells.get(key, {}))
+    value, cell = dated_discount_average(operands, scope, day, total)
+    updated = list(rows[row_id])
+    updated[index] = value
+    revised = replace(sheet, rows=[updated if row is rows[row_id] else row for row in sheet.rows])
+    presentation = {**cells, row_id: {**cells[row_id], day: cell}}
+    return replace(plan, sheets=[revised if s is sheet else s for s in plan.sheets],
+                   metadata={**plan.metadata, "server_cell_presentation": presentation})
+
+
+def discount_windows(rows, dates, catalog, sources=None):
+    """Check the pinned response once per day, including compact group-only reads."""
+    catalog = catalog or {}
+    total = next((r for r in rows if r.row_id == "TOTAL|" + AVG_EFFECTIVE_DISCOUNT_METRIC_KEY), None)
+    windows = {}
+    for day in dates:
+        cell = total.presentation_by_date.get(day, {}) if total else {}
+        inputs = (sources or {}).get(day, {})
+        buyer = inputs.get(SOURCE_KEY)
+        if (catalog.get("mode_by_date", {}).get(day, catalog.get("mode")) == "unified"
+                or catalog.get("working_metrics_by_date", {}).get(day) is True or "scope_version" in cell):
+            if sources is not None and not buyer:
+                windows[day] = None
+            else:
+                windows[day] = discount_scope(catalog, day, cell, buyer)
+    return windows
+
+
 def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
     """Persist per-metric factual time, slot freshness and failed attempt in cells.
 
@@ -299,5 +509,13 @@ def authenticated_buyer_presentation(*, rows, slots, live_sources, evaluator):
                 "next_retry_at": str(stage.get("next_retry_at") or "") if unvisited else "",
                 "next_retry": str(stage.get("next_retry") or "") if unvisited else "",
             }
+            if scope == "TOTAL" and metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY:
+                dated, _ = getattr(evaluator, "discount_by_slot", {}).get(slot.slot_key, (None, None))
+                if dated is not None:
+                    cell.update(dated.proof())
+                    cell["source_provenance"].update(dated.proof())
+                    inputs = getattr(live_sources.slot_lookups[slot.slot_key], "day_sources", None) or {}
+                    if SOURCE_KEY in inputs:
+                        cell["source_provenance"]["observation_version"] = inputs[SOURCE_KEY].get("observation_version")
             result.setdefault(row_id, {})[slot.column_date] = cell
     return result

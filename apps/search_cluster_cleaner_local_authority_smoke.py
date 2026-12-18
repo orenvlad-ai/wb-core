@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.search_cluster_cleaner_write_fixture import fixture
+from apps.search_cluster_cleaner_write_fixture import fixture, hold_fixture_rollback_window
 from apps.search_cluster_cleaner_separation_smoke import split, common_count, Crash
 from packages.application.search_cluster_cleaner_migration import localize, rollback, shadow_import, cutover
 from packages.application.search_cluster_cleaner_audit_transport import audit_status, deliver_audit, require_dispatch_capacity
@@ -274,6 +274,7 @@ class AuthorityChecks(unittest.TestCase):
                     part.rename(f.root / ('old-owner.sqlite3' + suffix))
             candidate.rename(old_path)
             self.assertNotEqual(old_path.stat().st_ino, original)
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             rollback(f.store, f.guard, evidence='verified return')
             receipt_path = runtime / 'cleaner_shadow_receipt.json'
             old_receipt = receipt_path.read_bytes()
@@ -605,6 +606,7 @@ class AuthorityChecks(unittest.TestCase):
                 annotation_revision_id='fixture-new-note', subject_kind='operation', subject_id='legacy-only-operation',
                 parent_revision_id='fixture-old-note', actor_principal='owner', created_at='2026-09-11T00:02:00Z', comment='new note')
             self.assertEqual(f.count('change_registry_operations'), 2)
+            hold_fixture_rollback_window(f.store.registry.runtime_dir)
             result = rollback(f.store, f.guard, evidence='synthetic rollback')
             self.assertEqual(result['state'], 'rollback')
             self.assertTrue(f.guard._load()['hold'])
@@ -739,6 +741,7 @@ class AuthorityChecks(unittest.TestCase):
                     if stage == 'after_freeze':
                         raise Crash()
 
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 with self.assertRaises(Crash):
                     rollback(f.store, f.guard, evidence='synthetic rollback', hook=hook)
                 marker = f.store.registry.runtime_dir / 'cleaner_storage_transition.json'
@@ -868,6 +871,7 @@ class AuthorityChecks(unittest.TestCase):
                 self.assertEqual(result['previous_receiver'], dict(received_sequence=expected, previous_acknowledged=previous, retained_sequence=2))
                 self.assertEqual(audit_status(f.store)['pending'], 0)
                 self.assertEqual(audit_status(f.store)['legacy_acknowledged'], expected)
+                hold_fixture_rollback_window(f.store.registry.runtime_dir)
                 rollback(f.store, f.guard, evidence='verify preserved incomplete tail')
                 self.assertEqual(common_count(f, 'cleaner_audit_inbox'), 2)
                 self.assertEqual(common_count(f, 'change_registry_facts'), 2)

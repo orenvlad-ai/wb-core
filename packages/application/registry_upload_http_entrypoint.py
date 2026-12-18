@@ -139,9 +139,7 @@ from packages.application.sheet_vitrina_v1_onec_stocks import (
     ONEC_PROXY_MARGIN_2_PCT_METRIC_KEY,
     ONEC_PROXY_MARGIN_2_PCT_TOTAL_METRIC_KEY,
     ONEC_PROXY_PROFIT_2_RUB_METRIC_KEY,
-    ONEC_STOCKS_METRIC_KEYS,
     ONEC_STOCKS_SOURCE_GROUP_ID,
-    ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
     ONEC_STOCKS_SOURCE_KEY,
     ONEC_STOCKS_SKU_TOTAL_QTY_METRIC_KEY,
     ONEC_STOCKS_SKU_TOTAL_COST_RUB_METRIC_KEY,
@@ -156,6 +154,8 @@ from packages.application.sheet_vitrina_v1_onec_stocks import (
 )
 from packages.application.sheet_vitrina_v1_archived_metrics import (
     ARCHIVED_PUBLIC_METRIC_KEYS,
+    RETIRED_REGIONAL_METRIC_KEYS,
+    without_retired_regional_rows,
     active_refresh_summary,
     filter_archived_public_metrics,
 )
@@ -171,8 +171,6 @@ from packages.application.sheet_vitrina_v1_our_wb_costs import (
     OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
     OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
     OUR_WB_UNIT_COST_RUB_METRIC_KEY,
-    SALES_WITHOUT_COST_RUB_METRIC_KEY,
-    TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY,
     TOTAL_OUR_WB_COST_CONFIRMED_SHARE_PCT_METRIC_KEY,
     TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
     extend_metrics_with_our_wb_cost_metrics,
@@ -481,7 +479,7 @@ WEB_VITRINA_ACTIVITY_TONE_RANK = {
     "neutral": 3,
 }
 WEB_VITRINA_ACTIVITY_ITEM_COPY = {
-    "card_rating": {"label_ru": "Рейтинг карточки", "description_ru": "Рейтинг SKU из отчёта WB, из 5; TOTAL и группы — среднее по всем накопленным оценкам на D−1 с учётом числа оценок каждой звёздности."},
+    "card_rating": {"label_ru": "Рейтинг карточки", "description_ru": "Рейтинг продавца WB по магазину и распределение оценок по звёздам в группах."},
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: {
         "label_ru": "WebCore",
         "description_ru": "Наш оплаченный товарный капитал по пяти физическим стадиям.",
@@ -504,7 +502,7 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
     },
     "sf_period": {
         "label_ru": "Периодная аналитика WB",
-        "description_ru": "Локализация, рейтинг и другие периодные показатели WB.",
+        "description_ru": "Рейтинг карточки из воронки WB.",
     },
     "spp": {
         "label_ru": "СПП",
@@ -521,10 +519,6 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
     "stocks": {
         "label_ru": "Остатки по складам",
         "description_ru": "История остатков и суммарный stock по складам.",
-    },
-    ONEC_STOCKS_SOURCE_KEY: {
-        "label_ru": ONEC_STOCKS_SOURCE_GROUP_LABEL_RU,
-        "description_ru": "Остатки и товарный капитал по стадиям 1С.",
     },
     "ads_compact": {
         "label_ru": "Рекламная статистика",
@@ -548,16 +542,14 @@ WEB_VITRINA_ACTIVITY_ITEM_COPY = {
     },
 }
 WEB_VITRINA_SOURCE_METRIC_KEYS = {
-    "card_rating": ("card_rating", "avg_card_rating"),
+    "card_rating": ("avg_card_rating",),
     "seller_funnel_snapshot": (
         "total_view_count",
-        "total_open_card_count",
         "view_count",
         "ctr",
-        "open_card_count",
     ),
     "sales_funnel_history": (
-        "total_orderCount",
+        "total_open_card_count", "open_card_count", "total_orderCount",
         "total_orderSum",
         "total_openCount",
         "avg_addToCartConversion",
@@ -591,9 +583,7 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         "price_seller",
     ),
     "sf_period": (
-        "avg_localizationPercent",
-        "localizationPercent",
-        "feedbackRating",
+        "card_rating",
     ),
     "spp": (
         "avg_spp",
@@ -611,31 +601,14 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
     ),
     "stocks": (
         "total_stock_total",
-        "total_stock_ru_central",
-        "total_stock_ru_northwest",
-        "total_stock_ru_volga",
-        "total_stock_ru_south_caucasus",
-        "total_stock_ru_ural",
-        "total_stock_ru_far_siberia",
         "stock_total",
-        "stock_ru_central",
-        "stock_ru_northwest",
-        "stock_ru_volga",
-        "stock_ru_south_caucasus",
-        "stock_ru_ural",
-        "stock_ru_far_siberia",
         TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
         TOTAL_OUR_WB_COST_CONFIRMED_SHARE_PCT_METRIC_KEY,
-        OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
-        OUR_WB_PROXY_MARGIN_3_PCT_TOTAL_METRIC_KEY,
+        "total_proxy_profit_4_rub", "proxy_margin_4_pct_total", "proxy_margin_per_unit_rub_total",
         OUR_WB_UNIT_COST_RUB_METRIC_KEY,
         OUR_WB_COST_CONFIRMED_SHARE_PCT_METRIC_KEY,
-        OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
-        OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
-        TOTAL_SALES_WITHOUT_COST_RUB_METRIC_KEY,
-        SALES_WITHOUT_COST_RUB_METRIC_KEY,
+        "proxy_profit_4_rub", "proxy_margin_4_pct", "proxy_margin_per_unit_rub",
     ),
-    ONEC_STOCKS_SOURCE_KEY: ONEC_STOCKS_METRIC_KEYS,
     OWN_PRODUCT_CAPITAL_SOURCE_KEY: OWN_PRODUCT_CAPITAL_METRIC_KEYS,
     "ads_compact": (
         "ads_drr_total",
@@ -795,12 +768,6 @@ class SellerPortalRecoveryController:
                 request_id=request_id,
             )
         )
-        if not bool(raw.get("running")) and raw.get("run_failure_code") != "cancelled_before_start":
-            raw = (
-                self._status_reader(config, True)
-                if self._status_reader is not None
-                else self._tool().read_session_status(config, with_probe=True)
-            )
         return _build_seller_portal_recovery_payload(
             raw,
             config=config,
@@ -831,19 +798,6 @@ class SellerPortalRecoveryController:
             )
             or {}
         )
-        probe_payload = (
-            self._status_reader(config, True)
-            if self._status_reader is not None
-            else self._tool().read_session_status(config, with_probe=True)
-        )
-        if isinstance(probe_payload, Mapping):
-            raw["current_storage_probe"] = (
-                dict(probe_payload.get("current_storage_probe") or {})
-                if isinstance(probe_payload.get("current_storage_probe"), Mapping)
-                else probe_payload.get("current_storage_probe")
-            )
-            if isinstance(probe_payload.get("supplier_context"), Mapping):
-                raw["supplier_context"] = dict(probe_payload.get("supplier_context") or {})
         return _build_seller_portal_recovery_payload(
             raw,
             config=config,
@@ -1113,12 +1067,18 @@ class RegistryUploadHttpEntrypoint:
         change_registry_read_surface: ChangeRegistryReadSurface | None = None,
         change_registry_observer_factory: Callable[[], ChangeRegistryObserver] | None = None,
         promo_artifact_gc_runner: PromoArtifactGcRunner | None = None,
+        day_publication_inputs: Callable | None = None,
+        day_publication_recovery=None,
     ) -> None:
         self.runtime = runtime or RegistryUploadDbBackedRuntime(runtime_dir=runtime_dir)
         self.cleaner_web = cleaner_web if cleaner_web is not None else CleanerWeb.from_env(self.runtime.runtime_dir)
         self.activated_at_factory = activated_at_factory or _default_activated_at_factory
         self.refreshed_at_factory = refreshed_at_factory or _default_activated_at_factory
         self.now_factory = now_factory or _default_now_factory
+        from packages.application.day_publication_inputs import DayPublicationInputs
+        self.day_publication_inputs = (DayPublicationInputs(self.runtime, self.now_factory)
+            if day_publication_inputs is None else day_publication_inputs)
+        self.day_publication_recovery = day_publication_recovery
         registry_seller_id = str(
             os.environ.get("SELLER_PORTAL_CANONICAL_SUPPLIER_ID") or ""
         ).strip()
@@ -1153,7 +1113,8 @@ class RegistryUploadHttpEntrypoint:
         self.promo_artifact_gc_runner = promo_artifact_gc_runner or run_promo_campaign_archive_light_gc
         self._sheet_cycle_lock = threading.RLock()
         self._health_recovery_lock = threading.RLock()
-        self.sheet_plan_block = SheetVitrinaV1LivePlanBlock(
+        from packages.application.sheet_vitrina_v1_cycle_sources import DayProtectedLivePlan
+        self.sheet_plan_block = DayProtectedLivePlan(
             runtime=self.runtime,
             promo_live_source_block=PromoLiveSourceBlock(runtime_dir=self.runtime.runtime_dir),
         )
@@ -1362,6 +1323,8 @@ class RegistryUploadHttpEntrypoint:
             now_factory=self.now_factory,
             timestamp_factory=self.activated_at_factory,
         )
+        from packages.application.management_tax import initialize as initialize_tax
+        initialize_tax(self.runtime)
         self.calculation_parameters_block = CalculationParametersBlock(runtime=self.runtime)
         self.proxy_v4_parameters_block = ProxyV4ParametersBlock(
             runtime=self.runtime,
@@ -1520,7 +1483,8 @@ class RegistryUploadHttpEntrypoint:
         )
 
     def handle_sheet_plan_request(self, as_of_date: str | None = None) -> dict[str, Any]:
-        return asdict(self.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=as_of_date))
+        plan = self.runtime.load_sheet_vitrina_ready_snapshot(as_of_date=as_of_date)
+        return asdict(without_retired_regional_rows(plan))
 
     def handle_sheet_status_request(self, as_of_date: str | None = None) -> dict[str, Any]:
         refresh_status = self.runtime.load_sheet_vitrina_refresh_status(as_of_date=as_of_date)
@@ -3044,13 +3008,11 @@ class RegistryUploadHttpEntrypoint:
         normalized_config_key = _normalize_web_vitrina_user_config_key(
             str(payload.get("config_key") or WEB_VITRINA_METRIC_PRESENTATION_CONFIG_KEY)
         )
-        config = _sanitize_web_vitrina_metric_presentation_config(payload.get("config"))
         expected_revision = _optional_int(payload.get("base_revision"))
-        saved = self.runtime.save_sheet_vitrina_user_config(
+        saved = self.runtime.edit_sheet_vitrina_metric_config(
             user_key=user_key,
-            config_key=normalized_config_key,
             schema_version=WEB_VITRINA_USER_CONFIG_SCHEMA_VERSION,
-            payload=config,
+            edit=lambda current: _merge_web_vitrina_metric_config(current, payload.get("config")),
             updated_at=_default_activated_at_factory(),
             expected_revision=expected_revision,
         )
@@ -4299,7 +4261,10 @@ class RegistryUploadHttpEntrypoint:
                 cached = self.runtime.load_source_health_status("seller_portal_auth") or {}
                 same_probe_observed = (
                     str(cached.get("checked_at") or "") == checked_at
-                    and all(cached.get(key) == value for key, value in health_payload.items())
+                    # Older health rows lack the optional diagnostic reason. Absence
+                    # matches an empty reason only, never a positive login signal.
+                    and all(cached.get(key, "" if key == "probe_evidence" else None) == value
+                            for key, value in health_payload.items())
                 )
             except Exception:
                 pass
@@ -4323,6 +4288,9 @@ class RegistryUploadHttpEntrypoint:
     ) -> dict[str, Any]:
         """Return cached server-side source/session truth without live probes."""
 
+        if alerts_only:
+            from packages.application.wb_login import alerts
+            return alerts(self.runtime.runtime_dir)
         seller_run = self.handle_seller_portal_recovery_status_request(
             launcher_download_path=seller_launcher_download_path,
             with_probe=False,
@@ -4452,8 +4420,6 @@ class RegistryUploadHttpEntrypoint:
         now = self.activated_at_factory()
         bots = project(history, seller=seller, buyer={**buyer, "capability": buyer_capability, "access": access},
                        now=now, schedule=schedule_state(self.runtime, history, now))
-        if alerts_only:
-            return {"notifications": bots["alerts"]}
         transit = self.wb_supplies_block.get_transit_cost_enrichment_status({})
         # The settings panel needs counters and classified statuses only. Run
         # records and collector exceptions can contain private upstream data.
@@ -4642,6 +4608,8 @@ class RegistryUploadHttpEntrypoint:
         scheduled_dates = sorted(set(requested_dates) | set(due_closed_dates))
         if due_current_states:
             scheduled_dates = sorted(set(scheduled_dates) | {default_visible_as_of_date})
+        from packages.application.day_publication import resume_day, unmanaged
+        scheduled_dates = unmanaged(self.runtime, scheduled_dates)
 
         emit(
             _format_log_event(
@@ -4658,6 +4626,14 @@ class RegistryUploadHttpEntrypoint:
 
         refresh_results: list[dict[str, Any]] = []
         with self._sheet_cycle_lock:
+            recovery = {}
+            if (not requested_dates or default_visible_as_of_date in requested_dates) and getattr(
+                    self, 'day_publication_recovery', None):
+                recovery = resume_day(self, default_visible_as_of_date)
+            scheduled_dates = unmanaged(self.runtime, scheduled_dates)
+            if due_current_states and default_visible_as_of_date not in scheduled_dates:
+                recovery['today_current'] = self.sheet_plan_block.collect_due_current(
+                    current_business_date, due_current_states)
             for as_of_date in scheduled_dates:
                 emit(
                     _format_log_event(
@@ -4695,6 +4671,7 @@ class RegistryUploadHttpEntrypoint:
             payload = {
                 "status": "success",
                 "operation": "temporal_closure_retry_cycle",
+                "day_publication": recovery,
                 "requested_dates": requested_dates,
                 "due_closed_dates": due_closed_dates,
                 "due_current_capture_date": current_business_date if due_current_states else "",
@@ -7406,7 +7383,9 @@ class RegistryUploadHttpEntrypoint:
 
     def handle_warehouses_overview_request(self) -> dict[str, Any]:
         functional = self.warehouse_functional_block.overview()
-        return functional if functional.get("status") == "ready" else self.warehouse_stocks_block.overview()
+        from packages.application.fulfillment_capital import warehouse_overview
+        overview = functional if functional.get("status") == "ready" else self.warehouse_stocks_block.overview()
+        return warehouse_overview(overview, self._http_fbs_inventory_snapshot())
 
     def _http_fbs_inventory_snapshot(self):
         block = self.web_vitrina_block
@@ -8568,18 +8547,42 @@ class RegistryUploadHttpEntrypoint:
             "use the repo-owned reviewed-plan runner and its status/readback flow"
         )
 
+    def handle_management_tax_request(self):
+        from contextlib import closing
+        from packages.application import management_tax, operator_policy
+        from packages.business_time import current_business_date_iso
+        with closing(operator_policy.readonly(self.runtime.db_path)) as conn:
+            return management_tax.require_calendar(conn).public(current_business_date_iso(self.now_factory()))
+
+    def handle_management_tax_save_request(self, payload, *, actor):
+        from packages.application.management_tax import KIND
+        if not payload.get("_operator_request_id"):
+            raise ValueError("Для сохранения ставки нужен идентификатор операции.")
+        return self._accept_policy_command(KIND, payload, actor=actor)
+
     def handle_calculation_parameters_request(self) -> dict[str, Any]:
         return self.calculation_parameters_block.get_payload()
 
     def handle_calculation_parameters_preview_request(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return self.calculation_parameters_block.preview_version(payload)
+        return self.calculation_parameters_block.preview_version(self._with_shared_tax(payload))
+
+    def _with_shared_tax(self, payload):
+        from decimal import Decimal, InvalidOperation
+        day = str(payload.get("effective_date") or "")[:10]
+        rate = self.calculation_parameters_block.parameters_for_date(day).tax_rate
+        try:
+            if Decimal(str(payload.get("tax_rate", rate))) != rate:
+                raise ValueError("Ставка изменилась. Обновите параметры расчёта.")
+        except InvalidOperation as exc:
+            raise ValueError("Некорректная ставка.") from exc
+        return {**payload, "tax_rate": str(rate)}
 
     def handle_calculation_parameters_save_request(
         self, payload: Mapping[str, Any], *, actor: str
     ) -> dict[str, Any]:
-        return self._accept_policy_command('legacy_proxy',payload,actor=actor)
+        return self._accept_policy_command('legacy_proxy', self._with_shared_tax(payload), actor=actor)
 
     def handle_proxy_v4_parameters_request(self) -> dict[str, Any]:
         return self.proxy_v4_parameters_block.get_payload()
@@ -8587,12 +8590,12 @@ class RegistryUploadHttpEntrypoint:
     def handle_proxy_v4_parameters_preview_request(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return self.proxy_v4_parameters_block.preview_tax_version(payload)
+        raise ValueError("Налог настраивается в разделе «Настройки → Расчёты → Налоги».")
 
     def handle_proxy_v4_parameters_save_request(
         self, payload: Mapping[str, Any], *, actor: str
     ) -> dict[str, Any]:
-        return self._accept_policy_command('proxy_v4_tax',payload,actor=actor)
+        raise ValueError("Налог настраивается в разделе «Настройки → Расчёты → Налоги».")
 
     def _accept_policy_command(self,kind,payload,*,actor):
         from uuid import uuid4
@@ -10752,7 +10755,7 @@ def _seller_portal_session_check_status(
         return "session_probe_error"
     if not isinstance(current_probe, Mapping):
         return "session_probe_error"
-    if not bool(current_probe.get("ok")):
+    if current_probe.get("ok") is not True:
         normalized = str(current_probe.get("status") or "").strip()
         if normalized == "seller_portal_session_missing":
             return "session_missing"
@@ -10763,7 +10766,8 @@ def _seller_portal_session_check_status(
         return "session_probe_error"
     if not organization_confirmed:
         context = current_probe.get("supplier_context") or {}
-        if not any(context.get(key) for key in ("current_supplier_id", "analytics_supplier_id", "unique_supplier_ids")):
+        if not isinstance(context, Mapping) or not any(
+                context.get(key) for key in ("current_supplier_id", "current_supplier_external_id", "analytics_supplier_id")):
             return "session_probe_error"
         return "session_valid_wrong_org"
     return "session_valid_canonical"
@@ -11077,6 +11081,31 @@ def _optional_int(value: Any) -> int | None:
         raise ValueError("base_revision must be an integer") from exc
 
 
+def _merge_web_vitrina_metric_config(current: Mapping[str, Any], submitted: Any) -> dict[str, Any]:
+    if not isinstance(submitted, Mapping):
+        raise ValueError("metric config must be an object")
+    # Older clients can omit a section or one row level. Only a supplied list
+    # replaces that level, including an explicit empty list.
+    merged = {**current, **submitted}
+    if "scopes" not in submitted and "presentation" not in submitted:
+        # A partial edit carries no representation to migrate or downgrade.
+        merged["version"] = current.get("version", WEB_VITRINA_METRIC_PRESENTATION_PAYLOAD_VERSION)
+    if not current and "scopes" not in submitted:
+        merged.setdefault("version", WEB_VITRINA_METRIC_PRESENTATION_PAYLOAD_VERSION)
+    for section in ("presentation", "sku_metric_selection", "migrations"):
+        if isinstance(current.get(section), Mapping) and isinstance(submitted.get(section), Mapping):
+            merged[section] = {**current[section], **submitted[section]}
+    if "row_metric_allowlists" in current or "row_metric_allowlists" in submitted:
+        previous = current.get("row_metric_allowlists", {})
+        changes = submitted.get("row_metric_allowlists", {})
+        if not isinstance(changes, Mapping) or any(
+            level in changes and not isinstance(changes[level], list) for level in ("group", "sku")
+        ):
+            raise ValueError("row_metric_allowlists must contain lists")
+        merged["row_metric_allowlists"] = {**(previous if isinstance(previous, Mapping) else {}), **changes}
+    return _sanitize_web_vitrina_metric_presentation_config(merged)
+
+
 def _sanitize_web_vitrina_metric_presentation_config(value: Any) -> dict[str, Any]:
     source = value if isinstance(value, Mapping) else {}
     try:
@@ -11325,6 +11354,7 @@ def _sanitize_web_vitrina_metric_presentation_config(value: Any) -> dict[str, An
 
     return {
         "version": WEB_VITRINA_METRIC_PRESENTATION_LEGACY_PAYLOAD_VERSION,
+        **({"row_metric_allowlists": row_metric_allowlists} if raw_allowlists is not None else {}),
         "scopes": scopes,
         "expanded_anchors": expanded_anchors,
         "sku_presets": sku_presets,
@@ -13647,6 +13677,8 @@ def _find_sheet(plan: SheetVitrinaV1Envelope, sheet_name: str) -> SheetVitrinaWr
 
 def _normalize_source_group_id(source_group_id: str) -> str:
     normalized = str(source_group_id or "").strip()
+    if normalized == ONEC_STOCKS_SOURCE_GROUP_ID:
+        raise ValueError(f"source group {normalized!r} is a technical archive and cannot refresh the active vitrina")
     if normalized not in WEB_VITRINA_SOURCE_GROUPS:
         raise ValueError(
             "unsupported source_group_id: "
@@ -13721,6 +13753,8 @@ def _metric_keys_for_source_keys(
     metrics: Iterable[Any], *, source_keys: Iterable[str], column_date: str = "",
 ) -> list[str]:
     source_key_set = {str(item).strip() for item in source_keys if str(item).strip()}
+    if "card_rating" in source_key_set:
+        source_key_set.add("sf_period")
     allowed_metric_keys: set[str] = set()
     for source_key in source_key_set:
         allowed_metric_keys.update(WEB_VITRINA_SOURCE_METRIC_KEYS.get(source_key, ()))
@@ -13777,6 +13811,9 @@ def _merge_source_group_ready_snapshot(
             f"{partial_plan.date_columns} != {previous_plan.date_columns}"
         )
 
+    metric_key_set -= RETIRED_REGIONAL_METRIC_KEYS
+    previous_plan = without_retired_regional_rows(previous_plan)
+    partial_plan = without_retired_regional_rows(partial_plan)
     previous_data = _require_sheet(previous_plan, "DATA_VITRINA")
     partial_data = _require_sheet(partial_plan, "DATA_VITRINA")
     previous_status = _require_sheet(previous_plan, "STATUS")
@@ -13937,10 +13974,28 @@ def _merge_source_group_ready_snapshot(
     previous_metadata = dict(getattr(previous_plan, "metadata", {}) or {})
     # The changed cell and its dated coverage travel together in a group refresh.
     previous_metadata.pop("weighted_seller_price_history_preserved_dates", None)
+    from packages.application.day_sources import FUNNEL, IMPRESSIONS, recheck_merged_funnel
+    changed_funnel_dates = set()
+    dated_sources = deepcopy(previous_metadata.get("day_sources_v1", {}))
+    for day, sources in (partial_plan.metadata.get("day_sources_v1") or {}).items():
+        if (selected_date and selected_date != day) or day not in previous_plan.date_columns:
+            continue
+        for key, proof in sources.items():
+            if key not in source_key_set:
+                continue
+            if key in (FUNNEL, IMPRESSIONS) and not any(
+                    _metric_key_from_row_id(row) in WEB_VITRINA_SOURCE_METRIC_KEYS[key] for row in merged_row_ids):
+                continue
+            if _source_date_allows_cell_merge(partial_cell_statuses, source_key=key, as_of_date=day):
+                dated_sources.setdefault(day, {})[key] = deepcopy(proof)
+                if key in (FUNNEL, IMPRESSIONS):
+                    changed_funnel_dates.add(day)
+    if dated_sources:
+        previous_metadata["day_sources_v1"] = dated_sources
     presentation_row_ids = {
         row_id for row_id in merged_row_ids
         if row_id == WEIGHTED_PRICE_ROW_ID
-        or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating"}
+        or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating", "open_card_count", "total_open_card_count"}
         or _metric_key_from_row_id(row_id) in AUTHENTICATED_BUYER_METRIC_KEYS
     }
     if presentation_row_ids:
@@ -13954,6 +14009,9 @@ def _merge_source_group_ready_snapshot(
                 else:
                     cells.pop(day, None)
         previous_metadata["server_cell_presentation"] = presentation
+    for day in changed_funnel_dates:
+        recheck_merged_funnel(previous_metadata, day, merged_data_rows,
+                              _sheet_header_indexes(previous_data.header, day), current=day == business_date)
     if "weighted_seller_price_formula" in partial_plan.metadata:
         previous_metadata["weighted_seller_price_formula"] = deepcopy(partial_plan.metadata["weighted_seller_price_formula"])
     merged_base = preserve_seller_price_history(
@@ -14104,6 +14162,7 @@ def _with_full_refresh_metadata(
     metadata.pop("weighted_seller_price_history_preserved_dates", None)
     plan = replace(plan, metadata=metadata)
     if previous_plan is not None:
+        previous_plan = without_retired_regional_rows(previous_plan)
         plan, preservation_summary = _preserve_unconfirmed_source_cells_from_previous_plan(
             plan=plan,
             previous_plan=previous_plan,

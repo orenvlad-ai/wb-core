@@ -1,5 +1,6 @@
 """Offline evidence, coverage, notifications and legacy settings contract for both WB bots."""
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -278,6 +279,10 @@ class BotTests(unittest.TestCase):
             self.assertNotEqual(alert["id"], bot.project(history)["alerts"][0]["id"])
 
     def test_unproven_or_stale_observations_do_not_establish_login(self):
+        row = bot.buyer_evidence(dict(stage(4, ids=(11,)), session_checked_at=""))
+        self.assertEqual((row["last_success"], row["access"]), (at(4), "unknown"))
+        request = dict(stage(4), reason="two_factor_required", finished_at=at(6), session_requested_at=at(5))
+        self.assertEqual(bot.buyer_evidence(request)["checked_at"], at(5))
         for update in ({"state": "pending"}, {"run_id": ""}, {"last_observation_at": "2026-12-01T05:00:00Z"}):
             buyer = dict(stage(4, ids=(11,)), session_checked_at="")
             buyer["item_states"][0].update(update)
@@ -304,10 +309,12 @@ class BotTests(unittest.TestCase):
         self.assertEqual(bot.seller_results([dict(slot, policy="accepted_retained",
                                                   latest_attempt_kind="closure_rate_limited")])["result"], "failed")
         for status, expected in (("session_probe_error", "unknown"), ("session_valid_wrong_org", "wrong_org"),
-                                 ("session_valid_canonical", "unknown"), ("session_missing", "login_required")):
+                                 ("session_valid_canonical", "unknown"), ("session_missing", "unknown")):
             self.assertEqual(bot.manual_evidence("seller", dict(session_status=status, checked_at=at(4)))[0], expected)
 
     def test_publication_gap_is_by_day_even_during_another_missed_slot(self):
+        from packages.application.web_vitrina_snapshot_admission import _atomic
+
         events = [event(1, publication="unconfirmed"), dict(event(7), day="2026-12-08")]
         result = bot.project(events, schedule=dict(missed=True, slot=at(10)))
         self.assertFalse(result["alerts"])
@@ -322,13 +329,18 @@ class BotTests(unittest.TestCase):
                       status="complete", wb_bots={"buyer": {"access": "login_required", "checked_at": refreshed}},
                       stages=[dict(stage="final_ready", status="complete", versions=proof)])
         path = self.folder / ("a" * 32 + ".json")
-        path.write_text(json.dumps(manual))
+        _atomic(path, manual)
+        stamp = path.stat().st_mtime_ns
         updated = bot.project(events + bot.recent(self.runtime))
+        self.assertNotIn("publication_gap_days", updated)
         self.assertFalse(updated["alerts"])
         self.assertEqual(updated["buyer"]["access"], "unknown")
         for invalid in (dict(as_of_date="2026-12-06"), dict(publication_attempt_id=""), dict(refreshed_at=at(0))):
             manual["stages"][0]["versions"] = dict(proof, **invalid)
-            path.write_text(json.dumps(manual))
+            # An atomic replacement can have the same length and timestamp
+            # on a filesystem with a coarse clock. The old proof must expire.
+            _atomic(path, manual)
+            os.utime(path, ns=(stamp, stamp))
             self.assertEqual(bot.project(events + bot.recent(self.runtime))["publication_gap_days"], [DAY])
 
     def test_unwritable_evidence_directory_does_not_revoke_publication(self):
@@ -348,8 +360,9 @@ class BotTests(unittest.TestCase):
 
     def test_required_denominator_is_dated_and_independent_of_priority(self):
         from packages.application.cycle_catalog_scopes import obligation
-        policy = {11: obligation(dict(in_assortment=True, completeness_rule="always"), {}),
-                  22: obligation(dict(in_assortment=True, completeness_rule="never"), {}),
+        policy = {11: obligation(dict(in_assortment=True, completeness_rule="never"),
+                                 dict(orders=dict(known=True, row_present=True, value=1))),
+                  22: obligation(dict(in_assortment=False, completeness_rule="always"), {}),
                   33: obligation({}, {})}
         result = dict(stage(1, ids=(11,)), expected_nm_ids=[11, 22, 33], priority_nm_ids=[22],
                       priority_evidence=dict(shadow_obligation=policy, business_date=DAY))

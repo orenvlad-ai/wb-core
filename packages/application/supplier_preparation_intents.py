@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 TABLE = "sheet_vitrina_v1_supplier_preparation_intents"
 PREFIX = "sheet_vitrina_v1_"
+RECEIPT_FIELDS = ("actual_ff_acceptance_date", "order_status")
 HEADER_FIELDS = (
     "shipment_id", "invoice_no", "invoice_date", "currency", "shipment_date",
     "actual_shipment_date", "actual_ff_acceptance_date", "order_status",
@@ -211,11 +212,14 @@ def ensure_explicit_document_continuation(runtime: Any, shipment_id: str, docume
         existing = conn.execute(f"SELECT * FROM {TABLE} WHERE shipment_id=?", (shipment_id,)).fetchone()
         if existing is not None:
             covered = json.loads(existing["document_coverage_json"]).get(document_id, {})
-            if covered.get("fingerprint") == _document_fingerprint(current, document_id):
+            # The receipt can precede or follow delivery of the same request.
+            # Reuse its exact document coverage in the admitted source frame.
+            admitted = _admitted_source(conn, dict(existing), source=current)
+            if covered.get("fingerprint") == _document_fingerprint(admitted or current, document_id):
                 queued = conn.execute(f"SELECT * FROM {PREFIX}warehouse_targeted_recalc_queue WHERE queue_id=?", (covered["queue_id"],)).fetchone()
                 if queued is not None and queued["stable_source_id"] == "supplier_shipment:" + shipment_id and queued["status"] in {"queued", "running", "complete"} and not queued["error"] and all(queued[key] == covered.get(key) for key in ("source_revision", "affected_nm_ids_json", "effective_date")):
                     return {**dict(queued), "shipment_id": shipment_id, "document_id": document_id, "document_fingerprint": covered["fingerprint"]}
-            if existing["status"] in {"pending", "error"} and existing["costs_required"] and existing["source_fingerprint"] == _fingerprint(current) and document_id in json.loads(existing["document_ids_json"]):
+            if existing["status"] in {"pending", "error"} and existing["costs_required"] and admitted is not None and document_id in json.loads(existing["document_ids_json"]):
                 return None
         previous = {**current, "documents": [doc for doc in current["documents"] if doc["document_id"] != document_id],
                     "expenses": [row for row in current["expenses"] if row["financial_document_id"] != document_id]}
@@ -241,7 +245,12 @@ def guard_invoice_link_write(conn: sqlite3.Connection, invoice_id: str, contract
         actions = json.loads(row["post_actions_json"])
         if "invoice_contract" in actions:
             del actions["invoice_contract"]
-            conn.execute(f"UPDATE {TABLE} SET revision=revision+1,post_actions_json=?,status='pending',error=NULL,updated_at=? WHERE shipment_id=? AND revision=?", (_json(actions), _now(), row["shipment_id"], row["revision"]))
+            fingerprint = row["source_fingerprint"]
+            if _receipt_header(conn, row) and _request_source_matches(conn, dict(row)):
+                # A link-only cancellation owns a fresh revision, so capture
+                # the witnessed physical header directly for this new key.
+                fingerprint = _fingerprint(capture_source(conn, row["shipment_id"]))
+            conn.execute(f"UPDATE {TABLE} SET revision=revision+1,source_fingerprint=?,post_actions_json=?,status='pending',error=NULL,updated_at=? WHERE shipment_id=? AND revision=?", (fingerprint, _json(actions), _now(), row["shipment_id"], row["revision"]))
 
 
 def _prepare_post_actions(runtime: Any, request: dict[str, Any]) -> None:
@@ -270,15 +279,91 @@ def _prepare_post_actions(runtime: Any, request: dict[str, Any]) -> None:
             raise ValueError("unknown supplier post-save continuation")
 
 
-def _request_source_matches(conn: sqlite3.Connection, request: dict[str, Any]) -> bool:
-    if _fingerprint(capture_source(conn, request["shipment_id"])) != request["source_fingerprint"]:
-        return False
+def receipt_intent(conn, shipment_id):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
+        return None
+    row = conn.execute(f"SELECT * FROM {TABLE} WHERE shipment_id=?", (shipment_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _receipt_fields(source):
+    return {key: source["header"].get(key) for key in RECEIPT_FIELDS}
+
+
+def _receipt_header(conn, request):
+    """The latest receipt or storno owns the current pair for this admission only."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (PREFIX + "ff_stock_operations",)).fetchone():
+        return {}
+    row = conn.execute(f"""SELECT
+          CASE WHEN json_valid(diagnostics_json) THEN json_extract(diagnostics_json,'$.supplier_preparation_header') END,
+          source_type,operation_type,business_effective_date
+        FROM {PREFIX}ff_stock_operations WHERE source_object_id=?
+          AND source_type IN ('supplier_shipment_acceptance','supplier_shipment_acceptance_recovery')
+        ORDER BY rowid DESC LIMIT 1""", (request["shipment_id"],)).fetchone()
+    if not row or not isinstance(row[0], str) or not row[0].startswith("{"):
+        return {}
+    proof = json.loads(row[0])
+    if (proof.get("revision") != request["revision"] or proof.get("source_fingerprint") != request["source_fingerprint"]
+            or not isinstance(proof.get("original"), dict) or not isinstance(proof.get("current"), dict)):
+        return {}
+    if row[1] == "supplier_shipment_acceptance":
+        if row[2] != "receipt" or proof["current"] != {"order_status": "accepted_ff", "actual_ff_acceptance_date": row[3]}:
+            return {}
+    elif row[2] != "storno":
+        return {}
+    return proof
+
+
+def _admitted_source(conn: sqlite3.Connection, request: dict[str, Any], *, source=None) -> dict[str, Any] | None:
+    source = capture_source(conn, request["shipment_id"]) if source is None else source
+    receipt = _receipt_header(conn, request)
+    if receipt:
+        # The original key belongs to the admitted action and its exact queue
+        # receipt. Undo only the two witnessed fields for this comparison.
+        if set(receipt.get("original", {})) != set(RECEIPT_FIELDS) or _receipt_fields(source) != receipt.get("current"):
+            return None
+        source = {**source, "header": {**source["header"], **receipt["original"]}}
+    if _fingerprint(source) != request["source_fingerprint"]:
+        return None
     actions = json.loads(request["post_actions_json"])
     if actions:
         header = conn.execute(f"SELECT invoice_document_id FROM {PREFIX}supplier_shipments WHERE shipment_id=?", (request["shipment_id"],)).fetchone()
         if header is None or any(action.get("invoice_document_id") != header[0] for action in actions.values()):
-            return False
-    return True
+            return None
+    return source
+
+
+def _request_source_matches(conn: sqlite3.Connection, request: dict[str, Any]) -> bool:
+    return _admitted_source(conn, request) is not None
+
+
+def receipt_header_proof(conn, request, *, actual_ff_acceptance_date, order_status):
+    """Bind the authorized pair to the existing revision in the stock operation."""
+    source = capture_source(conn, request["shipment_id"])
+    if _admitted_source(conn, request, source=source) is None:
+        return None
+    previous = _receipt_header(conn, request)
+    return {
+        "revision": request["revision"], "source_fingerprint": request["source_fingerprint"],
+        "original": previous.get("original", _receipt_fields(source)),
+        "current": {"actual_ff_acceptance_date": actual_ff_acceptance_date, "order_status": order_status},
+    }
+
+
+def carry_receipt_header(conn, request, proof):
+    """Check the new operation and all remaining source fields inside the writer."""
+    if not conn.in_transaction:
+        raise ValueError("supplier receipt requires an atomic header change")
+    if (receipt_intent(conn, request["shipment_id"]) != request
+            or _receipt_header(conn, request) != proof or not _request_source_matches(conn, request)):
+        return False
+    if request["status"] == "delivered":
+        return True
+    # A previous failure after preparation may have set prepared_at.
+    # Prepare the new physical state, retaining every document and the queue key.
+    return conn.execute(f"""UPDATE {TABLE} SET updated_at=?, prepared_at=NULL, status='pending', error=NULL
+        WHERE shipment_id=? AND revision=? AND source_fingerprint=? AND status IN ('pending','error')""",
+        (_now(), request["shipment_id"], request["revision"], request["source_fingerprint"])).rowcount == 1
 
 
 def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -410,14 +495,16 @@ def _prepare(runtime: Any, request: dict[str, Any]) -> dict[str, Any]:
         if any(row.get("code") == "expense_capital_allocation_blocked" for row in events.get("blockers", [])):
             raise ValueError("supplier expense preparation remains blocked")
     recalculate = recalculate or bool(events.get("created_event_group_count"))
+    receipt = None
     if not header.get("archived_at") and header.get("actual_ff_acceptance_date"):
         block = SupplierShipmentsBlock(runtime=runtime)
         block._record_ff_stock_receipt(shipment)
-        block._materialize_ff_cost_layer(shipment_id)
+        receipt = block._materialize_ff_cost_layer(shipment_id)
         block._reconcile_ff_reservations()
         recalculate = True
     calculated = capital.recalculate(drain_projection=False) if recalculate else None
     return {"cny_ledger_replay": replay, "cny_documents_archived": archived_cny,
+            **({"supplier_ff_receipt": receipt} if receipt else {}),
             "cny_documents_status_changed": changed_cny,
             "own_product_capital": events, "own_product_capital_preparation": {
         "status": "ok", "daily_rows_changed": calculated.daily_rows_changed if calculated else 0,
@@ -491,12 +578,12 @@ def _drain_supplier_preparation_intents(runtime: Any, *, shipment_ids: Iterable[
                     ensure_warehouse_functional_schema(conn)
                     conn.execute("BEGIN IMMEDIATE")
                     current = conn.execute(f"SELECT * FROM {TABLE} WHERE shipment_id=?", (request["shipment_id"],)).fetchone()
-                    if current is None or dict(current) != request or not _request_source_matches(conn, request):
+                    source = _admitted_source(conn, request) if current and dict(current) == request else None
+                    if source is None:
                         raise ValueError("supplier preparation source revision changed; retry pending revision")
                     queue = enqueue_supplier_replay_in_connection(conn, request=request) if request["costs_required"] else {"status": "complete", "queue_id": None, "reason": "supplier_post_actions_completed"}
                     coverage = json.loads(request["document_coverage_json"])
                     if request["costs_required"]:
-                        source = capture_source(conn, request["shipment_id"])
                         for document_id in json.loads(request["document_ids_json"]):
                             coverage[document_id] = {"fingerprint": _document_fingerprint(source, document_id), **{key: queue[key] for key in ("queue_id", "source_revision", "affected_nm_ids_json", "effective_date")}}
                     if inject_failure:
@@ -508,8 +595,11 @@ def _drain_supplier_preparation_intents(runtime: Any, *, shipment_ids: Iterable[
             error = str(exc).replace("\n", " ")[:500]
             with _connect(runtime.db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                prepared_at = _now() if preparation_complete and _request_source_matches(conn, request) else request["prepared_at"]
-                conn.execute(f"UPDATE {TABLE} SET status='error',error=?,prepared_at=? WHERE shipment_id=? AND revision=? AND source_fingerprint=? AND status<>'delivered'", (error, prepared_at, request["shipment_id"], request["revision"], request["source_fingerprint"]))
+                # A physical receipt can reset preparation without replacing
+                # the operator's original revision and queue correlation key.
+                if receipt_intent(conn, request["shipment_id"]) == request:
+                    prepared_at = _now() if preparation_complete and _request_source_matches(conn, request) else request["prepared_at"]
+                    conn.execute(f"UPDATE {TABLE} SET status='error',error=?,prepared_at=? WHERE shipment_id=? AND revision=? AND source_fingerprint=? AND status<>'delivered'", (error, prepared_at, request["shipment_id"], request["revision"], request["source_fingerprint"]))
                 conn.commit()
             results.append({**preparation, "status": "pending", "retryable": not error.startswith("supplier preparation has no proven"), "shipment_id": request["shipment_id"], "preparation_revision": request["revision"], "stable_source_id": "supplier_shipment:" + request["shipment_id"], "source_revision": "supplier-preparation:" + str(request["revision"]) + ":" + request["source_fingerprint"], "affected_nm_ids_json": request["affected_nm_ids_json"], "error": error})
     return {"status": "pending" if any(row["status"] == "pending" for row in results) else "queued" if results else "no_op", "requests": results}

@@ -16,11 +16,11 @@ import sqlite3
 import threading
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from types import SimpleNamespace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from packages.business_time import business_date_from_timestamp
 
-from packages.application import personal_ui_store, sku_catalog
+from packages.application import onec_archive, personal_ui_store, sku_catalog
 from packages.application.change_registry import ensure_change_registry_schema
 from packages.application.ready_publication import record_source, ExpectedReady, replace_ready
 from packages.application.cost_price_upload import CostPriceUploadBlock, parse_cost_price_upload_payload
@@ -178,7 +178,12 @@ class RegistryUploadDbBackedRuntime:
         *,
         operational_db_path: Path | None = None,
         store_registry: StoreRegistry | None = None,
+        day_source_reader=None,
     ) -> None:
+        if day_source_reader is None:
+            from packages.application.day_source_reader import read_day_evidence
+            day_source_reader = read_day_evidence
+        self.day_source_reader = day_source_reader
         self.runtime_dir = Path(runtime_dir)
         self.store_registry = store_registry or StoreRegistry(self.runtime_dir)
         self.db_path = (
@@ -502,6 +507,7 @@ class RegistryUploadDbBackedRuntime:
             raise ReadyPublicationConflict("ready_current_book_operand_unavailable")
         from packages.application import ready_rollover
         from packages.business_time import default_business_as_of_date
+        day_input_pins = {}
         with readonly(self.db_path) as conn:
             check_expected(conn, expected)
             check_build_inputs(conn, build_inputs)
@@ -533,6 +539,18 @@ class RegistryUploadDbBackedRuntime:
                 plan = materialize(plan, runtime_dir=self.runtime_dir, now=publication_now,
                                    book=book, book_version=(fingerprint(book) if _prepared_book else expected_book),
                                    ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
+                from packages.application.day_sources import bind_material_inputs
+                from packages.application.day_source_reader import ready_evidence_reader
+                def read_bound(c, *, day):
+                    provider = self.day_source_reader
+                    reader = ready_evidence_reader(provider, day=day, business_day=publication_date,
+                        sources=plan.metadata["day_sources_v1"][day])
+                    proof = reader(c, day=day) if reader else None
+                    day_input_pins[day] = (provider, reader, getattr(proof, "version", None))
+                    return proof
+                plan = bind_material_inputs(plan, conn, now=publication_now, business_day=publication_date,
+                                            book=book if degraded is None else None,
+                                            evidence_reader=read_bound)
                 from packages.application.fbo_forward_cost_consumers import load_effects
                 forward_effects = load_effects(conn)
                 if forward_effects:
@@ -588,6 +606,27 @@ class RegistryUploadDbBackedRuntime:
             if management_cutoff is not None and not _retained_closed_replay:
                 plan, management_history_donor = retain_management_cost_history(
                     conn, plan=plan, expected=expected, cutoff=management_cutoff)
+            from packages.application.day_publication_protection import preserve_ready
+            # A previous gap must not mask this cycle's fresh value, including zero.
+            # Freeze sealed dates now and evaluate the incoming evidence on its own.
+            plan = preserve_ready(conn, expected, plan, sealed_only=True)
+            if not _retained_closed_replay:
+                from packages.application.day_material_coverage import attach_final_coverage
+                plan = attach_final_coverage(plan, runtime=self, state=current_state, connection=conn,
+                                             business_day=publication_date)
+        # The acceptance transaction must start after the material reader is released.
+        from packages.application.day_publication import finish_candidate
+        plan = finish_candidate(plan, current_state, refreshed_at)
+        # Retention is determined by the new acceptance. Do not carry a lost
+        # cell forward until its absence has been recorded. All downstream
+        # projections, including the ready-only writer, see the protected plan.
+        with readonly(self.db_path) as conn:
+            check_expected(conn, expected)
+            check_build_inputs(conn, build_inputs)
+            check_material(conn, material_inputs)
+            if capture_history(conn) != history_inputs:
+                raise ReadyPublicationConflict("ready_history_changed")
+            plan = preserve_ready(conn, expected, plan)
             rollover = [] if _retained_closed_replay else ready_rollover.prepare(
                 conn, plan=plan, expected=expected,
                 default_date=default_business_as_of_date(publication_now), degraded=degraded)
@@ -613,14 +652,30 @@ class RegistryUploadDbBackedRuntime:
         from packages.application import operator_policy_current_proxy
         current_proxy = [] if _retained_closed_replay else operator_policy_current_proxy.prepare(
             self.db_path, serialized_plan, day=publication_date, date_columns=plan.date_columns)
-        operation_id, attempt_id = "ready-" + uuid4().hex, "1"
+        from packages.application.day_publication import ready_operation
+        operation_id, attempt_id = ready_operation(plan.as_of_date) or "ready-" + uuid4().hex, "1"
         from packages.application.warehouse_business_projection import materialize_warehouse_business_projection_reconciliation
+
+        def verify_day_inputs(conn):
+            for source_day, (provider, reader, version) in day_input_pins.items():
+                if self.day_source_reader is not provider:
+                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
+                actual = reader(conn, day=source_day) if reader else None
+                if getattr(actual, "version", None) != version:
+                    raise ReadyPublicationConflict("ready_material_input_changed:day_evidence")
+
         with warehouse_functional_write_lock(self.runtime_dir, timeout_seconds=5), writer_lock(self.runtime_dir), _connect(self.db_path) as conn:
             conn.execute("PRAGMA busy_timeout=0")
             conn.execute("BEGIN IMMEDIATE")
             check_expected(conn, expected)
             if management_history_donor is not None:
                 check_expected(conn, management_history_donor)
+            verify_day_inputs(conn)
+            # A Ready-only publication can prove a rollback from its prepared
+            # intent. The separate book protocol does not allow that recovery.
+            guard_gap = bool(day_input_pins) and _prepared_book is None
+            if guard_gap:
+                generation = conn.execute("PRAGMA main.data_version").fetchone()[0]
             ready_rollover.check(conn, rollover)
             check_material(conn, material_inputs)
             check_build_inputs(conn, build_inputs)
@@ -642,6 +697,10 @@ class RegistryUploadDbBackedRuntime:
             check_expected(conn, expected)
             if management_history_donor is not None:
                 check_expected(conn, management_history_donor)
+            # On this same connection SQLite excludes our own commit. A
+            # concurrent commit requires a fresh check, never a blind retry.
+            if guard_gap and conn.execute("PRAGMA main.data_version").fetchone()[0] != generation:
+                verify_day_inputs(conn)
             ready_rollover.check(conn, rollover)
             check_material(conn, material_inputs)
             check_build_inputs(conn, build_inputs)
@@ -1985,6 +2044,18 @@ class RegistryUploadDbBackedRuntime:
                 }
             return _sheet_vitrina_user_config_row_to_dict(row)
 
+    def edit_sheet_vitrina_metric_config(
+        self, *, user_key: str, schema_version: int, updated_at: str, expected_revision: int | None,
+        edit: Callable[[Mapping[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        user = _normalize_required_storage_key(user_key, field_name="user_key")
+        if schema_version < 1:
+            raise ValueError("schema_version must be a positive integer")
+        _validate_timestamp(updated_at, field_name="updated_at")
+        with personal_ui_store.session(self) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return personal_ui_store.edit_metric_view(db, user, schema_version, edit, updated_at, expected_revision)
+
     def save_sheet_vitrina_user_config(
         self,
         *,
@@ -2855,6 +2926,7 @@ class RegistryUploadDbBackedRuntime:
         captured_at: str,
         payload: Any,
     ) -> None:
+        onec_archive.require_writable_source(source_key)
         _validate_timestamp(captured_at, field_name="captured_at")
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
@@ -2894,6 +2966,7 @@ class RegistryUploadDbBackedRuntime:
     ) -> dict[str, int]:
         """Atomically replace one bounded source/date window."""
 
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         _validate_timestamp(captured_at, field_name="captured_at")
@@ -3023,6 +3096,7 @@ class RegistryUploadDbBackedRuntime:
         date_from: str,
         date_to: str,
     ) -> int:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         if date_to < date_from:
@@ -3051,6 +3125,7 @@ class RegistryUploadDbBackedRuntime:
         captured_at: str,
         payload: Any,
     ) -> None:
+        onec_archive.require_writable_source(source_key)
         _validate_timestamp(captured_at, field_name="captured_at")
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with _connect(self.db_path) as conn:
@@ -3149,6 +3224,7 @@ class RegistryUploadDbBackedRuntime:
         date_to: str,
         snapshot_roles: list[str] | None = None,
     ) -> int:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         if date_to < date_from:
@@ -3189,6 +3265,7 @@ class RegistryUploadDbBackedRuntime:
         last_success_at: str | None,
         accepted_at: str | None,
     ) -> None:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(target_date, field_name="target_date")
         _validate_optional_timestamp(next_retry_at, field_name="next_retry_at")
         _validate_optional_timestamp(last_attempt_at, field_name="last_attempt_at")
@@ -3341,6 +3418,7 @@ class RegistryUploadDbBackedRuntime:
         date_from: str,
         date_to: str,
     ) -> int:
+        onec_archive.require_writable_source(source_key)
         _validate_iso_date(date_from, field_name="date_from")
         _validate_iso_date(date_to, field_name="date_to")
         if date_to < date_from:
@@ -8367,7 +8445,8 @@ class RegistryUploadDbBackedRuntime:
             statuses = source_statuses(conn)
             items = []
             for row in snapshot.items:
-                raw = {k: v for k, v in row.items() if k not in {"visible_in_table", "tags", "assortment_history"}}
+                projected = sku_catalog.public_settings(row)
+                raw = {k: v for k, v in row.items() if k not in projected}
                 items.append({**_nomenclature_item_to_dict(raw), **statuses.get(raw["item_id"], {}),
                               "operator_source_revision": digest(raw)})
             counts = Counter(row.get("product_type") for row in snapshot.items)
@@ -8618,7 +8697,7 @@ class RegistryUploadDbBackedRuntime:
                     prior = existing.get(item["item_id"])
                     settings = sku_catalog.merge_settings(
                         dict(prior) if prior is not None else {}, item.get("_catalog_patch", {}),
-                        hidden=bool(item.get("is_hidden")),
+                        hidden=bool(item.get("is_hidden")), item=item,
                     )
                     if prior is None and settings == "{}":
                         continue
@@ -14376,6 +14455,7 @@ def _ensure_schema_uncached(
     ensure_warehouse_business_projection_schema(conn)
     from packages.application.ready_publication import ensure_publication_schema
     ensure_publication_schema(conn)
+    onec_archive.ensure_archive(conn)
 
 
 def _ensure_column(

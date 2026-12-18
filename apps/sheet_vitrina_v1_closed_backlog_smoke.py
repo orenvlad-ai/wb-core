@@ -58,8 +58,6 @@ class BacklogTests(unittest.TestCase):
                     our_sku='fixture-' + str(row['nm_id']), is_active=True, created_at=STAMP, updated_at=STAMP))
         self.counters = {argument: Source(block.source_key) for argument, block in _build_counting_blocks().items()}
         self.counters.update(promo_live_source_block=Source('promo_by_price'))
-        # Archived ONEC is deliberately unavailable, never silently excluded
-        # from the full source request or turned into a zero operand.
         self.block = live.SheetVitrinaV1LivePlanBlock(self.runtime, now_factory=lambda: NOW,
             closed_day_web_source_sync=_NoopClosedDayWebSourceSync(), **self.counters)
         self.sources = SheetVitrinaCycleSources(self.block)
@@ -79,7 +77,7 @@ class BacklogTests(unittest.TestCase):
     def seed_closed_cache(self, day, omit=('seller_funnel_snapshot',)):
         for counter in self.counters.values():
             key = counter.source_key
-            if key in omit or key == 'onec_stocks': continue
+            if key in omit: continue
             result = counter.execute(SimpleNamespace(nm_ids=self.nm_ids, date=day)).result
             role = live.TEMPORAL_ROLE_ACCEPTED_CURRENT if key in live.CURRENT_SNAPSHOT_ONLY_ROLLOVER_SOURCE_KEYS else live.TEMPORAL_ROLE_ACCEPTED_CLOSED
             self.runtime.save_temporal_source_slot_snapshot(source_key=key, snapshot_date=day,
@@ -286,6 +284,240 @@ class BacklogTests(unittest.TestCase):
         with patch.object(self.block, '_load_slot_snapshot_status', side_effect=race):
             self.assertEqual(self.backlog._valid_anchor('seller_funnel_snapshot', DAYS[0], self.nm_ids), old)
         self.assertNotEqual(self.backlog._anchor('seller_funnel_snapshot', DAYS[0]), old)
+
+    def test_retired_source_cannot_mask_a_missing_active_source(self):
+        from packages.application.sheet_vitrina_v1_cycle import CycleStageFailure
+        handle = self.main()
+        proof = self.sources.collected_source_summary(handle)
+        self.assertTrue(proof['full_scope'])
+        self.assertNotIn('onec_stocks', {s['source_key'] for s in proof['slots']})
+        collected = self.sources._owned_collection(handle).sources
+        for key in list(collected.slots):
+            if key[0] == 'stocks':
+                del collected.slots[key]
+        slots = collected.effects['collection_diagnostics']['source_slots']
+        slots[:] = [s for s in slots if s['source_key'] != 'stocks']
+        with self.assertRaisesRegex(CycleStageFailure, 'collection_full_scope_incomplete'):
+            self.sources.collected_source_summary(handle)
+
+    def test_mixed_old_receipt_preserves_other_proofs_and_attempts(self):
+        value = self.backlog.collect(CYCLE)
+        a, b = (value['dates'][day] for day in DAYS)
+        original = deepcopy(a['sources'])
+        retired = dict(anchor=None, before=None, attempt_before=None, outcome='outcome_unknown')
+        a['sources']['onec_stocks'] = retired
+        b['sources'] = {'onec_stocks': retired}
+        b['state'] = 'pending'
+        a['deferred_reason'] = 'closed_operand_unavailable:onec_stocks:' + DAYS[0]
+        for state in ('planned', 'capturing', 'pending', 'accepted', 'ready', 'acknowledged'):
+            a['state'] = state
+            self.backlog._write(value)
+            before = self.backlog.path.read_bytes()
+            normalized = self.backlog.status()['dates']
+            self.assertEqual(list(normalized), [DAYS[0]])
+            self.assertEqual(normalized[DAYS[0]]['sources'], original)
+            self.assertEqual(normalized[DAYS[0]]['state'], state)
+            self.assertNotIn('deferred_reason', normalized[DAYS[0]])
+            self.assertEqual(self.backlog.path.read_bytes(), before)
+        a.update(state='capturing', deferred_reason='closed_operand_invalid:stocks:' + DAYS[0])
+        self.backlog._write(value)
+        self.assertEqual(self.backlog.status()['dates'][DAYS[0]]['deferred_reason'], a['deferred_reason'])
+        del a['deferred_reason']
+        self.backlog._write(value)
+        with patch.object(self.block, '_load_live_sources', side_effect=AssertionError('refetch')):
+            recovered = self.backlog.collect('3' * 32)
+        self.assertEqual(recovered['dates'][DAYS[0]]['sources'], original)
+        retired['anchor'] = {'digest': 'bad'}
+        self.backlog._write(value)
+        with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_receipt_invalid'):
+            self.backlog.status()
+
+    def _existing_column(self, day, key, anchor):
+        from packages.application.ready_publication import canonical
+        published = '2026-04-19T05:00:00Z'
+        bundle = self.runtime.load_current_state().bundle_version
+        consumed = {canonical([key, day, anchor['snapshot_role']]): anchor}
+        encoded = canonical(dict(metadata=dict(publication_inputs=dict(consumed=consumed))))
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute("INSERT INTO sheet_vitrina_v1_ready_snapshots (bundle_version, as_of_date, "
+                         "activated_at, snapshot_id, plan_version, refreshed_at, plan_json) VALUES(?,?,?,?,?,?,?)",
+                         (bundle, day, STAMP, 'prior', 'old', published, encoded))
+            conn.execute('INSERT INTO sheet_vitrina_v1_ready_publications '
+                         '(operation_id,attempt_id,kind,bundle_version,as_of_date,expected_digest,inputs_json,'
+                         'book_required,ready_required,state,after_digest,created_at,finished_at) '
+                         "VALUES(?,?,'ready',?,?,?, ?,0,1,'complete',?,?,?)",
+                         ('prior',day,bundle,day,'before',canonical(dict(build=dict(consumed=consumed))),
+                          'sha256:'+'c'*64,published,published))
+        return encoded
+
+    def test_exhausted_mixed_day_cannot_reacquire_a_published_source(self):
+        value = self.backlog.collect(CYCLE, include_retained=False)
+        day, key = DAYS[0], 'ads_compact'
+        anchor = self.backlog._anchor(key, day)
+        self._existing_column(day, key, anchor)
+        self.pending(day, key, attempt_count=5)
+        self.pending(day, 'stocks', state=live.CLOSURE_STATE_EXHAUSTED, attempt_count=6, last_attempt_at=STAMP)
+        value['dates'][day] = dict(state='pending', sources={
+            key: dict(anchor=anchor, before=None, attempt_before=None, outcome='accepted'),
+            'stocks': dict(anchor=None, before=None, attempt_before=None, outcome='backoff_or_exhausted')})
+        self.backlog._write(value)
+        with patch.object(self.block, '_load_live_sources', side_effect=AssertionError('duplicate request')):
+            for cycle in ('2'*32, '3'*32):
+                self.backlog = ClosedBacklog(self.sources)
+                result = self.backlog.collect(cycle, include_retained=False)
+                self.assertNotIn(day, result['dates'])
+                self.assertEqual(self.backlog._anchor(key, day), anchor)
+                self.assertNotIn(day, self.backlog._due())
+        files = list(self.runtime.runtime_dir.glob('closed-exhausted-*.json'))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_bytes())['dates'][day], value['dates'][day])
+
+    def _late_accepted(self):
+        from dataclasses import asdict
+        value = self.backlog.collect(CYCLE, include_retained=False)
+        day, key = DAYS[0], 'ads_compact'
+        anchor = self.backlog._anchor(key, day)
+        prior = dict(anchor, digest='sha256:'+'a'*64)
+        self._existing_column(day, key, prior)
+        self.runtime.save_temporal_source_closure_state(source_key=key, target_date=day,
+            slot_kind=live.TEMPORAL_SLOT_YESTERDAY_CLOSED, state=live.CLOSURE_STATE_EXHAUSTED,
+            attempt_count=6, next_retry_at=None, last_reason='ads_partial_observed_not_complete',
+            last_attempt_at=STAMP, last_success_at=None, accepted_at=STAMP)
+        attempt = asdict(self.runtime.load_temporal_source_closure_state(source_key=key, target_date=day,
+            slot_kind=live.TEMPORAL_SLOT_YESTERDAY_CLOSED))
+        value['dates'][day] = dict(state='accepted', sources={key: dict(anchor=anchor,
+            before=dict(prior, digest='sha256:'+'b'*64), attempt_before=None, latest_attempt=attempt, outcome='accepted')})
+        self.backlog._write(value)
+        return value, day, key
+
+    def test_exhausted_partial_cannot_replace_published_history_after_restart(self):
+        value, day, key = self._late_accepted()
+        with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_ready_source_not_consumed:ads_compact'):
+            self.backlog._ready_proof(value, day)
+        def saved():
+            with readonly(self.runtime.db_path) as conn:
+                return tuple(conn.execute('SELECT plan_json,refreshed_at FROM sheet_vitrina_v1_ready_snapshots '
+                                          'WHERE as_of_date=?', (day,)).fetchone())
+        before = saved()
+        with patch.object(self.block, '_load_live_sources', side_effect=AssertionError('no old-date request')):
+            for cycle in ('2'*32, '3'*32):
+                self.backlog = ClosedBacklog(self.sources)
+                result = self.backlog.collect(cycle, include_retained=False)
+                warnings = self.backlog.prepare_retained(cycle)
+                if cycle == '2'*32:
+                    self.assertEqual(warnings, (dict(date=day, source_key='closed_ready',
+                        policy='closed_ready_source_not_consumed:ads_compact'),))
+                self.assertNotIn(day, self.backlog.status()['dates'])
+                self.assertIn(DAYS[1], result['dates'])
+                self.assertEqual(saved(), before)
+                self.assertEqual(self.backlog._anchor(key, day), value['dates'][day]['sources'][key]['anchor'])
+        files = list(self.runtime.runtime_dir.glob('closed-unresolved-*.json'))
+        self.assertEqual(len(files), 1)
+        evidence = json.loads(files[0].read_bytes())
+        self.assertEqual(evidence['dates'][day], value['dates'][day])
+        self.assertEqual(evidence['exhausted'][key]['attempt_count'], 6)
+        self.assertEqual(evidence['unresolved'], 'closed_ready_source_not_consumed:ads_compact')
+
+        self.assertNotEqual(evidence['publication']['after_digest'], evidence['publication']['observed_digest'])
+        self.assertEqual(self.backlog.publication_dates(), ())
+
+    def test_exhausted_isolation_requires_exact_attempt_and_preexisting_publication(self):
+        value, day, key = self._late_accepted()
+        item = value['dates'][day]
+        def check():
+            return self.backlog._late_partial(value, day, item, '2026-04-19')
+        self.assertIsNotNone(check())
+        self.assertIsNone(self.backlog._late_partial(value, day, item, day))
+        for field in ('ready', 'retained_replay', 'previous_ready', 'deferred_reason'):
+            item[field] = {}
+            self.assertIsNone(check())
+            del item[field]
+        original = deepcopy(item)
+        for changes in (dict(outcome='outcome_unknown'), dict(before=None), dict(before=item['sources'][key]['anchor'])):
+            item['sources'][key].update(changes)
+            self.assertIsNone(check())
+            item.update(deepcopy(original))
+        item['sources'][key]['latest_attempt']['attempt_count'] += 1
+        self.assertIsNone(check())
+        item.update(original)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute("UPDATE sheet_vitrina_v1_ready_publications SET state='prepared'")
+        self.assertIsNone(check())
+        self.assertEqual(self.backlog.prepare_retained(CYCLE), ())
+        self.assertIn(day, self.backlog.status()['dates'])
+        with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_ready_source_not_consumed'):
+            self.backlog.record_ready(day)
+
+    def test_exhausted_isolation_does_not_bind_a_different_capture_time(self):
+        value, day, key = self._late_accepted()
+        changed = '2026-04-20T08:00:01Z'
+        attempt = value['dates'][day]['sources'][key]['latest_attempt']
+        attempt.update(accepted_at=changed, last_attempt_at=changed)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('UPDATE temporal_source_closure_state SET accepted_at=?,last_attempt_at=? '
+                         'WHERE source_key=? AND target_date=?', (changed,changed,key,day))
+        self.backlog._write(value)
+        self.assertEqual(self.backlog.prepare_retained(CYCLE), ())
+        self.assertIn(day, self.backlog.status()['dates'])
+        self.assertFalse(self.backlog._unresolved_path(day).exists())
+
+    def test_exhausted_restart_planned_cannot_send_after_ready_or_isolation(self):
+        value = self.backlog.collect(CYCLE, include_retained=False)
+        day, key = DAYS[0], 'ads_compact'
+        self.pending(day, key, attempt_count=5)
+        self._existing_column(day, key, self.backlog._anchor(key, day))
+        value['dates'][day] = dict(state='planned', sources={key: dict(
+            anchor=None, before=None, attempt_before=None, outcome='planned')})
+        self.backlog._write(value)
+        with patch.object(self.block, '_load_live_sources', side_effect=AssertionError('duplicate request')):
+            resumed = ClosedBacklog(self.sources).collect('2'*32, include_retained=False)
+            self.assertEqual(resumed['dates'][day]['deferred_reason'], 'closed_publication_already_exists:'+day)
+            self.assertEqual(resumed['dates'][day]['sources'], value['dates'][day]['sources'])
+            with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+                conn.execute('DELETE FROM sheet_vitrina_v1_ready_snapshots WHERE as_of_date=?', (day,))
+            self.backlog._unresolved_path(day).write_text('{}')
+            with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_unresolved_receipt_changed'):
+                ClosedBacklog(self.sources).collect('3'*32, include_retained=False)
+            self.assertEqual(self.backlog.status()['dates'][day]['sources'], value['dates'][day]['sources'])
+
+    def test_exhausted_isolation_restart_after_archive_before_detach(self):
+        value, day, key = self._late_accepted()
+        with patch.object(self.backlog, '_write', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                self.backlog.prepare_retained(CYCLE)
+        path = self.backlog._unresolved_path(day)
+        saved = path.read_bytes()
+        self.assertIn(day, self.backlog.status()['dates'])
+        path.write_text('{}')
+        with self.assertRaisesRegex(ClosedBacklogConflict, 'closed_unresolved_receipt_changed'):
+            self.backlog.prepare_retained(CYCLE)
+        self.assertIn(day, self.backlog.status()['dates'])
+        path.write_bytes(saved)
+        restarted = ClosedBacklog(self.sources)
+        self.assertTrue(restarted.prepare_retained(CYCLE))
+        self.assertNotIn(day, restarted.status()['dates'])
+        self.assertEqual(path.read_bytes(), saved)
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('DELETE FROM sheet_vitrina_v1_ready_snapshots WHERE as_of_date=?', (day,))
+        self.pending(day, key)
+        self.assertNotIn(day, restarted._due())
+
+    def test_old_pending_is_preserved_without_occupying_a_slot(self):
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute("UPDATE temporal_source_closure_state SET source_key='onec_stocks' WHERE target_date=?", (DAYS[0],))
+        self.assertEqual(set(self.backlog._due()), {DAYS[1]})
+        with self.assertRaisesRegex(ValueError, '1С'):
+            self.pending(DAYS[0], key='onec_stocks')
+        value = self.backlog.collect(CYCLE)
+        self.assertEqual(self.counters['seller_funnel_block'].request_dates, [DAYS[1]])
+        value['dates'][DAYS[1]]['sources'] = {'onec_stocks': dict(anchor=None, before=None, outcome='planned')}
+        self.backlog._write(value)
+        self.assertEqual(self.backlog.status()['dates'], {})
+        self.assertFalse(self.backlog.collect('4' * 32)['dates'])
+        self.assertEqual(self.backlog.prepare_retained('4' * 32), ())
+        with readonly(self.runtime.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT state, attempt_count FROM temporal_source_closure_state WHERE source_key='onec_stocks'").fetchone()[:],
+                             (live.CLOSURE_STATE_PENDING, 0))
 
     def test_main_scope_cannot_be_partial_or_foreign(self):
         self.backlog.collect(CYCLE)

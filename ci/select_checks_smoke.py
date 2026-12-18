@@ -275,7 +275,11 @@ def boundary_checks():
         plan = build_plan_from_paths(pull_request=20, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: (root / p).is_file())
         assert plan['commands'] == [['python3', 'apps/web_vitrina_dated_source_quality_smoke.py'],
-                                    ['python3', 'apps/web_vitrina_history_activation_smoke.py']], plan
+                                    ['python3', 'apps/sheet_vitrina_v1_weighted_seller_price_smoke.py'],
+                                    ['python3', 'apps/web_vitrina_history_activation_smoke.py'],
+                                    ['python3', 'apps/metric_day_completeness_smoke.py'],
+                                    ['python3', 'apps/metric_day_inputs_smoke.py'],
+                                    ['python3', 'apps/metric_day_transfer_smoke.py']], plan
         assert plan['pip'] == ['openpyxl==3.1.5'], plan
     # Every newly pinned policy formula input must select the existing guard.
     pinned_policy = ("packages/application/historical_dated_inputs.py",
@@ -802,7 +806,11 @@ def fbs_overhead_presentation_dependency_checks():
         plan = build_plan_from_paths(pull_request=1568, base=BASE, head=HEAD,
             paths=[path], file_exists=lambda _, p: p in {script, owner, sibling})
         verify_plan(plan)
-        assert plan["pip"] == ["openpyxl==3.1.5"], plan
+        expected = ["openpyxl==3.1.5"]
+        if path == owner:
+            expected.extend(["pypdf==6.4.1", "reportlab==4.4.5"])
+            assert plan["commands"].count(["python3", "apps/ff_pool_overhead_apply_smoke.py"]) == 1, plan
+        assert plan["pip"] == expected, plan
         assert plan["commands"].count(["python3", script]) == 1, plan
 
     # This PR is selected by its trusted base map. The CI contract delta
@@ -811,6 +819,7 @@ def fbs_overhead_presentation_dependency_checks():
     trusted = deepcopy(trusted)
     del trusted["command_dependencies"]["fbs_overhead_presentation_imports"]
     del trusted["groups"]["fbs_overhead_presentation"]
+    del trusted["groups"]["ff_pool_overhead_apply"]
     with patch.object(select_checks, "load_map", return_value=(trusted, mapping_sha)):
         plan = build_plan_from_paths(pull_request=1568, base=BASE, head=HEAD,
             paths=[owner, script, "ci/checks.json", "ci/select_checks_smoke.py"],
@@ -886,7 +895,9 @@ def buyout_percent_dependency_checks():
         verify_plan(plan)
         expected_groups = ["buyout_percent"]
         if path == source:
-            expected_groups.append("web_vitrina_history_activation")
+            expected_groups.extend(["day_closure_integration", "day_metric_sources", "web_vitrina_history_activation"])
+            for script in ("day_bundle_cycle", "day_sources", "day_source_reader", "day_publication_inputs"):
+                assert plan["commands"].count(["python3", f"apps/{script}_smoke.py"]) == 1, plan
         assert plan["groups"] == expected_groups, plan
         assert plan["pip"] == ["openpyxl==3.1.5"], plan
         assert plan["commands"].count(["python3", smoke]) == 1, plan

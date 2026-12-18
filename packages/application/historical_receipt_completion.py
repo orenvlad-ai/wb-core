@@ -372,7 +372,7 @@ def _finalize(runtime,request,*,config,finance,now,expected):
     # Native object verification after child reaping and before completion.
     today=current_business_date_iso(now);first=min(receipt.dates[0],(datetime.fromisoformat(today)-timedelta(days=13)).date().isoformat())
     adapter=LiveNativeAdapter(db_path=runtime.db_path,runtime_dir=runtime.runtime_dir,cache_dir=config.candidate_root/'proofs',
-        now=now,date_from=first,date_to=today,formula_epoch=config.formula_epoch)
+        now=now,date_from=first,date_to=today,formula_epoch=config.formula_epoch,historical_receipt=receipt)
     observed=receipt.validate_native_readonly(adapter=adapter,store=HistoryStore(config.candidate_root/'history'),now=now)
     del adapter;gc.collect()
     manifest,diagnostics=receipt._read();ack=diagnostics.get('historical_history_ack')
@@ -423,7 +423,7 @@ def _readback_native(runtime,request,attempt,ack):
     require(receipt.binding()==expected['binding'] and receipt.validate_sources_readonly(now=now)==expected['sources'],'tail_readback_source_changed')
     today=current_business_date_iso(now);first=min(receipt.dates[0],(datetime.fromisoformat(today)-timedelta(days=13)).date().isoformat())
     adapter=LiveNativeAdapter(db_path=runtime.db_path,runtime_dir=runtime.runtime_dir,cache_dir=config.candidate_root/'proofs',
-        now=now,date_from=first,date_to=today,formula_epoch=config.formula_epoch)
+        now=now,date_from=first,date_to=today,formula_epoch=config.formula_epoch,historical_receipt=receipt)
     observed=receipt.validate_native_readonly(adapter=adapter,store=HistoryStore(config.candidate_root/'history'),now=now)
     require(ack and ack.get('manifest_digest')==expected['binding']['digest'] and ack.get('native')==observed['native'],'tail_readback_history_changed')
     del receipt,adapter;gc.collect()

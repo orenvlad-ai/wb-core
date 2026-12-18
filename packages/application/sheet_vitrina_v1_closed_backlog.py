@@ -27,6 +27,11 @@ class ClosedBacklogConflict(ValueError):
     """A specific old operand/publication is unavailable or changed."""
 
 
+def _valid_digest(value):
+    return (isinstance(value, str) and value.startswith('sha256:') and len(value) == 71
+            and all(c in '0123456789abcdef' for c in value[7:]))
+
+
 def require_cycle_owner(runtime):
     if require_heavy_owner(runtime.runtime_dir).operation != 'cycle':
         raise RuntimeError('closed_backlog_requires_cycle_owner')
@@ -96,7 +101,7 @@ class ClosedBacklog:
                         raise ClosedBacklogConflict('closed_receipt_invalid')
                 count += len(item['sources'])
                 for key, source in item['sources'].items():
-                    if key not in live.SOURCE_TEMPORAL_POLICIES or key in {live.OWN_PRODUCT_CAPITAL_SOURCE_KEY, 'cost_price', live.SKU_ACTION_SOURCE_KEY}:
+                    if (key != live.ONEC_STOCKS_SOURCE_KEY and key not in live.SOURCE_TEMPORAL_POLICIES) or key in {live.OWN_PRODUCT_CAPITAL_SOURCE_KEY, 'cost_price', live.SKU_ACTION_SOURCE_KEY}:
                         raise ClosedBacklogConflict('closed_receipt_invalid')
                     if 'attempt_scope_fingerprint' in source:
                         fingerprint = source['attempt_scope_fingerprint']
@@ -117,6 +122,17 @@ class ClosedBacklog:
         except (OSError, KeyError, TypeError, AttributeError, ValueError) as exc:
             if isinstance(exc, ClosedBacklogConflict): raise
             raise ClosedBacklogConflict('closed_receipt_invalid') from exc
+        # Interpret v1 receipts from before 1C retirement only after validating
+        # every anchor. Do not mark attempts successful, rebase other anchors
+        # or reset a mixed capturing/ready obligation. Status stays read-only.
+        for day, item in list(value['dates'].items()):
+            item['sources'].pop(live.ONEC_STOCKS_SOURCE_KEY, None)
+            if not item['sources']:
+                del value['dates'][day]
+                continue
+            if item.get('deferred_reason', '').startswith((
+                    'closed_operand_unavailable:onec_stocks:', 'closed_operand_invalid:onec_stocks:')):
+                del item['deferred_reason']
         return value
 
     def _write(self, value):
@@ -137,7 +153,7 @@ class ClosedBacklog:
         finally:
             Path(temporary).unlink(missing_ok=True)
 
-    def _due(self):
+    def _due(self, *, exclude=()):
         """SQL bounds eligible metadata before applying canonical due semantics."""
         now = self.sources.block.now_factory()
         today = live.current_business_date_iso(now)
@@ -147,13 +163,26 @@ class ClosedBacklog:
         keys = sorted(live.HISTORICAL_CLOSED_DAY_SOURCE_KEYS - {live.OWN_PRODUCT_CAPITAL_SOURCE_KEY})
         placeholders = ','.join('?' for _ in keys)
         where = f'''source_key IN ({placeholders}) AND slot_kind=? AND target_date<? AND
-            ((state IN ({','.join('?' for _ in live.CLOSURE_PENDING_STATES)}) AND
-               (next_retry_at IS NULL OR julianday(next_retry_at)<=julianday(?))) OR
-             (source_key='fin_report_daily' AND state=? AND target_date>='2026-09-12'
-               AND last_attempt_at IS NOT NULL AND date(last_attempt_at,'+5 hours')<?))'''
+            state IN ({','.join('?' for _ in live.CLOSURE_PENDING_STATES)}) AND
+            (next_retry_at IS NULL OR julianday(next_retry_at)<=julianday(?))'''
         args = (*keys, live.TEMPORAL_SLOT_YESTERDAY_CLOSED, yesterday,
-                *sorted(live.CLOSURE_PENDING_STATES), now.isoformat(), live.CLOSURE_STATE_EXHAUSTED, today)
+                *sorted(live.CLOSURE_PENDING_STATES), now.isoformat())
+        if exclude:
+            where += f" AND target_date NOT IN ({','.join('?' for _ in exclude)})"
+            args += tuple(exclude)
         with readonly(self.runtime.db_path) as conn:
+            from packages.application.day_publication import legacy_date_filter
+            where += legacy_date_filter(conn, 'target_date')
+            conn.create_function('closed_isolated', 1, lambda day: int(os.path.lexists(self._unresolved_path(day))))
+            where += ' AND NOT closed_isolated(target_date)'
+            # The generic queue can create a missing column, never replace an
+            # existing one. Enrol approved retained replays separately. Filter
+            # before LIMIT so old published days cannot starve missing days.
+            where += ''' AND NOT EXISTS (
+                SELECT 1 FROM registry_upload_current_state current
+                JOIN sheet_vitrina_v1_ready_snapshots published
+                ON published.bundle_version=current.bundle_version
+                WHERE current.slot=1 AND published.as_of_date=temporal_source_closure_state.target_date)'''
             days = [row[0] for row in conn.execute('SELECT target_date FROM temporal_source_closure_state WHERE '
                 + where + ' GROUP BY target_date ORDER BY MIN(COALESCE(last_attempt_at,\'\')),target_date LIMIT 2', args)]
             if not days:
@@ -169,6 +198,126 @@ class ClosedBacklog:
             if live._closure_attempt_is_due(state, now):
                 result[state.target_date].append(state.source_key)
         return {day: keys for day, keys in result.items() if keys}
+
+    def _unresolved_path(self, day):
+        return self.path.with_name('closed-unresolved-' + date.fromisoformat(day).isoformat() + '.json')
+
+    def _late_partial(self, value, day, item, yesterday):
+        """Recognize a spent partial re-fetch *after* an existing publication.
+
+        This is evidence of a conflict, never proof of Ready or a History ack.
+        Only the ordinary single-source ads retry can enter this path.
+        """
+        key = 'ads_compact'
+        if (day >= yesterday or set(item) != {'sources', 'state'} or item['state'] != 'accepted'
+                or set(item['sources']) != {key}
+                or value.get('collection_bundle_version') != value['bundle_version']):
+            return None
+        source = item['sources'][key]
+        anchor, before = source['anchor'], source['before']
+        attempt = source.get('latest_attempt')
+        if (not anchor or not before or anchor == before or source['outcome'] != 'accepted'
+                or not attempt or attempt['state'] != live.CLOSURE_STATE_EXHAUSTED
+                or attempt['attempt_count'] < len(live.CLOSURE_RETRY_BACKOFF_MINUTES)
+                or attempt['last_reason'] != 'ads_partial_observed_not_complete'
+                or attempt['next_retry_at'] or not attempt['accepted_at']
+                or attempt['accepted_at'] != attempt['last_attempt_at']):
+            return None
+        from packages.application.sheet_vitrina_v1_closed_ready_repair import MAX_READY_BYTES
+        identity = value['bundle_version'], day
+        with readonly(self.runtime.db_path) as conn:
+            if self._anchor(key, day, connection=conn) != anchor:
+                raise ClosedBacklogConflict('closed_accepted_source_changed:' + key)
+            state = conn.execute('SELECT * FROM temporal_source_closure_state '
+                'WHERE source_key=? AND target_date=? AND slot_kind=?',
+                (key, day, live.TEMPORAL_SLOT_YESTERDAY_CLOSED)).fetchone()
+            if not state or dict(state) != attempt:
+                return None
+            captured = conn.execute('SELECT captured_at FROM temporal_source_slot_snapshots '
+                'WHERE source_key=? AND snapshot_date=? AND snapshot_role=?',
+                (key, day, anchor['snapshot_role'])).fetchone()
+            if not captured or captured[0] != attempt['accepted_at']:
+                return None
+            row = conn.execute("""SELECT snapshot_id,refreshed_at,plan_json FROM sheet_vitrina_v1_ready_snapshots
+                WHERE bundle_version=? AND as_of_date=? AND julianday(refreshed_at)<julianday(?)
+                AND length(CAST(plan_json AS BLOB))<=?""", (*identity, attempt['accepted_at'], MAX_READY_BYTES)).fetchone()
+            if not row:
+                return None
+            inputs = json.loads(row['plan_json']).get('metadata', {}).get('publication_inputs', {})
+            old = inputs.get('consumed', {}).get(canonical([key, day, anchor['snapshot_role']]))
+            if (not old or old == anchor or old != dict(anchor, digest=old.get('digest'))
+                    or not _valid_digest(old.get('digest'))):
+                return None
+            # An unfinished/newer operation, ambiguous identity or a different
+            # build is not the prior publication we are allowed to isolate.
+            publications = conn.execute("""SELECT operation_id,attempt_id,after_digest,inputs_json,state,finished_at
+                FROM sheet_vitrina_v1_ready_publications WHERE bundle_version=? AND as_of_date=?
+                AND ready_required=1 AND (state!='complete' OR finished_at IS NULL OR
+                julianday(finished_at)>=julianday(?)) LIMIT 2""", (*identity, row['refreshed_at'])).fetchall()
+            if len(publications) != 1:
+                return None
+            proof = dict(publications[0])
+            if (proof['state'] != 'complete' or proof['finished_at'] != row['refreshed_at']
+                    or not _valid_digest(proof['after_digest']) or json.loads(proof.pop('inputs_json')).get('build') != inputs):
+                return None
+            proof.update(snapshot_id=row['snapshot_id'], observed_digest=digest(row['plan_json']), consumed=old)
+        # Preserve both hashes even when they disagree. Never certify this row.
+        return dict(unresolved='closed_ready_source_not_consumed:' + key, publication=proof,
+                    exhausted={key: attempt}, dates={day: item}, schema_version=value['schema_version'],
+                    cycle_id=value['cycle_id'], authority=value['authority'], bundle_version=value['bundle_version'],
+                    collection_bundle_version=value['collection_bundle_version'])
+
+    def _isolate_late_partials(self, value, yesterday):
+        from packages.application.web_vitrina_history_store import _atomic
+        warnings = []
+        for day, item in list(value['dates'].items()):
+            record = self._late_partial(value, day, item, yesterday)
+            path = self._unresolved_path(day)
+            if path.is_symlink():
+                raise ClosedBacklogConflict('closed_unresolved_receipt_unsafe')
+            if record is None:
+                if path.exists():
+                    raise ClosedBacklogConflict('closed_unresolved_receipt_changed')
+                continue
+            if not path.exists():
+                _atomic(path, record)
+            if (not path.is_file() or path.stat().st_size > MAX_BYTES * 2
+                    or canonical(json.loads(path.read_bytes())) != canonical(record)):
+                raise ClosedBacklogConflict('closed_unresolved_receipt_changed')
+            warnings.append(dict(source_key='closed_ready', date=day, policy=record['unresolved']))
+            del value['dates'][day]
+        if warnings:
+            self._write(value)
+        return warnings
+
+    def _release_exhausted(self, value):
+        """Free only proven terminal slots. Never drop an unknown attempt or a Ready debt."""
+        from packages.application.web_vitrina_history_store import _atomic
+        released = []
+        for day, item in list(value['dates'].items()):
+            if item['state'] != 'pending' or item.get('previous_ready') or item.get('retained_replay'):
+                continue
+            missing = {k: s for k, s in item['sources'].items() if not s['anchor']}
+            if not missing or any(s['outcome'] in {'capturing', 'outcome_unknown'} for s in missing.values()):
+                continue
+            attempts = {key: self.runtime.load_temporal_source_closure_state(source_key=key,
+                target_date=day, slot_kind=live.TEMPORAL_SLOT_YESTERDAY_CLOSED) for key in missing}
+            if any(not state or state.state != live.CLOSURE_STATE_EXHAUSTED for state in attempts.values()):
+                continue
+            # The source-owned rows stay in place, including reason and count.
+            # Archive the mixed receipt (also its exact accepted anchors) before
+            # releasing capacity. Repeating after a crash finds the same file.
+            record = {**value, 'dates': {day: item}, 'exhausted': {k: asdict(s) for k, s in attempts.items()}}
+            path = self.path.with_name('closed-exhausted-' + digest(canonical(record))[7:] + '.json')
+            if not path.exists():
+                _atomic(path, record)
+            if path.is_symlink() or canonical(json.loads(path.read_bytes())) != canonical(record):
+                raise ClosedBacklogConflict('closed_exhausted_receipt_changed')
+            del value['dates'][day]
+            released.append(day)
+        if released:
+            self._write(value)
+        return released
 
     def _anchor(self, key, day, *, connection=None):
         role = (live.TEMPORAL_ROLE_ACCEPTED_CURRENT if key in live.CURRENT_SNAPSHOT_ONLY_ROLLOVER_SOURCE_KEYS
@@ -304,6 +453,7 @@ class ClosedBacklog:
             from packages.application.sheet_vitrina_v1_closed_ready_repair import retained_candidates
             yesterday = (date.fromisoformat(live.current_business_date_iso(now)) - timedelta(days=1)).isoformat()
             repairs = retained_candidates(self, yesterday=yesterday) if include_retained else {}
+            repairs = {day: r for day, r in repairs.items() if not os.path.lexists(self._unresolved_path(day))}
             selected = dict(list({**{day: list(item['anchors']) for day, item in repairs.items()},
                 **{day: keys for day, keys in selected.items() if day not in repairs}}.items())[:2])
             value = dict(schema_version=1, cycle_id=cycle_id, bundle_version=current.bundle_version,
@@ -326,7 +476,32 @@ class ClosedBacklog:
         value["catalog_attempt"] = cycle_catalog.public()
         if not self._reconcile_publication_context(value, current, enabled):
             return deepcopy(value)
+        processed = set()
+        while True:
+            released = self._release_exhausted(value)
+            processed.update(released)
+            if released and not retained_only and len(processed) < MAX_SOURCES:
+                for day, keys in self._due(exclude=tuple(set(value['dates']) | processed)).items():
+                    if len(value['dates']) >= 2:
+                        break
+                    keys = sorted(live._expand_selected_source_keys_for_dependencies(set(keys)))
+                    if sum(len(item['sources']) for item in value['dates'].values()) + len(keys) > MAX_SOURCES:
+                        break
+                    value['dates'][day] = dict(state='planned', sources={key: dict(anchor=None, before=None,
+                        attempt_before=None, outcome='planned') for key in keys})
+                value['catalog_attempt'] = load_cycle_scopes(self.runtime.db_path,
+                    legacy_config=enabled, registry_config=current.config_v2, dates=list(value['dates'])).public()
+                self._write(value)
+            outstanding = set(value['dates']) - processed
+            if not outstanding:
+                return deepcopy(value)
+            self._collect_selected(value, block, enabled, now, outstanding)
+            processed.update(outstanding)
+
+    def _collect_selected(self, value, block, enabled, now, outstanding):
         for day, item in value['dates'].items():
+            if day not in outstanding:
+                continue
             if item['state'] == 'acknowledged':
                 continue
             if day >= (date.fromisoformat(live.current_business_date_iso(now)) - timedelta(days=1)).isoformat():
@@ -353,11 +528,25 @@ class ClosedBacklog:
                 if (was_uncertain or source['outcome'] in {'capturing', 'outcome_unknown'}) and (state is None or asdict(state) == source['attempt_before']):
                     source['outcome'] = 'outcome_unknown'
                     continue
-                if live._closure_attempt_is_due(state, now):
+                if (state is None or state.state != live.CLOSURE_STATE_EXHAUSTED) and live._closure_attempt_is_due(state, now):
                     eligible.append(key)
                 else:
                     source['outcome'] = 'backoff_or_exhausted'
             if eligible:
+                # A planned receipt can predate both the deployment and a
+                # publication. Recheck at the send boundary, including restart.
+                if os.path.lexists(self._unresolved_path(day)):
+                    raise ClosedBacklogConflict('closed_unresolved_receipt_changed')
+                with readonly(self.runtime.db_path) as conn:
+                    current = conn.execute('SELECT bundle_version FROM registry_upload_current_state WHERE slot=1').fetchone()
+                    if not current or current[0] != value['bundle_version']:
+                        raise ClosedBacklogConflict('closed_source_bundle_changed')
+                    published = conn.execute('SELECT 1 FROM sheet_vitrina_v1_ready_snapshots '
+                        'WHERE bundle_version=? AND as_of_date=?', (current[0], day)).fetchone()
+                if published:
+                    item['deferred_reason'] = 'closed_publication_already_exists:' + day
+                    self._write(value)
+                    continue
                 for key in eligible:
                     source = item['sources'][key]
                     source['before'] = self._anchor(key, day)
@@ -385,7 +574,6 @@ class ClosedBacklog:
             if item['state'] not in {'ready', 'acknowledged'}:
                 item['state'] = 'accepted' if all(v['anchor'] for v in item['sources'].values()) else 'pending'
             self._write(value)
-        return deepcopy(value)
 
     def prepare_retained(self, cycle_id):
         """Late source-free admission, after warehouse ownership has settled.
@@ -408,13 +596,14 @@ class ClosedBacklog:
             raise ClosedBacklogConflict('closed_source_authority_changed')
         if value['bundle_version'] != current.bundle_version:
             raise ClosedBacklogConflict('closed_source_bundle_changed')
+        warnings = self._isolate_late_partials(value, yesterday)
         # Acknowledged retained work has no outstanding source/Ready/native
         # obligation. Recycle only those slots, leaving unresolved dates exact.
         value['dates'] = {day: item for day, item in value['dates'].items()
             if not (item['state'] == 'acknowledged' and 'retained_replay' in item)}
         for day, candidate in sorted(candidates.items()):
             source_count = sum(len(item['sources']) for item in value['dates'].values())
-            if (day in value['dates'] or len(value['dates']) >= 2
+            if (os.path.lexists(self._unresolved_path(day)) or day in value['dates'] or len(value['dates']) >= 2
                     or source_count + len(candidate['anchors']) > MAX_SOURCES):
                 continue
             value['dates'][day] = dict(state='accepted',
@@ -424,10 +613,9 @@ class ClosedBacklog:
         selected = [(day, item) for day,item in value['dates'].items()
             if 'retained_replay' in item and item['state'] not in {'ready','acknowledged'}]
         if not selected:
-            return ()
+            return tuple(warnings)
         from packages.application.fbs_accounting_historical_history import pending_receipt
         pending = pending_receipt(self.runtime)
-        warnings = []
         for day, item in selected:
             item.pop('deferred_reason', None)
             try:

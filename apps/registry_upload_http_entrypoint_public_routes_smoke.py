@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import socket
+import time
+from contextlib import contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -14,9 +21,13 @@ if str(ROOT) not in sys.path:
 
 import apps.registry_upload_http_entrypoint_hosted_runtime as hosted_runtime  # noqa: E402
 from packages.adapters.registry_upload_http_entrypoint import (  # noqa: E402
+    DEFAULT_MANAGEMENT_TAX_PATH,
+    DEFAULT_POLICY_OPERATIONS_PATH,
     DEFAULT_PROXY_V4_PARAMETERS_PATH,
     DEFAULT_PROXY_V4_PARAMETERS_PREVIEW_PATH,
+    DEFAULT_VITRINA_DAY_INDICATOR_PATH,
     WEB_AUTH_SECTION_SETTINGS,
+    WEB_AUTH_SECTION_VITRINA,
     _required_section_for_path,
 )
 
@@ -176,6 +187,31 @@ def main() -> None:
         manifest,
         proxy_pass_url="http://127.0.0.1:8765",
     )
+    day_path = "/v1/sheet-vitrina-v1/web-vitrina/day-indicator"
+    day_route = route_for(day_path)
+    if (day_path != DEFAULT_VITRINA_DAY_INDICATOR_PATH or not day_route
+            or day_route["match"] != "exact" or day_route["methods"] != ["GET"]
+            or day_route.get("proxy_pass_url")):
+        raise AssertionError("Day indicator must publish only the exact GET on the authenticated listener")
+    if any(route_for(day_path + suffix) for suffix in ("/", "/extra", "-extra")):
+        raise AssertionError("Day indicator must not publish adjacent paths")
+    if _required_section_for_path(day_path) != WEB_AUTH_SECTION_VITRINA:
+        raise AssertionError("Day indicator must retain Vitrina permissions")
+    _check_day_indicator_read(manifest, day_path)
+    tax_receipts = DEFAULT_POLICY_OPERATIONS_PATH + "management_tax/"
+    for path, match, methods in (
+        (DEFAULT_MANAGEMENT_TAX_PATH, "exact", {"GET", "POST"}),
+        (tax_receipts, "prefix", {"GET"}),
+    ):
+        request = path if match == "exact" else path + "oppolicy_" + "a" * 32
+        route = route_for(request)
+        if not route or route["path"] != path or route["match"] != match or set(route["methods"]) != methods:
+            raise AssertionError(f"Missing or incorrect management tax route for {request}")
+        if _required_section_for_path(request) != WEB_AUTH_SECTION_SETTINGS:
+            raise AssertionError(f"Management tax requires settings access for {request}")
+        location = ("location = " if match == "exact" else "location ^~ ") + path + " {"
+        if rendered.count(location) != 1:
+            raise AssertionError(f"Management tax location missing or duplicated for {path}")
     # Monitoring must reach the authenticated application through the public
     # listener. Exact routes must not expose arbitrary monitor descendants.
     for path, method in (
@@ -599,6 +635,8 @@ def main() -> None:
         raise AssertionError(f"EU target must probe the current HTTPS domain, got {eu_target.public_base_url}")
     if eu_target.nginx_public_routes is None:
         raise AssertionError("EU target must publish managed nginx public routes")
+    if ROOT / eu_target.nginx_public_routes.manifest_path != MANIFEST:
+        raise AssertionError("EU deploy must publish the tested route allowlist")
     eu_server_names = list(hosted_runtime._nginx_server_names_for_target(eu_target))
     if eu_server_names != ["89.191.226.88", "api.selleros.pro"]:
         raise AssertionError(f"EU target must publish IP and current domain server_names, got {eu_server_names}")
@@ -728,6 +766,102 @@ def main() -> None:
     print("public_route_deploy_dry_run: ok")
     print("public_route_eu_target_https_domain: ok -> api.selleros.pro + TLS configured")
     print("current_live_publication_invariant: ok -> bad current-live targets fail before mutation")
+
+
+@contextmanager
+def _day_listener(location: str, upstream: str):
+    """Also exercise the rendered location over the wire where nginx is installed."""
+    from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import _reserve_free_port
+
+    nginx = shutil.which("nginx")
+    if not nginx:
+        print("day_indicator: nginx unavailable, checking rendered routing and app permissions separately")
+        yield upstream
+        return
+    with TemporaryDirectory(prefix="day-nginx-") as tmp:
+        port = _reserve_free_port()
+        (Path(tmp) / "logs").mkdir()
+        (Path(tmp) / "nginx.conf").write_text(
+            f"""daemon off; master_process off; pid nginx.pid; error_log stderr;
+events {{}}
+http {{
+    access_log off;
+    client_body_temp_path body; proxy_temp_path proxy;
+    fastcgi_temp_path fastcgi; uwsgi_temp_path uwsgi; scgi_temp_path scgi;
+    server {{
+        listen 127.0.0.1:{port};
+        location / {{ return 404; }}
+{location}
+    }}
+}}
+""", encoding="utf-8",
+        )
+        process = subprocess.Popen([nginx, "-p", tmp + "/", "-c", "nginx.conf", "-e", "stderr"])
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        break
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def _check_day_indicator_read(manifest: dict, path: str) -> None:
+    from apps.sheet_vitrina_v1_auto_refresh_tick import _build_web_auth_cookie
+    from apps.sheet_vitrina_v1_web_vitrina_browser_smoke import LocalWebVitrinaFixtureServer
+    from apps.vitrina_day_indicator_smoke import at
+    from packages.application.vitrina_day_indicator import observe
+
+    server = LocalWebVitrinaFixtureServer(with_ready_snapshot=False)
+    auth = {"WB_CORE_WEB_AUTH_REQUIRED": "1", "WB_CORE_WEB_AUTH_USERNAME": "fixture",
+            "WB_CORE_WEB_AUTH_PASSWORD_HASH": "configured", "WB_CORE_WEB_AUTH_SESSION_SECRET": "offline"}
+    with server as upstream, patch.dict(os.environ, auth):
+        block = hosted_runtime.render_nginx_public_route_block(manifest, proxy_pass_url=upstream)
+        location = _exact_location_block(block, path)
+        if (block.count(f"location = {path} {{") != 1 or f"proxy_pass {upstream};" not in location
+                or "if ($request_method != GET) { return 405; }" not in location):
+            raise AssertionError("Day indicator must reject non-GET methods before proxying")
+        expected = observe(server.runtime_dir, at("08:00", 17))
+        cookies = {}
+        for section in ("vitrina", "settings"):
+            server.entrypoint.runtime.save_sheet_vitrina_user(dict(
+                user_id=section, username=section, display_name=section, role="operator", is_active=True,
+                allowed_sections=[section], password_hash="unused", created_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:00Z"))
+            cookies[section] = _build_web_auth_cookie({**auth, "WB_CORE_WEB_AUTH_USERNAME": section})
+
+        with _day_listener(location, upstream) as public:
+            def check(status, section=None, *, method="GET", suffix=""):
+                client = HTTPConnection(public.removeprefix("http://"), timeout=5)
+                try:
+                    client.request(method, path + suffix, headers={"Cookie": cookies[section]} if section else {})
+                    response = client.getresponse()
+                    body = response.read()
+                    if response.status != status:
+                        raise AssertionError(f"{method} {path + suffix} expected {status}, got {response.status}")
+                    if status != 200 and (b'"main"' in body or b'"finance"' in body):
+                        raise AssertionError("Day indicator leaked to a denied request")
+                    if status == 200 and (json.loads(body) != expected or
+                                          response.getheader("Cache-Control") != "private, no-store"):
+                        raise AssertionError("Day indicator must return both private projections without caching")
+                finally:
+                    client.close()
+
+            check(401)
+            check(403, "settings")
+            check(200, "vitrina")
+            if public != upstream:
+                check(405, "vitrina", method="POST")
+                check(405, "vitrina", method="HEAD")
+                check(404, "vitrina", suffix="/extra")
+                print("day_indicator: nginx -> authenticated Vitrina GET, 401/403/405/404 verified")
 
 
 def _run_json(command: list[str]) -> dict[str, object]:

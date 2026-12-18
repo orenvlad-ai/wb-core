@@ -118,11 +118,108 @@ def _assert_complaint_table_dom() -> None:
             }, 250); }""")
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 1500) == "ready"
             assert len(scout.extract_visible_complaint_rows(page, max_rows=20)) == 1
+            _assert_distinct_complaint_rows(page)
+            _assert_status_identity(page)
+            _assert_conflicting_complaint_ids(page)
             page.locator("tbody").evaluate("el => el.replaceChildren()")
             page.locator("main").evaluate("el => el.insertAdjacentHTML('beforeend','<div role=status>Нет жалоб</div>')")
             assert scout._wait_for_complaints_status_tab(page, url, "Ждут ответа", 500) == "ready"
         finally:
             browser.close()
+
+
+def _assert_distinct_complaint_rows(page) -> None:
+    row = page.locator("tbody tr")
+    row.evaluate("""el => {
+        el.dataset.feedbackId = 'one-feedback-id';
+        el.dataset.complaintId = 'complaint-A';
+        const other = el.cloneNode(true);
+        other.dataset.complaintId = 'complaint-B';
+        el.after(other);
+    }""")
+    for expected in (["complaint-A", "complaint-B"], ["complaint-B", "complaint-A"]):
+        rows, _ = scout.collect_complaint_rows_with_scroll(page, max_rows=2)
+        assert [r["data_attributes"]["data-complaint-id"] for r in rows] == expected
+        capped, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=1)
+        assert len(capped) == 1 and stats["overflow_feedback_ids"] == ["one-feedback-id"]
+        page.locator("tbody").evaluate("el => el.prepend(el.lastElementChild)")
+    page.locator("tbody tr").last.evaluate("el => el.remove()")
+    with patch.object(scout, "_wait_settle"):
+        rows, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=2)
+    assert len(rows) == 1 and rows[0]["data_attributes"]["data-complaint-id"] == "complaint-A"
+    assert not stats["overflow_feedback_ids"]
+    assert stats["scroll_attempts"] > 1
+
+
+def _assert_status_identity(page) -> None:
+    from apps.seller_portal_feedbacks_complaints_status_sync import _apply_status_updates
+    from packages.application.feedback_complaints_dispatch import ComplaintDeferred
+    from packages.application.feedback_complaints_readback import exact_fresh_confirmation
+
+    identity = "native-id-000001"
+    direct = f'data-feedback-id="{identity}"'
+    foreign = 'data-supplier-id="another-seller"'
+    conflict = 'data-review-id="another-feedback"'
+    for row_attrs, cell_attrs, decision, expected in (
+        ("", "", "Отклонена", None),
+        (direct, foreign, "Отклонена", None),
+        (f"{direct} {foreign}", "", "Отклонена", None),
+        (direct, conflict, "Отклонена", None),
+        (conflict, direct, "Отклонена", None),
+        ("", direct, "Отклонена", "rejected"),
+        (direct, "", "Одобрена", "satisfied"),
+        (direct, "", "Принята к рассмотрению", None),
+        (direct, "", "Не одобрена", None),
+        (direct, "", "", None),
+    ):
+        page.locator("tbody").evaluate("(el, html) => el.innerHTML = html", f"""
+            <tr style="height:50px" {row_attrs}>
+              <td>Защитное стекло</td><td>Причина спам</td><td>Описание жалобы</td>
+              <td>{decision}</td><td {cell_attrs}>Отзыв: одобрена feedbackId={identity}</td>
+            </tr>""")
+        rows, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=1)
+        assert len(rows) == 1
+        tabs = {"success": True, "pending": {"rows": []}, "answered": {"rows": rows, "collection_stats": stats}}
+        report = {
+            "my_complaints": tabs, "run_id": "read", "finished_at": "now",
+            "readback_contract": "seller_feedback_exact_v1",
+            "session": {"ok": True, "live_supplier_context": {"supplier_id": "fixture"}},
+        }
+        journal = Mock()
+        journal.update_status.side_effect = lambda key, **kw: {"complaint_status": kw["status"]}
+        records = [{"feedback_id": identity, "complaint_status": "waiting_response"}]
+        _apply_status_updates(report, journal, records, tabs, run_id="read", strict_identity=True)
+        assert [u["status"] for u in report["updates"]] == ([expected] if expected else [])
+        try:
+            proof = exact_fresh_confirmation(report, feedback_id=identity, seller_id="fixture", request_id="read")
+        except ComplaintDeferred:
+            assert expected is None
+        else:
+            assert proof["status"] == expected
+
+
+def _assert_conflicting_complaint_ids(page) -> None:
+    from packages.application.feedback_complaints_readback import verified_statuses
+
+    first = """<tr data-complaint-id="one" data-feedback-id="target">
+        <td>Описание жалобы на отзыв</td><td data-column="status">Отклонена</td></tr>"""
+    for complaint, feedback, text in (
+        ("two", "target", "A"),
+        ("two", "target", "Отзыв: ИИ-ответы подключены"),
+        ("one", "another", "Описание жалобы на отзыв"),
+    ):
+        second = f"""<tr data-complaint-id="{complaint}" data-feedback-id="{feedback}">
+            <td>{text}</td><td data-column="status">Отклонена</td></tr>"""
+        for html in (first + second, second + first):
+            page.locator("tbody").evaluate("(el, html) => el.innerHTML = html", html)
+            for limit in (1, 2):
+                rows, stats = scout.collect_complaint_rows_with_scroll(page, max_rows=limit)
+                assert len(rows) == limit and all(r["decision_label"] == "rejected" for r in rows)
+                tabs = {"answered": {"rows": rows, "collection_stats": stats}}
+                assert not verified_statuses(tabs, "fixture")
+            assert not verified_statuses(
+                {"pending": {"rows": rows[:1]}, "answered": {"rows": rows[1:]}}, "fixture"
+            )
 
 
 def _assert_feedback_parser() -> None:

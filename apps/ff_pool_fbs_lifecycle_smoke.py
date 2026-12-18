@@ -403,7 +403,7 @@ def main() -> int:
         with sqlite3.connect(runtime.db_path) as conn:
             conn.execute(
                 """UPDATE sheet_vitrina_v1_supplier_shipments
-                   SET approx_yuan_rate='10',
+                   SET approx_yuan_rate='10',currency='CNY',
                        product_qty_total='66000',
                        product_amount_total='66000',
                        extras_amount_total='0',
@@ -435,6 +435,8 @@ def main() -> int:
                 ),
             )
             conn.commit()
+        from apps.our_wb_costs_smoke import _seed_guided_payment
+        _seed_guided_payment(runtime, SHIPMENT_ID, cny=66000, rub=660000, fee=0, day="2026-08-10")
         # Dense FBS requires the physical component to exist before any
         # receipt or reservation lifecycle writer may touch it.  This
         # historical cutover fixture predates the dense coordinator, so

@@ -148,10 +148,10 @@ def _canonical_digest(rows: list[dict[str, Any]]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def _assert_exact_sentinel_and_raw_evidence(region: str) -> None:
+def _assert_exact_sentinel_and_raw_evidence(region: str, name: str = "Склад WB") -> None:
     raw_rows = [
-        _item(101, -999999, name="Склад WB", region=region, quantity=17),
-        _item(202, -999999, name="Склад WB", region=region, quantity=23),
+        _item(101, -999999, name=name, region=region, quantity=17),
+        _item(202, -999999, name=name, region=region, quantity=23),
     ]
     opener = _InjectedOpener([{"data": {"items": raw_rows}}])
     payload = _source(opener).fetch(
@@ -178,7 +178,7 @@ def _assert_exact_sentinel_and_raw_evidence(region: str) -> None:
         row["warehouseId"] == 0
         and row["warehouseName"] == "Остальные"
         and row["sourceWarehouseId"] == -999999
-        and row["sourceWarehouseName"] == "Склад WB"
+        and row["sourceWarehouseName"] == name
         and row["regionName"] == row["sourceRegionName"] == region
         and row["normalizationReason"] == "exact_wb_aggregate_sentinel"
         for row in data["rows"]
@@ -246,22 +246,22 @@ def _assert_strict_sentinel_identity() -> None:
             raise AssertionError(f"non-exact sentinel was accepted: {bad!r}")
 
 
-def _assert_historical_mixed_granularity() -> None:
+def _assert_historical_mixed_granularity(bucket: str) -> None:
     historical = HistoricalCsvBackedStocksSource(
         warehouse_region_resolver=lambda _ids: {
             "Коледино": "Центральный",
-            "Склад WB": "Центральный",
+            bucket: "Центральный",
         },
         current_inventory_source=_UnavailableCurrentInventory(),  # type: ignore[arg-type]
     )._build_batch_payloads(
         csv_rows=[
             {"NmID": "101", "OfficeName": "Коледино", "15.08.2026": "3"},
-            {"NmID": "101", "OfficeName": "Склад WB", "15.08.2026": "17"},
+            {"NmID": "101", "OfficeName": bucket, "15.08.2026": "17"},
         ],
         requested_nm_ids=[101],
         warehouse_region_map={
             "Коледино": "Центральный",
-            "Склад WB": "Центральный",
+            bucket: "Центральный",
         },
         date_from=AS_OF_DATE,
         date_to=AS_OF_DATE,
@@ -276,13 +276,16 @@ def _assert_historical_mixed_granularity() -> None:
     if data["warehouse_granularity"]["mixed_aggregate_and_concrete"] is not True:
         raise AssertionError("mixed historical source quality was not surfaced")
     aggregate_row = next(
-        row for row in data["rows"] if row["warehouseName"] == "Склад WB"
+        row for row in data["rows"] if row["warehouseName"] == bucket
     )
-    if aggregate_row["regionName"] != "Склад WB":
+    if aggregate_row["regionName"] != bucket:
         raise AssertionError("persisted region fallback allocated aggregate history")
     result = transform_legacy_payload(payload).result
     if result.kind != "success" or result.items[0].stock_total != 20:
         raise AssertionError("mixed historical SKU total was not preserved")
+    from packages.application.wb_regional_demand import _stocks_by_nm_id
+    if _stocks_by_nm_id(result, district_field_by_key={"central": "stock_ru_central"}, keys=("central",)):
+        raise AssertionError("mixed stock must not establish regional demand")
 
 
 def _assert_live_plan_and_temporal_round_trip(region: str) -> None:
@@ -448,9 +451,9 @@ def _assert_live_plan_and_temporal_round_trip(region: str) -> None:
                 if row_id.endswith(f"|{metric_key}")
                 or row_id == f"TOTAL|total_{metric_key}"
             ]
-            if not matching or any(row[2] not in {"", None} for row in matching):
+            if matching:
                 raise AssertionError(
-                    "unprovable aggregate regional metric became numeric: "
+                    "retired regional row leaked: "
                     f"{metric_key}={matching[:3]}"
                 )
         metadata = dict(plan.metadata or {})
@@ -471,8 +474,10 @@ def main() -> None:
         for region in ("Склад WB", "Россия"):
             _assert_exact_sentinel_and_raw_evidence(region)
             _assert_live_plan_and_temporal_round_trip(region)
+        _assert_exact_sentinel_and_raw_evidence("Россия", "Склад WB РФ")
         _assert_strict_sentinel_identity()
-        _assert_historical_mixed_granularity()
+        for bucket in ("Склад WB", "Склад WB РФ"):
+            _assert_historical_mixed_granularity(bucket)
         print("exact_typed_sentinel: ok")
         print("raw_source_evidence: ok")
         print("mixed_historical_granularity: ok")

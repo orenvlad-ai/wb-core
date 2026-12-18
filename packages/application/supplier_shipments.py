@@ -129,7 +129,7 @@ NOMENCLATURE_XLSX_HEADERS = [
     "Обновлено",
     "В таблице",
     "Метки JSON",
-    "Правила по датам JSON",
+    "Ассортимент по датам JSON",
     "Версия строки",
 ]
 # These aliases are migration-only input compatibility for old nomenclature
@@ -1098,15 +1098,17 @@ class SupplierShipmentsBlock:
         result["warehouse_targeted_recalculation"] = self._enqueue_warehouse_recalculation(result, defer=bool(operator_request))
         return result
 
-    def _materialize_ff_cost_layer(self, shipment_id: str) -> None:
+    def _materialize_ff_cost_layer(self, shipment_id: str) -> dict[str, Any] | None:
         from packages.application.our_wb_costs import OurWbCostBlock
 
         cost_block = OurWbCostBlock(
             runtime=self.runtime,
             timestamp_factory=self.timestamp_factory,
         )
-        cost_block.materialize_supplier_ff_cost_layer(shipment_id)
-        cost_block.materialize_wb_supply_cost_layers()
+        result = cost_block.materialize_supplier_ff_cost_layer(shipment_id)
+        if result and not result.get("receipt_review") and result.get("status") != "awaiting_guided_replay":
+            cost_block.materialize_wb_supply_cost_layers()
+        return result
 
     def _enqueue_warehouse_recalculation(self, shipment: Mapping[str, Any], *, defer: bool = False) -> dict[str, Any]:
         from contextlib import closing
@@ -4889,7 +4891,8 @@ def _nomenclature_import_header_keys(header_row: tuple[Any, ...]) -> list[str]:
     header_aliases = {
         "в таблице": "visible_in_table",
         "метки json": "tags_json",
-        "правила по датам json": "history_json",
+        "правила по датам json": "history_json",  # Older exports.
+        "ассортимент по датам json": "history_json",
         "версия строки": "source_revision",
         "id строки": "item_id",
         "id": "item_id",
@@ -5119,15 +5122,21 @@ def _normalize_nomenclature_import_row(
     if _cell_text(row_values.get("history_json")):
         history = json.loads(str(row_values["history_json"]))
         if not isinstance(history, list):
-            raise ValueError("История правил должна содержать список событий")
+            raise ValueError("История ассортимента должна содержать список событий")
         previous = {e["effective_date"]: e for e in base.get("assortment_history", [])}
         dates = set()
         events = []
         for event in history:
+            if isinstance(event, dict) and "completeness_rule" in event:
+                # Prior exports are readable, including rule-only dates. Never
+                # import an individual rule, even into an otherwise empty row.
+                event = {key: value for key, value in event.items() if key != "completeness_rule"}
+                if set(event) == {"effective_date"}:
+                    continue
             checked = sku_catalog.settings_patch({"assortment_change": event})["assortment_change"]
             day = checked["effective_date"]
             if day in dates:
-                raise ValueError("Повтор даты в истории правил: " + day)
+                raise ValueError("Повтор даты в истории ассортимента: " + day)
             dates.add(day)
             if previous.get(day) != checked:
                 events.append(checked)

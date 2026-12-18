@@ -8,7 +8,37 @@ import hashlib
 import sqlite3
 from typing import Any
 
+from packages.application.wb_buyer_authenticated_observations import PROJECTION_POLICY
+
 KEYS = ("buyer_wallet_price_rub", "buyer_nonwallet_price_rub", "effective_nonwallet_discount")
+
+
+def _unique_members(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("historical buyer published frozen input has duplicate JSON keys")
+    return result
+
+
+def _read_bound_input(serialized, binding, business_date, publication_key):
+    projection = json.loads(serialized, object_pairs_hook=_unique_members)
+    diagnostics = projection["diagnostics"]
+    if (projection["snapshot_date"] != business_date or diagnostics.get("publication_key") != publication_key
+            or diagnostics.get("projection_policy") != PROJECTION_POLICY):
+        raise ValueError("historical buyer published frozen input identity mismatch")
+    if diagnostics.pop("frozen_input_digest", None) != binding:
+        raise ValueError("historical buyer published frozen input corrupt")
+
+    # freeze_daily_projection uses the same sorted encoder before and after
+    # inserting the digest. JSON retains that member order, including the
+    # writer's numeric order for nmId maps. Sorting parsed keys treats them as
+    # strings. Keep the prior lexical check for re-encoded string-key records.
+    for sort_keys in (False, True):
+        payload = json.dumps(projection, sort_keys=sort_keys, ensure_ascii=False, separators=(",", ":"))
+        if hashlib.sha256(payload.encode()).hexdigest() == binding:
+            diagnostics["frozen_input_digest"] = binding
+            return projection
+    raise ValueError("historical buyer published frozen input corrupt")
 
 
 def preserved_historical_projection(runtime: Any, business_date: str, requested_nm_ids: list[int]):
@@ -40,10 +70,11 @@ def preserved_historical_projection(runtime: Any, business_date: str, requested_
         if not any(row_id.endswith("|buyer_wallet_price_rub") for row_id in cells):
             continue
         presentations = plan.get("metadata", {}).get("server_cell_presentation", {})
-        bindings = {str(details.get("frozen_input_digest") or details.get("source_provenance", {}).get("frozen_input_digest") or "")
+        bindings = {digest
                     for row_id, dated in presentations.items() if row_id.split("|", 1)[-1] in KEYS
-                    for day, details in dated.items() if day == business_date}
-        bindings.discard("")
+                    for day, details in dated.items() if day == business_date
+                    for digest in (details.get("frozen_input_digest"), details.get("source_provenance", {}).get("frozen_input_digest"))
+                    if digest}
         if len(bindings) > 1:
             raise ValueError("historical buyer publication has conflicting frozen inputs")
         if bindings:
@@ -52,16 +83,14 @@ def preserved_historical_projection(runtime: Any, business_date: str, requested_
                 raise ValueError("historical buyer published frozen input missing")
             with closing(sqlite3.connect(f"file:{runtime.db_path}?mode=ro", uri=True)) as connection:
                 connection.execute("PRAGMA query_only=ON")
-                frozen = connection.execute("SELECT payload_json FROM wb_buyer_authenticated_projection_inputs "
-                    "WHERE business_date=? AND payload_digest=? LIMIT 1", (business_date, binding)).fetchone()
-            if frozen is None:
+                frozen = connection.execute("SELECT publication_key,payload_json FROM wb_buyer_authenticated_projection_inputs "
+                    "WHERE business_date=? AND payload_digest=? LIMIT 2", (business_date, binding)).fetchall()
+            if not frozen:
                 raise ValueError("historical buyer published frozen input missing")
-            projection = json.loads(frozen[0])
-            unbound = deepcopy(projection)
-            unbound["diagnostics"].pop("frozen_input_digest", None)
-            actual = hashlib.sha256(json.dumps(unbound, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-            if actual != binding or projection["diagnostics"].get("frozen_input_digest") != binding:
-                raise ValueError("historical buyer published frozen input corrupt")
+            if len(frozen) != 1:
+                raise ValueError("historical buyer publication has conflicting frozen inputs")
+            publication_key, payload_json = frozen[0]
+            projection = _read_bound_input(payload_json, binding, business_date, publication_key)
             for item in projection["items"]:
                 for key in KEYS:
                     row_id = f"SKU:{item['nm_id']}|{key}"

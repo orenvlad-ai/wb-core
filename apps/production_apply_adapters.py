@@ -18,6 +18,12 @@ class Adapter(Protocol):
 
 
 _ADAPTER_TYPES: dict[str, tuple[str, str]] = {
+    "supplier_payment_fees_v1": (
+        "packages.application.supplier_payment_fees_apply", "SupplierPaymentFeesAdapter",
+    ),
+    "ff_pool_overhead_v1": (
+        "packages.application.ff_pool_overhead_apply", "FfPoolOverheadAdapter",
+    ),
     "wb_buyer_held_transfer_v1": (
         "apps.wb_buyer_held_transfer_apply", "WbBuyerHeldTransferAdapter",
     ),

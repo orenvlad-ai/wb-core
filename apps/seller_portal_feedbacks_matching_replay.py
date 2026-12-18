@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright  # noqa: E402
 
+from packages.application.feedback_complaints_readback import feedback_ids  # noqa: E402
 from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     BUSINESS_TZ,
     DEFAULT_START_URL,
@@ -1074,10 +1075,18 @@ def classify_not_found_reason(
     return "not_found_due_to_mismatch"
 
 
+def visible_review_ids(row: Mapping[str, Any]) -> set[str]:
+    hidden = str(row.get("hidden_feedback_id") or "").strip()
+    return feedback_ids(row) | ({hidden} if hidden else set())
+
+
 def score_candidate(api_row: Mapping[str, Any], ui_row: Mapping[str, Any]) -> dict[str, Any]:
     api_id = str(api_row.get("feedback_id") or "").strip()
-    ui_id = str(ui_row.get("hidden_feedback_id") or ui_row.get("feedback_id") or "").strip()
-    if api_id and ui_id and api_id == ui_id:
+    identities = visible_review_ids(ui_row)
+    if ui_row.get("identity_incomplete") or (identities and identities != {api_id}):
+        return {**empty_candidate_score(), "ui_row": dict(ui_row),
+                "mismatched_fields": ["feedback_id"], "reasons": ["conflicting or incomplete review identity"]}
+    if api_id and identities == {api_id}:
         return {
             "score": 1.0,
             "status_hint": "exact",

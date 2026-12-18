@@ -36,7 +36,7 @@
 - [Табличный адаптер](30_MODULE__WEB_VITRINA_GRAVITY_TABLE_ADAPTER_BLOCK.md)
 - [Сборка страницы](31_MODULE__WEB_VITRINA_PAGE_COMPOSITION_BLOCK.md)
 - [Сравнение групп SKU](32_MODULE__RESEARCH_SKU_GROUP_COMPARISON_BLOCK.md)
-- [Остатки 1С](33_MODULE__ONEC_STOCKS_BLOCK.md)
+- [Архив остатков 1С](33_MODULE__ONEC_STOCKS_BLOCK.md)
 - [Поставки поставщиков](34_MODULE__SUPPLIER_SHIPMENTS_BLOCK.md)
 - [Приём изменений справочника SKU](operator_nomenclature.md)
 - [SPP proxy](35_MODULE__SPP_PROXY_BLOCK.md)

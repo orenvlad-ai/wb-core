@@ -111,6 +111,7 @@ class HistoryStore:
         self.max_days, self.max_rows = max_days, max_rows
         self.max_reply_bytes, self.max_store_bytes = max_reply_bytes, max_store_bytes
         self._read_cache = read_cache
+        self.daily_sales_writer = None
 
     @contextmanager
     def _writer(self):
@@ -127,7 +128,7 @@ class HistoryStore:
                 for path in (self.root / "objects").glob(".building-*"):
                     if path.is_file():
                         path.unlink()
-                yield
+                yield lock.fileno()
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -149,6 +150,22 @@ class HistoryStore:
         if digest(edition) != edition_id:
             raise HistoryUnavailable("history_edition_corrupt")
         return edition
+
+    def _write_checked_day(self, unit, catalog_id, deadline):
+        if "fulfillment" not in unit:
+            return self._write_day(unit)
+        from packages.application.fulfillment_history import verify
+        verify(unit)
+        expected = digest(unit)
+        ref = self._write_day(unit)
+        if ref != expected:
+            raise ValueError("fulfillment_history_object_mismatch")
+        self._check_checkpoint(unit["date"], ref, catalog_id, deadline)
+        return ref
+
+    def _check_checkpoint(self, day, ref, catalog_id, deadline):
+        from packages.application.owned_history_native_ack import _object
+        _object(self, day, ref, catalog_id, deadline or float("inf"))
 
     def _write_day(self, unit: dict) -> str:
         if unit.get("contract") != CONTRACT or not unit.get("cells"):
@@ -238,6 +255,8 @@ class HistoryStore:
             recomputes = 0
             for day in sorted(vector["dates"]):
                 if day in pending["refs"]:
+                    if not current or pending["refs"][day] != current["days"].get(day):
+                        self._check_checkpoint(day, pending["refs"][day], catalog_id, deadline_monotonic)
                     continue
                 if recomputes >= max_recomputes or (
                     deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
@@ -252,7 +271,7 @@ class HistoryStore:
                     raise ValueError("compiler context mismatch")
                 if set(unit["cells"]) != set(catalog["rows"]):
                     raise ValueError("compiler row set mismatch")
-                pending["refs"][day] = self._write_day(unit)
+                pending["refs"][day] = self._write_checked_day(unit, catalog_id, deadline_monotonic)
                 recomputes += 1
                 _atomic(pending_path, pending)
                 journal_log.event("history_day", "checkpoint", "written", day=day)
@@ -304,7 +323,9 @@ class HistoryStore:
         dirty = {day for day in scope if proofs.get(day) != {
             "epoch": vector["epoch"], "token": vector["dates"][day]}}
         archive = (set(vector["dates"]) | set(proofs)) - scope
+        sales = (current or {}).get("rolling14", {}).get("daily_sales")
         return {"dirty_dates": sorted(dirty), "rolling_window_days": 14,
+            **({"daily_sales": sales} if sales else {}),
             "window_from": (date.fromisoformat(business_date) - timedelta(days=13)).isoformat(),
             "business_date": business_date,
             "backfill_required": sorted(day for day in archive if day in vector["dates"] and
@@ -326,7 +347,7 @@ class HistoryStore:
     def update_rolling_status(self, *, vector, business_date, revalidate,
                               expected_base, deadline_monotonic=None, backfill_dates=()):
         """Publish only a changed archive status; no compiler or day mutation."""
-        with self._writer():
+        with self._writer() as writer_fd:
             pointer = self._current()
             current_id = pointer["current"] if pointer else None
             if current_id != expected_base or not pointer:
@@ -336,24 +357,56 @@ class HistoryStore:
             if status["dirty_dates"]:
                 return {"status": "superseded", "recomputes": 0}
             return self._publish_rolling_status(old, current_id, status, vector,
-                                                revalidate, deadline_monotonic)
+                                                revalidate, deadline_monotonic, writer_fd)
+
+    def _include_daily_sales(self, metadata, refs, catalogs):
+        if self.daily_sales_writer is None:
+            return
+        approval = None
+        try:
+            result, approval = self.daily_sales_writer(self, refs, catalogs, metadata.get("daily_sales", {}))
+        except Exception:
+            # Do not publish stale prices as current or reject unrelated metrics.
+            # Empty bindings are displayed as a local error and can be replaced.
+            result = dict(metadata.get("daily_sales", {}))
+            first = (date.fromisoformat(metadata["window_from"]) - timedelta(days=1)).isoformat()
+            for day, ref in refs.items():
+                if first <= day < metadata["business_date"] or (day in result and result[day]["day"] != ref):
+                    result[day] = {"day": ref, "source": "", "ref": ""}
+        if result:
+            metadata["daily_sales"] = result
+        else:
+            metadata.pop("daily_sales", None)
+        return approval
+
+    def _commit_rolling(self, edition, current_id, deadline_monotonic, approval, writer_fd):
+        """One pointer switch. Unconfirmed sales are unreadable even on crash."""
+        if approval:
+            approval.bind()
+        edition_id = digest(edition)
+        self._reserve(len(_json(edition)) + 4096)
+        _atomic(self.root / "editions" / (edition_id + ".json"), edition)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return None
+        _atomic(self.root / "CURRENT.json", {"current": edition_id, "previous": current_id})
+        if approval:
+            approval.confirm(writer_fd)
+        return edition_id
 
     def _publish_rolling_status(self, old, current_id, status, vector,
-                                revalidate, deadline_monotonic):
+                                revalidate, deadline_monotonic, writer_fd):
         metadata = {key: value for key, value in status.items() if key != "dirty_dates"}
-        if old.get("rolling14") == metadata:
+        approval = self._include_daily_sales(metadata, old["days"], self.day_catalogs(old))
+        if old.get("rolling14") == metadata and (not approval or approval.current()):
             return {"status": "unchanged", "recomputes": 0, "edition_id": current_id, **status}
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             return {"status": "pending", "recomputes": 0, **status}
         if revalidate() != vector:
             return {"status": "superseded", "recomputes": 0}
         edition = {**old, "rolling14": metadata}
-        edition_id = digest(edition)
-        self._reserve(len(_json(edition)) + 4096)
-        _atomic(self.root / "editions" / (edition_id + ".json"), edition)
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        edition_id = self._commit_rolling(edition, current_id, deadline_monotonic, approval, writer_fd)
+        if edition_id is None:
             return {"status": "pending", "recomputes": 0, **status}
-        _atomic(self.root / "CURRENT.json", {"current": edition_id, "previous": current_id})
         self._collect()
         return {"status": "published", "metadata_only": True, "recomputes": 0,
                 "edition_id": edition_id, **status}
@@ -396,7 +449,7 @@ class HistoryStore:
             raise HistoryUnavailable("history_catalog_limit")
         if set(catalog["order"]) != set(catalog["rows"]) or len(catalog["order"]) != len(catalog["rows"]):
             raise ValueError("invalid catalog order")
-        with self._writer():
+        with self._writer() as writer_fd:
             pointer = self._current()
             current_id = pointer["current"] if pointer else None
             if expected_base is not _UNSET and expected_base != current_id:
@@ -405,7 +458,7 @@ class HistoryStore:
             status = self.rolling_status(vector, business_date, backfill_dates)
             if old and not status["dirty_dates"] and not self.start_dates_changed(old, metric_start_dates):
                 return self._publish_rolling_status(old, current_id, status, vector,
-                                                    revalidate, deadline_monotonic)
+                                                    revalidate, deadline_monotonic, writer_fd)
             fresh_id = digest(catalog)
             merged = self._merged_catalog(old["catalog"] if old else None, catalog, metric_start_dates)
             merged_id = digest(merged)
@@ -421,6 +474,8 @@ class HistoryStore:
                     proof = {"epoch": vector["epoch"], "token": vector["dates"][day]}
                     if (previous.get("day_proofs", {}).get(day) == proof and
                             previous.get("day_catalogs", {}).get(day) == fresh_id):
+                        if previous["refs"][day] != refs.get(day):
+                            self._check_checkpoint(day, previous["refs"][day], fresh_id, deadline_monotonic)
                         refs[day] = previous["refs"][day]
                         proofs[day] = proof
                         day_catalogs[day] = fresh_id
@@ -451,7 +506,7 @@ class HistoryStore:
                     raise ValueError("compiler context mismatch")
                 if set(unit["cells"]) != set(catalog["rows"]):
                     raise ValueError("compiler row set mismatch")
-                refs[day] = self._write_day(unit)
+                refs[day] = self._write_checked_day(unit, fresh_id, deadline_monotonic)
                 proofs[day] = proof
                 day_catalogs[day] = fresh_id
                 recomputes += 1
@@ -459,13 +514,15 @@ class HistoryStore:
                 journal_log.event("history_day", "checkpoint", "written", day=day)
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 return {"status": "pending", "recomputes": recomputes, **status}
+            metadata = {key: value for key, value in status.items() if key != "dirty_dates"}
+            approval = self._include_daily_sales(metadata, refs, day_catalogs)
             if revalidate() != vector:
                 return {"status": "superseded", "recomputes": recomputes}
             edition = {"contract": CONTRACT, "storage_version": 2, "catalog": merged_id,
                 "days": refs, "day_catalogs": day_catalogs, "day_proofs": proofs,
                 "consumed": {"coverage": vector["coverage"], "epoch": vector["epoch"],
                     "dates": {day: p["token"] for day, p in proofs.items() if p["epoch"] == vector["epoch"]}},
-                "rolling14": {key: value for key, value in status.items() if key != "dirty_dates"}}
+                "rolling14": metadata}
             if old and "group_repair" in old:
                 # The claim describes repaired immutable objects, not fresh
                 # compiler output. Derive the first retention map after repair;
@@ -491,12 +548,9 @@ class HistoryStore:
                             if refs.get(day) == claim.get("object_id")}
                 if retained:
                     edition["source_repair"] = retained
-            edition_id = digest(edition)
-            self._reserve(len(_json(edition)) + 4096)
-            _atomic(self.root / "editions" / (edition_id + ".json"), edition)
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            edition_id = self._commit_rolling(edition, current_id, deadline_monotonic, approval, writer_fd)
+            if edition_id is None:
                 return {"status": "pending", "recomputes": recomputes, **status}
-            _atomic(self.root / "CURRENT.json", {"current": edition_id, "previous": current_id})
             pending_path.unlink(missing_ok=True)
             self._collect()
             return {"status": "published", "recomputes": recomputes, "edition_id": edition_id, **status}
@@ -613,7 +667,7 @@ class HistoryStore:
         pointer = self._current() or {}
         keep = {pointer.get("current"), pointer.get("previous")}
         keep.update(entry["base_edition_id"] for entry in source_repair_pins(self.root).values())
-        refs, catalogs = set(), set()
+        refs, catalogs, sales = set(), set(), set()
         now = time.time()
         for path in (self.root / "editions").glob("*.json"):
             if not _HASH.fullmatch(path.stem):
@@ -621,6 +675,8 @@ class HistoryStore:
             if path.stem in keep or now - path.stat().st_mtime <= pin_ttl_seconds:
                 edition = _read(path)
                 refs.update(edition["days"].values())
+                for binding in edition.get("rolling14", {}).get("daily_sales", {}).values():
+                    sales.update((binding["ref"], binding.get("cell_ref")))
                 catalogs.add(edition["catalog"])
                 catalogs.update(self.day_catalogs(edition).values())
             else:
@@ -628,7 +684,8 @@ class HistoryStore:
         pending_path = self.root / "PENDING.json"
         if pending_path.exists():
             refs.update(_read(pending_path).get("refs", {}).values())
-        for folder, suffix, retained in (("objects", ".sqlite3", refs), ("catalogs", ".json", catalogs)):
+        for folder, suffix, retained in (("objects", ".sqlite3", refs), ("catalogs", ".json", catalogs),
+                                         ("daily-sales", ".json", sales)):
             for path in (self.root / folder).glob("*" + suffix):
                 if _HASH.fullmatch(path.stem) and path.stem not in retained:
                     # Pending catalog is protected until its edition publishes.
@@ -661,6 +718,7 @@ class HistoryStore:
 
     def read(self, *, date_from: str, date_to: str, scope: str = "summary",
              row_ids: list[str] | None = None, group_id: str | None = None,
+             exclude_metrics: frozenset[str] = frozenset(),
              offset: int = 0, limit: int = 128, edition_id: str | None = None,
              deadline_monotonic: float | None = None, business_today: str | None = None) -> dict:
         days = dates_between(date_from, date_to, limit=self.max_days)
@@ -685,6 +743,8 @@ class HistoryStore:
         check_deadline()
         members, availability = set(), {}
         source_provenance_by_day = {}
+        from packages.application.fulfillment_history import has_capital
+        fulfillment, retention = {}, {}
         day_catalogs = self.day_catalogs(edition)
         catalogs = {edition["catalog"]: catalog}
         def day_catalog(day):
@@ -705,8 +765,21 @@ class HistoryStore:
                 raise HistoryUnavailable("history_day_members_invalid")
             members.update(meta["members"])
             availability[day] = meta["accepted_ready_available"]
+            if "publication_retention" in meta:
+                retention[day] = meta["publication_retention"]["reasons"]
+            if "fulfillment" in meta:
+                fulfillment[day] = deepcopy(meta["fulfillment"])
+            elif has_capital(meta):
+                # Legacy objects are immutable. This is a read-time notice,
+                # not a proof of the new method or permission to recompile.
+                fulfillment[day] = dict(date=day, state="retained", reason="legacy_requires_review",
+                                        retained_object=edition["days"][day])
             source_provenance_by_day[day] = meta.get("source_metric_provenance", {})
         selected = [rid for rid in catalog["order"] if rid in members]
+        if exclude_metrics:
+            # Apply before pagination so archived rows leave no holes or inflated totals.
+            selected = [rid for rid in selected if
+                        catalog["rows"][rid]["values"]["metric_key"][0] not in exclude_metrics]
         order_by_id = {rid: i for i, rid in enumerate(selected, 1)}
         scope_totals = {"summary": 0, "sku": 0, "total": 0, "group": 0}
         sku_group_totals = {}
@@ -733,7 +806,11 @@ class HistoryStore:
                         else catalog["rows"][rid]), "row_order": order_by_id[rid],
                       "cells": {}} for rid in selected}
         for rid in selected:
-            dated = {day: provenance[rid] for day, provenance in source_provenance_by_day.items() if rid in provenance}
+            # A dated replacement supersedes the original diagnostic, including
+            # its potentially large issue list, before reply budgeting.
+            dated = {day: provenance[rid] for day, provenance in source_provenance_by_day.items()
+                     if rid in provenance and not (day in edition.get("rolling14", {}).get("daily_sales", {})
+                     and provenance[rid].get("contract") == "wb_daily_sales_coverage_v1")}
             if dated:
                 rows[rid]["source_provenance_by_date"] = deepcopy(dated) if self._read_cache is not None else dated
         response_bytes = len(_json(rows))
@@ -788,6 +865,9 @@ class HistoryStore:
                         response_bytes += len(_json(rows[rid]["cells"][day])) + 64
                         if response_bytes > self.max_reply_bytes:
                             raise HistoryUnavailable("history_reply_limit")
+            if day in edition.get("rolling14", {}).get("daily_sales", {}):
+                from packages.application.vitrina_daily_sales_history import overlay
+                overlay(self, edition, rows, day)
         for row in rows.values():
             values = row["values"]
             terms = [str(values.get(k, [""])[0] or "")
@@ -802,7 +882,15 @@ class HistoryStore:
             "scope_totals": scope_totals, "sku_group_totals": sku_group_totals,
             "offset": offset, "rows": list(rows.values()), "next_offset": (
                 offset + len(selected) if offset + len(selected) < total else None),
-            "archive_status": edition.get("rolling14", {})}
+            "archive_status": {k: v for k, v in edition.get("rolling14", {}).items() if k != "daily_sales"}}
+        if fulfillment:
+            result["fulfillment_by_date"] = fulfillment
+        if retention:
+            # Do not expose hidden rows or multiply issue lists across pages.
+            decisions = {day: dict(date=day, reasons=shown) for day, reasons in retention.items()
+                         if (shown := {rid: reasons[rid] for rid in selected if rid in reasons})}
+            if decisions:
+                result["archive_status"]["publication_retention"] = decisions
         if len(_json(result)) > self.max_reply_bytes:
             raise HistoryUnavailable("history_reply_limit")
         return result

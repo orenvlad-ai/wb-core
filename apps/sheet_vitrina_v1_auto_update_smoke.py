@@ -46,6 +46,8 @@ REFRESHED_AT = "2026-04-13T12:06:40Z"
 AS_OF_DATE = "2026-04-12"
 TODAY_CURRENT_DATE = "2026-04-13"
 SERVER_NOW = datetime(2026, 4, 13, 8, 0, tzinfo=timezone.utc)
+
+
 class CountingBlock:
     def __init__(self, source_key: str) -> None:
         self.source_key = source_key
@@ -63,43 +65,6 @@ class CountingBlock:
             date_to=request_date,
             detail=f"{self.source_key} synthetic success for {request_date}",
             storage_total=None,
-        )
-        return SimpleNamespace(result=payload)
-
-
-class OnecCountingBlock:
-    source_key = "onec_stocks"
-
-    def __init__(self) -> None:
-        self.request_dates: list[str] = []
-
-    def execute(self, request: object) -> SimpleNamespace:
-        request_date = _request_date(request)
-        self.request_dates.append(request_date)
-        payload = SimpleNamespace(
-            kind="success",
-            items=[
-                SimpleNamespace(
-                    nm_id=next(
-                        int(item["nm_id"])
-                        for item in _load_json(INPUT_BUNDLE_FIXTURE)["config_v2"]
-                        if item["enabled"]
-                    ),
-                    stage_name=stage_key,
-                    canonical_stage_code=stage_key,
-                    qty=2.0,
-                    unit_cost_rub=10.0,
-                    cost_total_rub=20.0,
-                )
-                for stage_key in ("CHINA_TO_FF", "FF_STOCK", "FF_TO_WB", "WB_STOCK")
-            ],
-            snapshot_date=request_date,
-            date=request_date,
-            date_from=request_date,
-            date_to=request_date,
-            detail=f"onec_stocks synthetic success for auto update smoke {request_date}",
-            item_count=1,
-            stage_count=1,
         )
         return SimpleNamespace(result=payload)
 
@@ -267,6 +232,13 @@ def main() -> None:
         )
 
         runtime.ingest_bundle(bundle, activated_at=ACTIVATED_AT)
+        for item in bundle["config_v2"]:
+            if item["enabled"]:
+                sku = f"fixture-{item['nm_id']}"
+                runtime.save_nomenclature_item(dict(
+                    item_id=sku, nm_id=item["nm_id"], our_sku=sku, is_active=True,
+                    created_at=ACTIVATED_AT, updated_at=ACTIVATED_AT,
+                ))
 
         port = _reserve_free_port()
         config = RegistryUploadHttpEntrypointConfig(
@@ -369,14 +341,8 @@ def main() -> None:
                 if sheet.sheet_name == "STATUS"
                 for row in sheet.rows
             }
-            if status_rows["onec_stocks[yesterday_closed]"][1] != "success":
-                raise AssertionError(f"auto_refresh must load historical 1C date directly, got {status_rows}")
-            if status_rows["onec_stocks[yesterday_closed]"][3] != AS_OF_DATE:
-                raise AssertionError(f"auto_refresh 1C yesterday lineage must match requested date, got {status_rows}")
-            if status_rows["onec_stocks[today_current]"][1] != "success":
-                raise AssertionError(f"auto_refresh must update 1C today_current, got {status_rows}")
-            if status_rows["onec_stocks[today_current]"][3] != TODAY_CURRENT_DATE:
-                raise AssertionError(f"auto_refresh 1C today lineage must match requested date, got {status_rows}")
+            if any(key.startswith("onec_stocks[") for key in status_rows):
+                raise AssertionError("1C must not be captured for either date")
 
             status_code, status_payload = _get_json(status_url)
             if status_code != 200:
@@ -439,13 +405,13 @@ def _expected_manual_context() -> dict[str, object]:
 def _assert_counting_calls(counters: dict[str, CountingBlock]) -> None:
     expected_by_source = {
         "seller_funnel_snapshot": [AS_OF_DATE, TODAY_CURRENT_DATE],
-        "sales_funnel_history": [AS_OF_DATE, TODAY_CURRENT_DATE],
+        # The mature buyout boundary is collected before both daily slots.
+        "sales_funnel_history": ["2026-04-07", AS_OF_DATE, TODAY_CURRENT_DATE],
         "web_source_snapshot": [AS_OF_DATE, TODAY_CURRENT_DATE],
         "prices_snapshot": [TODAY_CURRENT_DATE],
         "sf_period": [AS_OF_DATE, TODAY_CURRENT_DATE],
         "spp": [TODAY_CURRENT_DATE],
         "ads_bids": [TODAY_CURRENT_DATE],
-        "onec_stocks": [AS_OF_DATE, TODAY_CURRENT_DATE],
         "stocks": [AS_OF_DATE],
         "ads_compact": [AS_OF_DATE, TODAY_CURRENT_DATE],
         "fin_report_daily": [AS_OF_DATE, TODAY_CURRENT_DATE],
@@ -467,7 +433,6 @@ def _build_counting_blocks() -> dict[str, CountingBlock]:
         "sf_period_block": CountingBlock("sf_period"),
         "spp_block": CountingBlock("spp"),
         "ads_bids_block": CountingBlock("ads_bids"),
-        "onec_stocks_block": OnecCountingBlock(),
         "stocks_block": CountingBlock("stocks"),
         "ads_compact_block": CountingBlock("ads_compact"),
         "fin_report_daily_block": CountingBlock("fin_report_daily"),

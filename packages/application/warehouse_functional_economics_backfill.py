@@ -100,14 +100,16 @@ HISTORICAL_REPAIR_CONTRACT = (
 HISTORICAL_REPAIR_METADATA_KEY = (
     "functional_economics_historical_repair_required"
 )
-TARGET_KEYS = {
-    OUR_WB_UNIT_COST_RUB_METRIC_KEY,
-    TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
+HISTORICAL_PROXY_3_KEYS = {
     OUR_WB_PROXY_PROFIT_3_RUB_METRIC_KEY,
     OUR_WB_TOTAL_PROXY_PROFIT_3_RUB_METRIC_KEY,
     OUR_WB_PROXY_MARGIN_3_PCT_METRIC_KEY,
     OUR_WB_PROXY_MARGIN_3_PCT_TOTAL_METRIC_KEY,
-    }
+}
+TARGET_KEYS = HISTORICAL_PROXY_3_KEYS | {
+    OUR_WB_UNIT_COST_RUB_METRIC_KEY,
+    TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
+}
 WAREHOUSE_TARGET_KEYS = set(OWN_PRODUCT_CAPITAL_SKU_METRIC_KEYS) | set(
     OWN_PRODUCT_CAPITAL_TOTAL_METRIC_KEYS
 )
@@ -120,7 +122,9 @@ PRESENTATION_TARGET_KEYS = WAREHOUSE_TARGET_KEYS | {
     OUR_WB_UNIT_COST_RUB_METRIC_KEY,
     TOTAL_OUR_WB_UNIT_COST_RUB_METRIC_KEY,
 }
-ARCHIVED_READY_METRIC_KEYS = ARCHIVED_PUBLIC_METRIC_KEYS
+# Public retirement of Proxy 3 must not erase the closed values that
+# this historical backfill still reads and preserves on subsequent passes.
+ARCHIVED_READY_METRIC_KEYS = ARCHIVED_PUBLIC_METRIC_KEYS.difference(HISTORICAL_PROXY_3_KEYS)
 MUTATED_READY_METRIC_KEYS = frozenset(TARGET_KEYS | set(ARCHIVED_READY_METRIC_KEYS))
 ZERO = Decimal("0")
 
@@ -1650,6 +1654,9 @@ def _warehouse_input_manifest(
                 """SELECT * FROM sheet_vitrina_v1_calculation_parameter_versions
                    ORDER BY block_key,effective_date,revision,created_at,version_id""",
             )
+        from packages.application.management_tax import TABLE as tax_table
+        if tax_table in table_names:
+            manifest["management_tax"] = _query_manifest_rows(conn, f"SELECT * FROM {tax_table} ORDER BY revision")
         if "sheet_vitrina_v1_proxy_v4_parameter_versions" in table_names:
             manifest["proxy_v4_parameters"] = _query_manifest_rows(
                 conn,

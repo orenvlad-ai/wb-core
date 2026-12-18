@@ -244,12 +244,14 @@ class CalculationParametersBlock:
                 """,
                 (PROXY_BLOCK_KEY, target),
             ).fetchone()
-        if row is None:
-            return DEFAULT_PROXY_PARAMETERS
-        return _parameters_from_row(row)
+            from packages.application.management_tax import for_proxy
+            return for_proxy(conn, target, DEFAULT_PROXY_PARAMETERS if row is None else _parameters_from_row(row))
 
     def preview_version(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from packages.application.management_tax import validate_new_parameters
         parameters = _parameters_from_payload(payload)
+        with _connect(self.runtime.db_path) as conn:
+            validate_new_parameters(conn, "legacy_proxy", parameters, PROXY_BLOCK_KEY)
         current = self.parameters_for_date(parameters.effective_date)
         normalized = parameters.public()
         fingerprint = _settings_fingerprint(normalized)
@@ -393,6 +395,8 @@ class CalculationParametersBlock:
                 if operator_command is not None:
                     from packages.application.operator_policy import before_native
                     before_native(conn,operator_command)
+                from packages.application.management_tax import validate_new_parameters
+                validate_new_parameters(conn, "legacy_proxy", parameters, PROXY_BLOCK_KEY)
                 locked_revision = int(
                     conn.execute(
                         "SELECT COALESCE(MAX(revision),0)+1 FROM sheet_vitrina_v1_calculation_parameter_versions WHERE block_key=?",
@@ -873,10 +877,12 @@ class CalculationParametersBlock:
             "parameters": DEFAULT_PROXY_PARAMETERS.public(),
             "status": "awaiting_functional_cutover",
         })
+        current = {**current, "parameters": self.parameters_for_date(today).public()}
         return {
             "contract_name": "sheet_vitrina_v1_calculation_parameters",
             "contract_version": "v1",
             "status": "ready" if history else "awaiting_functional_cutover",
+            "business_date": today,
             "current": current,
             "history": history,
             "targeted_recalculation_history": [dict(row) for row in recalc_rows],

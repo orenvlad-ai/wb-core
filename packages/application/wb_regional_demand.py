@@ -1446,6 +1446,10 @@ def _stocks_by_nm_id(
     result = getattr(payload, "result", payload)
     if str(getattr(result, "kind", "")) != "success":
         return {}
+    # Service buckets can carry zeros in the legacy district fields. Neither
+    # those zeros nor partial sums from mixed snapshots are observations.
+    if not getattr(result, "warehouse_granularity_complete", True):
+        return {}
     out: dict[int, dict[str, float]] = {}
     for item in list(getattr(result, "items", []) or []):
         nm_id = getattr(item, "nm_id", None)

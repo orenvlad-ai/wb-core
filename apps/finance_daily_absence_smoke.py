@@ -84,7 +84,7 @@ class AbsenceProofTest(unittest.TestCase):
                 c.execute('UPDATE wb_finance_weekly_sku_aggregates SET coverage_json=? WHERE nm_id=?',(json.dumps(payload),nm))
                 self.assertEqual(proven_finance_no_operation_skus(c,as_of_date=DAY),set())
 
-    def test_diagnostic_only_preserves_cost_profit_and_strict_total(self):
+    def test_weekly_sparsity_cannot_qualify_a_daily_diagnostic(self):
         lookup=_slot_lookup(column_date=DAY.isoformat(),onec_cost=100,our_cost=80)
         lookup.our_wb_cost_lookup={497413000:{'sales_without_cost_rub':'500'}}
         before=copy.deepcopy(lookup.our_wb_cost_lookup)
@@ -96,13 +96,20 @@ class AbsenceProofTest(unittest.TestCase):
         old=evaluator()
         self.assertIsNone(old.resolve_total('total_sales_without_cost_rub','d'))
         others={k:old.resolve_sku(k,497413001,'d') for k,m in metrics.items() if m.scope == 'SKU' and k != 'sales_without_cost_rub'}
+        # Even a complete week is not daily evidence.
         lookup.finance_no_operation_skus={497413000,497413001}
+        self.assertIsNone(evaluator().resolve_sku('sales_without_cost_rub',497413000,'d'))
+        lookup.daily_sales_roster=frozenset(item.nm_id for item in config)
+        lookup.daily_sales=dict(status='accepted', report_preliminary=False, amount='500', units=1,
+            items=[['497413000', 'A', 'missing', 1, '500']], version='proof', batch='day', estimated='0')
         new=evaluator()
         self.assertEqual(new.resolve_total('total_sales_without_cost_rub','d'),500)
         self.assertEqual(new.resolve_sku('sales_without_cost_rub',497413001,'d'),0)
         self.assertEqual(lookup.our_wb_cost_lookup,before)
         self.assertEqual({k:new.resolve_sku(k,497413001,'d') for k in others},others)
         config.append(ConfigV2Item(nm_id=999,enabled=True,display_name='unknown',group='A',display_order=3))
+        self.assertEqual(evaluator().resolve_total('total_sales_without_cost_rub','d'),500)
+        lookup.daily_sales['items']=None
         self.assertIsNone(evaluator().resolve_total('total_sales_without_cost_rub','d'))
 
 if __name__=='__main__': unittest.main()

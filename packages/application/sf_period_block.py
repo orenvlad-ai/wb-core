@@ -8,6 +8,7 @@ from packages.contracts.sf_period_block import (
     SfPeriodItem,
     SfPeriodRequest,
     SfPeriodSuccess,
+    ObservedSfPeriodSuccess,
 )
 
 
@@ -25,7 +26,8 @@ def transform_legacy_payload(payload: Mapping[str, Any]) -> SfPeriodEnvelope:
 
     items = [_build_item(product) for product in products]
     return SfPeriodEnvelope(
-        result=SfPeriodSuccess(
+        result=(ObservedSfPeriodSuccess if payload.get("observation") else SfPeriodSuccess)(
+            **({"diagnostics": payload["observation"]} if payload.get("observation") else {}),
             kind="success",
             snapshot_date=snapshot_date,
             count=len(items),
@@ -39,17 +41,8 @@ def _build_item(product_row: Mapping[str, Any]) -> SfPeriodItem:
     if not isinstance(product, Mapping):
         raise ValueError("product row must contain product object")
 
-    statistic = product_row.get("statistic")
-    if not isinstance(statistic, Mapping):
-        raise ValueError("product row must contain statistic object")
-
-    selected = statistic.get("selected")
-    if not isinstance(selected, Mapping):
-        raise ValueError("statistic must contain selected object")
-
     return SfPeriodItem(
         nm_id=_require_int(product, "nmId"),
-        localization_percent=_require_int(selected, "localizationPercent"),
         feedback_rating=_require_float(product, "feedbackRating"),
     )
 
