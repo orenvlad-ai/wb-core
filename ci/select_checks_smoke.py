@@ -918,6 +918,36 @@ def exists(_head: str, path: str) -> bool:
     }
 
 
+def deploy_barrier_checks() -> None:
+    owner = "packages/application/business_data_deploy_protection.py"
+    barrier = "apps/hosted_runtime_deploy_barrier_smoke.py"
+    protection = "apps/hosted_runtime_deploy_barrier_protection_smoke.py"
+    transfer = "apps/wb_buyer_held_transfer_smoke.py"
+    formula = "packages/application/business_data_formula_resume.py"
+    profile = "packages/application/business_data_schedule_profile.py"
+    # The barrier already runs the protection suite. A mixed production diff
+    # must not add a second invocation of those same tests.
+    wrapper = (select_checks.ROOT / barrier).read_text(encoding="utf-8")
+    assert "from apps.hosted_runtime_deploy_barrier_protection_smoke import main as protection_smoke" in wrapper
+    assert "    protection_smoke()" in wrapper
+    for paths in ([barrier], [protection], [owner], [owner, "apps/hosted_runtime_deploy_barrier.py"],
+                  [owner, profile], [owner, formula], [formula], [owner, protection]):
+        plan = build_plan_from_paths(
+            pull_request=1, base=BASE, head=HEAD, paths=paths,
+            file_exists=lambda _, path: (select_checks.ROOT / path).is_file(),
+        )
+        verify_plan(plan)
+        assert "openpyxl==3.1.5" in plan["pip"], (paths, plan)
+        assert plan["commands"].count(["python3", barrier]) == 1, (paths, plan)
+        # Explicitly changed smoke scripts still receive their direct invocation.
+        assert plan["commands"].count(["python3", protection]) == int(protection in paths), (paths, plan)
+        assert plan["commands"].count(["python3", transfer]) == int(owner in paths), (paths, plan)
+        if owner in paths:
+            assert "playwright==1.58.0" in plan["pip"], (paths, plan)
+        if paths == [barrier] or paths == [protection]:
+            assert plan["pip"] == ["openpyxl==3.1.5"], (paths, plan)
+
+
 def root_ignore_checks() -> None:
     def select(paths):
         return build_plan_from_paths(pull_request=1, base=BASE, head=HEAD,
@@ -1240,6 +1270,7 @@ def ordering_and_notifications_checks() -> None:
 def main() -> None:
     ordering_and_notifications_checks()
     documentation_only_checks()
+    deploy_barrier_checks()
     root_ignore_checks()
     autoanswers_mjs_checks()
     cleaner_command_checks()
