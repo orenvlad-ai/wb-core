@@ -61,9 +61,11 @@ def _assert_v3_readback():
     assert replay._list_endpoint(headers) == replay.SELLER_PORTAL_FEEDBACKS_ENDPOINT
 
     def capture(event, callback):
-        req = request(root + "/complaints?cursor=")
-        req.headers["seller-lk"] = "opaque-session-value"
-        callback(req)
+        for key, value in (("seller-lk", "opaque-first"), ("seller-lk", "opaque-second"),
+                           ("wb-seller-lk", "opaque-third")):
+            req = request(root + "/complaints?cursor=")
+            req.headers[key] = value
+            callback(req)
     context = SimpleNamespace(cookies=lambda origins: [{"name": "x-supplier-id", "value": "seller"}])
     page = SimpleNamespace(on=capture, context=context, evaluate=lambda expression: None,
                            wait_for_timeout=lambda ms: None)
@@ -77,13 +79,13 @@ def _assert_v3_readback():
             assert sync._status_tabs(page, config, "")["pending"]["rows"] == []
             assert call.call_count == 0
             result = sync._status_tabs(page, config, "seller", **options)
-            assert all(c.kwargs["complaints"] and "seller-lk" not in c.kwargs["request_headers"]
+            assert all(c.kwargs["complaints"] and c.kwargs["request_headers"] == {"authorizev3": "example"}
                        for c in call.call_args_list)
             return result
 
     pending = response([row("pending", "review")])
     tabs = collect([pending, response([row("yes", "approved")], "next"), response([row("no", "rejected")])])
-    assert "example" not in json.dumps(tabs)
+    assert "example" not in json.dumps(tabs) and "opaque-" not in json.dumps(tabs)
     assert {key: v[1] for key, v in verified_statuses(tabs, "seller").items()} == {
         "pending": "waiting_response", "yes": "satisfied", "no": "rejected"}
     assert "pending" not in verified_statuses(collect([pending, response([row("pending","rejected")])]), "seller")
@@ -128,6 +130,20 @@ def _assert_v3_readback():
             pass
         else:
             raise AssertionError("seller drift after lookup must block readback")
+    # A later valid request must not erase evidence of a foreign supplier.
+    for key, value in (("seller-lk", "42"), ("wb-seller-lk", "cccccccc-1111-2222-3333-555555555555")):
+        def conflict(event, callback):
+            req = request(root + "/complaints")
+            req.headers[key] = value
+            callback(req)
+            capture(event, callback)
+        with patch.object(page, "on", conflict):
+            try:
+                collect([])
+            except ValueError as exc:
+                assert str(exc) == "complaints_supplier_mismatch"
+            else:
+                raise AssertionError("foreign seller ID lost during header rotation")
     dom["answered"]["rows"][0]["feedback_id"] = "explicit"
     assert collect([])["answered"]["rows"] == dom["answered"]["rows"]
     assert sync._navigation_summary({"ok": True, "final_url": "https://seller.wildberries.ru/list?x=private#private"}) == {
