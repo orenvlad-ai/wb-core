@@ -718,7 +718,7 @@ class HistoryStore:
 
     def read(self, *, date_from: str, date_to: str, scope: str = "summary",
              row_ids: list[str] | None = None, group_id: str | None = None,
-             exclude_metrics: frozenset[str] = frozenset(),
+             exclude_metrics: frozenset[str] = frozenset(), projection=None,
              offset: int = 0, limit: int = 128, edition_id: str | None = None,
              deadline_monotonic: float | None = None, business_today: str | None = None) -> dict:
         days = dates_between(date_from, date_to, limit=self.max_days)
@@ -775,6 +775,8 @@ class HistoryStore:
                 fulfillment[day] = dict(date=day, state="retained", reason="legacy_requires_review",
                                         retained_object=edition["days"][day])
             source_provenance_by_day[day] = meta.get("source_metric_provenance", {})
+        if projection is not None:
+            catalog = projection.select(catalog, members)
         selected = [rid for rid in catalog["order"] if rid in members]
         if exclude_metrics:
             # Apply before pagination so archived rows leave no holes or inflated totals.
@@ -813,6 +815,8 @@ class HistoryStore:
                      and provenance[rid].get("contract") == "wb_daily_sales_coverage_v1")}
             if dated:
                 rows[rid]["source_provenance_by_date"] = deepcopy(dated) if self._read_cache is not None else dated
+        extra = set(selected).intersection(projection.projected) if projection is not None else set()
+        native = [rid for rid in selected if rid not in extra]
         response_bytes = len(_json(rows))
         for day in days:
             check_deadline()
@@ -831,10 +835,18 @@ class HistoryStore:
                         raise HistoryUnavailable("history_reply_limit")
                 continue
             original_rows = day_catalog(day)["rows"]
-            expected = set(selected) & set(original_rows)
+            if extra:
+                additional = projection.cells(day, edition["days"][day], day_catalogs[day], extra)
+                for rid in extra:
+                    cell = additional[rid]
+                    rows[rid]["cells"][day] = cell
+                    response_bytes += len(_json(cell)) + 64
+                    if response_bytes > self.max_reply_bytes:
+                        raise HistoryUnavailable("history_reply_limit")
+            expected = set(native) & set(original_rows)
             with closing(self._open_day(self.root / "objects" / (edition["days"][day] + ".sqlite3"))) as conn:
-                placeholders = ",".join("?" for _ in selected)
-                cells = conn.execute("SELECT row_id,payload FROM cells WHERE row_id IN (" + placeholders + ")", selected)
+                placeholders = ",".join("?" for _ in native)
+                cells = conn.execute("SELECT row_id,payload FROM cells WHERE row_id IN (" + placeholders + ")", native)
                 found = 0
                 for rid, payload in cells:
                     check_deadline()
@@ -851,9 +863,9 @@ class HistoryStore:
                     rows[rid]["cells"][day] = cell
                     found += 1
                 if found != len(expected) or any(rid not in expected and
-                        day in rows[rid]["cells"] for rid in selected):
+                        day in rows[rid]["cells"] for rid in native):
                     raise HistoryUnavailable("history_day_rows_missing")
-            for rid in selected:
+            for rid in native:
                 # A newer start declaration must never mask an already saved
                 # observation. Only a truly absent original row is synthesized.
                 if rid not in original_rows:

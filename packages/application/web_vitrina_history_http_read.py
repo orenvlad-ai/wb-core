@@ -11,6 +11,7 @@ from packages.business_time import current_business_date_iso
 from packages.application.web_vitrina_compact_table import CELL_DEFAULTS, CELL_FIELDS
 from packages.application.web_vitrina_history_store import HistoryUnavailable, _json
 from packages.application.web_vitrina_view_model import _FORMATTER_LIBRARY
+from packages.application.web_vitrina_vnt import VntProjection, display_catalog
 from packages.application.web_vitrina_page_composition import (
     WEB_VITRINA_PAGE_STATE_NAMESPACE, _build_metric_options, _count_metric_rows,
 )
@@ -34,10 +35,11 @@ def _history_metric_label(row):
 
 
 def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=None,
-                      offset=0, limit=64, group_id=None):
+                      offset=0, limit=64, group_id=None, vnt_revision=None):
     today = current_business_date_iso()
     deadline = time.monotonic() + 10
-    page = store.read(date_from=date_from, date_to=date_to, scope=scope,
+    projection = VntProjection(store.root, vnt_revision)
+    page = store.read(date_from=date_from, date_to=date_to, scope=scope, projection=projection,
         edition_id=edition_id, offset=offset, limit=limit, group_id=group_id,
         exclude_metrics=RETIRED_REGIONAL_METRIC_KEYS,
         deadline_monotonic=deadline, business_today=today)
@@ -120,6 +122,7 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
             label = (cell[1] or cell[0]) if len(cell) >= 2 else ""
             if label:
                 group_labels[catalog_group_id] = str(label)
+    marker["vnt_revision"] = projection.revision
     marker["sku_group_labels"] = group_labels
     registry_groups = catalog.get("reporting_groups")
     # Old editions remain readable: derive their available identities, without
@@ -157,6 +160,9 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
         formatter_id = renderer.get("formatter_id")
         if formatter_id not in formatters and formatter_id in _FORMATTER_LIBRARY:
             formatters[formatter_id] = asdict(_FORMATTER_LIBRARY[formatter_id])
+    if projection.projected:
+        formatters["vnt_one_decimal"] = {**asdict(_FORMATTER_LIBRARY["number_default"]),
+                                        "formatter_id": "vnt_one_decimal", "decimals": 1}
     presentation["formatters"] = list(formatters.values())
     metric_options = history_metric_options(catalog)
     payload = {
@@ -189,6 +195,7 @@ def read_history_page(store, *, date_from, date_to, scope="summary", edition_id=
 def history_metric_options(catalog, *, split_scopes=False):
     # Full structural metric metadata keeps normal TOTAL/SKU logical IDs stable
     # before any lazy SKU cells are requested.
+    catalog, _ = display_catalog(catalog)
     metric_rows = []
     for row in catalog["rows"].values():
         if row["values"]["metric_key"][0] in RETIRED_REGIONAL_METRIC_KEYS:

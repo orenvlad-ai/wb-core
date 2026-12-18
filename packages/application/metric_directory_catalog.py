@@ -32,6 +32,11 @@ GROUP_BY_SOURCE = {
     "card_rating": "rating",
 }
 DESCRIPTIONS = {
+    "search_vnt": ("search", "Весь поиск WB, включая продвижение. Заказы из поиска / показы в поиске × 1 000. "
+                   "В группах и итоге делим суммы по одним и тем же SKU. Без показов или данных ставим прочерк."),
+    "ads_search_vnt": ("ads", "Поисковая реклама CPM. Прямые заказы самого артикула / его рекламные показы "
+                       "в поиске × 1 000. Исключаем рекомендации, CPC и заказы других товаров. "
+                       "В группах и итоге делим суммы. Без показов или данных ставим прочерк."),
     "ctr": ("funnel", "Воронка WB · открытия карточки / показы в выдаче."),
     "buyoutPercent": ("funnel", "Воронка WB · процент выкупа. В итоге вес товара равен числу заказов."),
     "addToCartConversion": ("funnel", "Воронка WB · добавления в корзину / открытия. В итоге отношение сумм."),
@@ -95,6 +100,13 @@ def day_policy(sku, total, group):
         role, scope, sources, gap = "deferred", "ordered", (order,), "no_orders"
     elif key in {"orderCount", "orderSum"}:
         sources, gap = (order,), "no_orders_in_full_report"
+    elif key in {"search_vnt", "ads_search_vnt"}:
+        # Finished-history projections never add a new blocking source to day closure.
+        role, gap = "reference", "zero_denominator"
+        if key == "search_vnt":
+            sources, scope, inputs = (search,), "active", ("orders_current", "views_current")
+        else:
+            sources, scope, inputs = ("wb_fullstats_v4",), "campaigns", ("search_cpm_direct_orders", "search_cpm_direct_views")
     elif key in RATIOS:
         inputs = RATIOS[key]
         if key.startswith("ads_"):
