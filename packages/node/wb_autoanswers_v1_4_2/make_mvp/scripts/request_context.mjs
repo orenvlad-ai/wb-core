@@ -5,7 +5,7 @@ import {loadStaticContexts} from "../frozen_bundle/tools/build_context.mjs";
 import {currentIssueRule, currentRoutePolicy} from "./context_policy_projection.mjs";
 import {OWNER_POLICY_VERSION} from "./owner_policy.mjs";
 
-export const REQUEST_CONTEXT_VERSION = "wb-request-context-2026-12-14-v2";
+export const REQUEST_CONTEXT_VERSION = "wb-request-context-2026-12-18-v3";
 const tag = (name, value) => `<${name}>\n${JSON.stringify(value)}\n</${name}>`;
 const hash = value => createHash("sha256").update(value).digest("hex");
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -47,6 +47,14 @@ export async function buildOptimizedInput(role, request) {
     // second copy in issue_playbook.
     if (common.issue_playbook) {
       const {positive_signals, ...uniquePlaybook} = common.issue_playbook;
+      // Keep one label and group per issue in the taxonomy. Do not discard
+      // extra or differing facts if either catalogue changes independently.
+      const catalogue = new Map((common.taxonomy_context?.negative_issues || []).map(item => [item.code, item]));
+      uniquePlaybook.issues = uniquePlaybook.issues.map(({code, label, group, ...rules}) => {
+        const entry = catalogue.get(code);
+        return {code, ...(entry?.label !== label ? {label} : {}),
+          ...(entry?.group !== group ? {group} : {}), ...rules};
+      });
       common.issue_playbook = uniquePlaybook;
     }
     shared = {...shared, ...common, universal_product_context};

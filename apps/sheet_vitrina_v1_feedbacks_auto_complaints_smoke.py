@@ -40,7 +40,7 @@ class FakeAiBlock:
         self.statuses = statuses
         self.calls: list[list[str]] = []
 
-    def analyze(self, payload: dict[str, object]) -> dict[str, object]:
+    def analyze(self, payload: dict[str, object], *, verify=False) -> dict[str, object]:
         rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
         ids = [str((row or {}).get("feedback_id") or "") for row in rows if isinstance(row, dict)]
         self.calls.append(ids)
@@ -49,9 +49,12 @@ class FakeAiBlock:
             "results": [
                 {
                     "feedback_id": feedback_id,
-                    "complaint_fit": self.statuses.get(feedback_id, "no"),
-                    "reason": "test",
-                    "category": "other",
+                    "complaint_fit": "yes" if verify else self.statuses.get(feedback_id, "no"),
+                    "reason": "Описан другой товар «test feedback».",
+                    "category": "not_about_product",
+                    "confidence": "high",
+                    "evidence": "test feedback",
+                    "basis": "direct",
                 }
                 for feedback_id in ids
             ],

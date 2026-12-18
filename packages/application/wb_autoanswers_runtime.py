@@ -127,7 +127,9 @@ MAX_OPERATOR_MATERIALIZED_PROCESSING_JOBS = 100
 MAX_ASTRA_RESERVATION_USD = Decimal("2.00")
 DEFAULT_JOB_RESERVATION_USD = Decimal("0.10")
 DEFAULT_ESTIMATED_REVIEW_COST_USD = Decimal("0.12")
+OWNER_REVIEW_DRAFT = "owner_failure_review_draft_v1"
 OWNER_REVIEW_ERRORS = frozenset({
+    "DRAFT_WB_RECHECK_REQUIRED",
     "OWNER_PIPELINE_INVALID", "OWNER_DECISION_MISSING", "OPENAI_INCOMPLETE",
     "ROLE_BUDGET_EXCEEDED", "PIPELINE_DEADLINE", "INPUT_COUNT_INVALID",
 })
@@ -142,7 +144,16 @@ QUEUE_PROMOTION = timedelta(hours=1)
 READBACK_ESCALATION = timedelta(days=1)
 # The bound cutoff uses the repository clock. This exception only relaxes
 # rating selection, never leases, run membership, retry delays or write guards.
-OVERDUE_SQL = "julianday(f.first_seen_at) <= julianday(?)"
+# A long scheduler gap may conceal an hour of waiting before first discovery.
+# Only reviews that already existed at resumption and were first observed
+# from that point on get this promotion. Preserve first_seen_at for auditing.
+_RESUMED_SQL = """(SELECT julianday(json_extract(cursor_json,'$.resumed_at'))
+                   FROM sheet_vitrina_v1_wb_sync_state WHERE stream_key='wb_autoanswers_coordinator')"""
+OVERDUE_SQL = f"""(CASE WHEN {_RESUMED_SQL} BETWEEN julianday(f.created_at_wb) AND julianday(f.first_seen_at)
+                         THEN julianday(f.created_at_wb) ELSE julianday(f.first_seen_at) END <= julianday(?))"""
+BUDGET_STOP_REASONS = frozenset({
+    "hourly_budget_reached", "daily_budget_reached", "monthly_budget_reached", "paid_reviews_hourly_limit",
+})
 RECONCILIATION_STALL_THRESHOLD_SECONDS = 15 * 60
 RECONCILIATION_ACTION_OUTCOMES = frozenset(
     {
@@ -201,7 +212,54 @@ def iso_utc(value: datetime | None = None) -> str:
     return current.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def automatic_admission_order(row: Mapping[str, Any], now: datetime) -> tuple:
+def _owner_failure_evidence(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve only controlled diagnostics, never arbitrary provider content."""
+    stages = ("input", "classifier", "route", "writer", "validator", "rewrite",
+              "fallback_selection", "fallback_check", "final")
+    known = frozenset("""
+        FACT_UNSUPPORTED ROUTE_MISMATCH CTA_MISMATCH MEDIA_FALSE_CLAIM PROMISE_UNAUTHORIZED
+        BUYER_BLAME ISSUE_OMITTED POSITIVE_ORDER GREETING_INVALID STYLE_FORBIDDEN LENGTH_SOFT
+        LENGTH_HARD PERSONAL_DATA CASE_CODE_INVALID SEMANTIC_DUPLICATE PRODUCT_CONTEXT_MISUSE
+        MULTIPLE_ROUTES POSITIVE_UNGROUNDED EMPTY_FIVE_STAR_REPLIED OTHER
+        PUBLIC_FOLLOWUP_QUESTION STYLE_FORBIDDEN_EXCLAMATION STYLE_FORBIDDEN_WRONG_ITEM_WORDING
+        RETIRED_INSTALLATION_GUARANTEE SELLER_CHAT_PUBLIC_EVIDENCE_REQUEST CHAT_STAGE_QUESTION
+        SELLER_CHAT_INVITATION_MISSING POSITIVE_COVERAGE_MISSING POSITIVE_COVERAGE_DUPLICATE
+    """.split())
+    result = {"stage": raw.get("stage") if raw.get("stage") in stages else "unknown",
+              "decision": OWNER_DECISION_REVISION if raw.get("decision") == OWNER_DECISION_REVISION else "unknown"}
+    if raw.get("cause") in (
+        "NO_APPROVED_FALLBACK", "APPROVED_FALLBACK_GUARD_FAILED", "JSON_SCHEMA_INVALID", "OWNER_DECISION_MISSING",
+        "OWNER_POLICY_CONFLICT", "ROUTE_GUARD_INVARIANT", "POLICY_TEMPLATE_GUARD",
+    ):
+        result["cause"] = raw["cause"]
+    checks = raw.get("checks")
+    result["checks"] = []
+    for entry in (checks[:3] if isinstance(checks, list) else ()):
+        if not isinstance(entry, dict) or entry.get("status") not in ("pass", "rewrite", "fallback"):
+            continue
+        check = {"status": entry["status"]}
+        for key in ("violations", "guards"):
+            values = entry.get(key)
+            check[key] = [v for v in values[:30] if isinstance(v, str) and v in known] if isinstance(values, list) else []
+        result["checks"].append(check)
+    return result
+
+
+def confirmed_inventory_time(cursor: Mapping[str, Any], now: datetime) -> datetime | None:
+    """The same completeness contract applies to display and recovery."""
+    completed = parse_timestamp(cursor.get("completed_at"))
+    ids = cursor.get("feedback_ids")
+    if (cursor.get("coverage_confirmed") is not True or cursor.get("active")
+            or not completed or completed > now or not isinstance(ids, list)
+            or not all(isinstance(key, str) and key.strip() for key in ids)
+            or len(ids) != len(set(ids))
+            or not all(type(cursor.get(key)) is int and cursor[key] == len(ids)
+                       for key in ("remote_count_at_start", "remote_count_at_end"))):
+        return None
+    return completed
+
+
+def automatic_admission_order(row: Mapping[str, Any], now: datetime, *, resumed_at: datetime | None = None) -> tuple:
     """Sort persisted WB observations before spending limited queue slots."""
     seen = parse_timestamp(row["first_seen_at"]) or now
     created = parse_timestamp(row["created_at_wb"]) or seen
@@ -210,7 +268,8 @@ def automatic_admission_order(row: Mapping[str, Any], now: datetime) -> tuple:
         rating = int(row["rating"])
     elif row["content_classification"] == CONTENT_CLASS_RATING_ONLY:
         rating = AUTOMATIC_PRIORITY_RATING_ONLY
-    overdue = seen <= now - QUEUE_PROMOTION
+    start = created if resumed_at and created <= resumed_at <= seen else seen
+    overdue = start <= now - QUEUE_PROMOTION
     return (not row.get("attempts"), not overdue, created if overdue else now,
             rating, created, row["feedback_id"])
 
@@ -4473,7 +4532,9 @@ class AutoanswersRepository:
             "provider_pause": provider_pause,
             "stop_reason": (
                 "provider_cooldown" if provider_pause["active"]
-                else "unresolved_work" if live_backlog["unresolved"] and stop_reason in {None, "", "no_eligible_jobs"}
+                else "review_required" if live_backlog["blocked_cases"] and live_backlog["blocked"] == live_backlog["unresolved"]
+                    and stop_reason in {None, "", "no_eligible_jobs"}
+                else "unresolved_work" if live_backlog["fresh"] and live_backlog["unresolved"] and stop_reason in {None, "", "no_eligible_jobs"}
                 else stop_reason or "no_eligible_jobs"
             ),
             "last_sync_at": last_sync,
@@ -6030,6 +6091,24 @@ class AutoanswersRepository:
         at: datetime | None = None,
     ) -> None:
         stamp = at or self._now()
+        previous = conn.execute(
+            "SELECT stop_reason,stop_details_json FROM sheet_vitrina_v1_wb_autoanswers_runtime_state WHERE singleton=1"
+        ).fetchone()
+        old = previous["stop_reason"] if previous else None
+        if old in BUDGET_STOP_REASONS or reason in BUDGET_STOP_REASONS:
+            saved = json.loads(previous["stop_details_json"] or "{}") if previous else {}
+            since = parse_timestamp(saved.get("waiting_since"))
+            if old in BUDGET_STOP_REASONS and old != reason and since:
+                self._audit(conn, aggregate_type="runtime", aggregate_id="1", event_type="budget_wait_ended",
+                            actor_type="worker", actor_id="scheduler", at=stamp,
+                            details={"reason": old, "waiting_since": iso_utc(since),
+                                     "seconds": max(0, int((stamp - since).total_seconds()))})
+            if reason in BUDGET_STOP_REASONS:
+                start = since if old == reason and since else stamp
+                details = {**(details or {}), "waiting_since": iso_utc(start)}
+                if start == stamp and (reason != old or not since):
+                    self._audit(conn, aggregate_type="runtime", aggregate_id="1", event_type="budget_wait_started",
+                                actor_type="worker", actor_id="scheduler", at=stamp, details={"reason": reason, **details})
         conn.execute(
             """
             UPDATE sheet_vitrina_v1_wb_autoanswers_runtime_state
@@ -6175,15 +6254,17 @@ class AutoanswersRepository:
         hourly_total = _money(totals["hourly_total"]) + _money(archived["hourly_total"]) + _money(failed["hourly_total"]) + _money(adjustments["hourly_total"]) + _money(adjustments["hourly_unverified"]) + _money(uncertainty["hourly_total"])
         daily_total = _money(totals["daily_total"]) + _money(archived["daily_total"]) + _money(failed["daily_total"]) + _money(adjustments["daily_total"]) + _money(adjustments["daily_unverified"]) + _money(uncertainty["daily_total"])
         monthly_total = _money(totals["monthly_total"]) + _money(archived["monthly_total"]) + _money(failed["monthly_total"]) + _money(adjustments["monthly_total"]) + _money(adjustments["monthly_unverified"]) + _money(uncertainty["monthly_total"])
-        if hourly_total + reservation > _money(settings.hourly_cap_usd):
-            self._set_stop_reason(conn, "hourly_budget_reached", at=at)
-            return "hourly_budget_reached"
-        if daily_total + reservation > _money(settings.daily_cap_usd):
-            self._set_stop_reason(conn, "daily_budget_reached", at=at)
-            return "daily_budget_reached"
-        if monthly_total + reservation > _money(settings.monthly_cap_usd):
-            self._set_stop_reason(conn, "monthly_budget_reached", at=at)
-            return "monthly_budget_reached"
+        for reason, spent, cap in (
+            ("hourly_budget_reached", hourly_total, settings.hourly_cap_usd),
+            ("daily_budget_reached", daily_total, settings.daily_cap_usd),
+            ("monthly_budget_reached", monthly_total, settings.monthly_cap_usd),
+        ):
+            if spent + reservation > _money(cap):
+                self._set_stop_reason(conn, reason, at=at, details={
+                    "required_reservation_usd": float(reservation),
+                    "available_usd": float(max(Decimal(0), _money(cap) - spent)),
+                })
+                return reason
         paid_reviews_hour = int(totals["paid_reviews_hour"] or 0) + int(archived["paid_reviews_hour"] or 0) + int(failed["paid_reviews_hour"] or 0)
         if paid_reviews_hour >= settings.max_paid_reviews_per_hour:
             self._set_stop_reason(conn, "paid_reviews_hourly_limit", at=at)
@@ -6434,6 +6515,14 @@ class AutoanswersRepository:
         return int(row["priority_bucket"])
 
     def claim_processing_job(self, *, worker_id: str, lease_seconds: int = PROCESSING_LEASE_SECONDS) -> dict[str, Any] | None:
+        claim = self._claim_processing_job(worker_id=worker_id, lease_seconds=lease_seconds, free_only=False)
+        if isinstance(claim, str) and claim in BUDGET_STOP_REASONS:
+            # A second selection is strictly local and cannot reserve funds.
+            # Recheck the mode, leases and gates under a new transaction.
+            claim = self._claim_processing_job(worker_id=worker_id, lease_seconds=lease_seconds, free_only=True)
+        return claim if isinstance(claim, dict) else None
+
+    def _claim_processing_job(self, *, worker_id: str, lease_seconds: int, free_only: bool) -> dict[str, Any] | str | None:
         settings = self.assert_effective_on(operation="AI processing")
         now = self._now()
         provider_pause = self.provider_pause_status()
@@ -6494,7 +6583,7 @@ class AutoanswersRepository:
             # before recovery clears them; no speculative paid replay.
             if runtime and str(runtime["stop_reason"] or "") == "openai_quota_exhausted" and provider_pause.get("until") and not provider_pause["active"]:
                 paid_blocked = False
-            paid_blocked = paid_blocked or bool(provider_pause["active"])
+            paid_blocked = free_only or paid_blocked or bool(provider_pause["active"])
             active_paid = int(
                 conn.execute(
                     """
@@ -6749,7 +6838,7 @@ class AutoanswersRepository:
                     transition_run_id=str(row["transition_run_id"]) if row["transition_run_id"] else None,
                 )
                 if budget_stop:
-                    return None
+                    return budget_stop
             previous = str(row["state"])
             conn.execute(
                 """
@@ -6789,7 +6878,10 @@ class AutoanswersRepository:
             ).fetchone()
             if not paid_blocked:
                 self._set_stop_reason(conn, None, at=now)
-            return {**dict(claimed), "role_budget_usd": float(settings.max_reservation_per_review_usd)}
+            return {
+                **dict(claimed), "role_budget_usd": float(settings.max_reservation_per_review_usd),
+                "requires_draft_approval": self._requires_draft_approval(conn, claimed["processing_key"]),
+            }
 
     def provider_pause_status(self) -> dict[str, Any]:
         saved = self.sync_cursor("wb_autoanswers_provider_pause")
@@ -6842,35 +6934,54 @@ class AutoanswersRepository:
         saved = self.sync_cursor("wb_feedback_full_unanswered_inventory")
         cursor = dict((saved or {}).get("cursor") or {})
         now = self._now()
-        completed = parse_timestamp(cursor.get("completed_at"))
-        verified = bool(cursor.get("coverage_confirmed") and completed)
+        completed = confirmed_inventory_time(cursor, now)
+        ids = cursor.get("feedback_ids")
+        verified = completed is not None
         result: dict[str, Any] = {
             "verified": verified, "completed_at": cursor.get("completed_at"),
-            "fresh": bool(verified and now - timedelta(minutes=15) <= completed <= now),
+            "fresh": bool(completed and now - timedelta(minutes=15) <= completed),
+            "expires_in_seconds": max(0, int((completed + timedelta(minutes=15) - now).total_seconds())) if completed else 0,
             "observed_count": len(cursor.get("feedback_ids") or []) if verified else None,
             "unresolved": 0, "content_bearing": 0, "rating_only": 0, "indeterminate": 0,
             "missing_job": 0, "technical_error": 0, "policy_error": 0, "needs_review": 0,
             "awaiting_work": 0,
             "regular": 0, "overdue": 0, "blocked": 0, "oldest_wait_seconds": None,
-            "oldest_active_seconds": None,
+            "oldest_active_seconds": None, "oldest_wb_seconds": None,
+            "blocked_cases": [], "pending_confirmation": 0,
             "unconfirmed_publications": self._unconfirmed_publications(now),
         }
         if not verified:
             return result
-        ids = list(cursor.get("feedback_ids") or [])
+        unavailable = {**result, "verified": False, "fresh": False, "observed_count": None}
+        cases = []
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
                 rows = conn.execute(
-                    f"""SELECT f.*,j.state AS job_state,j.last_error_code FROM sheet_vitrina_v1_wb_feedbacks f
+                    f"""SELECT f.*,j.state AS job_state,j.last_error_code,
+                               length(trim(coalesce(j.final_reply,'')))>0 AS has_draft,
+                               EXISTS(SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs p
+                                      WHERE p.feedback_id=f.feedback_id
+                                        AND (p.write_started_at IS NOT NULL OR p.attempts>0)) AS attempted
+                        FROM sheet_vitrina_v1_wb_feedbacks f
                         LEFT JOIN sheet_vitrina_v1_wb_autoanswer_jobs j ON j.feedback_id=f.feedback_id
-                          AND j.content_version=f.content_version AND j.bundle_version=?
+                          AND j.content_version=f.content_version AND j.content_version_hash=f.content_version_hash
+                          AND j.bundle_version=?
                         WHERE f.feedback_id IN ({','.join('?' for _ in batch)})""", (PROMPT_BUNDLE_VERSION, *batch),
                 ).fetchall()
+                if len(rows) != len(batch):
+                    return unavailable
                 for row in rows:
                     if _feedback_row_officially_resolved(row):
                         continue
                     result["unresolved"] += 1
+                    created = parse_timestamp(row["created_at_wb"])
+                    age = int((now - created).total_seconds()) if created and created <= now else None
+                    if age is not None:
+                        result["oldest_wb_seconds"] = max(result["oldest_wb_seconds"] or 0, age)
+                    if row["attempted"]:
+                        result["pending_confirmation"] += 1
                     result[str(row["content_classification"] or CONTENT_CLASS_INDETERMINATE)] += 1
                     state = str(row["job_state"] or "")
                     bucket = "missing_job" if not state else "needs_review" if state == STATE_NEEDS_REVIEW else (
@@ -6887,10 +6998,20 @@ class AutoanswersRepository:
                     )
                     if blocked:
                         result["blocked"] += 1
+                        if result["fresh"] and not row["attempted"]:
+                            code = str(row["last_error_code"] or "")
+                            cases.append({
+                                "feedback_id": row["feedback_id"], "supplier_article": row["supplier_article"],
+                                "age_seconds": age, "has_draft": bool(row["has_draft"]),
+                                "reason": code if code in OWNER_REVIEW_ERRORS else bucket,
+                            })
                     else:
                         if wait is not None:
                             result["oldest_active_seconds"] = max(result["oldest_active_seconds"] or 0, wait)
                         result["overdue" if seen and now - seen >= QUEUE_PROMOTION else "regular"] += 1
+        result["blocked_cases"] = sorted(
+            cases, key=lambda case: (case["age_seconds"] is None, -(case["age_seconds"] or 0), case["feedback_id"])
+        )[:20]
         return result
 
     def record_provider_failure(self, *, error_code: str, retry_after_seconds: int = 0) -> int:
@@ -6979,9 +7100,19 @@ class AutoanswersRepository:
                 LIMIT 1""", (iso_utc(now), iso_utc(now))).fetchone())
 
     @staticmethod
+    def _requires_draft_approval(conn: sqlite3.Connection, key: str) -> bool:
+        # Keep the fence across later retries and policy/trigger changes.
+        return conn.execute(
+            """SELECT 1 FROM sheet_vitrina_v1_wb_autoanswer_job_revisions
+               WHERE processing_key=? AND reason=? LIMIT 1""", (key, OWNER_REVIEW_DRAFT)
+        ).fetchone() is not None
+
+    @staticmethod
     def _priority_recovery_kind(conn: sqlite3.Connection, job: sqlite3.Row, feedback: Mapping[str, Any], now: datetime) -> str | None:
         """Select a new safe action; never approve a previously rejected reply."""
         key = job["processing_key"]
+        if AutoanswersRepository._requires_draft_approval(conn, key):
+            return None
         if (job["manual_started"] or job["manual_edit_revision"] or job["approved_by"]
                 or job["manual_reply"] or job["lease_owner"] or job["trigger_source"] == "manual_generate"):
             return None
@@ -7118,7 +7249,7 @@ class AutoanswersRepository:
              iso_utc(now), iso_utc(now), job["processing_key"]),
         )
 
-    def recover_unanswered_inventory(self, *, actor_id: str) -> dict[str, Any]:
+    def recover_unanswered_inventory(self, *, actor_id: str, resumed_at: datetime | None = None) -> dict[str, Any]:
         """Admit/recover bounded work exclusively from a fresh official inventory.
 
         OFF/manual observations may be admitted by current automatic intent.
@@ -7131,8 +7262,8 @@ class AutoanswersRepository:
             return result
         inventory = self.sync_cursor("wb_feedback_full_unanswered_inventory")
         cursor = dict((inventory or {}).get("cursor") or {})
-        completed = parse_timestamp(cursor.get("completed_at"))
-        if not cursor.get("coverage_confirmed") or not completed or completed < self._now() - timedelta(minutes=15):
+        completed = confirmed_inventory_time(cursor, self._now())
+        if not completed or completed < self._now() - timedelta(minutes=15):
             return {**result, "inventory_pending": True}
         ids = list(cursor.get("feedback_ids") or [])
         if not ids:
@@ -7161,7 +7292,14 @@ class AutoanswersRepository:
                         WHERE f.feedback_id IN ({','.join('?' for _ in batch)})""",
                     (PROMPT_BUNDLE_VERSION, *batch),
                 ).fetchall())
-            candidates.sort(key=lambda row: automatic_admission_order(row, now))
+            if len(candidates) != len(ids):
+                return {**result, "inventory_pending": True}
+            if resumed_at is None:
+                resumed_at = parse_timestamp(conn.execute(
+                    "SELECT (SELECT json_extract(cursor_json,'$.resumed_at') FROM sheet_vitrina_v1_wb_sync_state "
+                    "WHERE stream_key='wb_autoanswers_coordinator')"
+                ).fetchone()[0])
+            candidates.sort(key=lambda row: automatic_admission_order(row, now, resumed_at=resumed_at))
             recovered_count = 0
             for row in candidates:
                 if recovered_count >= min(25, settings.max_materialized_processing_jobs):
@@ -7291,7 +7429,8 @@ class AutoanswersRepository:
                             actor_type="recovery", actor_id=actor_id, at=now, details={"holds_preserved": True})
         return result
 
-    def mark_provider_call_started(self, processing_key_value: str, *, worker_id: str) -> None:
+    def mark_provider_call_started(self, processing_key_value: str, *, worker_id: str,
+                                   draft_wb_detail: Mapping[str, Any] | None = None) -> None:
         """Persist the exact point after which crash cost may be unknowable."""
 
         now = self._now()
@@ -7308,6 +7447,22 @@ class AutoanswersRepository:
                 raise AutoanswersRuntimeError("processing lease is no longer current", code="processing_lease_stale")
             if reservation is None or str(reservation["status"]) != "reserved":
                 raise AutoanswersRuntimeError("budget reservation is not active", code="reservation_missing")
+            if self._requires_draft_approval(conn, processing_key_value):
+                feedback = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?",
+                                        (job["feedback_id"],)).fetchone()
+                settings = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswers_settings WHERE singleton=1").fetchone()
+                if (not isinstance(draft_wb_detail, Mapping) or draft_wb_detail.get("id") != job["feedback_id"]
+                        or _answer_text(draft_wb_detail) or officially_processed_without_answer(draft_wb_detail)
+                        or content_version_hash(draft_wb_detail) != job["content_version_hash"]
+                        or not feedback or _feedback_row_officially_resolved(feedback)
+                        or any(job[name] != feedback[name] for name in ("content_version", "content_version_hash"))
+                        or any(job[name] != settings[name] for name in ("enable_epoch", "policy_epoch", "policy_version"))
+                        or not settings["master_enabled"] or settings["mode"] != MODE_AUTO_ALL
+                        or job["attempts"] != 2 or job["lease_owner"] != worker_id or job["manual_started"]
+                        or job["manual_edit_revision"] or job["approved_by"] or job["final_reply"]
+                        or conn.execute("SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs WHERE feedback_id=?",
+                                        (job["feedback_id"],)).fetchone()):
+                    raise AutoanswersRuntimeError("WB draft could not be verified", code="DRAFT_WB_RECHECK_REQUIRED")
             conn.execute(
                 """
                 UPDATE sheet_vitrina_v1_wb_autoanswers_budget_reservations
@@ -8581,8 +8736,9 @@ class AutoanswersRepository:
                     },
                     at=now,
                 )
+            review_draft = self._requires_draft_approval(conn, processing_key_value)
             if (
-                settings.policy_version == DEFAULT_POLICY_VERSION
+                not review_draft and settings.policy_version == DEFAULT_POLICY_VERSION
                 and settings.mode in {MODE_AUTO_SAFE, MODE_AUTO_ALL}
                 and route == "seller_chat"
             ):
@@ -8643,6 +8799,8 @@ class AutoanswersRepository:
                 next_state=STATE_GENERATED,
             )
             review_reasons: list[str] = []
+            if review_draft:
+                review_reasons.append("owner_failure_draft_requires_approval")
             if not settings.effective_enabled:
                 review_reasons.append(
                     "emergency_force_off" if settings.force_off else "master_switched_off_during_processing"
@@ -8787,8 +8945,12 @@ class AutoanswersRepository:
         *,
         error_code: str,
         worker_id: str,
+        diagnostics: Mapping[str, Any] | None = None,
     ) -> None:
         final_state = (STATE_NEEDS_REVIEW if error_code in OWNER_REVIEW_ERRORS else STATE_TERMINAL_ERROR)
+        details = {"error_code": error_code}
+        if final_state == STATE_NEEDS_REVIEW and diagnostics:
+            details["owner_failure"] = _owner_failure_evidence(diagnostics)
         now = self._now()
         with self.transaction() as conn:
             row = conn.execute(
@@ -8836,7 +8998,7 @@ class AutoanswersRepository:
                 event_type="processing_needs_review" if final_state == STATE_NEEDS_REVIEW else "processing_terminal_error",
                 actor_type="worker",
                 actor_id=_clean_text(worker_id),
-                details={"error_code": error_code},
+                details=details,
                 at=now,
                 previous_state=str(row["state"]),
                 next_state=final_state,
@@ -8855,6 +9017,10 @@ class AutoanswersRepository:
         manual_edit_revision: int | None,
         at: datetime,
     ) -> str:
+        if self._requires_draft_approval(conn, job["processing_key"]) and (
+            request_source not in {"manual", "review_approval"} or not requested_by
+        ):
+            raise AutoanswersRuntimeError("draft requires individual approval", code="owner_draft_requires_approval")
         pub_key = publication_key(str(job["feedback_id"]), int(job["content_version"]), reply_sha)
         conn.execute(
             """
@@ -9101,6 +9267,11 @@ class AutoanswersRepository:
                     raise AutoanswersRuntimeError("manual reply has not passed final guards", code="manual_guard_required")
                 if not expected_reply_sha256 or str(expected_reply_sha256) != reply_sha:
                     raise AutoanswersRuntimeError("reviewed reply hash changed", code="manual_reply_hash_mismatch")
+            elif expected_reply_sha256 or self._requires_draft_approval(conn, processing_key_value):
+                # The processing key survives draft recovery. Confirm the actual
+                # displayed text, including whitespace, never a stale open card.
+                if expected_reply_sha256 != sha256_text(reply):
+                    raise AutoanswersRuntimeError("reviewed draft changed", code="reviewed_reply_changed")
             if not reply or final_reply_hash(reply) != reply_sha:
                 raise AutoanswersRuntimeError("reviewed reply hash is invalid", code="publication_reply_hash_mismatch")
             self._validate_reviewed_reply(job, feedback, reply)
@@ -9538,6 +9709,11 @@ class AutoanswersRepository:
             raise AutoanswersRuntimeError("invalid stored result", code="owner_final_validation_invalid") from exc
         positive_pipeline = _mapping(stored_result.get("pipeline_result"))
         request_source = str(publication["request_source"] or "automatic")
+        if self._requires_draft_approval(conn, processing["processing_key"]) and (
+            request_source not in {"manual", "review_approval"} or not processing["approved_at"]
+            or not processing["approved_by"] or processing["approved_by"] != publication["requested_by"]
+        ):
+            raise AutoanswersRuntimeError("draft requires individual approval", code="owner_draft_requires_approval")
         positive_selection_audit = conn.execute(
             "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_audit_events WHERE aggregate_id=? "
             "AND (event_type='simple_positive_selected_before_reservation' OR "
@@ -11846,7 +12022,10 @@ class AutoanswersRepository:
         result.update(
             {
                 "media": [dict(item) for item in media],
-                "ai_jobs": [dict(item) for item in jobs],
+                "ai_jobs": [
+                    {**dict(item), "review_reply_sha256": sha256_text(item["final_reply"]) if item["final_reply"] else None}
+                    for item in jobs
+                ],
                 "publications": [dict(item) for item in publications],
                 "ai_revisions": [dict(item) for item in revisions],
                 "audit": [dict(item) for item in audit],

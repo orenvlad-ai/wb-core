@@ -237,7 +237,9 @@ def resolve_in_tab(
     attempt["scroll_attempts"].append(scroll_stats)
     attempt["dom_rows_collected"] = len(collected_rows)
     attempt["visible_rows_checked_after_scroll"] = len(collected_rows)
-    collected_visible = find_exact_dom_row(api_row, collected_rows, expected_ui=expected_ui)
+    # Scrolling de-duplicates observations and virtualizes row nodes. Only a
+    # fresh, unambiguous row can authorize opening a feedback menu.
+    collected_visible = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
     match = collected_visible.get("match") or match_one_api_row_to_dom(api_row, collected_rows)
     attempt["visible_row_match"] = match
     if collected_visible.get("row"):
@@ -285,7 +287,7 @@ def resolve_in_tab(
         attempt["scroll_attempts"].append({"after_search": True, **searched_scroll_stats})
         attempt["dom_rows_collected"] += len(searched_rows)
         attempt["visible_rows_checked_after_scroll"] += len(searched_rows)
-        searched_visible = find_exact_dom_row(api_row, searched_rows, expected_ui=expected_ui)
+        searched_visible = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
         if searched_visible.get("row"):
             return confirm_and_maybe_draft(
                 page,

@@ -52,6 +52,7 @@ def build_coordinator(runtime_dir: Path) -> AutoanswersCoordinator:
     processing_worker = AutoanswersProcessingWorker(
         repository=repository,
         bridge=NodeAutoanswersBridge(),
+        draft_reader=reader,
         media_processor=AutoanswersMediaProcessor(
             repository=repository,
             runtime_dir=runtime_dir,

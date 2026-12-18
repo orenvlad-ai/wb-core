@@ -108,6 +108,7 @@ class LocalListTests(unittest.TestCase):
             conn.execute("UPDATE sheet_vitrina_v1_wb_publication_jobs SET created_at='2026-07-21T12:00:00Z' WHERE feedback_id='f-2'")
         self.repo.save_sync_cursor('wb_feedback_full_unanswered_inventory', successful=True,
             cursor={'completed_at': iso_utc(self.clock()), 'coverage_confirmed': True,
+                    'remote_count_at_start': 36, 'remote_count_at_end': 36,
                     'feedback_ids': ['f-' + str(i) for i in range(36)]})
 
     def reference(self, clause='', values=(), *, page=1, size=7):

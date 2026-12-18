@@ -10,6 +10,11 @@ CONTRACT = "wb_autoanswers_simple_positive_v1"
 TAG_FACTS = {"внешний вид": "appearance", "удобно пользоваться": "use", "хорошее качество": "quality"}
 # Full phrases only: punctuation/case/whitespace/yo variants are harmless.
 PHRASES = {
+    "топ": (), "супер": (), "все отлично": (), "превосходно": (),
+    "хорошее стекло": ("quality",), "отличное качество": ("quality",),
+    "шикарное стекло": ("quality",), "стекло просто супер": ("quality",),
+    "клеить очень удобно": ("installation",),
+    "наклеивается легко и быстро": ("installation",),
     "хорошее стекло, легко наклеила сама": ("quality", "installation"),
     "классное стекло за такую цену": ("quality", "price"),
     "отлично спасибо": (), "хорошое стекло": ("quality",),

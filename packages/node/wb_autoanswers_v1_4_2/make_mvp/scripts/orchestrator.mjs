@@ -193,7 +193,17 @@ export async function runJob(rawInput, dependencies = {}) {
     await store.appendAudit(idempotencyKey, auditEvent("state_transition", event, nowDate(now)));
   }
 
+  // Only stable stage names and schema-validated violation codes cross the
+  // error boundary. No drafts, media, free-form evidence or provider errors.
+  const failure = {stage: "input", checks: []};
+  function recordCheck(validation, errors) {
+    failure.checks.push({status: validation.status,
+      violations: [...new Set(validation.violations.map(v => v.code))],
+      guards: [...new Set(errors)]});
+  }
+
   async function callRole(role, request) {
+    failure.stage = role;
     await assertRoleRequest(role, request);
     const payload = await buildResponsesPayload(role, request, reviewInput.review.review_id);
     const started = nowDate(now);
@@ -330,6 +340,7 @@ export async function runJob(rawInput, dependencies = {}) {
         estimated_cost_usd: cost.estimated_cost_usd, fallback_id: null};
     }
 
+    failure.stage = "route";
     const ownerClassification = applyNoframeGapPolicy(rawClassification, reviewInput);
     const builtWriter = await buildWriterRequest(reviewInput, ownerClassification);
     const classification = builtWriter.request.classification;
@@ -373,6 +384,7 @@ export async function runJob(rawInput, dependencies = {}) {
     let validatorRequest = buildValidatorRequest(builtWriter.request, draft, 0);
     let validation = await callRole("validator", validatorRequest);
     let guardErrors = runDraftGuard(draft, builtWriter.request);
+    recordCheck(validation, guardErrors);
     let effectiveValidation = rewriteValidation(validation, guardErrors, validation.status !== "pass" || guardErrors.length > 0);
     const validations = [effectiveValidation.status];
     await transition("validated", {attempt: 0, status: effectiveValidation.status, deterministic_errors: guardErrors});
@@ -387,6 +399,7 @@ export async function runJob(rawInput, dependencies = {}) {
       validatorRequest = buildValidatorRequest(builtWriter.request, draft, rewriteCount);
       validation = await callRole("validator", validatorRequest);
       guardErrors = runDraftGuard(draft, builtWriter.request);
+      recordCheck(validation, guardErrors);
       effectiveValidation = rewriteValidation(validation, guardErrors, validation.status !== "pass" || guardErrors.length > 0);
       validations.push(effectiveValidation.status);
       await transition("validated", {attempt: rewriteCount, status: effectiveValidation.status, deterministic_errors: guardErrors});
@@ -396,6 +409,7 @@ export async function runJob(rawInput, dependencies = {}) {
     let outcome = "ready";
     let fallbackId = null;
     if (effectiveValidation.status !== "pass" || guardErrors.length > 0) {
+      failure.stage = "fallback_selection";
       const fallback = classification.route === "seller_chat" && !(classification.positive_signals || []).length
         ? {fallback_id: "owner_receipt_glass_chat_v2", draft: {
           schema_version: "1.0.0", review_id: classification.review_id, review_version: classification.review_version,
@@ -404,6 +418,7 @@ export async function runJob(rawInput, dependencies = {}) {
           applied_cta: "seller_chat", requested_materials: [],
           covered_issue_codes: (classification.issues || []).map(item => item.code), covered_positive_codes: [], used_fact_ids: []}}
         : selectApprovedFallback(fallbackLibrary, classification, classification.route, caseCode);
+      failure.stage = "fallback_check";
       fallbackId = fallback.fallback_id;
       finalDraft = fallback.draft;
       await assertRoleOutput("writer", finalDraft);
@@ -417,6 +432,7 @@ export async function runJob(rawInput, dependencies = {}) {
       await transition("ready");
     }
 
+    failure.stage = "final";
     const result = replyResult({
       reviewInput,
       classification,
@@ -467,6 +483,12 @@ export async function runJob(rawInput, dependencies = {}) {
       fallback_id: fallbackId
     };
   } catch (error) {
+    const cause = String(error.code || error.message || "").split(":", 1)[0];
+    if (["NO_APPROVED_FALLBACK", "APPROVED_FALLBACK_GUARD_FAILED", "JSON_SCHEMA_INVALID",
+         "OWNER_DECISION_MISSING", "OWNER_POLICY_CONFLICT", "ROUTE_GUARD_INVARIANT", "POLICY_TEMPLATE_GUARD"].includes(cause)) {
+      failure.cause = cause;
+    }
+    error.ownerFailure = failure;
     job.error = {name: error.name, message: error.message};
     job.outcome = "terminal_error";
     const terminalStates = new Set(["technical_failed_terminal", "delivered_to_telegram"]);

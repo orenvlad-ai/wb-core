@@ -8,6 +8,7 @@ only records bounded, sanitized UI observations for future implementation.
 from __future__ import annotations
 
 import argparse
+import secrets
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from urllib.parse import urlsplit
 from typing import Any, Iterable, Mapping
 
 
@@ -96,7 +98,6 @@ ARTICLE_RE = re.compile(
     re.IGNORECASE,
 )
 RATING_RE = re.compile(r"\b([1-5])\s*(?:звезд|звезды|звезда|★|/ ?5)\b", re.IGNORECASE)
-FEEDBACK_ID_RE = re.compile(r"(?:feedback|review|comment)[_-]?(?:id)?[=:_/ -]*([a-z0-9-]{8,})", re.IGNORECASE)
 ROW_MENU_COMPLAINT_LABEL = "Пожаловаться на отзыв"
 ROW_MENU_RETURN_LABEL = "Запросить возврат"
 ROW_MENU_EXPECTED_LABELS = (ROW_MENU_RETURN_LABEL, ROW_MENU_COMPLAINT_LABEL)
@@ -312,6 +313,23 @@ def navigate_to_feedbacks_questions(page: Page, config: ScoutConfig) -> dict[str
         "success": False,
         "blocker": "",
     }
+    # Both official links lead directly to the reviews list, even when WB
+    # removes the parent menu or separates questions from reviews.
+    for path in ("/feedbacks/feedbacks-tab/not-answered", "/feedbacks/not-answered"):
+        url = config.start_url.rstrip("/") + path
+        result["direct_url_candidates"].append(url)
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=config.timeout_ms)
+            deadline = time.monotonic() + min(10, config.timeout_ms / 1000)
+            while time.monotonic() < deadline:
+                if _reviews_list_ready(page):
+                    result.update(success=True, method="reviews_list", final_url=_safe_url(page.url))
+                    return result
+                if _looks_like_login(page):
+                    break
+                page.wait_for_timeout(250)
+        except PlaywrightError:
+            continue
     page.goto(config.start_url, wait_until="domcontentloaded")
     _wait_settle(page, 4000)
     _wait_for_text_visible(page, "Товары и цены", timeout_ms=8000)
@@ -349,7 +367,7 @@ def navigate_to_feedbacks_questions(page: Page, config: ScoutConfig) -> dict[str
     result["discovered_links"] = discovered[:10]
     for link in discovered:
         href = str(link.get("href") or "")
-        if not href:
+        if not href or not href.startswith(config.start_url.rstrip("/") + "/feedbacks/"):
             continue
         try:
             page.goto(href, wait_until="domcontentloaded")
@@ -412,7 +430,7 @@ def warm_up_seller_portal_context(page: Page, config: ScoutConfig) -> dict[str, 
 
 def scout_feedbacks_tab(page: Page, config: ScoutConfig) -> dict[str, Any]:
     report = _empty_feedbacks_report()
-    if not _click_tab_like(page, "Отзывы"):
+    if not _reviews_list_ready(page) and not _click_tab_like(page, "Отзывы"):
         report["blocker"] = "Отзывы tab was not found"
         return report
     _wait_settle(page, 2500)
@@ -714,7 +732,10 @@ def open_my_complaints_status_tab(page: Page, config: ScoutConfig, key: str, tab
 
 
 def extract_visible_feedback_rows(page: Page, *, max_rows: int) -> list[dict[str, Any]]:
-    raw_rows = page.evaluate(_DOM_CANDIDATE_SCRIPT, {"kind": "feedback", "limit": max_rows})
+    raw_rows = page.evaluate(_DOM_CANDIDATE_SCRIPT, {
+        "kind": "feedback", "limit": max_rows, "identityAttributes": IDENTITY_ATTRIBUTES,
+        "scanId": secrets.token_hex(12),
+    })
     return [parse_feedback_candidate(row) for row in raw_rows]
 
 
@@ -1224,6 +1245,8 @@ def parse_feedback_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         "media_indicators": media_indicators,
         "three_dot_menu_found": bool(structured.get("row_menu_button_found") or _has_three_dot_button(buttons)),
         "hidden_feedback_id": hidden_feedback_id,
+        "identity_cells": candidate.get("identity_cells") or [],
+        "identity_incomplete": bool(candidate.get("identity_incomplete")),
         "links": [_safe_url(link) for link in links],
         "link_texts": [_safe_text(link_text, 160) for link_text in link_texts],
         "data_attributes": attrs,
@@ -2009,8 +2032,11 @@ def _click_safe_row_menu(page: Page, dom_id: str) -> dict[str, Any]:
     return page.evaluate(
         r"""
 (domId) => {
-  const row = document.querySelector(`[data-wb-core-scout-id="${domId}"]`);
-  if (!row) return {ok: false, reason: 'row not found'};
+  const rows = document.querySelectorAll('[data-wb-core-scout-id="' + CSS.escape(domId) + '"]');
+  if (rows.length !== 1 || !rows[0].__wbCoreSameFeedback?.()) {
+    return {ok: false, reason: 'feedback row changed or unavailable'};
+  }
+  const row = rows[0];
   const visible = (el) => {
     const style = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
@@ -2174,6 +2200,28 @@ def _discover_feedback_links(page: Page) -> list[dict[str, str]]:
         return []
 
 
+def reviews_status_url(value: str, status: str = "") -> bool:
+    url = urlsplit(value)
+    match = re.fullmatch(r"/feedbacks/(?:feedbacks-tab/)?(not-answered|answered)/?", url.path)
+    return bool(url.scheme == "https" and url.netloc == "seller.wildberries.ru" and match
+                and (not status or match[1] == status))
+
+
+def _reviews_list_ready(page: Page) -> bool:
+    if not reviews_status_url(page.url):
+        return False
+    try:
+        body = page.locator("body").inner_text(timeout=1500)
+        text = _norm_text(body).lower()
+        if _login_screen(page.url, body) or "отзыв" not in text:
+            return False
+        return ("ждут ответа" in text and "есть ответ" in text) or bool(
+            page.locator('[data-testid="feedback-item"]:visible, tbody [data-testid="Base-table-row"]:visible').count()
+        )
+    except PlaywrightError:
+        return False
+
+
 def _is_feedbacks_questions_page(page: Page) -> bool:
     try:
         body = page.locator("body").inner_text(timeout=3000)
@@ -2181,8 +2229,10 @@ def _is_feedbacks_questions_page(page: Page) -> bool:
         return False
     text = _norm_text(body)
     url = page.url.lower()
-    has_feedback_tabs = "Отзывы" in text and "Вопросы" in text and ("Мои жалобы" in text or "/feedbacks/" in url)
-    return bool(has_feedback_tabs and "/feedbacks/" in url)
+    return _reviews_list_ready(page) or (
+        url.startswith(DEFAULT_START_URL + "/feedbacks/") and not _login_screen(url, body)
+        and "Отзывы" in text and "Вопросы" in text
+    )
 
 
 def _wait_for_complaints_status_tab(page: Page, direct_url: str, label: str, timeout_ms: int) -> str:
@@ -2609,16 +2659,14 @@ def _guess_decision(text: str) -> str:
 
 
 def _extract_feedback_id(attrs: dict[str, Any], links: list[str], text: str) -> str:
-    for key, value in attrs.items():
-        combined = f"{key}={value}"
-        match = FEEDBACK_ID_RE.search(combined)
-        if match:
-            return match.group(1)
-    for value in [*links, text]:
-        match = FEEDBACK_ID_RE.search(value)
-        if match:
-            return match.group(1)
-    return ""
+    # Never accept IDs written by a buyer, arbitrary CSS classes or unrelated
+    # links as proof that WB received a complaint for this feedback.
+    keys = {"feedbackid", "reviewid", "datafeedbackid", "datareviewid"}
+    ids = {str(v).strip() for k, v in attrs.items() if k.lower().replace("-", "").replace("_", "") in keys and v}
+    if len(ids) != 1:
+        return ""
+    identity = ids.pop()
+    return identity if re.fullmatch(r"[A-Za-z0-9_-]{8,120}", identity) else ""
 
 
 def _has_three_dot_button(buttons: list[str]) -> bool:
@@ -2814,7 +2862,7 @@ class _ScoutHTMLParser(HTMLParser):
 
 
 _DOM_CANDIDATE_SCRIPT = r"""
-({kind, limit, identityAttributes}) => {
+({kind, limit, identityAttributes, scanId}) => {
   const visible = (el) => {
     const style = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
@@ -2954,7 +3002,7 @@ _DOM_CANDIDATE_SCRIPT = r"""
   ].join(',');
   const complaintEvidence = (row, attrs) => {
     const cells = Array.from(row.querySelectorAll('td,th,[role="cell"],[role="gridcell"],[data-testid="Base-table-cell"]'))
-      .filter(cell => cell.closest('tr,[role="row"],[data-testid="Base-table-row"],article[data-complaint-id],li[data-complaint-id]') === row);
+      .filter(cell => cell.closest('tr,[role="row"],[data-testid="Base-table-row"],[data-testid="feedback-item"],article[data-complaint-id],li[data-complaint-id]') === row);
     const identity_cells = [];
     let identity_incomplete = false;
     for (const node of [row, ...cells]) {
@@ -2976,7 +3024,7 @@ _DOM_CANDIDATE_SCRIPT = r"""
     const header = row.closest('table')?.tHead?.rows[0];
     const status = cells.filter(cell => {
       const label = header && header.cells.length === row.cells?.length && header.cells[cell.cellIndex];
-      return cell.matches('[data-column="status"],[data-column="decision"]')
+      return cell.matches('[data-column="status"],[data-column="decision"],[data-testid="complaint-status"]')
         || (label && /^(статус|решение)( жалобы| wb)?$/i.test(textFor(label)));
     });
     return {identity_cells, identity_incomplete, decision_cell: status.length === 1 ? textFor(status[0]) : ''};
@@ -2997,16 +3045,15 @@ _DOM_CANDIDATE_SCRIPT = r"""
     seenElements.add(el);
     all.push(el);
   }
-  const seen = new Set();
   const rows = [];
   for (const el of all) {
     if (!visible(el)) continue;
     const rect = el.getBoundingClientRect();
     const attrs = attrsFor(el);
-    const evidence = kind === 'complaint' ? complaintEvidence(el, attrs) : null;
+    const evidence = complaintEvidence(el, attrs);
     // A compact row or a phrase in the review can still contradict another
     // physical complaint. Inspect explicit IDs before applying text heuristics.
-    const identified = evidence && (evidence.identity_cells.length || identityAttributes.some(name => attrs[name]));
+    const identified = kind === 'complaint' && (evidence.identity_cells.length || identityAttributes.some(name => attrs[name]));
     if (!identified && (rect.width < 240 || rect.height < 24 || rect.height > 420)) continue;
     const text = (el.innerText || '').trim();
     const norm = text.replace(/\s+/g, ' ').trim();
@@ -3024,12 +3071,17 @@ _DOM_CANDIDATE_SCRIPT = r"""
     const complaintLike = /(Причина|Описание|Мои жалобы|Ждут ответа|Есть ответ|Одобрен|Отклон|Отзыв)/i.test(norm);
     if (kind === 'feedback' && !feedbackLike) continue;
     if (kind === 'complaint' && !identified && !complaintLike) continue;
+    // Virtualized tables recycle nodes and row indices. Recheck the same
+    // physical row, its full text and structural IDs in the click task.
+    const scoutId = [kind, scanId, rows.length].join('-');
     if (kind === 'feedback') {
-      const key = norm.slice(0, 260);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const snapshot = () => JSON.stringify([
+        el.innerText, ...[el, ...el.querySelectorAll('td,th,[role="cell"],[role="gridcell"],[data-testid="Base-table-cell"]')]
+          .map(cell => identityAttributes.map(name => cell.getAttribute(name)))
+      ]);
+      const captured = snapshot();
+      el.__wbCoreSameFeedback = () => captured === snapshot();
     }
-    const scoutId = `${kind}-${rows.length}`;
     el.setAttribute('data-wb-core-scout-id', scoutId);
     rows.push({
       dom_scout_id: scoutId,

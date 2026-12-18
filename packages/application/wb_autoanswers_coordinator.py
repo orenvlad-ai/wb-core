@@ -10,6 +10,8 @@ from packages.application.wb_autoanswers_runtime import (
     DEFAULT_POLICY_VERSION,
     AutoanswersRepository,
     AutoanswersRuntimeError,
+    iso_utc,
+    parse_timestamp,
 )
 from packages.application.wb_autoanswers_sync import FeedbackSyncError, WbFeedbackSyncService
 from packages.application.wb_autoanswers_worker import AutoanswersProcessingWorker
@@ -67,7 +69,11 @@ class AutoanswersCoordinator:
             coordinator = None
             startup_errors.append(_error_evidence("coordinator_cursor_read", exc))
         tick = int((coordinator or {}).get("cursor", {}).get("tick") or 0) + 1
+        previous_cursor = dict((coordinator or {}).get("cursor") or {})
+        last_run = parse_timestamp((coordinator or {}).get("updated_at"))
+        resumed_at = previous_cursor.get("resumed_at")
         report: dict[str, Any] = {
+            "scheduler_gap_seconds": None,
             "tick": tick,
             "sync": [],
             "full_unanswered_inventory": None,
@@ -87,6 +93,12 @@ class AutoanswersCoordinator:
         except Exception as exc:
             report["errors"].append(_error_evidence("sync_command_claim", exc))
         try:
+            if last_run:
+                current = self.repository._now()
+                gap = int((current - last_run).total_seconds())
+                if gap > 180:
+                    report["scheduler_gap_seconds"] = gap
+                    resumed_at = iso_utc(current)
             inventory_cursor = self.repository.sync_cursor(
                 "wb_feedback_full_unanswered_inventory"
             )
@@ -94,21 +106,19 @@ class AutoanswersCoordinator:
                 (inventory_cursor or {}).get("cursor", {}).get("active")
             )
             settings = self.repository.settings()
-            previous_cursor = dict((coordinator or {}).get("cursor") or {})
             # Discovery runs immediately after startup, a mode epoch change or
             # a long scheduler pause, then remains bounded to one official page.
-            from packages.application.wb_autoanswers_runtime import parse_timestamp
-            last_run = parse_timestamp((coordinator or {}).get("updated_at"))
             startup_or_resume = (
                 tick == 1 or previous_cursor.get("recovery_contract") != 1 or previous_cursor.get("policy_epoch") != settings.policy_epoch
-                or last_run is None or self.repository._now().timestamp() - last_run.timestamp() > 180
+                or last_run is None or report["scheduler_gap_seconds"] is not None
             )
             if (
                 (inventory_active or startup_or_resume or command or tick % 12 == 0)
                 and settings.policy_version == DEFAULT_POLICY_VERSION
             ):
                 report["full_unanswered_inventory"] = (
-                    self.sync_service.full_unanswered_inventory_tick()
+                    # This call can fill the last slot before this tick is persisted.
+                    self.sync_service.full_unanswered_inventory_tick(resumed_at=parse_timestamp(resumed_at))
                 )
         except FeedbackSyncError as exc:
             report["errors"].append(
@@ -125,7 +135,8 @@ class AutoanswersCoordinator:
         try:
             self.repository.save_sync_cursor(
                 "wb_autoanswers_coordinator",
-                cursor={"tick": tick, "policy_epoch": self.repository.settings().policy_epoch, "recovery_contract": 1},
+                cursor={"tick": tick, "policy_epoch": self.repository.settings().policy_epoch, "recovery_contract": 1,
+                        "resumed_at": resumed_at, "gap_seconds": report["scheduler_gap_seconds"] or previous_cursor.get("gap_seconds")},
                 successful=not report["errors"],
             )
         except Exception as exc:

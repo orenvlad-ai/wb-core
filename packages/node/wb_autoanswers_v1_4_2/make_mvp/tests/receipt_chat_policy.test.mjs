@@ -82,3 +82,79 @@ test('affirmation, damaged object, separate returns and resolved cases', () => {
     ['Стекло пришло разбитое. Оформил возврат, его уже одобрили, деньги пришли.','DEFECT_OUT_OF_BOX','public_only','public_only']
   ]) assert.equal(applyReceiptChatPolicy(c(text,code,from),{text}).route,to,text);
 });
+
+test('linked delivery or opening identifies glass; time, negation and other items do not', () => {
+  for (const text of [
+    'Принесла домой, открыла, а оно полностью разбито',
+    'Не стала проверять на пункте выдачи, а тут привезли разбитое стекло, неприятно',
+    'Мне привезли разбитое стекло', 'Привезли мне разбитое стекло',
+    'Открыла коробку, а там разбитое стекло', 'Привезли стекло с трещиной',
+    'При получении стекло оказалось разбитым', 'Принес домой, открыл, а стекло разбито',
+  ]) {
+    assert.equal(explicitBrokenGlassOnArrival(text), true, text);
+    for (const route of ['public_only', 'wb_return', 'seller_chat']) {
+      const guarded = applyRouteGuards(c(text, 'DEFECT_OUT_OF_BOX', route), {review: {cons: text}}).classification;
+      assert.equal(guarded.route, 'seller_chat', text);
+      assert.deepEqual(assertGuardInvariants(guarded, {review: {cons: text}}), []);
+    }
+  }
+  for (const text of ['Через 30 секунд после наклейки треснуло в кармане', 'Стекло оказалось треснутым',
+    'Привезли с трещиной рамку', 'Привезли с трещиной коробку', 'Привезли с трещиной рамку. Стекло в порядке',
+    'Рамку привезли с трещиной, стекло в порядке', 'Упаковку привезли с трещиной',
+    'Боюсь, что привезли разбитое стекло. Пока не открывал',
+    'Подумала, что привезли разбитое стекло. Оказалось, что это пленка',
+    'Привезли разбитое стекло. Вернули деньги.', 'Привезли разбитое стекло. Возврат одобрили.',
+    'Привезли разбитое зеркало', 'Привезли разбитое стекло камеры', 'Привезли целое, лопнуло через час',
+    'Если мне привезли разбитое стекло, как быть?', 'Боялась, что привезли разбитое стекло',
+    'Открыла коробку, а там разбитая рамка', 'Принесла домой, наклеила, а через день всё разбито',
+    'Привезли не разбитое стекло', 'Не привезли разбитое стекло', 'Привезли стекло. На следующий день разбито',
+    'Привезли разбитую коробку, стекло целое', 'Треснуло на сл день', 'Пользовался три дня, треснуло']) {
+    assert.equal(explicitBrokenGlassOnArrival(text), false, text);
+  }
+  assert.equal(applyReceiptChatPolicy(c('Привезли разбитое стекло. Деньги уже вернули.')).route,'public_only');
+});
+
+test('installation advice needs a failure and must account for the remaining problem', () => {
+  for (const [text, code, route, hint] of [
+    ['Автоустановка удобная, всё быстро', 'INSTALL_MECHANISM','public_only',false],
+    ['Норм стекло с автоустановкой. Что сыпали в видео инструкции?', 'INSTRUCTIONS','public_only',false],
+    ['При установке плёнка порвалась', 'INSTALL_MECHANISM','public_only',true],
+    ['Не смогла найти инструкцию по автоустановке', 'INSTRUCTIONS','public_only',false],
+    ['Не смогла открыть видеоинструкцию по автоустановке', 'INSTRUCTIONS','public_only',false],
+    ['Пленка не потянулась', 'INSTALL_MECHANISM','public_only',true],
+    ['Плёнка порвалась, но в ручную наклеила, всё хорошо', 'INSTALL_MECHANISM','public_only',false],
+    ['Пленка порвалась, наклеить не смогла', 'INSTALL_MECHANISM','wb_return',false],
+    ['Пришлось клеить вручную, не подходит по размеру', 'SIZE_FIT','wb_return',false],
+    ['Немного не ровно приклеился, но в целом все отлично', 'ALIGNMENT','public_only',false],
+    ['Чуть криво, в целом отлично, но закрывает камеру', 'ALIGNMENT','wb_return',false],
+    ['Стекло немного криво, не работает камера', 'ALIGNMENT','wb_return',false],
+  ]) {
+    const guarded=applyReceiptChatPolicy(c(text,code,'wb_return'),{text});
+    assert.equal(guarded.route,route,text);
+    assert.equal(guarded.route_reason.includes('можно оформить заявку'),hint,text);
+  }
+  for(const text of ['Вообще не липкое, не приклеилось', 'Приклеилось с пузырьками, по бокам нет клея']) {
+    const result=applyReceiptChatPolicy(c(text,'ADHESION','public_only'),{text});
+    assert.match(result.route_reason,/клеевом слое.*возврат/u);
+    assert.equal(applyReceiptChatPolicy(c(text,'ADHESION','wb_return'),{text}).route,'wb_return');
+  }
+});
+
+test('exact-public-text guard rejects refunds on an instruction or a resolved installation',async()=>{
+  const {runDraftGuard}=await import('../scripts/draft_guard.mjs');
+  const draft={route:'public_only',case_code:null,applied_cta:'none',covered_positive_codes:[],
+    draft_reply:'Здравствуйте. Если наклеить стекло не удаётся, можно оформить заявку на возврат через Wildberries.'};
+  const verify=text=>runDraftGuard(draft,{review_input:{review:{text}},final_route:'public_only',case_code:null});
+  for (const text of ['Вопрос об автоустановке', 'Автоустановка — топ!', 'Не смогла найти инструкцию по автоустановке',
+    'Плёнка порвалась, вручную наклеил без проблем']) assert.ok(verify(text).includes('CTA_MISMATCH'),text);
+  for (const text of ['Плёнка порвалась','По бокам нет клея', 'Клеевой слой загрязнен',
+    'На клеевом слое грязь', 'Клеевого слоя нет', 'Упаковка помята, в комплекте не было салфетки.']) assert.deepEqual(verify(text),[],text);
+  for (const text of ['Упаковка помята, салфетку не положили', 'Упаковка помята, салфетки нет']) {
+    for (const codes of [['DELIVERY_DAMAGE', 'MISSING_PARTS'], ['DELIVERY_DAMAGE']]) {
+      assert.deepEqual(runDraftGuard(draft, {review_input:{review:{text}}, final_route:'public_only', case_code:null,
+        classification:{issues:codes.map(code => ({code}))}}), [],text);
+    }
+  }
+  draft.draft_reply='Здравствуйте. Обязательно учтём ваше замечание.';
+  assert.ok(verify('В целом отлично').includes('PROMISE_UNAUTHORIZED'));
+});

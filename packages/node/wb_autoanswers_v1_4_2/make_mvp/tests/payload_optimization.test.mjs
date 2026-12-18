@@ -69,6 +69,14 @@ test('classifier keeps technical rules but removes superseded chat and receipt b
     assert.deepEqual(projected.potential_evidence,from.potential_evidence);
   }
   assert.equal(shared.issue_playbook.issues.length,original.issues.length);
+  for (const item of original.issues) {
+    const rules = shared.issue_playbook.issues.find(v => v.code === item.code);
+    const entry = shared.taxonomy_context.negative_issues.find(v => v.code === item.code);
+    assert.equal(rules.group, undefined);
+    assert.equal(rules.label, undefined);
+    assert.equal(entry.group, item.group);
+    assert.equal(entry.label, item.label);
+  }
   const prompt=currentRoutingText(await readFile(new URL('../frozen_bundle/prompts/classifier.system.md',import.meta.url),'utf8'));
   assert.doesNotMatch(prompt,/Существенно неясный этап или противоречие ведут в чат|это `seller_chat`|совместимость модели или противоречие можно уточнить/u);
   assert.match(prompt,/FRONT_CAMERA/u);

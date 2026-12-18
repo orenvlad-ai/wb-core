@@ -15,6 +15,7 @@ from packages.application.wb_autoanswers_runtime import (
     AutoanswersRepository,
     AutoanswersRuntimeError,
     automatic_admission_order,
+    confirmed_inventory_time,
     iso_utc,
     parse_timestamp,
 )
@@ -265,7 +266,7 @@ class WbFeedbackSyncService:
             )
             raise error from exc
 
-    def full_unanswered_inventory_tick(self) -> dict[str, Any]:
+    def full_unanswered_inventory_tick(self, *, resumed_at: datetime | None = None) -> dict[str, Any]:
         """Reconcile one full official unanswered-list page without a date floor.
 
         The ordinary overlapping stream is optimized for new work.  This
@@ -380,7 +381,9 @@ class WbFeedbackSyncService:
         # The WB page is newest-first. Admit from the confirmed snapshot so
         # an incoming review cannot take the last slot ahead of a due retry.
         if next_cursor.get("coverage_confirmed"):
-            recovery = self.repository.recover_unanswered_inventory(actor_id="wb-full-unanswered-inventory")
+            recovery = self.repository.recover_unanswered_inventory(
+                actor_id="wb-full-unanswered-inventory", resumed_at=resumed_at,
+            )
             report["inventory_recovery"] = recovery
             report["enqueued"] = recovery["admitted"]
         return report
@@ -389,8 +392,8 @@ class WbFeedbackSyncService:
         """Resolve a bounded local tail by detail GET, never by list absence."""
         inventory = self.repository.sync_cursor("wb_feedback_full_unanswered_inventory")
         observed = dict((inventory or {}).get("cursor") or {})
-        completed = parse_timestamp(observed.get("completed_at"))
-        if not observed.get("coverage_confirmed") or not completed or completed < self._now() - timedelta(minutes=15):
+        completed = confirmed_inventory_time(observed, self._now())
+        if not completed or completed < self._now() - timedelta(minutes=15):
             return {"checked": 0, "resolved": 0, "inventory_pending": True}
         stream = "wb_feedback_absent_unanswered_details"
         saved = self.repository.sync_cursor(stream)

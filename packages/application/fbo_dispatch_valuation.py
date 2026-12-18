@@ -4,7 +4,7 @@ One append-only valuation accompanies a new live dispatch. It never rewrites
 the physical ledger, historical closeout, or an already frozen valuation.
 """
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from datetime import datetime
 import json
 
@@ -164,8 +164,12 @@ def normalize_warehouse_lines(conn, rows):
     if conn.execute(f'SELECT operation_id FROM {TABLE} LIMIT 1').fetchone() is None:
         return rows
     from packages.application.fbo_dispatch_cost_source import capture_documents
+    return _normalized_lines(rows, capture_documents(conn))
+
+
+def _normalized_lines(rows, documents):
     costs = {}
-    for doc in capture_documents(conn):
+    for doc in documents:
         if doc.get('dispatch_valuation'):
             for line in doc['cost_document']['lines']:
                 costs[(doc['operation_id'], line['nm_id'])] = line['raw']['cost_snapshot']
@@ -179,3 +183,123 @@ def normalize_warehouse_lines(conn, rows):
             row['raw_json'] = canonical(raw)
         result.append(row)
     return result
+
+
+def _verify_physical_tails(conn, owner, epoch, balances, dispatches):
+    """Continue the last frozen physical debit through any later movements.
+
+    A different watermark must point to an actual last movement at that address.
+    Never infer order inside a tied timestamp from a row id or document name.
+    """
+    addresses = {(v['facility_id'], 'FBO', v['nm_id']): [] for v in dispatches}
+    sql = f"""SELECT m.facility_id,m.nm_id,m.operation_id,m.quantity_delta,m.capital_delta_rub,
+                     o.posted_at,o.idempotency_epoch
+              FROM {owner.LINES_TABLE} m LEFT JOIN {owner.OPERATIONS_TABLE} o USING(operation_id)
+              WHERE m.pool='FBO'"""
+    for row in conn.execute(sql):
+        key = (row['facility_id'], 'FBO', row['nm_id'])
+        if key not in addresses:
+            continue
+        if row['idempotency_epoch'] != epoch:
+            raise ValueError('fbo_dispatch_replay_movement_epoch')
+        stamp = datetime.fromisoformat(row['posted_at'].replace('Z', '+00:00'))
+        addresses[key].append((stamp, row))
+    frozen = {(v['operation_id'], v['nm_id']): v['physical'] for v in dispatches}
+    with localcontext() as ctx:
+        ctx.prec = 160
+        for key, movements in addresses.items():
+            balance = balances[key]
+            newest = max(t for t, _ in movements)
+            if not any(row['operation_id'] == balance['source_watermark'] and t == newest
+                       for t, row in movements):
+                raise ValueError('fbo_dispatch_replay_watermark')
+            anchor = max(t for t, row in movements if (row['operation_id'], key[2]) in frozen)
+            at_anchor = [row for t, row in movements if t == anchor]
+            if len(at_anchor) == 1:
+                after = frozen[at_anchor[0]['operation_id'], key[2]]
+                qty, capital = after['after_quantity'], Decimal(after['after_capital_rub'])
+                tail = [row for t, row in movements if t > anchor]
+            else:
+                # The opening itself is a movement. Sum the entire signed ledger.
+                qty, capital = 0, Decimal(0)
+                tail = [row for _, row in movements]
+            for row in tail:
+                qty += row['quantity_delta']
+                capital += Decimal(row['capital_delta_rub'])
+            if balance['quantity'] != qty or Decimal(balance['capital_rub']) != capital:
+                raise ValueError('fbo_dispatch_replay_terminal_balance')
+
+
+def capture_warehouse_replay(conn, capture):
+    """Bind the live warehouse fold to both immutable sides of a valued dispatch.
+
+    Normalized lines still serve WB intake and the book. Never infer a second
+    cost basis from a label in legacy raw_json. Only the native movement joined
+    to its verified valuation and active pool can supply that evidence.
+    """
+    from packages.application import fbo_supply_lifecycle as owner
+    from packages.application.fbo_dispatch_cost_source import capture_documents
+    rows = capture['ff_lines']
+    manifests = capture.get('ff_pool_cutover_manifests')
+    if (not manifests or TABLE not in owner._tables(conn)
+            or conn.execute(f'SELECT 1 FROM {TABLE} LIMIT 1').fetchone() is None):
+        capture['ff_lines'] = normalize_warehouse_lines(conn, rows)
+        return
+    documents = capture_documents(conn)
+    recorded = {row[0] for row in conn.execute(f'SELECT operation_id FROM {TABLE}')}
+    if recorded != {d['operation_id'] for d in documents if d.get('dispatch_valuation')}:
+        raise ValueError('fbo_dispatch_replay_orphan_valuation')
+    normalized = _normalized_lines(rows, documents)
+    manifest = max(manifests, key=lambda v: (v['cutover_at'], v['cutover_id']))
+    epoch = manifest['feature_epoch']
+    feature = max(capture.get('ff_pool_feature_epochs') or [], key=lambda v: v['epoch'], default={})
+    if not epoch or feature.get('epoch') != epoch or feature.get('writer_enabled') != 1:
+        raise ValueError('fbo_dispatch_replay_feature_mismatch')
+    operations = {op['operation_id']: op for op in capture['ff_operations']}
+    balances = {(b['facility_id'], b['pool'], b['nm_id']): b for b in capture['ff_pool_balances']}
+    by_line = {(row['operation_id'], row['nm_id']): row for row in rows}
+    verified = []
+    for doc in documents:
+        if not doc.get('dispatch_valuation'):
+            continue
+        identity = doc['operation_id']
+        op = operations.get(identity)
+        domain = doc['cost_document']['domain']
+        header = conn.execute(f'SELECT idempotency_epoch FROM {owner.OPERATIONS_TABLE} WHERE operation_id=?',
+                              (identity,)).fetchone()
+        if (not op or op['operation_type'] != 'auto_writeoff' or op['source_type'] != 'wb_supply'
+                or op['source_key'] != domain['source_key'] or not domain['supply_id']
+                or op['source_object_id'] != domain['supply_id'] or op['created_at'] != doc['posted_at']
+                or op['business_effective_date'] != doc['business_date']
+                or datetime.fromisoformat(op['created_at'].replace('Z', '+00:00'))
+                <= datetime.fromisoformat(manifest['cutover_at'].replace('Z', '+00:00'))
+                or header is None or header[0] != epoch):
+            raise ValueError('fbo_dispatch_replay_identity_mismatch')
+        for line in doc['cost_document']['lines']:
+            nm = line['nm_id']
+            original = by_line.get((identity, nm))
+            balance = balances.get((domain['facility_id'], 'FBO', nm))
+            if (not original or original['quantity_delta'] != line['quantity_delta']
+                    or line['pool'] != 'FBO' or line['facility_id'] != domain['facility_id']
+                    or not balance or balance['projection_epoch'] != epoch):
+                raise ValueError('fbo_dispatch_replay_address_mismatch')
+            snapshot = json.loads(original['raw_json'])['cost_snapshot']
+            physical = snapshot['provenance']
+            allocation = physical['allocation']
+            exact = allocate_capital(allocation['before_quantity'], allocation['before_capital_rub'],
+                                     -line['quantity_delta'])
+            book = line['raw']['cost_snapshot']
+            if (physical.get('contract') != owner.CONTRACT or physical.get('facility_id') != line['facility_id']
+                    or physical.get('pool') != 'FBO' or allocation != exact
+                    or snapshot['capital_delta_rub'] != exact['capital_delta_rub']
+                    or snapshot['unit_cost_rub'] != exact['wac_rub']
+                    or book['source_business_date'] != doc['business_date']
+                    or any(exact[k] != line[k] for k in ('before_quantity', 'after_quantity'))):
+                raise ValueError('fbo_dispatch_replay_conservation')
+            verified.append(dict(operation_id=identity, nm_id=nm, supply_id=domain['supply_id'],
+                                 quantity_delta=line['quantity_delta'], facility_id=line['facility_id'],
+                                 physical=exact, accounting=book, document_fingerprint=doc['fingerprint']))
+    _verify_physical_tails(conn, owner, epoch, balances, verified)
+    capture['ff_lines'] = normalized
+    if verified:
+        capture['ff_verified_dispatches'] = verified

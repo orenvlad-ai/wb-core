@@ -83,6 +83,7 @@ async function guardFinal(input) {
     await assertContract("draft_reply.schema.json", draft);
   }
   const writerRequest = {
+    ...(input.composed ? {review_input: {review: {text: String(input.review_text || "")}}} : {}),
     final_route: String(input.route),
     case_code: input.case_code || null,
     classification: {
@@ -265,6 +266,8 @@ async function main() {
       error: {
         code: error.code || "NODE_BOUNDARY_ERROR",
         message: String(error.message || error),
+        owner_failure: error.code?.startsWith?.("OWNER_") && error.ownerFailure
+          ? {...error.ownerFailure, decision: OWNER_POLICY_VERSION} : null,
         partial_usage: error.partialUsage || null,
         partial_cost_usd: Number(error.partialCostUsd || 0),
         partial_role_calls: Number(error.partialRoleCalls || 0)

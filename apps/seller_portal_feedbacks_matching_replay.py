@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright  # noqa: E402
 
+from packages.application.feedback_complaints_readback import feedback_ids  # noqa: E402
 from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     BUSINESS_TZ,
     DEFAULT_START_URL,
@@ -534,6 +535,15 @@ def collect_feedback_rows_with_scroll(page: Page, *, max_rows: int, date_from: s
     }
 
 
+_V3_LIST = SELLER_PORTAL_FEEDBACKS_ENDPOINT.replace("/v2/", "/v3/")
+_V3_COMPLAINTS = _V3_LIST + "/complaints"
+_PORTAL_READ_HEADERS = ("authorizev3", "wb-seller-lk", "seller-lk", "root-version", "content-type")
+
+
+def _list_endpoint(headers: Mapping[str, str]) -> str:
+    return _V3_LIST if headers.get("_list_version") == "v3" else SELLER_PORTAL_FEEDBACKS_ENDPOINT
+
+
 def collect_feedback_rows_from_seller_portal_network(
     page: Page,
     config: ReplayConfig,
@@ -544,7 +554,7 @@ def collect_feedback_rows_from_seller_portal_network(
 
     stats: dict[str, Any] = {
         "enabled": True,
-        "endpoint": SELLER_PORTAL_FEEDBACKS_ENDPOINT,
+        "endpoint": _list_endpoint(request_headers),
         "page_limit": SELLER_PORTAL_NETWORK_PAGE_LIMIT,
         "max_pages": MAX_NETWORK_PAGES,
         "pages_attempted": 0,
@@ -599,7 +609,7 @@ def collect_feedback_rows_from_seller_portal_network(
                     {
                         "stage": "seller_portal_network_fetch",
                         "status": response.get("status"),
-                        "message": safe_text(str(response.get("error") or response.get("text") or ""), 500),
+                        "message": "seller_portal_list_read_failed",
                     }
                 )
                 stop_reason = "network_fetch_failed"
@@ -667,6 +677,7 @@ def fetch_seller_portal_feedbacks_page(
     is_answered: bool,
     limit: int,
     request_headers: Mapping[str, str],
+    complaints: bool = False,
 ) -> dict[str, Any]:
     try:
         return page.evaluate(
@@ -678,58 +689,61 @@ async ({endpoint, cursor, isAnswered, limit, requestHeaders}) => {
   url.searchParams.set('limit', String(limit));
   url.searchParams.set('searchText', '');
   url.searchParams.set('sortOrder', 'dateDesc');
-  const result = {ok: false, status: 0, url: url.toString(), json: null, text: '', error: ''};
+  const result = {ok: false, status: 0, json: null};
   try {
     const response = await fetch(url.toString(), {
       method: 'GET',
       credentials: 'include',
+      redirect: 'error',
+      cache: 'no-store',
       headers: {
         'accept': 'application/json, text/plain, */*',
         ...requestHeaders
       }
     });
-    result.ok = response.ok;
     result.status = response.status;
-    const text = await response.text();
-    result.text = text.slice(0, 500);
-    try {
-      result.json = JSON.parse(text);
-    } catch (error) {
-      result.error = String(error && error.message || error);
+    if (response.ok) {
+      result.json = await response.json();
+      result.ok = result.json?.error !== true;
     }
-  } catch (error) {
-    result.error = String(error && error.message || error);
+  } catch {
+    result.ok = false;
   }
   return result;
 }
             """,
             {
-                "endpoint": SELLER_PORTAL_FEEDBACKS_ENDPOINT,
+                "endpoint": _V3_COMPLAINTS if complaints else _list_endpoint(request_headers),
                 "cursor": cursor,
                 "isAnswered": is_answered,
                 "limit": max(1, min(int(limit), 100)),
-                "requestHeaders": dict(request_headers),
+                "requestHeaders": {k: request_headers[k] for k in _PORTAL_READ_HEADERS if request_headers.get(k)},
             },
         )
-    except PlaywrightError as exc:
-        return {"ok": False, "status": 0, "json": None, "text": "", "error": safe_text(str(exc), 500)}
+    except PlaywrightError:
+        return {"ok": False, "status": 0, "json": None}
 
 
-def capture_seller_portal_feedback_headers(request: Any, headers: dict[str, str]) -> None:
+def capture_seller_portal_feedback_headers(
+    request: Any, headers: dict[str, str], *, complaints: bool = False
+) -> None:
+    """Use only a live list GET. Never mix requests, origins, or submit payloads."""
     try:
-        url = str(request.url)
+        endpoint = request.url.partition("?")[0]
+        allowed = (_V3_COMPLAINTS,) if complaints else (SELLER_PORTAL_FEEDBACKS_ENDPOINT, _V3_LIST)
+        if request.method != "GET" or endpoint not in allowed:
+            return
+        raw = {k.lower(): v for k, v in request.headers.items()}
+        current = {key: str(raw[key]) for key in _PORTAL_READ_HEADERS
+                   if raw.get(key) and (complaints or key != "seller-lk")}
     except Exception:
         return
-    if "reviews-ext-seller-portal/api/v2/feedbacks" not in url:
+    if not current:
         return
-    try:
-        raw_headers = request.headers
-    except Exception:
-        return
-    for key in ("authorizev3", "wb-seller-lk", "root-version", "content-type"):
-        value = raw_headers.get(key)
-        if value:
-            headers[key] = str(value)
+    headers.clear()
+    headers.update(current)
+    if endpoint == _V3_LIST:
+        headers["_list_version"] = "v3"
 
 
 def parse_seller_portal_feedbacks_payload(payload: Any) -> tuple[list[dict[str, Any]], str]:
@@ -1074,10 +1088,18 @@ def classify_not_found_reason(
     return "not_found_due_to_mismatch"
 
 
+def visible_review_ids(row: Mapping[str, Any]) -> set[str]:
+    hidden = str(row.get("hidden_feedback_id") or "").strip()
+    return feedback_ids(row) | ({hidden} if hidden else set())
+
+
 def score_candidate(api_row: Mapping[str, Any], ui_row: Mapping[str, Any]) -> dict[str, Any]:
     api_id = str(api_row.get("feedback_id") or "").strip()
-    ui_id = str(ui_row.get("hidden_feedback_id") or ui_row.get("feedback_id") or "").strip()
-    if api_id and ui_id and api_id == ui_id:
+    identities = visible_review_ids(ui_row)
+    if ui_row.get("identity_incomplete") or (identities and identities != {api_id}):
+        return {**empty_candidate_score(), "ui_row": dict(ui_row),
+                "mismatched_fields": ["feedback_id"], "reasons": ["conflicting or incomplete review identity"]}
+    if api_id and identities == {api_id}:
         return {
             "score": 1.0,
             "status_hint": "exact",

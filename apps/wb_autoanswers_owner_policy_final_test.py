@@ -29,7 +29,8 @@ class OwnerPolicyFinalTest(unittest.TestCase):
     def test_chat_requires_broken_glass_on_receipt_and_no_stage_question(self):
         invitation = {"final_route": "seller_chat", "case_code": "А1234",
                       "final_reply": "Здравствуйте. Напишите в чат продавца по коду А1234."}
-        for text in ("Пришло разбитое", "Через день открыл коробку, внутри уже разбитое стекло"):
+        for text in ("Пришло разбитое", "Через день открыл коробку, внутри уже разбитое стекло",
+                     "Привезли разбитое стекло", "Принесла домой, открыла, а оно полностью разбито"):
             self.assertEqual(validate_final_owner_policy(result=invitation, content_json={"cons": text})["errors"], [])
         for content in ({"text": "Треснуло через день"}, {"pros": "Пришло быстро", "cons": "Разбитое"},
                         {"text": "Треснуло"}, {"tags": ["Пришло разбитое"]}, {"text": "Разбилась рамка"}):
@@ -120,6 +121,12 @@ class OwnerPolicyFinalTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unavailable") as error:
                 self.apply("Отзыв")
             self.assertNotIsInstance(error.exception, OwnerPolicyUnsafePublicReplyError)
+
+    def test_december_14_decision_does_not_authorize_a_new_response(self):
+        with self.assertRaises(OwnerPolicyUnsafePublicReplyError) as error:
+            self.apply("Привезли разбитое стекло", RETURN, "wb_return",
+                       {"route": "wb_return", "route_reason": "[wb-owner-policy-2026-12-14-v2]"})
+        self.assertIn("OWNER_DECISION_SUPERSEDED", error.exception.evidence["errors"])
 
     def test_legacy_route_does_not_override_current_message_but_versioned_conflict_fails(self):
         self.assertEqual(self.apply("Пришло лопнутое", RETURN, "wb_return", {"route": "public_only"})["final_route"], "wb_return")

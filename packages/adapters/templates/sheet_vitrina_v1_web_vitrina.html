@@ -537,6 +537,86 @@
       box-shadow: 0 1px 3px rgba(23, 32, 45, 0.08);
     }
 
+    .feedbacks-fold {
+      min-width: 0;
+      padding: 8px 0;
+    }
+    .feedbacks-fold > summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+    }
+    .feedbacks-fold[open] > summary { margin-bottom: 12px; }
+    .feedbacks-fold:not([open]) > :not(summary),
+    .feedbacks-fold[hidden], .feedbacks-subtabs[hidden] { display: none; }
+    [data-feedbacks-complaints-summary] {
+      grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+    }
+    [data-feedbacks-complaints-summary] .summary-card:first-child {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+    [data-feedbacks-panel] .feedbacks-subtabs { flex-wrap: wrap; }
+    [data-feedbacks-complaints-summary] { margin: 12px 0; }
+    [data-feedbacks-complaints-summary] .summary-card { min-height: 0; padding: 12px 14px; }
+    [data-feedbacks-complaints-summary] .summary-card-value { font-size: 21px; font-weight: 650; line-height: 1.3; }
+    [data-feedbacks-subpanel="complaints"] .feedbacks-toolbar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+    }
+    [data-feedbacks-subpanel="complaints"] .research-actions { flex-wrap: wrap; align-items: center; }
+    [data-feedbacks-subpanel="complaints"] .column-manager { min-width: 110px; }
+    [data-feedbacks-complaints-table] td { padding: 9px 10px; }
+    [data-feedbacks-panel] :is([data-feedbacks-complaints-table], [data-feedbacks-auto-table]) {
+      width: 100%; min-width: 0; table-layout: auto;
+    }
+    [data-feedbacks-complaints-table] .feedbacks-text-cell {
+      white-space: normal; min-width: 180px; max-width: 380px;
+      overflow-wrap: anywhere; line-height: 1.45;
+    }
+    .complaint-long-text summary { cursor: pointer; color: var(--text); }
+    .complaint-long-text[open] summary span { display: none; }
+    .complaint-long-text[open] summary::after { content: "Свернуть"; color: var(--muted); }
+    [data-feedbacks-auto-table] td { padding: 10px 8px; line-height: 1.6; white-space: normal; }
+    [data-feedbacks-auto-table] .input { width: 116px; }
+    [data-feedbacks-auto-table] .feedbacks-action-group { flex-wrap: wrap; }
+    [data-feedbacks-auto-error]:empty { display: none; }
+    .autoanswers-table th { white-space: nowrap; }
+    @media (max-width: 860px) {
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) {
+        display: block; width: 100%; min-width: 0;
+      }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) thead {
+        position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+      }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) tbody { display: grid; gap: 12px; }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) tr {
+        display: block; padding: 10px; border-bottom: 1px solid var(--line); min-width: 0;
+      }
+      [data-feedbacks-panel] :is(.autoanswers-table, [data-feedbacks-complaints-table], [data-feedbacks-auto-table]) td {
+        display: block; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere;
+        min-width: 0; max-width: 100%; padding: 5px 0; font-size: 13px;
+      }
+      [data-feedbacks-panel] td[data-label]::before {
+        content: attr(data-label); display: block; color: var(--muted); font-size: 11px; margin-bottom: 2px;
+      }
+      [data-feedbacks-panel] .autoanswers-table .cell-badge { max-width: 100%; white-space: normal; }
+      [data-feedbacks-panel] .autoanswers-list-card { padding: 8px; }
+    }
+    [data-feedbacks-panel] .autoanswers-stop-reason:has([data-autoanswers-stop-reason]:empty) { display: none; }
+    [data-feedbacks-panel] .autoanswers-queue-dashboard { padding: 4px 12px; }
+    [data-feedbacks-panel] .feedbacks-fold[open] .autoanswers-progress-card + .autoanswers-progress-card { margin-top: 16px; }
+    [data-feedbacks-panel] .autoanswers-control-card > .panel-top { align-items: center; flex-wrap: wrap; }
+    [data-feedbacks-panel] .autoanswers-control-card h3 { margin: 0; }
+    [data-feedbacks-panel] .autoanswers-control-card { gap: 4px; }
+    [data-feedbacks-panel] .autoanswers-queue-dashboard { min-width: 0; }
+    [data-feedbacks-panel] .autoanswers-filters:not([open]) { display: block; }
+    [data-feedbacks-panel] .feedbacks-fold > .autoanswers-progress-card { margin-top: 10px; }
+    @media (max-width: 600px) {
+      [data-feedbacks-complaints-summary] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      [data-feedbacks-complaints-summary] .summary-card:first-child { grid-column: 1 / -1; }
+      [data-customer-nav] { flex-wrap: wrap; }
+    }
     .feedbacks-subpanel[hidden] {
       display: none;
     }
@@ -695,11 +775,11 @@
     .autoanswers-live-backlog[data-backlog-tone="success"] { border-color:var(--success-text); background:var(--success-bg); color:var(--success-text); }
     .autoanswers-live-backlog[data-backlog-tone="warning"] { border-color:var(--warning-text); background:var(--warning-bg); color:var(--warning-text); }
     .autoanswers-live-backlog[data-backlog-tone="error"] { border-color:var(--error-text); background:var(--error-bg); color:var(--error-text); }
-    [data-autoanswers-escalations], [data-autoanswers-case] {
+    [data-autoanswers-escalations], [data-autoanswers-review-queue], [data-autoanswers-case] {
       padding:12px; border-radius:8px; background:var(--warning-bg); color:var(--warning-text);
       overflow-wrap:anywhere; line-height:1.5;
     }
-    [data-autoanswers-escalations] .button { max-width:100%; height:auto; white-space:normal; margin:4px 4px 0 0; }
+    [data-autoanswers-escalations] .button, [data-autoanswers-review-queue] .button { max-width:100%; height:auto; white-space:normal; margin:4px 4px 0 0; }
     .autoanswers-queue-dashboard { margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:12px; background:var(--panel-subtle); }
     .autoanswers-queue-grid { display:grid; grid-template-columns:repeat(6,minmax(110px,1fr)); gap:8px; }
     .autoanswers-queue-metric { min-width:0; padding:8px; border-radius:8px; background:var(--control-bg); }
@@ -6082,7 +6162,8 @@
     </header>
 
     <nav class="subsection-strip workspace-tabs" data-customer-nav aria-label="Покупатели" hidden>
-      <button type="button" class="subsection-button" data-customer-tab="feedbacks">Отзывы</button>
+      <button type="button" class="subsection-button" data-customer-tab="feedbacks">Отзывы и ответы</button>
+      <button type="button" class="subsection-button" data-customer-tab="complaints">Жалобы на отзывы</button>
       <button type="button" class="subsection-button" data-unified-tab-button="buyer-support" aria-selected="false">Чаты и возвраты</button>
     </nav>
     <section class="unified-tab-panel operator-embed-panel" data-unified-tab-panel="journal" hidden>
@@ -6636,73 +6717,66 @@
 <!-- BUYER_SUPPORT_PANEL -->
 	    <section class="unified-tab-panel" data-unified-tab-panel="feedbacks" hidden>
 	      <section class="panel research-panel feedbacks-panel" data-feedbacks-panel>
-	        <div class="panel-top">
-	          <div>
-	            <h2>Отзывы</h2>
-	            <p class="panel-note">
-	              Локальный реестр отзывов с фоновой синхронизацией, управляемой AI-обработкой и подтверждаемой публикацией.
-	            </p>
-	          </div>
-	          <p class="panel-meta" data-feedbacks-meta>Отзывы: локальная БД</p>
-	        </div>
-
-	        <div class="feedbacks-subtabs" role="tablist" aria-label="Отзывы">
-	          <button class="feedbacks-subtab-button is-active" type="button" data-feedbacks-subtab="server-reviews" role="tab" aria-selected="true">Отзывы</button>
-	          <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="reviews" role="tab" aria-selected="false">Ручной импорт WB</button>
-	          <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="prompt" role="tab" aria-selected="false">AI-промпт разбора</button>
-	          <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="complaints" role="tab" aria-selected="false">Жалобы</button>
-	          <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="automation" role="tab" aria-selected="false">Авто-жалобы</button>
-	        </div>
-
-	        <section class="feedbacks-subpanel" data-feedbacks-subpanel="server-reviews">
+	        <div class="feedbacks-subtabs" data-feedbacks-complaint-tabs role="tablist" aria-label="Жалобы на отзывы" hidden>
+              <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="complaints" role="tab" aria-selected="false">Журнал</button>
+              <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="automation" role="tab" aria-selected="false">Автоподача</button>
+              <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="reviews" role="tab" aria-selected="false">Ручной разбор</button>
+              <button class="feedbacks-subtab-button" type="button" data-feedbacks-subtab="prompt" role="tab" aria-selected="false">Правила отбора</button>
+            </div>
+                    <section class="feedbacks-subpanel" data-feedbacks-subpanel="server-reviews">
 	          <div class="feedbacks-workspace">
 	            <section class="autoanswers-control-card">
 	              <div class="panel-top">
-	                <div><h3>Серверные автоответы</h3><p class="panel-note">Отзывы читаются из локальной БД. Wildberries получает ответ только из фоновой publication queue после hard gates и readback.</p></div>
-	                <span class="autoanswers-status" data-autoanswers-master-status>OFF</span>
+	                <h3>Автоответы</h3>
+                    <span class="autoanswers-status" data-autoanswers-master-status>OFF</span>
 	              </div>
-	              <div class="autoanswers-control-grid">
+	              <details class="feedbacks-fold" data-feedbacks-answer-settings>
+                    <summary>Режим ответов и расходы</summary>
+                    <div class="autoanswers-control-grid">
 	                <label class="research-field"><span class="filter-label">Режим ответов</span><select class="select" data-autoanswers-mode><option value="off">Выключено</option><option value="manual">Ручной</option><option value="draft_only">Черновики</option><option value="auto_safe">Безопасный</option><option value="auto_all">Полный</option></select></label>
 	                <div class="research-field"><span class="filter-label">Расход сегодня</span><strong data-autoanswers-budget-day>—</strong></div>
 	                <div class="research-field"><span class="filter-label">Расход за месяц</span><strong data-autoanswers-budget-month>—</strong></div>
 	                <div class="research-field"><span class="filter-label">Расход за час</span><strong data-autoanswers-budget-hour>—</strong></div>
 	                <div class="research-field"><span class="filter-label">Активный резерв</span><strong data-autoanswers-budget-reserved>—</strong></div>
 	                <div class="research-field"><span class="filter-label">Доступно до лимитов</span><strong data-autoanswers-budget-available>—</strong></div>
-	                <div class="research-field"><span class="filter-label">Без usage / holds</span><strong data-autoanswers-budget-unverified>—</strong></div>
+	                <div class="research-field"><span class="filter-label">Расход уточняется</span><strong data-autoanswers-budget-unverified>—</strong></div>
 	                <div class="autoanswers-control-actions"><button class="button secondary" type="button" data-autoanswers-save-mode>Применить режим</button><button class="button ghost" type="button" data-autoanswers-off>Выключить AI</button><button class="button secondary" type="button" data-autoanswers-open-limits>Настроить лимиты</button><button class="button ghost" type="button" data-autoanswers-backlog hidden disabled>Legacy backlog отключён</button></div>
 	              </div>
 	              <section class="autoanswers-queue-dashboard autoanswers-lifecycle-summary" aria-label="Фактическое состояние Autoanswers">
-	                <strong>Фактическое состояние runtime</strong>
+	                <strong>Работа автоответов</strong>
 	                <div class="autoanswers-queue-grid" data-autoanswers-lifecycle-summary></div>
 	              </section>
 	              <p class="feedbacks-source-helper" data-autoanswers-settings-note>Загружаем настройки…</p>
 	              <div class="autoanswers-technical autoanswers-limits-legacy-link" data-autoanswers-limits>
 	                <strong>Лимиты расхода и скорости</strong>
-	                <span class="feedbacks-source-helper">Редактируются в едином окне с фактическим расходом и active run cap.</span>
+	                <span class="feedbacks-source-helper">Здесь можно проверить расход и изменить лимиты.</span>
 	                <button class="button ghost" type="button" data-autoanswers-open-limits>Открыть настройки лимитов</button>
 	              </div>
 	              <p class="feedbacks-source-helper"><span data-autoanswers-budget-updated>Расходы ещё не обновлялись</span> · Точный остаток доступен в кабинете OpenAI · <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer">Баланс и пополнение OpenAI</a></p>
-	              <p class="autoanswers-progress" data-autoanswers-progress></p>
+	              </details>
+                  <p class="autoanswers-progress" data-autoanswers-progress></p>
 	              <p class="autoanswers-live-backlog" data-autoanswers-live-backlog data-backlog-tone="unknown">Текущая очередь Wildberries ещё не сверена.</p>
+              <section class="autoanswers-warning" data-autoanswers-review-queue hidden aria-label="Отзывы без ответа"></section>
               <section class="autoanswers-warning" data-autoanswers-escalations hidden aria-label="Проверка публикаций"></section>
-	              <section class="autoanswers-queue-dashboard" aria-label="Обработка отзывов"><strong>Обработка отзывов</strong><p class="feedbacks-source-helper" data-autoanswers-queue-context></p><div class="autoanswers-queue-grid" data-autoanswers-queue-metrics></div><section class="autoanswers-progress-card" data-autoanswers-progress-card="all"><h4>Все отзывы</h4><div data-autoanswers-progress-bars data-autoanswers-all-progress-bars></div></section><section class="autoanswers-progress-card is-content" data-autoanswers-progress-card="content-bearing"><h4>Отзывы с содержанием</h4><div data-autoanswers-content-progress-bars></div><p class="autoanswers-rating-barrier-note">Для новых отзывов сначала обрабатываем оценки от 1★ до 5★ с содержанием, затем пустые. При равной оценке сначала отвечаем на старые отзывы. Через час ожидания в WebCore отзыв получает приоритет перед новыми.</p></section><p class="autoanswers-stop-reason"><span data-autoanswers-stop-reason></span><button class="button secondary" type="button" data-autoanswers-increase-limit hidden>Увеличить лимит</button></p></section>
+	              <section class="autoanswers-queue-dashboard" aria-label="Обработка отзывов"><details class="feedbacks-fold" data-feedbacks-queue-details><summary>Как обрабатываются отзывы</summary><p class="feedbacks-source-helper" data-autoanswers-queue-context></p><p class="feedbacks-source-helper" data-feedbacks-queue-cost></p><div class="autoanswers-queue-grid" data-autoanswers-queue-metrics></div><section class="autoanswers-progress-card" data-autoanswers-progress-card="all"><h4>Все отзывы</h4><div data-autoanswers-progress-bars data-autoanswers-all-progress-bars></div></section><section class="autoanswers-progress-card is-content" data-autoanswers-progress-card="content-bearing"><h4>Отзывы с содержанием</h4><div data-autoanswers-content-progress-bars></div><p class="autoanswers-rating-barrier-note">Для новых отзывов сначала обрабатываем оценки от 1★ до 5★ с содержанием, затем пустые. При равной оценке сначала отвечаем на старые отзывы. Через час ожидания в WebCore отзыв получает приоритет перед новыми.</p></section></details><p class="autoanswers-stop-reason"><span data-autoanswers-stop-reason></span><button class="button secondary" type="button" data-autoanswers-increase-limit hidden>Увеличить лимит</button></p></section>
 	            </section>
 
-	            <section class="autoanswers-filters">
+	            <details class="autoanswers-filters feedbacks-fold" data-feedbacks-answer-filters>
+                  <summary>Фильтры отзывов</summary>
 	              <div class="autoanswers-filter-grid">
 	                <label class="research-field"><span class="filter-label">Ответ Wildberries</span><select class="select" data-autoanswers-filter="unanswered"><option value="">Все</option><option value="true">Без ответа Wildberries</option></select></label>
 	                <label class="research-field"><span class="filter-label">Ответ системы</span><select class="select" data-autoanswers-filter="system_answer"><option value="">Все</option><option value="created">Ответ создан</option><option value="missing">Ответа нет</option><option value="awaiting_generation">Ожидает генерации</option><option value="processing">Обрабатывается</option><option value="needs_review">Требует проверки</option><option value="ready_publication">Готов к публикации</option><option value="publication_queue">В очереди публикации</option><option value="published">Опубликован и подтверждён</option><option value="error">Ошибка</option></select></label>
 	                <label class="research-field"><span class="filter-label">Тип содержимого</span><select class="select" data-autoanswers-filter="content_classification"><option value="">Все</option><option value="content_bearing">С содержанием</option><option value="rating_only">Пустые с оценкой</option><option value="indeterminate">Требует классификации</option></select></label>
 	                <label class="research-field"><span class="filter-label">Статус</span><input class="input" data-autoanswers-filter="status" placeholder="needs_review"></label>
 	                <label class="research-field"><span class="filter-label">Оценка</span><select class="select" data-autoanswers-filter="rating"><option value="">Все</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
-	                <label class="research-field"><span class="filter-label">Route</span><select class="select" data-autoanswers-filter="route"><option value="">Все</option><option>public_only</option><option>seller_chat</option><option>wb_return</option><option>wb_support</option><option>rating_only_template</option></select></label>
-	                <label class="research-field"><span class="filter-label">SKU / nmId</span><input class="input" data-autoanswers-filter="sku"></label>
+	                <label class="research-field"><span class="filter-label">Канал</span><select class="select" data-autoanswers-filter="route"><option value="">Все</option><option>public_only</option><option>seller_chat</option><option>wb_return</option><option>wb_support</option><option>rating_only_template</option></select></label>
+	                <label class="research-field"><span class="filter-label">Артикул</span><input class="input" data-autoanswers-filter="sku"></label>
 	                <label class="research-field"><span class="filter-label">С даты</span><input class="input" type="date" data-autoanswers-filter="date_from"></label>
 	                <label class="research-field"><span class="filter-label">По дату</span><input class="input" type="date" data-autoanswers-filter="date_to"></label>
 	                <label class="research-field"><span class="filter-label">Признак</span><select class="select" data-autoanswers-filter="flag"><option value="">Все</option><option value="has_photo">С фото</option><option value="has_video">С видео</option><option value="needs_review">Требует проверки</option><option value="published">Опубликовано</option><option value="error">Ошибка</option></select></label>
 	              </div>
 	              <div class="feedbacks-action-toolbar"><div class="autoanswers-control-actions"><button class="button primary" type="button" data-autoanswers-apply>Применить фильтры</button><button class="button secondary" type="button" data-autoanswers-sync>Синхронизировать сейчас</button></div><span class="research-result-note" data-autoanswers-list-meta>Последние 50</span></div>
-	            </section>
+	            </details>
 
 	            <p class="research-error" data-autoanswers-error></p>
 	            <section class="autoanswers-list-card">
@@ -6713,7 +6787,8 @@
 	          <dialog class="autoanswers-detail-dialog" data-autoanswers-detail-dialog><div class="autoanswers-detail-body"><div class="panel-top"><h3>Карточка отзыва</h3><button class="button ghost" type="button" data-autoanswers-detail-close>Закрыть</button></div><div data-autoanswers-detail-body></div></div></dialog>
 	        </section>
 
-	        <section class="feedbacks-subpanel" data-feedbacks-subpanel="reviews">
+	        <section class="feedbacks-subpanel" data-feedbacks-subpanel="reviews" hidden>
+              <p class="panel-meta" data-feedbacks-meta></p>
 	          <div class="feedbacks-workspace">
 	            <div class="feedbacks-filter-panel">
 	              <div class="feedbacks-filter-grid">
@@ -6823,7 +6898,7 @@
 	        <section class="feedbacks-subpanel" data-feedbacks-subpanel="prompt" hidden>
 	          <div class="feedbacks-prompt-editor">
 	            <label class="research-field feedbacks-prompt-field">
-	              <span class="filter-label">Модель AI</span>
+	              <span class="filter-label">Модель для жалоб</span>
 	              <select class="select" data-feedbacks-model></select>
 	            </label>
 	            <label class="research-field feedbacks-prompt-field">
@@ -6832,7 +6907,7 @@
 	            </label>
 	            <div class="feedbacks-prompt-actions">
 	              <button class="button secondary" type="button" data-feedbacks-prompt-save>Сохранить промпт</button>
-	              <button class="button secondary" type="button" data-feedbacks-back-to-reviews>Вернуться к отзывам</button>
+	              <button class="button secondary" type="button" data-feedbacks-back-to-reviews>К ручному разбору</button>
 	              <span class="research-result-note" data-feedbacks-prompt-status>Промпт не загружен</span>
 	            </div>
 	          </div>
@@ -6857,6 +6932,10 @@
 	          </div>
 	          <p class="research-error" data-feedbacks-complaints-error></p>
 	          <div class="summary-grid" data-feedbacks-complaints-summary></div>
+              <details class="feedbacks-fold" data-feedbacks-sync-details hidden>
+                <summary>Сведения об обновлении</summary>
+                <p class="research-result-note" data-feedbacks-sync-info></p>
+              </details>
 	          <div data-feedbacks-complaints-result>
 	            <p class="research-result-note">Откройте журнал жалоб или обновите статусы.</p>
 	          </div>
@@ -6875,9 +6954,11 @@
 	                <span class="research-result-note" data-feedbacks-auto-status>Расписания не загружены</span>
 	              </div>
 	            </div>
-	            <div class="spp-test-field-grid" data-feedbacks-auto-runtime-meta></div>
-	            <p class="feedbacks-source-helper">Ежедневные расписания хранятся в runtime state. Timezone: Екатеринбург. Первый запуск обрабатывает последние 24 часа; повторный запуск берёт период с последнего успешного запуска с 24ч overlap.</p>
-	            <p class="research-error" data-feedbacks-auto-error></p>
+	            <p class="feedbacks-source-helper">Проверяем отзывы на 1 и 2 звезды. Отправляем после повторной проверки. Время в таблице указано в часовом поясе расписания.</p>
+                <details class="feedbacks-fold"><summary>Состояние службы</summary>
+                  <div class="spp-test-field-grid" data-feedbacks-auto-runtime-meta></div>
+                </details>
+                            <p class="research-error" data-feedbacks-auto-error></p>
 	            <div class="table-shell feedbacks-table-shell">
 	              <div class="table-scroll feedbacks-table-scroll">
 	                <table class="vitrina-table feedbacks-table" data-feedbacks-auto-table>
@@ -6885,25 +6966,22 @@
 	                    <tr>
 	                      <th>Вкл</th>
 	                      <th>Время</th>
-	                      <th>Timezone</th>
 	                      <th>Последний запуск</th>
-	                      <th>Последний успех</th>
 	                      <th>Следующий запуск</th>
-	                      <th>Статус</th>
-	                      <th>Статистика</th>
+	                      <th>Результат</th>
 	                      <th></th>
 	                    </tr>
 	                  </thead>
 	                  <tbody data-feedbacks-auto-schedules-body>
-	                    <tr><td colspan="9">Расписания не загружены.</td></tr>
+	                    <tr><td colspan="6">Расписания не загружены.</td></tr>
 	                  </tbody>
 	                </table>
 	              </div>
 	            </div>
-	            <section class="feedbacks-submit-log" data-feedbacks-auto-log>
-	              <div class="feedbacks-submit-log-title">Лог авто-жалоб</div>
+	            <details class="feedbacks-submit-log feedbacks-fold" data-feedbacks-auto-log>
+                    <summary>Подробности запуска</summary>
 	              <div class="feedbacks-submit-log-body" data-feedbacks-auto-log-body>Нет выбранного запуска.</div>
-	            </section>
+	            </details>
 	          </div>
 	        </section>
 	      </section>
@@ -8165,26 +8243,10 @@
       answer_text: 280
     };
     const FEEDBACKS_COMPLAINTS_DEFAULT_VISIBLE_COLUMNS = [
-      "complaint_status_label",
-      "wb_category_label",
-      "complaint_text",
-      "submitted_at",
-      "last_status_checked_at",
-      "wb_decision_text",
-      "review_created_at",
-      "rating",
-      "nm_id",
-      "supplier_article",
-      "product_name",
-      "review_text",
-      "ai_complaint_fit_label",
-      "ai_category_label",
-      "ai_reason",
-      "feedback_id",
-      "match_status",
-      "match_score"
+      "complaint_status_label", "submitted_at", "supplier_article", "rating",
+      "review_text", "wb_category_label", "complaint_text"
     ];
-    const FEEDBACKS_COMPLAINTS_MANDATORY_COLUMNS = ["complaint_status_label", "feedback_id"];
+    const FEEDBACKS_COMPLAINTS_MANDATORY_COLUMNS = ["complaint_status_label"];
     const FEEDBACKS_COMPLAINTS_TABLE_COLUMNS = [
       ["complaint_status_label", "Статус жалобы"],
       ["wb_category_label", "Категория WB"],
@@ -8685,8 +8747,8 @@
         promptLoaded: false,
         promptStatus: "missing",
         promptUpdatedAt: "",
-        model: "gpt-5-mini",
-        availableModels: ["gpt-5-mini", "gpt-5"],
+        model: "gpt-6.3-astra",
+        availableModels: ["gpt-6.3-astra", "gpt-5.5"],
         preferredModels: [],
         unavailableModels: [],
         modelDiscoveryStatus: "fallback",
@@ -9174,8 +9236,11 @@
       event.preventDefault();
       openShellJournal();
     });
-    customerNav.querySelector("[data-customer-tab]").addEventListener("click", function() {
-      activateUnifiedTab(FEEDBACKS_UNIFIED_TAB);
+    customerNav.querySelectorAll("[data-customer-tab]").forEach(function(button) {
+      button.addEventListener("click", function() {
+        activateUnifiedTab(FEEDBACKS_UNIFIED_TAB);
+        activateFeedbacksSubsection(button.dataset.customerTab === "complaints" ? "complaints" : "server-reviews");
+      });
     });
     financeNav.querySelectorAll("[data-finance-view]").forEach(function(button) {
       button.addEventListener("click", function() { selectFinanceView(button.dataset.financeView); });
@@ -9450,7 +9515,7 @@
     }
     if (feedbacksModelSelectNode) {
       feedbacksModelSelectNode.addEventListener("change", function() {
-        state.feedbacks.model = String(feedbacksModelSelectNode.value || "gpt-5-mini");
+        state.feedbacks.model = String(feedbacksModelSelectNode.value || "gpt-6.3-astra");
         renderFeedbacksPromptPanel();
       });
     }
@@ -10466,7 +10531,7 @@
         panel.hidden = panel.getAttribute("data-unified-tab-panel") !== activeTab;
       });
       customerNav.hidden = ![FEEDBACKS_UNIFIED_TAB, "buyer-support"].includes(activeTab);
-      customerNav.querySelector("[data-customer-tab]").setAttribute("aria-selected", String(activeTab === FEEDBACKS_UNIFIED_TAB));
+      syncCustomerFeedbackTab(activeTab === FEEDBACKS_UNIFIED_TAB);
       journalLinkNode.classList.toggle("is-active", activeTab === "journal");
       if (activeTab === "journal") ensureJournalEmbed();
       if (EMBEDDED_UNIFIED_TABS.has(activeTab)) {
@@ -19503,7 +19568,7 @@
       if(WEB_VITRINA_CONFIG.feedbacks_can_admin){for(const lane of ["selector","limits","off"]){if(await recoverAiSettings(lane))break;}}
     }
 
-    async function postAutoanswers(path, body) {
+    async function postAutoanswers(path, body, publicationSha = null) {
       // Capture clicked operands and principal/settings before hashing or locks.
       body=JSON.parse(JSON.stringify(body || {}));
       const actorScope=WEB_VITRINA_CONFIG.user_config_key;
@@ -19528,7 +19593,7 @@
       const hash=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))).map(n=>n.toString(16).padStart(2,'0')).join('');
       if(path.endsWith('/edit'))expected.manual_reply_sha256=await hash(String(body.reply||'').trim().replace(/\s+/gu,' '));
       if(path.endsWith('/regenerate'))expected.min_media_processing_version=Number(prior.media_processing_version || 1)+1;
-      if(path.endsWith('/approve')){expected.publication_required=true;if(body.reply_sha256)expected.publication_reply_sha256=body.reply_sha256;}
+      if(path.endsWith('/approve')){expected.publication_required=true;if(publicationSha || body.reply_sha256)expected.publication_reply_sha256=publicationSha || body.reply_sha256;}
       const commandKey=await hash(JSON.stringify({path,body,expected,user:actorScope,settings_revision:settingsRevision}));
       const result=await OperatorAcceptance.onceFeedback('feedback_reply',nativeId,commandKey,submit,expected);
       OperatorAcceptance.showFeedbackReceipt(result);
@@ -20027,11 +20092,13 @@
       }
     }
 
-    async function approveAutoanswersDetail(processingKey) {
-      if (!WEB_VITRINA_CONFIG.feedbacks_can_ai_review) return;
-      if (!window.confirm("Поставить точный проверенный текст в publication queue? HTTP-запрос не публикует его напрямую в WB.")) return;
+    async function approveAutoanswersDetail(processingKey, replySha, publicationSha) {
+      if (!WEB_VITRINA_CONFIG.feedbacks_can_ai_review || !processingKey || !replySha) return;
+      if (!window.confirm("Поставить проверенный текст в очередь на публикацию в Wildberries?")) return;
       try {
-        await postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path, {processing_key: processingKey, confirmed: true});
+        await postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path, {
+          processing_key: processingKey, reply_sha256: replySha, confirmed: true
+        }, publicationSha);
         if (autoanswersDetailDialog) autoanswersDetailDialog.close();
         await loadServerFeedbacks();
       } catch (error) {
@@ -20152,6 +20219,40 @@
       return hours < 24 ? hours + " ч " + (minutes % 60) + " мин" : Math.floor(hours / 24) + " дн. " + (hours % 24) + " ч";
     }
 
+    function renderAutoanswersReviewQueue(cases) {
+      const box = document.querySelector("[data-autoanswers-review-queue]");
+      if (!box) return;
+      box.replaceChildren();
+      box.hidden = !Array.isArray(cases) || !cases.length;
+      if (box.hidden) return;
+      const reasons = {
+        OWNER_DECISION_MISSING: "Не подтверждена версия правил",
+        DRAFT_WB_RECHECK_REQUIRED: "Повторно проверьте отзыв на WB",
+        OWNER_PIPELINE_INVALID: "Ответ не прошёл проверку",
+        OPENAI_INCOMPLETE: "Модель не завершила ответ",
+        ROLE_BUDGET_EXCEEDED: "Исчерпан лимит на отзыв",
+        PIPELINE_DEADLINE: "Истекло время обработки",
+        INPUT_COUNT_INVALID: "Не удалось проверить входные данные",
+        technical_error: "Ошибка обработки", policy_error: "Проверить правила"
+      };
+      const heading = document.createElement("strong");
+      heading.textContent = "WB ждёт ответа · требуется разбор до отправки";
+      box.append(heading);
+      const note = document.createElement("p");
+      note.textContent = "Сначала самые старые отзывы. Показано до 20. Выберите отзыв для проверки.";
+      box.append(note);
+      cases.forEach(item => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "button secondary";
+        button.dataset.autoanswersOpen = item.feedback_id;
+        button.textContent = [item.supplier_article || item.feedback_id,
+          item.age_seconds == null ? "Время WB неизвестно" : autoanswersWait(item.age_seconds),
+          reasons[item.reason] || "Требуется проверка", item.has_draft ? "Есть черновик" : "Нет черновика"].join(" · ");
+        box.append(button);
+      });
+    }
+
     function renderUnconfirmedPublications(cases) {
       const box = document.querySelector("[data-autoanswers-escalations]");
       if (!box) return;
@@ -20174,6 +20275,79 @@
       });
     }
 
+    // Re-evaluate the age of the displayed snapshot without changing an open
+    // review, the selected mode or a pending edit in the limits form.
+    const autoanswersExpiryBySnapshot = new WeakMap();
+    let autoanswersBacklogExpiry;
+    function refreshAutoanswersBacklogAge() {
+      const server = state.feedbacks.server;
+      if (server.runtime && server.runtime.progress) renderAutoanswersBacklog(server.runtime.progress, server.lifecycle);
+    }
+    document.addEventListener("visibilitychange", function() {
+      if (!document.hidden) refreshAutoanswersBacklogAge();
+    });
+    function renderAutoanswersBacklog(queue, lifecycle) {
+      const live = queue.live_backlog || {};
+      clearTimeout(autoanswersBacklogExpiry);
+      if (live.fresh === true && Number.isFinite(live.expires_in_seconds)) {
+        if (!autoanswersExpiryBySnapshot.has(live)) {
+          autoanswersExpiryBySnapshot.set(live, Date.now() + 1000 * live.expires_in_seconds);
+        }
+        const remaining = autoanswersExpiryBySnapshot.get(live) - Date.now();
+        if (remaining <= 0) live.fresh = false;
+        else autoanswersBacklogExpiry = setTimeout(refreshAutoanswersBacklogAge, remaining);
+      }
+      const currentKnown = live.verified === true && live.fresh === true && Number.isInteger(live.unresolved) && live.unresolved >= 0;
+      let lifecyclePresentation = processOperationalPresentation(lifecycle);
+      if (lifecyclePresentation.tone === "success") {
+        let warning = "";
+        if (queue.stop_reason === "worker_unavailable") warning = "Нет свежего запуска обработки";
+        else if ((live.unconfirmed_publications || []).length) warning = "Публикации без подтверждения WB от суток";
+        else if (!currentKnown) warning = live.verified ? "Сверка WB устарела" : "Ожидается сверка WB";
+        else if (live.blocked || live.oldest_wb_seconds >= 3600) warning = "WB ждёт ответа · " + live.unresolved;
+        else if (live.pending_confirmation) warning = "Ждём подтверждения WB · " + live.pending_confirmation;
+        if (warning) lifecyclePresentation = {label: warning, tone: "warning"};
+      }
+      if (autoanswersMasterStatusNode) {
+        autoanswersMasterStatusNode.textContent = lifecyclePresentation.label;
+        autoanswersMasterStatusNode.className = "autoanswers-status" +
+          (lifecyclePresentation.tone === "success" ? " is-on" : lifecyclePresentation.tone === "warning" ? " is-starting" : "");
+      }
+      renderUnconfirmedPublications(live.unconfirmed_publications);
+      renderAutoanswersReviewQueue(currentKnown ? live.blocked_cases : null);
+      const liveBacklogNode = document.querySelector("[data-autoanswers-live-backlog]");
+      if (liveBacklogNode) {
+        liveBacklogNode.dataset.backlogTone = currentKnown
+          ? (live.unresolved === 0 ? "success" : live.unresolved <= 10 ? "warning" : "error")
+          : "unknown";
+        liveBacklogNode.textContent = currentKnown
+          ? "Текущая очередь Wildberries: без ответа " + live.unresolved +
+            " · с содержанием " + Number(live.content_bearing || 0) + " · пустые " + Number(live.rating_only || 0) +
+            " · технические ошибки " + Number(live.technical_error || 0) +
+            " · требуется проверка " + (Number(live.needs_review || 0) + Number(live.policy_error || 0) + Number(live.indeterminate || 0)) +
+            " · сверка " + (live.completed_at || "—")
+          : live.verified === true && live.fresh !== true
+            ? "Текущая очередь Wildberries: данные сверки устарели, нужна новая сверка. Последняя сверка " + (live.completed_at || "—") + "."
+            : "Текущее число отзывов без ответа в Wildberries ещё не подтверждено. Исторический прогресс не подтверждает отсутствие новых отзывов.";
+        if (currentKnown && Number.isInteger(live.regular)) {
+          liveBacklogNode.textContent = "Текущая очередь Wildberries · без ответа " + live.unresolved +
+            " · в очереди до часа " + live.regular + " · ждут от часа " + live.overdue + " · требуют разбора " + live.blocked;
+          if (live.unresolved) liveBacklogNode.textContent += " · самое долгое ожидание в WebCore " + autoanswersWait(live.oldest_wait_seconds);
+          if (live.blocked && live.oldest_active_seconds != null) liveBacklogNode.textContent += " · в рабочей очереди до " + autoanswersWait(live.oldest_active_seconds);
+          liveBacklogNode.textContent += " · с содержанием " + live.content_bearing + " · пустые " + live.rating_only +
+            " · технические ошибки " + live.technical_error + " · сверка " + (live.completed_at || "—");
+        }
+        if (currentKnown && live.oldest_wb_seconds != null) {
+          liveBacklogNode.textContent += " · с момента отзыва на WB до " + autoanswersWait(live.oldest_wb_seconds);
+        }
+        if (currentKnown && live.pending_confirmation) liveBacklogNode.textContent += " · отправку проверяем " + live.pending_confirmation;
+        if (queue.stop_details && queue.stop_details.waiting_since) {
+          liveBacklogNode.textContent += " · ожидание бюджета с " + queue.stop_details.waiting_since;
+        }
+        if ((queue.provider_pause || {}).active) liveBacklogNode.textContent += " · Вызовы AI приостановлены до " + queue.provider_pause.until;
+      }
+    }
+
     function renderAutoanswersServer() {
       const server = state.feedbacks.server;
       const settings = server.settings || {};
@@ -20182,7 +20356,8 @@
       const components = lifecycle.components || lifecycle.component_states || {};
       const readonlyComponent = components.readonly_sync || {};
       const workerComponent = components.worker || {};
-      const lifecyclePresentation = processOperationalPresentation(lifecycle);
+      const queue = server.runtime && server.runtime.progress ? server.runtime.progress : {};
+      renderAutoanswersBacklog(queue, lifecycle);
       const selectorState = settings.master_enabled ? String(settings.mode || "draft_only") : "off";
       const modeLabels = {off: "Автоответы выключены", manual: "Ручной режим", draft_only: "Режим «Черновики»", auto_safe: "Безопасный режим", auto_all: "Полный режим"};
       const modeNotes = {
@@ -20192,11 +20367,6 @@
         auto_safe: "Автоматически публикуются только разрешённые policy-маршруты; остальные требуют проверки.",
         auto_all: "Все eligible-отзывы обрабатываются автоматически, но hard safety gates не отключаются."
       };
-      if (autoanswersMasterStatusNode) {
-        autoanswersMasterStatusNode.textContent = lifecyclePresentation.label;
-        autoanswersMasterStatusNode.className = "autoanswers-status" +
-          (lifecyclePresentation.tone === "success" ? " is-on" : lifecyclePresentation.tone === "warning" ? " is-starting" : "");
-      }
       if (autoanswersModeNode) autoanswersModeNode.value = selectorState;
       if (autoanswersModeNode) autoanswersModeNode.disabled = !WEB_VITRINA_CONFIG.feedbacks_can_admin || !!settings.force_off;
       if(autoanswersOffButton){autoanswersOffButton.hidden=!WEB_VITRINA_CONFIG.feedbacks_can_admin;autoanswersOffButton.disabled=!WEB_VITRINA_CONFIG.feedbacks_can_admin;}
@@ -20258,35 +20428,6 @@
         }).join("");
       }
       const reconciliation = server.reconciliation || {};
-      const queue = server.runtime && server.runtime.progress ? server.runtime.progress : {};
-      renderUnconfirmedPublications((queue.live_backlog || {}).unconfirmed_publications);
-      const liveBacklogNode = document.querySelector("[data-autoanswers-live-backlog]");
-      if (liveBacklogNode) {
-        const live = queue.live_backlog || {};
-        const countKnown = typeof live.unresolved === "number" && Number.isInteger(live.unresolved) && live.unresolved >= 0;
-        const currentKnown = live.verified === true && live.fresh === true && countKnown;
-        liveBacklogNode.dataset.backlogTone = currentKnown
-          ? (live.unresolved === 0 ? "success" : live.unresolved <= 10 ? "warning" : "error")
-          : "unknown";
-        liveBacklogNode.textContent = currentKnown
-          ? "Текущая очередь Wildberries: без ответа " + live.unresolved +
-            " · с содержанием " + Number(live.content_bearing || 0) + " · пустые " + Number(live.rating_only || 0) +
-            " · технические ошибки " + Number(live.technical_error || 0) +
-            " · требуется проверка " + (Number(live.needs_review || 0) + Number(live.policy_error || 0) + Number(live.indeterminate || 0)) +
-            " · сверка " + (live.completed_at || "—")
-          : live.verified === true && live.fresh !== true
-            ? "Текущая очередь Wildberries: данные сверки устарели, нужна новая сверка. Последняя сверка " + (live.completed_at || "—") + "."
-            : "Текущее число отзывов без ответа в Wildberries ещё не подтверждено. Исторический прогресс не подтверждает отсутствие новых отзывов.";
-        if (currentKnown && Number.isInteger(live.regular)) {
-          liveBacklogNode.textContent = "Текущая очередь Wildberries · без ответа " + live.unresolved +
-            " · в очереди до часа " + live.regular + " · ждут от часа " + live.overdue + " · требуют разбора " + live.blocked;
-          if (live.unresolved) liveBacklogNode.textContent += " · самое долгое ожидание в WebCore " + autoanswersWait(live.oldest_wait_seconds);
-          if (live.blocked && live.oldest_active_seconds != null) liveBacklogNode.textContent += " · в рабочей очереди до " + autoanswersWait(live.oldest_active_seconds);
-          liveBacklogNode.textContent += " · с содержанием " + live.content_bearing + " · пустые " + live.rating_only +
-            " · технические ошибки " + live.technical_error + " · сверка " + (live.completed_at || "—");
-        }
-        if ((queue.provider_pause || {}).active) liveBacklogNode.textContent += " · Вызовы AI приостановлены до " + queue.provider_pause.until;
-      }
       const rolling = queue.rolling_admission || {};
       if (autoanswersProgressNode) {
         const progress = reconciliation.progress || {};
@@ -20333,7 +20474,7 @@
       }
       if (autoanswersProgressBarsNode) {
         const statusLabels = {paused_manual:"Приостановлено вручную",content_readback:"Проверяем публикацию содержательного отзыва",content_processing:"Обрабатывается отзыв с содержанием",content_waiting:"Ожидают отзывы с содержанием",rating_only_waiting:"Ожидают пустые отзывы",complete:"Завершено"};
-        const pauseLabels = {hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
+        const pauseLabels = {review_required:"Требуется проверка отзывов",unresolved_work:"WB ждёт ответа",hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
         const renderProgressStage = function(label, stage, kind) {
           const data = stage || {};
           const done = Number(data.done || 0);
@@ -20368,10 +20509,15 @@
         }
       }
       if (autoanswersStopReasonNode) {
-        const stopLabels = {hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена; paid processing заблокирован",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена; materialization продолжится после обработки",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
+        const stopLabels = {review_required:"Требуется проверка отзывов",unresolved_work:"WB ждёт ответа",hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена; paid processing заблокирован",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена; materialization продолжится после обработки",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
         const reason = String(queue.stop_reason || "no_eligible_jobs");
-        const eta = queue.eta_hours === null || queue.eta_hours === undefined ? "ETA пока недоступно" : ("ETA около " + Number(queue.eta_hours).toFixed(1) + " ч.");
-        autoanswersStopReasonNode.textContent = (stopLabels[reason] || friendlyAutoanswersStatus(reason)) + " · run $" + Number(queue.run_actual_usd || 0).toFixed(2) + " · reserved $" + Number(queue.run_active_reserved_usd || 0).toFixed(2) + " · " + eta + " · policy epoch " + Number(queue.policy_epoch || 0);
+        autoanswersStopReasonNode.textContent = reason === "no_eligible_jobs" ? "" : (stopLabels[reason] || friendlyAutoanswersStatus(reason));
+        const details = document.querySelector("[data-feedbacks-queue-cost]");
+        if (details) {
+          details.textContent = "Потрачено $" + Number(queue.run_actual_usd || 0).toFixed(2) +
+            " · Зарезервировано $" + Number(queue.run_active_reserved_usd || 0).toFixed(2) +
+            (queue.eta_hours == null ? "" : " · Осталось около " + Number(queue.eta_hours).toFixed(1) + " ч");
+        }
         if (autoanswersIncreaseLimitButton) {
           const focusByReason = {hourly_budget_reached:"hourly_cap_usd",daily_budget_reached:"daily_cap_usd",monthly_budget_reached:"monthly_cap_usd"};
           const focusField = focusByReason[reason] || "";
@@ -20413,7 +20559,8 @@
         const mediaLabel = [row.has_photo ? "Фото" : "", row.has_video ? "Видео" : ""].filter(Boolean).join(" · ") || "Нет";
         const priority = row.priority_unanswered ? '<strong>Приоритет · без ответа WB</strong><br>' : '';
         const reason = row.error || (row.review_reasons || [])[0];
-        return '<tr><td>' + escapeHtml(row.createdDate || "—") + '</td><td>' + escapeHtml(row.productValuation || "—") + '</td><td>' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен")) + '</td><td>' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td>' + escapeHtml(mediaLabel) + '</td><td>' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td>' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
+        const date = formatTimestampDisplay(row.createdDate, {suppressTimezone: true, noSeconds: true});
+        return '<tr><td data-label="Дата" title="' + escapeHtml(formatTimestampDisplay(row.createdDate)) + '">' + escapeHtml(date || "—") + '</td><td data-label="Оценка">' + escapeHtml(row.productValuation || "—") + '</td><td data-label="Товар">' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен"))  + '</td><td data-label="Отзыв">' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td data-label="Медиа">' + escapeHtml(mediaLabel) + '</td><td data-label="Статус">' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td data-label="Ответ">' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
       }).join("") + '</tbody></table>';
     }
 
@@ -20500,7 +20647,13 @@
       let guardErrors = [];
       try { reviewReasons = JSON.parse(String(latestJob && latestJob.review_reasons_json || "[]")); } catch (error) { reviewReasons = []; }
       try { guardErrors = JSON.parse(String(latestJob && latestJob.manual_guard_errors_json || "[]")); } catch (error) { guardErrors = []; }
-      const currentReply = String(latestJob && (latestJob.manual_reply || latestJob.final_reply) || "");
+      const currentReply = String(latestJob && ((isManual && latestJob.manual_reply) || latestJob.final_reply) || "");
+      let contractJson = {};
+      try { contractJson = latestJob && latestJob.result_json ? JSON.parse(latestJob.result_json) : {}; } catch (error) { contractJson = {}; }
+      const reviewSha = latestJob && latestJob.review_reply_sha256;
+      const canApprove = !isManual && WEB_VITRINA_CONFIG.feedbacks_can_ai_review && settings.effective_enabled &&
+        readyState && !answerText && !publication && !regenerationRequired && currentReply.trim() && reviewSha && latestJob.final_reply_sha256 &&
+        latestJob.hard_gates_passed && latestJob.node_contract_valid && !latestJob.fallback_used && !latestJob.media_uncertain;
       const checksText = latestJob
         ? "JSON contract: " + (latestJob.node_contract_valid ? "пройден" : "не пройден") +
           "\nHard gates: " + (latestJob.hard_gates_passed ? "пройдены" : "не пройдены") +
@@ -20539,8 +20692,8 @@
         actions = '<p class="autoanswers-warning">Перед публикацией проверьте текст. Ответ уйдёт в Wildberries только после отдельного подтверждения.</p><div class="autoanswers-control-actions" style="margin-top:10px"><button class="button secondary" type="button" data-autoanswers-guard="' + escapeHtml(latestJob.processing_key) + '" data-autoanswers-feedback-id="' + escapeHtml(row.id) + '">Сохранить и проверить</button>' + (canPublish ? '<button class="button primary" type="button" data-autoanswers-publish="' + escapeHtml(latestJob.processing_key) + '" data-autoanswers-reply-sha="' + escapeHtml(latestJob.manual_reply_sha256) + '" data-autoanswers-feedback-id="' + escapeHtml(row.id) + '">Опубликовать</button>' : '') + '</div>';
       } else if (publication) {
         actions = '<p class="research-result-note">' + escapeHtml(friendlyAutoanswersStatus(publication.state || "queued")) + '. Результат проверки Wildberries: ' + escapeHtml(publication.readback_answer || "ожидается") + '.</p>';
-      } else if (!isManual && WEB_VITRINA_CONFIG.feedbacks_can_ai_review && settings.effective_enabled && readyState) {
-        actions = '<div class="autoanswers-control-actions" style="margin-top:12px"><button class="button primary" type="button" data-autoanswers-approve="' + escapeHtml(latestJob.processing_key) + '">Проверено: поставить на публикацию</button></div>';
+      } else if (canApprove) {
+        actions = '<div class="autoanswers-control-actions" style="margin-top:12px"><button class="button primary" type="button" data-autoanswers-approve="' + escapeHtml(latestJob.processing_key) + '" data-review-sha="' + escapeHtml(reviewSha) + '" data-publication-sha="' + escapeHtml(latestJob.final_reply_sha256) + '">Одобрить для публикации</button></div>';
       }
       const optionalReview = (row.pros ? '<p class="autoanswers-optional-line"><strong>Плюсы:</strong> ' + escapeHtml(row.pros) + '</p>' : '') +
         (row.cons ? '<p class="autoanswers-optional-line"><strong>Минусы:</strong> ' + escapeHtml(row.cons) + '</p>' : '') +
@@ -20554,8 +20707,6 @@
       const replySection = currentReply && !regenerationRequired
         ? '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Готовый ответ</strong><textarea class="input autoanswers-reply-editor" data-autoanswers-manual-reply' + (canEdit ? '' : ' readonly') + '>' + escapeHtml(currentReply) + '</textarea></section>'
         : '';
-      let contractJson = {};
-      try { contractJson = latestJob && latestJob.result_json ? JSON.parse(latestJob.result_json) : {}; } catch (error) { contractJson = {error: "invalid persisted JSON"}; }
       autoanswersDetailBodyNode.innerHTML = '<div class="autoanswers-detail-grid">' +
         '<section class="autoanswers-detail-block"><div class="autoanswers-detail-heading"><span class="autoanswers-rating">★ ' + escapeHtml(row.productValuation || "—") + '</span><span>' + escapeHtml(row.createdDate || "Дата неизвестна") + '</span></div><p>' + escapeHtml(row.text || "Отзыв без текста") + '</p>' + optionalReview + '</section>' +
         '<section class="autoanswers-detail-block"><strong>Товар</strong><p>' + escapeHtml(product.product_name || "Название неизвестно") + '</p><p>Артикул: ' + escapeHtml(product.supplier_article || "неизвестен") + '</p><p>nmId: ' + escapeHtml(product.nm_id || "неизвестен") + '</p></section>' +
@@ -20607,7 +20758,18 @@
       renderFeedbacksPanel();
     }
 
+    function syncCustomerFeedbackTab(active) {
+      const complaints = state.feedbacks.activeSubsection !== "server-reviews";
+      customerNav.querySelectorAll("[data-customer-tab]").forEach(function(button) {
+        const selected = active && button.dataset.customerTab === (complaints ? "complaints" : "feedbacks");
+        button.setAttribute("aria-selected", String(selected));
+        button.classList.toggle("is-active", selected);
+      });
+      document.querySelector("[data-feedbacks-complaint-tabs]").hidden = !complaints;
+    }
+
     function syncFeedbacksSubsections() {
+      syncCustomerFeedbackTab(!feedbacksPanelNode.hidden);
       const normalized = state.feedbacks.activeSubsection === "server-reviews" ? "server-reviews" : (state.feedbacks.activeSubsection === "prompt" ? "prompt" : (state.feedbacks.activeSubsection === "complaints" ? "complaints" : (state.feedbacks.activeSubsection === "automation" ? "automation" : "reviews")));
       feedbacksSubtabButtons.forEach(function(button) {
         const selected = button.getAttribute("data-feedbacks-subtab") === normalized;
@@ -21039,7 +21201,8 @@
       const autoanswersApprove = event.target.closest("[data-autoanswers-approve]");
       if (autoanswersApprove) {
         event.preventDefault();
-        approveAutoanswersDetail(String(autoanswersApprove.getAttribute("data-autoanswers-approve") || ""));
+        approveAutoanswersDetail(autoanswersApprove.dataset.autoanswersApprove,
+                                 autoanswersApprove.dataset.reviewSha, autoanswersApprove.dataset.publicationSha);
         return;
       }
       const autoanswersClose = event.target.closest("[data-autoanswers-detail-close]");
@@ -21072,6 +21235,7 @@
       if (autoLogSchedule) {
         event.preventDefault();
         const scheduleId = String(autoLogSchedule.getAttribute("data-feedbacks-auto-log-schedule") || "");
+        document.querySelector("[data-feedbacks-auto-log]").open = true;
         openFeedbacksAutomationScheduleLog(scheduleId);
         return;
       }
@@ -21573,10 +21737,10 @@
         state.feedbacks.starterPrompt = String(payload.starter_prompt || "");
         state.feedbacks.promptUpdatedAt = String(payload.updated_at || "");
         state.feedbacks.promptSourceRevision = String(payload.source_revision || "");
-        state.feedbacks.model = String(payload.model || "gpt-5-mini");
+        state.feedbacks.model = String(payload.model || "gpt-6.3-astra");
         state.feedbacks.availableModels = Array.isArray(payload.available_models) && payload.available_models.length
           ? payload.available_models.map(function(item) { return String(item); })
-          : ["gpt-5-mini", "gpt-5"];
+          : ["gpt-6.3-astra", "gpt-5.5"];
         state.feedbacks.preferredModels = Array.isArray(payload.preferred_models)
           ? payload.preferred_models.map(function(item) { return String(item); })
           : [];
@@ -21606,7 +21770,7 @@
       state.feedbacks.error = "";
       renderFeedbacksPromptPanel();
       try {
-        const receipt=await onceAnalysisSettings({prompt:prompt,model:state.feedbacks.model||"gpt-5-mini"},false);
+        const receipt=await onceAnalysisSettings({prompt:prompt,model:state.feedbacks.model||"gpt-6.3-astra"},false);
         if(!receipt)return;
         // The receipt is dated. Current values may legitimately have advanced
         // since it was saved, so reload the native current source separately.
@@ -21857,7 +22021,8 @@
 	      if (!feedbackId || feedbacksSubmitJobActive() || !feedbacksAiCompleteForCurrentRows() || !(state.feedbacks.complaints || {}).loaded) {
 	        return false;
 	      }
-	      return !feedbacksComplaintRecordForRow(row);
+	      const decision = feedbacksAiResult(row);
+	      return !!decision && ["yes", "review"].includes(decision.complaint_fit) && !feedbacksComplaintRecordForRow(row);
 	    }
 
 	    function feedbacksSelectableRows() {
@@ -22170,8 +22335,8 @@
 
     function renderFeedbacksPromptPanel() {
       if (feedbacksModelSelectNode) {
-        const models = (state.feedbacks.availableModels || ["gpt-5-mini", "gpt-5"]).filter(Boolean);
-        const activeModel = state.feedbacks.model || models[0] || "gpt-5-mini";
+        const models = Array.from(new Set([state.feedbacks.model].concat(state.feedbacks.availableModels || []).filter(Boolean)));
+        const activeModel = state.feedbacks.model || models[0] || "gpt-6.3-astra";
         feedbacksModelSelectNode.innerHTML = models.map(function(model) {
           return '<option value="' + escapeHtml(model) + '"' + (model === activeModel ? " selected" : "") + ">" + escapeHtml(model) + "</option>";
         }).join("");
@@ -22192,9 +22357,9 @@
         if (state.feedbacks.promptLoading) {
           feedbacksPromptStatusNode.textContent = "Загружаем промпт…";
         } else if (state.feedbacks.promptStatus === "ready") {
-          feedbacksPromptStatusNode.textContent = "Сохранён: " + formatTimestampDisplay(state.feedbacks.promptUpdatedAt) + " · модель: " + (state.feedbacks.model || "gpt-5-mini") + discoverySuffix;
+          feedbacksPromptStatusNode.textContent = (state.feedbacks.promptUpdatedAt ? "Сохранён " + formatTimestampDisplay(state.feedbacks.promptUpdatedAt) : "Действуют правила WebCore") + " · " + (state.feedbacks.model === "gpt-6.3-astra" ? "Astra 6.3 · средний уровень рассуждения" : state.feedbacks.model) + discoverySuffix;
         } else {
-          feedbacksPromptStatusNode.textContent = "Сохранённого промпта нет, показан стартовый текст · модель: " + (state.feedbacks.model || "gpt-5-mini") + discoverySuffix;
+          feedbacksPromptStatusNode.textContent = "Сохранённого промпта нет, показан стартовый текст · модель: " + (state.feedbacks.model || "gpt-6.3-astra") + discoverySuffix;
         }
       }
     }
@@ -22593,10 +22758,25 @@
       renderFeedbacksAutomationPanel();
     }
 
+    function feedbacksMaintenanceActive() {
+      return document.getElementById("wbCoreMaintenanceBarrier")?.dataset.tone === "warning";
+    }
+
+    let feedbacksWasPaused = feedbacksMaintenanceActive();
+    window.addEventListener("wb-core-maintenance-visual", function() {
+      const paused = feedbacksMaintenanceActive();
+      if (paused === feedbacksWasPaused) return;
+      feedbacksWasPaused = paused;
+      renderFeedbacksAutomationPanel();
+    });
+
     function renderFeedbacksAutomationPanel() {
       const automation = state.feedbacks.automation || {};
       const runtimeProcess = processMonitoringItem("feedback_complaints");
-      const runtimePresentation = processOperationalPresentation(runtimeProcess);
+      const paused = feedbacksMaintenanceActive();
+      const runtimePresentation = paused
+        ? {label: "Пауза на время обслуживания", tone: "warning"}
+        : processOperationalPresentation(runtimeProcess);
       if (feedbacksAutoRuntimeStateNode) {
         feedbacksAutoRuntimeStateNode.textContent = runtimePresentation.label;
         feedbacksAutoRuntimeStateNode.className = "prices-badge " + runtimePresentation.tone;
@@ -22604,13 +22784,13 @@
       if (feedbacksAutoRuntimeMetaNode) {
         const runtime = runtimeProcess || {};
         feedbacksAutoRuntimeMetaNode.innerHTML = [
-          sppTestFact("Источник управления", runtime.control_location || "Отзывы → Авто-жалобы"),
-          sppTestFact("Desired", runtime.desired === true ? "Включено" : runtime.desired === false ? "Выключено" : "Не подтверждено"),
-          sppTestFact("Actual timer", runtime.actual === true ? "Работает" : runtime.actual === false ? "Не работает" : "Не подтверждено"),
+          sppTestFact("Источник управления", "Жалобы на отзывы → Автоподача"),
+          sppTestFact("В настройках", runtime.desired === true ? "Включено" : runtime.desired === false ? "Выключено" : "Не подтверждено"),
+          sppTestFact("Таймер запусков", runtime.actual === true ? "Работает" : runtime.actual === false ? "Не работает" : "Не подтверждено"),
           sppTestFact("Последний запуск", formatTimestampDisplay(runtime.last_run || "") || "—"),
           sppTestFact("Последний успех", formatTimestampDisplay(runtime.last_success || "") || "—"),
           sppTestFact("Следующий запуск", formatTimestampDisplay(runtime.next_run || "") || "—"),
-          sppTestFact("Drift", runtime.drift_status || "unknown"),
+          sppTestFact("Расхождение", runtime.drift_status || "unknown"),
           sppTestFact("Последняя ошибка", runtime.last_error || state.processMonitoring.error || "—")
         ].join("");
       }
@@ -22634,16 +22814,16 @@
         feedbacksAutoErrorNode.classList.toggle("is-error", !!automation.error);
       }
       if (feedbacksAutoAddButton) {
-        feedbacksAutoAddButton.disabled = !!automation.loading || !!automation.saving || !!automation.running;
+        feedbacksAutoAddButton.disabled = paused || !!automation.loading || !!automation.saving || !!automation.running;
       }
       if (feedbacksAutoSaveButton) {
-        feedbacksAutoSaveButton.disabled = !!automation.loading || !!automation.saving || !!automation.running;
+        feedbacksAutoSaveButton.disabled = paused || !!automation.loading || !!automation.saving || !!automation.running;
         feedbacksAutoSaveButton.textContent = automation.saving ? "Сохранение…" : "Сохранить";
       }
       if (feedbacksAutoRunNowButton) {
         const canRunNow = !!automation.loaded && !automation.dirty && !!(automation.schedules || []).length;
-        feedbacksAutoRunNowButton.disabled = !!automation.loading || !!automation.saving || !!automation.running || !!automation.nativeRunActive || complaintRunPending() || !canRunNow;
-        feedbacksAutoRunNowButton.textContent = complaintRunPending() ? "Проверяется прежний запрос" : automation.nativeRunActive ? "Запуск выполняется" : automation.running ? "Запуск…" : automation.dirty ? "Сначала сохраните расписание" : "Запустить сейчас";
+        feedbacksAutoRunNowButton.disabled = paused || !!automation.loading || !!automation.saving || !!automation.running || !!automation.nativeRunActive || complaintRunPending() || !canRunNow;
+        feedbacksAutoRunNowButton.textContent = paused ? "Запуск на паузе" : complaintRunPending() ? "Проверяется прежний запрос" : automation.nativeRunActive ? "Запуск выполняется" : automation.running ? "Запуск…" : automation.dirty ? "Сначала сохраните расписание" : "Запустить сейчас";
       }
       if (feedbacksAutoReloadButton) {
         feedbacksAutoReloadButton.disabled = !!automation.loading || !!automation.saving || !!automation.running;
@@ -22658,29 +22838,43 @@
       }
       const schedules = state.feedbacks.automation.schedules || [];
       if (!schedules.length) {
-        feedbacksAutoSchedulesBodyNode.innerHTML = '<tr><td colspan="9">Добавьте расписание для ежедневной проверки.</td></tr>';
+        feedbacksAutoSchedulesBodyNode.innerHTML = '<tr><td colspan="6">Добавьте расписание для ежедневной проверки.</td></tr>';
         return;
       }
       feedbacksAutoSchedulesBodyNode.innerHTML = schedules.map(function(schedule) {
         const id = String(schedule.id || "");
         const stats = schedule.last_stats || {};
+        const when = value => escapeHtml(formatScheduleTimestampDisplay(value, schedule.timezone, {suppressTimezone: true, noSeconds: true}) || "—");
+        const labels = {
+          completed: "Завершено", no_new_feedbacks: "Новых отзывов нет", no_low_rating_feedbacks: "Нет оценок 1–2",
+          no_ai_candidates: "Нет оснований", error: "Ошибка", hard_cap_reached: "Лимит исчерпан",
+          submit_unconfirmed: "Отправка не подтверждена", status_sync_failed: "Не удалось сверить статус",
+          running: "Идёт проверка", queued: "В очереди", skipped_maintenance: "Пауза на время работ"
+        };
+        const status = schedule.last_status ? labels[schedule.last_status] || "Нужна проверка" : "Ещё не запускалось";
+        const sent = stats.submit_confirmed_count ?? stats.submitted_count;
+        const summary = sent == null ? "—" : "Подтверждено отправок " + sent + (stats.error_count ? " · ошибок " + stats.error_count : "");
         const windowHint = schedule.last_success_at
-          ? "Следующий запуск обработает период с последнего успешного запуска с 24ч overlap"
+          ? "Проверено по " + formatScheduleTimestampDisplay(schedule.last_success_at, schedule.timezone, {suppressTimezone: true, noSeconds: true})
           : "Первый запуск обработает последние 24 часа";
         return [
           "<tr>",
-          '<td><input type="checkbox" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="enabled"' + (schedule.enabled ? " checked" : "") + "></td>",
-          '<td><input class="input" type="time" value="' + escapeHtml(schedule.local_time_hhmm || "12:00") + '" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="local_time_hhmm"></td>',
-          "<td>" + escapeHtml(schedule.timezone_label || schedule.timezone || "Екатеринбург") + "</td>",
-          "<td>" + escapeHtml(formatTimestampDisplay(schedule.last_run_at || "")) + "</td>",
-          "<td>" + escapeHtml(formatTimestampDisplay(schedule.last_success_at || "")) + "</td>",
-          "<td>" + escapeHtml(formatTimestampDisplay(schedule.next_run_at || "")) + "</td>",
-          "<td>" + escapeHtml(schedule.last_status || "—") + "</td>",
-          '<td><span>' + escapeHtml("AI " + (stats.ai_candidates_count || 0) + " · к отправке " + (stats.eligible_for_submit_count || 0) + " · подтверждено " + (stats.submit_confirmed_count || stats.submitted_count || 0) + " · уже было " + (stats.already_confirmed_count || 0)) + '</span><br><span class="research-result-note" data-feedbacks-auto-window-hint="' + escapeHtml(id) + '">' + escapeHtml(windowHint) + "</span></td>",
-          '<td><div class="feedbacks-action-group"><button class="button secondary" type="button" data-feedbacks-auto-log-schedule="' + escapeHtml(id) + '">Посмотреть лог</button><button class="button ghost" type="button" data-feedbacks-auto-off="' + escapeHtml(id) + '">Выключить расписание</button><button class="button ghost" type="button" data-feedbacks-auto-delete="' + escapeHtml(id) + '">Удалить</button></div></td>',
+          '<td data-label="Включено"><input type="checkbox" aria-label="Подача по расписанию" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="enabled"' + (schedule.enabled ? " checked" : "") + "></td>",
+          '<td data-label="Время"><input class="input" type="time" aria-label="Время проверки" value="' + escapeHtml(schedule.local_time_hhmm || "12:00") + '" data-feedbacks-auto-id="' + escapeHtml(id) + '" data-feedbacks-auto-field="local_time_hhmm"><br>' + escapeHtml(schedule.timezone_label || schedule.timezone || "Екатеринбург") + "</td>",
+          '<td data-label="Последний запуск"><strong>' + escapeHtml(status) + '</strong><br>' + when(schedule.last_run_at) + '</td>',
+          '<td data-label="Следующий запуск">' + (schedule.enabled ? when(schedule.next_run_at) : "Выключено") + '</td>',
+          '<td data-label="Результат">' + escapeHtml(summary) + '<br><span class="research-result-note" data-feedbacks-auto-window-hint="' + escapeHtml(id) + '">' + escapeHtml(windowHint) + "</span></td>",
+          '<td><div class="feedbacks-action-group"><button class="button secondary" type="button" data-feedbacks-auto-log-schedule="' + escapeHtml(id) + '">Детали</button>' +
+          (schedule.enabled ? '<button class="button ghost" type="button" data-feedbacks-auto-off="' + escapeHtml(id) + '">Выключить</button>' : '') +
+          '<button class="button ghost" type="button" data-feedbacks-auto-delete="' + escapeHtml(id) + '">Удалить</button></div></td>',
           "</tr>"
         ].join("");
       }).join("");
+      if (feedbacksMaintenanceActive()) {
+        feedbacksAutoSchedulesBodyNode.querySelectorAll(
+          "input, [data-feedbacks-auto-delete], [data-feedbacks-auto-off]"
+        ).forEach(function(control) { control.disabled = true; });
+      }
     }
 
     function renderFeedbacksAutomationLog() {
@@ -22877,24 +23071,25 @@
       if (feedbacksComplaintsSyncButton) {
         feedbacksComplaintsSyncButton.disabled = Boolean(complaints.loading || syncActive);
         feedbacksComplaintsSyncButton.textContent = syncActive ? "Обновляем…" : "Обновить статусы";
-        feedbacksComplaintsSyncButton.title = "Read-only синхронизация из Seller Portal / Мои жалобы для статуса Ждёт ответа";
+        feedbacksComplaintsSyncButton.title = "Проверить в WB жалобы, которые ещё ждут ответа";
       }
       if (feedbacksComplaintsStatusNode) {
         const meta = complaints.meta || {};
         if (syncJob && syncJob.run_id) {
           const status = String(syncJob.status || "unknown");
-          const parts = [
-            syncActive ? "Запущено обновление статусов" : "Последний sync: " + status,
-            "run_id " + String(syncJob.run_id || ""),
-            "status " + status
-          ];
-          if (syncJob.started_at) {
-            parts.push("start " + formatTimestampDisplay(syncJob.started_at));
+          const updated = formatTimestampDisplay(syncJob.finished_at || syncJob.started_at || "");
+          const label = syncActive ? "Запущено обновление статусов" : status === "success" ? "Проверка завершена" : "Обновить не удалось";
+          feedbacksComplaintsStatusNode.textContent = [label, updated].filter(Boolean).join(" · ");
+          const info = syncJob.summary || {};
+          if (!syncActive && Number(info.unverified_targets) > 0) {
+            feedbacksComplaintsStatusNode.textContent += " · Без подтверждения WB " + info.unverified_targets;
           }
-          if (syncJob.finished_at) {
-            parts.push("finish " + formatTimestampDisplay(syncJob.finished_at));
-          }
-          feedbacksComplaintsStatusNode.textContent = parts.join(" · ");
+          document.querySelector("[data-feedbacks-sync-details]").hidden = false;
+          document.querySelector("[data-feedbacks-sync-info]").textContent = [
+            "Номер " + syncJob.run_id, "В ожидании " + (info.pending_rows_read ?? "—"),
+            "С решением " + (info.answered_rows_read ?? "—"), "Сопоставлено " + (info.statuses_updated ?? "—"),
+            "Без точного совпадения " + (info.unmatched_rows ?? "—")
+          ].join(" · ");
         } else if (complaints.loaded) {
           feedbacksComplaintsStatusNode.textContent = "Записей: " + formatNumber(Number(meta.record_count || (complaints.rows || []).length || 0), 0, true);
         } else {
@@ -22921,35 +23116,15 @@
         return;
       }
       const summary = complaints.summary || {};
-      const cards = [];
-      if (complaints.loaded && complaints.summary) {
-        cards.push(
-          {label: "Всего", value: Number(summary.total || 0), detail: "runtime-журнал"},
-          {label: "Ждёт ответа", value: Number(summary.waiting_response || 0), detail: "отправлено, решение WB не получено"},
-          {label: "Удовлетворена", value: Number(summary.satisfied || 0), detail: "WB принял жалобу"},
-          {label: "Отклонена", value: Number(summary.rejected || 0), detail: "WB отказал"},
-          {label: "Ошибка", value: Number(summary.error || 0), detail: "техническая ошибка"}
-        );
-      }
-      if (syncJob && syncJob.run_id) {
-        const jobSummary = syncJob.summary || {};
-        cards.push(
-          {label: "Sync status", value: String(syncJob.status || "unknown"), detail: "run_id " + String(syncJob.run_id || "")},
-          {label: "Pending read", value: Number(jobSummary.pending_rows_read || 0), detail: "Ждут ответа"},
-          {label: "Answered read", value: Number(jobSummary.answered_rows_read || 0), detail: "Есть ответ"},
-          {label: "Direct matches", value: Number(jobSummary.direct_matches || syncJob.direct_matches || 0), detail: "direct feedback_id"},
-          {label: "Strong matches", value: Number(jobSummary.strong_composite_matches || syncJob.strong_composite_matches || 0), detail: "strict composite"},
-          {label: "Weak rejected", value: Number(jobSummary.weak_rejected || syncJob.weak_rejected || 0), detail: "false-match guard"},
-          {label: "Statuses updated", value: Number(jobSummary.statuses_updated || syncJob.statuses_updated || 0), detail: "runtime-журнал"}
-        );
-        if (syncJob.started_at || syncJob.finished_at) {
-          cards.push({
-            label: "Sync time",
-            value: formatTimestampDisplay(syncJob.finished_at || syncJob.started_at),
-            detail: syncJob.finished_at ? "finished" : "started"
-          });
-        }
-      }
+      const accepted = Number(summary.satisfied || 0);
+      const decided = accepted + Number(summary.rejected || 0);
+      const cards = complaints.loaded && complaints.summary ? [
+        {label: "Доля одобрений", value: decided ? (100 * accepted / decided).toLocaleString("ru-RU", {maximumFractionDigits: 1}) + "%" : "—", detail: decided ? accepted + " из " + decided + " решений" : "Пока нет решений"},
+        {label: "Ждут ответа", value: Number(summary.waiting_response || 0), detail: "На проверке WB"},
+        {label: "Одобрено", value: accepted, detail: "Отзыв скрыт"},
+        {label: "Отклонено", value: Number(summary.rejected || 0), detail: "Отзыв оставлен"},
+        {label: "Ошибки", value: Number(summary.error || 0), detail: "Нужна проверка"}
+      ] : [];
       feedbacksComplaintsSummaryNode.innerHTML = cards.map(function(item) {
         return [
           '<article class="summary-card">',
@@ -22959,6 +23134,23 @@
           "</article>"
         ].join("");
       }).join("");
+      const groups = summary.by_selection || {};
+      const breakdown = [["standard", "Основной"], ["expanded", "Расширенный"]].map(function([key, label]) {
+        const group = groups[key] || {};
+        const wins = Number(group.satisfied || 0);
+        const decisions = wins + Number(group.rejected || 0);
+        const waiting = Number(group.waiting_response || 0);
+        const errors = Number(group.error || 0);
+        if (!decisions && !waiting && !errors) return "";
+        const rate = decisions ? (100 * wins / decisions).toLocaleString("ru-RU", {maximumFractionDigits: 1}) + "%" : "нет решений";
+        return "<p><strong>" + label + "</strong> · " + escapeHtml(rate) + " · одобрено " + wins + " из " +
+          decisions + " · ждут ответа " + waiting + " · ошибок " + errors + "</p>";
+      }).join("");
+      if (breakdown) {
+        feedbacksComplaintsSummaryNode.insertAdjacentHTML("beforeend",
+          '<details class="feedbacks-fold" data-complaint-groups style="grid-column:1/-1"><summary>Результаты отбора</summary>' +
+          breakdown + '<span class="research-result-note">Только автоподачи по новым правилам. До двух дополнительных жалоб в пределах общего лимита за запуск.</span></details>');
+      }
     }
 
     function feedbacksComplaintsAllColumns() {
@@ -23035,7 +23227,7 @@
       }
       const rows = Array.isArray(complaints.rows) ? complaints.rows : [];
       if (!rows.length) {
-        feedbacksComplaintsResultNode.innerHTML = '<p class="research-result-note">Жалобы ещё не записаны в runtime-журнал.</p>';
+        feedbacksComplaintsResultNode.innerHTML = '<p class="research-result-note">Жалоб пока нет.</p>';
         return;
       }
       const columns = feedbacksComplaintsVisibleColumns();
@@ -23049,9 +23241,13 @@
         rows.map(function(row) {
           return "<tr>" + columns.map(function(column) {
             const key = column[0];
-            const value = complaintCellValue(row, key);
+            const raw = complaintCellValue(row, key);
+            const value = ["submitted_at", "review_created_at", "last_status_checked_at"].includes(key) && row[key] ? formatTimestampDisplay(row[key]) : raw;
             const isText = ["complaint_text", "review_text", "pros", "cons", "answer_text", "ai_reason", "product_name", "last_error", "wb_decision_text"].includes(key);
-            return '<td' + (isText ? ' class="feedbacks-text-cell"' : "") + ">" + (isText ? '<span class="feedbacks-text-clip">' : "") + escapeHtml(value) + (isText ? "</span>" : "") + "</td>";
+            const display = isText && value.length > 135
+              ? '<details class="complaint-long-text"><summary><span>' + escapeHtml(value.slice(0, 100)) + '…</span></summary>' + escapeHtml(value) + '</details>'
+              : escapeHtml(value);
+            return '<td data-label="' + escapeHtml(column[1] || key) + '"' + (isText ? ' class="feedbacks-text-cell"' : "") + ">" + display + "</td>";
           }).join("") + "</tr>";
         }).join(""),
         "</tbody></table></div></div>"
