@@ -1,5 +1,6 @@
 """Offline evidence, coverage, notifications and legacy settings contract for both WB bots."""
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -312,6 +313,8 @@ class BotTests(unittest.TestCase):
             self.assertEqual(bot.manual_evidence("seller", dict(session_status=status, checked_at=at(4)))[0], expected)
 
     def test_publication_gap_is_by_day_even_during_another_missed_slot(self):
+        from packages.application.web_vitrina_snapshot_admission import _atomic
+
         events = [event(1, publication="unconfirmed"), dict(event(7), day="2026-12-08")]
         result = bot.project(events, schedule=dict(missed=True, slot=at(10)))
         self.assertFalse(result["alerts"])
@@ -326,13 +329,18 @@ class BotTests(unittest.TestCase):
                       status="complete", wb_bots={"buyer": {"access": "login_required", "checked_at": refreshed}},
                       stages=[dict(stage="final_ready", status="complete", versions=proof)])
         path = self.folder / ("a" * 32 + ".json")
-        path.write_text(json.dumps(manual))
+        _atomic(path, manual)
+        stamp = path.stat().st_mtime_ns
         updated = bot.project(events + bot.recent(self.runtime))
+        self.assertNotIn("publication_gap_days", updated)
         self.assertFalse(updated["alerts"])
         self.assertEqual(updated["buyer"]["access"], "unknown")
         for invalid in (dict(as_of_date="2026-12-06"), dict(publication_attempt_id=""), dict(refreshed_at=at(0))):
             manual["stages"][0]["versions"] = dict(proof, **invalid)
-            path.write_text(json.dumps(manual))
+            # An atomic replacement can have the same length and timestamp
+            # on a filesystem with a coarse clock. The old proof must expire.
+            _atomic(path, manual)
+            os.utime(path, ns=(stamp, stamp))
             self.assertEqual(bot.project(events + bot.recent(self.runtime))["publication_gap_days"], [DAY])
 
     def test_unwritable_evidence_directory_does_not_revoke_publication(self):

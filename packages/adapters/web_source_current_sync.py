@@ -413,8 +413,11 @@ class ShellBackedWebSourceCurrentSync:
             from packages.application import wb_login
             from uuid import uuid4
             root = context[2]
+            # Queue the cycle's session check like the dated collector. A complaint
+            # may still own the browser when the cycle reaches the seller reports.
             with seller_portal_automation_lock(runtime_dir=root, owner="wb_login", purpose="source",
-                    run_id=uuid4().hex, expected_max_seconds=50, inherit_operation=True):
+                    run_id=uuid4().hex, expected_max_seconds=50, inherit_operation=True,
+                    wait_seconds=min(120, self.config.timeout_sec)):
                 generation = wb_login.seller_profile(self.config.wb_web_bot_dir / "storage_state.json",
                                                      self.config.canonical_supplier_id)
                 state = wb_login.read(root, "seller")

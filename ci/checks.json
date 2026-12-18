@@ -1713,6 +1713,19 @@
       ],
       "pip": ["openpyxl==3.1.5"]
     },
+    "wb_bot_receipts": {
+      "patterns": ["packages/application/wb_bot_status.py", "apps/wb_bot_status_smoke.py"],
+      "commands": [["python3", "apps/wb_bot_status_smoke.py"]],
+      "pip": ["openpyxl==3.1.5"]
+    },
+    "web_source_session_queue": {
+      "patterns": [
+        "packages/adapters/web_source_current_sync.py",
+        "apps/seller_portal_automation_guard.py",
+        "apps/web_source_session_queue_smoke.py"
+      ],
+      "commands": [["python3", "apps/web_source_session_queue_smoke.py"]]
+    },
     "web_source_scoped_publication": {
       "patterns": [
         "packages/adapters/seller_portal_web_source_collector.py",
