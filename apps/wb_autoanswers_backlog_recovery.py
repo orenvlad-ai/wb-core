@@ -44,6 +44,9 @@ from packages.application.wb_autoanswers_runtime import (  # noqa: E402
     AUTOANSWERS_DB_FILENAME,
     DEFAULT_POLICY_VERSION,
     OWNER_REVIEW_ERRORS,
+    OWNER_REVIEW_DRAFT,
+    officially_processed_without_answer,
+    parse_timestamp,
     EVALUATION_SIGNATURE,
     PREVIOUS_POLICY_VERSION,
     PROCESSING_KIND_FROZEN_AI,
@@ -364,6 +367,7 @@ def fetch_remote_evidence(
                 "answer_present": bool(answer),
                 "answer_sha256": final_reply_hash(answer) if answer else None,
                 "listed_unanswered": feedback_id in list_id_set,
+                "processed_without_answer": officially_processed_without_answer(detail),
             }
         )
     repeated_rows = _fetch_full_unanswered(source, captured_at=now)
@@ -720,6 +724,76 @@ def _classify_action(
     return "preserve_review"
 
 
+def _review_draft_proof(
+    conn: sqlite3.Connection, feedback_id: str, remote: Mapping[str, Any], settings: sqlite3.Row,
+) -> dict[str, Any]:
+    """One paid draft per exact, previously failed job, never an automatic retry."""
+    feedback = conn.execute(
+        "SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?", (feedback_id,)
+    ).fetchone()
+    denied = RuntimeError("target is not an untouched owner failure eligible for a draft")
+    if (not feedback or feedback["content_classification"] != "content_bearing" or feedback["answer_text"]
+            or officially_processed_without_answer(json.loads(feedback["raw_json"]))
+            or remote.get("answer_present") is not False or remote.get("processed_without_answer") is not False
+            or remote.get("listed_unanswered") is not True or remote["content_hash"] != feedback["content_version_hash"]
+            or settings["policy_version"] != DEFAULT_POLICY_VERSION or settings["mode"] != "auto_all"
+            or not settings["master_enabled"]):
+        raise denied
+    jobs = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE feedback_id=?", (feedback_id,)).fetchall()
+    if len(jobs) != 1:
+        raise denied
+    job = jobs[0]
+    key = job["processing_key"]
+    expected_calls = {"OWNER_DECISION_MISSING": 1, "OWNER_PIPELINE_INVALID": 7}.get(job["last_error_code"])
+    if (not expected_calls or job["state"] != STATE_NEEDS_REVIEW or job["attempts"] != 1
+            or job["trigger_source"] not in {"steady_sync", "unanswered_inventory_recovery"}
+            or job["processing_kind"] != PROCESSING_KIND_FROZEN_AI or job["bundle_version"] != PROMPT_BUNDLE_VERSION
+            or any(job[name] != settings[name] for name in ("enable_epoch", "policy_epoch", "policy_version"))
+            or any(job[name] != feedback[name] for name in ("content_version", "content_version_hash"))
+            or key != processing_key(feedback_id, feedback["content_version"])
+            or any(job[name] for name in (
+                "lease_owner", "lease_until", "manual_started", "manual_reply", "manual_reply_sha256", "manual_edit_revision",
+                "manual_reviewed_by", "approved_by", "approved_at", "final_route", "final_reply", "final_reply_sha256",
+                "result_json", "regeneration_required", "fallback_used", "media_uncertain", "review_reasons_json",
+            ))):
+        raise denied
+    if conn.execute(
+        """SELECT 1 FROM sheet_vitrina_v1_wb_publication_jobs WHERE feedback_id=?
+           UNION ALL SELECT 1 FROM sheet_vitrina_v1_wb_autoanswer_job_revisions WHERE processing_key=?
+           UNION ALL SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_cost_events WHERE processing_key=?
+           UNION ALL SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_provider_uncertainty_attempts WHERE processing_key=?
+           UNION ALL SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_budget_uncertainty_holds WHERE processing_key=? LIMIT 1""",
+        (feedback_id, key, key, key, key),
+    ).fetchone() or AutoanswersRepository._completed_node_evidence(conn, key):
+        raise denied
+    paid = conn.execute(
+        "SELECT * FROM sheet_vitrina_v1_wb_autoanswers_failed_cost_events WHERE processing_key=?", (key,)
+    ).fetchall()
+    reservation = conn.execute(
+        "SELECT * FROM sheet_vitrina_v1_wb_autoanswers_budget_reservations WHERE processing_key=?", (key,)
+    ).fetchone()
+    if (len(paid) != 1 or paid[0]["attempt_number"] != 1 or paid[0]["role_calls"] != expected_calls
+            or paid[0]["error_code"] != job["last_error_code"]
+            or not 0 < float(paid[0]["actual_cost_usd"]) == float(job["actual_cost_usd"])
+            or not reservation or reservation["status"] != "released"
+            or reservation["released_reason"] != "processing_failed_after_usage"
+            or float(reservation["actual_cost_usd"]) or float(reservation["reserved_usd"])):
+        raise denied
+    return {
+        "decision_revision": OWNER_DECISION_REVISION, "approval_required": True,
+        "error": job["last_error_code"], "previous_role_calls": expected_calls,
+        "history_sha256": _fingerprint([dict(job), dict(paid[0]), dict(reservation)]),
+    }
+
+
+def _check_draft_capacity(conn: sqlite3.Connection, settings: sqlite3.Row, count: int) -> None:
+    active = conn.execute(
+        "SELECT count(*) FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE state IN ('queued','processing','retryable_error')"
+    ).fetchone()[0]
+    if active + count > settings["max_materialized_processing_jobs"]:
+        raise RuntimeError("not enough processing slots for the exact draft set")
+
+
 def build_plan(
     conn: sqlite3.Connection,
     *,
@@ -728,7 +802,7 @@ def build_plan(
     remote: Mapping[str, Any],
     replacement_policy: str | None = None,
 ) -> dict[str, Any]:
-    if replacement_policy not in {None, RETURN_QUESTION_REPLACEMENT, MISSING_KIT_REPLACEMENT}:
+    if replacement_policy not in {None, RETURN_QUESTION_REPLACEMENT, MISSING_KIT_REPLACEMENT, OWNER_REVIEW_DRAFT}:
         raise ValueError("unsupported replacement policy")
     feedback_ids = sorted(str(item["feedback_id"]) for item in manifest["items"])
     rows = {str(row["feedback_id"]): row for row in _target_rows(conn, feedback_ids)}
@@ -741,8 +815,16 @@ def build_plan(
     details_by_id = {str(item["feedback_id"]): item for item in remote["t0_details"]}
     if set(details_by_id) != set(feedback_ids):
         raise RuntimeError("remote detail evidence does not match the exact T0 manifest")
+    draft_only = replacement_policy == OWNER_REVIEW_DRAFT
+    if draft_only:
+        validate_manifest(manifest)
+        _check_draft_capacity(conn, settings, len(feedback_ids))
+        for item in manifest["items"]:
+            if item.get("wb_detail_content_hash") != details_by_id[item["feedback_id"]]["content_hash"]:
+                raise RuntimeError("draft manifest and WB detail changed")
     for feedback_id in feedback_ids:
         row = rows.get(feedback_id)
+        draft_proof = _review_draft_proof(conn, feedback_id, details_by_id[feedback_id], settings) if draft_only else None
         completed_evidence: dict[str, Any] | None = None
         audited_complete = False
         if row is not None and row.get("processing_key"):
@@ -754,7 +836,7 @@ def build_plan(
                 and completed_evidence.get("outcome") == "ready"
             )
         return_proof = None
-        if replacement_policy and not _requires_preserved_review(row) and not details_by_id[feedback_id]["answer_present"]:
+        if replacement_policy and not draft_only and not _requires_preserved_review(row) and not details_by_id[feedback_id]["answer_present"]:
             if row is None or not row.get("processing_key"):
                 raise RuntimeError("generic return replacement requires an existing reviewed job")
             full_job = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (row["processing_key"],)).fetchone()
@@ -778,6 +860,8 @@ def build_plan(
             answer_present=bool(details_by_id[feedback_id]["answer_present"]),
             audited_complete=audited_complete,
         )
+        if draft_proof:
+            action = "queue_owner_review_draft"
         if return_proof:
             action = "replace_unspecified_missing_kit" if replacement_policy == MISSING_KIT_REPLACEMENT else "replace_generic_return_question"
         if action == "readback_only":
@@ -792,6 +876,7 @@ def build_plan(
                 "action": action,
                 "safe_public_provenance_repair": repair_proof,
                 "return_question_replacement": return_proof,
+                **({"owner_review_draft": draft_proof} if draft_only else {}),
                 "remote_content_hash": details_by_id[feedback_id]["content_hash"],
                 "content_version": row.get("content_version") if row else None,
                 "content_version_hash": row.get("content_version_hash") if row else None,
@@ -890,7 +975,9 @@ def build_plan(
         "coverage_confirmed": len(actions) == len(feedback_ids)
         and bool(remote.get("full_list_stable"))
         and bool(remote.get("count_matches_list"))
-        and int(remote.get("non_t0_unanswered_count") or 0) == 0
+        # A draft-only manifest can be smaller than the full observed list.
+        # Unlisted jobs are never admitted, updated or published by this operation.
+        and (draft_only or int(remote.get("non_t0_unanswered_count") or 0) == 0)
         and all(
             bool(item.get("answer_present")) or bool(item.get("listed_unanswered"))
             for item in details_by_id.values()
@@ -924,6 +1011,7 @@ def _validate_planned_resume(
         or plan.get("plan_fingerprint") != expected_fingerprint
         or plan.get("manifest_sha256") != manifest["manifest_sha256"]
         or plan.get("coverage_confirmed") is not True
+        or plan.get("replacement_policy") != current_plan.get("replacement_policy")
         or plan.get("current_policy") != current_plan.get("current_policy")
         or plan.get("schema_backup") != current_plan.get("schema_backup")
         or plan.get("remote") != current_plan.get("remote")
@@ -1087,6 +1175,12 @@ def _set_generated_and_enqueue(
     return next_state
 
 
+def require_recent_draft_details(remote: Mapping[str, Any]) -> None:
+    captured = parse_timestamp(remote.get("captured_at"))
+    if not captured or not 0 <= (_now() - captured).total_seconds() <= 300:
+        raise RuntimeError("fresh WB evidence is required for draft recovery")
+
+
 def apply_plan(
     runtime_dir: Path,
     *,
@@ -1135,6 +1229,14 @@ def apply_plan(
             remote=remote,
             replacement_policy=replacement_policy,
         )
+    draft_only = replacement_policy == OWNER_REVIEW_DRAFT
+    if draft_only:
+        require_recent_draft_details(remote)
+        for action in current_plan["target_actions"]:
+            detail = details[action["feedback_id"]]
+            if (action["action"] != "queue_owner_review_draft" or _answer_text(detail)
+                    or officially_processed_without_answer(detail) or _content_hash(detail) != action["remote_content_hash"]):
+                raise RuntimeError("WB draft recovery detail changed")
     if persisted is not None:
         persisted_evidence = json.loads(str(persisted["evidence_json"] or "{}"))
         persisted_plan = dict(persisted_evidence.get("plan") or {})
@@ -1177,6 +1279,8 @@ def apply_plan(
     # pre-existing external answer part of DB/API reconciliation while keeping
     # dry-run and readback strictly query-only.
     for action in plan["target_actions"]:
+        if draft_only:
+            continue  # Require an exact local match and leave every source row untouched.
         repo.upsert_feedback(
             details[action["feedback_id"]],
             source_stream="t0_backlog_recovery",
@@ -1223,13 +1327,17 @@ def apply_plan(
         next_epoch = int(settings["policy_epoch"]) + int(
             str(settings["policy_version"]) != DEFAULT_POLICY_VERSION
         )
-        conn.execute(
-            """
-            UPDATE sheet_vitrina_v1_wb_autoanswers_settings
-            SET policy_epoch=?,policy_version=?,updated_at=? WHERE singleton=1
-            """,
-            (next_epoch, DEFAULT_POLICY_VERSION, iso_utc(at)),
-        )
+        if draft_only:
+            require_recent_draft_details(remote)
+            _check_draft_capacity(conn, settings, len(feedback_ids))
+        else:
+            conn.execute(
+                """
+                UPDATE sheet_vitrina_v1_wb_autoanswers_settings
+                SET policy_epoch=?,policy_version=?,updated_at=? WHERE singleton=1
+                """,
+                (next_epoch, DEFAULT_POLICY_VERSION, iso_utc(at)),
+            )
         applied_actions: list[dict[str, Any]] = []
         for planned in plan["target_actions"]:
             feedback_id = str(planned["feedback_id"])
@@ -1249,6 +1357,25 @@ def apply_plan(
                 """,
                 (feedback_id, feedback["content_version"], PROMPT_BUNDLE_VERSION),
             ).fetchone()
+            if draft_only:
+                evidence = next(item for item in remote["t0_details"] if item["feedback_id"] == feedback_id)
+                if not job or _review_draft_proof(conn, feedback_id, evidence, settings) != planned["owner_review_draft"]:
+                    raise RuntimeError("draft recovery evidence changed after preview")
+                _archive_original_job(conn, job, reason=OWNER_REVIEW_DRAFT, at=at)
+                if not repo._requires_draft_approval(conn, job["processing_key"]):
+                    raise RuntimeError("draft recovery could not archive the prior failure")
+                conn.execute(
+                    """UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=?,trigger_source=?,
+                       media_processing_version=media_processing_version+1,available_at=?,updated_at=?,
+                       last_error_code=NULL,completed_at=NULL,started_at=NULL WHERE processing_key=?""",
+                    (STATE_QUEUED, OWNER_REVIEW_DRAFT, iso_utc(at), iso_utc(at), job["processing_key"]),
+                )
+                repo._audit(conn, aggregate_type="processing_job", aggregate_id=job["processing_key"],
+                            event_type="owner_failure_draft_requested", actor_type="user", actor_id=actor, at=at,
+                            previous_state=STATE_NEEDS_REVIEW, next_state=STATE_QUEUED,
+                            details={**planned["owner_review_draft"], "plan_fingerprint": expected_fingerprint})
+                applied_actions.append({"feedback_id": feedback_id, "action": "owner_review_draft_queued"})
+                continue
             if job is None:
                 key = processing_key(feedback_id, int(feedback["content_version"]))
                 kind = (

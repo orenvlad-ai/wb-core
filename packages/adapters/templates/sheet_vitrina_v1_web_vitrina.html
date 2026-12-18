@@ -775,11 +775,11 @@
     .autoanswers-live-backlog[data-backlog-tone="success"] { border-color:var(--success-text); background:var(--success-bg); color:var(--success-text); }
     .autoanswers-live-backlog[data-backlog-tone="warning"] { border-color:var(--warning-text); background:var(--warning-bg); color:var(--warning-text); }
     .autoanswers-live-backlog[data-backlog-tone="error"] { border-color:var(--error-text); background:var(--error-bg); color:var(--error-text); }
-    [data-autoanswers-escalations], [data-autoanswers-case] {
+    [data-autoanswers-escalations], [data-autoanswers-review-queue], [data-autoanswers-case] {
       padding:12px; border-radius:8px; background:var(--warning-bg); color:var(--warning-text);
       overflow-wrap:anywhere; line-height:1.5;
     }
-    [data-autoanswers-escalations] .button { max-width:100%; height:auto; white-space:normal; margin:4px 4px 0 0; }
+    [data-autoanswers-escalations] .button, [data-autoanswers-review-queue] .button { max-width:100%; height:auto; white-space:normal; margin:4px 4px 0 0; }
     .autoanswers-queue-dashboard { margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:12px; background:var(--panel-subtle); }
     .autoanswers-queue-grid { display:grid; grid-template-columns:repeat(6,minmax(110px,1fr)); gap:8px; }
     .autoanswers-queue-metric { min-width:0; padding:8px; border-radius:8px; background:var(--control-bg); }
@@ -6756,6 +6756,7 @@
 	              </details>
                   <p class="autoanswers-progress" data-autoanswers-progress></p>
 	              <p class="autoanswers-live-backlog" data-autoanswers-live-backlog data-backlog-tone="unknown">Текущая очередь Wildberries ещё не сверена.</p>
+              <section class="autoanswers-warning" data-autoanswers-review-queue hidden aria-label="Отзывы без ответа"></section>
               <section class="autoanswers-warning" data-autoanswers-escalations hidden aria-label="Проверка публикаций"></section>
 	              <section class="autoanswers-queue-dashboard" aria-label="Обработка отзывов"><details class="feedbacks-fold" data-feedbacks-queue-details><summary>Как обрабатываются отзывы</summary><p class="feedbacks-source-helper" data-autoanswers-queue-context></p><p class="feedbacks-source-helper" data-feedbacks-queue-cost></p><div class="autoanswers-queue-grid" data-autoanswers-queue-metrics></div><section class="autoanswers-progress-card" data-autoanswers-progress-card="all"><h4>Все отзывы</h4><div data-autoanswers-progress-bars data-autoanswers-all-progress-bars></div></section><section class="autoanswers-progress-card is-content" data-autoanswers-progress-card="content-bearing"><h4>Отзывы с содержанием</h4><div data-autoanswers-content-progress-bars></div><p class="autoanswers-rating-barrier-note">Для новых отзывов сначала обрабатываем оценки от 1★ до 5★ с содержанием, затем пустые. При равной оценке сначала отвечаем на старые отзывы. Через час ожидания в WebCore отзыв получает приоритет перед новыми.</p></section></details><p class="autoanswers-stop-reason"><span data-autoanswers-stop-reason></span><button class="button secondary" type="button" data-autoanswers-increase-limit hidden>Увеличить лимит</button></p></section>
 	            </section>
@@ -19546,7 +19547,7 @@
       if(WEB_VITRINA_CONFIG.feedbacks_can_admin){for(const lane of ["selector","limits","off"]){if(await recoverAiSettings(lane))break;}}
     }
 
-    async function postAutoanswers(path, body) {
+    async function postAutoanswers(path, body, publicationSha = null) {
       // Capture clicked operands and principal/settings before hashing or locks.
       body=JSON.parse(JSON.stringify(body || {}));
       const actorScope=WEB_VITRINA_CONFIG.user_config_key;
@@ -19571,7 +19572,7 @@
       const hash=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))).map(n=>n.toString(16).padStart(2,'0')).join('');
       if(path.endsWith('/edit'))expected.manual_reply_sha256=await hash(String(body.reply||'').trim().replace(/\s+/gu,' '));
       if(path.endsWith('/regenerate'))expected.min_media_processing_version=Number(prior.media_processing_version || 1)+1;
-      if(path.endsWith('/approve')){expected.publication_required=true;if(body.reply_sha256)expected.publication_reply_sha256=body.reply_sha256;}
+      if(path.endsWith('/approve')){expected.publication_required=true;if(publicationSha || body.reply_sha256)expected.publication_reply_sha256=publicationSha || body.reply_sha256;}
       const commandKey=await hash(JSON.stringify({path,body,expected,user:actorScope,settings_revision:settingsRevision}));
       const result=await OperatorAcceptance.onceFeedback('feedback_reply',nativeId,commandKey,submit,expected);
       OperatorAcceptance.showFeedbackReceipt(result);
@@ -20070,11 +20071,13 @@
       }
     }
 
-    async function approveAutoanswersDetail(processingKey) {
-      if (!WEB_VITRINA_CONFIG.feedbacks_can_ai_review) return;
-      if (!window.confirm("Поставить точный проверенный текст в publication queue? HTTP-запрос не публикует его напрямую в WB.")) return;
+    async function approveAutoanswersDetail(processingKey, replySha, publicationSha) {
+      if (!WEB_VITRINA_CONFIG.feedbacks_can_ai_review || !processingKey || !replySha) return;
+      if (!window.confirm("Поставить проверенный текст в очередь на публикацию в Wildberries?")) return;
       try {
-        await postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path, {processing_key: processingKey, confirmed: true});
+        await postAutoanswers(WEB_VITRINA_CONFIG.feedbacks_autoanswers_approve_path, {
+          processing_key: processingKey, reply_sha256: replySha, confirmed: true
+        }, publicationSha);
         if (autoanswersDetailDialog) autoanswersDetailDialog.close();
         await loadServerFeedbacks();
       } catch (error) {
@@ -20195,6 +20198,40 @@
       return hours < 24 ? hours + " ч " + (minutes % 60) + " мин" : Math.floor(hours / 24) + " дн. " + (hours % 24) + " ч";
     }
 
+    function renderAutoanswersReviewQueue(cases) {
+      const box = document.querySelector("[data-autoanswers-review-queue]");
+      if (!box) return;
+      box.replaceChildren();
+      box.hidden = !Array.isArray(cases) || !cases.length;
+      if (box.hidden) return;
+      const reasons = {
+        OWNER_DECISION_MISSING: "Не подтверждена версия правил",
+        DRAFT_WB_RECHECK_REQUIRED: "Повторно проверьте отзыв на WB",
+        OWNER_PIPELINE_INVALID: "Ответ не прошёл проверку",
+        OPENAI_INCOMPLETE: "Модель не завершила ответ",
+        ROLE_BUDGET_EXCEEDED: "Исчерпан лимит на отзыв",
+        PIPELINE_DEADLINE: "Истекло время обработки",
+        INPUT_COUNT_INVALID: "Не удалось проверить входные данные",
+        technical_error: "Ошибка обработки", policy_error: "Проверить правила"
+      };
+      const heading = document.createElement("strong");
+      heading.textContent = "WB ждёт ответа · требуется разбор до отправки";
+      box.append(heading);
+      const note = document.createElement("p");
+      note.textContent = "Сначала самые старые отзывы. Показано до 20. Выберите отзыв для проверки.";
+      box.append(note);
+      cases.forEach(item => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "button secondary";
+        button.dataset.autoanswersOpen = item.feedback_id;
+        button.textContent = [item.supplier_article || item.feedback_id,
+          item.age_seconds == null ? "Время WB неизвестно" : autoanswersWait(item.age_seconds),
+          reasons[item.reason] || "Требуется проверка", item.has_draft ? "Есть черновик" : "Нет черновика"].join(" · ");
+        box.append(button);
+      });
+    }
+
     function renderUnconfirmedPublications(cases) {
       const box = document.querySelector("[data-autoanswers-escalations]");
       if (!box) return;
@@ -20217,6 +20254,79 @@
       });
     }
 
+    // Re-evaluate the age of the displayed snapshot without changing an open
+    // review, the selected mode or a pending edit in the limits form.
+    const autoanswersExpiryBySnapshot = new WeakMap();
+    let autoanswersBacklogExpiry;
+    function refreshAutoanswersBacklogAge() {
+      const server = state.feedbacks.server;
+      if (server.runtime && server.runtime.progress) renderAutoanswersBacklog(server.runtime.progress, server.lifecycle);
+    }
+    document.addEventListener("visibilitychange", function() {
+      if (!document.hidden) refreshAutoanswersBacklogAge();
+    });
+    function renderAutoanswersBacklog(queue, lifecycle) {
+      const live = queue.live_backlog || {};
+      clearTimeout(autoanswersBacklogExpiry);
+      if (live.fresh === true && Number.isFinite(live.expires_in_seconds)) {
+        if (!autoanswersExpiryBySnapshot.has(live)) {
+          autoanswersExpiryBySnapshot.set(live, Date.now() + 1000 * live.expires_in_seconds);
+        }
+        const remaining = autoanswersExpiryBySnapshot.get(live) - Date.now();
+        if (remaining <= 0) live.fresh = false;
+        else autoanswersBacklogExpiry = setTimeout(refreshAutoanswersBacklogAge, remaining);
+      }
+      const currentKnown = live.verified === true && live.fresh === true && Number.isInteger(live.unresolved) && live.unresolved >= 0;
+      let lifecyclePresentation = processOperationalPresentation(lifecycle);
+      if (lifecyclePresentation.tone === "success") {
+        let warning = "";
+        if (queue.stop_reason === "worker_unavailable") warning = "Нет свежего запуска обработки";
+        else if ((live.unconfirmed_publications || []).length) warning = "Публикации без подтверждения WB от суток";
+        else if (!currentKnown) warning = live.verified ? "Сверка WB устарела" : "Ожидается сверка WB";
+        else if (live.blocked || live.oldest_wb_seconds >= 3600) warning = "WB ждёт ответа · " + live.unresolved;
+        else if (live.pending_confirmation) warning = "Ждём подтверждения WB · " + live.pending_confirmation;
+        if (warning) lifecyclePresentation = {label: warning, tone: "warning"};
+      }
+      if (autoanswersMasterStatusNode) {
+        autoanswersMasterStatusNode.textContent = lifecyclePresentation.label;
+        autoanswersMasterStatusNode.className = "autoanswers-status" +
+          (lifecyclePresentation.tone === "success" ? " is-on" : lifecyclePresentation.tone === "warning" ? " is-starting" : "");
+      }
+      renderUnconfirmedPublications(live.unconfirmed_publications);
+      renderAutoanswersReviewQueue(currentKnown ? live.blocked_cases : null);
+      const liveBacklogNode = document.querySelector("[data-autoanswers-live-backlog]");
+      if (liveBacklogNode) {
+        liveBacklogNode.dataset.backlogTone = currentKnown
+          ? (live.unresolved === 0 ? "success" : live.unresolved <= 10 ? "warning" : "error")
+          : "unknown";
+        liveBacklogNode.textContent = currentKnown
+          ? "Текущая очередь Wildberries: без ответа " + live.unresolved +
+            " · с содержанием " + Number(live.content_bearing || 0) + " · пустые " + Number(live.rating_only || 0) +
+            " · технические ошибки " + Number(live.technical_error || 0) +
+            " · требуется проверка " + (Number(live.needs_review || 0) + Number(live.policy_error || 0) + Number(live.indeterminate || 0)) +
+            " · сверка " + (live.completed_at || "—")
+          : live.verified === true && live.fresh !== true
+            ? "Текущая очередь Wildberries: данные сверки устарели, нужна новая сверка. Последняя сверка " + (live.completed_at || "—") + "."
+            : "Текущее число отзывов без ответа в Wildberries ещё не подтверждено. Исторический прогресс не подтверждает отсутствие новых отзывов.";
+        if (currentKnown && Number.isInteger(live.regular)) {
+          liveBacklogNode.textContent = "Текущая очередь Wildberries · без ответа " + live.unresolved +
+            " · в очереди до часа " + live.regular + " · ждут от часа " + live.overdue + " · требуют разбора " + live.blocked;
+          if (live.unresolved) liveBacklogNode.textContent += " · самое долгое ожидание в WebCore " + autoanswersWait(live.oldest_wait_seconds);
+          if (live.blocked && live.oldest_active_seconds != null) liveBacklogNode.textContent += " · в рабочей очереди до " + autoanswersWait(live.oldest_active_seconds);
+          liveBacklogNode.textContent += " · с содержанием " + live.content_bearing + " · пустые " + live.rating_only +
+            " · технические ошибки " + live.technical_error + " · сверка " + (live.completed_at || "—");
+        }
+        if (currentKnown && live.oldest_wb_seconds != null) {
+          liveBacklogNode.textContent += " · с момента отзыва на WB до " + autoanswersWait(live.oldest_wb_seconds);
+        }
+        if (currentKnown && live.pending_confirmation) liveBacklogNode.textContent += " · отправку проверяем " + live.pending_confirmation;
+        if (queue.stop_details && queue.stop_details.waiting_since) {
+          liveBacklogNode.textContent += " · ожидание бюджета с " + queue.stop_details.waiting_since;
+        }
+        if ((queue.provider_pause || {}).active) liveBacklogNode.textContent += " · Вызовы AI приостановлены до " + queue.provider_pause.until;
+      }
+    }
+
     function renderAutoanswersServer() {
       const server = state.feedbacks.server;
       const settings = server.settings || {};
@@ -20225,7 +20335,8 @@
       const components = lifecycle.components || lifecycle.component_states || {};
       const readonlyComponent = components.readonly_sync || {};
       const workerComponent = components.worker || {};
-      const lifecyclePresentation = processOperationalPresentation(lifecycle);
+      const queue = server.runtime && server.runtime.progress ? server.runtime.progress : {};
+      renderAutoanswersBacklog(queue, lifecycle);
       const selectorState = settings.master_enabled ? String(settings.mode || "draft_only") : "off";
       const modeLabels = {off: "Автоответы выключены", manual: "Ручной режим", draft_only: "Режим «Черновики»", auto_safe: "Безопасный режим", auto_all: "Полный режим"};
       const modeNotes = {
@@ -20235,11 +20346,6 @@
         auto_safe: "Автоматически публикуются только разрешённые policy-маршруты; остальные требуют проверки.",
         auto_all: "Все eligible-отзывы обрабатываются автоматически, но hard safety gates не отключаются."
       };
-      if (autoanswersMasterStatusNode) {
-        autoanswersMasterStatusNode.textContent = lifecyclePresentation.label;
-        autoanswersMasterStatusNode.className = "autoanswers-status" +
-          (lifecyclePresentation.tone === "success" ? " is-on" : lifecyclePresentation.tone === "warning" ? " is-starting" : "");
-      }
       if (autoanswersModeNode) autoanswersModeNode.value = selectorState;
       if (autoanswersModeNode) autoanswersModeNode.disabled = !WEB_VITRINA_CONFIG.feedbacks_can_admin || !!settings.force_off;
       if(autoanswersOffButton){autoanswersOffButton.hidden=!WEB_VITRINA_CONFIG.feedbacks_can_admin;autoanswersOffButton.disabled=!WEB_VITRINA_CONFIG.feedbacks_can_admin;}
@@ -20301,35 +20407,6 @@
         }).join("");
       }
       const reconciliation = server.reconciliation || {};
-      const queue = server.runtime && server.runtime.progress ? server.runtime.progress : {};
-      renderUnconfirmedPublications((queue.live_backlog || {}).unconfirmed_publications);
-      const liveBacklogNode = document.querySelector("[data-autoanswers-live-backlog]");
-      if (liveBacklogNode) {
-        const live = queue.live_backlog || {};
-        const countKnown = typeof live.unresolved === "number" && Number.isInteger(live.unresolved) && live.unresolved >= 0;
-        const currentKnown = live.verified === true && live.fresh === true && countKnown;
-        liveBacklogNode.dataset.backlogTone = currentKnown
-          ? (live.unresolved === 0 ? "success" : live.unresolved <= 10 ? "warning" : "error")
-          : "unknown";
-        liveBacklogNode.textContent = currentKnown
-          ? "Текущая очередь Wildberries: без ответа " + live.unresolved +
-            " · с содержанием " + Number(live.content_bearing || 0) + " · пустые " + Number(live.rating_only || 0) +
-            " · технические ошибки " + Number(live.technical_error || 0) +
-            " · требуется проверка " + (Number(live.needs_review || 0) + Number(live.policy_error || 0) + Number(live.indeterminate || 0)) +
-            " · сверка " + (live.completed_at || "—")
-          : live.verified === true && live.fresh !== true
-            ? "Текущая очередь Wildberries: данные сверки устарели, нужна новая сверка. Последняя сверка " + (live.completed_at || "—") + "."
-            : "Текущее число отзывов без ответа в Wildberries ещё не подтверждено. Исторический прогресс не подтверждает отсутствие новых отзывов.";
-        if (currentKnown && Number.isInteger(live.regular)) {
-          liveBacklogNode.textContent = "Текущая очередь Wildberries · без ответа " + live.unresolved +
-            " · в очереди до часа " + live.regular + " · ждут от часа " + live.overdue + " · требуют разбора " + live.blocked;
-          if (live.unresolved) liveBacklogNode.textContent += " · самое долгое ожидание в WebCore " + autoanswersWait(live.oldest_wait_seconds);
-          if (live.blocked && live.oldest_active_seconds != null) liveBacklogNode.textContent += " · в рабочей очереди до " + autoanswersWait(live.oldest_active_seconds);
-          liveBacklogNode.textContent += " · с содержанием " + live.content_bearing + " · пустые " + live.rating_only +
-            " · технические ошибки " + live.technical_error + " · сверка " + (live.completed_at || "—");
-        }
-        if ((queue.provider_pause || {}).active) liveBacklogNode.textContent += " · Вызовы AI приостановлены до " + queue.provider_pause.until;
-      }
       const rolling = queue.rolling_admission || {};
       if (autoanswersProgressNode) {
         const progress = reconciliation.progress || {};
@@ -20376,7 +20453,7 @@
       }
       if (autoanswersProgressBarsNode) {
         const statusLabels = {paused_manual:"Приостановлено вручную",content_readback:"Проверяем публикацию содержательного отзыва",content_processing:"Обрабатывается отзыв с содержанием",content_waiting:"Ожидают отзывы с содержанием",rating_only_waiting:"Ожидают пустые отзывы",complete:"Завершено"};
-        const pauseLabels = {hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
+        const pauseLabels = {review_required:"Требуется проверка отзывов",unresolved_work:"WB ждёт ответа",hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
         const renderProgressStage = function(label, stage, kind) {
           const data = stage || {};
           const done = Number(data.done || 0);
@@ -20411,7 +20488,7 @@
         }
       }
       if (autoanswersStopReasonNode) {
-        const stopLabels = {hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена; paid processing заблокирован",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена; materialization продолжится после обработки",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
+        const stopLabels = {review_required:"Требуется проверка отзывов",unresolved_work:"WB ждёт ответа",hourly_budget_reached:"Достигнут часовой лимит",daily_budget_reached:"Достигнут дневной лимит",monthly_budget_reached:"Достигнут месячный лимит",run_budget_reached:"Достигнут лимит текущего запуска",run_review_limit_reached:"Достигнут лимит отзывов запуска",run_cap_missing:"У запуска отсутствует обязательный лимит",paid_reviews_hourly_limit:"Достигнут лимит платных отзывов в час",concurrency_limit:"Достигнут лимит одновременной обработки",budget_state_unknown:"Стоимость оборванного вызова не подтверждена; paid processing заблокирован",openai_quota_exhausted:"Квота OpenAI исчерпана",rate_limited:"Внешний сервис ограничил частоту запросов",worker_error:"Ошибка worker",retry_backoff:"Ожидание повторной попытки",processing_queue_depth_limit:"Очередь заполнена; materialization продолжится после обработки",stale_lease:"Обнаружен просроченный lease",worker_unavailable:"Worker не выполнял scheduler ticks",manual_pause:"Пауза: ручной режим",emergency_stop:"Аварийная остановка",master_switch_off:"Автоответы выключены",provider_cooldown:"Пауза после сбоя сервиса генерации",unresolved_work:"В текущей очереди WB остались неотвеченные отзывы",no_eligible_jobs:"Нет доступных задач"};
         const reason = String(queue.stop_reason || "no_eligible_jobs");
         autoanswersStopReasonNode.textContent = reason === "no_eligible_jobs" ? "" : (stopLabels[reason] || friendlyAutoanswersStatus(reason));
         const details = document.querySelector("[data-feedbacks-queue-cost]");
@@ -20549,7 +20626,13 @@
       let guardErrors = [];
       try { reviewReasons = JSON.parse(String(latestJob && latestJob.review_reasons_json || "[]")); } catch (error) { reviewReasons = []; }
       try { guardErrors = JSON.parse(String(latestJob && latestJob.manual_guard_errors_json || "[]")); } catch (error) { guardErrors = []; }
-      const currentReply = String(latestJob && (latestJob.manual_reply || latestJob.final_reply) || "");
+      const currentReply = String(latestJob && ((isManual && latestJob.manual_reply) || latestJob.final_reply) || "");
+      let contractJson = {};
+      try { contractJson = latestJob && latestJob.result_json ? JSON.parse(latestJob.result_json) : {}; } catch (error) { contractJson = {}; }
+      const reviewSha = latestJob && latestJob.review_reply_sha256;
+      const canApprove = !isManual && WEB_VITRINA_CONFIG.feedbacks_can_ai_review && settings.effective_enabled &&
+        readyState && !answerText && !publication && !regenerationRequired && currentReply.trim() && reviewSha && latestJob.final_reply_sha256 &&
+        latestJob.hard_gates_passed && latestJob.node_contract_valid && !latestJob.fallback_used && !latestJob.media_uncertain;
       const checksText = latestJob
         ? "JSON contract: " + (latestJob.node_contract_valid ? "пройден" : "не пройден") +
           "\nHard gates: " + (latestJob.hard_gates_passed ? "пройдены" : "не пройдены") +
@@ -20588,8 +20671,8 @@
         actions = '<p class="autoanswers-warning">Перед публикацией проверьте текст. Ответ уйдёт в Wildberries только после отдельного подтверждения.</p><div class="autoanswers-control-actions" style="margin-top:10px"><button class="button secondary" type="button" data-autoanswers-guard="' + escapeHtml(latestJob.processing_key) + '" data-autoanswers-feedback-id="' + escapeHtml(row.id) + '">Сохранить и проверить</button>' + (canPublish ? '<button class="button primary" type="button" data-autoanswers-publish="' + escapeHtml(latestJob.processing_key) + '" data-autoanswers-reply-sha="' + escapeHtml(latestJob.manual_reply_sha256) + '" data-autoanswers-feedback-id="' + escapeHtml(row.id) + '">Опубликовать</button>' : '') + '</div>';
       } else if (publication) {
         actions = '<p class="research-result-note">' + escapeHtml(friendlyAutoanswersStatus(publication.state || "queued")) + '. Результат проверки Wildberries: ' + escapeHtml(publication.readback_answer || "ожидается") + '.</p>';
-      } else if (!isManual && WEB_VITRINA_CONFIG.feedbacks_can_ai_review && settings.effective_enabled && readyState) {
-        actions = '<div class="autoanswers-control-actions" style="margin-top:12px"><button class="button primary" type="button" data-autoanswers-approve="' + escapeHtml(latestJob.processing_key) + '">Проверено: поставить на публикацию</button></div>';
+      } else if (canApprove) {
+        actions = '<div class="autoanswers-control-actions" style="margin-top:12px"><button class="button primary" type="button" data-autoanswers-approve="' + escapeHtml(latestJob.processing_key) + '" data-review-sha="' + escapeHtml(reviewSha) + '" data-publication-sha="' + escapeHtml(latestJob.final_reply_sha256) + '">Одобрить для публикации</button></div>';
       }
       const optionalReview = (row.pros ? '<p class="autoanswers-optional-line"><strong>Плюсы:</strong> ' + escapeHtml(row.pros) + '</p>' : '') +
         (row.cons ? '<p class="autoanswers-optional-line"><strong>Минусы:</strong> ' + escapeHtml(row.cons) + '</p>' : '') +
@@ -20603,8 +20686,6 @@
       const replySection = currentReply && !regenerationRequired
         ? '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Готовый ответ</strong><textarea class="input autoanswers-reply-editor" data-autoanswers-manual-reply' + (canEdit ? '' : ' readonly') + '>' + escapeHtml(currentReply) + '</textarea></section>'
         : '';
-      let contractJson = {};
-      try { contractJson = latestJob && latestJob.result_json ? JSON.parse(latestJob.result_json) : {}; } catch (error) { contractJson = {error: "invalid persisted JSON"}; }
       autoanswersDetailBodyNode.innerHTML = '<div class="autoanswers-detail-grid">' +
         '<section class="autoanswers-detail-block"><div class="autoanswers-detail-heading"><span class="autoanswers-rating">★ ' + escapeHtml(row.productValuation || "—") + '</span><span>' + escapeHtml(row.createdDate || "Дата неизвестна") + '</span></div><p>' + escapeHtml(row.text || "Отзыв без текста") + '</p>' + optionalReview + '</section>' +
         '<section class="autoanswers-detail-block"><strong>Товар</strong><p>' + escapeHtml(product.product_name || "Название неизвестно") + '</p><p>Артикул: ' + escapeHtml(product.supplier_article || "неизвестен") + '</p><p>nmId: ' + escapeHtml(product.nm_id || "неизвестен") + '</p></section>' +
@@ -21099,7 +21180,8 @@
       const autoanswersApprove = event.target.closest("[data-autoanswers-approve]");
       if (autoanswersApprove) {
         event.preventDefault();
-        approveAutoanswersDetail(String(autoanswersApprove.getAttribute("data-autoanswers-approve") || ""));
+        approveAutoanswersDetail(autoanswersApprove.dataset.autoanswersApprove,
+                                 autoanswersApprove.dataset.reviewSha, autoanswersApprove.dataset.publicationSha);
         return;
       }
       const autoanswersClose = event.target.closest("[data-autoanswers-detail-close]");

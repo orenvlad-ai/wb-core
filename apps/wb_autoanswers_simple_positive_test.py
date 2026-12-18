@@ -27,6 +27,18 @@ def selected(raw, **extra):
 
 
 class SimplePositiveTest(unittest.TestCase):
+    def test_december_praise_requires_a_complete_safe_phrase(self):
+        for text in ("Топ", "Супер 👍", "Всё отлично", "Превосходно 👍", "Хорошее стекло",
+                     "Отличное качество", "Шикарное стекло", "Стекло просто супер 👍",
+                     "Клеить очень удобно", "Наклеивается легко и быстро"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(selected(row(text)))
+                self.assertIsNone(selected(row(text + ", но остался пузырь")))
+                self.assertIsNone(selected(row(text, cons="не подошло")))
+                self.assertIsNone(selected(row(text, productValuation=4)))
+                self.assertIsNone(selected(row(text, photoLinks=[{}])))
+        self.assertIn("простоту установки", selected(row("Клеить очень удобно"))["reply"])
+
     def test_all_tag_combinations_and_phrases(self):
         for count in range(4):
             for tags in itertools.combinations(TAG_FACTS, count):
@@ -112,7 +124,7 @@ class SimplePositiveTest(unittest.TestCase):
             repo = AutoanswersRepository(runtime_dir=Path(directory), now_factory=fixtures.MutableClock(), env={})
             repo.update_settings(master_enabled=True, mode="auto_safe", actor_id="test")
             repo.upsert_feedback(row("Отличное стекло"), source_stream="unanswered", run_kind="steady")
-            repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={"coverage_confirmed": True, "completed_at": "2026-07-20T12:00:00Z", "feedback_ids": ["positive"]})
+            repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={"coverage_confirmed": True, "completed_at": "2026-07-20T12:00:00Z", "remote_count_at_start": 1, "remote_count_at_end": 1, "feedback_ids": ["positive"]})
             admitted = repo.recover_unanswered_inventory(actor_id="test")
             self.assertEqual(admitted["admitted"], 1)
             with closing(repo._connect()) as conn:

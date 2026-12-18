@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from packages.adapters.wb_autoanswers import WbFeedbackReadPort
 from packages.application.wb_autoanswers_failures import (
     provider_cost_uncertain, transient_provider_failure,
 )
@@ -31,7 +32,9 @@ class AutoanswersProcessingWorker:
         bridge: NodeAutoanswersBridge,
         media_processor: AutoanswersMediaProcessor,
         worker_id: str,
+        draft_reader: WbFeedbackReadPort | None = None,
     ) -> None:
+        self.draft_reader = draft_reader
         self.repository = repository
         self.bridge = bridge
         self.media_processor = media_processor
@@ -99,7 +102,22 @@ class AutoanswersProcessingWorker:
             raw_input = build_frozen_raw_input(detail, processing_key=key)
             local_clarification = is_unspecified_missing_kit_input(raw_input)
             if not local_clarification:
-                self.repository.mark_provider_call_started(key, worker_id=self.worker_id)
+                if claimed.get("requires_draft_approval"):
+                    # A budget pause may outlast the snapshot approved by the
+                    # operator. Check this exact WB review again after media.
+                    try:
+                        current = self.draft_reader.fetch_detail(str(claimed["feedback_id"])) if self.draft_reader else None
+                    except Exception:
+                        current = None
+                    try:
+                        self.repository.mark_provider_call_started(key, worker_id=self.worker_id, draft_wb_detail=current)
+                    except AutoanswersRuntimeError as exc:
+                        if exc.code != "DRAFT_WB_RECHECK_REQUIRED":
+                            raise
+                        self.repository.record_processing_terminal(key, error_code=exc.code, worker_id=self.worker_id)
+                        return {"processing_key": key, "state": "needs_review", "error_code": exc.code, "model_calls": 0}
+                else:
+                    self.repository.mark_provider_call_started(key, worker_id=self.worker_id)
             node = self.bridge.run(
                 processing_key=key,
                 raw_input=raw_input,
@@ -172,7 +190,9 @@ class AutoanswersProcessingWorker:
                     worker_id=self.worker_id,
                 )
             if exc.code in OWNER_REVIEW_ERRORS:
-                self.repository.record_processing_terminal(key, error_code=exc.code, worker_id=self.worker_id)
+                self.repository.record_processing_terminal(
+                    key, error_code=exc.code, worker_id=self.worker_id, diagnostics=exc.diagnostics,
+                )
                 return {"processing_key": key, "state": "needs_review", "error_code": exc.code,
                         "model_calls": exc.partial_role_calls, "cost_usd": exc.partial_cost_usd}
             if transient_provider_failure(exc.code):

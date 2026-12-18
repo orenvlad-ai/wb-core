@@ -414,6 +414,7 @@ class NodeAutoanswersBridge:
                 retryable=retryable,
                 partial_cost_usd=float(error.get("partial_cost_usd") or 0),
                 partial_usage=partial_usage,
+                diagnostics=error["owner_failure"] if isinstance(error.get("owner_failure"), Mapping) else None,
                 partial_role_calls=int(error.get("partial_role_calls") or 0),
                 retry_after_seconds=int(error.get("retry_after_seconds") or 0),
                 provider_cost_uncertain=uncertain_provider_outcome or bool(error.get("provider_cost_uncertain")),

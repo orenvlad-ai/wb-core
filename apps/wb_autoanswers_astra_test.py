@@ -11,7 +11,7 @@ from unittest.mock import Mock
 from apps.wb_autoanswers_runtime_test import MutableClock, feedback, successful_result
 from packages.application.wb_autoanswers_node_bridge import NodeBoundaryError, _live_provider_failure
 from packages.application.wb_autoanswers_runtime import (
-    AutoanswersRepository, DEFAULT_POLICY_VERSION, LEGACY_OWNER_V5, iso_utc,
+    AutoanswersRepository, DEFAULT_POLICY_VERSION, LEGACY_OWNER_V5, OWNER_DECISION_REVISION, iso_utc,
 )
 from packages.application.wb_autoanswers_worker import AutoanswersProcessingWorker
 
@@ -73,14 +73,14 @@ class AstraTest(unittest.TestCase):
         record = self.repo.get_feedback("altered")
         self.assertEqual(record["publications"][0]["last_error_code"], "owner_final_validation_invalid")
 
-    def run_error(self, code, uncertain=False):
+    def run_error(self, code, uncertain=False, diagnostics=None):
         bridge, media = Mock(), Mock()
         media.process.return_value = {"media_uncertain": False}
         def provider(**kwargs):
             self.assertEqual(kwargs["reservation_usd"], 2)
             self.repo.update_settings(hourly_cap_usd=".50", actor_id="admin")
             raise NodeBoundaryError("fixture", code=code, partial_cost_usd=.04, partial_role_calls=1,
-                                    provider_cost_uncertain=uncertain)
+                                    provider_cost_uncertain=uncertain, diagnostics=diagnostics)
         bridge.run.side_effect = provider
         return AutoanswersProcessingWorker(repository=self.repo, worker_id="a", bridge=bridge, media_processor=media).run_once()
 
@@ -96,11 +96,27 @@ class AstraTest(unittest.TestCase):
             self.assertEqual(float(db.execute("SELECT actual_cost_usd FROM sheet_vitrina_v1_wb_autoanswers_failed_cost_events "
                                               "WHERE processing_key=?", (key,)).fetchone()[0]), .04)
 
+    def test_review_journal_keeps_bounded_codes_without_provider_or_buyer_text(self):
+        key = self.enqueue("diagnostics")
+        checks = [{"status": "rewrite", "violations": ["ISSUE_OMITTED", "hidden text"],
+                   "guards": ["CTA_MISMATCH", None, {}], "description": "hidden text"}] * 4
+        self.run_error("OWNER_PIPELINE_INVALID", diagnostics={
+            "stage": "fallback_selection", "decision": OWNER_DECISION_REVISION, "cause": "NO_APPROVED_FALLBACK",
+            "checks": checks, "prompt": "hidden text"})
+        with closing(self.repo._connect()) as db:
+            payload = db.execute("SELECT details_json FROM sheet_vitrina_v1_wb_autoanswers_audit_events "
+                                 "WHERE aggregate_id=? AND event_type='processing_needs_review'", (key,)).fetchone()[0]
+        self.assertNotIn("hidden text", payload)
+        self.assertEqual(json.loads(payload)["owner_failure"], {
+            "stage": "fallback_selection", "decision": OWNER_DECISION_REVISION, "cause": "NO_APPROVED_FALLBACK",
+            "checks": [{"status": "rewrite", "guards": ["CTA_MISMATCH"], "violations": ["ISSUE_OMITTED"]}] * 3,
+        })
+
     def test_no_technical_recovery_for_semantic_refusal(self):
         self.enqueue("conflict")
         self.assertEqual(self.run_error("OWNER_PIPELINE_INVALID")["state"], "needs_review")
         self.repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={
-            "completed_at": iso_utc(self.clock()), "coverage_confirmed": True, "feedback_ids": ["conflict"]}, successful=True)
+            "completed_at": iso_utc(self.clock()), "coverage_confirmed": True, "remote_count_at_start": 1, "remote_count_at_end": 1, "feedback_ids": ["conflict"]}, successful=True)
         self.repo.recover_unanswered_inventory(actor_id="recovery")
         row = self.repo.get_feedback("conflict")
         self.assertEqual(row["publications"], [])

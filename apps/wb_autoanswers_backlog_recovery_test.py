@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from apps.wb_autoanswers_backlog_recovery import (
     _fingerprint,
@@ -30,6 +30,9 @@ from packages.adapters.wb_autoanswers import FeedbackPage, WbAutoanswersHttpErro
 from packages.application.wb_autoanswers_runtime import (
     DEFAULT_POLICY_VERSION,
     OWNER_REVIEW_ERRORS,
+    OWNER_REVIEW_DRAFT,
+    AutoanswersRuntimeError,
+    iso_utc,
     PREVIOUS_POLICY_VERSION,
     AutoanswersRepository,
     SCHEMA_VERSION,
@@ -180,6 +183,134 @@ class BacklogRecoveryTest(unittest.TestCase):
                 if changed == "owner_error":
                     self.assertEqual(stored["ai_jobs"][0]["last_error_code"], before["last_error_code"])
                 self.assertEqual(stored["ai_jobs"][0]["actual_cost_usd"], before["actual_cost_usd"])
+
+    def prepare_owner_failure(self, path, code):
+        clock = MutableClock()
+        repo = AutoanswersRepository(runtime_dir=path, now_factory=clock, env={})
+        repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        raw = feedback("untouched", text="Привезли разбитое стекло" if code == "OWNER_PIPELINE_INVALID" else "Хороший товар")
+        raw.update(pros="", photoLinks=[])
+        repo.upsert_feedback(raw, source_stream="unanswered", run_kind="steady")
+        key = repo.enqueue_processing("untouched", trigger_source="steady_sync", actor_id="sync")["processing_key"]
+        repo.claim_processing_job(worker_id="ai")
+        repo.record_failed_processing_usage(key, actual_cost_usd=".03", usage={}, error_code=code,
+                                            role_calls=1 if code == "OWNER_DECISION_MISSING" else 7, worker_id="ai")
+        repo.record_processing_terminal(key, error_code=code, worker_id="ai")
+        backup = path / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}" / "verified.sqlite3"
+        backup.parent.mkdir(parents=True)
+        with sqlite3.connect(repo.db_path) as source, sqlite3.connect(backup) as target:
+            source.backup(target)
+        port = FakeSource({"untouched": raw})
+        manifest = capture_t0_manifest(port)
+        remote, details = fetch_remote_evidence(port, manifest)
+        remote["captured_at"] = iso_utc(clock())
+        kwargs = dict(manifest=manifest, remote=remote, replacement_policy=OWNER_REVIEW_DRAFT)
+        return clock, repo, key, kwargs, details
+
+    def test_explicit_owner_failures_recover_to_review_once_never_to_publication(self):
+        for code in ("OWNER_DECISION_MISSING", "OWNER_PIPELINE_INVALID"):
+            with self.subTest(code=code), TemporaryDirectory() as directory:
+                path = Path(directory)
+                clock, repo, key, kwargs, details = self.prepare_owner_failure(path, code)
+                with _open(path, read_only=True) as conn:
+                    plan = build_plan(conn, runtime_dir=path, **kwargs)
+                self.assertEqual(plan["action_counts"], {"queue_owner_review_draft": 1})
+                args = dict(**kwargs, details=details, expected_fingerprint=plan["plan_fingerprint"],
+                            actor="operator", approval_reference="approved exact draft")
+                with patch("apps.wb_autoanswers_backlog_recovery._now", clock):
+                    self.assertFalse(apply_plan(path, **args)["idempotent"])
+                    self.assertTrue(apply_plan(path, **args)["idempotent"])
+                self.assertEqual(repo.claim_processing_job(worker_id="ai")["attempts"], 2)
+                repo.settle_budget(key, actual_cost_usd=".04")
+                route = "seller_chat" if code == "OWNER_PIPELINE_INVALID" else "public_only"
+                repo.complete_generation(key, result=successful_result(route), worker_id="ai")
+                stored = repo.get_feedback("untouched")
+                job = stored["ai_jobs"][0]
+                self.assertEqual(job["state"], "needs_review")
+                self.assertIn("owner_failure_draft_requires_approval", json.loads(job["review_reasons_json"]))
+                self.assertEqual(float(job["actual_cost_usd"]), .07)
+                self.assertEqual(stored["publications"], [])
+                self.assertIsNone(repo.claim_publication_job(worker_id="pub"))
+                with _open(path, read_only=True) as conn, self.assertRaises(RuntimeError):
+                    build_plan(conn, runtime_dir=path, **kwargs)
+                with self.assertRaises(AutoanswersRuntimeError):
+                    repo.approve_for_publication(key, actor_id="human")
+                for stale_hash in (None, "outdated", sha256_text(job["final_reply"] + " ")):
+                    with self.assertRaisesRegex(AutoanswersRuntimeError, "reviewed draft changed"):
+                        repo.approve_for_publication(key, actor_id="human", confirmed=True, expected_reply_sha256=stale_hash)
+                self.assertFalse(repo.get_feedback("untouched")["publications"])
+                repo.approve_for_publication(key, actor_id="human", confirmed=True,
+                                             expected_reply_sha256=sha256_text(job["final_reply"]))
+                pub = repo.get_feedback("untouched")["publications"][0]
+                self.assertEqual(pub["request_source"], "review_approval")
+                self.assertEqual(pub["exact_reply"], job["final_reply"])
+
+    def test_owner_draft_rechecks_wb_after_budget_wait_before_provider(self):
+        from packages.application.wb_autoanswers_worker import AutoanswersProcessingWorker
+        for change in ("answer", "edited", "processed", "missing", "transport", "unchanged"):
+            with self.subTest(change=change), TemporaryDirectory() as directory:
+                path = Path(directory)
+                clock, repo, key, kwargs, details = self.prepare_owner_failure(path, "OWNER_DECISION_MISSING")
+                with _open(path, read_only=True) as conn:
+                    plan = build_plan(conn, runtime_dir=path, **kwargs)
+                with patch("apps.wb_autoanswers_backlog_recovery._now", clock):
+                    apply_plan(path, **kwargs, details=details, expected_fingerprint=plan["plan_fingerprint"],
+                               actor="operator", approval_reference="exact drafts")
+                clock.advance(3600)
+                raw = dict(details["untouched"])
+                if change == "answer":
+                    raw["answer"] = {"text": "Ответ продавца", "state": "wbRu"}
+                elif change == "edited":
+                    raw["text"] = "Изменённый отзыв"
+                elif change == "processed":
+                    raw["state"] = "wbRu"
+                reader, media, bridge = Mock(), Mock(), Mock()
+                reader.fetch_detail.return_value = None if change == "missing" else raw
+                if change == "transport":
+                    reader.fetch_detail.side_effect = TimeoutError()
+                media.process.return_value = {"media_uncertain": False}
+                bridge.run.return_value = {"audit": [], "pipeline": {
+                    "result": {"route": "public_only", "final_reply": "Здравствуйте. Спасибо за отзыв."},
+                    "estimated_cost_usd": .04, "model_calls_this_run": 3,
+                }}
+                worker = AutoanswersProcessingWorker(repository=repo, worker_id="ai", bridge=bridge,
+                                                     media_processor=media, draft_reader=reader)
+                result = worker.run_once()
+                reader.fetch_detail.assert_called_once_with("untouched")
+                self.assertEqual(result["state"], "needs_review")
+                if change == "unchanged":
+                    bridge.run.assert_called_once()
+                else:
+                    bridge.run.assert_not_called()
+                    self.assertEqual(result["error_code"], "DRAFT_WB_RECHECK_REQUIRED")
+                    self.assertEqual(float(repo.get_feedback("untouched")["ai_jobs"][0]["actual_cost_usd"]), .03)
+                self.assertIsNone(repo.claim_publication_job(worker_id="pub"))
+                self.assertIsNone(repo.claim_processing_job(worker_id="retry"))
+
+    def test_owner_draft_rejects_ambiguous_or_changed_evidence(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            clock, repo, key, kwargs, details = self.prepare_owner_failure(path, "OWNER_DECISION_MISSING")
+            with _open(path, read_only=True) as conn:
+                plan = build_plan(conn, runtime_dir=path, **kwargs)
+                remote = kwargs["remote"]
+                for change in ({"answer_present": True}, {"processed_without_answer": True},
+                               {"content_hash": "changed"}, {"listed_unanswered": False}):
+                    invalid = dict(remote, t0_details=[dict(remote["t0_details"][0], **change)])
+                    with self.assertRaises(RuntimeError):
+                        build_plan(conn, runtime_dir=path, **dict(kwargs, remote=invalid))
+            args = dict(**kwargs, details=details, expected_fingerprint=plan["plan_fingerprint"],
+                        actor="operator", approval_reference="exact drafts")
+            clock.advance(301)
+            with patch("apps.wb_autoanswers_backlog_recovery._now", clock), self.assertRaisesRegex(RuntimeError, "fresh WB"):
+                apply_plan(path, **args)
+            with repo.transaction() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM sheet_vitrina_v1_wb_autoanswers_backlog_recovery_runs").fetchone()[0], 0)
+                conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET manual_started=1 WHERE processing_key=?", (key,))
+            kwargs["remote"]["captured_at"] = iso_utc(clock())
+            with patch("apps.wb_autoanswers_backlog_recovery._now", clock), self.assertRaises(RuntimeError):
+                apply_plan(path, **args)
+            self.assertIsNone(repo.claim_processing_job(worker_id="ai"))
 
     def test_current_review_errors_are_preserved_without_requeue_or_reset(self):
         codes = sorted(OWNER_REVIEW_ERRORS | {"owner_policy_unsafe_public_reply", "OWNER_FUTURE_REVIEW_ERROR"})

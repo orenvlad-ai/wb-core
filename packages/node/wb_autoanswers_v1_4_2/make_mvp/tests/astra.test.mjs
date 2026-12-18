@@ -110,6 +110,7 @@ test("free text cannot replace or conflict with the required classifier version"
   for (const patch of [
     {owner_policy_marker: undefined, route_reason: "Объяснение " + OWNER_POLICY_MARKER},
     {owner_policy_marker: "[wb-owner-policy-2026-12-12-v1]"},
+    {owner_policy_marker: "[wb-owner-policy-2026-12-14-v2]"},
     {route_reason: "Объяснение [wb-owner-policy-2026-12-12-v1]"},
     {route_reason: OWNER_POLICY_MARKER}, {route_reason: "   "}, {route_reason: null}
   ]) {
@@ -139,6 +140,30 @@ test("unreasoned classifier chat is corrected before writer; malformed writer st
     ...JSON.parse(item.output_text), route: "seller_chat", seller_investigation_subject: true, evidence_potential: true
   })}));
   assert.equal(result.error.code, "OWNER_PIPELINE_INVALID");
+  assert.equal(result.error.owner_failure.stage, "writer");
+  assert.equal(result.error.owner_failure.cause, "JSON_SCHEMA_INVALID");
+  assert.deepEqual(Object.keys(result.error.owner_failure).sort(), ["cause", "checks", "decision", "stage"]);
   assert.equal(result.error.partial_cost_usd, 0.02328);
   assert.equal(result.requests.length, 2);
+});
+
+test("three failed checks preserve codes, never the draft or validator's prose", async () => {
+  const fixture = (await loadScenarios()).fallback_after_two;
+  fixture.drafts = Array(3).fill(fixture.drafts[0]);
+  fixture.validator_statuses = Array(3).fill("rewrite");
+  const roles = [];
+  const runner = createFixtureRunner(fixture, ({role}) => roles.push(role));
+  await assert.rejects(runJob(fixture.raw, {roleRunner: runner}), error => {
+    assert.equal(error.ownerFailure.stage, "fallback_selection");
+    assert.equal(error.ownerFailure.cause, "NO_APPROVED_FALLBACK");
+    assert.equal(error.ownerFailure.checks.length, 3);
+    for (const check of error.ownerFailure.checks) {
+      assert.equal(check.status, "rewrite");
+      assert.deepEqual(check.violations, ["OTHER"]);
+      assert.deepEqual(Object.keys(check).sort(), ["guards", "status", "violations"]);
+    }
+    assert.doesNotMatch(JSON.stringify(error.ownerFailure), /Fixture requests|Исправить нарушение/);
+    return true;
+  });
+  assert.deepEqual(roles, ["classifier","writer","validator","rewrite","validator","rewrite","validator"]);
 });
