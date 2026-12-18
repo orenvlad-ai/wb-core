@@ -26,7 +26,7 @@ jobs:
       head: ${{ steps.meta.outputs.head }}
     steps:
       - name: Checkout trusted base selector
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
@@ -58,7 +58,7 @@ jobs:
           python3 -I ci/run_checks.py --describe
           --plan "$RUNNER_TEMP/check-plan.json" --github-output "$GITHUB_OUTPUT"
       - name: Upload bound plan
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.meta.outputs.artifact }}
           path: ${{ runner.temp }}/check-plan.json
@@ -80,13 +80,13 @@ jobs:
     steps:
       - &trusted
         name: Checkout trusted harness
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.plan.outputs.base }}
           path: trusted-base
           persist-credentials: false
       - name: Checkout candidate and exact diff
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.plan.outputs.head }}
           path: candidate
@@ -104,7 +104,7 @@ jobs:
           ruby -e 'require "yaml"; Dir[".github/workflows/*.yml"].each { |p| YAML.parse_file(p) }'
       - &download
         name: Download bound plan
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: ${{ needs.plan.outputs.artifact }}
           path: plan
@@ -143,7 +143,7 @@ jobs:
     steps:
       - *trusted
       - name: Checkout exact candidate
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.plan.outputs.head }}
           path: candidate
