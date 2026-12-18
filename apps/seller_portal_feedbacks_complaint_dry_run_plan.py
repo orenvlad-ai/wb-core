@@ -34,6 +34,9 @@ from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     ScoutConfig,
     _click_safe_row_menu,
     _click_tab_like,
+    _reviews_list_ready,
+    _looks_like_login,
+    reviews_status_url,
     _safe_escape,
     _wait_for_feedback_rows,
     _wait_settle,
@@ -63,6 +66,7 @@ from apps.seller_portal_feedbacks_matching_replay import (  # noqa: E402
     safe_text,
     summarize_api_row,
     summarize_ui_row,
+    visible_review_ids,
 )
 from apps.seller_portal_relogin_session import (  # noqa: E402
     DEFAULT_STORAGE_STATE_PATH,
@@ -552,7 +556,7 @@ def collect_matching_rows(config: DryRunConfig, selected_api_rows: list[dict[str
                 if not navigation.get("success"):
                     report["ui"]["blocker"] = str(navigation.get("blocker") or "Отзывы и вопросы page not reached")
                     return report
-                if not _click_tab_like(page, "Отзывы"):
+                if not _reviews_list_ready(page) and not _click_tab_like(page, "Отзывы"):
                     report["ui"]["blocker"] = "Отзывы tab was not found"
                     return report
                 _wait_settle(page, 2500)
@@ -588,6 +592,11 @@ def collect_matching_rows(config: DryRunConfig, selected_api_rows: list[dict[str
     return report
 
 
+def _identity_allowed(row, target):
+    ids = visible_review_ids(row)
+    return bool(target and not row.get("identity_incomplete") and (not ids or ids == {target}))
+
+
 def apply_exact_matches(
     candidates: list[dict[str, Any]],
     selected_api_rows: list[dict[str, Any]],
@@ -601,7 +610,8 @@ def apply_exact_matches(
         if not api_row:
             candidate["skip_reason"] = "selected API row is unavailable"
             continue
-        match = match_one_api_row(api_row, ui_rows)
+        target = str(api_row["feedback_id"])
+        match = match_one_api_row(api_row, [row for row in ui_rows if _identity_allowed(row, target)])
         candidate["match"] = match
         review_tags = normalize_review_tags(
             [
@@ -692,7 +702,7 @@ def draft_modals_for_exact_candidates(
                 if not navigation.get("success"):
                     report["ui"]["blocker"] = str(navigation.get("blocker") or "Отзывы и вопросы page not reached")
                     return report
-                if not _click_tab_like(page, "Отзывы"):
+                if not _reviews_list_ready(page) and not _click_tab_like(page, "Отзывы"):
                     report["ui"]["blocker"] = "Отзывы tab was not found"
                     return report
                 _wait_settle(page, 2500)
@@ -1048,26 +1058,31 @@ def open_seller_portal_feedback_status_tab(page: Page, tab_label: str) -> dict[s
         FEEDBACKS_ANSWERED_TAB_LABEL: "/feedbacks/feedbacks-tab/answered",
         FEEDBACKS_UNANSWERED_TAB_LABEL: "/feedbacks/feedbacks-tab/not-answered",
     }.get(tab_label)
-    if direct_path:
+    if not direct_path:
+        result["reason"] = "unknown feedback status"
+        return result
+    status = direct_path.rsplit("/", 1)[-1]
+    for path in (direct_path, "/feedbacks/" + status):
         try:
-            page.goto(f"https://seller.wildberries.ru{direct_path}", wait_until="domcontentloaded")
+            page.goto(DEFAULT_START_URL.rstrip("/") + path, wait_until="domcontentloaded")
             _wait_settle(page, 2400)
             _wait_for_feedback_rows(page, timeout_ms=9000)
             result["url_after"] = page.url
             result["strategy"] = "direct_status_tab_url"
-            result["ok"] = direct_path in page.url
-            if not result["ok"]:
-                result["reason"] = f"direct status tab URL did not stick: {page.url}"
-            return result
+            if reviews_status_url(page.url, status) and not _looks_like_login(page):
+                result.update(ok=True, reason="")
+                return result
         except PlaywrightError as exc:
-            result["strategy"] = "direct_status_tab_url"
             result["reason"] = safe_text(str(exc), 300)
+    if not reviews_status_url(page.url) or _looks_like_login(page):
+        result["reason"] = "feedback status tab is outside the authenticated reviews list"
+        return result
     try:
         clicked = _click_tab_like(page, tab_label)
         _wait_settle(page, 1800)
         result["clicked"] = bool(clicked)
-        result["ok"] = bool(clicked)
-        result["strategy"] = result.get("strategy") or "tab_text_click"
+        result["ok"] = bool(clicked) and reviews_status_url(page.url, status) and not _looks_like_login(page)
+        result["strategy"] = "tab_text_click"
         result["url_after"] = page.url
         if not result["ok"] and not result["reason"]:
             result["reason"] = "feedback tab text was not found"
@@ -1110,7 +1125,11 @@ def find_actionable_visible_row_with_scroll(
         max_rows=max_visible_rows,
         date_from=date_from or config.date_from,
     )
-    visible_match = find_visible_actionable_row(api_row, collected_rows, expected_ui=expected_ui)
+    # A collected row may already have been replaced by virtual scrolling.
+    # Authorize the menu only on the current, unambiguous visible rows.
+    visible_match = find_visible_actionable_row(
+        api_row, extract_visible_feedback_rows(page, max_rows=80), expected_ui=expected_ui
+    )
     visible_row = visible_match.get("row") if isinstance(visible_match.get("row"), dict) else {}
     if visible_row:
         return {
@@ -2528,13 +2547,28 @@ def find_visible_actionable_row(
     best: dict[str, Any] = {}
     cursor_confirmed_candidates: list[dict[str, Any]] = []
     expected_ui = expected_ui or {}
-    for row in visible_rows:
+    target = str(api_row.get("feedback_id") or "")
+    if not _identity_allowed(expected_ui, target):
+        return {"row": {}, "match": {"match_status": "not_found", "safe_for_future_submit": False}}
+    explicit = [row for row in visible_rows if target in visible_review_ids(row)]
+    if len(explicit) > 1 or any(not _identity_allowed(row, target) for row in explicit):
+        return {"row": {}, "match": {"match_status": "ambiguous", "safe_for_future_submit": False}}
+    for row in explicit or visible_rows:
+        if not _identity_allowed(row, target):
+            continue
         match = match_one_api_row(dict(api_row), [row])
-        if match.get("match_status") == "exact":
-            return {"row": row, "match": match}
+        if explicit or match.get("match_status") == "exact":
+            cursor_confirmed_candidates.append({"row": row, "match": {
+                **match, "match_status": "exact", "safe_for_future_submit": True,
+                **({"matched_fields": ["feedback_id"], "match_score": 1.0, "reason": "explicit feedback id"} if explicit else {}),
+            }})
+            continue
+        # Minute, rating and article alone can identify several different reviews.
+        if not {"text_exact", "text_high_similarity", "text_contained"}.intersection(match.get("matched_fields") or []):
+            continue
         strong_visible = score_visible_row_against_exact_cursor(row, expected_ui)
         if strong_visible.get("exact_visible_row"):
-            return {
+            cursor_confirmed_candidates.append({
                 "row": row,
                 "match": {
                     **match,
@@ -2545,14 +2579,10 @@ def find_visible_actionable_row(
                     + ", ".join(str(item) for item in strong_visible.get("matched_fields") or []),
                     "safe_for_future_submit": True,
                 },
-            }
-        match_fields = set(str(item) for item in match.get("matched_fields") or [])
-        has_text_or_product_support = bool(
-            {"text_exact", "text_high_similarity", "text_contained", "product_title"} & match_fields
-        )
+            })
+            continue
         if (
             strong_visible.get("cursor_confirmed_visible_row")
-            and has_text_or_product_support
             and bool(row.get("menu_action_available") or row.get("complaint_action_found") or row.get("three_dot_menu_found"))
             and float(match.get("match_score") or 0.0) >= 0.75
         ):
@@ -3070,6 +3100,8 @@ def summarize_ai_result(result: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": str(result.get("confidence") or ""),
         "confidence_label": str(result.get("confidence_label") or ""),
         "evidence": safe_text(str(result.get("evidence") or ""), 240),
+        **{key: result[key] for key in ("policy", "selection_group", "basis", "initial_fit",
+                                         "initial_confidence", "model", "prompt_sha256") if result.get(key)},
     }
 
 

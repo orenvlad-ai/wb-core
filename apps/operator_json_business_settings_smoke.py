@@ -269,6 +269,7 @@ class PromptTests(unittest.TestCase):
                     else:route.fulfill(status=200,content_type='application/json',body='{}')
                 page.on('pageerror',lambda error:errors.append(str(error)));page.route(base+'/**',routes)
                 page.goto(base+web.DEFAULT_SHEET_WEB_VITRINA_UI_PATH+'?tab=feedbacks')
+                page.locator('[data-customer-tab="complaints"]').click()
                 page.locator('[data-feedbacks-subtab="prompt"]').click()
                 page.wait_for_function('()=>state.feedbacks.promptLoaded && !state.feedbacks.promptLoading')
                 clicked_revision=page.evaluate('state.feedbacks.promptSourceRevision')

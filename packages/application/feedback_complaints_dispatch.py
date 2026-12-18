@@ -330,7 +330,9 @@ class ComplaintDispatch:
                         state,
                         reason,
                         time.time(),
-                        time.time() + 5 if state == "waiting" else 0,
+                        # Preserve the same operation and immutable selection. A busy
+                        # portal must not repeatedly compete with three-hour sources.
+                        time.time() + min(1800, 30 * 2 ** min(job["attempts"], 6)) if state == "waiting" else 0,
                         job["operation_id"],
                     ),
                 )

@@ -349,7 +349,13 @@ def _normalize_feedback_row(item: Mapping[str, Any]) -> dict[str, Any]:
         if item.get("productValuation") is not None
         else item.get("valuation", item.get("rating"))
     )
+    exclusion = _mapping(item.get("excludedFromRating")) or {}
     return {
+        "excluded_from_rating": _bool_or_none(exclusion.get("isExcluded")),
+        "rating_exclusion_reasons": [str(value) for value in exclusion.get("reasons") or []]
+        if isinstance(exclusion.get("reasons"), list) else [],
+        "has_newer_feedback": bool(item.get("childFeedbackId")),
+        "is_followup": bool(item.get("parentFeedbackId")),
         "feedback_id": str(item.get("id") or item.get("feedbackId") or "").strip(),
         "created_at": created_at,
         "created_date": _feedback_business_date(created_at),

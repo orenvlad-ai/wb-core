@@ -438,13 +438,24 @@ def _apply_status_updates(
         seller = next(iter(expected)) if len(expected) == 1 else ""
         verified = verified_statuses(my_complaints, seller)
     matched_candidate_count = 0
+    unknown_decisions = 0
     weak_matches_rejected = 0
     unmatched = 0
+    # Identity and status acceptance are centralized in verified_statuses.
+    # These counts describe the rows that were left unresolved.
+    ambiguous_ids = set()
+    if strict_identity:
+        occurrences = Counter(identity for row in pending_rows + answered_rows for identity in feedback_ids(row))
+        ambiguous_ids = {key for key, count in occurrences.items() if count > 1 and key in local_by_id}
     for row, status in [(row, "waiting_response") for row in pending_rows] + [
         (row, answered_status(row)) for row in answered_rows
     ]:
+        if not status:
+            unknown_decisions += 1
+            unmatched += 1
+            continue
         candidate = _match_complaint_row_to_record(row, records)
-        if not status or not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
+        if not candidate or (strict_identity and candidate.get("kind") != "direct_id"):
             if _weak_complaint_row_to_record(row, records):
                 weak_matches_rejected += 1
             unmatched += 1
@@ -490,6 +501,9 @@ def _apply_status_updates(
     report["aggregate"]["matched_local_complaints"] = len(updates)
     report["aggregate"]["statuses_updated"] = len(updates)
     report["aggregate"]["unmatched_rows"] = unmatched
+    report["aggregate"]["unverified_targets"] = len(records) - len(updates)
+    report["aggregate"]["unknown_decisions"] = unknown_decisions
+    report["aggregate"]["ambiguous_targets"] = len(ambiguous_ids)
     report["aggregate"]["duplicate_row_matches_skipped"] = duplicate_matches_skipped
     report["aggregate"]["weak_matches_rejected"] = weak_matches_rejected
     report["aggregate"]["updated_status_counts"] = dict(Counter(str(item.get("status") or "unknown") for item in updates))

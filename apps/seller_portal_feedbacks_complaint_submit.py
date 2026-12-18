@@ -35,6 +35,7 @@ from apps.seller_portal_feedbacks_actionable_resolver import (  # noqa: E402
     resolve_feedback_actionability,
 )
 from apps.seller_portal_feedbacks_complaint_dry_run_plan import (  # noqa: E402
+    DESCRIPTION_FIELD_MARKER_ATTR,
     DryRunConfig,
     analyze_feedback_rows,
     apply_exact_matches,
@@ -64,6 +65,7 @@ from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     ROW_MENU_COMPLAINT_LABEL,
     _click_safe_row_menu,
     _click_tab_like,
+    _reviews_list_ready,
     _safe_escape,
     _wait_for_feedback_rows,
     _wait_settle,
@@ -160,6 +162,7 @@ class SubmitConfig:
     deny_feedback_ids: tuple[str, ...] = DEFAULT_DENY_FEEDBACK_IDS
     target_feedback_id: str = ""
     operation_id: str = ""
+    require_frozen_selection: bool = False
 
 
 def main() -> None:
@@ -328,9 +331,20 @@ def _run_submit_locked(
         return report
 
     frozen = ComplaintDispatch(config.runtime_dir).selection(config.operation_id) if config.operation_id else None
+    if config.require_frozen_selection and not frozen:
+        raise RuntimeError("complaint_automatic_selection_missing")
     if frozen:
         if config.target_feedback_id not in frozen['selected_ids']:
             raise RuntimeError('complaint_target_outside_frozen_selection')
+        from packages.application.feedback_complaints_policy import validate_selection
+        targets = [row for row in api_rows if row.get("feedback_id") == config.target_feedback_id]
+        blocker = validate_selection(frozen, targets[0]) if len(targets) == 1 else "target_not_unique"
+        if blocker:
+            report["errors"].append({"stage": "verify_selection", "code": blocker, "message": blocker})
+            report["aggregate"] = build_submit_aggregate([])
+            report["final_conclusion"] = "selection_changed"
+            report["finished_at"] = iso_now()
+            return report
         ai_report = {'success': True, 'results': list(frozen['ai_by_id'].values()), 'source': 'immutable_operation_selection'}
     else:
         ai_report = analyze_feedback_rows(dry_config, api_rows)
@@ -396,6 +410,10 @@ def _run_submit_locked(
             report["ui"] = matching_report.get("ui") or {}
             if matching_report.get("errors"):
                 report["errors"].extend(matching_report["errors"])
+            if report["navigation"].get("success") is False or report["ui"].get("blocker") == "Отзывы tab was not found":
+                report["errors"].append({"stage": "reviews_list", "code": "reviews_unavailable",
+                                         "message": "Не удалось открыть список отзывов WB"})
+                break
             ui_rows = report["ui"].get("rows") if isinstance(report["ui"].get("rows"), list) else []
             apply_exact_matches(portion_candidates, [selected_row], ui_rows)
             enforce_submit_guards(portion_candidates)
@@ -636,8 +654,16 @@ def submit_modals_for_candidates(
         report["ui"]["blocker"] = "Seller Portal session is not valid"
         report["errors"].append({"stage": "session", "code": str(session.get("status") or ""), "message": str(session.get("message") or "")})
         return report
+    session_seller = ""
     if not config.dry_run:
-        require_authority(config.runtime_dir, session)
+        session_seller = require_authority(config.runtime_dir, session)
+        if not session_seller:
+            from packages.application.feedback_complaints_readback import seller_ids
+            observed = seller_ids(session.get("supplier_context") or {})
+            expected = os.environ.get("SELLER_PORTAL_CANONICAL_SUPPLIER_ID", "").strip()
+            if not expected or observed != {expected}:
+                raise RuntimeError("complaint_seller_session_unconfirmed")
+            session_seller = expected
     api_by_id = {str(row.get("feedback_id") or ""): row for row in api_rows}
     try:
         with sync_playwright() as playwright:
@@ -659,7 +685,7 @@ def submit_modals_for_candidates(
                 if not navigation.get("success"):
                     report["ui"]["blocker"] = str(navigation.get("blocker") or "Отзывы и вопросы page not reached")
                     return report
-                if not _click_tab_like(page, "Отзывы"):
+                if not _reviews_list_ready(page) and not _click_tab_like(page, "Отзывы"):
                     report["ui"]["blocker"] = "Отзывы tab was not found"
                     return report
                 _wait_settle(page, 2500)
@@ -679,6 +705,7 @@ def submit_modals_for_candidates(
                         request_headers,
                         journal,
                         run_id=run_id,
+                        session_seller=session_seller,
                     )
                     report["candidate_results"].append(result)
                     if result.get("submit_clicked"):
@@ -720,6 +747,7 @@ def submit_one_candidate(
     journal: JsonFileFeedbacksComplaintJournal,
     *,
     run_id: str,
+    session_seller: str = "",
 ) -> dict[str, Any]:
     feedback_id = str(candidate.get("feedback_id") or "")
     result = empty_modal_candidate_state()
@@ -815,13 +843,18 @@ def submit_one_candidate(
         preferred_category=(candidate.get("ai") or {}).get("category_label"),
     )
     result["selected_category"] = category
+    expected_category = str((candidate.get("ai") or {}).get("category_label") or "")
+    if not config.dry_run and (not expected_category or category != expected_category):
+        result["blocker"] = "complaint_category_unavailable"
+        result["close_method"] = close_modal_without_submit(page)
+        return result
     if not category:
         result["blocker"] = "modal category could not be selected"
         result["close_method"] = close_modal_without_submit(page)
         return result
     category_click = click_complaint_category(page, category)
     result["category_click"] = category_click
-    if not category_click.get("ok"):
+    if not category_click.get("ok") or (not config.dry_run and category_click.get("label") != expected_category):
         result["blocker"] = str(category_click.get("reason") or "category could not be selected")
         result["close_method"] = close_modal_without_submit(page)
         return result
@@ -873,6 +906,13 @@ def submit_one_candidate(
         result["close_method"] = close_modal_without_submit(page)
         result["modal_closed"] = True
         return result
+    # Refuse an unchanged default option before reserving the durable send.
+    proof = _complaint_form_action(page, result["submit_button_label"], expected_category, draft_text, click=False)
+    if not proof.get("ok"):
+        result["blocker"] = str(proof.get("reason") or "complaint_form_unverified")
+        result["close_method"] = close_modal_without_submit(page)
+        return result
+    result["modal_state_before_click"]["checked_category"] = proof["category"]
     captured_network: list[dict[str, Any]] = []
     captured_requests: list[dict[str, Any]] = []
     capture_state = {"enabled": True, "stage": "before_final_submit_click"}
@@ -893,9 +933,15 @@ def submit_one_candidate(
             captured=captured_network,
             stage=str(capture_state.get("stage") or "submit"),
             target_feedback_id=feedback_id,
+            intended_description=draft_text,
         ),
     )
-    seller_id = require_authority(config.runtime_dir)
+    seller_id = require_authority(config.runtime_dir) or session_seller
+    if not session_seller or seller_id != session_seller:
+        result["blocker"] = "complaint_seller_session_unconfirmed"
+        result["close_method"] = close_modal_without_submit(page)
+        return result
+    result["verified_seller_id"] = seller_id
     dispatch = ComplaintDispatch(config.runtime_dir)
     intent_record = journal_record_for_submit(api_row, candidate, result, status="error", run_id=run_id)
     intent_record["seller_id"] = seller_id or str(os.environ.get("SELLER_PORTAL_CANONICAL_SUPPLIER_ID") or "")
@@ -911,7 +957,7 @@ def submit_one_candidate(
     journal.create_or_update(intent_record, retry_errors=config.retry_errors)
     result["final_submit_click_started_at"] = iso_now()
     capture_state["stage"] = "after_final_submit_click"
-    submit_click = click_final_complaint_submit(page, result["submit_button_label"])
+    submit_click = click_final_complaint_submit(page, result["submit_button_label"], expected_category, draft_text)
     result["final_submit_click_finished_at"] = iso_now()
     result["final_submit_click"] = submit_click
     result["submit_clicked"] = bool(submit_click.get("ok"))
@@ -1091,35 +1137,59 @@ def inspect_post_submit_row_state(
     return state
 
 
-def click_final_complaint_submit(page: Page, label: str = "") -> dict[str, Any]:
+def click_final_complaint_submit(page: Page, label: str, category: str, description: str) -> dict[str, Any]:
+    return _complaint_form_action(page, label, category, description, click=True)
+
+
+def _complaint_form_action(page: Page, label: str, category: str, description: str, *, click: bool) -> dict[str, Any]:
+    """Recheck the marked field and the selected control in the same JS turn as the final click."""
     try:
         return page.evaluate(
             r"""
-(expectedLabel) => {
-  const visible = (el) => {
-    const style = window.getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    return style && style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
-  };
-  const labelFor = (el) => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal"], [class*="Modal"], [class*="popup"], [class*="Popup"]')).filter(visible);
-  const root = dialogs[dialogs.length - 1] || document.body;
-  const expected = String(expectedLabel || '').trim().toLowerCase();
-  const buttons = Array.from(root.querySelectorAll('button, [role="button"], input[type="submit"]')).filter(visible)
-    .map((el) => ({el, label: labelFor(el)}));
-  const target = buttons.find((item) => {
-    const lower = item.label.toLowerCase();
-    if (!lower) return false;
-    if (expected && lower === expected) return true;
-    return /^(отправить|подать|подать жалобу|отправить жалобу|пожаловаться)$/i.test(item.label);
-  });
-  if (!target) return {ok: false, reason: 'final submit button not found', labels: buttons.map((item) => item.label).slice(0, 12)};
-  const rect = target.el.getBoundingClientRect();
-  target.el.click();
-  return {ok: true, label: target.label, rect: {x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height)}};
+({marker, label, category, description, click}) => {
+  const visible = (el) => el && el.getBoundingClientRect().width > 0 &&
+    el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const norm = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const name = (el) => norm(el.innerText || el.getAttribute('aria-label') || el.value);
+  const fail = reason => ({ok: false, reason});
+  const fields = Array.from(document.querySelectorAll('[' + marker + '="1"]')).filter(visible);
+  if (fields.length !== 1 || !description || (fields[0].value ?? fields[0].innerText) !== description)
+    return fail('complaint_description_unconfirmed');
+  const field = fields[0];
+  const root = field.closest('[role="dialog"], [aria-modal="true"], dialog') ||
+    Array.from(document.querySelectorAll('form, [class*="modal" i], [class*="popup" i]'))
+      .filter(el => el.contains(field) && visible(el) && el.querySelector('button, [role="button"], input[type="submit"]')).pop();
+  if (!root) return fail('complaint_modal_unconfirmed');
+  const selected = Array.from(root.querySelectorAll(
+    'input[type="radio"]:checked, [role="radio"][aria-checked="true"], [role="option"][aria-selected="true"], ' +
+    '[aria-pressed="true"], select option:checked, [class*="Complaint-form-section__item"][data-state="checked"]'
+  ));
+  function optionName(el) {
+    if (el.matches('option')) return visible(el.closest('select')) ? norm(el.textContent) : '';
+    const labels = Array.from(el.labels || []).filter(item => root.contains(item) && visible(item));
+    if (labels.length) return labels.length === 1 ? name(labels[0]) : '';
+    const id = el.getAttribute('aria-labelledby');
+    if (id) {
+      const title = document.getElementById(id);
+      return root.contains(title) && visible(title) ? name(title) : '';
+    }
+    if (el.matches('input')) return visible(el) ? norm(el.getAttribute('aria-label')) : '';
+    return visible(el) ? name(el) : '';
+  }
+  if (!category || !selected.length || selected.some(el => optionName(el) !== category))
+    return fail('complaint_selected_category_unconfirmed');
+  const targets = Array.from(root.querySelectorAll('button, [role="button"], input[type="submit"]'))
+    .filter(el => visible(el) && !el.matches(':disabled, [aria-disabled="true"]') &&
+      /^(отправить|подать|подать жалобу|отправить жалобу|пожаловаться)$/i.test(name(el)) &&
+      (!label || name(el) === norm(label)));
+  if (targets.length !== 1) return fail('complaint_submit_button_unconfirmed');
+  const result = {ok: true, label: name(targets[0]), category};
+  if (click) targets[0].click();
+  return result;
 }
             """,
-            label,
+            {"marker": DESCRIPTION_FIELD_MARKER_ATTR, "label": label, "category": category,
+             "description": description, "click": click},
         )
     except PlaywrightError as exc:
         return {"ok": False, "reason": safe_text(str(exc), 500)}
@@ -1156,10 +1226,12 @@ def capture_submit_network_response(
     captured: list[dict[str, Any]],
     stage: str,
     target_feedback_id: str,
+    intended_description: str,
 ) -> None:
     if len(captured) >= 80:
         return
-    item = sanitize_submit_network_response(response, stage=stage, target_feedback_id=target_feedback_id)
+    item = sanitize_submit_network_response(response, stage=stage, target_feedback_id=target_feedback_id,
+                                            intended_description=intended_description)
     if item:
         captured.append(item)
 
@@ -1239,7 +1311,29 @@ def sanitize_submit_network_request(
     }
 
 
-def sanitize_submit_network_response(response: Response, *, stage: str, target_feedback_id: str) -> dict[str, Any]:
+def _acknowledged_feedback(response, payload, *, target_feedback_id, intended_description):
+    """Use only the response's own request in the seller-verified page."""
+    url = urlsplit(response.url)
+    if (url.scheme != "https" or url.hostname != "seller-reviews.wildberries.ru"
+            or not re.fullmatch(r"/ns/fa-seller-api/reviews-ext-seller-portal/api/v[12]/feedbacks/complaints/?", url.path)
+            or response.request.method != "PATCH" or response.status != 200
+            or not isinstance(payload, Mapping) or payload.get("error") is not False
+            or payload.get("errorText") or payload.get("additionalErrors")):
+        return ""
+    try:
+        sent = json.loads(response.request.post_data or "")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(sent, Mapping) or sent.get("feedbackId") != target_feedback_id:
+        return ""
+    complaint = sent.get("feedbackComplaint")
+    if not isinstance(complaint, Mapping) or not intended_description or complaint.get("explanation") != intended_description:
+        return ""
+    return target_feedback_id
+
+
+def sanitize_submit_network_response(response: Response, *, stage: str, target_feedback_id: str,
+                                     intended_description: str = "") -> dict[str, Any]:
     try:
         url = response.url
         status = int(response.status)
@@ -1273,6 +1367,9 @@ def sanitize_submit_network_response(response: Response, *, stage: str, target_f
         "stage": safe_text(stage, 80),
         "method": safe_text(method, 12),
         "status": status,
+        "acknowledged_feedback_id": _acknowledged_feedback(
+            response, payload, target_feedback_id=target_feedback_id, intended_description=intended_description
+        ) if stage in {"after_final_submit_click", "post_submit_readback"} else "",
         "url_path": safe_text(f"{split.scheme}://{split.netloc}{split.path}", 260),
         "query_keys": query_keys,
         "content_type": safe_text(content_type, 120),
@@ -1512,13 +1609,10 @@ def summarize_submit_network_capture(
 
 def classify_submit_result(result: Mapping[str, Any]) -> str:
     network = result.get("submit_network_capture") if isinstance(result.get("submit_network_capture"), Mapping) else {}
-    post_status = result.get("complaint_status_after_submit") if isinstance(result.get("complaint_status_after_submit"), Mapping) else {}
-    row_state = result.get("post_submit_row_state") if isinstance(result.get("post_submit_row_state"), Mapping) else {}
     messages = [str(item or "") for item in result.get("visible_messages_after_click") or []]
     modal_after = result.get("modal_state_after_click") if isinstance(result.get("modal_state_after_click"), Mapping) else {}
     validation_messages = messages + [str(item or "") for item in modal_after.get("validation_messages") or []]
     mutating_statuses = [int(status or 0) for status in network.get("mutating_statuses") or []]
-    has_mutating_2xx = any(200 <= status < 300 for status in mutating_statuses)
     has_mutating_4xx = any(400 <= status < 500 for status in mutating_statuses)
     has_mutating_5xx = any(status >= 500 for status in mutating_statuses)
     if has_mutating_5xx:
@@ -1527,14 +1621,10 @@ def classify_submit_result(result: Mapping[str, Any]) -> str:
         return SUBMIT_RESULT_CONFIRMED_VALIDATION_ERROR
     if network.get("submit_payload_checked") and network.get("submit_payload_has_description") is False:
         return SUBMIT_RESULT_UNCONFIRMED_AFTER_CLICK
-    if (
-        (result.get("success_state") or {}).get("seen")
-        or post_status.get("submitted_like")
-        or row_state.get("complaint_action_still_visible") is False
-        or network.get("complaint_id_found")
-        or network.get("success_text_seen")
-        or (has_mutating_2xx and network.get("direct_feedback_id_found"))
-    ):
+    acknowledged = [item["acknowledged_feedback_id"] for item in network.get("responses") or []
+                    if item.get("acknowledged_feedback_id")]
+    if (result.get("verified_seller_id") and result.get("feedback_id") and result.get("submit_clicked")
+            and acknowledged == [result["feedback_id"]]):
         return SUBMIT_RESULT_CONFIRMED_SUCCESS
     return SUBMIT_RESULT_UNCONFIRMED_AFTER_CLICK
 
@@ -1649,6 +1739,13 @@ def journal_record_for_submit(
         "answer_text": str(api_row.get("answer_text") or ""),
         "photo_count": int(api_row.get("photo_count") or 0),
         "video_count": int(api_row.get("video_count") or 0),
+        "selection_group": str(ai.get("selection_group") or ""),
+        "selection_basis": str(ai.get("basis") or "") if ai.get("selection_group") else "",
+        "selection_policy": str(ai.get("policy") or ""),
+        "selection_model": str(ai.get("model") or ""),
+        "selection_prompt_sha256": str(ai.get("prompt_sha256") or ""),
+        "initial_fit": str(ai.get("initial_fit") or ""),
+        "initial_confidence": str(ai.get("initial_confidence") or ""),
         "ai_complaint_fit": str(ai.get("complaint_fit") or ""),
         "ai_complaint_fit_label": str(ai.get("complaint_fit_label") or ""),
         "ai_category_label": str(ai.get("category_label") or ""),
@@ -1747,14 +1844,7 @@ def ai_result_submit_readiness(ai: Mapping[str, Any]) -> dict[str, Any]:
             return {"eligible": False, "reason": "ai_no_not_submit_ready: AI reason says complaint must not be submitted"}
         return {"eligible": True, "reason": ""}
     if fit == "no":
-        if reason_says_no_complaint(reason):
-            return {"eligible": False, "reason": "ai_no_not_submit_ready: AI result explicitly says not to submit"}
-        if not is_reason_submit_ready(reason):
-            return {"eligible": False, "reason": "ai_no_not_submit_ready: AI no result has no factual complaint-ready reason"}
-        category = normalize_text(ai.get("category_label") or ai.get("category") or "")
-        if not category:
-            return {"eligible": False, "reason": "ai_no_not_submit_ready: AI no result has no complaint-ready category"}
-        return {"eligible": True, "reason": "operator-selected AI no row has complaint-ready reason/category"}
+        return {"eligible": False, "reason": "ai_no_not_submit_ready: AI result explicitly says not to submit"}
     return {"eligible": False, "reason": f"complaint_fit={fit or 'unknown'} is not submit-eligible"}
 
 

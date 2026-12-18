@@ -361,8 +361,8 @@ def main() -> None:
                 f"{base_url}{DEFAULT_SHEET_FEEDBACKS_AUTO_COMPLAINTS_RUN_NOW_PATH}",
                 {"schedule_id": "schedule_missing"},
             )
-            if missing_status != 404 or missing_payload.get("status") != "schedule_not_found" or missing_payload.get("reason") != "schedule_not_found":
-                raise AssertionError(f"unknown automation schedule must return structured schedule_not_found: {missing_status}: {missing_payload}")
+            if missing_status != 409 or missing_payload.get("code") != "complaint_run_scope_required":
+                raise AssertionError(f"unscoped requests must be refused before looking up the schedule: {missing_status}: {missing_payload}")
 
             url = (
                 f"{base_url}{DEFAULT_SHEET_FEEDBACKS_PATH}?"
