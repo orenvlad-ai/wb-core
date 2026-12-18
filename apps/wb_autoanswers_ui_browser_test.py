@@ -16,7 +16,7 @@ from apps.wb_autoanswers_production_ui_flow import _json_get
 from apps.wb_autoanswers_runtime_test import MutableClock, feedback, successful_result
 from apps.wb_autoanswers_publication_test import FakeWbTransport
 from packages.application.wb_autoanswers_publication import AutoanswersPublicationWorker
-from packages.application.wb_autoanswers_runtime import iso_utc
+from packages.application.wb_autoanswers_runtime import final_reply_hash, iso_utc, sha256_text
 
 
 class _FakeJsonResponse:
@@ -69,6 +69,11 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
         cases = [
             ({"verified": True, "fresh": True, "unresolved": 0}, "success", "без ответа 0"),
             ({"verified": True, "fresh": True, "unresolved": 1}, "warning", "без ответа 1"),
+            ({"verified": True, "fresh": True, "unresolved": 8, "blocked": 8, "oldest_wb_seconds": 316800,
+              "expires_in_seconds": 2,
+              "blocked_cases": [{"feedback_id": "unanswered", "supplier_article": "<svg>Стекло",
+                                 "age_seconds": 316800, "reason": "OWNER_DECISION_MISSING", "has_draft": False}]},
+             "warning", "без ответа 8"),
             ({"verified": True, "fresh": True, "unresolved": 10}, "warning", "без ответа 10"),
             ({"verified": True, "fresh": True, "unresolved": 11}, "error", "без ответа 11"),
             ({"verified": True, "fresh": False, "unresolved": 0}, "unknown", "данные сверки устарели"),
@@ -83,6 +88,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
             def route_settings(route: object) -> None:
                 payload = deepcopy(base_payload)
                 payload["runtime"]["progress"]["live_backlog"] = current
+                payload["runtime"]["progress"]["stop_reason"] = "review_required"
+                payload["lifecycle"] = {"lifecycle_state": "running", "drift_status": "matched", "actual": True}
                 route.fulfill(status=200, content_type="application/json; charset=utf-8", body=json.dumps(payload, ensure_ascii=False))
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
@@ -100,6 +107,14 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                                 return node && node.dataset.backlogTone === tone && node.textContent.includes(text);
                             }""", arg=[tone, text])
                             self.assertIn(text, node.inner_text())
+                            review = page.locator("[data-autoanswers-review-queue]")
+                            self.assertEqual(review.is_visible(), bool(current.get("blocked_cases")))
+                            if current.get("blocked_cases"):
+                                self.assertIn("WB ждёт ответа · 8", page.locator("[data-autoanswers-master-status]").inner_text())
+                                self.assertIn("Не подтверждена версия правил", review.inner_text())
+                                self.assertIn("Нет черновика", review.inner_text())
+                                self.assertEqual(review.locator("svg").count(), 0)
+                                self.assertEqual(review.locator("button").get_attribute("data-autoanswers-open"), "unanswered")
                             colors = node.evaluate("""node => {
                                 const css = getComputedStyle(node);
                                 const palette = getComputedStyle(document.documentElement);
@@ -118,6 +133,11 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                             self.assertEqual(colors["borderWidth"], "4px")
                             if tone == "unknown":
                                 self.assertNotIn("без ответа 0", node.inner_text())
+                            if current.get("blocked_cases"):
+                                page.wait_for_function("""() => document.querySelector(
+                                    '[data-autoanswers-live-backlog]').dataset.backlogTone === 'unknown'""", timeout=5000)
+                                self.assertFalse(review.is_visible())
+                                self.assertIn("Сверка WB устарела", page.locator("[data-autoanswers-master-status]").inner_text())
                 finally:
                     browser.close()
 
@@ -145,7 +165,7 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
             repo.upsert_feedback(feedback("recent"), source_stream="unanswered", run_kind="steady")
             repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={
                 "coverage_confirmed": True, "completed_at": iso_utc(clock()),
-                "feedback_ids": ["lost-123", "recent", "waiting"],
+                "remote_count_at_start": 3, "remote_count_at_end": 3, "feedback_ids": ["lost-123", "recent", "waiting"],
             }, successful=True)
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
@@ -250,6 +270,10 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 },
             }
             running_payload = deepcopy(base_payload)
+            running_payload["runtime"]["progress"].update(
+                stop_reason="no_eligible_jobs",
+                live_backlog={"verified": True, "fresh": True, "unresolved": 0},
+            )
             running_payload["lifecycle"] = {
                 "desired": True,
                 "actual": True,
@@ -313,6 +337,48 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                     timeout=7000,
                 )
                 self.assertGreaterEqual(settings_requests, 2)
+                browser.close()
+
+    def test_review_card_only_offers_the_displayed_draft_with_distinct_hashes(self) -> None:
+        fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=True)
+        with fixture as base_url:
+            repo = fixture.entrypoint.autoanswers_repository
+            clock = MutableClock()
+            repo.now_factory = clock
+            repo.update_settings(master_enabled=True, mode="draft_only", actor_id="local_operator")
+            ids = ["no-draft", "with-draft"]
+            answer = "Здравствуйте.\nСпасибо  за отзыв."
+            for name in ids:
+                repo.upsert_feedback(feedback(name), source_stream="unanswered", run_kind="steady")
+                key = repo.enqueue_processing(name, trigger_source="steady_sync", actor_id="sync")["processing_key"]
+                repo.claim_processing_job(worker_id="worker")
+                if name == "no-draft":
+                    repo.record_processing_terminal(key, error_code="OWNER_PIPELINE_INVALID", worker_id="worker")
+                else:
+                    repo.settle_budget(key, actual_cost_usd=".03")
+                    repo.complete_generation(key, result=successful_result(final_reply=answer), worker_id="worker")
+            repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={
+                "coverage_confirmed": True, "completed_at": iso_utc(clock()), "feedback_ids": ids,
+                "remote_count_at_start": 2, "remote_count_at_end": 2,
+            }, successful=True)
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                page = browser.new_page(viewport={"width": 1280, "height": 850})
+                page.route("**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
+                page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
+                page.locator('[data-autoanswers-review-queue] [data-autoanswers-open="no-draft"]').click()
+                dialog = page.locator("[data-autoanswers-detail-dialog][open]")
+                dialog.wait_for()
+                self.assertEqual(dialog.locator("[data-autoanswers-approve]").count(), 0)
+                page.keyboard.press("Escape")
+                page.locator('[data-autoanswers-open="with-draft"]').click()
+                button = dialog.locator("[data-autoanswers-approve]")
+                button.wait_for(timeout=6000)
+                displayed = dialog.locator("[data-autoanswers-manual-reply]").input_value()
+                self.assertNotEqual(sha256_text(displayed), final_reply_hash(displayed))
+                self.assertEqual(button.get_attribute("data-review-sha"), sha256_text(displayed))
+                self.assertEqual(button.get_attribute("data-publication-sha"), final_reply_hash(displayed))
+                self.assertFalse(repo.get_feedback("with-draft")["publications"])
                 browser.close()
 
     def test_technical_spoiler_names_not_run_checks_before_generation(self) -> None:

@@ -2342,6 +2342,30 @@ class RuntimeTest(unittest.TestCase):
         self.assertIsNone(self.repo.claim_processing_job(worker_id="w2"))
         self.assertEqual(self.repo.progress_status()["stop_reason"], "hourly_budget_reached")
 
+    def test_paid_limit_records_one_interval_and_does_not_block_local_praise(self) -> None:
+        self.repo.update_settings(master_enabled=True, mode="auto_all", hourly_cap_usd=".15", daily_cap_usd="1.40",
+                                  monthly_cap_usd="5", global_paid_review_concurrency=2,
+                                  max_inflight_role_calls=2, actor_id="admin")
+        for name, text, stars in (("first", "Не подходит", 1), ("next", "Трещина", 2), ("free", "Супер", 5)):
+            self.repo.upsert_feedback(self.classified_feedback(name, text=text, rating=stars),
+                                      source_stream="unanswered", run_kind="steady")
+            self.repo.enqueue_processing(name, trigger_source="steady_sync", actor_id="sync")
+        self.assertEqual(self.repo.claim_processing_job(worker_id="one")["feedback_id"], "first")
+        self.assertEqual(self.repo.claim_processing_job(worker_id="two")["feedback_id"], "free")
+        progress = self.repo.progress_status()
+        self.assertEqual(progress["stop_reason"], "hourly_budget_reached")
+        self.assertLess(progress["stop_details"]["available_usd"], progress["stop_details"]["required_reservation_usd"])
+        self.clock.advance(120)
+        self.assertIsNone(self.repo.claim_processing_job(worker_id="three"))
+        self.assertEqual(self.repo.progress_status()["stop_details"]["waiting_since"], progress["stop_details"]["waiting_since"])
+        self.repo.update_settings(hourly_cap_usd="5", daily_cap_usd="25", monthly_cap_usd="500", actor_id="admin")
+        self.assertEqual(self.repo.claim_processing_job(worker_id="three")["feedback_id"], "next")
+        with self.repo.transaction() as conn:
+            events = conn.execute("SELECT event_type, details_json FROM sheet_vitrina_v1_wb_autoanswers_audit_events "
+                                  "WHERE event_type LIKE 'budget_wait_%' ORDER BY rowid").fetchall()
+        self.assertEqual([row[0] for row in events], ["budget_wait_started", "budget_wait_ended"])
+        self.assertEqual(json.loads(events[1][1])["seconds"], 120)
+
     def test_daily_limit_raise_resumes_same_run_and_persists_after_restart(self) -> None:
         for feedback_id in ("daily-first", "daily-second"):
             self.repo.upsert_feedback(

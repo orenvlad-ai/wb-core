@@ -95,6 +95,8 @@ def execute(envelope: Mapping[str, Any], *, runtime_dir: Path, env_file: Path,
         remote, details = domain.fetch_remote_evidence(source, manifest)
         with closing(domain._open(runtime_dir, read_only=True)) as conn:
             plan = domain.build_plan(conn, runtime_dir=runtime_dir, manifest=manifest, remote=remote, replacement_policy=request.get("replacement_policy"))
+        if request.get("replacement_policy") == domain.OWNER_REVIEW_DRAFT:
+            domain.require_recent_draft_details(remote)
         if not plan["coverage_confirmed"]:
             raise ValueError("recovery-preconditions-failed")
         preview = {"operation_id": operation_id, "target": TARGET,

@@ -44,7 +44,8 @@ class RecoveryTest(unittest.TestCase):
         self.temp.cleanup()
     def inventory(self, ids, **kwargs):
         self.repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={
-            "completed_at": iso_utc(self.clock()), "coverage_confirmed": True, "feedback_ids": ids, **kwargs}, successful=True)
+            "completed_at": iso_utc(self.clock()), "coverage_confirmed": True, "feedback_ids": ids,
+            "remote_count_at_start": len(ids), "remote_count_at_end": len(ids), **kwargs}, successful=True)
     def insert(self, name, *, empty=False):
         row = feedback(name)
         if empty:
@@ -85,6 +86,48 @@ class RecoveryTest(unittest.TestCase):
         self.inventory([])
         self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="recovery")["admitted"], 0)
         self.assertEqual(self.repo.get_feedback("absent-local")["ai_jobs"], [])
+    def test_only_fresh_complete_inventory_lists_review_cases_and_actual_wb_wait(self):
+        self.enable()
+        self.terminal("needs", "OWNER_PIPELINE_INVALID")
+        self.terminal("marker", "OWNER_DECISION_MISSING")
+        with self.repo.transaction() as conn:
+            conn.execute("UPDATE sheet_vitrina_v1_wb_feedbacks SET created_at_wb=? WHERE feedback_id='needs'",
+                         (iso_utc(self.clock() - timedelta(hours=88)),))
+        ids = ["marker", "needs"]
+        self.inventory(ids)
+        live = self.repo.progress_status()["live_backlog"]
+        self.assertEqual(live["oldest_wb_seconds"], 88 * 3600)
+        self.assertEqual(live["oldest_wait_seconds"], 0)
+        self.assertEqual(live["blocked"], 2)
+        self.assertEqual([(v["feedback_id"], v["reason"], v["has_draft"]) for v in live["blocked_cases"]],
+                         [("needs", "OWNER_PIPELINE_INVALID", False), ("marker", "OWNER_DECISION_MISSING", False)])
+        self.clock.advance(901)
+        self.assertFalse(self.repo.unanswered_inventory_status()["blocked_cases"])
+        for keys, extra in [(ids, {"active": True}), (ids, {"remote_count_at_end": 1}),
+                            (ids, {"remote_count_at_start": None}),
+                            (ids, {"completed_at": iso_utc(self.clock() + timedelta(minutes=1))}),
+                            (ids*2, {}), (["absent"], {}), (ids, {"coverage_confirmed": False})]:
+            self.inventory(keys, **extra)
+            live = self.repo.unanswered_inventory_status()
+            self.assertFalse(live["verified"])
+            self.assertFalse(live["blocked_cases"])
+            self.assertTrue(self.repo.recover_unanswered_inventory(actor_id="check")["inventory_pending"])
+
+    def test_old_feedback_discovered_after_scheduler_gap_precedes_new_low_rating(self):
+        self.enable()
+        self.repo.save_sync_cursor("wb_autoanswers_coordinator", cursor={
+            "resumed_at": iso_utc(self.clock()), "gap_seconds": 5400}, successful=True)
+        self.clock.advance(10)
+        old = feedback("pre-resume")
+        fresh = feedback("new")
+        fresh.update(productValuation=1, createdDate=iso_utc(self.clock()))
+        for row in (fresh, old):
+            self.repo.upsert_feedback(row, source_stream="unanswered", run_kind="steady")
+        self.inventory(["pre-resume", "new"])
+        self.repo.recover_unanswered_inventory(actor_id="recovery")
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["feedback_id"], "pre-resume")
+        self.assertEqual(self.repo.unanswered_inventory_status()["oldest_wait_seconds"], 0)
+
     def test_resumed_last_slot_and_wait_counters_use_first_observation(self):
         self.enable()
         self.repo.update_settings(max_materialized_processing_jobs=1, actor_id="admin")
@@ -303,7 +346,7 @@ class RecoveryTest(unittest.TestCase):
                     repo.claim_processing_job(worker_id="ai", lease_seconds=10); repo.mark_provider_call_started(key, worker_id="ai")
                     repo.record_failed_processing_usage(key, actual_cost_usd="0.01", usage={}, role_calls=1, error_code=error, worker_id="ai")
                     clock.advance(11); repo.reconcile_stale_reservations()
-                    repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={"coverage_confirmed": True, "completed_at": iso_utc(clock()), "feedback_ids": ["partial"]}, successful=True)
+                    repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={"coverage_confirmed": True, "completed_at": iso_utc(clock()), "remote_count_at_start": 1, "remote_count_at_end": 1, "feedback_ids": ["partial"]}, successful=True)
                     self.assertEqual(repo.recover_unanswered_inventory(actor_id="recovery")["crash_recovered"], 1)
                     with closing(repo._connect()) as conn:
                         self.assertEqual(conn.execute("SELECT COUNT(*) FROM sheet_vitrina_v1_wb_autoanswers_provider_uncertainty_attempts").fetchone()[0], int(error == "OPENAI_NETWORK"))
@@ -418,6 +461,27 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.repo.get_feedback("a-unavailable")["answer"]["text"], "")
         self.assertEqual(service.reconcile_absent_unanswered_tick(batch_size=1), {"checked": 1, "resolved": 1})
         self.assertEqual(self.repo.local_unanswered_count(), 1)
+
+    def test_first_tick_after_a_gap_reserves_last_slot_for_old_wb_review(self):
+        self.enable()
+        self.repo.update_settings(max_materialized_processing_jobs=1, actor_id="admin")
+        source = FakeReadSource()
+        service = WbFeedbackSyncService(repository=self.repo, source=source, now_factory=self.clock)
+        class Worker:
+            def run_once(_self): return None
+        coordinator = AutoanswersCoordinator(repository=self.repo, sync_service=service, processing_worker=Worker(),
+                                             publication_worker=Worker(), worker_id="test")
+        coordinator.run_once()
+        self.clock.advance(5400)
+        new = feedback("after-resume")
+        new.update(productValuation=1, createdDate=iso_utc(self.clock()))
+        source.remote_unanswered = 2
+        source.pages = [[new, feedback("before-resume")]]
+        report = coordinator.run_once()
+        self.assertFalse(report["errors"])
+        self.assertEqual(report["scheduler_gap_seconds"], 5400)
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["feedback_id"], "before-resume")
+        self.assertFalse(self.repo.get_feedback("after-resume")["ai_jobs"])
 
     def test_startup_resume_and_epoch_change_start_full_inventory_immediately(self):
         self.enable()

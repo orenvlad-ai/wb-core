@@ -1,5 +1,7 @@
 import {deterministicDraftChecks} from "../frozen_bundle/tools/draft_guard.mjs";
 
+import {installationFacts, resolvedIssue, routingText} from "./receipt_chat_policy.mjs";
+
 const CTA_BY_ROUTE = Object.freeze({
   public_only: "none",
   seller_chat: "seller_chat",
@@ -12,9 +14,19 @@ const CHAT_CTA = /(?:^|[^\p{L}])чат(?:е|а|у|ом)?(?!\p{L})(?!\s+розы�
 const STAGE_QUESTION = /(?:уточн|подскаж|сообщ|расскаж|напиш|выясн|опиш)[^.!?]{0,100}(?:когда|в какой момент|на каком этапе|при получении|после установки)|(?:до|при)[^.!?]{0,40}или после|(?:когда|на каком этапе|в какой момент)[^.!?]*\?/iu;
 // Remove only the approved informational sentence. A separate return
 // instruction, promise or second CTA must still fail the ordinary checks.
-function withoutPublicGuidance(text) {
-  return text
-    .replace("Здравствуйте. Заявку на возврат можно оформить в разделе покупок Wildberries: выберите товар и укажите причину возврата.", "")
+function withoutPublicGuidance(text, request) {
+  const review = request.review_input?.review;
+  const codes = (request.classification?.issues || []).map(item => item.code);
+  const guidance = text.replace("Здравствуйте. Заявку на возврат можно оформить в разделе покупок Wildberries: выберите товар и укажите причину возврата.", "");
+  if (review) {
+    const source = routingText({}, review);
+    const facts = installationFacts(source);
+    if (facts.manual || facts.slight || resolvedIssue(source) || request.classification?.review_mode === "positive"
+        || (!facts.glue && !facts.malfunction && !facts.missing && !codes.includes("MISSING_PARTS"))) {
+      return guidance;
+    }
+  }
+  return guidance
     .replace(/(?:^|[.]\s+)если\s+[^.!?]{0,95}(?:наклеить|установить|установка)[^.!?]{0,45}не (?:удается|удаётся|удалось|получилось|получится|удалась), можно оформить заявку на возврат через Wildberries\./iu, " ");
 }
 // Action verbs distinguish a second instruction from nominal status/context.
@@ -36,10 +48,10 @@ export function runDraftGuard(draft, writerRequest) {
   if (draft.route !== finalRoute) errors.push("ROUTE_MISMATCH");
   if (draft.applied_cta !== CTA_BY_ROUTE[finalRoute]) errors.push("CTA_MISMATCH");
   if (draft.case_code !== writerRequest.case_code) errors.push("CASE_CODE_INVALID");
-  if (EXTRA_PROMISE.test(draft.draft_reply)) errors.push("PROMISE_UNAUTHORIZED");
+  if (EXTRA_PROMISE.test(draft.draft_reply) || /обязательно\s+(?:учт[её]м|передадим|проверим|исправим)/iu.test(draft.draft_reply)) errors.push("PROMISE_UNAUTHORIZED");
 
   const hasChatCta = CHAT_CTA.test(draft.draft_reply);
-  const hasReturnCta = hasReturnAction(finalRoute === "public_only" ? withoutPublicGuidance(draft.draft_reply) : draft.draft_reply);
+  const hasReturnCta = hasReturnAction(finalRoute === "public_only" ? withoutPublicGuidance(draft.draft_reply, writerRequest) : draft.draft_reply);
   if (finalRoute !== "seller_chat" && draft.case_code != null) errors.push("CASE_CODE_INVALID");
   if (STAGE_QUESTION.test(draft.draft_reply)) errors.push("CHAT_STAGE_QUESTION");
   const hasSupportCta = SUPPORT_CTA.test(draft.draft_reply);

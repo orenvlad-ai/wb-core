@@ -12,7 +12,7 @@ from typing import Any, Mapping, Sequence
 
 
 OWNER_POLICY_VERSION = "owner-policy-2026-12-12-v6"
-OWNER_DECISION_REVISION = "wb-owner-policy-2026-12-14-v2"
+OWNER_DECISION_REVISION = "wb-owner-policy-2026-12-18-v3"
 OWNER_POLICY_CONTRACT = "wb_autoanswers_owner_policy_v1"
 OWNER_POLICY_PATH = (
     Path(__file__).resolve().parents[1]
@@ -694,9 +694,10 @@ def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any)
     # The immutable pipeline route may be historical; it is not a second
     # decision. Only the versioned pre-writing decision can contradict a route.
     reason = str(pipeline.get("route_reason") or "")
-    if "[wb-owner-policy-2026-12-12-v1]" in reason:
+    markers = set(re.findall(r"\[(wb-owner-policy-[^\[\]]+)\]", reason))
+    if markers - {OWNER_DECISION_REVISION}:
         errors.append("OWNER_DECISION_SUPERSEDED")
-    if f"[{OWNER_DECISION_REVISION}]" in reason or "[wb-owner-policy-2026-12-12-v1]" in reason:
+    if markers:
         if pipeline.get("route") != route:
             errors.append("OWNER_DECISION_ROUTE_MISMATCH")
     if route == "wb_return" and pipeline.get("review_mode") == "positive" and not pipeline.get("primary_issue"):
