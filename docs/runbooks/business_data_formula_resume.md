@@ -33,8 +33,15 @@ from both After and Wants, and NeedDaemonReload=no. New baselines retain both
 loaded dependency sets. For older baselines the prior directives are bound by
 the reviewed pre-change fragment digest. Their post-change After set must match
 the verified systemd installation: `-.mount`, `basic.target`, `network.target`,
-`sysinit.target`, `system.slice` and `systemd-journald.socket`. The reviewed
-plan retains the complete observed ordering set. It also verifies the original or independently proven
+`sysinit.target`, `system.slice` and `systemd-journald.socket`.
+Loading the complaints timer can add its name to the service's live After set
+while the original timers are being restored. For that extra entry the verifier
+checks the timer's pinned installed and packaged bytes, exact fragment path,
+empty drop-ins, loaded state, aggregate digest and sole Triggers service in both
+snapshots. The reviewed ordering and plan fingerprint stay stable. The receipt's
+unit snapshot records the full live After set. An ordering entry recorded in
+the original baseline still has to be present.
+The plan also verifies the original or independently proven
 formula pin and its live source hashes. When both units differ, the preceding
 private deployment claim must link this operation to the same window, original
 baseline, previously completed SHA, exact formula delta and live source hashes.
@@ -154,6 +161,13 @@ claim cannot pass the original baseline. Do not reset claim or rewrite baseline.
 Root may authorize a private recovery ONLY after independent review and trusted
 Gate PASS of the exact fix. This is no generic force/fallback command.
 
+The same private candidate procedure applies to a restoring
+`complaints_http_dependency_removal` operation on installed revision
+`bc8e625010b9669863e0b0abe6d37b209f0673df` when the only ordering difference is
+the proven complaints timer described above. Read back the existing transition
+and original reviewed plan, then continue the same operation. Check the retained
+receipt, the released barrier and every original timer pair on the host.
+
 The only additional service-state case is the canonical buyer collector which
 was `static/failed` (exit-code/status 1) in the original hold, then completed as
 `static/inactive/dead`, PID 0, exited 0/success because its restored original
@@ -264,9 +278,12 @@ with the original completed deploy owner, expected SHA, window, original baselin
 installed artifact and native formula hashes. Explicit runtime/env/systemd paths
 remain actual native authority, never candidate fixture defaults. The candidate
 must never impersonate the installed app or supply replacement runtime metadata.
-Save exact same-operation preview privately, root reviews its fingerprint and
-full evidence, then submit one apply and use same-ID status/readback for any
-uncertain result. Partial recovery requires the SAME reviewed candidate. Saved
+For a window still held before its first apply, save the exact preview privately
+and review its fingerprint and full evidence. For an existing restoring
+transition, read its status and compare the original private plan and actor to the
+persisted record. Continue with that plan, fingerprint, actor and operation ID.
+Submit one apply and read back the same operation after any uncertain result.
+Further attempts with the private recovery use the same reviewed candidate. Saved
 committed/released schemas remain compatible with the original installed helper
 and native wakeup; no fresh candidate receipt format is invented. After proven
 resume, a fresh native pause/window and ordinary canonical release can deploy the
