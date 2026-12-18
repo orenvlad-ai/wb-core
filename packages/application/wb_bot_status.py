@@ -367,8 +367,15 @@ def _time(stamp):
         return 0
 
 
+def _read(path):
+    # A receipt is atomically replaced. Size and mtime can both survive a
+    # replacement, so include the file identity when caching its projection.
+    stat = path.stat()
+    return _read_revision(path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns), stat.st_size)
+
+
 @lru_cache(maxsize=4096)
-def _read(path, mtime, length):
+def _read_revision(path, revision, length):
     if length > 256 * 1024:
         return {}
     receipt = json.loads(path.read_text())
@@ -434,8 +441,7 @@ def _session_times(directory, directory_mtime):
         if not re.fullmatch("[a-f0-9]{32}", path.stem):
             continue
         try:
-            stat = path.stat()
-            row = _read(path, stat.st_mtime_ns, stat.st_size)
+            row = _read(path)
             slot = _time(row.get("slot"))
             if not slot or row.get("manual"):
                 continue
@@ -472,8 +478,7 @@ def recent(runtime):
             if directory == store.root and not re.fullmatch("[a-f0-9]{32}", path.stem):
                 continue
             try:
-                stat = path.stat()
-                row = _read(path, stat.st_mtime_ns, stat.st_size)
+                row = _read(path)
                 if row and row.get("execution") in {"accepted", "running"}:
                     # Detect a lost owner even if the file itself has not changed.
                     row = _cycle_event(path, store.read(path.stem))
