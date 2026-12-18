@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, unquote, urlparse
@@ -88,7 +90,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
     automation_schedules_state: list[dict[str, object]] = [
         {
             "id": "canonical-auto-0",
-            "enabled": False,
+            "enabled": True,
             "local_time_hhmm": "12:00",
             "timezone": "Asia/Yekaterinburg",
             "timezone_label": "Екатеринбург",
@@ -111,6 +113,13 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
     history_reload_before_activation: dict[str, object] = {}
     page_url = base_url + DEFAULT_SHEET_WEB_VITRINA_UI_PATH
     with sync_playwright() as playwright:
+        # The trusted PR plan can prioritize a changed smoke ahead of the
+        # shared browser setup. Keep using the pinned Playwright build.
+        if os.environ.get("GITHUB_ACTIONS") == "true" and not Path(playwright.chromium.executable_path).is_file():
+            subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
+                check=True, timeout=600,
+            )
         browser = playwright.chromium.launch(headless=True)
         # Seed the corrupt values once. An init script runs on every document
         # and child frame, including frames created during the reload under test.
@@ -644,6 +653,25 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 "() => document.querySelector('[data-feedbacks-auto-runtime-state]')?.textContent.includes('Работает')"
             )
             assert not page.locator("[data-feedbacks-auto-runtime-meta]").is_visible()
+            page.wait_for_selector("[data-feedbacks-auto-off]")
+            page.evaluate("""() => {
+                const bar = document.getElementById("wbCoreMaintenanceBarrier") ||
+                    document.body.appendChild(document.createElement("div"));
+                bar.id = "wbCoreMaintenanceBarrier";
+                bar.dataset.tone = "warning";
+                window.dispatchEvent(new Event("wb-core-maintenance-visual"));
+            }""")
+            assert "Пауза на время обслуживания" in page.locator("[data-feedbacks-auto-runtime-state]").inner_text()
+            assert page.locator("[data-feedbacks-auto-run-now]").is_disabled()
+            assert page.locator("[data-feedbacks-auto-schedules-body] input:enabled").count() == 0
+            assert page.locator("[data-feedbacks-auto-delete]").first.is_disabled()
+            assert page.locator("[data-feedbacks-auto-off]").first.is_disabled()
+            assert page.locator("[data-feedbacks-auto-log-schedule]").first.is_enabled()
+            page.evaluate("""() => {
+                delete document.getElementById("wbCoreMaintenanceBarrier").dataset.tone;
+                window.dispatchEvent(new Event("wb-core-maintenance-visual"));
+            }""")
+            assert "Работает" in page.locator("[data-feedbacks-auto-runtime-state]").inner_text()
             page.locator('[data-feedbacks-subpanel="automation"] details > summary').first.click()
             if "Таймер запусков" not in page.locator(
                 "[data-feedbacks-auto-runtime-meta]"
