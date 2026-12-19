@@ -660,7 +660,7 @@ def _buyer_source_input(entrypoint, receipt):
 
 
 def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
-    """Only the owning admitted worker calls this; no external-stage retries."""
+    """Only the owning admitted worker calls this. Never replay completed stages."""
     from packages.application.business_data_heavy_admission import require_heavy_owner
     if require_heavy_owner(entrypoint.runtime.runtime_dir).operation != 'cycle':
         raise RuntimeError('owned cycle heavy admission is required')
@@ -742,7 +742,19 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         return proof
     def fbs_generation():
         nonlocal fbs
-        proof = entrypoint._cycle_fbs_generation()
+        try:
+            proof = entrypoint._cycle_fbs_generation()
+        except FbsGenerationFailure as exc:
+            first = exc.diagnostic()
+            if (recovery_day is not None or not first.get('stock_amount_only') or not first['registry_run_sequence']
+                    or current_business_date_iso(entrypoint.now_factory()) != receipt['business_date']):
+                raise
+            # One new full pair, only before warehouse work. Keep the rejected
+            # attempt in this stage even if the second collection is interrupted.
+            stage = next(s for s in receipt['stages'] if s['stage'] == 'fbs_generation')
+            stage['fbs_recheck'] = {k: first[k] for k in ('registry_run_id', 'registry_run_sequence', 'reason_codes')}
+            store.write(receipt)
+            proof = entrypoint._cycle_fbs_generation(recheck_of=first['registry_run_sequence'])
         fbs = dict(proof.versions)
         return proof
     def final_ready():
