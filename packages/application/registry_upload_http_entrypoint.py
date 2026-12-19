@@ -3260,7 +3260,7 @@ class RegistryUploadHttpEntrypoint:
                 warnings.append({'source_key': 'canonical_finance_weekly', 'policy': result['status']})
             return StageProof(versions, tuple(warnings))
 
-    def _cycle_fbs_generation(self):
+    def _cycle_fbs_generation(self, *, recheck_of=None):
         from packages.application.wb_fbs_warehouse_registry import REGISTRY_RUNS_TABLE, STOCK_RUNS_TABLE, _complete_source_generation
         from packages.application.official_fbs_stock_read import read_complete_official_fbs_stock
         from packages.application.ready_publication import readonly, canonical, digest
@@ -3268,7 +3268,9 @@ class RegistryUploadHttpEntrypoint:
         expected_day = current_business_date_iso(self.now_factory())
         with readonly(self.runtime.db_path) as conn:
             prior = conn.execute(f'SELECT coalesce(max(run_sequence),0) FROM {REGISTRY_RUNS_TABLE}').fetchone()[0]
-        self.wb_fbs_warehouse_registry.collect()  # Exactly one attempt; never last-good as new collection.
+        if recheck_of is not None and prior != recheck_of:
+            raise FbsGenerationFailure(None, 'generation_binding_mismatch')
+        self.wb_fbs_warehouse_registry.collect()
         observed_now = self.now_factory()
         with readonly(self.runtime.db_path) as conn:
             latest = conn.execute(f'SELECT * FROM {REGISTRY_RUNS_TABLE} ORDER BY run_sequence DESC LIMIT 1').fetchone()
