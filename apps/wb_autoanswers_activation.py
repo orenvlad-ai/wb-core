@@ -1331,6 +1331,10 @@ def run(*, action: str, runtime_dir: Path) -> dict[str, Any]:
             ):
                 raise RuntimeError("initial schema preparation requires persisted master-switch OFF")
             capacity = _prepare_backup_capacity(runtime_dir)
+            if bool(quiesce.get("applied")) and not locked_before.get("isolated_store_exists"):
+                from apps.supplier_financial_source_migration import initialize_pristine_store
+
+                initialize_pristine_store(runtime_dir)
             repository = AutoanswersRepository(runtime_dir=runtime_dir, schema_lock_held=True)
             financial_sources: dict[str, Any] = {"status": "not_requested"}
             if bool(quiesce.get("applied")):
