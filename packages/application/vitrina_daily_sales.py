@@ -18,6 +18,14 @@ from packages.application.sheet_vitrina_v1_our_wb_costs import (
 
 CONTRACT = "wb_daily_sales_coverage_v1"
 METRICS = {SKU, TOTAL}
+# WB also labels these settlements «Продажа». Only a pair of explicit
+# zeros proves that no sale units or gross sales belong in the breakdown.
+ZERO_UNIT_SETTLEMENTS = (
+    "Компенсация скидки по программе лояльности",
+    "Возмещение за выдачу и возврат товаров на ПВЗ",
+    "Коррекция компенсации скидки по программе лояльности",
+    "Корректировка эквайринга",
+)
 REASONS = {
     "canonical_cost_table_missing": "Нет данных о складской себестоимости.",
     "canonical_cost_non_positive": "Нет положительной себестоимости на дату продажи.",
@@ -116,6 +124,8 @@ def admission_for(block):
 
 
 def _amount(value):
+    if isinstance(value, str) and "_" in value:
+        raise ValueError("invalid gross sales")
     result = Decimal(str(value))
     if not result.is_finite() or result < 0 or result > 10**14:
         raise ValueError("invalid gross sales")
@@ -126,6 +136,11 @@ def _units(value):
     if type(value) is not int or value < 0:
         raise ValueError("invalid sold quantity")
     return value
+
+
+def legacy_invalid(detail):
+    # The old writer discarded all items at the first zero-quantity sale.
+    return isinstance(detail, dict) and len(detail) == 1 and detail.get("invalid") is True
 
 
 class SalesBreakdown:
@@ -154,11 +169,13 @@ class SalesBreakdown:
             for row in rows:
                 if str(row.get("docTypeName") or "").casefold() == "продажа":
                     qty = _amount(row.get("quantity"))
+                    gross = _amount(row.get("retailPriceWithDisc"))
+                    if qty == gross == 0 and row.get("sellerOperName") in ZERO_UNIT_SETTLEMENTS:
+                        continue
                     if not qty or qty != int(qty):
-                        return {"invalid": True}
-                    _amount(row.get("retailPriceWithDisc"))
+                        return {"version": CONTRACT, "invalid": True}
         except (ValueError, InvalidOperation):
-            return {"invalid": True}
+            return {"version": CONTRACT, "invalid": True}
         items = [[nm, code, reason, units, format(amount, "f")]
                  for (nm, code, reason), (units, amount) in sorted(self.buckets.items())]
         return {"version": CONTRACT, "items": items,
@@ -190,6 +207,41 @@ def _reconcile(items, metrics, coverage):
             and estimated == _amount(coverage["estimated_sales_revenue_rub"]))
 
 
+def _complete_batch(block, reader, row):
+    prefix = block._raw_pointer_table(reader).removesuffix("wb_finance_daily_pointers")
+    raw = reader.execute(f"""SELECT content_hash,row_count,terminal_status
+        FROM {prefix}wb_finance_daily_batches
+        WHERE seller_id=? AND report_day=? AND batch_id=?""",
+        (block.seller_id, row["report_day"], row["pointer_batch"])).fetchone()
+    return bool(raw and tuple(raw) == (row["pointer_hash"], row["pointer_count"], 204)
+                and row["pointer_count"] and row["week_start"] == row["week_end"] == row["report_day"]
+                and row["formula_version"] is not None)
+
+
+def recheck_legacy_sales(block, reader, row):
+    """Recover a lost split only from the accepted raw rows and exact COGS decisions."""
+    from packages.application.wb_finance_daily import _source_hash
+    day = row["report_day"]
+    coverage = json.loads(row["coverage_json"])
+    if not legacy_invalid(coverage.get("vitrina_sales")) or not _complete_batch(block, reader, row):
+        return None
+    rows = [json.loads(item[0]) for item in reader.execute(
+        """SELECT raw_json FROM wb_finance_daily_current_rows
+            WHERE seller_id=? AND week_start=? AND week_end=? ORDER BY report_id,rrd_id""",
+        (block.seller_id, day, day))]
+    if len(rows) != row["raw_row_count"] or _source_hash(rows) != row["content_hash"]:
+        return None
+    sales = SalesBreakdown()
+    cogs = block._calculate_cogs(reader, rows, date.fromisoformat(day), daily_sales=sales)
+    if not (cogs["cost_state_hash"] == row["cost_state_hash"] == coverage["cost_state_hash"]):
+        return None
+    detail = sales.finish(rows, row["batch_id"], row["cost_state_hash"])
+    if not detail.get("invalid") and not _reconcile(detail["items"], json.loads(row["metrics_json"]), coverage):
+        return None
+    coverage["vitrina_sales"] = detail
+    return json.dumps(coverage, ensure_ascii=False, sort_keys=True)
+
+
 def _fact(row):
     metrics = json.loads(row["metrics_json"])
     coverage = json.loads(row["coverage_json"])
@@ -206,7 +258,7 @@ def _fact(row):
         return {"status": "error"}
     detail = coverage.get("vitrina_sales") or {}
     if isinstance(detail, dict) and detail.get("invalid"):
-        return {"status": "error"}
+        return {"status": "stale" if legacy_invalid(detail) else "error"}
     items = None
     try:
         if (detail.get("version") == CONTRACT and _reconcile(detail["items"], metrics, coverage)
@@ -247,14 +299,7 @@ def _admit(block, reader, row, dependency, snapshot, admission):
     if row["status"] not in ("completed", "loaded_preliminary"):
         return {"status": "error"}
     day = row["report_day"]
-    prefix = block._raw_pointer_table(reader).removesuffix("wb_finance_daily_pointers")
-    raw = reader.execute(f"""SELECT content_hash,row_count,terminal_status
-        FROM {prefix}wb_finance_daily_batches
-        WHERE seller_id=? AND report_day=? AND batch_id=?""",
-        (block.seller_id, day, row["pointer_batch"])).fetchone()
-    if (not raw or tuple(raw) != (row["pointer_hash"], row["pointer_count"], 204)
-            or not row["pointer_count"] or row["week_start"] != day or row["week_end"] != day
-            or row["formula_version"] is None):
+    if not _complete_batch(block, reader, row):
         return {"status": "stale"}
     if day in admission:
         if admission[day] != _binding(block, row):

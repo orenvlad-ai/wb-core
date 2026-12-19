@@ -255,6 +255,20 @@ def _ready_dependency(epoch, contract):
     reader = contract.get("buyer_history_reader_transition", {})
     revision = epoch
     guard = contract.get("rolling_retention_transition", {})
+    # Existing daily-sales cells are tied to the accepted Finance breakdown
+    # by separate receipts. The fixed split must not reopen native READY days.
+    settlements = contract.get("sales_settlements_transition", {})
+    if revision == settlements.get("to"):
+        prior = settlements.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "vitrina_daily_sales", "wb_finance_daily", "web_vitrina_history_live_adapter")}
+        if (set(settlements) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != settlements.get("from") or revision != guard.get("to"):
+            return epoch
     if revision == guard.get("to"):
         prior = guard.get("previous_hashes", {})
         added = ["packages/application/day_publication_projection.py",

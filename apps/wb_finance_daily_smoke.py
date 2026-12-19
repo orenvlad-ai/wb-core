@@ -211,6 +211,22 @@ def _split_backup_contract() -> None:
             assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert backup.execute("SELECT COUNT(*) FROM wb_finance_daily_current_rows").fetchone()[0] == len(_rows(day))
 
+        # The optional recheck must follow the split pointer and never require
+        # access to source rows through the operational writer.
+        from packages.application import vitrina_daily_sales as sales
+        rows = _rows(day)
+        rows.append(dict(rows[0], rrdId=99, quantity=0, retailPriceWithDisc=0,
+                         sellerOperName="Корректировка эквайринга", forPay=0, acquiringFee=1))
+        batch = block._store_complete_raw(day, rows, "sha256:split")["batch_id"]
+        with patch.object(sales.SalesBreakdown, "finish", return_value={"invalid": True}):
+            block.project_pointer(day)
+        before = block.build_daily_payload()
+        assert sales.load_days(block, [str(day)])[str(day)]["status"] == "stale"
+        assert block.repair_visible_projections()["days"] == before["days"]
+        fact = sales.load_days(block, [str(day)])[str(day)]
+        assert (fact["batch"], fact["units"], fact["amount"]) == (batch, 0, "0.0000")
+        assert fact["items"] == [["101", "VC101", "covered", 3, "360"]]
+
 
 def _retro_cap_repair_contract() -> None:
     with TemporaryDirectory(prefix="wb-finance-daily-cap-") as tmp:

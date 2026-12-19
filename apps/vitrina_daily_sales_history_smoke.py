@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps import sheet_vitrina_v1_cycle_wiring_smoke as wiring
-from apps.vitrina_daily_sales_smoke import add_cost, example, sale
+from apps.vitrina_daily_sales_smoke import add_cost, example, sale, settlements
 from packages.application import vitrina_daily_sales as sales, vitrina_daily_sales_history as history
 from packages.application.registry_upload_http_entrypoint import RegistryUploadHttpEntrypoint
 from packages.application.supplier_shipments import SupplierShipmentsBlock
@@ -127,7 +127,8 @@ class HistoryTests(unittest.TestCase):
         self.vector = self.base["consumed"]
         self.config = self.run_fixture.config
         contract = json.loads(self.config.runtime_contract.read_text())
-        self.assertEqual(self.config.formula_epoch, contract["rolling_retention_transition"]["to"])
+        self.assertEqual(self.config.formula_epoch, contract["sales_settlements_transition"]["to"])
+        self.assertEqual(contract["sales_settlements_transition"]["from"], contract["rolling_retention_transition"]["to"])
         self.assertEqual(contract["rolling_retention_transition"]["from"], contract["day_closure_transition"]["to"])
         self.assertEqual(contract["day_closure_transition"]["from"], contract["fulfillment_transition"]["to"])
         self.assertEqual(contract["fulfillment_transition"]["from"], contract["daily_sales_transition"]["to"])
@@ -378,6 +379,41 @@ runpy.run_path(sys.argv[1], run_name='__main__')
 
     def test_interrupted_archive_correction_retries_only_that_day(self):
         self.switch_race("interrupted", wiring.NOW + timedelta(days=16))
+
+    def test_corrected_split_replaces_only_the_diagnostic_for_the_same_batch(self):
+        rows = example(DAY) + settlements(DAY)
+        batch = self.daily._store_complete_raw(DAY, rows, "sha256:test")["batch_id"]
+        with patch.object(sales.SalesBreakdown, "finish", return_value={"invalid": True}):
+            self.daily.project_pointer(DAY)
+        # Publish the old writer's error on the original batch.
+        with patch.object(sales, "legacy_invalid", return_value=False):
+            self.assertEqual(self.refresh(), "published")
+        old = self.store._current()["current"]
+        self.check([None] * 6)
+        self.assertEqual(self.get()[0][1]["status"], "error")
+        with sales.publication_scope():
+            self.assertEqual(self.daily.repair_visible_projections()["status"], "ok")
+            with patch.object(WbFinanceDailyBlock, "_cost_source_hash", side_effect=AssertionError("raw scan")):
+                self.assertTrue(history.needs_refresh(self.store, self.store.edition(), self.runtime, wiring.NOW))
+                self.assertEqual(self.refresh(), "published")
+                self.assertFalse(history.needs_refresh(self.store, self.store.edition(), self.runtime, wiring.NOW))
+                self.assertEqual(self.refresh(), "unchanged")
+        corrected = self.store._current()["current"]
+        self.check([810.51, 635.51, 175, 0, 635.51, 175])
+        total = self.get()[0][1]
+        self.assertEqual((total["batch"], total["units"]), (batch, 3))
+        self.assertEqual([(i["nm_id"], i["units"], i["rub"]) for i in total["issues"]],
+                         [("102", 2, "635.51"), ("103", 1, "175")])
+        for nm in (102, 103):
+            add_cost(self.daily.db_path, nm, SOURCE)
+        self.assertEqual(self.daily.repair_visible_projections()["status"], "ok")
+        self.assertEqual(self.refresh(), "published")
+        self.check([0] * 6)
+        final = self.get()[0][1]
+        self.assertEqual((final["batch"], final["units"], final["issues"]), (batch, 0, []))
+        self.assertEqual(self.get(pin=corrected)[0][1], total)
+        self.check([None] * 6, old)
+        self.assertEqual(self.get(pin=old)[0][1]["status"], "error")
 
     def test_revision_archive_retry_and_pin(self):
         initial = [810.51, 635.51, 175, 0, 635.51, 175]
