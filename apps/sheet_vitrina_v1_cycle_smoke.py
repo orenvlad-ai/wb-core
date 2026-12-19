@@ -411,12 +411,12 @@ class CycleTests(unittest.TestCase):
 
     def test_fbs_quantity_recheck_before_warehouse(self):
         from apps import wb_fbs_complete_snapshot_smoke as fixture
-        from packages.application.wb_fbs_warehouse_registry import WbFbsWarehouseRegistry
+        from packages.application.wb_fbs_warehouse_registry import REGISTRY_RUNS_TABLE, WbFbsWarehouseRegistry
 
         for index, (mode, retry, succeeds) in enumerate((
             ('stable', False, True), ('amount', True, True), ('twice', True, False),
             ('failed', False, False), ('provenance', False, False),
-            ('mixed', False, False), ('midnight', False, False),
+            ('mixed', False, False), ('midnight', False, False), ('midnight_wait', False, False),
         )):
             with self.subTest(mode=mode), TemporaryDirectory() as tmp:
                 db = Path(tmp) / 'operational.sqlite3'
@@ -435,7 +435,7 @@ class CycleTests(unittest.TestCase):
                 sources = []
 
                 def acquire(**kwargs):
-                    condition = 'amount' if mode in ('twice', 'mixed', 'midnight') else mode
+                    condition = 'amount' if mode in ('twice', 'mixed', 'midnight', 'midnight_wait') else mode
                     if sources:
                         self.assertEqual(len(sources), 1)
                         condition = 'amount' if mode == 'twice' else 'stable'
@@ -450,8 +450,11 @@ class CycleTests(unittest.TestCase):
 
                 fake._cycle_fbs_generation = acquire
                 receipt, lock = self.accepted(key='quantity-' + mode, slot=f'2026-09-29T{10+index}:00:00+00:00')
+                def tick(seconds):
+                    clock.value += timedelta(seconds=seconds, days=int(mode == 'midnight_wait'))
                 try:
-                    with heavy_admitted(self.root, operation='cycle'):
+                    with heavy_admitted(self.root, operation='cycle'), patch(
+                            'packages.application.sheet_vitrina_v1_cycle.sleep', side_effect=tick):
                         if succeeds:
                             run_cycle(fake, self.store, receipt, self.config, lambda _: None)
                         else:
@@ -464,9 +467,21 @@ class CycleTests(unittest.TestCase):
                 self.assertEqual(len(sources), 1 + retry)
                 for source in sources:
                     self.assertEqual(source.calls, {fixture.MOSCOW_WAREHOUSE_ID: 2, fixture.ORENBURG_WAREHOUSE_ID: 2})
+                self.assertNotIn('rollover', saved)
                 self.assertEqual('fbs_recheck' in stage, retry)
                 if retry:
                     self.assertEqual(stage['fbs_recheck']['registry_run_sequence'], 2)
+                if mode == 'amount':
+                    with closing(sqlite3.connect(db)) as conn:
+                        conn.row_factory = sqlite3.Row
+                        rejected = dict(conn.execute(
+                            f'SELECT * FROM {REGISTRY_RUNS_TABLE} WHERE run_sequence=2').fetchone())
+                    self.assertTrue(FbsGenerationFailure(rejected).amount_only())
+                    self.assertFalse(FbsGenerationFailure(dict(rejected, error='other; stock sources stable')).amount_only())
+                    scope = json.loads(rejected['catalog_scope_json'])
+                    scope['generation_diagnostics']['stock_confirmation_count'] += 1
+                    rejected['catalog_scope_json'] = json.dumps(scope)
+                    self.assertFalse(FbsGenerationFailure(rejected).amount_only())
                 self.assertEqual(fake.events.count('api_sources'), 1)
                 self.assertEqual(fake.events.count('finance_sources'), 1)
                 self.assertEqual(fake.events.count('warehouse'), int(succeeds))

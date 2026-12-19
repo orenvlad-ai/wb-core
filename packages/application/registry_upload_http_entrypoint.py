@@ -3268,12 +3268,9 @@ class RegistryUploadHttpEntrypoint:
         expected_day = current_business_date_iso(self.now_factory())
         with readonly(self.runtime.db_path) as conn:
             prior = conn.execute(f'SELECT coalesce(max(run_sequence),0) FROM {REGISTRY_RUNS_TABLE}').fetchone()[0]
-        if recheck_of is None:
-            self.wb_fbs_warehouse_registry.collect()
-        elif prior == recheck_of:
-            self.wb_fbs_warehouse_registry.collect(recheck_of=recheck_of)
-        else:
+        if recheck_of is not None and prior != recheck_of:
             raise FbsGenerationFailure(None, 'generation_binding_mismatch')
+        self.wb_fbs_warehouse_registry.collect()
         observed_now = self.now_factory()
         with readonly(self.runtime.db_path) as conn:
             latest = conn.execute(f'SELECT * FROM {REGISTRY_RUNS_TABLE} ORDER BY run_sequence DESC LIMIT 1').fetchone()

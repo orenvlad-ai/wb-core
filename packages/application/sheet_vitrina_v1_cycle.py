@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from time import sleep
 from uuid import uuid4
 
 from packages.application.ready_publication import canonical, digest, readonly
@@ -79,6 +80,26 @@ class FbsGenerationFailure(CycleStageFailure):
     def diagnostic(self):
         from packages.application.wb_fbs_warehouse_registry import fbs_generation_failure
         return fbs_generation_failure(self._latest, self._reason_code)
+
+    def amount_only(self):
+        # The registry records every failed completeness/stability check in
+        # error. A false stability flag is named by its key with spaces.
+        row = self._latest or {}
+        if (self._reason_code != 'generation_incomplete' or row.get('status') != 'partial'
+                or row.get('complete') != 0 or row.get('error') != 'stock sources stable'):
+            return False
+        proof = self.diagnostic()
+        pairs = proof['stock_confirmations']
+        return bool(proof['registry_run_id'] and proof['registry_run_sequence']
+            and proof['reason_codes'] == ['stock_amount_changed', 'stock_sources_unstable']
+            and proof['stability'] == {'registry_stable': True, 'catalog_stable': True,
+                'warehouse_scope_stable': True, 'stock_sources_stable': False}
+            and pairs and len(pairs) == proof['stock_confirmation_count']
+            and any(p.get('amount_change_count', 0) > 0 for p in pairs)
+            and all(p.get('first_complete') and p.get('confirmation_complete')
+                    and p.get('identity_change_count') == p.get('provenance_change_count') == 0
+                    and p['reason_codes'] == (['stock_amount_changed'] if p.get('amount_change_count') else [])
+                    for p in pairs))
 
 
 @dataclass(frozen=True)
@@ -745,10 +766,15 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         try:
             proof = entrypoint._cycle_fbs_generation()
         except FbsGenerationFailure as exc:
-            first = exc.diagnostic()
-            if (recovery_day is not None or not first.get('stock_amount_only') or not first['registry_run_sequence']
+            if (recovery_day is not None or not exc.amount_only()
                     or current_business_date_iso(entrypoint.now_factory()) != receipt['business_date']):
                 raise
+            # Registry IDs use a clock with second precision. Start a fresh pair
+            # on a new tick even when the rejected collection was very fast.
+            sleep(1)
+            if current_business_date_iso(entrypoint.now_factory()) != receipt['business_date']:
+                raise
+            first = exc.diagnostic()
             # One new full pair, only before warehouse work. Keep the rejected
             # attempt in this stage even if the second collection is interrupted.
             stage = next(s for s in receipt['stages'] if s['stage'] == 'fbs_generation')

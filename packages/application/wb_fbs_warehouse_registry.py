@@ -273,11 +273,7 @@ def fbs_generation_failure(latest, reason_code='generation_incomplete'):
             for item in changes[:10] if isinstance(item, dict)] if isinstance(changes, list) else []
         proofs.append(safe)
     run_id = latest.get('run_id')
-    amount_only = (reason_code == 'generation_incomplete' and latest.get('status') == 'partial'
-        and latest.get('complete') == 0 and details.get('stock_amount_only') is True
-        and codes == ['stock_amount_changed', 'stock_sources_unstable'])
     return {'error_code': 'fbs_new_complete_generation_missing',
-        **({'stock_amount_only': True} if amount_only else {}),
         'reason_code': reason_code,
         'reason_codes': codes or ['generation_incomplete'],
         'registry_run_id': run_id if isinstance(run_id, str) and re.fullmatch(r'fbsreg_[0-9a-f]{28}', run_id) else None,
@@ -501,7 +497,7 @@ class WbFbsWarehouseRegistry:
             else lambda: bool(writer_enabled)
         )
 
-    def collect(self, *, recheck_of: int | None = None) -> dict[str, Any]:
+    def collect(self) -> dict[str, Any]:
         """Admit the full source/commit lifetime under its explicit runtime root."""
         from packages.application.business_data_heavy_admission import heavy_admitted
         if self.runtime_dir is None:
@@ -510,19 +506,16 @@ class WbFbsWarehouseRegistry:
         require_source_dispatch(self.runtime_dir)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         with heavy_admitted(self.runtime_dir, operation='official_fbs'):
-            return self._collect_admitted(recheck_of=recheck_of)
+            return self._collect_admitted()
 
-    def _collect_admitted(self, *, recheck_of: int | None = None) -> dict[str, Any]:
+    def _collect_admitted(self) -> dict[str, Any]:
         """Capture one stable exact-catalog generation before one short local write."""
         from packages.application.business_data_heavy_admission import require_heavy_owner
         require_heavy_owner(self.runtime_dir)
         started_at = self._now()
-        identity = f"{started_at}:{self._now()}"
-        if recheck_of is not None:
-            # The runtime clock has second precision. Separate an immediate
-            # recheck from its rejected run without changing ordinary IDs.
-            identity += f":recheck:{recheck_of}"
-        run_id = "fbsreg_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:28]
+        run_id = "fbsreg_" + hashlib.sha256(
+            f"{started_at}:{self._now()}".encode("utf-8")
+        ).hexdigest()[:28]
         registry_rows: list[dict[str, Any]] = []
         office_count = 0
         catalog_scope: dict[str, Any] = {
@@ -643,14 +636,6 @@ class WbFbsWarehouseRegistry:
             for key, value in stability.items():
                 if not value:
                     failure_reasons.append(key.replace("_", " "))
-            # Decide on the full acquisition, before reducing it to bounded diagnostics.
-            # Neither incomplete scopes nor unreported warehouses can qualify.
-            confirmation_reasons = sorted({code for proof in confirmation_proofs for code in proof['reason_codes']})
-            amount_only = (
-                not stability["stock_sources_stable"] and len(failure_reasons) == 1
-                and len(confirmation_proofs) == len(stock_runs) == len(stock_confirmation_runs)
-                and confirmation_reasons == ['stock_amount_changed']
-            )
             if not source_complete:
                 for stock in stock_runs:
                     stock["complete"] = False
@@ -696,8 +681,7 @@ class WbFbsWarehouseRegistry:
                     "policy_version": COMPLETE_CATALOG_OMISSION_ZERO_POLICY,
                     "catalog_scope": {**catalog_scope, "stability": stability,
                         "generation_diagnostics": {
-                            "reason_codes": confirmation_reasons,
-                            **({"stock_amount_only": True} if amount_only else {}),
+                            "reason_codes": sorted({code for proof in confirmation_proofs for code in proof['reason_codes']}),
                             "stock_confirmations": confirmation_proofs,
                             "stock_confirmation_count": stock_confirmation_count,
                             "catalog_comparison": catalog_comparison}},
