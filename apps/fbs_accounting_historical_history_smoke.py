@@ -371,11 +371,11 @@ class HistoricalHistory(unittest.TestCase):
         from packages.application.warehouse_functional_lock import warehouse_functional_job_lock
         with warehouse_functional_job_lock(runtime.runtime_dir):
             finance=_recalculate_downstream_finance_cost(runtime)
-            result=operations.reconcile(runtime,request_ids=['native:new-late-receipt'],finance_receipt=finance,
+            result=operations.reconcile(runtime,request_ids=[fixture.request_id],finance_receipt=finance,
                 economics_receipt=accounting.current_publication_receipt(runtime,now=fixture.now),now=fixture.now)
         self.assertEqual(result['processed_count'],0)
         with ready.readonly(fixture.db) as conn:
-            source=conn.execute('SELECT state,recovery_operation_id FROM sheet_vitrina_v1_ff_pool_document_requests WHERE request_id=?',('native:new-late-receipt',)).fetchone()
+            source=conn.execute('SELECT state,recovery_operation_id FROM sheet_vitrina_v1_ff_pool_document_requests WHERE request_id=?',(fixture.request_id,)).fetchone()
             self.assertEqual(source['state'],'posted')
             self.assertEqual(conn.execute('SELECT lifecycle_state FROM sheet_vitrina_v1_recovery_operations WHERE operation_id=?',(source['recovery_operation_id'],)).fetchone()[0],'mutation_running')
 
@@ -465,7 +465,7 @@ class HistoricalHistory(unittest.TestCase):
                 # locks; reacquire a genuine warehouse owner before finalize.
                 with warehouse_functional_job_lock(runtime.runtime_dir):completed=finalize(runtime,config=config,now=fixture.now)
             self.assertEqual(completed['status'],'complete')
-            accepted=read_acceptance(fixture.db,'native:new-late-receipt')
+            accepted=read_acceptance(fixture.db,fixture.request_id)
             self.assertEqual(accepted['state'],'completed')
             self.assertEqual(accepted['processing_receipt']['native_recovery']['lifecycle_state'],'retained')
             self.assertTrue(accepted['processing_receipt']['publication_verified'])

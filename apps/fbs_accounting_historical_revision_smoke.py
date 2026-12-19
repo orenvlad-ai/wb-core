@@ -189,13 +189,110 @@ def late(facts=(), *, end=END, identity="late", day=DAY, facility="A", pool="FBS
     return captured(end, [*facts, value], basis, fbo, (quantities or {}).get(end))
 
 
+def _seed_guided_receipt(path, *, shipment_id, posted_at):
+    """Synthetic supplier, cutover and current pool aggregate for a real guided posting."""
+    from types import SimpleNamespace
+    from apps import supplier_ff_checklist_fixture as evidence
+    from apps.fbs_accounting_historical_history_smoke import complete_local_metadata
+    from apps.fbs_accounting_historical_stages_smoke import seed_native_version
+    from apps.our_wb_costs_smoke import _seed_guided_payment, SUPPLIER_BARCODE
+    from packages.application.ff_pool_cutover import MANIFESTS_TABLE
+    from packages.application.supplier_preparation_intents import begin_source_change, finish_source_change
+    from packages.application.warehouse_functional import ensure_warehouse_functional_schema
+    from packages.application.warehouse_business_projection import (
+        ensure_warehouse_business_projection_schema, ensure_functional_version_business_time_schema,
+    )
+    complete_local_metadata(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("""UPDATE sheet_vitrina_v1_nomenclature_items SET our_sku='SKU-1',
+            nomenclature_name='Synthetic',barcode=?,purchase_price_yuan=18 WHERE nm_id=1""", (SUPPLIER_BARCODE,))
+        conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_shipments(
+            shipment_id,created_at,updated_at,shipment_date,actual_shipment_date,order_status,
+            invoice_no,invoice_date,currency,approx_yuan_rate,target_facility_id,product_qty_total,
+            product_amount_total,extras_amount_total,invoice_amount_total,declared_invoice_total,
+            match_status,warnings_json,errors_json,cny_payment_currency_rub_cost,cny_bank_fee_rub,
+            cny_calculation_status,cny_calculated_at)
+            VALUES(?,'2026-06-20T10:00:00Z',?,'2026-06-20','2026-08-31','in_transit',
+            'LOCAL-1000','2026-06-20','CNY',11,'A',1000,18000,0,18000,18000,
+            'all_matched','[]','[]','198000','100','ok',?)""", (shipment_id, evidence.NOW, evidence.NOW))
+        conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_shipment_lines(
+            line_id,shipment_id,line_type,sort_order,barcode,internal_sku,internal_nm_id,internal_name,
+            qty,unit_price,amount,currency,match_status,manual_override,raw_json)
+            VALUES('LOCAL-product',?,'product',1,?,'SKU-1',1,'Synthetic',1000,18,18000,'CNY',
+            'matched_by_barcode',0,'{}')""", (shipment_id, SUPPLIER_BARCODE))
+        conn.commit()
+        _seed_guided_payment(SimpleNamespace(db_path=path), shipment_id, cny=18000, rub=198000)
+        before = begin_source_change(conn, [shipment_id])
+        # 198,000 goods + 1,400 freight + 500 customs + 90 and 10 in fees.
+        evidence.documents(conn, shipment_id, freight=1400, duties=500)
+        evidence.split_fee(conn, shipment_id)
+        finish_source_change(conn, before)
+        columns = conn.execute(f"PRAGMA table_info({MANIFESTS_TABLE})").fetchall()
+        opening = {r[1]: (0 if r[2] == 'INTEGER' else 'fixture') for r in columns}
+        opening.update(cutover_id='local-opening', manifest_digest=fingerprint('opening'),
+                       deployed_sha='a'*40, cutover_at=evidence.NOW, business_date=evidence.DAY,
+                       feature_epoch=1, created_at=evidence.NOW, manifest_json='{}')
+        conn.execute(f"INSERT INTO {MANIFESTS_TABLE} ({','.join(opening)}) VALUES ({','.join('?' for _ in opening)})",
+                     tuple(opening.values()))
+
+        # Upgrade the minimal stock-reader tables to a native active version.
+        for name in ("functional_versions", "functional_balances", "business_projection_current_rows", "wb_snapshots"):
+            conn.execute("DROP TABLE sheet_vitrina_v1_warehouse_" + name)
+        ensure_warehouse_functional_schema(conn)
+        ensure_warehouse_business_projection_schema(conn)
+        ensure_functional_version_business_time_schema(conn)
+        day, version = posted_at[:10], "native-before-receipt"
+        stamp = day + "T11:00:00Z"
+        seed_native_version(conn, day=day, version=version, stamp=stamp, live_shipment=shipment_id)
+        conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,?,?)", (version, stamp))
+        conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_wb_sync_status VALUES(1,?,?,NULL,?,?)",
+                     (stamp, stamp, version, stamp))
+
+
+def _guided_receipt(path, *, shipment_id, request_id, business_date, posted_at, advancing_clock, actor):
+    from packages.application.ff_pool_documents import FfPoolDocumentService
+    from packages.application.ff_pool_surfaces import FfPoolSurface
+    from packages.application.operator_warehouse_documents import confirm_source
+
+    _seed_guided_receipt(path, shipment_id=shipment_id, posted_at=posted_at)
+    stamp = datetime.fromisoformat(posted_at.replace('Z', '+00:00'))
+    ticks = iter(range(1, 1000))
+
+    def clock():
+        if advancing_clock:
+            return (stamp + timedelta(seconds=next(ticks))).isoformat().replace('+00:00', 'Z')
+        return posted_at
+
+    surface = FfPoolSurface(db_path=path, runtime_dir=path.parent, timestamp_factory=clock)
+    form = surface.china_acceptance_form(shipment_id)
+    assert [item['status'] for item in form['checklist']['items']] == ['ok'] * 7, form['checklist']
+    preview = surface.accept_china_form(dict(request_id=request_id, shipment_id=shipment_id,
+        source_revision=form['source_revision'], business_date=business_date, facility_id='A', mode='FBS'),
+        actor='fixture-operator')
+    assert preview['confirm_allowed'], preview
+    request_id = preview['request_id']
+    assert Decimal(preview['preview']['summary']['capital_normalization']['canonical_total_rub']) == 200000
+    confirm_source(surface, request_id, actor=actor)
+    service = FfPoolDocumentService(db_path=path, runtime_dir=path.parent, timestamp_factory=clock,
+                                    resume=False, bootstrap=False)
+    service.post(request_id, defer_replay=True)
+    status = service.status(request_id=request_id)
+    assert status['state'] == 'posted', status
+    history = surface.china_acceptance_form(shipment_id, history=True)
+    assert history['accepted'] and history['request_id'] == request_id
+    assert history['receipt_summary'] == dict(canonical_total_rub='200000.00', accepted_quantity=1000,
+                                             expected_quantity=1000)
+    return dict(primary_document_id=status['document']['document_id'])
+
+
 def native_writer_fixture(path, *, end=END, receipt_source_type=None, receipt_source_id=None, service_receipt=False,
                           advancing_receipt_clock=False, confirmation_actor=None):
     """LOCAL TEST DB only: real builder/_apply_plan + capture_current/_documents.
 
-    The official stock fixture supplies synthetic registry/stock evidence. Its
-    two minimal pool tables are replaced with the actual native schema before
-    posting; no runtime/service constructor or production path is used.
+    The official stock fixture supplies synthetic registry and stock evidence.
+    service_receipt posts through the real guided form and operator service.
+    All writes target this disposable local fixture.
     """
     from apps.web_vitrina_official_fbs_smoke import fixture as stock_fixture
     from packages.application.ff_pool_documents import (
@@ -231,6 +328,10 @@ def native_writer_fixture(path, *, end=END, receipt_source_type=None, receipt_so
     conn.execute("UPDATE sheet_vitrina_v1_wb_fbs_stock_snapshot_rows SET amount=1000 WHERE nm_id=1")
 
     def post(name, kind, manifest, posted_at, business_date=DAY):
+        if name == 'new-late-receipt' and service_receipt:
+            return _guided_receipt(path, shipment_id=receipt_source_id or 'selected-shipment',
+                request_id='native:' + name, business_date=business_date, posted_at=posted_at,
+                advancing_clock=advancing_receipt_clock, actor=confirmation_actor)
         request = dict(request_id="native:" + name, request_identity=fingerprint(name), client_request_id=name,
             document_kind=kind, state="accepted", source_system="synthetic-native", source_type="fixture:" + kind,
             source_id=name, source_revision="revision:" + name, idempotency_epoch=1, actor="fixture-operator",
@@ -243,26 +344,6 @@ def native_writer_fixture(path, *, end=END, receipt_source_type=None, receipt_so
         columns = list(request)
         conn.execute(f"INSERT INTO {REQUESTS_TABLE}({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",
                      tuple(request.values()))
-        if name=='new-late-receipt' and service_receipt:
-            # LOCAL actual service creates its own before-images, mutation
-            # recovery owner and immutable accepted confirmation BEFORE post.
-            # This is a generic receipt, not a guided supplier-service witness.
-            conn.commit()
-            from apps.fbs_accounting_historical_history_smoke import complete_local_metadata
-            from packages.application.ff_pool_documents import FfPoolDocumentService
-            from packages.application.operator_warehouse_documents import confirm_source
-            from types import SimpleNamespace
-            complete_local_metadata(path)
-            stamp=datetime.fromisoformat(posted_at.replace('Z','+00:00'))
-            ticks=iter(range(1,1000))
-            clock=(lambda:(stamp+timedelta(seconds=next(ticks))).isoformat().replace('+00:00','Z')) if advancing_receipt_clock else (lambda:posted_at)
-            service=FfPoolDocumentService(db_path=path,runtime_dir=path.parent,timestamp_factory=clock,resume=False,bootstrap=False)
-            service.process_request(request['request_id'])
-            confirm_source(SimpleNamespace(db_path=path,runtime_dir=path.parent,_now=clock),request['request_id'],actor=confirmation_actor)
-            service.post(request['request_id'],defer_replay=True)
-            status=service.status(request_id=request['request_id'])
-            assert status['state']=='posted',status
-            return dict(primary_document_id=status['document']['document_id'])
         plan = _build_posting_plan(conn, request=request, manifest=manifest, epoch=1,
                                    intrinsic_only=bool(name == "new-late-receipt" and receipt_source_type))
         _apply_plan(conn, request=request, plan=plan, epoch=1, posted_at=posted_at)

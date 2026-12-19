@@ -30,7 +30,6 @@ from packages.application.ff_pool_documents import DOCUMENTS_TABLE, REQUESTS_TAB
 from packages.application.fbs_snapshot_cost import canonical, fingerprint
 from packages.application.warehouse_functional_lock import warehouse_functional_job_lock
 
-REQUEST = 'native:new-late-receipt'
 NOW = publication_fixture.NOW
 
 
@@ -43,9 +42,10 @@ class BackdatedDocuments(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.db = self.fixture.db
+        self.request_id = self.fixture.request_id
         self.runtime = SimpleNamespace(db_path=self.db, runtime_dir=self.fixture.runtime)
         with ready.readonly(self.db) as conn:
-            self.confirmation_before = dict(conn.execute(f'SELECT * FROM {operations.TABLE} WHERE request_id=?', (REQUEST,)).fetchone())
+            self.confirmation_before = dict(conn.execute(f'SELECT * FROM {operations.TABLE} WHERE request_id=?', (self.request_id,)).fetchone())
 
     def status(self):
         return ready.publication_status(self.db, operation_id='local-late-publication', attempt_id='1')
@@ -69,7 +69,7 @@ class BackdatedDocuments(unittest.TestCase):
                 source.update(changes.pop('source'))
                 changes.update(source_json=canonical(source), source_digest=fingerprint(source))
             changes = {**{k: row[k] for k in ('source_json', 'source_digest', 'accepted_at', 'actor')}, **changes}
-            conn.execute(f'UPDATE {operations.TABLE} SET '+','.join(k+'=?' for k in changes)+' WHERE request_id=?', (*changes.values(), REQUEST))
+            conn.execute(f'UPDATE {operations.TABLE} SET '+','.join(k+'=?' for k in changes)+' WHERE request_id=?', (*changes.values(), self.request_id))
             # Restore the exact native immutability fence so publication
             # refusals prove changed source bytes, not merely a missing trigger.
             operations.ensure_schema(conn)
@@ -80,8 +80,8 @@ class BackdatedDocuments(unittest.TestCase):
 
     def test_real_advancing_native_clocks_distinct_confirmer_and_exact_raw_proof(self):
         with ready.readonly(self.db) as conn:
-            request = dict(conn.execute(f'SELECT * FROM {REQUESTS_TABLE} WHERE request_id=?', (REQUEST,)).fetchone())
-            accepted = dict(conn.execute(f'SELECT * FROM {operations.TABLE} WHERE request_id=?', (REQUEST,)).fetchone())
+            request = dict(conn.execute(f'SELECT * FROM {REQUESTS_TABLE} WHERE request_id=?', (self.request_id,)).fetchone())
+            accepted = dict(conn.execute(f'SELECT * FROM {operations.TABLE} WHERE request_id=?', (self.request_id,)).fetchone())
             doc = dict(conn.execute(f'SELECT * FROM {DOCUMENTS_TABLE} WHERE document_id=?', (request['posted_document_id'],)).fetchone())
             staged = staging._confirmation(conn, self.fixture.cap, self.fixture.plan['receipt_document_ids'])
         self.assertLess(revision._time(request['accepted_at']), revision._time(accepted['accepted_at']))
@@ -90,7 +90,7 @@ class BackdatedDocuments(unittest.TestCase):
         self.assertNotEqual(accepted['actor'], request['actor'])
         self.assertEqual(json.loads(accepted['source_json'])['preview_actor'], request['actor'])
         self.assertEqual(staged[doc['document_id']]['request']['posted_at'], request['posted_at'])
-        self.assertEqual(self.fixture.manifest['operator_confirmation'][REQUEST]['accepted_at'], accepted['accepted_at'])
+        self.assertEqual(self.fixture.manifest['operator_confirmation'][self.request_id]['accepted_at'], accepted['accepted_at'])
         before_docs = self.document_image()
         result = self.fixture.publish()
         self.assertEqual(result['status'], 'published')
@@ -114,7 +114,7 @@ class BackdatedDocuments(unittest.TestCase):
         for field, value in cases:
             with self.subTest(field=field, value=value):
                 cap = deepcopy(self.fixture.cap)
-                cap['native_requests_by_id'][REQUEST][field] = value
+                cap['native_requests_by_id'][self.request_id][field] = value
                 result = revision.build_historical_revision_plan(self.fixture.book, cap,
                     receipt_document_ids=self.fixture.plan['receipt_document_ids'])
                 self.assertEqual(result['status'], 'blocked', result)
@@ -131,10 +131,10 @@ class BackdatedDocuments(unittest.TestCase):
 
     def test_equivalent_aware_offset_is_valid_and_stays_exact_pinned(self):
         with ready.readonly(self.db) as conn:
-            actual = conn.execute(f'SELECT accepted_at FROM {operations.TABLE} WHERE request_id=?', (REQUEST,)).fetchone()[0]
+            actual = conn.execute(f'SELECT accepted_at FROM {operations.TABLE} WHERE request_id=?', (self.request_id,)).fetchone()[0]
         offset = revision._time(actual).astimezone(timezone(timedelta(hours=3))).isoformat()
         self.confirmation(accepted_at=offset)
-        self.assertEqual(self.verify_confirmation()[REQUEST]['accepted_at'], offset)
+        self.assertEqual(self.verify_confirmation()[self.request_id]['accepted_at'], offset)
         # The same instant cannot replace the raw authority of an existing intent.
         with self.assertRaises(ValueError):
             self.fixture.publish()
@@ -154,7 +154,7 @@ class BackdatedDocuments(unittest.TestCase):
                         f"UPDATE {operations.TABLE} SET accepted_at='foreign' WHERE request_id=?",
                         f"UPDATE {REQUESTS_TABLE} SET actor='foreign' WHERE request_id=?"):
                 with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
-                    conn.execute(sql, (REQUEST,))
+                    conn.execute(sql, (self.request_id,))
 
     def test_missing_primary_document_has_explicit_confirmation_error(self):
         capture = deepcopy(self.fixture.cap)
@@ -181,7 +181,7 @@ class BackdatedDocuments(unittest.TestCase):
         self.assertFalse(recovered['finance_complete'])
         self.assertFalse(recovered['history_complete'])
         self.assertFalse(recovered['operator_complete'])
-        self.assertNotEqual(operations.read_acceptance(self.db, REQUEST)['state'], 'completed')
+        self.assertNotEqual(operations.read_acceptance(self.db, self.request_id)['state'], 'completed')
 
     def test_prepared_recovery_changed_source_refuses_same_intent(self):
         self.prepared()
@@ -270,7 +270,7 @@ class BackdatedDocuments(unittest.TestCase):
         self.assertEqual(self.document_image(), before_docs)
         self.assertEqual(accounting.load(self.fixture.runtime, version=self.fixture.before), (self.fixture.book, self.fixture.before))
         self.assertIsNotNone(cycle.pending_receipt(entry.runtime))
-        self.assertNotEqual(operations.read_acceptance(self.db, REQUEST)['state'], 'completed')
+        self.assertNotEqual(operations.read_acceptance(self.db, self.request_id)['state'], 'completed')
 
     def test_actual_owned_http_route_ordinary_fallback_only_on_none(self):
         entry = self.owned_entrypoint()

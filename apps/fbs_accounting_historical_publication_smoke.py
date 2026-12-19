@@ -55,14 +55,24 @@ class HistoricalPublication(unittest.TestCase):
             conn.execute("INSERT INTO registry_upload_current_state VALUES(1,'fixture-v1','local-active')")
             conn.execute('CREATE TABLE IF NOT EXISTS registry_upload_config_v2(bundle_version,nm_id,display_name,display_order)')
             conn.execute(f"INSERT INTO {ready.TABLE}(bundle_version,as_of_date,plan_json,activated_at,snapshot_id,plan_version,refreshed_at) VALUES(?,?,?,?,?,?,?)",("fixture-v1",days[-1],_serialize_sheet_vitrina_plan(envelope),NOW.isoformat(),"fixture-snapshot","fixture-plan",NOW.isoformat()))
-            request=conn.execute(f"SELECT * FROM {REQUESTS_TABLE} WHERE request_id='native:new-late-receipt'").fetchone()
-            native=_build_posting_plan(conn,request=request,manifest=json.loads(request["request_payload_json"]),epoch=1,intrinsic_only=True)
-            source={k:request[k] for k in operations.SOURCE_KEYS}
-            source.update(manifest=json.loads(request["request_payload_json"]),effect=operations.effect(native),effect_digest=fingerprint(operations.effect(native)),preview_actor=request['actor'])
-            # Actual immutable accepted-source schema; no service recovery or
-            # guided legacy completion is claimed by this local fixture.
-            conn.execute(f"INSERT OR IGNORE INTO {operations.TABLE}(request_id,source_json,source_digest,accepted_at,actor,state,updated_at) VALUES(?,?,?,?,?,'processing',?)",
-                         (request["request_id"],canonical(source),fingerprint(source),request["accepted_at"],request["actor"],request["accepted_at"]))
+            receipt_id, = self.plan['receipt_document_ids']
+            request=conn.execute(f"SELECT * FROM {REQUESTS_TABLE} WHERE posted_document_id=?",(receipt_id,)).fetchone()
+            self.request_id=request['request_id']
+            if getattr(self, 'service_receipt', False):
+                # Only the immutable confirmation recorded by the service is admissible here.
+                self.assertEqual(request['client_request_id'], 'native:new-late-receipt')
+                self.assertEqual(request['source_system'], 'supplier_registry')
+                self.assertEqual(request['source_type'], 'china_acceptance_form')
+                self.assertIsNotNone(conn.execute(f"SELECT 1 FROM {operations.TABLE} WHERE request_id=?",
+                                                  (self.request_id,)).fetchone())
+            else:
+                native=_build_posting_plan(conn,request=request,manifest=json.loads(request["request_payload_json"]),epoch=1,intrinsic_only=True)
+                source={k:request[k] for k in operations.SOURCE_KEYS}
+                source.update(manifest=json.loads(request["request_payload_json"]),effect=operations.effect(native),effect_digest=fingerprint(operations.effect(native)),preview_actor=request['actor'])
+                # Actual immutable accepted-source schema; no service recovery or
+                # guided legacy completion is claimed by this local fixture.
+                conn.execute(f"INSERT OR IGNORE INTO {operations.TABLE}(request_id,source_json,source_digest,accepted_at,actor,state,updated_at) VALUES(?,?,?,?,?,'processing',?)",
+                             (request["request_id"],canonical(source),fingerprint(source),request["accepted_at"],request["actor"],request["accepted_at"]))
             conn.commit()
             staging.ensure_staging_schema(conn)
         self.manifest=self.prepare()
