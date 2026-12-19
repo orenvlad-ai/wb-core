@@ -248,22 +248,36 @@ def run():
                     assert frame.locator("body").evaluate("() => document.activeElement.dataset.cardItem") == identity
                     results.append({"viewport":[width,height], "before":before, "dialog":box})
                     page.close()
-                # The direct page and an inaccessible parent retain native modal
-                # positioning; same-origin enhancement must not cross this boundary.
-                for path, selector in [(DEFAULT_SETTINGS_UI_PATH+"?embedded=1", None), ("/sku-frame-cross-origin", "iframe")]:
-                    page = context.new_page()
-                    page.set_viewport_size({"width":1280, "height":800})
-                    page.on("pageerror", lambda error: errors.append(str(error)))
-                    page.goto(f"http://127.0.0.1:{config.port}"+path)
-                    scope = page.frame_locator(selector) if selector else page
-                    scope.locator("#nomenclatureRows [data-card-item]").first.click()
-                    expect(scope.locator("#skuCardDialog")).to_be_visible()
-                    assert not scope.locator("#skuCardDialog").evaluate("e => e.classList.contains('is-viewport-positioned')")
-                    close = scope.locator("#skuCardClose").bounding_box()
-                    assert close and close["y"] >= 0 and close["y"]+close["height"] <= 800, close
-                    scope.locator("#skuCardClose").click()
-                    expect(scope.locator("#skuCardDialog")).not_to_be_visible()
-                    page.close()
+                # A directly opened page retains native modal positioning.
+                base = f"http://127.0.0.1:{config.port}"
+                page = context.new_page()
+                page.set_viewport_size({"width":1280, "height":800})
+                page.goto(base + DEFAULT_SETTINGS_UI_PATH + "?embedded=1")
+                page.locator("#nomenclatureRows [data-card-item]").first.click()
+                expect(page.locator("#skuCardDialog")).to_be_visible()
+                assert not page.locator("#skuCardDialog").evaluate("e => e.classList.contains('is-viewport-positioned')")
+                close = page.locator("#skuCardClose").bounding_box()
+                assert close and close["y"] >= 0 and close["y"]+close["height"] <= 800, close
+                page.locator("#skuCardClose").click()
+                expect(page.locator("#skuCardDialog")).not_to_be_visible()
+                page.close()
+
+                # The real settings response permits only same-origin ancestors. Distinguish
+                # a browser-enforced refusal from a missing route, HTTP error or timeout.
+                page = context.new_page()
+                child = f"http://localhost:{config.port}{DEFAULT_SETTINGS_UI_PATH}?embedded=1"
+                with page.expect_response(child) as response, page.expect_event(
+                    "requestfailed", predicate=lambda req: req.url == child and req.resource_type == "document"
+                ) as blocked:
+                    page.goto(base + "/sku-frame-cross-origin")
+                assert response.value.status == 200
+                headers = response.value.headers
+                assert headers["x-frame-options"] == "SAMEORIGIN"
+                assert "frame-ancestors 'self'" in {v.strip() for v in headers["content-security-policy"].split(";")}
+                assert blocked.value.failure == "net::ERR_BLOCKED_BY_RESPONSE", blocked.value.failure
+                expect(page.locator('iframe[title="Cross-origin settings"]')).to_have_count(1)
+                assert not any(frame.url == child for frame in page.frames)
+                page.close()
                 held_card_checks(context, f"http://127.0.0.1:{config.port}", runtime, evidence, results)
                 assert not errors, errors
                 assert not external, external
@@ -276,4 +290,4 @@ def run():
             server.shutdown()
             server.server_close()
             thread.join(5)
-    print("sku_catalog_iframe_browser_checks: OK (97 synthetic SKU, native shell, desktop/low/narrow, scroll, focus, Escape/button, reopen, resize, zoom, direct/cross-origin fallback, native held banner hit-test and live inset)")
+    print("sku_catalog_iframe_browser_checks: OK (97 synthetic SKU, native shell, desktop/low/narrow, scroll, focus, Escape/button, reopen, resize, zoom, direct fallback, cross-origin frame blocked, native held banner hit-test and live inset)")
