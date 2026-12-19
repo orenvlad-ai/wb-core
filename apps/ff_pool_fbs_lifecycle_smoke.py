@@ -405,18 +405,19 @@ def main() -> int:
                 """UPDATE sheet_vitrina_v1_supplier_shipments
                    SET approx_yuan_rate='10',currency='CNY',
                        product_qty_total='66000',
-                       product_amount_total='66000',
+                       product_amount_total='4623299.95',
                        extras_amount_total='0',
-                       invoice_amount_total='66000',
+                       invoice_amount_total='4623299.95', invoice_date='2026-08-09',
+                       declared_invoice_total='4623299.95',
                        updated_at='2026-08-15T04:00:00Z'
                    WHERE shipment_id=?""",
                 (SHIPMENT_ID,),
             )
             conn.execute(
                 """UPDATE sheet_vitrina_v1_supplier_shipment_lines
-                   SET qty=65999, unit_price='1', amount='65999', currency='CNY',
-                       invoice_price_yuan_snapshot='1',
-                       reference_purchase_price_yuan_snapshot='1'
+                   SET qty=65999, unit_price='70.05', amount='4623229.95', currency='CNY',
+                       invoice_price_yuan_snapshot='70.05',
+                       reference_purchase_price_yuan_snapshot='70.05'
                    WHERE shipment_id=? AND line_type='product'""",
                 (SHIPMENT_ID,),
             )
@@ -430,13 +431,24 @@ def main() -> int:
                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     "line_26gn527_2", SHIPMENT_ID, "product", 2, 103, 1,
-                    "1", "1", "CNY", "1", "1", 0,
+                    "70", "70", "CNY", "70", "70", 0,
                     "not_checked", "not_checked", "not_checked", "{}", "{}",
                 ),
             )
             conn.commit()
         from apps.our_wb_costs_smoke import _seed_guided_payment
-        _seed_guided_payment(runtime, SHIPMENT_ID, cny=66000, rub=660000, fee=0, day="2026-08-10")
+        from apps import supplier_ff_checklist_fixture as evidence
+        from packages.application import supplier_preparation_intents as intents
+
+        # The synthetic payment rate of 0.151 and 0.0949 RUB per unit of expenses
+        # yield the exact half-cent boundary checked below on both products.
+        _seed_guided_payment(runtime, SHIPMENT_ID, cny=Decimal("4623299.95"),
+                             rub=Decimal("698118.29245"), fee=0, day="2026-08-10")
+        with sqlite3.connect(runtime.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            before = intents.begin_source_change(conn, [SHIPMENT_ID])
+            evidence.documents(conn, SHIPMENT_ID, freight=5000, duties=1263.40)
+            intents.finish_source_change(conn, before)
         # Dense FBS requires the physical component to exist before any
         # receipt or reservation lifecycle writer may touch it.  This
         # historical cutover fixture predates the dense coordinator, so
@@ -457,11 +469,15 @@ def main() -> int:
             runtime_dir=runtime_dir,
             timestamp_factory=doc_clock,
         )
-        _shipment, _shipment_lines, shipment_revision = FfPoolSurface(
-            db_path=runtime.db_path,
-            runtime_dir=runtime_dir,
-            timestamp_factory=_DocClock(),
-        ).supplier_shipment_source(SHIPMENT_ID)
+        def checked_revision():
+            surface = FfPoolSurface(db_path=runtime.db_path, runtime_dir=runtime_dir, timestamp_factory=_DocClock())
+            form = surface.china_acceptance_form(SHIPMENT_ID)
+            checklist = {}
+            _, _, revision = surface.supplier_shipment_source(
+                SHIPMENT_ID, checklist=checklist, decisions=evidence.decisions(form["checklist"]))
+            return revision, checklist
+
+        shipment_revision, plan = checked_revision()
         guided_source_bytes = b"guided-26gn527-workbook-evidence"
         guided_source_sha256 = "sha256:" + hashlib.sha256(
             guided_source_bytes
@@ -481,6 +497,7 @@ def main() -> int:
             business_date="2026-08-15",
         )
         acceptance_manifest = {
+            "checklist": plan,
             "facility_id": "fac_moscow",
             "source_revision": shipment_revision,
             "allocations": [
@@ -490,7 +507,7 @@ def main() -> int:
                     "accepted_quantity": 2,
                     "quantity_fbs": 1,
                     "quantity_fbo": 1,
-                    "accepted_capital_rub": "20.0049",
+                    "accepted_capital_rub": "21.3449",
                     "discrepancy_type": "shortage",
                     "discrepancy_quantity": 65_997,
                     "identity_evidence_digest": "sha256:" + "9" * 64,
@@ -501,19 +518,13 @@ def main() -> int:
                     "accepted_quantity": 1,
                     "quantity_fbs": 1,
                     "quantity_fbo": 0,
-                    "accepted_capital_rub": "10.0049",
+                    "accepted_capital_rub": "10.6649",
                     "discrepancy_type": "none",
                     "discrepancy_quantity": 0,
                     "identity_evidence_digest": "sha256:" + "8" * 64,
                 },
             ],
-            "expenses": [
-                {
-                    "amount_rub": "2.00",
-                    "basis": "Фактическая приёмка",
-                    "metadata": {"allocation_scope": "both"},
-                }
-            ],
+            "expenses": [],
         }
         preview = service.accept_preview(
             identity=identity,
@@ -531,11 +542,11 @@ def main() -> int:
         ] == [103]
         assert preview["preview_manifest"]["capital_normalization"] == {
             "policy": "header_round_half_up_then_largest_fractional_remainder_nm_id",
-            "exact_total_rub": "30.0098",
-            "canonical_total_rub": "30.01",
+            "exact_total_rub": "32.0098",
+            "canonical_total_rub": "32.01",
             "total_residual_rub": "0.0002",
             "residual_owner_nm_ids": [101],
-            "capital_cents_by_nm": {"101": 2001, "103": 1000},
+            "capital_cents_by_nm": {"101": 2135, "103": 1066},
             "normalization_residual_rub_by_nm": {
                 "101": "0.0051",
                 "103": "-0.0049",
@@ -917,7 +928,7 @@ def main() -> int:
                 (str(preview["request_id"]),),
             ).fetchone()
             assert replay is not None
-            assert json.loads(replay[2])["canonical_total_rub"] == "30.01"
+            assert json.loads(replay[2])["canonical_total_rub"] == "32.01"
             receipt_snapshot = json.loads(
                 conn.execute(
                     """SELECT raw_json FROM sheet_vitrina_v1_ff_stock_operation_lines
@@ -925,7 +936,7 @@ def main() -> int:
                     (str(replay[0]),),
                 ).fetchone()[0]
             )["cost_snapshot"]
-            assert receipt_snapshot["capital_delta_rub"] == "20.01"
+            assert receipt_snapshot["capital_delta_rub"] == "21.35"
             assert receipt_snapshot["quality"] == "guided_acceptance_minor_unit"
             guided_readback = read_ff_pool_cutover_status(conn)["readback"]
             assert guided_readback["status"] == "pass", guided_readback
@@ -1018,17 +1029,13 @@ def main() -> int:
                          AND line.nm_id=101"""
                 ).fetchone()[0]
             )["cost_snapshot"]
-            assert Decimal(recovery_snapshot["capital_delta_rub"]) == Decimal("-20.01")
+            assert Decimal(recovery_snapshot["capital_delta_rub"]) == Decimal("-21.35")
             assert recovery_snapshot["quality"] == "guided_acceptance_recovery"
 
         # Recovery leaves the shipment reusable through a fresh source
         # revision; the recovered immutable request itself never reactivates.
-        _shipment, _shipment_lines, replacement_revision = FfPoolSurface(
-            db_path=runtime.db_path,
-            runtime_dir=runtime_dir,
-            timestamp_factory=_DocClock(),
-        ).supplier_shipment_source(SHIPMENT_ID)
-        replacement_manifest = dict(acceptance_manifest)
+        replacement_revision, plan = checked_revision()
+        replacement_manifest = dict(acceptance_manifest, checklist=plan)
         replacement_manifest["source_revision"] = replacement_revision
         replacement_source_bytes = b"guided-26gn527-replacement-workbook"
         replacement_request_revision = _guided_request_source_revision(

@@ -182,7 +182,8 @@ def assert_effect(conn, request, plan, *, before_physical=True):
 
 def assert_supplier_inputs(conn, request, *, preflight_snapshot):
     from packages.application.ff_pool_documents import FfPoolDocumentError
-    current = _supplier_input_snapshot(conn, request["source_id"])
+    current = _supplier_input_snapshot(conn, request["source_id"],
+                                       checklist=bool(json.loads(request["request_payload_json"]).get("checklist")))
     if current != preflight_snapshot:
         raise FfPoolDocumentError("supplier_source_revision_changed", "Стоимость поставки изменилась до проведения")
     if not exists(conn) or not conn.execute(f'SELECT 1 FROM {TABLE} WHERE request_id=?',(request['request_id'],)).fetchone():
@@ -258,7 +259,7 @@ def assert_reservations(conn, *, plan, epoch):
                                                "physical": physical, "reserved": str(reserved), "requested": debit})
 
 
-def _supplier_input_snapshot(conn, shipment_id):
+def _supplier_input_snapshot(conn, shipment_id, *, checklist=False):
     """Exact native cost inputs and canonical identity/overlapping barcode guards."""
     from packages.application.ff_pool_documents import _fingerprint
     from packages.application.our_wb_costs import (_selected_supplier_header_inputs, _selected_supplier_line_inputs,
@@ -278,8 +279,12 @@ def _supplier_input_snapshot(conn, shipment_id):
     # An unrelated SKU/name/time change does not become a source revision.
     identities=_canonical_nomenclature_identities(catalog,target_nm_ids=target_nm_ids)
     from packages.application.supplier_ff_bank_fees import bank_fee_inputs
-    _, bank = bank_fee_inputs(conn, shipment_id)
-    return _fingerprint({**({"bank_fee": bank} if bank is not None else {}),
+    operands, bank = bank_fee_inputs(conn, shipment_id)
+    extra = {}
+    if checklist:
+        from packages.application.supplier_ff_checklist import input_digest
+        extra["checklist"] = input_digest(conn, operands)
+    return _fingerprint({**extra, **({"bank_fee": bank} if bank is not None else {}),
         'header':_selected_supplier_header_inputs(_supplier_shipment_header_to_dict(header)),
         'state':{k:header[k] for k in ('shipment_id','updated_at','archived_at','order_status','actual_ff_acceptance_date')},
         'lines':[_selected_supplier_line_inputs(_supplier_shipment_line_to_dict(r)) for r in lines],
@@ -301,10 +306,15 @@ def confirm_source(surface, identity, *, actor=None):
             raise FfPoolDocumentError("operator_request_not_found", "Сохранённый запрос не найден")
     verified_shipment = None
     supplier_snapshot = None
-    if _is_guided_china_request(request):
+    if request["document_kind"] == "china_acceptance":
+        from packages.application.supplier_ff_checklist import recheck_guided
+        if not _is_guided_china_request(request) or request["source_system"] != "supplier_registry":
+            raise FfPoolDocumentError("guided_acceptance_required", "Откройте действующую форму приёмки поставки.")
         with closing(readonly(surface.db_path)) as conn:
-            supplier_snapshot = _supplier_input_snapshot(conn,request['source_id'])
-            shipment, _lines, revision = surface.supplier_shipment_source(request["source_id"], connection=conn)
+            verified_request = dict(request)
+            shipment, _lines, revision = recheck_guided(
+                surface, request, json.loads(request["request_payload_json"]), conn=conn)
+            supplier_snapshot = _supplier_input_snapshot(conn, request["source_id"], checklist=True)
         if request["source_revision"] != _guided_request_source_revision(supplier_source_revision=revision, source_sha256=request["source_sha256"]):
             raise FfPoolDocumentError("supplier_source_revision_changed", "Поставка или её стоимость изменились после проверки")
         verified_shipment = shipment
@@ -329,7 +339,8 @@ def confirm_source(surface, identity, *, actor=None):
         if verified_shipment:
             _require_guided_acceptance_activation(conn)
             current = conn.execute("SELECT shipment_id,updated_at,archived_at,order_status,actual_ff_acceptance_date FROM sheet_vitrina_v1_supplier_shipments WHERE shipment_id=?", (request["source_id"],)).fetchone()
-            if dict(current or {}) != verified_shipment or _supplier_input_snapshot(conn,request['source_id']) != supplier_snapshot:
+            if (dict(current or {}) != verified_shipment or dict(request) != verified_request
+                    or _supplier_input_snapshot(conn, request["source_id"], checklist=True) != supplier_snapshot):
                 raise FfPoolDocumentError("supplier_source_revision_changed", "Поставка изменилась после проверки")
             prior = conn.execute(f"SELECT request_id FROM {TABLE} WHERE json_extract(source_json,'$.document_kind')='china_acceptance' AND json_extract(source_json,'$.source_id')=?",(request['source_id'],)).fetchone()
             if prior:
@@ -467,7 +478,8 @@ def _post(service, row):
                 conn.rollback()
                 return
             assert_accepted_epoch(conn,request)
-            if source.get('supplier_input_snapshot') and _supplier_input_snapshot(conn,request['source_id']) != source['supplier_input_snapshot']:
+            if source.get('supplier_input_snapshot') and _supplier_input_snapshot(
+                    conn, request['source_id'], checklist=bool(source["manifest"].get("checklist"))) != source['supplier_input_snapshot']:
                 from packages.application.ff_pool_documents import FfPoolDocumentError
                 raise FfPoolDocumentError('supplier_source_revision_changed','Поставка или её стоимость изменились после подтверждения')
             plan = _build_posting_plan(conn, request=request, manifest=source['manifest'], epoch=_writer_epoch(conn))

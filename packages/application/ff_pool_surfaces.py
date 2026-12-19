@@ -8,7 +8,7 @@ feature epoch has been configured by a later activation change.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -1022,6 +1022,7 @@ class FfPoolSurface:
                 "quantity_fbo": sum(int(item.get("quantity_fbo") or 0) for item in allocations),
                 "discrepancy_quantity": sum(int(item.get("discrepancy_quantity") or 0) for item in allocations),
                 "capital_normalization": dict(preview.get("capital_normalization") or {}),
+                "checklist": request_manifest.get("checklist"),
             }
         overhead_date_current = True
         if str(row["document_kind"]) == "pool_overhead":
@@ -1156,6 +1157,15 @@ class FfPoolSurface:
             payload['confirm_allowed'] = (not payload['acceptance'] and bool(feature['writer_effective'])
                 and (state == 'ready' or technical)
                 and (row['document_kind'] != 'china_acceptance' or bool((payload.get('guided_acceptance_activation') or {}).get('effective'))))
+            if row["document_kind"] == "china_acceptance" and not payload["acceptance"]:
+                if not request_manifest.get("checklist") or request_manifest.get("expenses"):
+                    payload["confirm_allowed"] = False
+                    payload["confirmation_block_reason_code"] = "supplier_source_revision_changed"
+                    payload["confirmation_block_reason_ru"] = "Откройте приёмку заново для проверки документов."
+                if request_manifest.get("expenses"):
+                    from packages.application.supplier_ff_checklist import MANUAL_EXPENSE
+                    payload["confirmation_block_reason_code"] = "supplier_manual_expense"
+                    payload["confirmation_block_reason_ru"] = MANUAL_EXPENSE
         return _etagged(payload)
 
     def request_preview(
@@ -2138,12 +2148,19 @@ class FfPoolSurface:
             }
         return _etagged(response)
 
-    def china_acceptance_form(self, shipment_id: str) -> dict[str, Any]:
-        cost_snapshot = {}
-        shipment, lines, revision = self.supplier_shipment_source(shipment_id, cost_snapshot=cost_snapshot)
+    def china_acceptance_form(self, shipment_id: str, *, history: bool = False) -> dict[str, Any]:
+        from packages.application.supplier_ff_checklist import history_for_shipment
+        if history:
+            with closing(self._read()) as conn:
+                conn.execute("BEGIN")
+                return _etagged(history_for_shipment(conn, _identity_token(shipment_id, field="shipment_id")))
+        checklist, cost_snapshot = {}, {}
+        shipment, lines, revision = self.supplier_shipment_source(
+            shipment_id, cost_snapshot=cost_snapshot, checklist=checklist, inspect_only=True)
         return _etagged({
             "shipment_id": shipment["shipment_id"],
-            "bank_fee_status": cost_snapshot["component_status"]["bank_fee_rub"],
+            "bank_fee_status": cost_snapshot.get("component_status", {}).get("bank_fee_rub", "missing"),
+            "checklist": checklist,
             "source_revision": revision,
             "facilities": self._active_facilities_read(),
             "lines": [{key: item[key] for key in ("nm_id", "sku", "barcode", "quantity")} for item in lines],
@@ -2151,13 +2168,17 @@ class FfPoolSurface:
         })
 
     def accept_china_form(self, payload: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
-        if set(payload) - {"request_id", "shipment_id", "source_revision", "business_date", "facility_id", "mode", "rows", "expenses"}:
+        if set(payload) - {"request_id", "shipment_id", "source_revision", "business_date", "facility_id", "mode", "rows", "expenses", "checklist_decisions"}:
             raise FfPoolSurfaceError("acceptance_fields_not_allowed", "Состав и стоимость поставки определяются сервером.")
+        if payload.get("expenses"):
+            from packages.application.supplier_ff_checklist import MANUAL_EXPENSE
+            raise FfPoolSurfaceError("supplier_manual_expense", MANUAL_EXPENSE)
         selected_request = _request_id(payload.get("request_id"))
         selected_date = _date(payload.get("business_date"), field="business_date")
-        shipment, lines, revision = self.supplier_shipment_source(str(payload.get("shipment_id") or ""))
-        if revision != str(payload.get("source_revision") or ""):
-            raise FfPoolSurfaceError("supplier_source_revision_changed", "Поставка или её стоимость изменились. Откройте приёмку заново.", http_status=409)
+        checklist = {}
+        shipment, lines, revision = self.supplier_shipment_source(
+            str(payload.get("shipment_id") or ""), checklist=checklist,
+            decisions=payload.get("checklist_decisions", []), expected_revision=str(payload.get("source_revision") or ""))
         from packages.business_time import business_date_from_timestamp
 
         if selected_date > business_date_from_timestamp(self._now()):
@@ -2169,7 +2190,8 @@ class FfPoolSurface:
                 facility_id=str(payload.get("facility_id") or ""),
                 mode=str(payload.get("mode") or ""), rows=payload.get("rows"),
             )
-            manifest["expenses"] = payload.get("expenses") or []
+            manifest["checklist"] = checklist
+            manifest["expenses"] = []
             source_bytes = _json({key: value for key, value in payload.items() if key != "request_id"}).encode("utf-8")
             identity = DocumentIdentity(
                 request_id=selected_request, source_system="supplier_registry",
@@ -2199,9 +2221,13 @@ class FfPoolSurface:
         expenses: Iterable[Mapping[str, Any]] = (),
         actor: str,
     ) -> dict[str, Any]:
+        if list(expenses):
+            from packages.application.supplier_ff_checklist import MANUAL_EXPENSE
+            raise FfPoolSurfaceError("supplier_manual_expense", MANUAL_EXPENSE)
         selected_request = _request_id(request_id)
         selected_date = _date(business_date, field="business_date")
-        shipment, lines, source_revision = self.supplier_shipment_source(shipment_id)
+        checklist = {}
+        shipment, lines, source_revision = self.supplier_shipment_source(shipment_id, checklist=checklist)
         revision = _guided_request_source_revision(
             supplier_source_revision=source_revision,
             source_sha256=_sha256(workbook_bytes),
@@ -2223,8 +2249,9 @@ class FfPoolSurface:
                 source_filename=str(filename),
                 source_content_type=str(content_type),
                 shipment_lines=lines,
-                expenses=list(expenses),
+                expenses=[],
                 template_source_revision=source_revision,
+                checklist=checklist,
             )
         except FfPoolDocumentError as exc:
             raise _surface_from_document_error(exc) from exc
@@ -2332,7 +2359,11 @@ class FfPoolSurface:
 
     def china_template(self, shipment_id: str, *, facility_id: str = "") -> tuple[bytes, str]:
         self._require_schema_readonly()
-        _shipment, lines, source_revision = self.supplier_shipment_source(shipment_id)
+        checklist = {}
+        _shipment, lines, source_revision = self.supplier_shipment_source(shipment_id, checklist=checklist, inspect_only=True)
+        if checklist["status"] == "blocked":
+            raise FfPoolSurfaceError("supplier_checklist_blocked", "Сначала устраните расхождения в документах поставки.",
+                                     details={"checklist": checklist}, http_status=409)
         try:
             data = generate_china_acceptance_workbook(
                 facilities=self._active_facilities_read(),
@@ -2365,10 +2396,11 @@ class FfPoolSurface:
 
     def supplier_shipment_source(
         self, shipment_id: str, *, connection: sqlite3.Connection | None = None,
-        cost_snapshot: dict[str, Any] | None = None,
+        cost_snapshot: dict[str, Any] | None = None, checklist: dict[str, Any] | None = None,
+        inspect_only: bool = False, decisions: Any = (), expected_revision: str | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
         selected = _identity_token(shipment_id, field="shipment_id")
-        with (nullcontext(connection) if connection is not None else self._read()) as conn:
+        with (nullcontext(connection) if connection is not None else closing(self._read())) as conn:
             if connection is None:
                 conn.execute("BEGIN")
             tables = self._tables(conn)
@@ -2393,34 +2425,47 @@ class FfPoolSurface:
                    WHERE shipment_id=? AND line_type='product' ORDER BY sort_order,line_id""",
                 (selected,),
             ).fetchall()
-            if not source_rows:
-                raise FfPoolSurfaceError(
-                    "supplier_lines_unavailable",
-                    "Supplier shipment has no exact matched product lines",
+            try:
+                if not source_rows:
+                    raise FfPoolSurfaceError(
+                        "supplier_lines_unavailable",
+                        "Supplier shipment has no exact matched product lines",
+                    )
+                if "sheet_vitrina_v1_nomenclature_items" not in tables:
+                    raise FfPoolSurfaceError(
+                        "exact_identity_evidence_missing",
+                        "Supplier SKU requires canonical server-owned nomenclature evidence",
+                        details={"reason": "nomenclature_unavailable"},
+                        http_status=409,
+                    )
+                nomenclature_rows = conn.execute(
+                    """SELECT item_id,nm_id,barcode,barcodes_json
+                       FROM sheet_vitrina_v1_nomenclature_items
+                       WHERE is_active=1 AND is_hidden=0
+                       ORDER BY nm_id,item_id"""
+                ).fetchall()
+                lines = _resolve_supplier_lines_with_canonical_nomenclature(
+                    source_rows,
+                    nomenclature_rows,
                 )
-            if "sheet_vitrina_v1_nomenclature_items" not in tables:
-                raise FfPoolSurfaceError(
-                    "exact_identity_evidence_missing",
-                    "Supplier SKU requires canonical server-owned nomenclature evidence",
-                    details={"reason": "nomenclature_unavailable"},
-                    http_status=409,
-                )
-            nomenclature_rows = conn.execute(
-                """SELECT item_id,nm_id,barcode,barcodes_json
-                   FROM sheet_vitrina_v1_nomenclature_items
-                   WHERE is_active=1 AND is_hidden=0
-                   ORDER BY nm_id,item_id"""
-            ).fetchall()
-            lines = _resolve_supplier_lines_with_canonical_nomenclature(
-                source_rows,
-                nomenclature_rows,
-            )
-            if len(lines) != len(source_rows):
-                raise FfPoolSurfaceError(
-                    "ambiguous_supplier_cost_rows",
-                    "Один артикул встречается в нескольких строках инвойса. Уточните состав до приёмки.",
-                    http_status=409,
-                )
+                if len(lines) != len(source_rows):
+                    raise FfPoolSurfaceError(
+                        "ambiguous_supplier_cost_rows",
+                        "Один артикул встречается в нескольких строках инвойса. Уточните состав до приёмки.",
+                        http_status=409,
+                    )
+            except FfPoolSurfaceError:
+                if not inspect_only or checklist is None:
+                    raise
+                from packages.application.supplier_ff_checklist import checked_preview
+                revision, _ = checked_preview(
+                    conn, shipment=dict(shipment), lines=[], preview=None, checklist=checklist,
+                    runtime_dir=self.runtime_dir, inspect_only=True, expected_revision=None, decisions=[])
+                invoice = checklist["items"][0]
+                invoice["status"] = "blocked"
+                invoice["messages"].append("Проверьте состав инвойса, количество и сопоставление товаров с артикулами.")
+                return dict(shipment), [], revision
+            from packages.application.supplier_ff_checklist import DATA_ERRORS
             try:
                 from packages.application.our_wb_costs import OurWbCostBlock
 
@@ -2428,13 +2473,25 @@ class FfPoolSurface:
                     runtime=_PinnedSupplierCostSources(conn),
                     timestamp_factory=self.timestamp_factory,
                 ).preview_supplier_ff_cost_layer(selected)
-            except (TypeError, ValueError) as exc:
-                raise FfPoolSurfaceError(
-                    "supplier_capital_unavailable",
-                    "China acceptance requires a complete exact supplier cost preview",
-                    details={"reason": str(exc)[:240]},
-                    http_status=409,
-                ) from exc
+            except DATA_ERRORS as exc:
+                if not inspect_only or checklist is None:
+                    raise FfPoolSurfaceError(
+                        "supplier_capital_unavailable",
+                        "Не удалось подтвердить себестоимость. Проверьте документы и распределение.",
+                        http_status=409,
+                    ) from exc
+                preview = None
+            if checklist is not None:
+                from packages.application.supplier_ff_checklist import checked_preview
+                revision, preview = checked_preview(
+                    conn, shipment=dict(shipment), lines=lines, preview=preview, checklist=checklist,
+                    runtime_dir=self.runtime_dir, inspect_only=inspect_only,
+                    expected_revision=expected_revision, decisions=[] if decisions == () else decisions,
+                )
+                if inspect_only and checklist["status"] == "blocked":
+                    if preview and cost_snapshot is not None:
+                        cost_snapshot.update(preview)
+                    return dict(shipment), lines, revision
             status = preview["source_status"]
             if {"supplier_bank_fee_incomplete", "missing_bank_fee_allocation"}.intersection(status["missing_reasons"]):
                 raise FfPoolSurfaceError(
@@ -2470,7 +2527,8 @@ class FfPoolSurface:
                 item["capital_rub"] = canonical_decimal_text(total_capital)
                 if nm_id in fractions:
                     item["capital_fraction"] = fractions[nm_id]
-            revision = _fingerprint({"shipment": dict(shipment), "lines": lines, "cost_inputs_hash": preview["inputs_hash"]})
+            if checklist is None:
+                revision = _fingerprint({"shipment": dict(shipment), "lines": lines, "cost_inputs_hash": preview["inputs_hash"]})
             return dict(shipment), lines, revision
 
     def inventory_catalog(self) -> tuple[list[dict[str, Any]], str]:
@@ -2732,15 +2790,17 @@ class FfPoolSurface:
 
 class _PinnedSupplierCostSources:
     """Only read existing parsed supplier operands from one query-only snapshot."""
-    def __init__(self, connection):
+    def __init__(self, connection, *, receipt_fee_policy=None):
         self.connection=connection
+        self.receipt_fee_policy = receipt_fee_policy
 
     def load_supplier_shipment(self, shipment_id):
         from packages.application.registry_upload_db_backed_runtime import _supplier_shipment_header_to_dict, _supplier_shipment_line_to_dict
         header=self.connection.execute('SELECT * FROM sheet_vitrina_v1_supplier_shipments WHERE shipment_id=?',(shipment_id,)).fetchone()
         if header is None: return None
         lines=self.connection.execute('SELECT * FROM sheet_vitrina_v1_supplier_shipment_lines WHERE shipment_id=? ORDER BY sort_order,line_id',(shipment_id,)).fetchall()
-        return {'header':_supplier_shipment_header_to_dict(header),'lines':[_supplier_shipment_line_to_dict(row) for row in lines]}
+        return {'header':_supplier_shipment_header_to_dict(header),'lines':[_supplier_shipment_line_to_dict(row) for row in lines],
+                '_receipt_fee_policy': self.receipt_fee_policy}
 
     def list_supplier_financial_documents(self, shipment_id):
         from packages.application.registry_upload_db_backed_runtime import _supplier_financial_document_to_dict

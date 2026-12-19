@@ -984,6 +984,7 @@ class FfPoolDocumentService:
         shipment_lines: Iterable[Mapping[str, Any]],
         expenses: Iterable[Mapping[str, Any] | ExpenseLine] = (),
         template_source_revision: str = "",
+        checklist: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         from packages.application.ff_pool_documents_xlsx import (
             FfPoolXlsxError,
@@ -1000,6 +1001,8 @@ class FfPoolDocumentService:
                 shipment_lines=lines,
                 source_revision=str(template_source_revision or identity.source_revision),
             )
+            if checklist is not None:
+                manifest["checklist"] = dict(checklist)
             manifest["expenses"] = [
                 asdict(item) if isinstance(item, ExpenseLine) else dict(item)
                 for item in expenses
@@ -1183,11 +1186,10 @@ class FfPoolDocumentService:
                 else:
                     from packages.application.ff_pool_surfaces import FfPoolSurface
 
-                    _shipment, _lines, current_source_revision = FfPoolSurface(
-                        db_path=self.db_path,
-                        runtime_dir=self.runtime_dir,
-                        timestamp_factory=self.timestamp_factory,
-                    ).supplier_shipment_source(str(row["source_id"]))
+                    from packages.application.supplier_ff_checklist import recheck_guided
+                    surface = FfPoolSurface(db_path=self.db_path, runtime_dir=self.runtime_dir,
+                                            timestamp_factory=self.timestamp_factory)
+                    _shipment, _lines, current_source_revision = recheck_guided(surface, row, manifest)
                     manifest_source_revision = str(
                         manifest.get("source_revision") or ""
                     )
@@ -1784,12 +1786,16 @@ class FfPoolDocumentService:
 
             cost_snapshot = {}
             with closing(readonly(self.db_path)) as conn:
-                preflight_snapshot = _supplier_input_snapshot(conn, request["source_id"])
-                _shipment, _lines, current_source_revision = FfPoolSurface(
-                    db_path=self.db_path,
-                    runtime_dir=self.runtime_dir,
-                    timestamp_factory=self.timestamp_factory,
-                ).supplier_shipment_source(str(request["source_id"]), connection=conn, cost_snapshot=cost_snapshot)
+                from packages.application.operator_warehouse_documents import exists, TABLE
+                from packages.application.supplier_ff_checklist import recheck_guided
+                current_checklist = bool(manifest.get("checklist"))
+                preflight_snapshot = _supplier_input_snapshot(conn, request["source_id"], checklist=current_checklist)
+                legacy = not current_checklist and exists(conn) and conn.execute(
+                    f"SELECT 1 FROM {TABLE} WHERE request_id=?", (request_id,)).fetchone()
+                surface = FfPoolSurface(db_path=self.db_path, runtime_dir=self.runtime_dir,
+                                        timestamp_factory=self.timestamp_factory)
+                _shipment, _lines, current_source_revision = recheck_guided(
+                    surface, request, manifest, conn=conn, cost_snapshot=cost_snapshot, accepted_legacy=bool(legacy))
             manifest_source_revision = str(manifest.get("source_revision") or "")
             expected_request_revision = _guided_request_source_revision(
                 supplier_source_revision=manifest_source_revision,

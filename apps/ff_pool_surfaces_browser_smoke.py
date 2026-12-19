@@ -105,6 +105,8 @@ def main() -> None:
                         f"http://127.0.0.1:{config.port}",
                         screenshot_path,
                         overhead_upload_path,
+                        runtime,
+                        clock,
                     )
                 finally:
                     browser.close()
@@ -236,6 +238,8 @@ def _run(
     base: str,
     screenshot_path: Path,
     overhead_upload_path: Path,
+    runtime: RegistryUploadDbBackedRuntime,
+    clock: Clock,
 ) -> None:
     context = browser.new_context(viewport={"width": 1280, "height": 900})
     page = context.new_page()
@@ -307,9 +311,15 @@ def _run(
     guided_status = {"state":"not_found"}
     guided_transport = {"lose_preview":False, "lose_confirm":False, "hang_confirm":False}
 
+    guided_checks = {"status": "ok", "exceptions": [], "items": [
+        {"key": key, "title": key, "status": "ok", "messages": [], "documents": []}
+        for key in ("invoice", "packing", "settlement", "bank", "customs", "logistics", "cost")
+    ]}
+
     def intercept_guided_source(route: object) -> None:
         route.fulfill(status=200, content_type="application/json", body=json.dumps({
             "shipment_id":"sup_guided_csrf_browser", "source_revision":"sha256:" + "a" * 64,
+            "checklist": guided_checks,
             "activation":{"effective":True},
             "facilities":[{"facility_id":"fac_msk","name":"Москва"},{"facility_id":"fac_orb","name":"Оренбург"}],
             "lines":[{"nm_id":101,"sku":"SKU 101","barcode":"00101","quantity":10}, {"nm_id":202,"sku":"SKU 202","barcode":"00202","quantity":6}],
@@ -327,7 +337,7 @@ def _run(
                 return
             guided_status = {
                 "request_id":body["request_id"], "state":"ready", "confirm_allowed":True,
-                "business_date":body["business_date"], "preview":{"summary":{"facility_id":body["facility_id"]}},
+                "business_date":body["business_date"], "preview":{"summary":{"facility_id":body["facility_id"], "checklist":guided_checks}},
             }
         else:
             guided_status = {**guided_status,"state":"accepted","confirm_allowed":False,"acceptance":{
@@ -357,12 +367,20 @@ def _run(
     page.locator('[data-warehouse-key="ff"]').click()
     page.locator("[data-inventory-planning-card]").wait_for(state="visible")
     assert "Оперостаток" not in page.locator("[data-warehouses-panel]").inner_text()
-    page.locator("[data-open-fbs-orders]").click()
+    # The legacy archive moved to Settings. The former toolbar control is hidden.
+    assert page.locator("[data-open-fbs-orders]").is_hidden()
+    page.goto(f"{base}{DEFAULT_SHEET_WEB_VITRINA_UI_PATH}?tab=warehouses&warehouse_section=fbs-orders",
+              wait_until="domcontentloaded")
     page.locator("[data-fbs-orders-view]").wait_for(state="visible")
     page.locator("[data-fbs-order-counters] .fbs-order-counter").first.wait_for(state="visible")
     assert page.locator("[data-fbs-order-counters] .fbs-order-counter").count() == 10
     assert page.locator("[data-fbs-orders-filters] input, [data-fbs-orders-filters] select").count() == 6
+    facility = page.locator("[data-fbs-orders-facility]")
+    facility.select_option(label="Москва Север")
+    assert facility.input_value()
+    page.locator("[data-fbs-orders-filters] button[type=submit]").click()
     page.locator("[data-open-warehouse-costs]").click()
+    page.locator('[data-warehouse-key="ff"]').click()
     launcher = page.locator("[data-ff-pool-open]")
     launcher.wait_for(state="visible")
     launcher.focus()
@@ -436,12 +454,6 @@ def _run(
     page.locator("[data-ff-pool-facilities] .ff-pool-list-item", has_text="Москва Север").get_by_role("button", name="Открыть").click()
     page.locator("[data-ff-pool-facility-detail] h3").wait_for(state="visible")
     assert "Москва Север" in page.locator("[data-ff-pool-facility-detail]").inner_text()
-    page.get_by_role("button", name="FBS-заказы этого склада").click()
-    page.locator("[data-fbs-orders-view]").wait_for(state="visible")
-    assert page.locator("[data-fbs-orders-facility]").input_value()
-    page.locator("[data-open-warehouse-costs]").click()
-    page.locator("[data-ff-pool-open]").click()
-    dialog.wait_for(state="visible")
 
     page.locator('[data-ff-pool-tab="create"]').click()
     page.locator("[data-ff-pool-action-kind]").select_option("pool_inventory")
@@ -573,6 +585,17 @@ def _run(
     orenburg = page.locator('[data-facility-id]', has_text="Оренбург")
     assert orenburg.get_attribute("data-active") == "false"
     orenburg.get_by_role("button", name="Активировать").click()
+    # The operator receipt precedes native activation. Complete it in this
+    # disposable runtime, then read it back before reusing the facility.
+    from packages.application.ff_pool_dense_fbs import DenseFbsService
+    receipt = page.locator("#warehouseSourceReceipt")
+    receipt.get_by_text("Склад ожидает активации", exact=False).first.wait_for(state="visible")
+    assert orenburg.get_attribute("data-active") == "false"
+    native = DenseFbsService(db_path=runtime.db_path, runtime_dir=runtime.runtime_dir, timestamp_factory=clock)
+    assert native.drain_facility_activations()["active"] == 1
+    receipt.locator(".ff-operation-link").click()
+    receipt.get_by_text("Склад активирован.", exact=False).first.wait_for(state="visible")
+    page.locator("#warehousesGroupPanel").get_by_role("button", name="Обновить", exact=True).first.click()
     page.wait_for_function(
         "() => Array.from(document.querySelectorAll('[data-facility-id]')).some((node) => node.textContent.includes('Оренбург') && node.dataset.active === 'true')"
     )
@@ -600,15 +623,7 @@ def _run(
         assert page.locator("#guidedAcceptanceFile").count() == 0
         assert page.locator("#guidedAcceptanceComposition").is_visible() == (mode == "split")
         before_count = len(guided_mutation_requests)
-        if mode == "FBS":
-            page.locator("#guidedAcceptanceFields details").evaluate("node => { node.open = true; }")
-            for invalid_expense in ("-1", "0.001"):
-                page.locator("#guidedExpenseFbs").fill(invalid_expense)
-                page.locator("#guidedAcceptanceConfirm").click()
-                assert len(guided_mutation_requests) == before_count
-                assert "расходов" in status_node.inner_text()
-            page.locator("#guidedExpenseFbs").fill("0")
-            page.locator("#guidedAcceptanceFields details").evaluate("node => { node.open = false; }")
+        assert page.locator("#guidedExpenseFbs, #guidedExpenseFbo, #guidedExpenseBoth").count() == 0
         if mode == "split":
             for bad in ("-1", "1.5", "8"):
                 page.locator('[data-nm-id="101"] [data-quantity="quantity_fbs"]').fill(bad)

@@ -26,6 +26,12 @@ class FeeAndIntake(fees.FeeFixture):
 
     def setUp(self):
         self.enterContext(patch.object(form, "SHIPMENT", "INV-1"))
+        extract = fees.fixture.extract
+        def statement(data, filename):
+            text, details, warnings = extract(data, filename)
+            return (text.replace("Документ № RUBFEE-1", "100201 02").replace(
+                "комиссия банка", "комиссия за перевод"), details, warnings)
+        self.enterContext(patch.object(fees.fixture, "extract", statement))
         with patch.object(fees.fixture, "seed", self.seed):
             super().setUp()
 
@@ -40,6 +46,7 @@ class FeeAndIntake(fees.FeeFixture):
                     reference_purchase_price_yuan_snapshot=10)
         rt.save_supplier_shipment(header=header, lines=[line])
         with closing(fees._connect(rt.db_path)) as conn:
+            form.evidence.documents(conn, form.SHIPMENT)
             conn.execute("""UPDATE sheet_vitrina_v1_supplier_shipments
                 SET cny_payment_currency_rub_cost='', cny_bank_fee_rub='', cny_calculation_status=''
                 WHERE shipment_id=?""", (form.SHIPMENT,))
@@ -60,8 +67,9 @@ class FeeAndIntake(fees.FeeFixture):
 
     def scenario(self, *, quantity, prepare_first):
         sid, ui = form.SHIPMENT, self.surface
+        self.assertEqual(ui.china_acceptance_form(sid)["checklist"]["status"], "review")
         with self.assertRaises(form.FfPoolSurfaceError) as blocked:
-            ui.china_acceptance_form(sid)
+            ui.supplier_shipment_source(sid)
         self.assertEqual(blocked.exception.code, "supplier_bank_fee_incomplete")
         receipt = self.run_action("apply", self.run_action("preview"))["readback"]
         self.assertEqual(receipt["state"], "applied")
@@ -122,6 +130,25 @@ class FeeAndIntake(fees.FeeFixture):
             self.assertEqual(queue["source_revision"], f"supplier-preparation:{bound['revision']}:{bound['source_fingerprint']}")
             for field in ("affected_nm_ids_json", "effective_date"):
                 self.assertEqual(queue[field], bound[field])
+
+    def test_probable_match_with_wrong_purpose_cannot_enter_cost(self):
+        block = self.entry.supplier_financial_documents_block
+        original = block.pdf_text_extractor
+        def wrong_amount(data, filename):
+            text, details, warnings = original(data, filename)
+            return text.replace("100.00 CNY", "250.00 CNY"), details, warnings
+        self.enterContext(patch.object(block, "pdf_text_extractor", wrong_amount))
+        statement = self.payments.statement(self.request["payment_id"], block,
+            body=b"%PDF-1.4 synthetic small-rub mismatch", filename="wrong-purpose.pdf")
+        self.entry.handle_supplier_financial_document_confirm_import_request(
+            statement["bank_order_id"], statement["document_id"],
+            selected_operation_ids=[statement["groups"][0]["logical_fee_id"]],
+            expected_source_sha256=statement["source_sha256"], expected_target_revision=statement["target_revision"])
+        self.assertEqual(len(self.rt.list_supplier_bank_operation_assignments()), 1)
+        plan = self.surface.china_acceptance_form(form.SHIPMENT)["checklist"]
+        self.assertEqual(next(i for i in plan["items"] if i["key"] == "bank")["status"], "blocked")
+        with self.assertRaises(form.FfPoolSurfaceError):
+            self.surface.accept_china_form(form._payload(self.surface), actor="operator")
 
     def test_statement_then_full_receipt_then_cycle(self):
         self.scenario(quantity=10, prepare_first=False)

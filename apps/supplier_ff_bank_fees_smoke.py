@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from apps import warehouse_ff_acceptance_form_smoke as guided
+from apps import supplier_ff_checklist_fixture as evidence
 from apps import supplier_payment_advance_smoke as advance
 from apps import supplier_payment_distribution_smoke as split
 from packages.application import operator_warehouse_documents as operations
@@ -38,16 +39,19 @@ def _ledger(conn, doc_id, doc_type, kind, cny, rub):
 def _fee(conn, key, amount, *, currency="RUB", shipment=guided.SHIPMENT, anchor="payment"):
     factory, conn.row_factory = conn.row_factory, sqlite3.Row
     before = intents.begin_source_change(conn, [shipment])
-    payload = json.dumps({"matched_anchor_document_id": anchor, "confidence": "strong",
-                          "semantic_operation_id": key, "currency": currency, "amount": amount})
+    category = "bank_transfer_fee" if currency == "CNY" else "currency_control_fee"
+    row = evidence.bank_row(category, key, amount, anchor, currency=currency, number="102" if currency == "CNY" else "103")
+    if currency == "CNY":
+        row["cny_ledger_natural_key"] = "transfer"
+    payload = json.dumps(row)
     conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_financial_documents(
         document_id,supplier_order_id,document_type,original_filename,stored_file_path,file_content_type,
         file_sha256,uploaded_at,updated_at,parse_status) VALUES(?,?,'bank_fee_statement','synthetic',
         'mock','application/pdf',?,?,?,'confirmed')""", (key, shipment, key, guided.NOW, guided.NOW))
     conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_financial_expense_lines(
         line_id,financial_document_id,supplier_order_id,sort_order,category,amount,currency,amount_rub,status,raw_json)
-        VALUES(?,?,?,1,'bank_transfer_fee',?,?,?,'confirmed',?)""",
-        (key, key, shipment, amount, currency, amount if currency == "RUB" else None, payload))
+        VALUES(?,?,?,1,?,?,?,?,'confirmed',?)""",
+        (key, key, shipment, category, amount, currency, amount if currency == "RUB" else None, payload))
     conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_bank_operation_assignments
         (semantic_operation_id,source_sha256,logical_fee_id,supplier_order_id,financial_document_id,assigned_at,raw_json)
         VALUES(?,?,?,?,?,?,?)""", (key, key, key, shipment, key, guided.NOW, payload))
@@ -140,8 +144,9 @@ class BankFees(TestCase):
             preview = costs.preview_supplier_ff_cost_layer(guided.SHIPMENT)
             self.assertEqual(preview["component_status"]["bank_fee_rub"], "missing")
             self.assertIn("supplier_bank_fee_incomplete", preview["source_status"]["missing_reasons"])
+            self.assertEqual(surface.china_acceptance_form(guided.SHIPMENT)["checklist"]["status"], "blocked")
             with self.assertRaises(FfPoolSurfaceError) as error:
-                surface.china_acceptance_form(guided.SHIPMENT)
+                surface.supplier_shipment_source(guided.SHIPMENT)
             self.assertEqual(error.exception.code, "supplier_bank_fee_incomplete")
         self._assert_not_posted(rt)
 
@@ -169,7 +174,7 @@ class BankFees(TestCase):
         book[CHINA_SHEET]["H6"] = 11
         buffer = BytesIO()
         book.save(buffer)
-        _, lines, revision = surface.supplier_shipment_source(guided.SHIPMENT)
+        _, lines, revision = surface.supplier_shipment_source(guided.SHIPMENT, checklist={}, inspect_only=True)
         with self.assertRaises(FfPoolXlsxError) as invalid:
             parse_china_acceptance_workbook(
                 buffer.getvalue(), filename=filename, content_type=XLSX_CONTENT_TYPE,
@@ -212,8 +217,9 @@ class BankFees(TestCase):
         rt, surface, costs = self._fixture()
         with sqlite3.connect(rt.db_path) as conn:
             _ledger(conn, "payment", "supplier_cny_payment", "supplier_payment_out", 1000, 11000)
+        self.assertEqual(surface.china_acceptance_form(guided.SHIPMENT)["checklist"]["status"], "review")
         with self.assertRaises(FfPoolSurfaceError) as failure:
-            surface.china_acceptance_form(guided.SHIPMENT)
+            surface.supplier_shipment_source(guided.SHIPMENT)
         self.assertEqual(failure.exception.code, "supplier_bank_fee_incomplete")
         with sqlite3.connect(rt.db_path) as conn:
             _zero(conn, guided.SHIPMENT, "payment")
@@ -223,15 +229,17 @@ class BankFees(TestCase):
         with sqlite3.connect(rt.db_path) as conn:
             _fee(conn, "statement-cny", 2, currency="CNY")
             _ledger(conn, "transfer", "bank_fee", "transfer_fee", 2, 0)
+        self.assertEqual(surface.china_acceptance_form(guided.SHIPMENT)["checklist"]["status"], "blocked")
         with self.assertRaises(FfPoolSurfaceError):
-            surface.china_acceptance_form(guided.SHIPMENT)
+            surface.supplier_shipment_source(guided.SHIPMENT)
         with sqlite3.connect(rt.db_path) as conn:
             conn.execute("UPDATE sheet_vitrina_v1_cny_ledger_operations SET rub_value_delta='-22' WHERE operation_type='transfer_fee'")
             _fee(conn, "statement-rub", 18)
             _fee(conn, "rescan", 18)
             conn.execute("UPDATE sheet_vitrina_v1_supplier_financial_expense_lines SET raw_json=(SELECT raw_json FROM sheet_vitrina_v1_supplier_financial_expense_lines WHERE line_id='statement-rub') WHERE line_id='rescan'")
+        self.assertEqual(surface.china_acceptance_form(guided.SHIPMENT)["checklist"]["status"], "blocked")
         with self.assertRaises(FfPoolSurfaceError) as error:
-            surface.china_acceptance_form(guided.SHIPMENT)
+            surface.supplier_shipment_source(guided.SHIPMENT)
         self.assertIn("duplicate_fee_operation", error.exception.details["blockers"])
 
     def test_revaluation_between_preview_and_physical_post(self):
@@ -483,7 +491,7 @@ class BankFees(TestCase):
                       "amount_cny": str(cny), "amount_rub": str(rub)}
             after = {key: detail["header"][key] for key in versions.TOTALS}
             after.update(
-                lines=[{**detail["lines"][0], "purchase_weight_numerator": 900, "purchase_weight_denominator": 1}],
+                lines=[{**detail["lines"][0], "purchase_weight_numerator": 900, "purchase_weight_denominator": 1}, detail["lines"][1]],
                 credits=[credit], settlement=commercial_totals(goods=900, quantity=10, freight=100, paid=paid, credits=[credit]),
             )
             with sqlite3.connect(rt.db_path) as conn:
@@ -492,6 +500,7 @@ class BankFees(TestCase):
                 conn.execute(f"CREATE TABLE {versions.VERSIONS}(operation_id,shipment_id,effective_date,after_json)")
                 conn.execute(f"INSERT INTO {versions.VERSIONS} VALUES(?,?,?,?)",
                              ("revision", guided.SHIPMENT, guided.SOURCE_DAY, json.dumps(after)))
+                evidence.seed_credits(conn, guided.SHIPMENT, [credit])
                 conn.execute("""UPDATE sheet_vitrina_v1_supplier_shipments SET cny_payment_currency_rub_cost=?,
                     cny_paid_amount=?,cny_bank_fee_rub='0' WHERE shipment_id=?""",
                     ("8800" if paid else "", str(paid) if paid else "", guided.SHIPMENT))
@@ -543,6 +552,7 @@ class BankFees(TestCase):
             for table in ("expense_lines", "documents"):
                 conn.execute(f"DELETE FROM sheet_vitrina_v1_supplier_financial_{table} WHERE supplier_order_id=?",
                              (guided.SHIPMENT,))
+            evidence.seed_credits(conn, guided.SHIPMENT, credits)
             _ledger(conn, "payment", "supplier_cny_payment", "supplier_payment_out", paid, paid * 10)
             _fee(conn, "statement-rub", 40)
         return rt, surface, costs
@@ -573,14 +583,23 @@ class BankFees(TestCase):
                 partial = costs.preview_supplier_ff_cost_layer(guided.SHIPMENT, accepted_quantities_by_nm=accepted)
                 self.assertEqual({r["nm_id"]: (r["qty"], r["line_total_cost_rub"]) for r in partial["lines"]}, subset)
                 self.assertEqual(partial["reconciliation_status"], "ok")
+                # The arithmetic assertions above isolate payments. The actual receipt
+                # also needs the three invoices and declaration (1 RUB per unit).
+                with sqlite3.connect(rt.db_path) as conn:
+                    conn.row_factory = sqlite3.Row
+                    before = intents.begin_source_change(conn, [guided.SHIPMENT])
+                    evidence.documents(conn, guided.SHIPMENT, freight=5, duties=5)
+                    intents.finish_source_change(conn, before)
+                subset = {nm: (qty, cost + qty) for nm, (qty, cost) in subset.items()}
                 source = surface.china_acceptance_form(guided.SHIPMENT)
                 payload = dict(request_id="form:corrected", shipment_id=guided.SHIPMENT,
+                    checklist_decisions=evidence.decisions(source["checklist"]),
                     source_revision=source["source_revision"], business_date=guided.SOURCE_DAY,
                     facility_id=guided.FACILITY, mode="FBO" if quantities[1] else "FBS",
                     rows=[dict(nm_id=nm, accepted_quantity=qty, comment="shortage" if qty < 5 else "")
                           for nm, qty in accepted.items()])
                 receipt = surface.accept_china_form(payload, actor="operator")
-                self.assertEqual(D(receipt["preview"]["summary"]["capital_normalization"]["canonical_total_rub"]), total)
+                self.assertEqual(D(receipt["preview"]["summary"]["capital_normalization"]["canonical_total_rub"]), total + sum(quantities))
                 posted = surface.confirm_document(receipt["request_id"])
                 self.assertTrue(posted["acceptance"]["physical_applied"], posted["acceptance"]["reason_code"])
                 _drain(rt)
@@ -608,10 +627,10 @@ class BankFees(TestCase):
             # Two half-kopecks in a complete receipt share one residual penny.
             (0, (5, 0), (1000.10, 2050.47), "3285.285", ["3285.29"]),
             (0, (5, 5), (1000.10, 2050.47), "11090.57", ["3285.29", "7805.28"]),
-            # A repeating payment share and 3/5 accepted, exactly 379207 / 200 RUB.
-            (280, (3, 0), (), "1896.035", ["1896.04"]),
+            # A repeating payment share and 3/5 accepted, exactly 379807 / 200 RUB.
+            (280, (3, 0), (5, 5), "1899.035", ["1899.04"]),
             # Two partial recurring shares with an exact half-kopeck total.
-            (37, (1, 4), (), "5561.205", ["389.02", "5172.19"]),
+            (37, (1, 4), (5, 5), "5566.205", ["390.02", "5176.19"]),
             # Ordinary invoice, split across logistics and customs.
             (None, (5,), (1000.10, 2050.05), "7045.075", ["7045.08"]),
         ]
@@ -631,19 +650,14 @@ class BankFees(TestCase):
                         conn.execute("""UPDATE sheet_vitrina_v1_cny_ledger_operations SET rub_value_delta=?
                                         WHERE operation_type='supplier_payment_out'""",
                                      ("-8800.20" if extras == 280 else "-6370.31",))
-                for i, amount in enumerate(amounts):
-                    customs = extras is None and i == 1
-                    doc = dict(document_id=f"invoice-{i}", supplier_order_id=guided.SHIPMENT,
-                               document_type="customs_declaration" if customs else "logistics_invoice",
-                               document_date=guided.SOURCE_DAY, parse_status="confirmed", total_amount_rub=amount,
-                               uploaded_at=guided.NOW, updated_at=guided.NOW)
-                    expense = dict(line_id=f"expense-{i}", amount=amount, amount_rub=amount, currency="RUB",
-                                   category="customs_duty" if customs else "logistics", status="confirmed",
-                                   included_in_customs_total=customs)
-                    rt.save_supplier_financial_document(document=doc, expense_lines=[expense])
+                with sqlite3.connect(rt.db_path) as conn:
+                    conn.row_factory = sqlite3.Row
+                    before = intents.begin_source_change(conn, [guided.SHIPMENT])
+                    evidence.documents(conn, guided.SHIPMENT, freight=amounts[0], duties=amounts[1])
+                    intents.finish_source_change(conn, before)
                 accepted = {guided.NM_ID + i: qty for i, qty in enumerate(quantities)}
                 source = surface.china_acceptance_form(guided.SHIPMENT)
-                payload = dict(request_id="form:half", shipment_id=guided.SHIPMENT, source_revision=source["source_revision"],
+                payload = dict(checklist_decisions=evidence.decisions(source["checklist"]), request_id="form:half", shipment_id=guided.SHIPMENT, source_revision=source["source_revision"],
                                business_date=guided.SOURCE_DAY, facility_id=guided.FACILITY, mode="FBO",
                                rows=[dict(nm_id=nm, accepted_quantity=qty, comment="checked") for nm, qty in accepted.items()])
                 receipt = surface.accept_china_form(payload, actor="operator")
@@ -666,7 +680,7 @@ class BankFees(TestCase):
                             book[CHINA_SHEET].cell(row=i, column=column, value=value)
                     stream = BytesIO()
                     book.save(stream)
-                    _, lines, revision = surface.supplier_shipment_source(guided.SHIPMENT)
+                    _, lines, revision = surface.supplier_shipment_source(guided.SHIPMENT, checklist={}, inspect_only=True)
                     manifest = parse_china_acceptance_workbook(
                         stream.getvalue(), filename=filename, content_type=XLSX_CONTENT_TYPE,
                         facilities=source["facilities"], shipment_lines=lines, source_revision=revision,
@@ -710,8 +724,10 @@ class BankFees(TestCase):
         from packages.application.ff_pool_documents import WarehouseRecoveryRegistry
 
         rt, surface, costs = self._corrected_invoice(0)
+        with sqlite3.connect(rt.db_path) as conn:
+            evidence.documents(conn, guided.SHIPMENT)
         source = surface.china_acceptance_form(guided.SHIPMENT)
-        payload = dict(request_id="form:changed", shipment_id=guided.SHIPMENT, source_revision=source["source_revision"],
+        payload = dict(checklist_decisions=evidence.decisions(source["checklist"]), request_id="form:changed", shipment_id=guided.SHIPMENT, source_revision=source["source_revision"],
                        business_date=guided.SOURCE_DAY, facility_id=guided.FACILITY, mode="FBO")
         preview = surface.accept_china_form(payload, actor="operator")
         original = WarehouseRecoveryRegistry.prepare_t1
@@ -731,8 +747,9 @@ class BankFees(TestCase):
             conn.execute(f"UPDATE {versions.VERSIONS} SET after_json=json_set(after_json, '$.lines[0].qty', 4)")
         proof = costs.preview_supplier_ff_cost_layer(guided.SHIPMENT)["source_status"]["bank_fee"]
         self.assertIn("payment_allocation_mismatch", proof["blockers"])
+        self.assertEqual(surface.china_acceptance_form(guided.SHIPMENT)["checklist"]["status"], "blocked")
         with self.assertRaises(FfPoolSurfaceError):
-            surface.china_acceptance_form(guided.SHIPMENT)
+            surface.supplier_shipment_source(guided.SHIPMENT)
         self._assert_not_posted(rt)
 
     def test_shared_document_projection(self):

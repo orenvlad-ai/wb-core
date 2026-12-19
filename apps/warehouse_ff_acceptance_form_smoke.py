@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apps import warehouse_fbs_material_rematerialization_smoke as material_fixture
+from apps import supplier_ff_checklist_fixture as evidence
 from apps.our_wb_costs_smoke import _seed_supplier_shipment, _seed_financial_inputs, _seed_guided_payment, SUPPLIER_BARCODE
 from packages.application.ff_pool_cutover import ensure_ff_pool_cutover_schema, MANIFESTS_TABLE
 from packages.application.ff_pool_documents import FfPoolDocumentService, DOCUMENTS_TABLE, EXPENSE_LINES_TABLE
@@ -45,6 +46,12 @@ def _fixture(root: Path, *, with_payment=True):
         conn.row_factory = sqlite3.Row
         ensure_ff_pool_cutover_schema(conn)
         before = begin_source_change(conn, [SHIPMENT])
+        evidence.documents(conn, SHIPMENT)
+        if with_payment:
+            evidence.split_fee(conn, SHIPMENT)
+        conn.execute("""INSERT INTO sheet_vitrina_v1_supplier_shipment_lines(
+            line_id,shipment_id,line_type,sort_order,qty,unit_price,amount,currency,raw_json,manual_override,price_conformity_status,price_conformity_check_mode,price_conformity_reason,price_conformity_context_json)
+            VALUES('extra',?,'extra',2,1,100,100,'CNY','{}',0,'not_checked','not_checked','not_checked','{}')""", (SHIPMENT,))
         columns = conn.execute(f'PRAGMA table_info({MANIFESTS_TABLE})').fetchall()
         values = {row[1]: (0 if row[2] == 'INTEGER' else 'fixture') for row in columns}
         values.update(cutover_id='form_fixture_cutover',manifest_digest='sha256:'+'a'*64,deployed_sha='a'*40,cutover_at=NOW,business_date=DAY,feature_epoch=1,created_at=NOW,manifest_json='{}')
@@ -64,7 +71,7 @@ def _fixture(root: Path, *, with_payment=True):
 def _payload(surface, mode='FBS'):
     source = surface.china_acceptance_form(SHIPMENT)
     assert source['lines'] == [{'nm_id':NM_ID,'sku':'SKU-1','barcode':SUPPLIER_BARCODE,'quantity':10}]
-    return {'request_id':'form:'+mode,'shipment_id':SHIPMENT,'source_revision':source['source_revision'],'business_date':SOURCE_DAY,'facility_id':FACILITY,'mode':mode}
+    return {'request_id':'form:'+mode,'shipment_id':SHIPMENT,'source_revision':source['source_revision'],'business_date':SOURCE_DAY,'facility_id':FACILITY,'mode':mode,'checklist_decisions':evidence.decisions(source['checklist'])}
 
 
 def _history(conn, versions):

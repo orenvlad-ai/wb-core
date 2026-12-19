@@ -8017,7 +8017,8 @@ def _handle_ff_pool_get(
     relative = normalized[len(DEFAULT_FF_POOL_PREFIX) :] if normalized.startswith(DEFAULT_FF_POOL_PREFIX) else ""
     parts = [urllib_parse.unquote(item) for item in relative.split("/") if item]
     if parts == ["documents", "china", "form"]:
-        return entrypoint.handle_ff_pool_china_form_request(str(params.get("shipment_id") or ""))
+        return entrypoint.handle_ff_pool_china_form_request(
+            str(params.get("shipment_id") or ""), history=params.get("history") == "1")
     if len(parts) == 2 and parts == ["documents", "china-template.xlsx"]:
         return entrypoint.handle_ff_pool_china_template_request(
             str(params.get("shipment_id") or ""),
@@ -12303,6 +12304,7 @@ def _render_sheet_vitrina_supplier_ui(
     )
     source_acceptance = UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_supplier_acceptance.js").read_text(encoding="utf-8")
     source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_invoice_correction.js").read_text(encoding="utf-8")
+    source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_supplier_ff_checklist.js").read_text(encoding="utf-8")
     source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_contract_acceptance.js").read_text(encoding="utf-8")
     source_acceptance += "\n" + UI_SYSTEM_CSS_PATH.with_name("sheet_vitrina_v1_payment_distribution.js").read_text(encoding="utf-8")
     template = template.replace("</head>", "<script>\n"+source_acceptance+"\n</script>\n</head>", 1)
