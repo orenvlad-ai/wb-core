@@ -522,7 +522,7 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725, 1726, 1730, 1733, 1746, 1748, 1751} and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725, 1726, 1730, 1733, 1746, 1748, 1751, 1779} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
                 raise RecoveryError(f'pr{pr}-untrusted-release-marker')
@@ -570,6 +570,9 @@ def installed_completion(release_run_id):
     if release_run_id == 49688804199:
         from ci import pr1751_completion
         return pr1751_completion
+    if release_run_id == 50541432918:
+        from ci import pr1779_completion
+        return pr1779_completion
     return None
 
 
@@ -847,6 +850,9 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
         verify_attempts(client, run)
     elif release_run_id == 49688804199:
         from ci.pr1751_completion import verify_attempts
+        verify_attempts(client, run)
+    elif release_run_id == 50541432918:
+        from ci.pr1779_completion import verify_attempts
         verify_attempts(client, run)
     elif (run.get("event") != "workflow_run" and not manual_release) or run.get("run_attempt") != 1:
         reasons.append("release-provenance-invalid")
@@ -2058,16 +2064,21 @@ def _bounded_status_readback(command: list[str], *, sleep: Any = time.sleep) -> 
             raise RecoveryError(f"managed-service-status-failed-{result.returncode}")
     raise AssertionError("unreachable")
 
-def _publish_once(client: release.GitHub, pr: int, marker: str, payload: Mapping[str, Any]) -> None:
+def _publish_once(client: release.GitHub, pr: int, marker: str, payload: Mapping[str, Any], *,
+                  require_new: bool = False) -> None:
     existing = _matching_comments(client, pr, marker)
     if existing:
+        if require_new:
+            raise RecoveryError("recovery-marker-already-present")
         if len(existing) == 1 and canonical_bytes(existing[0]) == canonical_bytes(payload):
             return
         raise RecoveryError("recovery-marker-conflict")
     body = marker + "\n```json\n" + json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n```"
     try:
         client.post(f"/issues/{pr}/comments", {"body": body})
-    except Exception:
+    except Exception as exc:
+        if require_new:
+            raise RecoveryError("recovery-comment-ambiguous") from exc
         readback = _matching_comments(client, pr, marker)
         if len(readback) != 1 or canonical_bytes(readback[0]) != canonical_bytes(payload):
             raise RecoveryError("recovery-comment-ambiguous")
@@ -2396,8 +2407,10 @@ def existing_recovery_readback(
 
     if profile := installed_completion(release_run_id):
         operation = recovery_operation_id(release_run_id, profile.SOURCE)
-        if _matching_comments(client, profile.PR, _claim_marker(operation)) or _matching_comments(client, profile.PR, _receipt_marker(operation)):
-            return profile.run(client, target, 'apply', expected_fingerprint)
+        if (_matching_comments(client, profile.PR, _claim_marker(operation))
+                or _matching_comments(client, profile.PR, _receipt_marker(operation))
+                or (profile.PR == 1779 and _matching_comments(client, profile.PR, _phase_marker(operation, 'native-owner-finish')))):
+            return profile.run(client, target, 'readback' if profile.PR == 1779 else 'apply', expected_fingerprint)
         return None
 
     if release_run_id == PR1692_RUN:
@@ -2494,6 +2507,8 @@ def apply_recovery(
     target: Any,
 ) -> dict[str, Any]:
     if profile := installed_completion(preview.get('release_run_id')):
+        if profile.PR == 1779 and preview.get('mode') in {'existing-claim-readback-preview', 'existing-complete-readback-preview'}:
+            return profile.run(client, target, 'readback', expected_fingerprint)
         return profile.run(client, target, 'apply', expected_fingerprint)
     if preview.get("release_run_id") == PR1692_RUN:
         from ci.pr1692_completion import terminal_readback
