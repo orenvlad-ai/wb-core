@@ -11944,6 +11944,9 @@ class AutoanswersRepository:
             "productDetails": content["product"],
             "tags": content["tags"],
             "answer": observation["answer"],
+            "wb_processed_without_answer": (
+                observation.get("state") == OFFICIAL_PROCESSED_STATE and not observation["answer"]["text"]
+            ),
             "wasViewed": observation["was_viewed"],
             "orderStatus": observation["order_status"],
             "content_version": row["content_version"],

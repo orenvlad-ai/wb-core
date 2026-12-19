@@ -149,6 +149,16 @@ class HttpUiTest(unittest.TestCase):
         self.assertFalse(settings["settings"]["effective_enabled"])
         self.assertEqual(first["command"]["command_id"], second["command"]["command_id"])
 
+    def test_wb_processed_without_a_seller_reply_is_explicit_in_list_and_detail(self) -> None:
+        for name, state, reply in (("only", "wbRu", ""), ("open", "", ""), ("answered", "wbRu", "Спасибо!")):
+            raw = feedback(name, text="", answer=reply)
+            raw.update(state=state, pros="", photoLinks=[])
+            self.app.autoanswers_repository.upsert_feedback(raw, source_stream="steady", run_kind="steady")
+        rows = self.app.handle_sheet_feedbacks_local_request()["items"]
+        self.assertEqual({row["id"]: row["wb_processed_without_answer"] for row in rows},
+                         {"only": True, "open": False, "answered": False})
+        self.assertTrue(self.app.handle_sheet_feedbacks_detail_request("only")["feedback"]["wb_processed_without_answer"])
+
     def test_five_state_selector_maps_atomically_to_master_and_mode(self) -> None:
         initial = self.app.handle_sheet_feedbacks_autoanswers_settings_request()
         manual = self.app.handle_sheet_feedbacks_autoanswers_settings_update_request(
@@ -274,12 +284,12 @@ class HttpUiTest(unittest.TestCase):
             allowed_sections=["feedbacks", "feedbacks.ai_review", "feedbacks.autoanswers_admin"],
             active_tab="feedbacks",
         )
-        self.assertIn("data-feedbacks-subtab=\"server-reviews\"", html)
+        self.assertIn("data-feedbacks-subpanel=\"server-reviews\"", html)
         self.assertIn("data-autoanswers-master-status", html)
         self.assertIn("data-autoanswers-backlog", html)
         self.assertIn("Legacy backlog отключён", html)
         self.assertIn("Автоответы выключены", html)
-        self.assertIn("WB_AUTOANSWERS_FORCE_OFF=true", html)
+        self.assertIn("Автоответы отключены на сервере", html)
         self.assertIn("feedbacks_autoanswers_settings_path", html)
         for label in ("Выключено", "Ручной", "Черновики", "Безопасный", "Полный"):
             self.assertIn(label, html)
