@@ -27,6 +27,7 @@ class InstalledRelease:
     context: dict
     read_state: Callable
     evidence: Callable
+    fresh_claim_required: bool = False
 
     def require(self, condition, reason):
         if not condition:
@@ -49,7 +50,8 @@ class InstalledRelease:
         return value
 
     def run(self, client, target, mode, fingerprint_value=None):
-        self.require(mode in {'preview', 'apply'}, 'mode')
+        existing_only = self.fresh_claim_required and mode == 'readback'
+        self.require(existing_only or mode in {'preview', 'apply'}, 'mode')
         proof = self.evidence(client)
         pr = self.source['pull_request']
         operation = r.recovery_operation_id(self.release_run, self.source)
@@ -57,6 +59,9 @@ class InstalledRelease:
         receipts = r._matching_comments(client, pr, r._receipt_marker(operation))
         intent_marker = r._phase_marker(operation, 'native-owner-finish')
         intents = r._matching_comments(client, pr, intent_marker)
+        if existing_only:
+            self.require(bool(claims), 'observed-claim-missing')
+            mode = 'apply'
         if not claims:
             self.require(not receipts and not intents, 'orphan-receipt-or-intent')
             value = self.preview(client, target, proof)
@@ -65,7 +70,7 @@ class InstalledRelease:
             self.require(value['preview_fingerprint'] == fingerprint_value, 'preview-fingerprint')
             claim = dict(schema=r.RECOVERY_SCHEMA, state='claimed', operation_id=operation,
                 source=self.source, preview_fingerprint=fingerprint_value, preview=value)
-            r._publish_once(client, pr, r._claim_marker(operation), claim)
+            r._publish_once(client, pr, r._claim_marker(operation), claim, require_new=self.fresh_claim_required)
         else:
             self.require(len(claims) == 1 and claims[0].get('schema') == r.RECOVERY_SCHEMA
                     and claims[0].get('state') == 'claimed' and claims[0].get('source') == self.source
@@ -98,11 +103,14 @@ class InstalledRelease:
         # A durable intent permits only this first submit. A crash before submit or
         # lost response with a still-started owner remains readback-only forever.
         if current['live']['owner']['phase'] != 'complete':
-            if intents:
+            # Even when a stale page omits the intent, a retained claim never
+            # grants a second submit under the fresh-claim policy.
+            if intents or (self.fresh_claim_required and claims):
                 return dict(schema=r.RECOVERY_SCHEMA, state='ambiguous', operation_id=operation,
                     source=self.source, preview_fingerprint=fingerprint_value,
-                    reason='existing-finish-intent-readback-only', recovery='readback-only')
-            r._publish_once(client, pr, intent_marker, intent)
+                    reason='existing-finish-intent-readback-only' if intents else 'existing-claim-readback-only',
+                    recovery='readback-only')
+            r._publish_once(client, pr, intent_marker, intent, require_new=self.fresh_claim_required)
             try:
                 r._finish_deploy_protection(target, self.source)
             except Exception:
