@@ -11,6 +11,7 @@ from apps.operator_supplier_financial_native_smoke import execute,document
 from apps.wb_finance_weekly_cost_cutover_smoke import _row
 from packages.application import operator_supplier_financial as financial,operator_supplier_shipments as source,operator_supplier_processing as processing,supplier_preparation_intents as intents
 from packages.application.operator_supplier_cost_proof import read_native_proof
+from packages.application.our_wb_costs import OurWbCostBlock
 from packages.application.wb_finance_weekly import WbFinanceWeeklyBlock
 from packages.application.business_data_heavy_admission import heavy_admitted
 from packages.application.warehouse_functional_lock import warehouse_functional_job_lock
@@ -25,6 +26,18 @@ def main():
             identity=conn.execute(f'SELECT operation_id FROM {financial.SCOPES} WHERE parent_operation_id=?',(child['operation_id'],)).fetchone()[0]
         intents.drain_supplier_preparation_intents(rt,shipment_ids=['source'])
         assert financial.read_request(rt.runtime_dir,rt.db_path,'financial-cost-publication',request_scope='alice-key')['acceptance']['state']!='completed'
+        # Planned WB supplies share the SKU but have no accepted units yet.
+        rt.save_wb_supply_rows(rows=[
+            dict(supply_id=sid, wb_supply_id=sid, status_id=2, supply_date=DAY, acceptance_cost=amount,
+                 raw_goods=[dict(nmID=1, quantity=10, acceptedQuantity=0)])
+            for sid, amount in [('201', 0), ('202', 50), ('203', -1)]
+        ], warehouses=[], synced_at=NOW)
+        assert OurWbCostBlock(runtime=rt, timestamp_factory=lambda: NOW).materialize_wb_supply_cost_layers() == 3
+        supplies = ['201', '202', '203']
+        layers = rt.list_current_wb_supply_cost_layers(supply_ids=supplies)
+        assert [(r['wb_acceptance_amount_total'], r['wb_acceptance_per_accepted_unit_rub'])
+                for r in layers] == [(0, 0), (50, 0), (None, None)]
+        assert all(r['component_status']['wb_quantity_final_accepted'] is False for r in layers)
         publish_functional(rt);publish_accounting(rt,opening=True)
         finance=WbFinanceWeeklyBlock(rt.runtime_dir,seller_id='canonical',now_factory=lambda:MOMENT);finance.ensure_schema()
         finance.ingest_week(date(2026,7,20),date(2026,7,26),[_row(1,DAY,nm_id=1)])
@@ -33,6 +46,7 @@ def main():
             assert processing.record_completion(rt,identity,now=MOMENT)['complete']
         receipt=financial.read_request(rt.runtime_dir,rt.db_path,'financial-cost-publication',request_scope='alice-key')['results'][0]['acceptance']
         assert receipt['state']=='completed' and receipt['processing']['complete']
+        assert rt.list_current_wb_supply_cost_layers(supply_ids=supplies) == layers
         assert len(rt.list_supplier_financial_expense_lines('source'))==2
         assert receipt['processing']['scopes'][0]['calculation']['expenses_complete'] is False
     print('Actual financial source exact native supplier intent/functional/accounting/ready/Finance completion; other expense preserved; no flag-only completion: OK')
