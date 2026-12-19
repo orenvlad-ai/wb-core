@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from packages.application import fbo_intake_evidence as evidence, warehouse_fbo_intake as warehouse
 from packages.application import fbo_intake_reporting as reports, fbo_intake_sales as sales
+from packages.application import fbo_dispatch_valuation as valuation, fbo_supply_lifecycle as lifecycle
 from packages.application.current_fbo_supply_close import allocate_capital
 from packages.application.dependency_proof import (
     CompletionProofError, DependencyProof, DetachedReadConnection, install_dependency_revisions,
@@ -131,6 +132,240 @@ class Intake(TestCase):
         self.insert("wb_supplies_fbs_order_observations", 21, DAY)
         self.assertFalse(self.gap())
 
+    def closed_and_transit(self, *, single=False):
+        """A real physical debit, a different frozen accounting WAC and no WB acceptance."""
+        self.conn.row_factory = sqlite3.Row
+        for table, names in {
+            "warehouse_functional_versions": "business_effective_date source_watermarks_json",
+            "warehouse_functional_balances": "wac_rub capital_rub cost_covered_quantity quality provenance_json",
+            "ff_stock_operations": "operation_type source_key source_object_label business_effective_date diagnostics_json",
+            "ff_stock_operation_lines": "line_no",
+        }.items():
+            for name in names.split():
+                self.conn.execute(f"ALTER TABLE {P}{table} ADD COLUMN {name}")
+        self.conn.executescript(f"""
+            CREATE TABLE {P}warehouse_business_operations(operation_id,operation_type,source_system,source_type,
+                source_id,source_revision,idempotency_epoch,business_date,posted_at,metadata_json);
+            CREATE TABLE {P}ff_pool_movement_lines(operation_id,line_no,facility_id,pool,nm_id,quantity_delta,
+                capital_delta_rub,wac_snapshot_rub,metadata_json);
+            CREATE TABLE {P}warehouse_functional_events(version_id,nm_id,event_type,event_id,source_id,
+                created_at,business_date,quantity,capital_rub,provenance_json);
+        """)
+        accepted, posted = DAY+"T07:00:00Z", DAY+"T08:00:00Z"
+        self.insert("warehouse_functional_versions", "accepted", "good", accepted, accepted, DAY, "{}")
+        self.lots = [lot(), lot("13", 6)]
+        if single:
+            self.lots.pop()
+            for table in ("ff_stock_operations", "ff_stock_operation_lines", "ff_pool_dispatch_valuations"):
+                self.conn.execute(f"DELETE FROM {P}{table} WHERE operation_id='op13'")
+        for receipt in self.lots:
+            sid = receipt["supply_id"]
+            item = event(receipt, "3" if sid == "12" else "1")
+            item["provenance"]["source_revision"] = "at-acceptance-"+sid
+            self.insert("warehouse_functional_events", "accepted", 21, "wb_final_acceptance", "e"+sid,
+                        item["source_id"], accepted, DAY, item["quantity"], item["capital_rub"],
+                        json.dumps(item["provenance"]))
+        key = "wb_supply_debit:supply:14"
+        op = "fbod_" + lifecycle.digest(key)[:32]
+        composition, origin = {"21": 3}, {"facility_id": "ff"}
+        self.insert("ff_stock_operations", op, "14", posted, "wb_supply", "auto_writeoff", key, "14", DAY,
+                    json.dumps(dict(contract=lifecycle.CONTRACT, origin=origin, composition=composition)))
+        self.insert("ff_stock_operation_lines", op, 21, -3, 1)
+        self.insert("warehouse_business_operations", op, "wb_supply_dispatch", lifecycle.CONTRACT, "wb_supply",
+                    key, lifecycle.digest(composition), 1, DAY, posted,
+                    json.dumps(dict(supply_id="14", origin=origin, composition=composition)))
+        physical = dict(nm_id=21, facility_id="ff", pool="FBO", quantity_delta=-3, **allocate_capital(3, "120", 3))
+        self.insert("ff_pool_movement_lines", op, 1, "ff", "FBO", 21, -3, "-120", "40", json.dumps(physical))
+        value = dict(operation_id=op, contract=valuation.CONTRACT, business_date=DAY, book_version="book",
+                     native_digest=valuation.native_identity(self.conn, op), document_manifest_digest="docs",
+                     lines=[{**physical, **allocate_capital(3, "100", 3)}])
+        self.insert("ff_pool_dispatch_valuations", op, fingerprint(value), json.dumps(value))
+        self.transit = dict(supply_id="14", wb_supply_id="14", status_id=6, business_date=DAY,
+            packed_quantity="3", accepted_quantity="0", flow_quantity="3", cost_covered_quantity="3",
+            formula="max(packed-accepted,0)", cost_freshness="current", source_revision=fingerprint("source"),
+            downstream_cost_layer_fingerprint="a"*64, wb_paid_acceptance_addon_rub="0",
+            ff_wac_at_ledger_debit_rub="33.33333333333333333333333333", downstream_pre_acceptance_addon_rub="1",
+            pre_acceptance_unit_cost_rub="34.33333333333333333333333333", flow_capital_rub="103")
+        for day in (DAY, NEXT):
+            at = day+"T09:00:00Z"
+            self.insert("warehouse_functional_versions", day, "good", at, at, day, "{}")
+            record = dict(snapshot_date=day, snapshot_id="s"+day, fetched_at=at,
+                          missing_cost_reason="initial_wb_fbo_source_unresolved")
+            record[PROOF] = self.lots[0] if single else {"lots": self.lots}
+            self.insert("warehouse_functional_balances", day, "wb", 21, "4", None, "0", "0", "wb_cost_unavailable",
+                        json.dumps({"source_records": [record]}))
+            self.insert("warehouse_functional_balances", day, "ff_to_wb", 21, "3",
+                        self.transit["pre_acceptance_unit_cost_rub"], "103", "3", "supply_specific_downstream_cost",
+                        json.dumps({"source_records": [self.transit]}))
+        self.insert("wb_fbs_stock_snapshot_runs", "n", "next", 2, 1, NEXT+"T09:00:00Z", "success", 1, "d", 1, 1)
+        self.insert("wb_fbs_stock_snapshot_rows", "n", 1, 21, 0)
+
+    def offers(self, day=DAY):
+        at = day+"T09:00:00Z"
+        source = dict(version_id=day, source_snapshot_id="s"+day, fetched_at=at, published_at=at)
+        return reports._by_supply(self.conn, day, source, 21, dict(reason="wb_cost_coverage_incomplete", quantity=4))
+
+    def set_transit(self, *rows, day=DAY):
+        self.conn.execute(f"UPDATE {P}warehouse_functional_balances SET provenance_json=? "
+                          "WHERE warehouse_key='ff_to_wb' AND version_id=?", (json.dumps({"source_records": rows}), day))
+
+    def test_zero_transit_only_explains_the_extra_debit(self):
+        self.closed_and_transit()
+        self.assertIsNone(evidence.initial_dispatches(self.conn, 21, self.lots, STAMP))
+        self.assertIsNone(self.gap())
+        offers = self.offers()
+        self.assertEqual({sid: (r["unit_cost_rub"], r["accepted_quantity"]) for sid, r in offers.items()},
+                         {"12": ("103", 5), "13": ("101", 6)})
+        rows = [sale(), sale(13, rrd=2)]
+        movements = [{"sid": str(r["giId"]), "nm": "21", "units": 1, "return": False,
+                      "key": sales.movement_key(r)} for r in rows]
+
+        def bind(items):
+            return reports.bind_sales({DAY: {"21": offers}}, {DAY: dict(sales=items, source="batch")})
+
+        snapshot = ApprovedEstimateCostSnapshot(Exact(), {}, bind(movements))
+        for weekly in (False, True):
+            result = Finance().calc(rows, snapshot, weekly)
+            self.assertEqual((result["estimated_units"], result["cogs_rub"]), (2, "204.0000"))
+        self.assertEqual(snapshot.resolve(nm_id="21", operation_date=date.fromisoformat(DAY))["status"], "missing")
+        self.assertFalse(bind(movements * 2))
+        for sid in ("14", "99"):
+            self.assertFalse(bind([*movements, dict(movements[0], sid=sid, key="foreign")]))
+        self.assertFalse(bind([dict(movements[0], units=6)]))
+
+    def test_single_closed_lot_still_in_transit_next_day(self):
+        self.closed_and_transit(single=True)
+        self.assertEqual(set(self.offers(NEXT)), {"12"})
+        self.set_transit(dict(self.transit, status_id=4, accepted_quantity="1", source_revision=fingerprint("later")),
+                         day=NEXT)
+        self.assertFalse(self.offers(NEXT))
+        self.assertEqual(set(self.offers()), {"12"})  # A later update cannot rewrite the dated evidence.
+
+    def test_closed_sale_requires_the_same_book_and_day(self):
+        self.closed_and_transit(single=True)
+        seed_daily_sale(self.conn)
+        exact = Exact()
+        parts = [dict(component=name, quantity="0", status="resolved") for name in ("FF_FBO", "FF_FBS", "WB")]
+        reason = "wb_cost_coverage_incomplete"
+        exact._days = {DAY: dict(status="closed", quality="incomplete", rows={"21": dict(reason=reason, components=parts)},
+                                source=dict(wb_version_id=DAY, wb_source_digest="pinned"))}
+        wb = dict(authority_complete=True, source_digest="pinned", rows=[dict(nm_id=21, reason=reason, quantity=4)],
+                  source=dict(version_id=DAY, source_snapshot_id="s"+DAY, fetched_at=STAMP, published_at=STAMP))
+        with (TemporaryDirectory() as tmp, patch.object(reports, "capture_wb_component", return_value=wb),
+              patch.object(reports, "load_effects", return_value=[]) as effects):
+            def read():
+                return reports.dated_supplies(exact, self.conn, Path(tmp))
+
+            before = self.conn.total_changes
+            self.assertEqual(set(read()[DAY]["21"]), {"12"})
+            self.assertEqual(self.conn.total_changes, before)
+            self.set_transit(dict(self.transit, accepted_quantity="0_"))
+            self.assertFalse(read())
+            self.set_transit(dict(self.transit, ff_wac_at_ledger_debit_rub="1e9999999"))
+            self.assertFalse(read())
+            self.set_transit(self.transit)
+            self.assertEqual(set(read()[DAY]["21"]), {"12"})
+            self.assertEqual(self.conn.total_changes, before + 3)
+            before = self.conn.total_changes
+            parts[1]["quantity"] = "1"
+            self.assertFalse(read())
+            parts[1]["quantity"] = "0"
+            wb["source_digest"] = "changed"
+            self.assertFalse(read())
+            wb["source_digest"] = "pinned"
+            effects.return_value = [dict(nm_id=21, posted_at=STAMP, effect_id="other")]
+            self.assertFalse(read())
+            effects.return_value = []
+            exact.invalid_from_date = DAY
+            self.assertFalse(read())
+            self.assertEqual(self.conn.total_changes, before)
+
+    def test_malformed_zero_or_extreme_transit_number_cannot_supply_a_price(self):
+        self.closed_and_transit()
+        for key, value in (("accepted_quantity", "0_"), ("accepted_quantity", "٠"), ("accepted_quantity", False),
+                           ("accepted_quantity", "0e9999999"), ("accepted_quantity", "1e-9999999"),
+                           ("packed_quantity", "_3"), ("flow_quantity", "3_"), ("cost_covered_quantity", "3" * 500),
+                           ("ff_wac_at_ledger_debit_rub", "1e9999999"), ("downstream_pre_acceptance_addon_rub", "1_"),
+                           ("pre_acceptance_unit_cost_rub", "NaN"), ("flow_capital_rub", "10_3"),
+                           ("wb_paid_acceptance_addon_rub", "0." + "0"*200)):
+            with self.subTest(key=key, value=value):
+                self.set_transit({**self.transit, key: value})
+                self.assertFalse(self.offers())
+        self.set_transit(dict(self.transit, accepted_quantity="0.0", flow_quantity="3.0"))
+        self.assertEqual(set(self.offers()), {"12", "13"})
+
+    def test_zero_transit_agrees_with_physical_movement_and_every_barcode(self):
+        self.closed_and_transit()
+        first = dict(nm_id=21, barcode="123", quantity=1, accepted_quantity="0")
+        second = dict(first, barcode="456", quantity=2)
+        self.set_transit(dict(self.transit, barcode_rows=[first, second]))
+        self.assertEqual(set(self.offers()), {"12", "13"})
+        for conflict in (dict(reservation_only=True), dict(physical_movement=False),
+                         dict(reservation_quantity="3"), dict(reservation_status="waiting_for_goods"),
+                         dict(unconfirmed_quantity=True), dict(blockers=["price"]), dict(non_stock_audit=True),
+                         dict(cost_blockers=["ff_base_cost_unavailable"]), dict(synthetic_zero_cost=True),
+                         dict(barcode_rows=[]), dict(barcode_rows=[dict(first, quantity=3, accepted_quantity=2)]),
+                         dict(barcode_rows=[first, dict(second, accepted_quantity=None)]),
+                         dict(barcode_rows=[first, dict(second, nm_id=22)]),
+                         dict(barcode_rows=[first, dict(second, quantity=1)]),
+                         dict(barcode_rows=[first, dict(second, barcode="123")])):
+            with self.subTest(conflict=conflict):
+                self.set_transit({**self.transit, **conflict})
+                self.assertFalse(self.offers())
+
+    def test_unconfirmed_transit_cannot_extend_sales(self):
+        self.closed_and_transit()
+        for key, value in (("supply_id", "12"), ("wb_supply_id", "99"), ("status_id", 4),
+                           ("accepted_quantity", 1), ("accepted_quantity", None), ("business_date", NEXT),
+                           ("source_revision", ""), ("downstream_cost_layer_fingerprint", ""),
+                           ("cost_freshness", "preliminary"), ("packed_quantity", "2"), ("flow_quantity", "2"),
+                           ("cost_covered_quantity", "2"), ("wb_paid_acceptance_addon_rub", "2"),
+                           ("flow_capital_rub", "104"), ("ff_wac_at_ledger_debit_rub", "33.34"),
+                           ("dispatch_operation_id", "op12"), ("missing_cost_components", ["freight"])):
+            with self.subTest(key=key, value=value):
+                self.set_transit({**self.transit, key: value})
+                self.assertFalse(self.offers())
+        self.set_transit({k: v for k, v in self.transit.items() if k != "accepted_quantity"})
+        self.assertFalse(self.offers())
+        self.set_transit(self.transit, self.transit)
+        self.assertFalse(self.offers())
+        # A fully consistent transit amount at the physical pool WAC is still
+        # wrong if the frozen accounting debit used a different price.
+        self.set_transit(dict(self.transit, ff_wac_at_ledger_debit_rub="40",
+                              pre_acceptance_unit_cost_rub="41", flow_capital_rub="123"))
+        self.conn.execute(f"UPDATE {P}warehouse_functional_balances SET wac_rub='41', capital_rub='123' "
+                          "WHERE warehouse_key='ff_to_wb'")
+        self.assertFalse(self.offers())
+
+    def test_closed_sale_rejects_other_movements_and_late_confirmation(self):
+        self.closed_and_transit()
+        late = DAY+"T08:30:00Z"
+        for mutation in (
+            f"UPDATE {P}warehouse_functional_events SET created_at='{late}'",
+            f"UPDATE {P}warehouse_functional_versions SET published_at='{late}' WHERE version_id='accepted'",
+            f"UPDATE {P}warehouse_functional_versions SET business_effective_date='{NEXT}' WHERE version_id='{DAY}'",
+            f"""UPDATE {P}warehouse_functional_versions SET source_watermarks_json='{{"wb_receipt_valuation_v1":{{"21":{{}}}}}}'""",
+            f"UPDATE {P}warehouse_functional_balances SET capital_rub='104' WHERE warehouse_key='ff_to_wb'",
+            f"""UPDATE {P}warehouse_functional_balances SET provenance_json=json_set(provenance_json,
+                '$.source_records[0].{PROOF}.lots[1].status_id',4) WHERE warehouse_key='wb'""",
+            f"UPDATE {P}warehouse_functional_events SET quantity=1 WHERE source_id='13:21'",
+            f"UPDATE {P}ff_stock_operations SET source_type='other' WHERE source_object_id='14'",
+            f"UPDATE {P}ff_stock_operations SET source_object_label='other' WHERE source_object_id='14'",
+            f"UPDATE {P}ff_stock_operations SET created_at='{late}' WHERE source_object_id='12'",
+            f"UPDATE {P}warehouse_business_operations SET source_revision='other'",
+            f"UPDATE {P}ff_pool_movement_lines SET quantity_delta=-2",
+            f"UPDATE {P}wb_fbs_stock_snapshot_rows SET amount=1",
+            f"INSERT INTO {P}ff_stock_operation_lines VALUES('op13',21,-1,2)",
+            f"INSERT INTO {P}warehouse_functional_events VALUES('accepted',21,'wb_final_acceptance','extra',"
+            f"'14:21','{DAY}T07:00:00Z','{DAY}',1,1,'{{}}')",
+        ):
+            with self.subTest(mutation=mutation):
+                self.conn.execute("SAVEPOINT invalid")
+                self.conn.execute(mutation)
+                self.assertFalse(self.offers())
+                self.conn.execute("ROLLBACK TO invalid")
+                self.conn.execute("RELEASE invalid")
+
     def test_capital_only_correction_and_pending_fee(self):
         first, correction = event(lot()), event(lot(), "4", previous=515)
         self.assertEqual(evidence.settled_layer(21, lot(), [first, correction])["unit_cost_rub"], "104")
@@ -239,6 +474,17 @@ def sale(sid=12, day=DAY, rrd=1):
                 sellerOperName="Продажа", retailPriceWithDisc="250")
 
 
+def seed_daily_sale(db):
+    db.executescript("""
+        CREATE TABLE wb_finance_daily_pointers(batch_id,seller_id,report_day,content_hash,row_count);
+        CREATE TABLE wb_finance_daily_batches(batch_id,seller_id,report_day,content_hash,row_count,terminal_status);
+        CREATE TABLE wb_finance_daily_raw_rows(batch_id,seller_id,report_day,report_id,rrd_id,raw_json);
+    """)
+    db.execute("INSERT INTO wb_finance_daily_pointers VALUES(1,2,?,'hash',1)", (DAY,))
+    db.execute("INSERT INTO wb_finance_daily_batches VALUES(1,2,?,'hash',1,204)", (DAY,))
+    db.execute("INSERT INTO wb_finance_daily_raw_rows VALUES(1,2,?,100,1,?)", (DAY, json.dumps(sale())))
+
+
 def book(rows, accepted=1):
     batch, index = {}, {}
     for row in rows:
@@ -281,14 +527,7 @@ class Finance(TestCase):
                     install_dependency_revisions(db)
                     db.commit()
                 with closing(sqlite3.connect(raw)) as db:
-                    db.executescript("""
-                        CREATE TABLE wb_finance_daily_pointers(batch_id,seller_id,report_day,content_hash,row_count);
-                        CREATE TABLE wb_finance_daily_batches(batch_id,seller_id,report_day,content_hash,row_count,terminal_status);
-                        CREATE TABLE wb_finance_daily_raw_rows(batch_id,seller_id,report_day,report_id,rrd_id,raw_json);
-                    """)
-                    db.execute("INSERT INTO wb_finance_daily_pointers VALUES(1,2,?,'hash',1)", (DAY,))
-                    db.execute("INSERT INTO wb_finance_daily_batches VALUES(1,2,?,'hash',1,204)", (DAY,))
-                    db.execute("INSERT INTO wb_finance_daily_raw_rows VALUES(1,2,?,100,1,?)", (DAY, json.dumps(sale())))
+                    seed_daily_sale(db)
                     install_dependency_revisions(db)
                     db.commit()
                 with closing(sqlite3.connect(op)) as db:

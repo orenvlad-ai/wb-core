@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:ad42039a0640a1f12ec36d0abbb1b78f32c3c00e9e18135d34fd67e847ad3020",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:7dba80c40dcd9716c9072b6f67a937edb1130ed20351bc34724c1b5356165a3f",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "fad2d39521941275943ec5ffe3ff8df041561539d1033d4f099e5e7bd5132dab",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "de9f9ec2003856f97bcaa61060f14fe222d8c17a81efd669ff1deb26a5765a7f",
@@ -50,7 +50,7 @@
     "packages/application/ads_spend_presentation.py": "e4fdbb8b9d32d73bc6726d19fd7e3c01819b22ab007fdf826815aed305d3e60e",
     "packages/application/ads_spend_verification.py": "611949532c756637d5e35a6a22623c071821461713007c73868e9b37f4aff35a",
     "packages/application/ads_snapshot_payload.py": "d1d570b4f4d9dfa768f65616438fb56071891081cabb494026f7edb0d60ebbb3",
-    "packages/application/web_vitrina_history_live_adapter.py": "aa92fcdacc21e1e2814def53cdf5f976e4b67ea0b3cbc55eac2ac43e13d88ab0",
+    "packages/application/web_vitrina_history_live_adapter.py": "1311ba595c4fa12a5b157bdede239ebceead1814b69490af14d2a7fa77c01939",
     "packages/application/web_vitrina_dated_source_quality.py": "efd9d2d3a295b30429bba28910f11aa800aa1b39e4ceb54cf033ba61f0bee2ee",
     "packages/application/web_vitrina_history_frozen_adapter.py": "1c9536a1b0ec0466efc6cfb2204c0a2872c719dd90fa1c7ad2be17d3e1f025db",
     "packages/application/web_vitrina_source_history_repair.py": "b2b7770c9f4ab1395d11c816a12dab6c98a369eb5c23db964c1039df38811307",
@@ -67,8 +67,8 @@
     "packages/application/vitrina_fbo_intake_cost.py": "c32e10cfca262b556394bcb7edcd33f68bfd3d4023078607765807edd400feb9",
     "packages/application/web_vitrina_weighted_position.py": "ce81301884646f1b0f238bce0ab9bedec850dcde2528c9891e032dd971a4e774",
     "packages/application/promo_observations.py": "4bb2f8dbcd9fc88996f64fc7b3a69d19d5d6a4d58d51561af10af4c4cb831f1c",
-    "packages/application/fbo_intake_evidence.py": "89589c9e872462034431fc1963ae3ac7f5ec390f240f69ef2fdac71d32fb2923",
-    "packages/application/fbo_intake_reporting.py": "0daaa0b0981a3593ac44fb47dbdbcce4182ed89bb2fb9b87f1e452817d6d2179",
+    "packages/application/fbo_intake_evidence.py": "e0b3f6ef8afa26099b2943a5ae8e4dc1673f1373646cbd74164cbb3e8ab19728",
+    "packages/application/fbo_intake_reporting.py": "68855b33aea81acd555679aadca610d1b06cb8680e1d960313986b167a784c3f",
     "packages/application/fbo_intake_sales.py": "edc16ef33eba29491a529c866232622ef9df34b1100c1859c67e14cd30e1cf09",
     "packages/application/warehouse_fbo_intake.py": "d4b9540212c163082fb591561041a3fee2833e69fe859b5f4159c4192468a816",
     "packages/application/shared_sku_cost_sources.py": "c2641524ceb14f4fea68da797eaa2ae55d06ae49322dc79f53760c563ff11e76",
@@ -260,6 +260,15 @@
       "packages/application/vitrina_daily_sales.py": "7da1a14d5dae05c60d0d8ff14b672a4ed79412e1573c12b36e3c1ff0d0e4ae02",
       "packages/application/wb_finance_daily.py": "367e140365946c8e857c9cb4f1bea2e55fae34735811970f7ad7a8e3c37498c6",
       "packages/application/web_vitrina_history_live_adapter.py": "dd9130bbc743dc67e1691d380d0290537bfc63380001207a384dd5c7800cba54"
+    }
+  },
+  "fbo_sale_transit_transition": {
+    "from": "wbc0069k16-reviewed-native-v1:ad42039a0640a1f12ec36d0abbb1b78f32c3c00e9e18135d34fd67e847ad3020",
+    "to": "wbc0069k16-reviewed-native-v1:7dba80c40dcd9716c9072b6f67a937edb1130ed20351bc34724c1b5356165a3f",
+    "previous_hashes": {
+      "packages/application/fbo_intake_evidence.py": "89589c9e872462034431fc1963ae3ac7f5ec390f240f69ef2fdac71d32fb2923",
+      "packages/application/fbo_intake_reporting.py": "0daaa0b0981a3593ac44fb47dbdbcce4182ed89bb2fb9b87f1e452817d6d2179",
+      "packages/application/web_vitrina_history_live_adapter.py": "aa92fcdacc21e1e2814def53cdf5f976e4b67ea0b3cbc55eac2ac43e13d88ab0"
     }
   }
 }
