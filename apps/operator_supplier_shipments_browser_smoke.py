@@ -27,6 +27,9 @@ def composition_survives_card_rendering():
         second=deepcopy(first)
         second_id='sup_composition_second'
         second['header'].update(shipment_id=second_id,invoice_no='COMPOSITION-SECOND')
+        # An older accepted card has no checklist. Its history must stay read-only
+        # and neither its date nor its controls may carry over to an open order.
+        second['header'].update(actual_shipment_date='2026-10-01', actual_ff_acceptance_date='2026-10-03')
         for field in ('product_qty_total','product_amount_total','extras_amount_total','invoice_amount_total','declared_invoice_total'):
             if second['header'].get(field) is not None:
                 second['header'][field]*=2
@@ -44,6 +47,9 @@ def composition_survives_card_rendering():
                 page.on('pageerror',lambda error:errors.append(str(error)))
                 page.route('**/sup_*/documents',lambda route:route.fulfill(status=500,content_type='application/json',body='{"error":"composition-test-documents-unavailable"}'))
                 page.goto(base+DEFAULT_SHEET_SUPPLIER_UI_PATH+'?embedded=operator')
+                page.locator('#orderStatusFilter summary').click()
+                page.locator('[data-order-status-filter][value="all"]').check()
+                page.locator('#orderStatusFilter summary').click()
                 def check_card(shipment_id,source):
                     page.locator(f'#shipmentRows tr[data-row="{shipment_id}"]').click()
                     expect(page.locator('#cardTitle')).to_contain_text(shipment_id)
@@ -60,8 +66,19 @@ def composition_survives_card_rendering():
                     displayed=page.locator('#totalInvoice').inner_text().replace('\u00a0','').replace('\u202f','').replace(' ','').replace(',','.')
                     assert float(displayed)==source['header']['invoice_amount_total']
                 check_card(first_id,first)  # Initially empty DOM.
+                history = page.locator('#guidedAcceptanceHistory')
+                receive = page.locator('#guidedAcceptanceButton')
+                expect(history).to_be_hidden()
+                expect(receive).to_be_enabled()
                 check_card(second_id,second)  # Old DOM belongs to another order.
+                expect(receive).to_be_disabled()
+                history.click()
+                expect(page.locator('#guidedAcceptanceStatus')).to_contain_text('проверка комплекта не сохранялась')
+                expect(page.locator('#guidedAcceptanceConfirm')).to_be_hidden()
+                page.locator('#guidedAcceptanceClose').click()
                 check_card(first_id,first)
+                expect(history).to_be_hidden()
+                expect(receive).to_be_enabled()
                 # Genuine input still updates totals and survives financial reset.
                 qty=page.locator('#productLines [data-line-field="qty"]').first
                 old_qty=float(qty.input_value())

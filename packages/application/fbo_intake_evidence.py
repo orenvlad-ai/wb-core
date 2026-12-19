@@ -172,16 +172,19 @@ def verified_unit(lot, row):
     return pre, unit
 
 
-def acceptance_events(conn, nm, published_at, staged=()):
+def acceptance_events(conn, nm, published_at, staged=(), *, include_posting_times=False):
     rows = []
     for r in conn.execute(
-            f"SELECT e.event_id,e.source_id,e.business_date,e.quantity,e.capital_rub,e.provenance_json "
+            f"SELECT e.event_id,e.source_id,e.business_date,e.quantity,e.capital_rub,e.provenance_json,"
+            "e.created_at,v.published_at "
             f"FROM {P}warehouse_functional_events e JOIN {P}warehouse_functional_versions v USING(version_id) "
             "WHERE e.nm_id=? AND e.event_type='wb_final_acceptance' AND e.created_at<=? "
             "AND v.status='good' AND v.published_at<=? ORDER BY e.created_at,e.rowid",
             (nm, published_at, published_at)):
         rows.append(dict(event_id=r[0], source_id=r[1], business_date=r[2], quantity=r[3],
                          capital_rub=r[4], provenance=json.loads(r[5])))
+        if include_posting_times:
+            rows[-1].update(created_at=r[6], published_at=r[7])
     rows.extend(e for e in staged if e["nm_id"] == nm and e["event_type"] == "wb_final_acceptance")
     return rows
 

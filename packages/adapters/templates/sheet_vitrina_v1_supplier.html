@@ -178,7 +178,39 @@
     }
     .system-modal-card h2 { margin-bottom: 14px; }
     #guidedAcceptanceModal .system-modal-card { width: min(960px, 96vw); max-height: calc(100dvh - 40px); box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; }
-    #guidedAcceptanceFields { min-height: 0; overflow: auto; }
+    #guidedAcceptanceScroll { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+    #guidedAcceptanceFields { min-width: 0; }
+    #guidedAcceptanceControls > .grid { grid-template-columns: repeat(auto-fit,minmax(min(240px,100%),1fr)); }
+    #guidedAcceptanceFields[hidden], #guidedAcceptanceControls[hidden], #guidedAcceptanceChecklist[hidden] { display: none; }
+    #guidedAcceptanceChecklist, .ff-check-dialog { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+    #guidedAcceptanceChecklist { margin-bottom: 16px; padding: 0 12px 6px; background: var(--control); border: 1px solid var(--border); border-radius: 9px; }
+    #guidedAcceptanceChecklist .ff-check-heading { display:flex; align-items: baseline; flex-wrap:wrap; gap: 5px 14px; padding: 10px 0; }
+    #guidedAcceptanceChecklist .ff-check-heading span, .ff-check-dialog p { color: var(--muted); }
+    #guidedAcceptanceChecklist details { border-top: 1px solid var(--border); }
+    #guidedAcceptanceChecklist summary { padding: 8px 0; cursor: pointer; font-weight: 600; }
+    #guidedAcceptanceChecklist summary span { float: right; font-size: 12px; margin-left: 8px; color: var(--success); }
+    #guidedAcceptanceChecklist [data-state="review"] summary span, .ff-check-removed { color: var(--warning); }
+    #guidedAcceptanceChecklist [data-state="blocked"] summary span { color: var(--danger); }
+    .ff-check-body { padding: 0 0 10px 16px; color: var(--muted); }
+    .ff-check-body p, .ff-check-dialog p { margin: 2px 0 6px; }
+    .ff-check-body a { display:inline-block; margin: 2px 14px 2px 0; color: var(--accent-2); }
+    .ff-check-case { margin: 8px 0 2px; padding: 10px; background: var(--panel-2); color: var(--text); border-radius: 7px; }
+    .ff-check-case button { margin: 6px 8px 0 0; }
+    .ff-check-reason { white-space: pre-wrap; }
+    .ff-check-receipt { display: block; padding: 0 0 10px; font-variant-numeric: tabular-nums; }
+    .ff-check-optional { margin-top: 8px; }
+    .ff-check-optional div { display:flex; align-items:center; justify-content:space-between; gap: 8px; margin-top: 8px; }
+    .ff-check-dialog { width: min(480px, 94vw); max-height: 90dvh; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    .ff-check-dialog::backdrop { background: rgba(3,5,10,.76); }
+    .ff-check-dialog h3 { margin: 0 0 12px; }
+    .ff-check-dialog label, .ff-check-dialog select, .ff-check-dialog textarea { display: block; width: 100%; margin-top: 12px; }
+    .ff-check-dialog textarea { resize: vertical; margin-top: 5px; }
+    @media(max-width:620px) {
+      #guidedAcceptanceChecklist summary span { display: block; float: none; margin-left: 16px; }
+      #guidedAcceptanceModal .system-modal-actions { display: flex; flex-wrap: wrap; margin-top: 12px; gap: 6px; }
+      #guidedAcceptanceModal .system-modal-actions button { width:auto; flex:1 1 auto; }
+      #guidedAcceptanceModal .grid { grid-template-columns: minmax(0,1fr); }
+    }
     #guidedAcceptanceModal .system-modal-actions, #guidedAcceptanceStatus { flex-shrink: 0; }
     #guidedAcceptanceStatus { margin-top: 10px; }
     #guidedAcceptanceModal .guided-discrepancy-toggle { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
@@ -689,6 +721,7 @@
             <label for="actualFfAcceptanceDateInput">实际入仓日期 / Actual ФФ acceptance date / Фактическая дата приёмки на ФФ</label>
             <input id="actualFfAcceptanceDateInput" type="date">
             <button id="invoiceCorrectionButton" class="compact" type="button" hidden>Скорректировать инвойс</button>
+            <button id="guidedAcceptanceHistory" class="compact" type="button" hidden>История приёмки</button>
             <button id="guidedAcceptanceButton" class="compact" type="button" hidden>Принять на FF</button>
           </div>
           <div class="field">
@@ -929,26 +962,30 @@
   <div id="guidedAcceptanceModal" class="system-modal-backdrop" hidden>
     <section class="system-modal-card" role="dialog" aria-modal="true" aria-labelledby="guidedAcceptanceTitle">
       <h2 id="guidedAcceptanceTitle">Принять на FF</h2>
+      <div id="guidedAcceptanceScroll">
       <fieldset id="guidedAcceptanceFields" style="border:0;padding:0;margin:0;">
-        <div class="grid">
-          <label class="field"><span>Фактическая дата приёмки</span><input id="guidedAcceptanceDate" type="date" required></label>
-          <label class="field"><span>Географический склад ФФ</span><select id="guidedAcceptanceFacility" required></select></label>
-        </div>
-        <label class="field" style="margin-top:12px;"><span>Как принять поставку</span><select id="guidedAcceptanceMode">
-          <option value="FBS">Принять всё FBS</option><option value="FBO">Принять всё FBO</option><option value="split">Разделить между FBS и FBO</option>
-        </select></label>
-        <label class="guided-discrepancy-toggle"><input id="guidedAcceptanceDiscrepancies" type="checkbox"> Есть расхождения по количеству</label>
-        <div id="guidedAcceptanceComposition" hidden style="overflow:auto;max-height:40vh;">
-          <table><thead><tr><th>SKU / nmId</th><th>В поставке</th><th>Принято</th><th>FBS</th><th>FBO</th><th data-guided-discrepancy>Расхождение</th><th data-guided-discrepancy>Комментарий</th></tr></thead><tbody id="guidedAcceptanceRows"></tbody></table>
-        </div>
-        <details style="margin:12px 0;"><summary>Дополнительные расходы</summary>
-          <div class="grid" style="margin-top:10px;">
-            <label class="field"><span>Расход FBS, ₽</span><input id="guidedExpenseFbs" type="number" min="0" step="0.01" value="0"></label>
-            <label class="field"><span>Расход FBO, ₽</span><input id="guidedExpenseFbo" type="number" min="0" step="0.01" value="0"></label>
-            <label class="field"><span>Расход FBS/FBO, ₽</span><input id="guidedExpenseBoth" type="number" min="0" step="0.01" value="0"></label>
+        <div id="guidedAcceptanceChecklist" hidden></div>
+        <div id="guidedAcceptanceControls">
+          <div class="grid">
+            <label class="field"><span>Фактическая дата приёмки</span><input id="guidedAcceptanceDate" type="date" required></label>
+            <label class="field"><span>Географический склад ФФ</span><select id="guidedAcceptanceFacility" required></select></label>
           </div>
-        </details>
+          <label class="field" style="margin-top:12px;"><span>Как принять поставку</span><select id="guidedAcceptanceMode">
+            <option value="FBS">Принять всё FBS</option><option value="FBO">Принять всё FBO</option><option value="split">Разделить между FBS и FBO</option>
+          </select></label>
+          <label class="guided-discrepancy-toggle"><input id="guidedAcceptanceDiscrepancies" type="checkbox"> Есть расхождения по количеству</label>
+          <div id="guidedAcceptanceComposition" hidden style="overflow:auto;max-height:40vh;">
+            <table><thead><tr><th>SKU / nmId</th><th>В поставке</th><th>Принято</th><th>FBS</th><th>FBO</th><th data-guided-discrepancy>Расхождение</th><th data-guided-discrepancy>Комментарий</th></tr></thead><tbody id="guidedAcceptanceRows"></tbody></table>
+          </div>
+          <div id="guidedOldDraft" class="ff-check-case" hidden>
+            <strong>В старом черновике есть ручные суммы</strong>
+            <p id="guidedOldAmounts"></p>
+            <p>Сверьте суммы с документами в карточке. Накладные расходы ФФ оформляются отдельно.</p>
+            <button id="guidedOldClear" class="compact" type="button">Суммы проверены. Убрать их из черновика</button>
+          </div>
+        </div>
       </fieldset>
+      </div>
       <div id="guidedAcceptanceStatus" class="system-modal-body" role="status" aria-live="polite"></div>
       <div class="system-modal-actions">
         <button id="guidedAcceptanceClose" type="button">Закрыть</button>
@@ -986,6 +1023,10 @@
       const actualShipmentDateInput = document.getElementById("actualShipmentDateInput");
       const actualFfAcceptanceDateInput = document.getElementById("actualFfAcceptanceDateInput");
       const guidedAcceptanceButton = document.getElementById("guidedAcceptanceButton");
+      const guidedAcceptanceHistory = document.getElementById("guidedAcceptanceHistory");
+      const guidedAcceptanceTitle = document.getElementById("guidedAcceptanceTitle");
+      const guidedAcceptanceControls = document.getElementById("guidedAcceptanceControls");
+      const guidedChecklist = document.getElementById("guidedAcceptanceChecklist");
       const guidedAcceptanceModal = document.getElementById("guidedAcceptanceModal");
       const guidedAcceptanceDate = document.getElementById("guidedAcceptanceDate");
       const guidedAcceptanceFields = document.getElementById("guidedAcceptanceFields");
@@ -999,9 +1040,7 @@
       const guidedAcceptanceStatus = document.getElementById("guidedAcceptanceStatus");
       const guidedAcceptanceClose = document.getElementById("guidedAcceptanceClose");
       const guidedAcceptanceConfirm = document.getElementById("guidedAcceptanceConfirm");
-      const guidedExpenseFbs = document.getElementById("guidedExpenseFbs");
-      const guidedExpenseFbo = document.getElementById("guidedExpenseFbo");
-      const guidedExpenseBoth = document.getElementById("guidedExpenseBoth");
+      const guidedOldDraft = document.getElementById("guidedOldDraft");
       const approxYuanRateInput = document.getElementById("approxYuanRateInput");
       const saveShipmentButton = document.getElementById("saveShipmentButton");
       const closeShipmentButton = document.getElementById("closeShipmentButton");
@@ -2295,6 +2334,7 @@
         revisionButton.hidden = !shipment.shipment_id || isNewShipment;
         revisionButton.disabled = cardDirty;
         guidedAcceptanceButton.hidden = !config.guided_ff_acceptance;
+        guidedAcceptanceHistory.hidden = !config.guided_ff_acceptance || !shipment.actual_ff_acceptance_date;
         guidedAcceptanceButton.disabled = !shipment.shipment_id || Boolean(shipment.actual_ff_acceptance_date);
         guidedAcceptanceButton.textContent = shipment.actual_ff_acceptance_date ? "Принято на FF" : "Принять на FF";
         approxYuanRateInput.value = shipment.approx_yuan_rate ?? "";
@@ -4509,7 +4549,7 @@
 
       function saveGuidedPending(context) {
         // Persist before every write: a lost response can only be resolved by GET.
-        window.localStorage.setItem(guidedStorageKey(context.shipmentId), JSON.stringify({requestId:context.requestId, confirmSent:context.confirmSent}));
+        window.localStorage.setItem(guidedStorageKey(context.shipmentId), JSON.stringify({requestId:context.requestId, confirmSent:context.confirmSent, rejectedCode:context.rejectedCode}));
       }
 
       function saveGuidedDraft(context) {
@@ -4517,7 +4557,7 @@
         const draft = {
           date:guidedAcceptanceDate.value, facility:guidedAcceptanceFacility.value,
           mode:guidedAcceptanceMode.value, discrepancies:guidedAcceptanceDiscrepancies.checked,
-          expenses:[guidedExpenseFbs,guidedExpenseFbo,guidedExpenseBoth].map((input) => input.value),
+          expenses:context.oldAmounts || [],
           rows:Array.from(guidedAcceptanceRows.children).map((tr) => ({nmId:tr.dataset.nmId, values:Array.from(tr.querySelectorAll('input,select')).map((input) => input.value)}))
         };
         window.localStorage.setItem(guidedStorageKey(context.shipmentId) + ':draft', JSON.stringify(draft));
@@ -4526,11 +4566,42 @@
       function setGuidedBusy(context, busy, text) {
         context.busy = busy;
         guidedAcceptanceFields.disabled = busy || Boolean(context.requestId);
-        guidedAcceptanceConfirm.disabled = busy || context.posted;
+        guidedAcceptanceConfirm.disabled = busy || context.posted || (!context.requestId &&
+          (context.oldAmounts || !context.checks?.ready() || !context.source?.activation?.effective));
         guidedAcceptanceClose.disabled = busy;
         guidedAcceptanceEdit.hidden = true;
         guidedAcceptanceStatus.setAttribute("aria-busy", String(busy));
-        if (text) guidedAcceptanceStatus.textContent = text;
+        if (text) guidedAcceptanceStatus.textContent = !busy && context.oldAmounts
+          ? "Проверьте ручные суммы из старого черновика." : text;
+      }
+
+      function resetGuidedPanel(history) {
+        guidedChecklist.replaceChildren();
+        guidedChecklist.hidden = true;
+        guidedAcceptanceControls.hidden = history;
+        guidedAcceptanceTitle.textContent = history ? "История приёмки" : "Принять на FF";
+        guidedAcceptanceModal.hidden = false;
+        guidedAcceptanceFields.hidden = false;
+        guidedAcceptanceFields.parentElement.scrollTop = 0;
+        guidedAcceptanceConfirm.hidden = history;
+      }
+
+      async function showGuidedHistory() {
+        if (!currentShipment?.actual_ff_acceptance_date || guidedContext?.busy) return;
+        const context = {shipmentId:currentShipment.shipment_id, posted:true};
+        guidedContext = context;
+        resetGuidedPanel(true);
+        setGuidedBusy(context, true, "Загружаем подтверждение приёмки…");
+        try {
+          const result = await guidedFetch(ffPoolChinaFormPath + "?history=1&shipment_id=" + encodeURIComponent(context.shipmentId));
+          if (result.shipment_id !== context.shipmentId || !result.accepted) throw new Error("Нет подтверждения этой приёмки.");
+          if (result.checklist) {
+            window.SupplierFfChecklist.mount(guidedChecklist, result.checklist, null, result.receipt_summary);
+            guidedChecklist.hidden = false;
+          }
+          setGuidedBusy(context, false, result.checklist
+            ? "Сохранённая проверка на дату приёмки." : "Для этой приёмки проверка комплекта не сохранялась.");
+        } catch (error) { setGuidedBusy(context, false, guidedError(error)); }
       }
 
       async function openGuidedAcceptance() {
@@ -4538,14 +4609,12 @@
         if (guidedContext && guidedContext.busy) return;
         const context = {shipmentId:currentShipment.shipment_id, requestId:"", confirmSent:false, busy:false, posted:false, source:null};
         guidedContext = context;
-        guidedAcceptanceModal.hidden = false;
-        guidedAcceptanceFields.hidden = false;
-        guidedAcceptanceConfirm.hidden = false;
+        resetGuidedPanel(false);
         guidedAcceptanceDate.value = config.business_today || new Date().toISOString().slice(0, 10);
         guidedAcceptanceDate.max = config.business_today || "";
         guidedAcceptanceMode.value = "FBS";
         guidedAcceptanceDiscrepancies.checked = false;
-        [guidedExpenseFbs,guidedExpenseFbo,guidedExpenseBoth].forEach((input) => { input.value = "0"; });
+        guidedOldDraft.hidden = true;
         guidedAcceptanceRows.innerHTML = "";
         guidedAcceptanceComposition.hidden = true;
         guidedAcceptanceConfirm.textContent = "Провести";
@@ -4557,17 +4626,31 @@
           if (saved) {
             try { Object.assign(context, JSON.parse(saved)); } catch (_) { context.requestId = saved; context.confirmSent = true; }
             setGuidedBusy(context, false);
+            guidedAcceptanceControls.hidden = true;
             await refreshGuidedStatus(context);
             return;
           }
           context.source = await guidedFetch(ffPoolChinaFormPath + "?shipment_id=" + encodeURIComponent(context.shipmentId));
+          if (context.source.shipment_id !== context.shipmentId) throw new Error("Изменилась поставка. Заново откройте приёмку.");
+          context.checks = window.SupplierFfChecklist.mount(guidedChecklist, context.source.checklist, () => {
+            if (context === guidedContext && !context.busy && !context.requestId && context.source.activation?.effective) {
+              setGuidedBusy(context, false, context.checks.message());
+              guidedAcceptanceConfirm.textContent = context.checks.decisions().length ? "Проверить итог" : "Провести";
+            }
+          });
+          guidedChecklist.hidden = false;
           guidedAcceptanceFacility.innerHTML = '<option value="">Выберите склад</option>' + (context.source.facilities || []).map((row) => '<option value="' + escapeHtml(row.facility_id) + '">' + escapeHtml(row.name || row.city) + '</option>').join("");
           guidedAcceptanceFacility.value = targetFacilityInput.value || currentShipment.target_facility_id || "";
           if (draft) {
             guidedAcceptanceFacility.value = draft.facility || guidedAcceptanceFacility.value;
             guidedAcceptanceMode.value = draft.mode || 'FBS';
             guidedAcceptanceDiscrepancies.checked = Boolean(draft.discrepancies);
-            [guidedExpenseFbs,guidedExpenseFbo,guidedExpenseBoth].forEach((input, index) => { input.value = (draft.expenses || [])[index] || '0'; });
+            if (draft.expenses?.some(value => Number(value) !== 0)) {
+              context.oldAmounts = draft.expenses;
+              document.getElementById("guidedOldAmounts").textContent = draft.expenses.map((value, i) =>
+                ["FBS", "FBO", "Общие"][i] + " · " + value + " ₽").join(" / ");
+              guidedOldDraft.hidden = false;
+            }
           }
           renderGuidedRows(context);
           if (draft) {
@@ -4577,7 +4660,7 @@
             });
             renderGuidedRows(context);
           }
-          setGuidedBusy(context, false, "Состав и стоимость будут проверены по данным поставки при проведении.");
+          setGuidedBusy(context, false, context.checks.message());
           if (!context.source.activation.effective) {
             guidedAcceptanceConfirm.disabled = true;
             guidedAcceptanceStatus.textContent = context.source.activation.reason_ru || "Приёмка сейчас недоступна.";
@@ -4613,9 +4696,14 @@
       }
 
       function guidedPayload(context) {
+        if (context.oldAmounts || !context.checks?.ready() || !context.source?.activation?.effective) {
+          throw new Error("Сначала подтвердите комплект поставки.");
+        }
         if (!guidedAcceptanceDate.value || !guidedAcceptanceFacility.value) throw new Error("Укажите фактическую дату и склад приёмки.");
-        if (!Array.from(guidedAcceptanceFields.querySelectorAll('input,select')).every((input) => input.checkValidity())) throw new Error("Проверьте дату, целые неотрицательные количества и суммы расходов.");
+        if (!Array.from(guidedAcceptanceFields.querySelectorAll('input,select')).every((input) => input.checkValidity())) throw new Error("Проверьте дату и целые неотрицательные количества.");
         const payload = {request_id:guidedRequestId(), shipment_id:context.shipmentId, source_revision:context.source.source_revision, business_date:guidedAcceptanceDate.value, facility_id:guidedAcceptanceFacility.value, mode:guidedAcceptanceMode.value};
+        const decisions = context.checks.decisions();
+        if (decisions.length) payload.checklist_decisions = decisions;
         if (payload.mode === 'split' || guidedAcceptanceDiscrepancies.checked) {
           payload.rows = Array.from(guidedAcceptanceRows.children).map((tr) => {
             const row = {nm_id:Number(tr.dataset.nmId)};
@@ -4629,7 +4717,6 @@
             return row;
           });
         }
-        payload.expenses = [[guidedExpenseFbs,"FBS"],[guidedExpenseFbo,"FBO"],[guidedExpenseBoth,"both"]].filter((item) => Number(item[0].value) > 0).map((item) => ({amount_rub:item[0].value,basis:"Дополнительные расходы при приёмке",metadata:{allocation_scope:item[1]}}));
         return payload;
       }
 
@@ -4683,14 +4770,43 @@
           draft.facility = (status.preview && status.preview.summary && status.preview.summary.facility_id) || draft.facility;
           window.localStorage.setItem(key, JSON.stringify(draft));
         }
+        // A definitive refusal and a read-back of the same unposted request
+        // allow a fresh form. A transport error never grants this permission.
+        if (status.state === "ready" && context.confirmSent && status.request_id === context.requestId &&
+            !status.document && !acceptance && context.rejectedCode === "supplier_source_revision_changed") {
+          guidedAcceptanceStatus.textContent = guidedError({code:context.rejectedCode});
+          guidedAcceptanceConfirm.disabled = true;
+          guidedAcceptanceEdit.hidden = false;
+          return;
+        }
         if (status.state === 'ready' && status.confirm_allowed && !context.confirmSent) {
-          guidedAcceptanceStatus.textContent = "Данные проверены. Можно провести приёмку.";
+          const checked = status.preview?.summary?.checklist;
+          if (!window.SupplierFfChecklist.complete(checked) || checked.status !== "ok") {
+            guidedAcceptanceStatus.textContent = "В предпросмотре нет подтверждённого комплекта. Заново откройте приёмку.";
+            guidedAcceptanceConfirm.disabled = true;
+            guidedAcceptanceEdit.hidden = false;
+            return;
+          }
+          guidedAcceptanceControls.hidden = !context.source;
+          guidedChecklist.hidden = false;
+          window.SupplierFfChecklist.mount(guidedChecklist, checked, null, status.preview.summary);
+          guidedAcceptanceFields.parentElement.scrollTop = 0;
+          context.reviewedRequest = context.requestId;
+          if (checked.decisions?.length) {
+            const cost = guidedChecklist.querySelector('[data-check="cost"]');
+            if (cost) cost.open = true;
+            guidedAcceptanceEdit.hidden = false;
+          }
+          guidedAcceptanceStatus.textContent = checked?.decisions?.length
+            ? "Проверьте итоговую стоимость и исключения. Документ ещё не проведён."
+            : "Данные проверены. Можно провести приёмку.";
         } else if (status.state === 'not_found' && !context.confirmSent) {
           guidedAcceptanceStatus.textContent = "Сервер не нашёл запрос приёмки. Можно вернуться к вводу данных.";
           guidedAcceptanceEdit.hidden = false;
           guidedAcceptanceConfirm.disabled = true;
         } else if (status.state === 'ready' && !status.confirm_allowed) {
-          guidedAcceptanceStatus.textContent = (status.guided_acceptance_activation || {}).reason_ru || "Проведение сейчас недоступно.";
+          guidedAcceptanceStatus.textContent = status.confirmation_block_reason_ru ||
+            (status.guided_acceptance_activation || {}).reason_ru || "Проведение сейчас недоступно.";
           guidedAcceptanceConfirm.disabled = true;
           guidedAcceptanceEdit.hidden = false;
         } else if (['blocked','error'].includes(status.state)) {
@@ -4730,11 +4846,21 @@
             status = await guidedFetch(ffPoolChinaFormPath + "/preview", payload);
             context.requestId = status.request_id || context.requestId;
             saveGuidedPending(context);
+            if (status.confirm_allowed && payload.checklist_decisions?.length) {
+              await renderGuidedStatus(context, status);
+              return;
+            }
           } else {
             setGuidedBusy(context, true, "Проверяем сохранённый результат…");
             status = await guidedFetch(ffPoolPath + "/requests/" + encodeURIComponent(context.requestId));
           }
-          if (!status.confirm_allowed || status.document) { await renderGuidedStatus(context, status); return; }
+          const checked = status.preview?.summary?.checklist;
+          if (!status.confirm_allowed || status.document || !window.SupplierFfChecklist.complete(checked) ||
+              checked.status !== "ok" || (checked.decisions?.length && context.reviewedRequest !== context.requestId) ||
+              status.request_id !== context.requestId || status.state !== "ready") {
+            await renderGuidedStatus(context, status);
+            return;
+          }
           setGuidedBusy(context, true, "Проводим документ…");
           context.confirmSent = true;
           saveGuidedPending(context);
@@ -4742,6 +4868,10 @@
           await refreshGuidedStatus(context);
         } catch (error) {
           if (context.requestId && !(error.definitive && !context.confirmSent)) {
+            if (context.confirmSent && error.definitive && error.code === "supplier_source_revision_changed") {
+              context.rejectedCode = error.code;
+              saveGuidedPending(context);
+            }
             await refreshGuidedStatus(context);
           } else {
             context.requestId = "";
@@ -4760,6 +4890,15 @@
             if (currentShipment && currentShipment.shipment_id === id) await openShipment(id);
           }}));
       guidedAcceptanceButton.addEventListener("click", openGuidedAcceptance);
+      guidedAcceptanceHistory.addEventListener("click", showGuidedHistory);
+      document.getElementById("guidedOldClear").addEventListener("click", () => {
+        const context = guidedContext;
+        if (!context?.oldAmounts || context.busy || context.requestId) return;
+        context.oldAmounts = null;
+        guidedOldDraft.hidden = true;
+        saveGuidedDraft(context);
+        setGuidedBusy(context, false, context.checks.message());
+      });
       guidedAcceptanceMode.addEventListener("change", () => renderGuidedRows(guidedContext));
       guidedAcceptanceFields.addEventListener("input", () => saveGuidedDraft(guidedContext));
       guidedAcceptanceFields.addEventListener("change", () => saveGuidedDraft(guidedContext));

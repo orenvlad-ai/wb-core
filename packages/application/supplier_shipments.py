@@ -386,6 +386,10 @@ class SupplierShipmentsBlock:
         shipment_date = _validate_iso_date(str(payload.get("shipment_date") or edited_payload.get("shipment_date") or ""))
         actual_shipment_date = _resolve_optional_date_field(payload, edited_payload, None, "actual_shipment_date")
         actual_ff_acceptance_date = _resolve_optional_date_field(payload, edited_payload, None, "actual_ff_acceptance_date")
+        # Enforce after resolving all accepted envelopes, including edited_payload
+        # and any defaults on the parsed upload. An order cannot create stock.
+        if operator_request is not None and actual_ff_acceptance_date:
+            raise ValueError("Для приёмки используйте «Принять на FF» после создания заказа.")
         approx_yuan_rate = _resolve_optional_positive_decimal_field(payload, edited_payload, None, "approx_yuan_rate")
         requested_target_facility_id = str(
             payload.get("target_facility_id")

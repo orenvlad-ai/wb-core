@@ -58,6 +58,10 @@ def bank_fee_inputs(conn, shipment_id):
     from packages.application.operator_supplier_cost_proof import supplier_cost_operands
 
     operands = supplier_cost_operands(conn, shipment_id)
+    return operands, _projected_inputs(operands)
+
+
+def _projected_inputs(operands):
     if not operands["shipments"]:
         raise ValueError("Missing shipment for bank fee verification")
     shipment = operands["shipments"][0]
@@ -75,7 +79,7 @@ def bank_fee_inputs(conn, shipment_id):
     }
     paid = shipment.get("cny_paid_amount")
     if not any(inputs.values()) and paid in (None, "", "0", "0.00", 0):
-        return operands, None
+        return None
     # Replay timestamps, account balances and parser output do not reprice the invoice.
     ignored = {"created_at", "updated_at", "uploaded_at", "stored_file_path", "raw_parse_json",
                "effective_rate_before", "balance_cny_after", "balance_rub_value_after", "average_rate_after"}
@@ -93,7 +97,7 @@ def bank_fee_inputs(conn, shipment_id):
                                       for row in operands["shipment_lines"] if row["line_type"] == "product"]
         inputs["invoice_totals"] = {key: shipment.get(key) for key in (
             "product_qty_total", "product_amount_total", "extras_amount_total", "invoice_amount_total")}
-    return operands, inputs
+    return inputs
 
 
 def _product_identity(lines):
@@ -101,13 +105,139 @@ def _product_identity(lines):
                   for row in lines)
 
 
+def _semantic(line):
+    raw = obj(line, "raw")
+    return raw.get("semantic_operation_id") or (raw.get("row") or {}).get("semantic_operation_id")
+
+
+def without_repeated_loads(operands, copies):
+    """Discard proven copies on the invoice projection only, never their source documents."""
+    if not copies:
+        return operands
+    charges = operands["financial_expense_lines"]
+    repeats = [r for r in charges if r["line_id"] in copies]
+    keep = [r for r in charges if r["line_id"] not in copies]
+    emptied = {r["financial_document_id"] for r in repeats} - {r["financial_document_id"] for r in keep}
+    repeated_ids = {_semantic(r) for r in repeats} - {_semantic(r) for r in keep}
+    return {**operands, "financial_expense_lines": keep,
+            "financial_documents": [d for d in operands["financial_documents"] if d["document_id"] not in emptied],
+            "bank_operation_assignments": [a for a in operands["bank_operation_assignments"]
+                                           if a["semantic_operation_id"] not in repeated_ids]}
+
+
+def _decision_basis(inputs, line_id):
+    """Bind each exception to its payment, fee, statement, assignment and any CNY valuation."""
+    from packages.application.our_wb_costs import _stable_hash
+
+    charge = next((r for r in inputs["charges"] if r["line_id"] == line_id), None)
+    if not charge:
+        return ""
+    raw = obj(charge, "raw")
+    row = raw.get("row") or raw
+    anchored = [a for a in inputs["assignments"] if a["semantic_operation_id"] == _semantic(charge)]
+    assigned = obj(anchored[0], "raw") if anchored else {}
+    anchor = (raw.get("matched_anchor_document_id") or row.get("matched_anchor_document_id")
+              or assigned.get("matched_anchor_document_id") or (assigned.get("row") or {}).get("matched_anchor_document_id"))
+    payment_ids = {d["document_id"] for d in inputs["payments"] if (
+        anchor and anchor in (d["document_id"], d.get("linked_financial_document_id"))
+        or raw.get("cny_ledger_natural_key") and d["natural_key"] == raw["cny_ledger_natural_key"])}
+    return _stable_hash({
+        "charge": charge, "assignments": anchored,
+        "statement": [{k: d.get(k) for k in ("document_id", "supplier_order_id", "file_sha256", "parse_status")}
+                      for d in inputs["statements"] if d["document_id"] == charge["financial_document_id"]],
+        "payments": [d for d in inputs["payments"] if d["document_id"] in payment_ids],
+        "operations": [r for r in inputs["operations"] if r["source_document_id"] in payment_ids],
+    })
+
+
+def receipt_policy(operands, card, bank, excluded):
+    """Called only from the evaluated checklist. The client never supplies either identities or amounts."""
+    from packages.application.our_wb_costs import _stable_hash
+
+    missing = {r["payment_document_id"] for r in card.get("payment_fee_blocks", [])
+               if not r["future"] and r["evidence_source"] == "missing"}
+    inputs = _projected_inputs(operands)
+    if not inputs:
+        return None
+    return {
+        "booked": sorted(op["line_id"] for op in bank["operations"]),
+        "source": _stable_hash(inputs),
+        "exclude": {op["line_id"]: [_decision_basis(inputs, op["line_id"]), str(op["rub"])]
+                    for op in bank["operations"] if op["line_id"] in excluded},
+        "copies": {copy: [_decision_basis(inputs, copy), original, _decision_basis(inputs, original)]
+                   for copy, original in bank["duplicates"].items()},
+        "no_charge": {d["document_id"]: _stable_hash(d) for d in inputs["payments"] if d["document_id"] in missing},
+    }
+
+
+def _reviewed_proof(conn, shipment_id, operands, inputs, source, policy):
+    from packages.application.our_wb_costs import _stable_hash
+    from packages.application.warehouse_functional import _supplier_cost_allocations
+
+    # A later fee is compared to the exact same approved scope. Changes to the cited
+    # voucher or its valuation cannot silently inherit the original exception.
+    excluded = {key: Decimal(value) for key, (digest, value) in policy["exclude"].items()
+                if digest and _decision_basis(inputs, key) == digest}
+    copies = {key for key, (digest, parent, original) in policy["copies"].items()
+              if digest and original and _decision_basis(inputs, key) == digest
+              and _decision_basis(inputs, parent) == original}
+    missing = {d["document_id"] for d in inputs["payments"]
+               if policy["no_charge"].get(d["document_id"]) == _stable_hash(d)}
+    projected = without_repeated_loads(operands, copies)
+    uncertain = False
+    if policy["source"] != _stable_hash(inputs):
+        # New statements may cover a previously booked day. Prefer the immutable
+        # original and compare only genuinely new debits, without posting anything.
+        from packages.application.supplier_ff_checklist_bank import check_bank
+        ordered = sorted(projected["financial_expense_lines"], key=lambda r: r["line_id"] not in policy["booked"])
+        bank = check_bank({**projected, "financial_expense_lines": ordered},
+                          _supplier_cost_allocations(projected).get(shipment_id, {}), runtime_dir=None, conn=conn)
+        if bank["errors"] or set(bank["duplicates"]).intersection(policy["booked"]):
+            uncertain = True
+        else:
+            projected = without_repeated_loads(projected, bank["duplicates"])
+    proof = _bank_fee_proof(shipment_id, projected, _projected_inputs(projected), source, missing_confirmed=missing)
+    if not proof:
+        return proof
+    total = Decimal(proof["total_rub"]) - sum(excluded.values())
+    if (set(excluded) != set(policy["exclude"]) or copies != set(policy["copies"])
+            or missing != set(policy["no_charge"]) or total < 0):
+        proof["blockers"].append("receipt_fee_basis_changed")
+    if uncertain:
+        proof["blockers"].append("receipt_late_fee_unverified")
+    proof["receipt_policy"] = policy
+    if proof["blockers"]:
+        proof["status"] = "needs_review"
+        return proof
+    if excluded:
+        card = _supplier_cost_allocations(projected)[shipment_id]
+        weights = {r["line_id"]: Fraction(r["invoice_value_cny"]) for r in card["lines"]}
+        shares = {key: Fraction(total) * value / sum(weights.values()) for key, value in weights.items()}
+        proof.update(total_rub=str(total), status="confirmed" if total else "confirmed_zero",
+                     by_line_rub={k: str(v) for k, v in receipt_decimals(shares).items()},
+                     fee_fractions={k: str(v) for k, v in shares.items()})
+    return proof
+
+
 def bank_fee_proof(conn, shipment_id, *, source_shipment):
     """Read supplier_payment and bank_fee separately from the same invoice card."""
+    operands, inputs = bank_fee_inputs(conn, shipment_id)
+    policy = source_shipment.get("_receipt_fee_policy")
+    if not policy and source_shipment["header"].get("actual_ff_acceptance_date"):
+        from packages.application.our_wb_costs import _posted_supplier_receipt
+        receipt = _posted_supplier_receipt(conn, shipment_id) or {}
+        saved = receipt.get("supplier_ff_cost_preview") or {}
+        policy = (saved.get("source_status", {}).get("bank_fee") or {}).get("receipt_policy")
+    if inputs and policy:
+        return _reviewed_proof(conn, shipment_id, operands, inputs, source_shipment, policy)
+    return _bank_fee_proof(shipment_id, operands, inputs, source_shipment)
+
+
+def _bank_fee_proof(shipment_id, operands, inputs, source_shipment, *, missing_confirmed=()):
     from packages.application.our_wb_costs import _stable_hash
     from packages.application.supplier_financial_documents import BANK_FEE_CATEGORIES
     from packages.application.warehouse_functional import _decimal_conserves, _supplier_cost_allocations
 
-    operands, inputs = bank_fee_inputs(conn, shipment_id)
     if inputs is None:
         # Old estimates/imports may predate the payment journal.
         return None
@@ -117,7 +247,8 @@ def bank_fee_proof(conn, shipment_id, *, source_shipment):
     if not payments.get("complete"):
         blockers.add("payment_incomplete")
     blocks = [row for row in card.get("payment_fee_blocks", []) if not row["future"]]
-    if any(not row["complete"] for row in blocks):
+    if any(not row["complete"] and not (row["payment_document_id"] in missing_confirmed and row["evidence_source"] == "missing")
+           for row in blocks):
         blockers.add("fee_evidence_incomplete")
     # Header totals alone cannot prove that every payment has a ledger posting.
     payment_controls = [item for item in card.get("component_controls", []) if item["component_key"] == "supplier_payment"]

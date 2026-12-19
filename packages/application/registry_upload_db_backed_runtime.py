@@ -7262,6 +7262,40 @@ class RegistryUploadDbBackedRuntime:
         )
         return payload
 
+    def _financial_source_manifest(self, expected: Mapping[str, Any]):
+        """Validate before opening a writer, including legacy schema setup."""
+        manifest = self.store_registry.load(require_files=True)
+        store = self.store_registry.resolve("operational", manifest=manifest)
+        stat = store.stat()
+        if (store != self.db_path
+                or [manifest.manifest_sha256, stat.st_dev, stat.st_ino] != expected["identity"]):
+            raise ValueError("financial source migration generation changed")
+        return manifest
+
+    def _require_financial_source_state(
+        self, conn: sqlite3.Connection, expected: Mapping[str, Any]
+    ) -> None:
+        """Compare the full bank reference set inside the writer transaction."""
+        self._financial_source_manifest(expected)
+        documents = {
+            row[0]: (row[1], row[2]) for row in conn.execute(
+                """SELECT document_id,file_sha256,stored_file_path
+                   FROM sheet_vitrina_v1_supplier_financial_documents
+                   WHERE document_type='bank_fee_statement'"""
+            )
+        }
+        indexed = dict(conn.execute(
+            "SELECT source_sha256,stored_file_path FROM sheet_vitrina_v1_supplier_financial_sources"
+        ))
+        marker = conn.execute(
+            """SELECT applied_at,manifest_sha256 FROM sheet_vitrina_v1_supplier_financial_source_migrations
+               WHERE contract_version='supplier_financial_source_migration_v1'"""
+        ).fetchone()
+        if (documents != expected["documents"]
+                or any(indexed.get(sha) != path for sha, path in expected["index"].items())
+                or (list(marker) if marker else None) != expected["marker"]):
+            raise ValueError("financial source references or migration marker changed")
+
     def migrate_supplier_financial_source_paths(
         self,
         *,
@@ -7270,20 +7304,25 @@ class RegistryUploadDbBackedRuntime:
         manifest_sha256: str,
         source_paths: Mapping[str, str],
         result: Mapping[str, Any],
+        expected_state: Mapping[str, Any],
     ) -> dict[str, Any]:
         _validate_timestamp(applied_at, field_name="applied_at")
         normalized_contract = str(contract_version or "").strip()
-        if not normalized_contract:
-            raise ValueError("financial source migration contract is required")
+        if normalized_contract != "supplier_financial_source_migration_v1":
+            raise ValueError("unexpected financial source migration contract")
         normalized_paths = {
             str(source_sha256): str(path)
             for source_sha256, path in source_paths.items()
             if len(str(source_sha256)) == 64 and str(path).strip()
         }
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        with _connect(self.db_path) as conn:
-            _ensure_schema(conn)
+        with self.store_registry.session("operational", mode="rw", operation=normalized_contract,
+                                         manifest=self._financial_source_manifest(expected_state)) as conn:
+            if conn.execute("""SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+                    ('sheet_vitrina_v1_supplier_financial_sources',
+                     'sheet_vitrina_v1_supplier_financial_source_migrations')""").fetchone()[0] != 2:
+                _ensure_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
+            self._require_financial_source_state(conn, expected_state)
             for source_sha256, stored_file_path in normalized_paths.items():
                 cursor = conn.execute(
                     """
@@ -7328,6 +7367,11 @@ class RegistryUploadDbBackedRuntime:
                     ),
                 ),
             )
+            self._require_financial_source_state(conn, {
+                **expected_state, "marker": [applied_at, manifest_sha256], "index": normalized_paths,
+                "documents": {doc: (sha, normalized_paths[sha])
+                              for doc, (sha, _) in expected_state["documents"].items()},
+            })
             conn.commit()
             if normalized_paths:
                 rows = conn.execute(
@@ -7366,33 +7410,47 @@ class RegistryUploadDbBackedRuntime:
         *,
         restored_at: str,
         document_paths: Mapping[str, str],
+        expected_state: Mapping[str, Any],
+        prepare_files: Callable[[sqlite3.Connection], None],
     ) -> int:
         _validate_timestamp(restored_at, field_name="restored_at")
-        normalized = {
-            str(document_id): str(path)
-            for document_id, path in document_paths.items()
-            if str(document_id).strip() and str(path).strip()
-        }
-        with _connect(self.db_path) as conn:
-            _ensure_schema(conn)
+        if not expected_state["marker"] or document_paths.keys() != expected_state["documents"].keys():
+            raise ValueError("financial source rollback evidence is incomplete")
+        with self.store_registry.session("operational", mode="rw", operation="financial_source_rollback",
+                                         manifest=self._financial_source_manifest(expected_state)) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_financial_source_state(conn, expected_state)
+            prepare_files(conn)
             affected = 0
-            for document_id, stored_file_path in normalized.items():
+            for document_id, stored_file_path in document_paths.items():
+                digest, current_path = expected_state["documents"][document_id]
                 cursor = conn.execute(
                     """
                     UPDATE sheet_vitrina_v1_supplier_financial_documents
                     SET stored_file_path=?
                     WHERE document_id=? AND document_type='bank_fee_statement'
+                      AND file_sha256=? AND stored_file_path=?
                     """,
-                    (stored_file_path, document_id),
+                    (stored_file_path, document_id, digest, current_path),
                 )
-                affected += max(0, int(cursor.rowcount))
-            conn.execute(
+                if cursor.rowcount != 1:
+                    raise ValueError("financial source rollback document changed")
+                affected += 1
+            marker = conn.execute(
                 """
                 DELETE FROM sheet_vitrina_v1_supplier_financial_source_migrations
                 WHERE contract_version='supplier_financial_source_migration_v1'
-                """
+                  AND applied_at=? AND manifest_sha256=?
+                """,
+                tuple(expected_state["marker"]),
             )
+            if marker.rowcount != 1:
+                raise ValueError("financial source rollback marker changed")
+            self._require_financial_source_state(conn, {
+                **expected_state, "marker": None,
+                "documents": {doc: (sha, document_paths[doc])
+                              for doc, (sha, _) in expected_state["documents"].items()},
+            })
             conn.commit()
         return affected
 

@@ -49,6 +49,17 @@ def numerical_supplier_state(conn, shipment_id, *, business_day=None):
     return state, allocation
 
 
+def _explicit_accepted_zero(item, quantity):
+    # The native accessor can also return 0.0 for missing or invalid data.
+    if quantity.source not in {"acceptedQuantity", "accepted_quantity"}:
+        return False
+    # Decimal accepts malformed strings such as "_0". Both aliases, if
+    # populated, must independently report zero. None allows the WB fallback.
+    fields = (item.get(k) for k in ("acceptedQuantity", "accepted_quantity"))
+    return all(re.fullmatch(r"[+-]?(?:0+(?:[.]0*)?|[.]0+)(?:[eE][+-]?[0-9]+)?", str(v).strip())
+               for v in fields if v is not None)
+
+
 def validate_wb_projection(conn, queue_ref):
     """Rebuild expected persisted layer payloads using native pure functions.
 
@@ -86,6 +97,11 @@ def validate_wb_projection(conn, queue_ref):
         transit = native.classify_wb_supply_transit(normalized, denominator=denominator)
         acceptance = native.wb_supply_acceptance_cost(normalized)
         accepted_denominator = native._sum_positive(native._number_or_zero(item.get("acceptedQuantity") if item.get("acceptedQuantity") is not None else item.get("accepted_quantity")) for item in goods)
+        # wb_supply_cost_layer_v1 hashes JSON, where 0.0 and 0 differ.
+        acceptance_per_unit = (
+            None if acceptance is None else
+            acceptance / accepted_denominator if accepted_denominator > 0 else 0.0
+        )
         services = native._number_or_zero((overlay or {}).get("service_amount_with_vat_without_storage_total"))
         storage = native._number_or_zero((overlay or {}).get("storage_allocated_amount_with_vat_total"))
         for item in goods:
@@ -97,6 +113,9 @@ def validate_wb_projection(conn, queue_ref):
                     raise ValueError()
             except (ValueError, ArithmeticError, StopIteration):
                 raise ValueError("supplier_wb_supply_authority_incomplete") from None
+            if (denominator > 0 and acceptance is not None and accepted_denominator == 0
+                    and not _explicit_accepted_zero(item, accepted)):
+                raise ValueError("supplier_wb_cost_projection_pending")
             if packed.qty <= 0:
                 continue
             if denominator <= 0:
@@ -107,7 +126,7 @@ def validate_wb_projection(conn, queue_ref):
                 denominator=denominator, ff_line=current_ff.get(nm), transit=transit,
                 services_total=services, services_per_unit=services/denominator,
                 storage_total=storage, storage_per_unit=storage/denominator,
-                acceptance_total=acceptance, acceptance_per_accepted_unit=(None if acceptance is None else acceptance/accepted_denominator if accepted_denominator > 0 else 0),
+                acceptance_total=acceptance, acceptance_per_accepted_unit=acceptance_per_unit,
                 overlay=overlay)
         actual = {r["nm_id"]: dict(r) for r in conn.execute("SELECT * FROM sheet_vitrina_v1_wb_supply_cost_layers WHERE wb_supply_id=? AND is_current=1", (str(supply["supply_id"]),))}
         if set(actual) != set(expected):

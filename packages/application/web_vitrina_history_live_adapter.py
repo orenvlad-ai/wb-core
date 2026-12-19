@@ -255,6 +255,38 @@ def _ready_dependency(epoch, contract):
     reader = contract.get("buyer_history_reader_transition", {})
     revision = epoch
     guard = contract.get("rolling_retention_transition", {})
+    # Existing daily-sales cells are tied to the accepted Finance breakdown
+    # by separate receipts. The fixed split must not reopen native READY days.
+    settlements = contract.get("sales_settlements_transition", {})
+    # This evidence affects a new Finance report only. A previously published
+    # READY object still describes the exact report that was accepted then.
+    transit = contract.get("fbo_sale_transit_transition", {})
+    if not isinstance(transit, dict) or not isinstance(settlements, dict):
+        return epoch
+    if revision == transit.get("to"):
+        prior = transit.get("previous_hashes")
+        expected = {"packages/application/fbo_intake_evidence.py",
+                    "packages/application/fbo_intake_reporting.py",
+                    "packages/application/web_vitrina_history_live_adapter.py"}
+        if (set(transit) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != transit.get("from") or revision != settlements.get("to"):
+            return epoch
+    if revision == settlements.get("to"):
+        prior = settlements.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "vitrina_daily_sales", "wb_finance_daily", "web_vitrina_history_live_adapter")}
+        if (set(settlements) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != settlements.get("from") or revision != guard.get("to"):
+            return epoch
     if revision == guard.get("to"):
         prior = guard.get("previous_hashes", {})
         added = ["packages/application/day_publication_projection.py",

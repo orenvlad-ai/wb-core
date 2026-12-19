@@ -162,6 +162,7 @@ def main():
     coalesced_and_fences()
     factual_completion()
     wb_authority_guards()
+    wb_zero_acceptance_guards()
 
 
 def coalesced_and_fences():
@@ -274,6 +275,41 @@ def wb_authority_guards():
         OurWbCostBlock(runtime=rt,timestamp_factory=lambda:NOW).materialize_wb_supply_cost_layers()
         verify()
         print('actual native WB layer denominator and full inactive-SKU closure; corrected native rematerialization: OK')
+
+
+def wb_zero_acceptance_guards():
+    from packages.application.operator_supplier_cost_proof import validate_wb_projection
+    from packages.application.our_wb_costs import OurWbCostBlock
+    with TemporaryDirectory(prefix='supplier-wb-acceptance-') as raw:
+        rt = seed(raw)
+        block = OurWbCostBlock(runtime=rt, timestamp_factory=lambda: NOW)
+
+        def publish(second):
+            goods = [dict(nmID=1, quantity=10, acceptedQuantity=0), dict(nmID=2, quantity=5, **second)]
+            rt.save_wb_supply_rows(rows=[dict(supply_id='201', wb_supply_id='201', status_id=3,
+                supply_date=DAY, acceptance_cost=25, raw_goods=goods)], warehouses=[], synced_at=NOW)
+            assert block.materialize_wb_supply_cost_layers() == 2
+
+        def verify():
+            with closing(source.readonly(rt.db_path)) as conn:
+                validate_wb_projection(conn, {'affected_nm_ids': [1]})
+
+        # The entire denominator matters, including the SKU outside the request.
+        for invalid in ({}, {'acceptedQuantity': -1}, {'acceptedQuantity': 'bad'}, {'acceptedQuantity': False},
+                        {'acceptedQuantity': '_0'}, {'acceptedQuantity': 0, 'accepted_quantity': 7},
+                        {'acceptedQuantity': 0, 'accepted_quantity': '0_0'}):
+            publish(invalid)
+            fails(verify, 'supplier_wb_cost_projection_pending')
+        publish({'acceptedQuantity': None, 'accepted_quantity': 0})
+        verify()
+        publish({'acceptedQuantity': 0, 'accepted_quantity': '0.00'})
+        verify()
+        publish({'accepted_quantity': 0})
+        verify()
+        with _connect(rt.db_path) as conn:
+            conn.execute("UPDATE sheet_vitrina_v1_wb_supply_cost_layers SET inputs_hash='stale' WHERE is_current=1 AND nm_id=2")
+            conn.commit()
+        fails(verify, 'supplier_wb_cost_projection_pending')
 
 
 if __name__=='__main__':main()

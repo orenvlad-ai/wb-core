@@ -124,6 +124,7 @@
         "apps/operator_autoanswers_settings_smoke.py",
         "apps/operator_business_settings_smoke.py",
         "apps/operator_supplier_contracts_browser_smoke.py",
+        "apps/supplier_ff_checklist_browser_smoke.py",
         "apps/operator_cleaner_operations_smoke.py",
         "apps/operator_acceptance_browser_smoke.py",
         "apps/operator_acceptance_component_smoke.py",
@@ -1494,8 +1495,29 @@
       "commands": [["python3", "apps/ff_pool_overhead_apply_smoke.py"], ["python3", "apps/production_apply_adapters_smoke.py"]],
       "pip": ["openpyxl==3.1.5"]
     },
+    "supplier_ff_checklist": {
+      "patterns": [
+        "packages/application/supplier_ff_checklist*.py",
+        "packages/application/supplier_ff_bank_fees.py",
+        "packages/application/ff_pool_surfaces.py",
+        "packages/application/ff_pool_documents.py",
+        "packages/application/operator_warehouse_documents.py",
+        "packages/adapters/templates/sheet_vitrina_v1_supplier*.html",
+        "packages/adapters/templates/sheet_vitrina_v1_supplier_ff_checklist.js",
+        "apps/warehouse_ff_acceptance_form_smoke.py",
+        "apps/supplier_ff_checklist*.py"
+      ],
+      "commands": [
+        ["python3", "apps/supplier_ff_checklist_smoke.py"],
+        ["python3", "apps/supplier_ff_checklist_logistics_smoke.py"],
+        ["python3", "apps/supplier_ff_checklist_browser_smoke.py"]
+      ],
+      "pip": ["openpyxl==3.1.5", "playwright==1.58.0", "pypdf==6.4.1"]
+    },
     "supplier_ff_bank_fees": {
       "patterns": [
+        "apps/supplier_ff_checklist_fixture.py",
+        "packages/application/supplier_ff_checklist*.py",
         "packages/application/supplier_ff_bank_fees.py",
         "packages/application/our_wb_costs.py",
         "packages/application/ff_pool_surfaces.py",
@@ -1512,6 +1534,8 @@
     },
     "supplier_payment_fee_intake_integration": {
       "patterns": [
+        "apps/supplier_ff_checklist_fixture.py",
+        "packages/application/supplier_ff_checklist*.py",
         "apps/supplier_payment_fee_intake_integration_smoke.py",
         "apps/supplier_payment_fees_apply_smoke.py",
         "apps/warehouse_ff_acceptance_form_smoke.py",

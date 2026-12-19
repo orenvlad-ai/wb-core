@@ -590,9 +590,9 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         return {"status": "completed_with_errors" if failed else "ok",
                 "recovered": recovered, "days": results}
 
-    def _repair_visible_stale(self) -> list[dict[str, Any]]:
+    def _repair_visible_stale(self, *, legacy_sales=None) -> list[dict[str, Any]]:
         stale_days = [date.fromisoformat(item["day"])
-                      for item in self.build_daily_payload()["days"]
+                      for item in self.build_daily_payload(_legacy_sales=legacy_sales)["days"]
                       if item["status"] == "stale_projection"]
         if not stale_days:
             return []
@@ -612,10 +612,52 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             reader.rollback()
         return [self._commit_projection(item) for item in prepared] + errors
 
+    def _repair_legacy_sales(self, accepted):
+        """Refresh only the discarded informational split, once per admitted batch.
+
+        Running _commit_projection here would change sync attempts, timestamps and
+        possibly the provisional status of an otherwise current financial report.
+        """
+        from packages.application.vitrina_daily_sales import recheck_legacy_sales
+        updates = []
+        with closing(self._connect_daily_read()) as reader:
+            reader.execute("BEGIN")
+            for row in accepted:
+                try:
+                    updated = recheck_legacy_sales(self, reader, row)
+                    if updated is not None:
+                        updates.append({**row, "updated": updated})
+                except (ArithmeticError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error):
+                    continue  # This day's diagnostic remains unavailable.
+        if not updates:
+            return
+        with self.store_registry.session("operational", mode="rw", timeout_ms=250,
+                operation="wb_finance_daily_sales_breakdown", isolation_level=None) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.executemany("""
+                UPDATE wb_finance_daily_aggregates SET coverage_json=:updated
+                 WHERE seller_id=:seller_id AND report_day=:report_day AND batch_id=:batch_id
+                   AND content_hash=:content_hash AND raw_row_count=:raw_row_count
+                   AND formula_version=:formula_version AND classifier_version=:classifier_version
+                   AND allocation_dependency_hash=:allocation_dependency_hash
+                   AND cost_source_hash=:cost_source_hash AND cost_state_hash=:cost_state_hash
+                   AND metrics_json=:metrics_json AND coverage_json=:coverage_json
+                   AND EXISTS (SELECT 1 FROM wb_finance_daily_sync
+                                WHERE seller_id=:seller_id AND report_day=:report_day AND batch_id=:batch_id
+                                  AND content_hash=:content_hash AND raw_row_count=:raw_row_count
+                                  AND status=:status AND last_synced_at IS :last_synced_at)""", updates)
+            writer.commit()
+
     @_finance_heavy_method
     def repair_visible_projections(self) -> dict[str, Any]:
         """Admitted source-free visible14 repair, followed by truthful readback."""
-        repaired = self._repair_visible_stale()
+        legacy_sales = []
+        repaired = self._repair_visible_stale(legacy_sales=legacy_sales)
+        if legacy_sales and not self.shared_cost_is_candidate:
+            try:
+                self._repair_legacy_sales(legacy_sales)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                pass  # Optional only. The mandatory proof below still applies.
         payload = self.build_daily_payload()
         bad = {'stale_projection', 'source_advanced', 'projection_error', 'no_raw_pointer'}
         failed = any(item.get('status') in bad for item in repaired + payload['days'])
@@ -630,12 +672,12 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         return {'status': 'failed' if failed else 'ok', 'repaired': repaired,
                 'days': payload['days'], 'generated_at': payload['generated_at']}
 
-    def build_daily_payload(self, *, report_read: bool = False) -> dict[str, Any]:
+    def build_daily_payload(self, *, report_read: bool = False, _legacy_sales=None) -> dict[str, Any]:
         """Light read-only payload; never fetch or recalculate on HTTP GET."""
 
         from packages.application import management_tax
         if not report_read:
-            from packages.application.vitrina_daily_sales import begin_admission, remember_admission
+            from packages.application.vitrina_daily_sales import begin_admission, legacy_invalid, remember_admission
             before = begin_admission(self)  # Includes the book pinned on opening the reader.
         with closing(self._connect_daily_read(report_read=True) if report_read
                      else self._connect_daily_read()) as reader:
@@ -643,8 +685,8 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             # Cycle proofs compare the exact stored metrics. Only the report
             # presentation adds the dated tax and after-tax totals.
             schedule = management_tax.calendar(reader) if report_read else None
-            first_displayed = closed_daily_dates(self.now_factory())[0].isoformat()
-            rows = self.projection_rows(reader, since=first_displayed)
+            displayed = closed_daily_dates(self.now_factory())
+            rows = self.projection_rows(reader, since=displayed[0].isoformat())
             dependency_hash = self._allocation_dependency_hash(reader, self.now_factory().date())
             snapshot = CanonicalChannelCostSnapshot.from_connection(reader) if rows else None
             checks = [self.projection_current(reader, row, dependency_hash, snapshot) for row in rows]
@@ -656,7 +698,11 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             # The informational breakdown is not a financial operand. Keep the
             # existing cycle proof, supplier transition and report API unchanged.
             coverage = json.loads(row["coverage_json"]) if admitted else {}
-            coverage.pop("vitrina_sales", None)
+            detail = coverage.pop("vitrina_sales", None)
+            if (not report_read and _legacy_sales is not None and legacy_invalid(detail)
+                    and row["status"] in ("completed", "loaded_preliminary")
+                    and row["report_day"] <= displayed[-1].isoformat()):
+                _legacy_sales.append(row)
             days.append({
                 "day": row["report_day"],
                 "status": (row["status"] if admitted or row["pointer_batch"] is None

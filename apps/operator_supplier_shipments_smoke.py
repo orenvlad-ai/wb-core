@@ -114,6 +114,21 @@ def main():
         else:raise AssertionError('new source bypassed actual FF date guard')
         rejected=receipts.read_request(rt.db_path,bad['request_id'],request_scope='local_operator')
         assert rejected['status']=='rejected' and rejected['payload_digest']==receipts.digest(receipts.source_payload(bad))
+        for envelope in ("edited_payload", "payload"):
+            hidden = {k: v for k, v in payload.items() if k != "payload"}
+            hidden.update(request_id="supplier-date-" + envelope, actual_shipment_date="2026-10-06")
+            hidden[envelope] = {**payload["payload"], "actual_ff_acceptance_date": "2026-10-07"}
+            try:
+                entry.handle_supplier_shipments_create_request(hidden)
+            except ValueError as error:
+                assert "Принять на FF" in str(error), error
+            else:
+                raise AssertionError("nested FF date bypassed the receipt checklist")
+            rejected = receipts.read_request(rt.db_path, hidden["request_id"], request_scope="local_operator")
+            assert rejected["status"] == "rejected" and not rejected["acceptance"]
+            with closing(receipts.readonly(rt.db_path)) as conn:
+                assert conn.execute("SELECT count(*) FROM sheet_vitrina_v1_supplier_shipments").fetchone()[0] == 0
+                assert conn.execute(f"SELECT count(*) FROM {intents.TABLE}").fetchone()[0] == 0
         safe_bad={'request_id':'supplier-sanitize-refusal','upload_id':payload['upload_id'],'shipment_date':'2026-10-10','forbidden_source_field':True}
         try:entry.handle_supplier_shipments_create_request(safe_bad,supplier_safe=True)
         except ValueError:pass
@@ -146,7 +161,7 @@ def main():
         with closing(receipts.readonly(rt.db_path)) as conn:
             assert conn.execute('SELECT count(*) FROM sheet_vitrina_v1_supplier_shipments').fetchone()[0]==1
             assert conn.execute(f'SELECT count(*) FROM {receipts.TABLE}').fetchone()[0]==1
-            assert conn.execute(f'SELECT count(*) FROM {receipts.REJECTIONS}').fetchone()[0]==4
+            assert conn.execute(f'SELECT count(*) FROM {receipts.REJECTIONS}').fetchone()[0]==6
     print('native supplier source/receipt/intent atomic; immutable versions+same-ID restart; CAS; coalesced/delivered no false complete; source-only price; archive+safe scope; verified wire and retained create/edit validation refusals: OK')
 
 

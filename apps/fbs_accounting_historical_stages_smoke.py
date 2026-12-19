@@ -32,6 +32,61 @@ from packages.application.fbs_snapshot_cost_sources import capture_current
 from packages.application.fbs_accounting_historical_sources import augment_native_requests
 
 
+def seed_native_version(conn, *, day, version, stamp, live_shipment=None,
+                        supplier_fractional_money=False, long_wb_money=False):
+    """Persist the complete official WB snapshot and sparse stage projection for one synthetic edition."""
+    captured_at = stamp if live_shipment else day + "T11:00:00Z"
+    snapshot_key = version if live_shipment else day
+    raw=[dict(nmId=1,warehouseId=2,stockCount=500,inWayToClient=0,inWayFromClient=0)]
+    items=[dict(nm_id=1,quantity="500",in_way_to_client="0",in_way_from_client="0",wb_contour_quantity="500"),
+           dict(nm_id=2,quantity="0",in_way_to_client="0",in_way_from_client="0",wb_contour_quantity="0")]
+    watermark=dict(snapshot_id="source:"+snapshot_key,digest=_digest(raw),fetched_at=stamp,pagination_complete=True,raw_row_count=1,requested_count=2)
+    conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_versions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                 (version,"warehouse_functional_cutover_v1","hourly_wb_sync",stamp,"good",fingerprint(version),fingerprint(raw),canonical(dict(wb_snapshot=watermark,captured_at=captured_at)),stamp,day,stamp))
+    conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_wb_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 ("snapshot:"+snapshot_key,version,stamp,day,"[1,2]",1,1,"[0]",1,_digest(raw),canonical(raw),canonical(items),stamp))
+    lines=[]
+    def add(stage,q,c,sources,wb="0",nm=1):
+        from decimal import Decimal
+        row=dict(warehouse_key=stage,nm_id=nm,quantity=q,capital_rub=c,wac_rub=str(Decimal(c)/Decimal(q)) if Decimal(q) else None,cost_covered_quantity=q,
+                 quality="saved_native_exact",certified=0,wb_quantity=wb,wb_in_way_to_client="0",wb_in_way_from_client="0",provenance=dict(source_records=sources))
+        lines.append(row)
+        conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_balances VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (version,stage,nm,q,row["wac_rub"],c,q,row["quality"],0,wb,"0","0",canonical(row["provenance"])))
+    add("wb","500","100000.1234567890123456789012345" if long_wb_money else "100000",[dict(source="official_wb_snapshot",snapshot_id=watermark["snapshot_id"],snapshot_date=day,fetched_at=stamp)],wb="500")
+    accepted = False
+    if live_shipment:
+        from packages.application.ff_pool_foundation import BALANCES_TABLE
+        # Count the real inventory surplus and any posted guided movement.
+        # SKU 2 stays absent here. Only the official WB snapshot proves its zero.
+        pools = [dict(row) for row in conn.execute(
+            f'''SELECT facility_id,pool,nm_id,quantity,capital_rub FROM {BALANCES_TABLE}
+                WHERE nm_id=1 ORDER BY facility_id,pool''')]
+        receipt = conn.execute('''SELECT actual_ff_acceptance_date FROM sheet_vitrina_v1_supplier_shipments
+                                  WHERE shipment_id=?''', (live_shipment,)).fetchone()[0]
+        accepted = bool(receipt and receipt <= day)
+    else:
+        pools = [dict(facility_id="A", pool="FBS", nm_id=1, quantity="1000", capital_rub="100000"),
+                 dict(facility_id="B", pool="FBS", nm_id=1, quantity="1000", capital_rub="200000")]
+    add("ff", str(sum(int(row["quantity"]) for row in pools)),
+        str(sum(Decimal(row["capital_rub"]) for row in pools)),
+        [dict(source="current_facility_pool_exact_projection", business_date=day, locations=pools)])
+    selected_money="200000.00000000000000000000002" if supplier_fractional_money else "200000"
+    foreign_money="500.00000000000000000000001" if supplier_fractional_money else "500"
+    total_money="200500.00000000000000000000003" if supplier_fractional_money else "200500"
+    foreign = dict(shipment_id="foreign-shipment", supplier_flow_id="foreign-flow",
+                   source_fingerprint="sha256:local-foreign", flow_quantity="10", flow_capital_rub=foreign_money)
+    if accepted:
+        add("china_to_ff", "10", foreign_money, [foreign])
+    else:
+        selected = dict(shipment_id=live_shipment or "selected-shipment", supplier_flow_id="selected-flow",
+                        source_fingerprint="sha256:local-selected", flow_quantity="1000", flow_capital_rub=selected_money)
+        add("china_to_ff", "1010", total_money, [selected, foreign])
+    _materialize_compact_warehouse_read_models(conn,version_id=version,plan=dict(lines=lines),created_at=stamp,effective_at=stamp,business_effective_date=day)
+    from packages.application.warehouse_business_projection import publish_functional_version_business_projection
+    publish_functional_version_business_projection(conn,published_version_id=version,business_effective_date=day,published_at=stamp,source_revision=fingerprint(['LOCAL original native edition',day]))
+
+
 def native_stages_fixture(db, *, end=END,service_receipt=False,advancing_receipt_clock=False,confirmation_actor=None,supplier_fractional_money=False,saved_last=None,quantity_overrides_by_day=None,long_wb_money=False):
     book,cap,receipt,_=native_writer_fixture(db,end=end,receipt_source_type=None if service_receipt else "china_acceptance_form",receipt_source_id="selected-shipment",service_receipt=service_receipt,
         advancing_receipt_clock=advancing_receipt_clock,confirmation_actor=confirmation_actor)
@@ -39,10 +94,11 @@ def native_stages_fixture(db, *, end=END,service_receipt=False,advancing_receipt
     days=[*saved_dates,end]
     with closing(sqlite3.connect(db)) as conn,conn:
         conn.row_factory=sqlite3.Row
-        # The stock-reader fixture uses deliberately minimal functional tables;
-        # replace only those LOCAL tables with the actual native schema.
-        for name in ("functional_versions","functional_balances","functional_active","business_projection_current_rows"):
-            conn.execute("DROP TABLE IF EXISTS sheet_vitrina_v1_warehouse_"+name)
+        # Guided posting already upgraded the minimal stock tables. Retain its
+        # real version, WB snapshot and read models alongside the archived ones.
+        if not service_receipt:
+            for name in ("functional_versions","functional_balances","functional_active","business_projection_current_rows"):
+                conn.execute("DROP TABLE IF EXISTS sheet_vitrina_v1_warehouse_"+name)
         ensure_warehouse_functional_schema(conn);ensure_warehouse_business_projection_schema(conn);ensure_functional_version_business_time_schema(conn)
         posted_requests(conn)
         conn.execute("CREATE TABLE IF NOT EXISTS registry_upload_current_state(slot,bundle_version,activated_at)")
@@ -51,36 +107,22 @@ def native_stages_fixture(db, *, end=END,service_receipt=False,advancing_receipt
             if column not in identity_columns:
                 conn.execute("ALTER TABLE sheet_vitrina_v1_nomenclature_items ADD COLUMN "+column+" TEXT DEFAULT ''")
         for day in days:
-            version="native-saved:"+day
-            stamp=day+"T12:00:00Z"
-            raw=[dict(nmId=1,warehouseId=2,stockCount=500,inWayToClient=0,inWayFromClient=0)]
-            items=[dict(nm_id=1,quantity="500",in_way_to_client="0",in_way_from_client="0",wb_contour_quantity="500"),
-                   dict(nm_id=2,quantity="0",in_way_to_client="0",in_way_from_client="0",wb_contour_quantity="0")]
-            watermark=dict(snapshot_id="source:"+day,digest=_digest(raw),fetched_at=stamp,pagination_complete=True,raw_row_count=1,requested_count=2)
-            conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_versions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                         (version,"warehouse_functional_cutover_v1","hourly_wb_sync",stamp,"good",fingerprint(version),fingerprint(raw),canonical(dict(wb_snapshot=watermark,captured_at=day+"T11:00:00Z")),stamp,day,stamp))
-            conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_wb_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         ("snapshot:"+day,version,stamp,day,"[1,2]",1,1,"[0]",1,_digest(raw),canonical(raw),canonical(items),stamp))
-            lines=[]
-            def add(stage,q,c,sources,wb="0",nm=1):
-                from decimal import Decimal
-                row=dict(warehouse_key=stage,nm_id=nm,quantity=q,capital_rub=c,wac_rub=str(Decimal(c)/Decimal(q)) if Decimal(q) else None,cost_covered_quantity=q,
-                         quality="saved_native_exact",certified=0,wb_quantity=wb,wb_in_way_to_client="0",wb_in_way_from_client="0",provenance=dict(source_records=sources))
-                lines.append(row)
-                conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_balances VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                             (version,stage,nm,q,row["wac_rub"],c,q,row["quality"],0,wb,"0","0",canonical(row["provenance"])))
-            add("wb","500","100000.1234567890123456789012345" if long_wb_money else "100000",[dict(source="official_wb_snapshot",snapshot_id=watermark["snapshot_id"],snapshot_date=day,fetched_at=stamp)],wb="500")
-            add("ff","2000","300000",[dict(source="current_facility_pool_exact_projection",business_date=day,
-                locations=[dict(facility_id="A",pool="FBS",nm_id=1,quantity="1000",capital_rub="100000"),dict(facility_id="B",pool="FBS",nm_id=1,quantity="1000",capital_rub="200000")])])
-            selected_money="200000.00000000000000000000002" if supplier_fractional_money else "200000"
-            foreign_money="500.00000000000000000000001" if supplier_fractional_money else "500"
-            total_money="200500.00000000000000000000003" if supplier_fractional_money else "200500"
-            add("china_to_ff","1010",total_money,[dict(shipment_id="selected-shipment",supplier_flow_id="selected-flow",source_fingerprint="sha256:local-selected",flow_quantity="1000",flow_capital_rub=selected_money),
-                                                       dict(shipment_id="foreign-shipment",supplier_flow_id="foreign-flow",source_fingerprint="sha256:local-foreign",flow_quantity="10",flow_capital_rub=foreign_money)])
-            _materialize_compact_warehouse_read_models(conn,version_id=version,plan=dict(lines=lines),created_at=stamp,effective_at=stamp,business_effective_date=day)
-            from packages.application.warehouse_business_projection import publish_functional_version_business_projection
-            publish_functional_version_business_projection(conn,published_version_id=version,business_effective_date=day,published_at=stamp,source_revision=fingerprint(['LOCAL original native edition',day]))
-        conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,?,?)",("native-saved:"+end,end+"T12:00:00Z"))
+            # The following full hourly synchronization observes the receipt
+            # already posted at noon. Its source frontier must include it.
+            synced = service_receipt and day == end
+            stamp = day + ("T13:00:00Z" if synced else "T12:00:00Z")
+            seed_native_version(conn, day=day, version="native-saved:"+day, stamp=stamp,
+                                live_shipment="selected-shipment" if synced else None,
+                                supplier_fractional_money=supplier_fractional_money, long_wb_money=long_wb_money)
+        current_version = "native-saved:" + end
+        if service_receipt:
+            conn.execute("""UPDATE sheet_vitrina_v1_warehouse_functional_active
+                            SET version_id=?,updated_at=? WHERE slot=1""", (current_version, stamp))
+            conn.execute("""UPDATE sheet_vitrina_v1_warehouse_wb_sync_status
+                            SET active_version_id=?,last_attempt_at=?,last_success_at=?,updated_at=? WHERE slot=1""",
+                         (current_version, stamp, stamp, stamp))
+        else:
+            conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,?,?)", (current_version, stamp))
     # Explicit LOCAL archived complete official generations. The real stock
     # reader constructs each dated quantity operand; no missing source becomes
     # zero and the pure planner fixture's simplified snapshots are not reused.
@@ -275,6 +317,34 @@ class NativeHistoricalStages(unittest.TestCase):
             fresh=sources.augment_native_requests(conn,fresh,document_ids=plan['receipt_document_ids'])
             with self.assertRaisesRegex(ValueError,'revision_candidate_changed'):
                 revision.validate_historical_revision_plan(plan,book=book,capture=fresh)
+
+    def test_guided_receipt_crosses_the_full_sync_frontier_once(self):
+        _, cap, plan, dated = self.fixture(service_receipt=True, advancing_receipt_clock=True)
+        receipt_id, = plan["receipt_document_ids"]
+        result = stages.build_dated_stage_revision(plan, capture=cap, dated=dated)
+        before, after = result["editions"][plan["scope"]["date_from"]], result["editions"][END]
+        for edition, included, expected in ((before, False, (3000, 500000)), (after, True, (3050, 505000))):
+            proof, = edition["full_physical_ff_proof"]
+            self.assertEqual((proof["document_id"], proof["already_in_native_frontier"]), (receipt_id, included))
+            physical, = [r for r in edition["balances"] if r["warehouse_key"] == "ff"]
+            self.assertEqual((int(physical["quantity"]), Decimal(physical["capital_rub"])), expected)
+            self.assertEqual(edition["supplier_revision"][0]["removed_quantity"], "0" if included else "1000")
+        with ready.readonly(self.db) as conn:
+            # The service's intermediate edition is retained alongside both full syncs.
+            versions = conn.execute("""SELECT v.version_kind, b.quantity, b.capital_rub
+                FROM sheet_vitrina_v1_warehouse_functional_versions v
+                JOIN sheet_vitrina_v1_warehouse_functional_balances b USING(version_id)
+                WHERE v.business_effective_date=? AND b.warehouse_key='ff' AND b.nm_id=1
+                ORDER BY v.published_at""", (END,)).fetchall()
+            self.assertEqual([(r[0], int(r[1]), Decimal(r[2])) for r in versions],
+                             [("hourly_wb_sync", 2050, 305000), ("fbs_material_revision", 3050, 505000),
+                              ("hourly_wb_sync", 3050, 505000)])
+        # A conflicting saved location is still fatal, even after a complete sync.
+        inconsistent = deepcopy(after["saved"])
+        row, = [r for r in inconsistent["balances"] if r["warehouse_key"] == "ff"]
+        row["provenance"]["source_records"][0]["locations"][0]["quantity"] = "1"
+        with self.assertRaisesRegex(ValueError, "historical_physical_ff_location_conservation_failed"):
+            stages._physical_ff_revision(inconsistent, day=END, documents=[])
 
     def test_recovery_rereads_pinned_archive_after_active_generation_advances(self):
         from packages.application import fbs_accounting_historical_sources as sources

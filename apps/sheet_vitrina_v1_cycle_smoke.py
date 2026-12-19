@@ -844,8 +844,8 @@ class SourceAndAdmissionTests(unittest.TestCase):
         from apps.wb_finance_daily_smoke import _split_backup_contract
         original=WbFinanceDailyBlock.build_daily_payload
         observed=[]
-        def read(block):
-            payload=original(block)
+        def read(block, **kwargs):
+            payload=original(block, **kwargs)
             observed.append(daily_report_proof(block,payload=payload))
             return payload
         with patch.object(WbFinanceDailyBlock,'build_daily_payload',read):
