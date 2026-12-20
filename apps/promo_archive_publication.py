@@ -16,10 +16,12 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from apps.production_apply_contract import AdapterError
+from packages.application import promo_observations as offers
 from packages.application.promo_campaign_archive import (
     DailyPriceTruthResolution,
     PromoCampaignArchiveSyncSummary,
@@ -59,7 +61,8 @@ LEDGER = "promo_archive_publication_runs"
 ROLLBACK_LEDGER = "promo_archive_publication_rollbacks"
 GEOMETRY_LEDGER = "promo_ready_geometry_repairs"
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Yekaterinburg")
-PRESENTATION_CONTRACT = "promo_scope_completeness_v1"
+LEGACY_PRESENTATION = "promo_scope_completeness_v1"
+PRESENTATION_CONTRACT = "promo_offer_averages_v2"
 SCOPED_BACKUP_TABLES = (
     "temporal_source_slot_snapshots",
     "temporal_source_snapshots",
@@ -235,9 +238,9 @@ def _plan_target(plan: dict[str, Any], dates: set[str], *, include_presentation:
 
 def _scope_presentation(scope):
     contract = scope.get("presentation_contract")
-    if contract not in (None, PRESENTATION_CONTRACT):
+    if contract not in (None, LEGACY_PRESENTATION, PRESENTATION_CONTRACT):
         raise AdapterError("promo-presentation-contract-unsupported")
-    return contract == PRESENTATION_CONTRACT
+    return contract is not None
 
 
 def _target_image(conn: sqlite3.Connection, *, bundle: str, dates: list[str], ready_asofs: list[str], roles: dict[str, list[str]], include_presentation: bool = False) -> dict[str, Any]:
@@ -502,7 +505,36 @@ def _create_scoped_backup(candidate: dict[str, Any], operation_id: str, backup_p
     return before_target_sha, manifest["rows_sha256"], "sha256:" + hashlib.sha256(backup_path.read_bytes()).hexdigest()
 
 
-def _update_plan(plan: dict[str, Any], day_results: dict[str, dict[str, Any]], dates: set[str], *, update_completeness: bool = True) -> dict[str, int]:
+def checked_offers(result, day):
+    """Require explicit offer counts. A missing denominator is not a zero."""
+    if (result.get("kind") != "success" or result.get("snapshot_date") != day
+            or result.get("missing_nm_ids") or not result.get("items")):
+        raise AdapterError("promo-offers-unproven")
+    try:
+        report = SimpleNamespace(**{**result, "items": [SimpleNamespace(**i) for i in result["items"]]})
+        index = offers.index_report(report)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise AdapterError("promo-offers-invalid") from exc
+    if len(index) != len(result["items"]) or any(
+            n <= 0 or not {*SKU_METRICS, "promo_candidate_count"} <= row.keys()
+            for n, row in index.items()):
+        raise AdapterError("promo-offers-unproven")
+    return index
+
+
+def _offer_totals(index):
+    totals = {}
+    for key in TOTAL_METRICS.values():
+        metric = key.split("|")[1]
+        value, proof = offers.aggregate(metric, index, index)
+        if proof["missing_nm_ids"]:
+            raise AdapterError("promo-offers-unproven")
+        totals[key] = "" if value is None else round(value, 6)
+    return totals
+
+
+def _update_plan(plan: dict[str, Any], day_results: dict[str, dict[str, Any]], dates: set[str], *,
+                 update_completeness: bool = True, legacy_replay: bool = False) -> dict[str, int]:
     changes = {metric: 0 for metric in SKU_METRICS}
     changes["TOTAL"] = 0
     sheets = {sheet.get("sheet_name"): sheet for sheet in plan.get("sheets") or []}
@@ -538,6 +570,10 @@ def _update_plan(plan: dict[str, Any], day_results: dict[str, dict[str, Any]], d
                     if key.startswith("SKU:") and key.endswith("|" + metric)}
                 if set(items) != expected:
                     raise AdapterError("promo-ready-completeness-roster-mismatch")
+        # Only forensic byte replay of an older receipt uses the original denominator.
+        if not legacy_replay:
+            index_by_nm = checked_offers(result, day)
+            totals = _offer_totals(index_by_nm)
         for metric in SKU_METRICS:
             values: list[float] = []
             for nm_id, item in items.items():
@@ -549,8 +585,10 @@ def _update_plan(plan: dict[str, Any], day_results: dict[str, dict[str, Any]], d
                 if row[cell_index] != new:
                     row[cell_index] = new
                     changes[metric] += 1
-            total = sum(values) if metric != "promo_entry_price_best" else sum(values) / len(values)
-            total = round(total, 6)
+            if legacy_replay:
+                total = round(sum(values) / len(values) if metric == offers.PRICE else sum(values), 6)
+            else:
+                total = totals[TOTAL_METRICS[metric]]
             row = rows.get(TOTAL_METRICS[metric])
             if row is None or cell_index >= len(row):
                 raise AdapterError("promo-ready-total-row-missing")
@@ -582,6 +620,15 @@ def _update_plan(plan: dict[str, Any], day_results: dict[str, dict[str, Any]], d
                     "metric_scope_evidence": {"operand_date": day, "applicable_scope": scope,
                         "sku_metric_keys": [metric], "missing_scope": [], "partial_scope": [],
                         "inactive_scope": [], "inapplicable_scope": [], "group_scopes": {}}}
+            if not legacy_replay:
+                for nm_id, observed in index_by_nm.items():
+                    cell = presentation[f"SKU:{nm_id}|{offers.PRICE}"][day]
+                    cell["promo_candidate_count"] = observed["promo_candidate_count"]
+                cell = presentation[TOTAL_METRICS[offers.PRICE]][day]
+                _, proof = offers.aggregate(offers.AVERAGE, index_by_nm, index_by_nm)
+                cell["aggregation_evidence"] = proof
+                if proof["zero_denominator"]:
+                    cell.update(quality_state="undefined", reason="По полной выгрузке WB предложений нет.")
         if reconstruction:
             from packages.application.promo_historical_recovery import composite_cell_presentation
             presentation = plan.setdefault("metadata", {}).setdefault("server_cell_presentation", {})
@@ -637,6 +684,30 @@ def _reconstruction_artifact_proof(runtime: Path, day: str, run_path: Path, summ
         raise AdapterError(str(exc)) from None
 
 
+def accepted_price_truth(day, captured_at, encoded):
+    payload = json.loads(encoded)
+    if payload.get("kind") != "success" or payload.get("snapshot_date") != day or not isinstance(payload.get("items"), list):
+        raise AdapterError(f"promo-price-payload-invalid:{day}")
+    observed: dict[int, float] = {}
+    price_ids: set[int] = set()
+    for item in payload["items"]:
+        if not isinstance(item, dict) or type(item.get("nm_id")) is not int:
+            raise AdapterError(f"promo-price-identity-invalid:{day}")
+        nm_id = item["nm_id"]
+        if nm_id <= 0 or nm_id in price_ids:
+            raise AdapterError(f"promo-price-identity-duplicate:{day}")
+        price_ids.add(nm_id)
+        value = item.get("price_seller_discounted")
+        if isinstance(value, (int, float)) and type(value) is not bool:
+            observed[nm_id] = float(value)
+    return DailyPriceTruthResolution(
+        price_by_nm_id=observed,
+        source_note="daily_price_source=prices_snapshot.accepted_current_snapshot; daily_price_captured_at=" + str(captured_at),
+        captured_at=str(captured_at),
+        fingerprint=_digest(observed),
+    ), price_ids
+
+
 def _candidate(runtime: Path, dates: list[str], reconstruction: dict[str, Any] | None = None) -> dict[str, Any]:
     reconstruction = dict(reconstruction or {})
     authority = operational_authority(runtime)
@@ -665,28 +736,7 @@ def _candidate(runtime: Path, dates: list[str], reconstruction: dict[str, Any] |
             matches = [row for row in price_rows if row[1] == day and row[2] == ROLE_CURRENT]
             if len(matches) != 1:
                 raise AdapterError(f"promo-accepted-price-slot-missing:{day}")
-            payload = json.loads(matches[0][4])
-            if payload.get("kind") != "success" or payload.get("snapshot_date") != day or not isinstance(payload.get("items"), list):
-                raise AdapterError(f"promo-price-payload-invalid:{day}")
-            observed: dict[int, float] = {}
-            price_ids: set[int] = set()
-            for item in payload["items"]:
-                if not isinstance(item, dict) or type(item.get("nm_id")) is not int:
-                    raise AdapterError(f"promo-price-identity-invalid:{day}")
-                nm_id = item["nm_id"]
-                if nm_id <= 0 or nm_id in price_ids:
-                    raise AdapterError(f"promo-price-identity-duplicate:{day}")
-                price_ids.add(nm_id)
-                value = item.get("price_seller_discounted")
-                if isinstance(value, (int, float)) and type(value) is not bool:
-                    observed[nm_id] = float(value)
-            price_truth[day] = DailyPriceTruthResolution(
-                price_by_nm_id=observed,
-                source_note="daily_price_source=prices_snapshot.accepted_current_snapshot; daily_price_captured_at=" + str(matches[0][3]),
-                captured_at=str(matches[0][3]),
-                fingerprint=_digest(observed),
-            )
-            price_id_sets[day] = price_ids
+            price_truth[day], price_id_sets[day] = accepted_price_truth(day, matches[0][3], matches[0][4])
         reconstruction_proof: dict[str, dict[str, Any]] = {}
         for day, spec in list(reconstruction.items()):
             try:
@@ -884,12 +934,8 @@ class PromoArchivePublicationAdapter:
                       "expected_target_sha256": candidate["expected_target_sha"],
                       "historical_reconstruction": candidate["reconstruction_proof"],
                       "inventory_retention": candidate["inventory_retention"],
-                      "date_totals": {day: {
-                          TOTAL_METRICS[metric]: round(
-                              sum(float(item[metric]) for item in value["items"]) /
-                              (len(value["items"]) if metric == "promo_entry_price_best" else 1), 6
-                          ) for metric in SKU_METRICS
-                      } for day, value in candidate["results"].items()}},
+                      "date_totals": {day: _offer_totals(checked_offers(value, day))
+                                      for day, value in candidate["results"].items()}},
             "prestate_sha256": candidate["prestate_sha"],
             "candidate_sha256": candidate["candidate_sha"],
             "recovery": {"method": "attested promo-target scoped SQLite backup before one atomic transaction",
@@ -1469,7 +1515,8 @@ def _inventory_repair_candidate(runtime, owner, conn):
             # Replay only the original scoped cell transformation: this attests
             # exact full bytes, not merely the promo subset or inventory values.
             expected = json.loads(before['plan_json'])
-            _update_plan(expected, results, set(scope['dates']), update_completeness=_scope_presentation(scope))
+            _update_plan(expected, results, set(scope['dates']), update_completeness=_scope_presentation(scope),
+                         legacy_replay=scope.get('presentation_contract') != PRESENTATION_CONTRACT)
             expected_raw = json.dumps(expected, ensure_ascii=False, separators=(',', ':'))
             if after['plan_json'] != expected_raw or _plan_non_target(expected, set(scope['dates'])) != _plan_non_target(json.loads(before['plan_json']), set(scope['dates'])):
                 raise AdapterError('promo-inventory-repair-full-ready-drift')
