@@ -207,22 +207,31 @@ class PromoInventoryRetentionTests(unittest.TestCase):
         self.assertIsNotNone(self.accepted())
 
     def test_legacy_projection_receipt_and_repair_remain_verifiable(self):
+        self.verify_legacy_receipt(versioned=False)
+
+    def test_v1_receipt_and_repair_remain_verifiable(self):
+        self.verify_legacy_receipt(versioned=True)
+
+    def verify_legacy_receipt(self, *, versioned):
         import apps.promo_archive_publication as owner
         candidate_factory=owner._candidate;update=owner._update_plan
         def legacy_update(plan,results,dates):
-            return update(plan,results,dates,update_completeness=False)
+            return update(plan,results,dates,update_completeness=versioned,legacy_replay=True)
         def legacy_candidate(*args,**kwargs):
             with patch.object(owner,'_update_plan',side_effect=legacy_update):
                 candidate=candidate_factory(*args,**kwargs)
-            candidate.pop('presentation_contract')
+            if versioned:
+                candidate['presentation_contract']=owner.LEGACY_PRESENTATION
+            else:
+                candidate.pop('presentation_contract')
             candidate['expected_target_sha']=owner._digest(owner._expected_target_image(candidate))
             return candidate
         # Exercise the previous transform and projection, then use only the new
-        # reader/repair/rollback code against that retained unversioned journal.
+        # reader/repair/rollback code against that retained legacy journal.
         with patch.object(owner,'_candidate',side_effect=legacy_candidate), patch.object(owner,'publish_inventory_retention',return_value=None):
             preview=self.adapter.preview(self.request,'legacy-projection')
             self.adapter.apply(self.request,'legacy-projection',preview)
-        self.assertFalse(preview['scope'].get('presentation_contract'))
+        self.assertEqual(preview['scope'].get('presentation_contract'),owner.LEGACY_PRESENTATION if versioned else None)
         self.assertEqual(self.adapter.readback(self.request,'legacy-projection')['state'],'applied')
         self.assertIsNone(self.accepted())
         request={'runtime_dir':str(self.runtime.runtime_dir),'mode':'repair_inventory_retention','publication_operation_id':'legacy-projection'}
