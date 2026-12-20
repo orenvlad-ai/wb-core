@@ -68,6 +68,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
     def test_live_backlog_colors_require_fresh_confirmed_count(self) -> None:
         cases = [
             ({"verified": True, "fresh": True, "unresolved": 0}, "success", "без ответа 0"),
+            ({"verified": True, "fresh": True, "unresolved": 0, "observed_count": 1, "answered_via_followup": 1,
+              "awaiting_followup": 0}, "success", "ответили на дополнение · 1"),
             ({"verified": True, "fresh": True, "unresolved": 1}, "warning", "без ответа 1"),
             ({"verified": True, "fresh": True, "unresolved": 8, "blocked": 8, "oldest_wb_seconds": 316800,
               "expires_in_seconds": 2,
@@ -138,6 +140,34 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                                     '[data-autoanswers-live-backlog]').dataset.backlogTone === 'unknown'""", timeout=5000)
                                 self.assertFalse(review.is_visible())
                                 self.assertIn("Сверка WB устарела", page.locator("[data-autoanswers-master-status]").inner_text())
+                finally:
+                    browser.close()
+
+    def test_original_links_to_the_actual_reply_without_offering_a_duplicate(self):
+        fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=True)
+        with fixture as base_url:
+            repo = fixture.entrypoint.autoanswers_repository
+            repo.update_settings(master_enabled=True, mode="manual", actor_id="local_operator")
+            parent = feedback("old-message", text="Есть пузырьки")
+            child = dict(feedback("new-message", text="К утру всё ровно", answer="Рады, что пузырьки исчезли."),
+                         parentFeedbackId=parent["id"])
+            for raw in (parent, child):
+                repo.upsert_feedback(raw, source_stream="fixture", run_kind="steady")
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(viewport={"width": 1280, "height": 850})
+                    page.route("**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
+                    page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
+                    page.locator('[data-autoanswers-open="old-message"]').click()
+                    dialog = page.locator("[data-autoanswers-detail-dialog][open]")
+                    dialog.wait_for()
+                    self.assertIn("Ответили на дополнение", dialog.inner_text())
+                    self.assertNotIn("Сгенерировать ответ", dialog.inner_text())
+                    dialog.get_by_text("Открыть дополнение").click()
+                    dialog.get_by_text("Рады, что пузырьки исчезли.").wait_for()
+                    dialog.get_by_text("Открыть исходный отзыв").click()
+                    dialog.get_by_text("Ответили на дополнение").wait_for()
                 finally:
                     browser.close()
 

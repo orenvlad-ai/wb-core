@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -70,7 +71,7 @@ class IsolatedBackupCapacityTest(unittest.TestCase):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         directory = self.runtime_dir / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
         directory.mkdir(parents=True)
-        archive = directory / "registry_upload_runtime__pre_autoanswers_v12__streamed.sqlite3.zst"
+        archive = directory / f"registry_upload_runtime__pre_autoanswers_v{SCHEMA_VERSION}__streamed.sqlite3.zst"
         subprocess.run(["zstd", "--quiet", "-o", str(archive), str(self.repo.db_path)], check=True)
         metadata = {
             "contract": COMPRESSED_SCHEMA_BACKUP_CONTRACT, "schema_version": SCHEMA_VERSION,
@@ -225,6 +226,11 @@ class IsolatedBackupCapacityTest(unittest.TestCase):
 class RetainedSchemaBackupTest(unittest.TestCase):
     def setUp(self) -> None:
         from packages.application import wb_autoanswers_runtime as runtime
+        # This fixture verifies the retained v11 -> v12 snapshot, never a v13 backup.
+        for module in (runtime, sys.modules[__name__]):
+            version = patch.object(module, "SCHEMA_VERSION", 12)
+            version.start()
+            self.addCleanup(version.stop)
         self.runtime = runtime
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

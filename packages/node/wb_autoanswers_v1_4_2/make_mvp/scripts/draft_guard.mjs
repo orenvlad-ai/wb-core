@@ -41,6 +41,14 @@ function hasReturnAction(text) {
 const SUPPORT_CTA = /(?:поддержк\w*.{0,25}(?:wildberries|wb)|(?:wildberries|wb).{0,25}поддержк|раздел\w*.{0,20}поддержк)/iu;
 const EXTRA_PROMISE = /(?:деньги.{0,25}(?:вернут|возвратят|будут\s+возвращены)|(?:мы\s+)?заменим|получите.{0,25}(?:деньги|компенсац|замен)|возврат.{0,25}(?:будет\s+)?одобр|(?:wb|wildberries).{0,25}одобрит)/iu;
 
+// The same check runs before the bounded rewrite loop and on the exact
+// composed message. The validator still checks what the buyer actually said.
+function acknowledgesPositive(text, signals) {
+  if (/(?:^|[^\p{L}])(?:спасибо|благодар\p{L}*|рады|радует|приятно|отметили|оценили)(?!\p{L})/iu.test(text)) return true;
+  return signals.length === 1 && signals[0] === "POS_INSTALLATION"
+    && /(?:^|[.!?,]\s*|что\s+)(?:сначала\s+|поначалу\s+)?(?:стекло\s+)?(?:(?:легло|наклеилось|установилось)\s+(?:хорошо|ровно|легко|нормально|без проблем)|(?:хорошо|ровно|легко|нормально)\s+(?:легло|наклеилось|установилось)|установка прошла (?:хорошо|легко|успешно|без проблем))(?!\p{L})/iu.test(text);
+}
+
 /** Frozen guard plus orchestration invariants. It only adds stricter checks. */
 export function runDraftGuard(draft, writerRequest) {
   const errors = [...deterministicDraftChecks(draft, writerRequest)];
@@ -72,6 +80,7 @@ export function runDraftGuard(draft, writerRequest) {
     || (writerRequest.classification?.positive_signals || []).map(item => item.code);
   const coveredPositive = draft.covered_positive_codes || [];
   if (requiredPositive.some(code => !coveredPositive.includes(code))) errors.push("POSITIVE_COVERAGE_MISSING");
+  if (requiredPositive.length && !acknowledgesPositive(draft.draft_reply, requiredPositive)) errors.push("POSITIVE_ACK_MISSING");
   if (new Set(coveredPositive).size !== coveredPositive.length) errors.push("POSITIVE_COVERAGE_DUPLICATE");
   // A model's coverage array is necessary but not sufficient: the semantic
   // validator checks the exact prose. Never repair this by appending praise.

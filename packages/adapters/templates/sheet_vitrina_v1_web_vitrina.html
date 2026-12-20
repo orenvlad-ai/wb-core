@@ -20233,6 +20233,9 @@
         ROLE_BUDGET_EXCEEDED: "Исчерпан лимит на отзыв",
         PIPELINE_DEADLINE: "Истекло время обработки",
         INPUT_COUNT_INVALID: "Не удалось проверить входные данные",
+        followup_history_changed: "Изменилась история, проверьте дополнение в WB",
+        followup_history_missing: "Не удалось получить историю отзыва",
+        followup_link_invalid: "Проверьте связь отзывов в WB",
         technical_error: "Ошибка обработки", policy_error: "Проверить правила"
       };
       const heading = document.createElement("strong");
@@ -20320,8 +20323,14 @@
         liveBacklogNode.dataset.backlogTone = currentKnown
           ? (live.unresolved === 0 ? "success" : live.unresolved <= 10 ? "warning" : "error")
           : "unknown";
+        const backlogHeadline = currentKnown && (live.answered_via_followup || live.awaiting_followup)
+          ? "WB без отдельного ответа на момент сверки · " + live.observed_count +
+            " · ответили на дополнение · " + live.answered_via_followup +
+            " · ждут ответа на дополнение · " + live.awaiting_followup +
+            " · осталось без ответа · " + live.unresolved
+          : "Текущая очередь Wildberries · без ответа " + live.unresolved;
         liveBacklogNode.textContent = currentKnown
-          ? "Текущая очередь Wildberries: без ответа " + live.unresolved +
+          ? backlogHeadline +
             " · с содержанием " + Number(live.content_bearing || 0) + " · пустые " + Number(live.rating_only || 0) +
             " · технические ошибки " + Number(live.technical_error || 0) +
             " · требуется проверка " + (Number(live.needs_review || 0) + Number(live.policy_error || 0) + Number(live.indeterminate || 0)) +
@@ -20330,7 +20339,7 @@
             ? "Текущая очередь Wildberries: данные сверки устарели, нужна новая сверка. Последняя сверка " + (live.completed_at || "—") + "."
             : "Текущее число отзывов без ответа в Wildberries ещё не подтверждено. Исторический прогресс не подтверждает отсутствие новых отзывов.";
         if (currentKnown && Number.isInteger(live.regular)) {
-          liveBacklogNode.textContent = "Текущая очередь Wildberries · без ответа " + live.unresolved +
+          liveBacklogNode.textContent = backlogHeadline +
             " · в очереди до часа " + live.regular + " · ждут от часа " + live.overdue + " · требуют разбора " + live.blocked;
           if (live.unresolved) liveBacklogNode.textContent += " · самое долгое ожидание в WebCore " + autoanswersWait(live.oldest_wait_seconds);
           if (live.blocked && live.oldest_active_seconds != null) liveBacklogNode.textContent += " · в рабочей очереди до " + autoanswersWait(live.oldest_active_seconds);
@@ -20553,19 +20562,26 @@
         const product = row.productDetails || {};
         const systemReply = String(row.generated_reply || "").trim();
         const copyLabel = server.copiedId === String(row.id) ? "Скопировано" : "Копировать";
-        const answerCell = systemReply
+        const linked = row.followup_status;
+        const answerCell = linked ? '<span>Без отдельного ответа</span>' : systemReply
           ? '<div class="autoanswers-answer-box">' + escapeHtml(systemReply) + '<button class="autoanswers-answer-copy" type="button" data-autoanswers-copy="' + escapeHtml(row.id) + '">' + copyLabel + '</button></div>'
           : '<span class="autoanswers-answer-empty">Ответ ещё не создан</span>';
         const mediaLabel = [row.has_photo ? "Фото" : "", row.has_video ? "Видео" : ""].filter(Boolean).join(" · ") || "Нет";
         const priority = row.priority_unanswered ? '<strong>Приоритет · без ответа WB</strong><br>' : '';
-        const reason = row.error || (row.review_reasons || [])[0];
+        const reason = !linked && (row.error || (row.review_reasons || [])[0]);
         const date = formatTimestampDisplay(row.createdDate, {suppressTimezone: true, noSeconds: true});
-        return '<tr><td data-label="Дата" title="' + escapeHtml(formatTimestampDisplay(row.createdDate)) + '">' + escapeHtml(date || "—") + '</td><td data-label="Оценка">' + escapeHtml(row.productValuation || "—") + '</td><td data-label="Товар">' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен"))  + '</td><td data-label="Отзыв">' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td data-label="Медиа">' + escapeHtml(mediaLabel) + '</td><td data-label="Статус">' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td data-label="Ответ">' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
+        return '<tr><td data-label="Дата" title="' + escapeHtml(formatTimestampDisplay(row.createdDate)) + '">' + escapeHtml(date || "—") + '</td><td data-label="Оценка">' + escapeHtml(row.productValuation || "—") + '</td><td data-label="Товар">' + escapeHtml((product.product_name || "Товар без названия") + "\n" + (product.nm_id || "nmId неизвестен") + " / " + (product.supplier_article || "артикул неизвестен"))  + '</td><td data-label="Отзыв">' + escapeHtml(row.text || row.pros || row.cons || "Без текста") + '</td><td data-label="Медиа">' + escapeHtml(mediaLabel) + '</td><td data-label="Статус">' + priority + '<span class="cell-badge">'  + escapeHtml(friendlyAutoanswersStatus(linked || row.processing_status || "synced")) + '</span><br><span class="cell-badge">' + escapeHtml(friendlyAutoanswersStatus(linked ? "not_queued" : row.publication_status || "not_queued")) + '</span>' + (reason ? '<br><small>' + escapeHtml(friendlyAutoanswersStatus(reason)) + '</small>' : '') + '</td><td data-label="Ответ">' + answerCell + '</td><td><button class="button ghost" type="button" data-autoanswers-open="' + escapeHtml(row.id) + '">Открыть</button></td></tr>';
       }).join("") + '</tbody></table>';
     }
 
     function friendlyAutoanswersStatus(value) {
       const labels = {
+        answered_via_followup: "Ответили на дополнение",
+        awaiting_followup: "Ждём ответа на дополнение",
+        superseded_by_followup: "Есть более позднее дополнение",
+        followup_link_invalid: "Проверьте связь отзывов",
+        followup_history_missing: "Не удалось получить историю отзыва",
+        followup_history_changed: "История изменилась, нужен новый ответ",
         discovered: "Найден",
         synced: "Готов к обработке",
         not_queued: "Не поставлен на публикацию",
@@ -20638,10 +20654,10 @@
       const isManual = !!settings.effective_enabled && settings.mode === "manual";
       const answerText = String((row.answer || {}).text || "").trim();
       const readyState = latestJob && ["generated", "needs_review"].includes(String(latestJob.state || ""));
-      const canGenerate = WEB_VITRINA_CONFIG.feedbacks_can_ai_review && isManual && !answerText && !latestJob;
+      const canGenerate = WEB_VITRINA_CONFIG.feedbacks_can_ai_review && isManual && !row.followup_status && !answerText && !latestJob;
       const regenerationRequired = !!(latestJob && latestJob.regeneration_required);
-      const canRegenerate = WEB_VITRINA_CONFIG.feedbacks_can_ai_review && isManual && !answerText && regenerationRequired && !publication;
-      const canEdit = WEB_VITRINA_CONFIG.feedbacks_can_ai_review && isManual && !answerText && readyState && !publication && !regenerationRequired;
+      const canRegenerate = WEB_VITRINA_CONFIG.feedbacks_can_ai_review && isManual && !row.followup_status && !answerText && regenerationRequired && !publication;
+      const canEdit = WEB_VITRINA_CONFIG.feedbacks_can_ai_review && isManual && !row.followup_status && !answerText && readyState && !publication && !regenerationRequired;
       const canPublish = canEdit && !!latestJob.manual_guard_passed && !!latestJob.manual_reply_sha256;
       let reviewReasons = [];
       let guardErrors = [];
@@ -20651,7 +20667,7 @@
       let contractJson = {};
       try { contractJson = latestJob && latestJob.result_json ? JSON.parse(latestJob.result_json) : {}; } catch (error) { contractJson = {}; }
       const reviewSha = latestJob && latestJob.review_reply_sha256;
-      const canApprove = !isManual && WEB_VITRINA_CONFIG.feedbacks_can_ai_review && settings.effective_enabled &&
+      const canApprove = !row.followup_status && !isManual && WEB_VITRINA_CONFIG.feedbacks_can_ai_review && settings.effective_enabled &&
         readyState && !answerText && !publication && !regenerationRequired && currentReply.trim() && reviewSha && latestJob.final_reply_sha256 &&
         latestJob.hard_gates_passed && latestJob.node_contract_valid && !latestJob.fallback_used && !latestJob.media_uncertain;
       const checksText = latestJob
@@ -20703,16 +20719,21 @@
         if (item.kind === "video" && item.preview_available) return '<figure><img class="autoanswers-media-item" src="' + escapeHtml(autoanswersMediaAssetUrl(row, item, "preview")) + '" alt="Превью видео покупателя"><figcaption>Видео · до 4 кадров подготовлено</figcaption></figure>';
         return '<span class="autoanswers-answer-empty">' + escapeHtml(item.kind === "video" ? "Видео недоступно" : "Фото недоступно") + '</span>';
       }).join("");
-      const mainStatus = answerText ? "В Wildberries уже есть ответ" : (regenerationRequired ? "Нужно перегенерировать с учётом медиа" : friendlyAutoanswersStatus(row.processing_status || "synced"));
-      const replySection = currentReply && !regenerationRequired
+      const threadLinks = [[row.parent_feedback_id, "Открыть исходный отзыв"], [row.child_feedback_id, "Открыть дополнение"]]
+        .filter(function(pair) { return pair[0] && pair[0] !== row.id && row.followup_status !== "followup_link_invalid"; })
+        .map(function(pair) {
+          return '<button type="button" class="button secondary" data-autoanswers-open="' + escapeHtml(pair[0]) + '">' + pair[1] + '</button>';
+        }).join(" ");
+      const mainStatus = row.error === "readback_answer_moderating" ? "Ответ на проверке WB" : row.followup_status ? friendlyAutoanswersStatus(row.followup_status) : answerText ? "В Wildberries уже есть ответ" : (regenerationRequired ? "Нужно перегенерировать с учётом медиа" : friendlyAutoanswersStatus(row.processing_status || "synced"));
+      const replySection = !row.followup_status && currentReply && !regenerationRequired
         ? '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Готовый ответ</strong><textarea class="input autoanswers-reply-editor" data-autoanswers-manual-reply' + (canEdit ? '' : ' readonly') + '>' + escapeHtml(currentReply) + '</textarea></section>'
         : '';
       autoanswersDetailBodyNode.innerHTML = '<div class="autoanswers-detail-grid">' +
         '<section class="autoanswers-detail-block"><div class="autoanswers-detail-heading"><span class="autoanswers-rating">★ ' + escapeHtml(row.productValuation || "—") + '</span><span>' + escapeHtml(row.createdDate || "Дата неизвестна") + '</span></div><p>' + escapeHtml(row.text || "Отзыв без текста") + '</p>' + optionalReview + '</section>' +
         '<section class="autoanswers-detail-block"><strong>Товар</strong><p>' + escapeHtml(product.product_name || "Название неизвестно") + '</p><p>Артикул: ' + escapeHtml(product.supplier_article || "неизвестен") + '</p><p>nmId: ' + escapeHtml(product.nm_id || "неизвестен") + '</p></section>' +
         (media.length ? '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Фото и видео покупателя</strong><div class="autoanswers-media-gallery">' + mediaItems + '</div></section>' : '') +
-        '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Ответ Wildberries</strong><p>' + escapeHtml(answerText || "Ответа пока нет") + '</p></section>' +
-        '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Статус</strong><p>' + escapeHtml(mainStatus) + '</p></section>' +
+        '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Ответ Wildberries</strong><p>' + escapeHtml(answerText || (row.followup_status ? "Без отдельного ответа" : "Ответа пока нет")) + '</p></section>' +
+        '<section class="autoanswers-detail-block autoanswers-detail-wide"><strong>Статус</strong><p>' + escapeHtml(mainStatus) + '</p>' + threadLinks + '</section>' +
         replySection +
         '<details class="autoanswers-technical" data-autoanswers-detail-technical><summary>Техническая информация</summary><div class="autoanswers-technical-grid">' +
           '<section class="autoanswers-detail-block"><strong>Маршрут и состояния</strong>\nRoute: ' + escapeHtml(row.route || "—") + '\nCase code: ' + escapeHtml(latestJob && latestJob.case_code || "—") + '\nAI state: ' + escapeHtml(row.processing_status || "—") + '\nPublication state: ' + escapeHtml(row.publication_status || "not_queued") + '\nПопыток: ' + Number(row.attempts || 0) + '\nСтоимость: $' + Number(row.cost_usd || 0).toFixed(6) + '\nWarnings: ' + escapeHtml(reviewReasons.concat(guardErrors).join(", ") || "нет") + '</section>' +

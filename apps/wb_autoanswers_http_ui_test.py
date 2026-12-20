@@ -274,7 +274,9 @@ class HttpUiTest(unittest.TestCase):
             allowed_sections=["feedbacks", "feedbacks.ai_review", "feedbacks.autoanswers_admin"],
             active_tab="feedbacks",
         )
-        self.assertIn("data-feedbacks-subtab=\"server-reviews\"", html)
+        self.assertIn('data-customer-tab="feedbacks"', html)
+        self.assertIn('data-feedbacks-subpanel="server-reviews"', html)
+        self.assertIn("Ответили на дополнение", html)
         self.assertIn("data-autoanswers-master-status", html)
         self.assertIn("data-autoanswers-backlog", html)
         self.assertIn("Legacy backlog отключён", html)

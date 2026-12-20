@@ -27,6 +27,8 @@ MAX_EMBEDDED_IMAGE_BYTES = 20 * 1024 * 1024
 
 def is_unspecified_missing_kit_input(raw: Mapping[str, Any]) -> bool:
     """Mirror the narrow local Node policy before entering a paid boundary."""
+    if (raw.get("history") or {}).get("previous_review_text"):
+        return False
     rating = raw.get("rating")
     if isinstance(rating, bool) or not isinstance(rating, int) or rating not in range(1, 6):
         return False
@@ -112,7 +114,8 @@ def _data_url(path_value: str | None, mime_type: str | None = None) -> str | Non
     return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
 
 
-def build_frozen_raw_input(feedback: Mapping[str, Any], *, processing_key: str) -> dict[str, Any]:
+def build_frozen_raw_input(feedback: Mapping[str, Any], *, processing_key: str,
+                           history: Mapping[str, Any] | None = None) -> dict[str, Any]:
     product = feedback.get("productDetails") if isinstance(feedback.get("productDetails"), Mapping) else {}
     media_rows = feedback.get("media") if isinstance(feedback.get("media"), list) else []
     photos: list[dict[str, Any]] = []
@@ -160,7 +163,6 @@ def build_frozen_raw_input(feedback: Mapping[str, Any], *, processing_key: str) 
         )
         if video else None
     )
-    answer = feedback.get("answer") if isinstance(feedback.get("answer"), Mapping) else {}
     video_frame_refs: list[str] = [preview_ref] if preview_ref else []
     preview_sha = str(video.get("preview_sha256") or "") if video else ""
     skipped_derived_preview = False
@@ -196,7 +198,7 @@ def build_frozen_raw_input(feedback: Mapping[str, Any], *, processing_key: str) 
                 "frame_refs": video_frame_refs[:5],
             },
         },
-        "history": {"previous_public_reply": answer.get("text") or None},
+        "history": dict(history or {"previous_public_reply": None}),
     }
     raw["_server_media_uncertain"] = media_uncertain
     raw["_server_content_bearing_prefilter"] = bool(
@@ -331,6 +333,7 @@ class NodeAutoanswersBridge:
         primary_issue: str | None,
         composed: bool = False,
         review_text: str = "",
+        positive_signals: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Validate the exact manual edit or composed reply without invoking the model."""
 
@@ -346,7 +349,7 @@ class NodeAutoanswersBridge:
                     "reply": str(reply),
                     "primary_issue": primary_issue,
                     "composed": composed,
-                    **({"review_text": review_text} if composed else {}),
+                    **({"review_text": review_text, "positive_signals": list(positive_signals)} if composed else {}),
                 },
             }
         )

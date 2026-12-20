@@ -441,10 +441,37 @@ class RuntimeTest(unittest.TestCase):
                 (SCHEMA_VERSION,),
             ).fetchone()[0], 0)
 
+    def test_followup_indexes_migrate_v12_without_rewriting_business_rows(self):
+        self.repo.upsert_feedback(dict(feedback("reply"), parentFeedbackId="original"),
+                                  source_stream="local", run_kind="steady")
+        indexes = {"idx_sv1_feedbacks_parent", "idx_sv1_feedbacks_child"}
+        with self.repo.transaction() as conn:
+            for name in indexes:
+                conn.execute(f"DROP INDEX {name}")
+            conn.execute("DELETE FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations WHERE version=13")
+        before = self._whole_schema_inventory(self.repo.db_path)
+        self.repo.ensure_schema()
+        after = self._whole_schema_inventory(self.repo.db_path)
+        self.assertEqual(set(after["schema"]) - set(before["schema"]), {("index", name) for name in indexes})
+        marker = "sheet_vitrina_v1_wb_autoanswers_schema_migrations"
+        self.assertEqual(after["rows"][marker][-1][0], 13)
+        self.assertEqual({**after["rows"], marker: after["rows"][marker][:-1]}, before["rows"])
+        self.assertEqual(self.repo.verified_schema_backup_status()["integrity_check"], "ok")
+        from packages.application import wb_autoanswers_followups as links
+        with self.repo.transaction() as conn:
+            statements = []
+            conn.set_trace_callback(statements.append)
+            self.assertEqual(links.child_id(conn, {"feedback_id": "original", "observation_json": "{}"}), "reply")
+            self.assertEqual(links.parent_id(conn, {"feedback_id": "reply", "observation_json": "{}"}), "")
+            conn.set_trace_callback(None)
+            plans = [row[3] for sql in statements for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+            for index in indexes:
+                self.assertTrue(any("SEARCH" in line and index in line for line in plans), plans)
+
     def test_schema_v11_preserves_complete_v10_whole_database_and_fresh_backup(self) -> None:
         self._seed_complete_v10_with_legacy_migration_operands()
         before = self._whole_schema_inventory(self.repo.db_path)
-        backup_dir = Path(self.temp.name) / "backups" / "wb_autoanswers_schema_v12"
+        backup_dir = Path(self.temp.name) / "backups" / f"wb_autoanswers_schema_v{SCHEMA_VERSION}"
         old_backups = set(backup_dir.glob("*.sqlite3"))
         self.repo.ensure_schema()
         after = self._whole_schema_inventory(self.repo.db_path)
@@ -458,7 +485,7 @@ class RuntimeTest(unittest.TestCase):
         })
         self.assertEqual({key: after["schema"][key] for key in before["schema"]}, before["schema"])
         markers = "sheet_vitrina_v1_wb_autoanswers_schema_migrations"
-        self.assertEqual([row[0] for row in after["rows"][markers]], list(range(1, 13)))
+        self.assertEqual([row[0] for row in after["rows"][markers]], list(range(1, SCHEMA_VERSION + 1)))
         retained_rows = dict(after["rows"])
         retained_rows[markers] = [row for row in retained_rows[markers] if row[0] != 11]
         self.assertEqual(retained_rows, before["rows"])
@@ -481,7 +508,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT amount_usd FROM sheet_vitrina_v1_wb_autoanswers_budget_adjustments WHERE processing_key=?", (jobs["terminal"],)).fetchall(), [("-0.04000000",)])
             self.assertEqual(conn.execute("SELECT transition_run_id FROM sheet_vitrina_v1_wb_autoanswers_reconciliation_sweeps WHERE sweep_id='v10-sweep'").fetchone(), ("v10-sweep",))
             self.assertEqual(conn.execute("SELECT content_classification FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id='media'").fetchone(), ("content_bearing",))
-            self.assertEqual(conn.execute("SELECT version FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations ORDER BY version").fetchall(), [(version,) for version in range(1, 13)])
+            self.assertEqual(conn.execute("SELECT version FROM sheet_vitrina_v1_wb_autoanswers_schema_migrations ORDER BY version").fetchall(), [(version,) for version in range(1, SCHEMA_VERSION + 1)])
 
     def test_schema_v8_adds_acknowledgements_without_rewriting_execution_evidence(
         self,

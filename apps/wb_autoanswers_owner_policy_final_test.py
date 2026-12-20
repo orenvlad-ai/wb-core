@@ -86,6 +86,15 @@ class OwnerPolicyFinalTest(unittest.TestCase):
             self.apply("Стекло хорошее", "Здравствуйте. Жаль, что установка не удалась.", pipeline={"positive_signals": ["POS_QUALITY"]})
         self.assertIn("POSITIVE_ACK_MISSING", error.exception.evidence["errors"])
 
+    def test_installation_acknowledgement_is_specific_and_does_not_require_a_stock_thank_you(self):
+        text = "Вроде нормально наклеилось, но через пару часов по краям пузыри"
+        reply = "Здравствуйте. Сначала стекло легло хорошо, и нам жаль, что по краям появились пузыри."
+        self.assertEqual(self.apply(text, reply, pipeline={"positive_signals": ["POS_INSTALLATION"]})["final_reply"], reply)
+        for code, draft in (("POS_QUALITY", reply), ("POS_INSTALLATION", "Здравствуйте. Неприятно, что появились пузыри.")):
+            with self.assertRaises(OwnerPolicyUnsafePublicReplyError) as error:
+                self.apply(text, draft, pipeline={"positive_signals": [code]})
+            self.assertIn("POSITIVE_ACK_MISSING", error.exception.evidence["errors"])
+
     def test_noframe_gap_is_relevant_and_only_once(self):
         article = "No Frame Matte iPhone 15 / 16"
         changed = self.apply("Стекло меньше экрана", article=article)

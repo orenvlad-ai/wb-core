@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -426,6 +427,57 @@ process.stdout.write(JSON.stringify({images: content.filter((item) => item.type 
         detail = self.repo.get_feedback("draft")
         self.assertEqual(detail["publications"], [])
         self.assertEqual(detail["route"], "public_only")
+
+    def test_followup_uses_public_history_even_for_simple_praise(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        parent = dict(feedback("first", text="Не получается наклеить", answer="Тяните плёнку медленно."),
+                      childFeedbackId="next", productValuation=2, cons="Застревает", userName="Не передавать",
+                      bables=["упаковка"])
+        child = dict(feedback("next", text="Всё отлично"), parentFeedbackId="first", pros="", photoLinks=[])
+        self.repo.upsert_feedback(child, source_stream="unanswered", run_kind="steady")
+        self.repo.enqueue_processing("next", trigger_source="steady_sync", actor_id="sync")
+        worker = self.worker()
+        from unittest.mock import Mock
+        worker.draft_reader = Mock()
+        worker.draft_reader.fetch_detail.return_value = parent
+        with patch.object(worker.bridge, "run", wraps=worker.bridge.run) as run:
+            result = worker.run_once(execution_mode="fixture", fixture_scenario="public_only")
+            raw = run.call_args.kwargs["raw_input"]
+        worker.draft_reader.fetch_detail.assert_called_once_with("first")
+        self.assertEqual(raw["text"], "Всё отлично")
+        self.assertEqual(raw["rating"], 5)
+        self.assertEqual(raw["review_id"], "next")
+        self.assertEqual(raw["history"]["previous_public_reply"], parent["answer"]["text"])
+        original, = json.loads(raw["history"]["previous_review_text"])
+        self.assertEqual(original, {"text": parent["text"], "rating": 2, "pros": "удобный",
+                                    "cons": "Застревает", "tags": ["упаковка"]})
+        self.assertNotIn("Не передавать", str(raw))
+        self.assertEqual(result["state"], "approved")
+        self.assertEqual(len(self.repo.get_feedback("next")["publications"]), 1)
+
+    def test_missing_parent_retries_before_any_model_call(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        child = dict(feedback("next"), parentFeedbackId="unknown")
+        self.repo.upsert_feedback(child, source_stream="unanswered", run_kind="steady")
+        self.repo.enqueue_processing("next", trigger_source="steady_sync", actor_id="sync")
+        worker = self.worker()
+        worker.bridge = ForbiddenBridge()
+        result = worker.run_once()
+        self.assertEqual((result["state"], result["error_code"], result["model_calls"]),
+                         ("retryable_error", "followup_history_missing", 0))
+        self.assertEqual(self.repo.get_feedback("next")["publications"], [])
+
+    def test_rating_only_followup_does_not_guess_why_the_rating_changed(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        self.repo.upsert_feedback(feedback("first"), source_stream="unanswered", run_kind="steady")
+        child = dict(feedback("next", text=""), parentFeedbackId="first", pros="", photoLinks=[], productValuation=1)
+        self.repo.upsert_feedback(child, source_stream="unanswered", run_kind="steady")
+        self.repo.enqueue_processing("next", trigger_source="steady_sync", actor_id="sync")
+        worker = self.worker()
+        worker.bridge = ForbiddenBridge()
+        result = worker.run_once()
+        self.assertEqual(result["model_calls"], 0)
+        self.assertIn("оценку", self.repo.get_feedback("next")["generated_reply"])
 
     def test_empty_five_star_uses_zero_cost_template_without_role_calls(self) -> None:
         self.repo.update_settings(master_enabled=True, mode="draft_only", actor_id="admin")
