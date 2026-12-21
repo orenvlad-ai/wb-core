@@ -972,17 +972,23 @@ class LiveNativeAdapter:
         conn = context.borrow_book(self.runtime_dir / "fbs-snapshot-accounting.sqlite3")
         if conn is None:
             return
-        current = self._rows(conn, "SELECT version FROM accounting_current WHERE singleton=1")
-        versions = {}
-        for binding in bindings:
-            value = nodes[binding.source_key]["book"].get(binding.date, {}) if binding.source_key else {}
-            version = value.get("book_version")
-            if binding.date == business_day and current:
-                version = current[0][0]
-            if version:
-                versions.setdefault(version, []).append(binding.date)
         from packages.application.fbs_snapshot_cost import fingerprint
         from packages.application.vitrina_fbo_intake_cost import FIRST_DAY, dated_wac_proof
+        current = self._rows(conn, "SELECT version FROM accounting_current WHERE singleton=1")
+        versions = {}
+        accepted = {}
+        for binding in bindings:
+            value = nodes[binding.source_key]["book"].get(binding.date, {}) if binding.source_key else {}
+            version = accepted[binding.date] = value.get("book_version")
+            if binding.date == business_day and current:
+                # Activation and READY publication can be separated. Preserve
+                # the current activation token, but price only the WB observation
+                # the renderer is bound to, even while a new book is staged.
+                if version and version != current[0][0] and binding.date >= FIRST_DAY:
+                    versions.setdefault(version, []).append((binding.date, True))
+                version = current[0][0]
+            if version:
+                versions.setdefault(version, []).append((binding.date, False))
         # A frozen wb_days blob identifies the final observation. Mixed lots also
         # use earlier observations, up to that exact version. Recheck their
         # content after a material write, without dirtying dates on revision alone.
@@ -1001,11 +1007,14 @@ class LiveNativeAdapter:
                     proofs[field] = dict(index.get(field, {}))
                 cache["book"][version] = {"index": proofs, "verified": []}
             record = cache["book"][version]
-            for day in days:
-                refs = sorted({mapping[day] for mapping in record["index"].values() if day in mapping})
+            for day, intake_only in days:
                 wb_ref = record["index"]["wb_days"].get(day)
+                if intake_only:
+                    refs = [wb_ref] if wb_ref else []
+                else:
+                    refs = sorted({mapping[day] for mapping in record["index"].values() if day in mapping})
                 intake_key = None
-                if day >= FIRST_DAY and wb_ref and revisions is not None:
+                if version == accepted[day] and day >= FIRST_DAY and wb_ref and revisions is not None:
                     intake_key = digest(["intake_wac_v1", day, wb_ref, revisions])
                     self.used_slices.add(intake_key)
                 for ref in refs:
@@ -1056,7 +1065,8 @@ class LiveNativeAdapter:
                         if ref not in record["verified"]:
                             record["verified"].append(ref)
                         self.stats["book_blobs_loaded"] = self.stats.get("book_blobs_loaded", 0) + 1
-                per_day[day]["book"] = [version, refs]
+                if not intake_only:
+                    per_day[day]["book"] = [version, refs]
                 if intake_key and (proof := cache["slices"][intake_key]):
                     per_day[day]["mixed_intake_wac"] = proof
 

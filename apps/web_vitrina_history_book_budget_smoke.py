@@ -32,6 +32,7 @@ class BookCapture(LiveNativeAdapter):
             date_from=DAY, date_to=DAY, formula_epoch='book-fixture', max_read_bytes=cap)
         self.cache = {'book': {}, 'slices': {}}
         self.alarms = None
+        self.business_day = '2026-10-29'
         self.book_path = root / 'book.sqlite3'
         self.prior_bytes, self.prior_progress = prior_bytes, prior_progress
         self.source_cached = False
@@ -57,7 +58,7 @@ class BookCapture(LiveNativeAdapter):
             nodes = {('bundle', DAY): {'book': {DAY: {'book_version': 'revision'}}}}
             result = {DAY: {}}
             try:
-                self._book(context, nodes, bindings, self.cache, result, '2026-10-29', self.alarms)
+                self._book(context, nodes, bindings, self.cache, result, self.business_day, self.alarms)
                 return result
             finally:
                 self.attempt_bytes.append(self.stats['bytes'])
@@ -169,6 +170,34 @@ class BookBudgetTests(unittest.TestCase):
             adapter.capture()
         self.assertEqual(adapter.capture_calls, 1)
         self.assertEqual(adapter.payload_reads, [])
+
+    def test_current_activation_does_not_select_unpublished_wb_prices(self):
+        from packages.application import vitrina_fbo_intake_cost as intake
+        bound = {"business_date": DAY, "version_id": "accepted"}
+        staged = {"business_date": DAY, "version_id": "staged"}
+        adapter, refs = self.adapter([self.noise(120), bound])
+        adapter.business_day = DAY
+        adapter.alarms = {"sheet_vitrina_v1_warehouse_" + suffix: 1
+                          for suffix in ("functional_versions", "wb_snapshots", "functional_balances")}
+        with closing(sqlite3.connect(adapter.book_path)) as db, db:
+            db.execute("UPDATE accounting_current SET version='new'")
+            db.execute("INSERT INTO accounting_revisions VALUES('new',?)",
+                       (json.dumps({"wb_days": {DAY: fingerprint(staged)}}),))
+            db.execute("INSERT INTO accounting_blobs VALUES(?,?)",
+                       (fingerprint(staged), zlib.compress(json.dumps(staged).encode())))
+        with patch.object(intake, "FIRST_DAY", DAY), patch.object(
+                intake, "dated_wac_proof", side_effect=lambda db, wb, **kw: fingerprint(wb)) as price:
+            before = adapter.capture()
+            self.assertEqual(before[DAY], {"book": ["new", [fingerprint(staged)]],
+                                           "mixed_intake_wac": fingerprint(bound)})
+            self.assertEqual(adapter.cache["book"]["revision"]["verified"], [refs[1]])
+            self.assertEqual(adapter.stats["book_blobs_loaded"], 2)
+            self.assertEqual(adapter.capture(), before)
+            price.assert_called_once()
+            with closing(sqlite3.connect(adapter.book_path)) as db, db:
+                db.execute("DELETE FROM accounting_blobs WHERE digest=?", (refs[1],))
+            with self.assertRaisesRegex(LiveSourceUnavailable, "^bound_book_blob_missing$"):
+                adapter.capture()
 
     def test_dated_price_evidence_is_bounded_and_rechecked_after_material_writes(self):
         from packages.application import vitrina_fbo_intake_cost as intake
