@@ -79,8 +79,11 @@ update_note: "Общий Seller Analytics CSV transport сохраняет `STOC
   - quantity из raw regions/warehouses вне configured district map не invent-ится в district rows: она остаётся внутри `stock_total` и surface-ится в `StocksSuccess.detail` / `STATUS.stocks[yesterday_closed].note`;
   - publish guard не допускает success при неполном coverage requested `nmId`;
   - current `wb-warehouses` adapter по-прежнему уважает `X-Ratelimit-Retry` / `X-Ratelimit-Reset`, использует per-seller limiter и после bounded retry budget не превращается в fake-success внутри source.
-  - production evidence фиксирует специальный official bucket `warehouseId=0`, `warehouseName=Остальные`: он может нести `inWayToClient`/`inWayFromClient` при нулевом physical quantity и потому сохраняется в WB contour/raw audit; для дедупликации его identity включает warehouse name + region. Любой другой zero/negative/invalid `warehouseId` остаётся fail-closed, а bounded error evidence фиксирует только allowlisted context и digest строки.
-  - official current response additionally accepts only the exact typed WB aggregate sentinel `warehouseId=-999999`, `warehouseName=Склад WB`, with `regionName` from the closed allowlist `Склад WB` / `Россия`, or the exact current tuple `warehouseName=Склад WB РФ`, `regionName=Россия`. These variants retain aggregate-only meaning: `Россия` does not identify a concrete warehouse or permit regional allocation. Accepted aliases share one SKU/size identity, so a response containing both old and new labels is rejected as a duplicate. The original source rows and their digest remain unchanged evidence; a separate normalization envelope maps the sentinel to the service bucket only for SKU-total calculation and marks `warehouse_granularity_complete=false`. Float, bool, string, partial-name and every other negative-ID variant remain invalid. Historical CSV rules are unchanged.
+  - Служебная строка `warehouseId=0`, `warehouseName=Остальные` может содержать товар в пути при нулевом физическом остатке. В ключ проверки повторов входят название и регион.
+  - Общий итог по России имеет целочисленный `warehouseId=-999999`. Сохраняется поддержка пар «Склад WB» с регионом «Склад WB» или «Россия» и «Склад WB РФ» с регионом «Россия». Эти варианты имеют один ключ для каждого артикула и размера.
+  - Итог округа требует точного названия «Склад WB» и точной пары целочисленного номера с регионом. Номерам от −1000070 до −1000077 по порядку соответствуют Центральный, Приволжский, Северо-Западный, Южный, Северо-Кавказский, Уральский, Сибирский и Дальневосточный округа. Справочник хранится в `packages/contracts/stocks_block.py`. Все остальные отрицательные номера и несовпадающие пары отклоняются.
+  - Для одного артикула и размера совместное появление итога по России и разбивки по округам останавливает приём снимка с причиной `mixed_aggregate_levels`, в том числе на разных страницах. Повтор одного округа даёт `duplicate_row`. Исходные строки и их отпечаток сохраняются без замены. В расчёте по SKU оба вида итогов учитываются через служебную группу с признаком `warehouse_granularity_complete=false`. Их нельзя выбирать как физический склад, использовать для исключения склада по инциденту или распределять по зонам планирования.
+  - `read_official_wb_physical_snapshot` формирует `districts` из исходных строк проверенного снимка той же даты. В `skus` и `total` каждого округа входит только `quantity`. Отдельные склады с положительным номером учитываются в `other`. Явный ноль сохраняется, отсутствующая пара SKU и округа остаётся без значения. Без строк округов или при наличии общего итога России либо служебной группы без разреза поле `districts` отсутствует.
   - historical `OfficeName=Склад WB` has the same aggregate-only meaning. A date containing that row is incomplete even when concrete offices are mixed into the same CSV; the aggregate quantity remains in exact SKU/TOTAL `stock_total` and is never allocated through a persisted `OfficeName -> regionName` fallback. Regional stock and incident actual/excluded/effective cells stay explicit blanks, not zeros.
 
 ## 2.1 Current inventory resilience and total deadline
@@ -189,7 +192,7 @@ change retry eligibility, deadlines, publication or cache decisions.
 
 `python3 apps/stocks_failure_diagnostics_smoke.py` exercises real spawned workers
 with local HTTP/fault fixtures and reloads both the SQLite phase journal and
-cycle receipt. It checks failure classification and absence of test secrets, plus successful aggregate sentinel normalization for both allowed regions through real spawned workers.
+cycle receipt. It checks failure classification, absence of test secrets, national and district labels, overlapping pages and persisted physical quantities.
 It does not call WB or establish the cause of any historical production failure.
 
 # 3. Target contract и смысл результата
@@ -231,9 +234,9 @@ append-only evidence bound to the current WB snapshot, policy revision, date
 and full SKU-scope digest. Its per-SKU lines must cover that scope exactly and
 the canonical manifest digest must match those quantities. Missing or partial
 evidence is `unavailable`, not zero; no stale
-warehouse snapshot is reconstructed and no synthetic cap is applied. The exact
-aggregate sentinel continues to prove only WB total, so current district and
-regional incident values remain unavailable while historical values are kept.
+warehouse snapshot is reconstructed and no synthetic cap is applied. The national
+and district summaries do not identify individual warehouses. Planning zones and
+regional incident values therefore remain unavailable for these summaries.
 
 Canonical stock snapshots remain immutable. `wb_incident_policy` resolves one append-only seller/account revision for the exact snapshot date, then strict `build_incident_stock_projection` publishes three projections per nmID and canonical region: fact, physical quantity on incident warehouses, and operational/effective quantity. Supply and SKU Management `Общее` consume this strict server projection and continue to require complete pagination plus source digest; browsers and page calculators never subtract warehouses independently. Module 53 `Баланс запасов` has one narrower total-only fallback: after its own exact coverage/date/digest/numeric validation it may use the official aggregate per-SKU `stock_total` only as WB opening, with explicit aggregate provenance and coefficient. This exception never calls or relaxes incident projection and never produces a warehouse, region or destination.
 

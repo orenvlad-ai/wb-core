@@ -19,7 +19,7 @@ REASONS = frozenset({'http_status', 'transport', 'invalid_json', 'invalid_encodi
     'program_error', 'deadline_exhausted', 'resource_limit', 'cancelled', 'incomplete',
     'invalid_payload', 'invalid_data', 'invalid_items', 'invalid_item', 'invalid_nm_id',
     'unexpected_nm_id', 'invalid_chrt_id', 'invalid_warehouse_id', 'invalid_quantity',
-    'duplicate_row', 'page_limit', 'pagination_limit', 'repeated_page'})
+    'duplicate_row', 'mixed_aggregate_levels', 'page_limit', 'pagination_limit', 'repeated_page'})
 
 
 def exception_type(exc: BaseException | None) -> str | None:

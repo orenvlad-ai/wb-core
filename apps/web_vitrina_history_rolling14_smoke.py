@@ -401,7 +401,7 @@ def check_ready_transition(root, runtime, now):
     transitions = [contract.get(key, {}) for key in (
         "promo_ready_transition", "buyer_history_reader_transition", "regional_ready_transition",
         "daily_sales_transition", "fulfillment_transition", "day_closure_transition", "rolling_retention_transition",
-        "sales_settlements_transition", "fbo_sale_transit_transition", "guest_spp_transition")]
+        "sales_settlements_transition", "fbo_sale_transit_transition", "wb_stock_intake_transition", "guest_spp_transition")]
     active = [transition for transition in transitions if epoch == transition.get("to")]
     if not active:
         # A later formula release must get its own ordinary invalidation.
@@ -417,9 +417,29 @@ def check_ready_transition(root, runtime, now):
         broken = deepcopy(contract)
         broken["guest_spp_transition"]["added"].append("unreviewed.py")
         assert _ready_dependency(epoch, broken) == epoch
+        transition = contract["wb_stock_intake_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
+    if transition == contract.get("wb_stock_intake_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
         transition = contract["fbo_sale_transit_transition"]
         assert dependency == transition["to"]
         dependency = transition["from"]
+        key = "wb_stock_intake_transition"
+        for part in ("previous_hashes", "from", "to", "added"):
+            broken = deepcopy(contract)
+            del broken[key][part]
+            assert _ready_dependency(epoch, broken) == epoch
+        for path in [*contract[key]["previous_hashes"], "unreviewed.py"]:
+            broken = deepcopy(contract)
+            broken[key]["previous_hashes"][path] = "0" * 64
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken[key]["added"].append("unreviewed.py")
+        assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["fbo_sale_transit_transition"]["to"] = epoch
+        assert _ready_dependency(epoch, broken) == epoch
     if transition == contract.get("fbo_sale_transit_transition"):
         from packages.application.web_vitrina_history_live_adapter import _ready_dependency
         transition = contract["sales_settlements_transition"]

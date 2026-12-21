@@ -66,14 +66,16 @@ def main() -> int:
                 "SELECT raw_rows_json FROM sheet_vitrina_v1_warehouse_wb_snapshots "
                 "WHERE snapshot_id='wbsnap-current'"
             ).fetchone()[0]
-        for name, region, snake_keys in (
-            ("Склад WB", "Россия", False),
-            ("Склад WB РФ", "Россия", False),
-            (" склад wb рф ", " россия ", True),
+        for warehouse_id, name, region, snake_keys in (
+            (-999999, "Склад WB", "Россия", False),
+            (-999999, "Склад WB РФ", "Россия", False),
+            (-999999, " склад wb рф ", " россия ", True),
+            (-1000070, "Склад WB", "Центральный", False),
+            (-1000077, "Склад WB", "Дальневосточный", True),
         ):
             rows = json.loads(original_rows)
             for row in rows:
-                row.update(warehouseName=name, regionName=region)
+                row.update(warehouseId=warehouse_id, warehouseName=name, regionName=region)
                 if snake_keys:
                     for old, new in (("warehouseId", "warehouse_id"),
                                      ("warehouseName", "warehouse_name"),
