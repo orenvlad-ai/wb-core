@@ -12680,7 +12680,9 @@ def _render_sheet_vitrina_web_vitrina_ui(
     initial_tab = active_tab if active_tab in allowed_tabs else (allowed_tabs[0] if allowed_tabs else "vitrina")
     from packages.application.metric_directory_catalog import RETIRED
     from packages.application.sheet_vitrina_v1_archived_metrics import RETIRED_REGIONAL_METRIC_KEYS
+    from packages.contracts.stocks_block import WB_DISTRICT_NAMES
     config_payload = {
+        "wb_districts": list(WB_DISTRICT_NAMES.items()),
         "page_title": "Web-витрина",
         "finished_snapshots_enabled": finished_snapshots_enabled,
         "finished_snapshots_configured": finished_snapshots_configured,
