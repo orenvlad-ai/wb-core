@@ -48,7 +48,7 @@ class StartupTests(unittest.TestCase):
         stack.enter_context(patch.object(owner, '_save', side_effect=AssertionError('owner write')))
 
     def wait(self, operation=OP):
-        startup._wait(self.payload, str(self.root), operation, 90)
+        startup._wait(self.payload, str(self.root), operation, startup.STARTUP_WAIT_SECONDS)
 
     def test_slow_start_then_login_refusal(self):
         self.listener.side_effect = lambda pid, port: self.now >= 68
@@ -58,6 +58,21 @@ class StartupTests(unittest.TestCase):
         self.listener.assert_called_with(32, 8765)
         self.login.assert_called_with(self.payload['urls'][0], timeout=5)
         self.assertEqual(owner.load(self.root), self.initial)
+
+    def test_cold_start_after_previous_deadline(self):
+        self.listener.side_effect = lambda pid, port: self.now >= 133
+        self.wait()
+        self.assertEqual(self.now, 134)
+        self.login.assert_called_once_with(self.payload['urls'][0], timeout=5)
+        self.assertEqual(owner.load(self.root), self.initial)
+
+    def test_pid_change_during_extended_wait_is_fatal(self):
+        self.listener.return_value = False
+        self.pid.side_effect = lambda *a, **kw: '32' if self.now < 120 else '33'
+        with self.assertRaisesRegex(RuntimeError, 'registry or owner changed'):
+            self.wait()
+        self.assertEqual(self.now, 120)
+        self.login.assert_not_called()
 
     def test_slow_response_keeps_canonical_timeout_and_verdict(self):
         for error in (TimeoutError(), urllib.error.URLError(TimeoutError()),
@@ -87,7 +102,7 @@ class StartupTests(unittest.TestCase):
             self.login.side_effect = urllib.error.URLError(ConnectionRefusedError())
             with self.assertRaises(TimeoutError):
                 self.wait()
-            self.assertEqual(self.now, 90)
+            self.assertEqual(self.now, 180)
 
     def test_real_failure_or_restart(self):
         self.service.side_effect = subprocess.CalledProcessError(3, 'systemctl')
@@ -128,13 +143,14 @@ class RunnerTests(unittest.TestCase):
     def test_single_ssh_and_no_retry_after_transport_failure(self):
         with patch.dict(os.environ, WB_CORE_HOSTED_RUNTIME_SSH_IDENTITY_FILE='fixture',
                         WB_CORE_HOSTED_RUNTIME_SSH_OPTIONS='-o StrictHostKeyChecking=yes'), \
-                patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 105)) as run:
+                patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 195)) as run:
             with self.assertRaisesRegex(runner.RunnerError, 'deploy-startup-readback-failed'):
                 startup.wait_for_startup(TARGET, SHA, OP)
         run.assert_called_once()
         args, kwargs = run.call_args
         self.assertEqual(args[0][-2:], [TARGET['ssh_destination'], 'python3 -B -'])
-        self.assertEqual(kwargs['timeout'], 105)
+        self.assertEqual(kwargs['timeout'], 195)
+        self.assertTrue(kwargs['input'].endswith(f', {OP!r}, 180)\n'))
         compile(kwargs['input'], '<startup>', 'exec')
         self.assertIn(repr(OP), kwargs['input'])
 
