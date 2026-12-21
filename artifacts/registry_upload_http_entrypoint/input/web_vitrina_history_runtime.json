@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:ccf53c9a77598de9c7fa8d6562b7694d205ecfbbc7ae806b5984775cab2582a9",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:01c9a0e148ef39704f191385d2679677ae74f0dcdbc7d325dae3cc404319f09c",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "fad2d39521941275943ec5ffe3ff8df041561539d1033d4f099e5e7bd5132dab",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "54b98bc2e9a89277d98552fcd1e1fa4806f41879fee7b26937a06e5d418868b3",
@@ -64,7 +64,7 @@
     "packages/application/wb_buyer_authenticated_observations.py": "c005b48f58c192dc443096ac50e9130bd871349d05c1e5c71dd2cb445fd263a7",
     "packages/application/sheet_vitrina_v1_authenticated_buyer.py": "73d0d15a88f71de8fd4ceb144d0d396eea4d46b84752dfae765d8628aa5e8030",
     "packages/application/wb_buyer_projection_history.py": "4bb5787a5a961a2cadec2f30ebe72fc06445c96c6dfc4da9235f36234f527c2e",
-    "packages/application/vitrina_fbo_intake_cost.py": "fa923554fa1e67f599f4ad5023191bbf7d4a4efbf51e22aaed7b785b5d8059d9",
+    "packages/application/vitrina_fbo_intake_cost.py": "6a1588340d07639ddd104dcf3cbceb1a3323447477252a98d68e5ce177d4235a",
     "packages/application/web_vitrina_weighted_position.py": "ce81301884646f1b0f238bce0ab9bedec850dcde2528c9891e032dd971a4e774",
     "packages/application/promo_observations.py": "4bb2f8dbcd9fc88996f64fc7b3a69d19d5d6a4d58d51561af10af4c4cb831f1c",
     "packages/application/fbo_intake_evidence.py": "e0b3f6ef8afa26099b2943a5ae8e4dc1673f1373646cbd74164cbb3e8ab19728",
@@ -276,7 +276,7 @@
   },
   "wb_stock_intake_transition": {
     "from": "wbc0069k16-reviewed-native-v1:7dba80c40dcd9716c9072b6f67a937edb1130ed20351bc34724c1b5356165a3f",
-    "to": "wbc0069k16-reviewed-native-v1:ccf53c9a77598de9c7fa8d6562b7694d205ecfbbc7ae806b5984775cab2582a9",
+    "to": "wbc0069k16-reviewed-native-v1:01c9a0e148ef39704f191385d2679677ae74f0dcdbc7d325dae3cc404319f09c",
     "previous_hashes": {
       "packages/application/inventory_planning_read_model.py": "ac20c696878d0b726be074f873f7084463cef3352761f92e553789b44b9619ca",
       "packages/application/official_wb_physical_read.py": "cc8b83484ce4d17486471f04a5be5c2d0c6c379e5e27b3abb98c0eeda1049a8b",
