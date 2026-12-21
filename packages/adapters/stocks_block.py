@@ -25,17 +25,20 @@ from packages.adapters.seller_analytics_csv_report import (
     SellerAnalyticsCsvReportTransport,
 )
 from packages.business_time import business_date_iso
-from packages.contracts.stocks_block import StocksRequest
+from packages.contracts.stocks_block import (
+    WB_AGGREGATE_WAREHOUSE_ID,
+    WB_AGGREGATE_WAREHOUSE_NAME,
+    WB_RF_AGGREGATE_WAREHOUSE_NAME,
+    StocksRequest,
+    is_wb_aggregate,
+    wb_district_code,
+)
 from packages.contracts.stocks_failure_diagnostics import (
     attach_stocks_failure, exception_type, sanitize_stocks_failure,
 )
 
 
 WB_OTHER_WAREHOUSE_NAME = "остальные"
-WB_AGGREGATE_WAREHOUSE_ID = -999999
-WB_AGGREGATE_WAREHOUSE_NAME = "склад wb"
-WB_AGGREGATE_REGION_NAMES = frozenset({WB_AGGREGATE_WAREHOUSE_NAME, "россия"})
-WB_RF_AGGREGATE_WAREHOUSE_NAME = "склад wb рф"
 
 # Unix datagrams are atomic, so an interrupted child cannot leave the parent
 # blocked halfway through a frame. Larger records are assembled with a hard cap.
@@ -570,9 +573,8 @@ class HttpBackedStocksSource:
             self._canonicalize_official_item(item)
             for item in raw_items
         ]
-        aggregate_sentinel_row_count = sum(
-            1 for item in raw_items if _is_exact_wb_aggregate_sentinel(item)
-        )
+        aggregate_sentinel_row_count = sum(1 for item in raw_items if is_wb_aggregate(item))
+        district_row_count = sum(1 for item in raw_items if wb_district_code(item) is not None)
         snapshot_dt = self._now_factory().astimezone(timezone.utc).replace(microsecond=0)
         snapshot_date = business_date_iso(snapshot_dt)
         snapshot_ts = snapshot_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -623,6 +625,7 @@ class HttpBackedStocksSource:
                     "contract_name": "wb_stocks_source_normalization",
                     "contract_version": 1,
                     "aggregate_sentinel_row_count": aggregate_sentinel_row_count,
+                    "district_aggregate_row_count": district_row_count,
                     "aggregate_sentinel_normalized_to_service_bucket": (
                         aggregate_sentinel_row_count > 0
                     ),
@@ -708,6 +711,7 @@ class HttpBackedStocksSource:
         page_offsets: list[int] = []
         full_page_digests: set[str] = set()
         row_identities: set[tuple[int, int, int, str, str]] = set()
+        national_by_size: dict[tuple[int, int], bool] = {}
         requested_set = set(requested_nm_ids)
         seller_key = _seller_cache_key(base_url=base_url, token=token)
         while True:
@@ -738,6 +742,15 @@ class HttpBackedStocksSource:
                         "official stocks request returned duplicate size/warehouse row "
                         f"for nmId {identity[0]}"
                     )
+                if identity[2] < 0:
+                    # National and district totals for a given size overlap,
+                    # even if received on different pages of the same batch.
+                    national = identity[2] == WB_AGGREGATE_WAREHOUSE_ID
+                    if national_by_size.setdefault(identity[:2], national) != national:
+                        raise _StocksValidationError("mixed_aggregate_levels",
+                            "official stocks request mixed national and district totals "
+                            f"for the same size of nmId {identity[0]}"
+                        )
                 row_identities.add(identity)
             page_offsets.append(offset)
             if len(page_offsets) > 1000:
@@ -763,21 +776,24 @@ class HttpBackedStocksSource:
 
     @staticmethod
     def _canonicalize_official_item(item: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Normalize only WB's exact aggregate sentinel for calculations."""
+        """Keep WB totals outside warehouse and legacy planning geography."""
 
-        if not _is_exact_wb_aggregate_sentinel(item):
+        if not is_wb_aggregate(item):
             return item
         warehouse_name = str(item.get("warehouseName") or "").strip()
         region_name = str(item.get("regionName") or "").strip()
+        district = wb_district_code(item)
         return {
             **dict(item),
             "warehouseId": 0,
             "warehouseName": "Остальные",
-            "regionName": region_name,
-            "sourceWarehouseId": WB_AGGREGATE_WAREHOUSE_ID,
+            "regionName": "Россия" if district else region_name,
+            "sourceWarehouseId": item["warehouseId"],
             "sourceWarehouseName": warehouse_name,
             "sourceRegionName": region_name,
-            "normalizationReason": "exact_wb_aggregate_sentinel",
+            "normalizationReason": (
+                "exact_wb_district_aggregate" if district else "exact_wb_aggregate_sentinel"
+            ),
         }
 
     @staticmethod
@@ -804,7 +820,7 @@ class HttpBackedStocksSource:
             and warehouse_name.casefold() == WB_OTHER_WAREHOUSE_NAME
             and bool(region_name)
         )
-        is_aggregate_sentinel = _is_exact_wb_aggregate_sentinel(item)
+        is_aggregate_sentinel = is_wb_aggregate(item)
         if (
             not warehouse_id_is_integer
             or (warehouse_id < 0 and not is_aggregate_sentinel)
@@ -856,7 +872,7 @@ class HttpBackedStocksSource:
                 raise _StocksValidationError("invalid_quantity",
                     f"official stocks request returned invalid {field} for nmId {nm_id}"
                 )
-        if is_aggregate_sentinel:
+        if warehouse_id == WB_AGGREGATE_WAREHOUSE_ID:
             # All accepted labels identify the same aggregate bucket. A mixed
             # old/new response must not count the same SKU/size twice.
             return nm_id, chrt_id, warehouse_id, WB_AGGREGATE_WAREHOUSE_NAME, "россия"
@@ -1443,24 +1459,6 @@ class HistoricalCsvBackedStocksSource:
 def _seller_cache_key(*, base_url: str, token: str) -> str:
     digest = hashlib.sha256(f"{base_url}|{token}".encode("utf-8")).hexdigest()
     return digest[:16]
-
-
-def _is_exact_wb_aggregate_sentinel(item: Mapping[str, Any]) -> bool:
-    warehouse_id = item.get("warehouseId")
-    if (
-        not isinstance(warehouse_id, int)
-        or isinstance(warehouse_id, bool)
-        or warehouse_id != WB_AGGREGATE_WAREHOUSE_ID
-    ):
-        return False
-    warehouse_name = str(item.get("warehouseName") or "").strip().casefold()
-    region_name = str(item.get("regionName") or "").strip().casefold()
-    return (
-        (warehouse_name == WB_AGGREGATE_WAREHOUSE_NAME
-         and region_name in WB_AGGREGATE_REGION_NAMES)
-        or (warehouse_name == WB_RF_AGGREGATE_WAREHOUSE_NAME
-            and region_name == "россия")
-    )
 
 
 def _parse_positive_float(raw_value: Any) -> float:
