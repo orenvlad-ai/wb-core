@@ -65,6 +65,112 @@ def _route_unrelated_warehouse_options(route: object) -> None:
 
 
 class AutoanswersUiBrowserTest(unittest.TestCase):
+    def test_status_waits_for_settings_and_review_table_stays_readable(self) -> None:
+        fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=False)
+        with fixture as base_url, sync_playwright() as playwright:
+            settings = fixture.entrypoint.handle_sheet_feedbacks_autoanswers_settings_request()
+            settings["settings"].update(master_enabled=True, mode="auto_all", force_off=False)
+            settings["lifecycle"] = dict(desired=True, actual=True, lifecycle_state="running", drift_status="matched")
+            settings["runtime"]["progress"].update(
+                stop_reason="no_eligible_jobs",
+                last_confirmed_publication_at="2026-07-20T11:59:00Z",
+                live_backlog=dict(verified=True, fresh=True, unresolved=0, regular=0, overdue=0, blocked=0,
+                                  unconfirmed_publications=[dict(feedback_id="old", supplier_article="Old", age_seconds=4600000)]),
+            )
+            rows = [
+                dict(id="sent", productDetails=dict(product_name="Полное название", supplier_article="(Matte) iPhone 15 / 16"),
+                     text="Короткий отзыв", pros="Красиво", cons="Сложно", productValuation=4, has_photo=True,
+                     createdDate="2026-07-20T10:00:00Z", processing_status="generated", publication_status="published",
+                     generated_reply="Черновик", answer=dict(text="Ответ на WB. " * 35)),
+                dict(id="rating", wb_processed_without_answer=True, processing_status="synced"),
+                dict(id="pending", publication_status="publish_pending_readback", processing_status="approved"),
+                dict(id="check", priority_unanswered=True, processing_status="terminal_error",
+                     error="owner_policy_unsafe_public_reply", text="<svg>" + "x" * 250),
+            ]
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 800}, timezone_id="UTC")
+            errors, reads = [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.route("**/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
+            page.route("**/feedbacks/local?*", lambda route: route.fulfill(json=dict(
+                contract_name="sheet_vitrina_v1_feedbacks_local", items=rows, total=len(rows))))
+            page.route("**/feedbacks/autoanswers/settings", lambda route: reads.append(route))
+            page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
+            table = page.locator(".autoanswers-table")
+            table.wait_for()
+            badge = page.locator("[data-autoanswers-master-status]")
+            self.assertEqual(badge.inner_text(), "Проверяем статус…")
+            self.assertEqual(badge.get_attribute("aria-busy"), "true")
+            spinner = badge.locator(".inventory-balance-progress-spinner")
+            self.assertTrue(spinner.is_visible())
+            self.assertEqual(spinner.evaluate("e => getComputedStyle(e).animationName"), "inventory-balance-spin")
+            self.assertEqual(page.locator("[data-autoanswers-unresolved]").inner_text(), "—")
+            reads[0].fulfill(status=503, json={"error": "unavailable"})
+            page.locator("[data-autoanswers-master-status].is-error").wait_for()
+            self.assertEqual(badge.inner_text(), "Не удалось проверить статус")
+            self.assertFalse(spinner.is_visible())
+            with page.expect_request("**/feedbacks/autoanswers/settings"):
+                page.locator("[data-autoanswers-refresh]").click()
+            self.assertTrue(spinner.is_visible())
+            reads[1].fulfill(json=settings)
+            page.locator("[data-autoanswers-master-status].is-on").wait_for()
+            self.assertEqual(badge.inner_text(), "Работает")
+            self.assertEqual(badge.get_attribute("aria-busy"), "false")
+            self.assertFalse(spinner.is_visible())
+            self.assertTrue(all(r.request.method == "GET" for r in reads))
+            self.assertEqual(page.locator("[data-autoanswers-last-reply]").inner_text(), "11:59")
+            self.assertEqual(page.locator("[data-autoanswers-unresolved]").inner_text(), "0")
+            self.assertFalse(page.locator("[data-autoanswers-escalations]").is_visible())
+            presentations = page.evaluate("""() => {
+                const server = state.feedbacks.server;
+                const status = overrides => autoanswersServiceStatus(server, {...server.lifecycle, ...overrides}, {});
+                return [
+                    status({business_mode:"manual"}), status({business_mode:"draft_only"}),
+                    status({lifecycle_state:"off", desired:false, actual:false}),
+                    status({lifecycle_state:"suspended_by_master", actual:false}),
+                    status({lifecycle_state:"starting", actual:false}),
+                    status({lifecycle_state:"unconfirmed", drift_status:"unknown", actual:false}),
+                    status({stop_reason:"worker_unavailable"}),
+                    status({stop_reason:"daily_budget_reached"}),
+                    status({lifecycle_state:"running", actual:false})
+                ];
+            }""")
+            self.assertEqual(presentations, [
+                ["Ручной режим", "off"], ["Только черновики", "off"], ["Автоответы выключены", "off"],
+                ["Обновления приостановлены", "paused"], ["Запускаем автоответы…", "checking"],
+                ["Проверяем статус…", "checking"], ["Обработчик не отвечает", "error"],
+                ["Исчерпан дневной лимит", "paused"], ["Нет данных о работе службы", "error"],
+            ])
+            self.assertNotIn("Old", page.locator(".autoanswers-workspace").inner_text())
+            self.assertEqual(table.locator(".autoanswers-row-status").all_inner_texts(),
+                             ["Опубликован", "Обработано WB", "Сверяем с WB", "Проверить"])
+            self.assertNotIn("Черновик", table.inner_text())
+            self.assertNotIn("Полное название", table.inner_text())
+            self.assertIn("15 / 16", table.inner_text())
+            self.assertIn("Плюсы", table.inner_text())
+            self.assertIn("Минусы", table.inner_text())
+            self.assertEqual(table.locator(".autoanswers-review-text svg").count(), 0)
+            for width in (1440, 1024, 921, 760, 390, 320):
+                page.set_viewport_size(dict(width=width, height=850))
+                self.assertTrue(page.locator("[data-autoanswers-result]").evaluate("e => e.scrollWidth <= e.clientWidth + 1"), width)
+                self.assertTrue(page.locator(".autoanswers-workspace").evaluate("e => e.scrollWidth <= e.clientWidth + 1"), width)
+                self.assertTrue(table.locator(".autoanswers-answer-text").evaluate(
+                    "e => e.clientWidth >= e.scrollWidth && e.clientHeight >= e.scrollHeight"), width)
+                if width > 920:
+                    self.assertTrue(table.locator(".autoanswers-answer-text").evaluate(
+                        """e => e.offsetWidth > e.closest('tr').querySelector('[data-label="Отзыв"]').offsetWidth"""))
+                    self.assertTrue(table.locator(".autoanswers-row-status").evaluate_all(
+                        "nodes => nodes.every(e => e.clientWidth >= e.scrollWidth && e.offsetHeight < 31)"))
+            page.locator("[data-feedbacks-answer-filters] > summary").click()
+            page.locator('[data-autoanswers-filter="rating"]').select_option("4")
+            with page.expect_request("**/feedbacks/local?*rating=4"):
+                page.locator("[data-autoanswers-apply]").click()
+            with page.expect_request("**/feedbacks/local?*") as reset:
+                page.locator("[data-autoanswers-reset]").click()
+            self.assertNotIn("rating=", reset.value.url)
+            self.assertEqual(errors, [])
+            browser.close()
+
     def test_live_backlog_colors_require_fresh_confirmed_count(self) -> None:
         cases = [
             ({"verified": True, "fresh": True, "unresolved": 0}, "success", "без ответа 0"),
@@ -91,7 +197,9 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 payload = deepcopy(base_payload)
                 payload["runtime"]["progress"]["live_backlog"] = current
                 payload["runtime"]["progress"]["stop_reason"] = "review_required"
-                payload["lifecycle"] = {"lifecycle_state": "running", "drift_status": "matched", "actual": True}
+                payload["settings"].update(master_enabled=True, mode="auto_all", force_off=False)
+                payload["lifecycle"] = {"lifecycle_state": "running", "drift_status": "matched",
+                                        "business_mode": "auto_all", "desired": True, "actual": True}
                 route.fulfill(status=200, content_type="application/json; charset=utf-8", body=json.dumps(payload, ensure_ascii=False))
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
@@ -108,11 +216,17 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                                 const node = document.querySelector('[data-autoanswers-live-backlog]');
                                 return node && node.dataset.backlogTone === tone && node.textContent.includes(text);
                             }""", arg=[tone, text])
+                            page.locator("[data-feedbacks-queue-details] > summary").click()
                             self.assertIn(text, node.inner_text())
+                            self.assertEqual(page.locator("[data-autoanswers-unresolved]").inner_text(),
+                                             "—" if tone == "unknown" else str(current["unresolved"]))
                             review = page.locator("[data-autoanswers-review-queue]")
-                            self.assertEqual(review.is_visible(), bool(current.get("blocked_cases")))
+                            self.assertFalse(review.is_visible())
+                            self.assertEqual(page.locator("[data-autoanswers-show-review]").is_visible(), bool(current.get("blocked_cases")))
                             if current.get("blocked_cases"):
-                                self.assertIn("WB ждёт ответа · 8", page.locator("[data-autoanswers-master-status]").inner_text())
+                                self.assertEqual("Работает", page.locator("[data-autoanswers-master-status]").inner_text())
+                                self.assertEqual("8", page.locator("[data-autoanswers-blocked]").inner_text())
+                                page.locator("[data-autoanswers-show-review]").click()
                                 self.assertIn("Не подтверждена версия правил", review.inner_text())
                                 self.assertIn("Нет черновика", review.inner_text())
                                 self.assertEqual(review.locator("svg").count(), 0)
@@ -139,7 +253,9 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                                 page.wait_for_function("""() => document.querySelector(
                                     '[data-autoanswers-live-backlog]').dataset.backlogTone === 'unknown'""", timeout=5000)
                                 self.assertFalse(review.is_visible())
-                                self.assertIn("Сверка WB устарела", page.locator("[data-autoanswers-master-status]").inner_text())
+                                self.assertIn("Сверка WB устарела", page.locator("[data-autoanswers-checked]").inner_text())
+                                self.assertEqual("—", page.locator("[data-autoanswers-unresolved]").inner_text())
+                                self.assertEqual("Работает", page.locator("[data-autoanswers-master-status]").inner_text())
                 finally:
                     browser.close()
 
@@ -159,7 +275,12 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                     page = browser.new_page(viewport={"width": 1280, "height": 850})
                     page.route("**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
                     page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
-                    page.locator('[data-autoanswers-open="old-message"]').click()
+                    parent_row = page.locator(".autoanswers-table tr").filter(has_text="Есть пузырьки")
+                    parent_row.wait_for()
+                    self.assertEqual(parent_row.locator(".autoanswers-row-status").inner_text(), "Есть ответ")
+                    self.assertIn("Ответили на дополнение", parent_row.inner_text())
+                    self.assertEqual(parent_row.locator("[data-autoanswers-copy]").count(), 0)
+                    parent_row.locator('[data-autoanswers-open="old-message"]').click()
                     dialog = page.locator("[data-autoanswers-detail-dialog][open]")
                     dialog.wait_for()
                     self.assertIn("Ответили на дополнение", dialog.inner_text())
@@ -203,6 +324,10 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 page.route("**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
                 page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
                 box = page.locator("[data-autoanswers-escalations]")
+                page.locator("[data-autoanswers-master-status][aria-busy=false]").wait_for()
+                self.assertFalse(box.is_visible())
+                self.assertNotIn("от суток", page.locator("[data-autoanswers-master-status]").inner_text())
+                page.locator("[data-feedbacks-queue-details] > summary").click()
                 box.wait_for()
                 live = page.locator("[data-autoanswers-live-backlog]")
                 for text in ("без ответа 3", "до часа 1", "ждут от часа 1", "требуют разбора 1", "1 дн. 1 ч", "1 ч 0 мин"):
@@ -210,10 +335,12 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 clock.advance(901)
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.reload(wait_until="domcontentloaded")
+                page.locator("[data-feedbacks-queue-details] > summary").click()
                 box.wait_for()
                 self.assertIn("сверки устарели", live.inner_text())
                 self.assertNotIn("до часа 1", live.inner_text())
-                box.get_by_role("button", name="Разобрать", exact=False).click()
+                self.assertIn("Повторная отправка заблокирована", box.inner_text())
+                box.get_by_role("button", name="Matte iPhone 17", exact=False).click()
                 case = page.locator("[data-autoanswers-case]")
                 case.wait_for()
                 self.assertIn("lost-123", case.inner_text())
@@ -361,7 +488,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 )
                 status = page.locator("[data-autoanswers-master-status]")
                 status.wait_for()
-                self.assertEqual(status.inner_text(), "Остановлено из-за ошибки")
+                status.locator("span", has_text="Ошибка обработки отзывов").wait_for()
+                self.assertEqual(status.get_attribute("aria-busy"), "false")
                 page.wait_for_function(
                     """() => document.querySelector('[data-autoanswers-master-status]').textContent === 'Работает'""",
                     timeout=7000,
@@ -396,12 +524,13 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 page = browser.new_page(viewport={"width": 1280, "height": 850})
                 page.route("**/v1/sheet-vitrina-v1/supply/wb-warehouses/exclusion-options", _route_unrelated_warehouse_options)
                 page.goto(base_url + "/sheet-vitrina-v1/vitrina?tab=feedbacks", wait_until="domcontentloaded")
+                page.locator("[data-autoanswers-show-review]").click()
                 page.locator('[data-autoanswers-review-queue] [data-autoanswers-open="no-draft"]').click()
                 dialog = page.locator("[data-autoanswers-detail-dialog][open]")
                 dialog.wait_for()
                 self.assertEqual(dialog.locator("[data-autoanswers-approve]").count(), 0)
                 page.keyboard.press("Escape")
-                page.locator('[data-autoanswers-open="with-draft"]').click()
+                page.locator('.autoanswers-table [data-autoanswers-open="with-draft"]').click()
                 button = dialog.locator("[data-autoanswers-approve]")
                 button.wait_for(timeout=6000)
                 displayed = dialog.locator("[data-autoanswers-manual-reply]").input_value()
@@ -614,6 +743,7 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                     wait_until="domcontentloaded",
                 )
                 page.locator("[data-autoanswers-increase-limit]").wait_for()
+                self.assertEqual(page.locator("[data-autoanswers-master-status]").inner_text(), "Исчерпан дневной лимит")
                 page.locator("[data-autoanswers-increase-limit]").click()
                 modal = page.locator("[data-autoanswers-limits-modal]:not([hidden])")
                 modal.wait_for()
@@ -666,7 +796,7 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 self.assertEqual(console_errors, [])
                 browser.close()
 
-    def test_compact_detail_autogrow_fixed_answer_copy_media_and_narrow_layout(self) -> None:
+    def test_compact_detail_autogrow_full_answer_copy_media_and_narrow_layout(self) -> None:
         fixture = LocalWebVitrinaFixtureServer(with_ready_snapshot=True)
         with fixture as base_url:
             repository = fixture.entrypoint.autoanswers_repository
@@ -752,7 +882,14 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
             repository.settle_budget(job["processing_key"], actual_cost_usd="0.0123")
             repository.complete_generation(
                 job["processing_key"],
-                result=successful_result("public_only"),
+                result=successful_result("public_only", final_reply=(
+                    "Здравствуйте. Спасибо, что так подробно описали установку стекла и поделились "
+                    "фотографиями. Рады, что автоматический бокс помог аккуратно совместить стекло с экраном. "
+                    "Особенно приятно читать, что инструкция была понятной и вам удалось справиться с наклейкой "
+                    "самостоятельно. Надеемся, что пользоваться телефоном с новым стеклом будет удобно. Пусть "
+                    "оно долго сохраняет гладкость и прозрачность и бережёт экран от царапин. Благодарим за ваш "
+                    "выбор."
+                )),
                 worker_id="browser-fixture",
             )
 
@@ -802,11 +939,14 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 box_metrics = answer_box.evaluate(
                     "node => ({height: node.getBoundingClientRect().height, overflowY: getComputedStyle(node).overflowY, background: getComputedStyle(node).backgroundColor, color: getComputedStyle(node).color})"
                 )
-                self.assertLessEqual(box_metrics["height"], 90)
-                self.assertIn(box_metrics["overflowY"], {"auto", "scroll"})
+                self.assertGreater(box_metrics["height"], 90)
+                self.assertEqual(box_metrics["overflowY"], "visible")
+                self.assertGreater(answer_box.bounding_box()["width"], page.locator('td[data-label="Отзыв"]').bounding_box()["width"])
+                self.assertTrue(answer_box.evaluate("el => el.clientHeight >= el.scrollHeight"))
                 self.assertNotEqual(box_metrics["background"], "rgb(248, 250, 252)")
                 self.assertNotEqual(box_metrics["color"], "rgb(0, 0, 0)")
                 page.locator("[data-feedbacks-queue-details] > summary").click()
+                page.locator("[data-autoanswers-run-details] > summary").click()
                 queue_metrics = page.locator("[data-autoanswers-queue-metrics]")
                 self.assertEqual(queue_metrics.locator(".autoanswers-queue-metric").count(), 27)
                 self.assertIn("Начальный состав", queue_metrics.inner_text())
@@ -839,7 +979,8 @@ class AutoanswersUiBrowserTest(unittest.TestCase):
                 )
                 page.locator("[data-autoanswers-copy]").click()
                 page.get_by_role("button", name="Скопировано").wait_for()
-                self.assertEqual(answer_box.inner_text().replace("Скопировано", "Копировать"), before_text)
+                self.assertEqual(answer_box.inner_text(), before_text)
+                self.assertEqual(page.evaluate("navigator.clipboard.readText()"), before_text)
 
                 page.locator("[data-autoanswers-open]").click()
                 dialog = page.locator("[data-autoanswers-detail-dialog][open]")
