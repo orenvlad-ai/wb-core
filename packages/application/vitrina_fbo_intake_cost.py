@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 import json
 import zlib
@@ -280,6 +280,7 @@ def _source_lots(conn, version, nm, wb, day, *, balance=None):
     if (wb.get("reason") != "wb_cost_coverage_incomplete" or source.get("version_id") != version
             or source.get("snapshot_date") != day or not wb.get("quantity")):
         return None
+    history = balance is not None
     if balance is None:
         balance = conn.execute(f"SELECT quantity,wac_rub,cost_covered_quantity,quality,provenance_json "
                                f"FROM {BALANCES} WHERE version_id=? AND nm_id=? AND warehouse_key='wb'",
@@ -291,7 +292,8 @@ def _source_lots(conn, version, nm, wb, day, *, balance=None):
     if len(records) != 1:
         return None
     record = records[0]
-    if (record.get("missing_cost_reason") not in INTAKE_REASONS
+    if ((history and record.get("source") != "official_wb_snapshot")
+            or record.get("missing_cost_reason") not in INTAKE_REASONS
             or record.get("snapshot_id") != source.get("source_snapshot_id")
             or record.get("fetched_at") != source.get("fetched_at") or record.get("snapshot_date") != day):
         return None
@@ -373,7 +375,7 @@ class _Step:
     closed: bool
 
 
-def _receipt_step(conn, version, day, nm, cache, trace):
+def _receipt_step(conn, version, day, nm, cache, evidence):
     from packages.application.fbo_intake_evidence import count
     from packages.business_time import business_date_from_timestamp
 
@@ -381,12 +383,13 @@ def _receipt_step(conn, version, day, nm, cache, trace):
     if key not in cache:
         row = conn.execute(
             f"SELECT b.quantity,b.wac_rub,b.cost_covered_quantity,b.quality,b.provenance_json,"
-            f"json_extract(v.source_watermarks_json,'$.wb_snapshot') FROM {BALANCES} b "
+            f"CASE WHEN json_valid(v.source_watermarks_json) THEN json_extract(v.source_watermarks_json,'$.wb_snapshot') "
+            f"END FROM {BALANCES} b "
             "JOIN sheet_vitrina_v1_warehouse_functional_versions v USING(version_id) "
             "WHERE b.version_id=? AND b.nm_id=? AND b.warehouse_key='wb'", (version, nm)).fetchone()
         cache[key] = tuple(row) if row else ()
     balance = cache[key]
-    trace.append([version, fingerprint(balance)])
+    evidence.append(fingerprint(balance))
     if not balance:
         return None
     mark = json.loads(balance[5])
@@ -409,6 +412,38 @@ def _receipt_step(conn, version, day, nm, cache, trace):
         return _Step(version, day, fetched, quantity, receipts, all(r["closed"] for r in receipts.values()))
 
 
+def _supplier_copy(conn, version, base, cache):
+    """A supplier correction republishes the complete base WB roster and snapshot verbatim."""
+    key = ("supplier_copy", version, base)
+    if key not in cache:
+        sizes = conn.execute(f"""
+            SELECT count(*), count(b.nm_id),
+                   (SELECT count(*) FROM {BALANCES} WHERE version_id=? AND warehouse_key='wb')
+            FROM {BALANCES} a LEFT JOIN {BALANCES} b
+            ON b.version_id=? AND b.warehouse_key='wb' AND b.nm_id=a.nm_id
+               AND (a.quantity,a.wac_rub,a.capital_rub,a.cost_covered_quantity,a.quality,a.certified,
+                    a.wb_quantity,a.wb_in_way_to_client,a.wb_in_way_from_client,a.provenance_json)
+                IS (b.quantity,b.wac_rub,b.capital_rub,b.cost_covered_quantity,b.quality,b.certified,
+                    b.wb_quantity,b.wb_in_way_to_client,b.wb_in_way_from_client,b.provenance_json)
+            WHERE a.version_id=? AND a.warehouse_key='wb'
+        """, (base, base, version)).fetchone()
+        cache[key] = None
+        if sizes[0] and sizes[0] == sizes[1] == sizes[2]:
+            snapshot = conn.execute("""
+                WITH pair AS (SELECT * FROM sheet_vitrina_v1_warehouse_wb_snapshots WHERE version_id IN (?,?))
+                SELECT a.snapshot_id,b.snapshot_id,b.raw_rows_digest FROM pair a JOIN pair b
+                ON (a.fetched_at,a.snapshot_date,a.requested_nm_ids_json,a.pagination_complete,a.page_count,
+                    a.page_offsets_json,a.raw_row_count,a.raw_rows_digest,a.raw_rows_json,a.items_json)
+                 IS (b.fetched_at,b.snapshot_date,b.requested_nm_ids_json,b.pagination_complete,b.page_count,
+                    b.page_offsets_json,b.raw_row_count,b.raw_rows_digest,b.raw_rows_json,b.items_json)
+                WHERE a.version_id=? AND b.version_id=? AND a.snapshot_id<>b.snapshot_id
+                  AND (SELECT count(*) FROM pair)=2
+            """, (version, base, version, base)).fetchone()
+            if snapshot:
+                cache[key] = (*snapshot, sizes[0])
+    return cache[key]
+
+
 def _verified_steps(conn, nm, wb, candidates, cache, trace):
     """Prove continuity through every publication. Only price-changing steps need raw replay."""
     from packages.application.fbo_intake_evidence import has_tables
@@ -418,17 +453,47 @@ def _verified_steps(conn, nm, wb, candidates, cache, trace):
     if not source.get("published_at") or not has_tables(conn, ("warehouse_functional_versions", "warehouse_wb_snapshots")):
         return None
     versions = conn.execute(
-        "SELECT version_id,business_effective_date,published_at FROM sheet_vitrina_v1_warehouse_functional_versions "
-        "WHERE cutover_id='warehouse_functional_cutover_v1' AND status='good' AND business_effective_date>=? "
-        "AND julianday(published_at)<=julianday(?) ORDER BY julianday(published_at) DESC,version_id DESC",
+        "SELECT version_id,business_effective_date,published_at,version_kind,"
+        "CASE WHEN version_kind='targeted_supplier_replay' AND json_valid(source_watermarks_json) "
+        "THEN json_extract(source_watermarks_json,'$.base_version_id') END "
+        "FROM sheet_vitrina_v1_warehouse_functional_versions "
+        "WHERE cutover_id='warehouse_functional_cutover_v1' AND status='good' "
+        "AND julianday(published_at) BETWEEN julianday(?,'-1 day') AND julianday(?) "
+        "ORDER BY julianday(published_at) DESC,version_id DESC",
         (FIRST_DAY, source["published_at"]))
     steps = []
-    for version, day, timestamp in versions:
-        step = _receipt_step(conn, version, day, nm, cache, trace)
+    pending_copy, ceiling = None, None
+    for version, day, timestamp, kind, base in versions:
+        evidence = [version, day, timestamp, kind, base]
+        trace.append(evidence)
         published = datetime.fromisoformat(timestamp)
-        if not step or step.fetched > published or (steps and published >= steps[-1].fetched):
+        if (not steps and version != source["version_id"]) or (ceiling and published >= ceiling):
             return None
-        if steps and not _continuous(step.receipts, steps[-1].receipts):
+        # A supplier replay's business date may predate the WB pool. Only a
+        # byte-equivalent copy of the immediately preceding version is neutral.
+        if pending_copy:
+            replay, expected, proof = pending_copy
+            if version != expected:
+                return None
+            copy = _supplier_copy(conn, replay, version, cache)
+            proof.append(copy)
+            if not copy:
+                return None
+            pending_copy = None
+        if kind == "targeted_supplier_replay":
+            if not steps or not isinstance(base, str) or not base or base == version:
+                return None
+            pending_copy, ceiling = (version, base, evidence), published
+            continue
+        if not day or day < FIRST_DAY:
+            return None
+        step = _receipt_step(conn, version, day, nm, cache, evidence)
+        if not step or step.fetched > published:
+            return None
+        ceiling = step.fetched
+        # Do not carry a surviving layer over a whole missing business day.
+        if steps and (date.fromisoformat(steps[-1].day) - date.fromisoformat(day) > timedelta(days=1)
+                      or not _continuous(step.receipts, steps[-1].receipts)):
             return None
         # The same sealed receipts can persist for months. Require positive
         # coverage throughout, but only the two endpoints carry a WAC weight.
@@ -440,7 +505,7 @@ def _verified_steps(conn, nm, wb, candidates, cache, trace):
             break
     else:
         return None
-    if len(steps) < 2 or steps[0].version != source["version_id"]:
+    if len(steps) < 2:
         return None
     for step in steps:
         key = (step.version, step.day, candidates)
