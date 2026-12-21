@@ -30,7 +30,8 @@ class BookCapture(LiveNativeAdapter):
         super().__init__(db_path=root / 'unused.sqlite3', runtime_dir=root / 'runtime',
             cache_dir=root / 'proofs', now=datetime(2026, 10, 29, tzinfo=timezone.utc),
             date_from=DAY, date_to=DAY, formula_epoch='book-fixture', max_read_bytes=cap)
-        self.cache = {'book': {}}
+        self.cache = {'book': {}, 'slices': {}}
+        self.alarms = None
         self.book_path = root / 'book.sqlite3'
         self.prior_bytes, self.prior_progress = prior_bytes, prior_progress
         self.source_cached = False
@@ -50,12 +51,13 @@ class BookCapture(LiveNativeAdapter):
             conn.execute('BEGIN')
             conn.set_trace_callback(lambda sql: self.payload_reads.append(sql)
                 if sql.startswith('SELECT payload FROM accounting_blobs') else None)
-            context = SimpleNamespace(borrow_book=lambda _: conn)
+            context = SimpleNamespace(borrow_book=lambda _: conn, borrow=lambda _: conn)
+            self.used_slices = set()
             bindings = [SimpleNamespace(date=DAY, source_key=('bundle', DAY))]
             nodes = {('bundle', DAY): {'book': {DAY: {'book_version': 'revision'}}}}
             result = {DAY: {}}
             try:
-                self._book(context, nodes, bindings, self.cache, result, '2026-10-29')
+                self._book(context, nodes, bindings, self.cache, result, '2026-10-29', self.alarms)
                 return result
             finally:
                 self.attempt_bytes.append(self.stats['bytes'])
@@ -167,6 +169,55 @@ class BookBudgetTests(unittest.TestCase):
             adapter.capture()
         self.assertEqual(adapter.capture_calls, 1)
         self.assertEqual(adapter.payload_reads, [])
+
+    def test_dated_price_evidence_is_bounded_and_rechecked_after_material_writes(self):
+        from packages.application import vitrina_fbo_intake_cost as intake
+        signals = ["sheet_vitrina_v1_warehouse_" + suffix for suffix in
+                   ("functional_versions", "wb_snapshots", "functional_balances")]
+        wb = {"business_date": DAY, "version_id": "bound-day"}
+        adapter, refs = self.adapter([self.noise(100), wb], cap=1400, prior_bytes=500, prior_progress=True)
+        adapter.alarms = dict.fromkeys(signals, 1)
+        with closing(sqlite3.connect(adapter.book_path)) as db, db:
+            db.execute("CREATE TABLE lots(price, notes)")
+            db.execute("INSERT INTO lots VALUES (17, ?)", ("x" * 760,))
+
+        def proof(conn, observation, *, cache):
+            self.assertEqual(observation, wb)
+            self.assertEqual(cache, {})
+            cache["inside"] = 1
+            row = conn.execute("SELECT * FROM lots").fetchone()
+            return fingerprint(row[0]) if row[0] else None
+
+        with patch.object(intake, "FIRST_DAY", DAY), patch.object(
+                intake, "dated_wac_proof", side_effect=proof) as reader:
+            first, reads = capture_initial_proofs(adapter, time.monotonic() + 10)
+            self.assertEqual(first[DAY]["mixed_intake_wac"], fingerprint(17))
+            self.assertEqual(reads["captures"], 2)
+            self.assertTrue(all(n <= adapter.max_read_bytes for n in adapter.attempt_bytes))
+            reader.reset_mock()
+            self.assertEqual(adapter.capture(), first)
+            reader.assert_not_called()
+            for key in signals:
+                adapter.alarms[key] += 1
+                self.assertEqual(adapter.capture(), first)
+                reader.assert_called_once()
+                reader.reset_mock()
+            with closing(sqlite3.connect(adapter.book_path)) as db, db:
+                db.execute("UPDATE lots SET price=23")
+            adapter.alarms[signals[-1]] += 1
+            revised = adapter.capture()
+            self.assertEqual(revised[DAY]["mixed_intake_wac"], fingerprint(23))
+            self.assertEqual(revised[DAY]["book"], first[DAY]["book"])
+            self.assertCountEqual(adapter.cache["book"]["revision"]["verified"], refs)
+            with closing(sqlite3.connect(adapter.book_path)) as db, db:
+                db.execute("UPDATE lots SET price=NULL")
+            adapter.alarms[signals[0]] += 1
+            self.assertEqual(adapter.capture()[DAY], {"book": first[DAY]["book"]})
+            with closing(sqlite3.connect(adapter.book_path)) as db, db:
+                db.execute("DROP TABLE lots")
+            adapter.alarms[signals[1]] += 1
+            with self.assertRaisesRegex(LiveSourceUnavailable, "live_source_read_incomplete"):
+                adapter.capture()
 
     def test_no_progress_or_no_deadline_cannot_resume(self):
         adapter, _ = self.adapter([self.noise()], prior_bytes=3400)
