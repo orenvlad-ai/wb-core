@@ -148,8 +148,9 @@ def build(server):
 
 def browser_check(base, sku):
     from playwright.sync_api import sync_playwright
+    from apps.sheet_vitrina_v1_settings_sources_sessions_browser_smoke import _launch_chromium
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = _launch_chromium(playwright)
         page = browser.new_page(timezone_id="Asia/Tbilisi")
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
