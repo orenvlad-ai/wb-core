@@ -17,6 +17,7 @@ from packages.application.sheet_vitrina_v1_buyout_percent import (
     BUYOUT_PERCENT_METRIC_KEY, aggregate_buyout_percent, load_buyout_percent_snapshot_metrics,
     buyout_snapshot_is_mature,
 )
+from packages.application import sheet_vitrina_v1_cycle_spp as spp
 from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, EFFECTIVE_DISCOUNT_METRIC_KEY, discount_windows,
 )
@@ -471,17 +472,41 @@ def _buyer_group_provenance(operands, *, selected_ids, day, group_key, covered=N
         "current_slot_item_states": states, "current_slot_metric_states": metric_states, "unvisited_nm_ids": unvisited}
 
 
-def discount_operands(rows, compact=None):
+def discount_operands(rows, compact=None, source=EFFECTIVE_DISCOUNT_METRIC_KEY):
     """A compact window can request an average without displaying any SKU rows."""
-    by_nm = {r.nm_id: r for r in rows if r.scope_kind == "SKU" and r.metric_key == EFFECTIVE_DISCOUNT_METRIC_KEY}
+    by_nm = {r.nm_id: r for r in rows if r.scope_kind == "SKU" and r.metric_key == source}
     for key, operand in (compact or {}).items():
         scope, _, metric = key.partition("|")
-        if metric == EFFECTIVE_DISCOUNT_METRIC_KEY and scope.startswith("SKU:") and scope[4:].isdigit():
+        if metric == source and scope.startswith("SKU:") and scope[4:].isdigit():
             nm = int(scope[4:])
             if nm not in by_nm:
                 by_nm[nm] = SimpleNamespace(nm_id=nm, values_by_date=operand["values_by_date"],
                                             presentation_by_date=operand.get("presentation_by_date", {}))
     return by_nm
+
+
+def spp_group_average(by_nm, total_cell, day, group, members):
+    proof = total_cell.get("source_provenance", {})
+    roster = proof.get("members")
+    if members is None or not isinstance(roster, list) or proof.get("business_date") != day:
+        return "", dict(state="unavailable", completeness_state="unknown_scope", missing_sku_count=None)
+    selected = {item.nm_id for item in members}.intersection(roster)
+    used = [by_nm[n] for n in sorted(selected) if accepted_number(by_nm.get(n), day) is not None]
+    missing = len(selected) - len(used)
+    estimates = sum(r.presentation_by_date.get(day, {}).get("quality_state") == "spp_estimate" for r in used)
+    retained = any(r.presentation_by_date.get(day, {}).get("quality_state") == "spp_retained" for r in used)
+    reason = f"Среднее по {len(used)} из {len(selected)} SKU группы. Расчётных значений {estimates}."
+    if retained:
+        reason += " Включены более ранние замеры за день."
+    uncertain = estimates or retained or missing
+    return (sum(accepted_number(r, day) for r in used) / len(used) if used else ""), dict(
+        source=proof["source_key"], group_key=group, source_as_of_date=day,
+        calculation_scope=[f"SKU:{n}" for n in sorted(selected)],
+        completeness_state="partial" if missing else "complete", missing_sku_count=missing,
+        state="unavailable" if not used else "unconfirmed" if uncertain else "available",
+        tone="warning" if uncertain else "neutral",
+        quality_state="missing" if not used else "spp_estimate" if estimates else "spp_retained" if retained else "exact",
+        reason=reason, quality_reason=reason)
 
 
 def dated_discount_average(by_nm, scope, day, store, *, group=None, members=None):
@@ -573,6 +598,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
     if discount_by_day is None:
         discount_by_day = discount_windows(rows, dates, catalog_scopes)
     discounts = discount_operands(rows, window_operands) if discount_by_day else {}
+    spp_operands = {key: discount_operands(rows, window_operands, source=key) for key in spp.TOTALS.values()}
     discount_by_day = dict(discount_by_day)
     for day, scope in discount_by_day.items():
         membership = (catalog_scopes or {}).get("day_scopes", {}).get(day, {}).get("group_membership")
@@ -631,6 +657,11 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     presentation[day] = {"group_key": key, "calculation_scope": []}
                     continue
                 unknown_group_scope = members_by_day[day] is None
+                if metric in spp.TOTALS:
+                    values[day], presentation[day] = spp_group_average(
+                        spp_operands[spp.TOTALS[metric]], total.presentation_by_date.get(day, {}),
+                        day, key, members_by_day[day])
+                    continue
                 if metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and day in discount_by_day:
                     values[day], presentation[day] = dated_discount_average(
                         discounts, discount_by_day[day], day, total.presentation_by_date.get(day, {}),

@@ -401,13 +401,25 @@ def check_ready_transition(root, runtime, now):
     transitions = [contract.get(key, {}) for key in (
         "promo_ready_transition", "buyer_history_reader_transition", "regional_ready_transition",
         "daily_sales_transition", "fulfillment_transition", "day_closure_transition", "rolling_retention_transition",
-        "sales_settlements_transition", "fbo_sale_transit_transition")]
+        "sales_settlements_transition", "fbo_sale_transit_transition", "guest_spp_transition")]
     active = [transition for transition in transitions if epoch == transition.get("to")]
     if not active:
         # A later formula release must get its own ordinary invalidation.
         return
     transition, = active
     dependency = transition["from"]
+    if transition == contract.get("guest_spp_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        for part in ("previous_hashes", "added", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["guest_spp_transition"][part]
+            assert _ready_dependency(epoch, broken) == epoch
+        broken = deepcopy(contract)
+        broken["guest_spp_transition"]["added"].append("unreviewed.py")
+        assert _ready_dependency(epoch, broken) == epoch
+        transition = contract["fbo_sale_transit_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
     if transition == contract.get("fbo_sale_transit_transition"):
         from packages.application.web_vitrina_history_live_adapter import _ready_dependency
         transition = contract["sales_settlements_transition"]

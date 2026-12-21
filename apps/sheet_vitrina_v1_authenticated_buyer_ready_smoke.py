@@ -205,6 +205,11 @@ def main() -> None:
         assert _today_value(rows[f"SKU:{sku}|buyer_nonwallet_price_rub"]) == 144.0
         assert _today_value(rows[f"SKU:{sku}|effective_nonwallet_discount"]) == 0.2
         assert _today_value(rows["TOTAL|avg_effective_nonwallet_discount"]) == 0.2
+        assert _today_value(rows[f"SKU:{sku}|combined_spp"]) == .2
+        assert _today_value(rows["TOTAL|avg_combined_spp"]) == .2
+        assert _today_value(rows[f"SKU:{sku}|guest_spp"]) == ""
+        assert ready.metadata["server_cell_presentation"][f"SKU:{sku}|combined_spp"][CURRENT_DATE][
+            "source_provenance"]["observation"]["kind"] == "authenticated"
         assert _today_value(rows[f"SKU:{sku}|authenticated_spp"]) == ""
         assert _today_value(rows[f"SKU:{sku}|spp"]) == prior_spp
 

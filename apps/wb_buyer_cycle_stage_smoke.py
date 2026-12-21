@@ -67,6 +67,114 @@ class StageSmoke(unittest.TestCase):
         values.update(options)
         with heavy_admitted(self.root, operation='cycle'):
             return stage.collect_cycle_stage(self.runtime, **values)
+
+    def guest_reader(self, ids, *, during, zone="-44", price=415, **kwargs):
+        during()
+        return {nm: dict(nm_id=nm, measured_at=self.clock.now().isoformat(),
+                         status="observed", zone=zone, normal_price=price) for nm in ids}
+
+    def test_guest_median_by_day_positive_negative_and_auth_priority(self):
+        from packages.application import sheet_vitrina_v1_cycle_spp as spp
+        def account(ids, **kwargs):
+            return [dict(row, zone="-44", normal_price={1: 400, 2: 430, 3: 415}[row["nm_id"]])
+                    for row in self.read(ids)]
+
+        for offset, guest_price in enumerate([415, 415, 465, 415]):
+            day = self.clock.now().date().isoformat()
+            self.run_stage(business_date=day, buyer_read=account,
+                           guest_read=lambda ids, **kw: self.guest_reader(ids, price=guest_price, **kw))
+            if offset < 3:
+                self.clock.advance(86400)
+        saved = spp.collect(self.runtime, day)
+        self.assertEqual(set(saved["history"]), {1, 2, 3})
+        for nm, expected in ((1, .2), (2, .14), (3, .17)):
+            guest = saved["guests"][nm]
+            prior = saved["history"][nm]
+            def pick(item=None, prices=guest, history=prior):
+                return spp.choose(item, prices, history, saved["slot"])
+            self.assertEqual(pick()["value"], expected)
+            self.assertEqual(pick()["kind"], "corrected")
+            self.assertEqual(pick(history=prior[:2])["kind"], "guest")
+            self.assertEqual(pick(prices=dict(guest, zone="-45"))["kind"], "guest")
+            self.assertEqual(pick(prices=dict(guest, sizes=[2]))["kind"], "guest")
+            self.assertEqual(pick(prices=dict(guest, zone=""))["kind"], "guest")
+            self.assertEqual(pick(SimpleNamespace(effective_nonwallet_discount=0,
+                                    measured_at=self.clock.now().isoformat()))["value"], 0)
+            self.assertNotIn("2026-12-10", pick()["daily_deltas"])
+            # Multiple slots on a single noisy day must not outvote two normal days.
+            self.assertEqual(pick(history=prior + prior[:1] * 6)["value"], expected)
+        self.clock.advance(10800)
+        self.run_stage(business_date=day, auth_run_reference="new-login",
+                       guest_read=self.guest_reader, buyer_read=account)
+        self.assertEqual(spp.collect(self.runtime, day)["history"], {})
+
+    def test_guest_survives_paused_login_and_stream_tail(self):
+        from packages.application import sheet_vitrina_v1_cycle_guest as guest
+        from packages.application import sheet_vitrina_v1_cycle_spp as spp
+        calls = []
+        def partial(ids, **kwargs):
+            calls.append(ids)
+            return self.guest_reader(ids[:1] if len(calls) == 1 else ids, **kwargs)
+
+        def phone(ids, **kwargs):
+            return [dict(chrome._session_failure(nm, "phone"), measured_at=self.clock.now().isoformat(),
+                         session_checked_at=self.clock.now().isoformat()) for nm in ids]
+
+        first = self.run_stage(guest_read=partial, buyer_read=phone)
+        self.assertEqual(calls, [[3, 1, 2], [1, 2]])
+        self.assertEqual(first["guest"]["covered"], 3)
+        self.assertTrue(first["notification_required"])
+        self.assertEqual(first, self.run_stage(guest_read=partial))
+        self.assertEqual(len(calls), 2)
+        self.clock.advance(10800)
+        second = self.run_stage(guest_read=partial)
+        self.assertTrue(second["operator_attention"]["required"])
+        self.assertFalse(self.calls)
+        self.assertEqual(second["guest"]["covered"], 3)
+        self.assertEqual(len(guest.card(self.runtime, self.clock.now())["history"]), 2)
+        self.assertEqual(guest.card(self.runtime, self.clock.now())["status"], "complete")
+        result = spp.collect(self.runtime, second["business_date"])
+        saved = result["guests"][1]
+        old = SimpleNamespace(effective_nonwallet_discount=.4, measured_at=first["started_at"])
+        self.assertEqual(spp.choose(old, saved, [], second["slot_utc"])["value"], .17)
+        self.clock.advance(10800)
+        third = self.run_stage(guest_read=lambda *a, **kw: {})
+        self.assertEqual(third["guest"]["covered"], 0)
+        self.assertFalse(spp.choose(old, saved, [], third["slot_utc"])["fresh"])
+        self.assertEqual(guest.card(self.runtime, self.clock.now())["last_success"], second["started_at"])
+        self.assertEqual(guest.card(self.runtime, self.clock.now())["status"], "failed")
+        with stage.connect(self.runtime) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM wb_buyer_authenticated_observations").fetchone()[0], 0)
+
+    def test_guest_previous_is_only_a_dated_hint_after_both_failed(self):
+        from packages.application import sheet_vitrina_v1_cycle_spp as spp
+        self.run_stage(guest_read=self.guest_reader)
+        self.clock.advance(86400)
+        day = self.clock.now().date().isoformat()
+        self.run_stage(business_date=day, guest_read=lambda *a, **kw: {}, buyer_read=lambda *a, **kw: [])
+        frozen = spp.collect(self.runtime, day)
+        self.assertEqual(frozen["hints"][1]["day"], "2026-12-07")
+        slot = SimpleNamespace(column_date=day, slot_key="today")
+        live = SimpleNamespace(slot_lookups={"today": SimpleNamespace(authenticated_buyer_lookup={})})
+        spp.bind(live, [slot], {day: frozen})
+        self.assertFalse(live.slot_lookups["today"].spp_observations)
+        cells = spp.presentation([["СПП", "SKU:1|combined_spp", ""]], [slot],
+                                 SimpleNamespace(live_sources=live))
+        self.assertEqual(cells["SKU:1|combined_spp"][day]["quality_label"], "20,00% · 07.12.26")
+
+    def test_guest_failure_never_repeats_or_blocks_accepted_reads(self):
+        def broken(ids, *, during, **kwargs):
+            during()
+            raise OSError("failed guest process")
+        result = self.run_stage(guest_read=broken)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(self.calls, [[3, 1, 2]])
+        self.assertEqual(result["guest"]["status"], "failed")
+        self.clock.advance(10800)
+        def unavailable(ids, **kwargs):
+            return self.guest_reader(ids, price=505, **kwargs)
+        self.assertEqual(self.run_stage(guest_read=unavailable)["guest"]["reasons"], {"seller_price": 3})
+
     def test_full_queue_and_same_slot_idempotency(self):
         result = self.run_stage()
         self.assertEqual(self.calls, [[3, 1, 2]])

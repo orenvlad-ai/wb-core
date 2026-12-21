@@ -46,6 +46,8 @@ DESCRIPTIONS = {
     "position_avg": ("search", "Поиск WB · средняя позиция SKU. В итоге среднее по товарам с позицией."),
     "price_seller_discounted": ("prices", "Итого и группы с 14.09.2026 · сумма заказов / количество единиц. Ранее средняя цена продавца с весом по заказам. SKU · цена продавца после скидки из API WB."),
     "buyer_wallet_price_rub": ("prices", "Бот покупателя WB · цена с кошельком после входа."),
+    "guest_spp": ("prices", "Гость WB · разница цены продавца и цены без кошелька в долях цены продавца."),
+    "combined_spp": ("prices", "Сначала СПП с авторизацией. При пропуске используем гостевую цену и медианную поправку по артикулу за пять дней. Знак ≈ означает оценку."),
     "effective_nonwallet_discount": ("prices", "API WB и бот покупателя · (цена продавца − цена без кошелька) / цена продавца. В итоге среднее по SKU."),
     "ads_drr": ("ads", "Расход по кампаниям WB / сумма всех заказов из воронки."),
     "ads_drr_attributed": ("ads", "Рекламная статистика WB · расход / рекламная выручка."),
@@ -127,6 +129,11 @@ def day_policy(sku, total, group):
         sources, scope, gap = ("ads_bids",), "bids", "no_campaign"
     elif group == "ads":
         sources, scope, gap = ("ads_compact",), "campaigns", "verified_inactive_campaign"
+    elif key in {"guest_spp", "combined_spp"}:
+        role, scope, gap = "reference", "active", "inactive"
+        sources = ("wb_buyer_guest", "prices_snapshot")
+        if key == "combined_spp":
+            sources += ("wb_buyer_authenticated",)
     elif group == "prices":
         scope, gap = "active", "inactive"
         sources = (("prices_snapshot",) if key == "price_seller_discounted" else ("wb_buyer_authenticated",))

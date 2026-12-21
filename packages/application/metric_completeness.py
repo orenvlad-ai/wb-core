@@ -684,6 +684,10 @@ def evaluate_day(context, *, values, today, buyout=None, spend_issues=None, pres
         if not levels or role == "unknown":
             continue
         key = (levels.get("SKU") or levels["TOTAL"])["key"]
+        if role == "reference" and key in ("combined_spp", "guest_spp"):
+            # These two reference rows carry their own dated slot coverage.
+            # No guest observation can satisfy the authenticated obligation.
+            continue
         if role in parts:
             counts[policy["group"]] += 1
             for source in {s for spec in levels.values() for s in spec["sources"]}:
@@ -809,6 +813,8 @@ def apply_day_coverage(rows, *, by_date, today, compact_operands=None, buyout_by
         for rid, presentation in presentations.items():
             check = decision["cells"].get(rid)
             scope, key = rid.split("|", 1)
+            if key in ("combined_spp", "guest_spp", "avg_combined_spp", "avg_guest_spp"):
+                continue
             if (key in excluded or (scope.startswith("GROUP:") and key == "fin_storage_fee_total")
                     or (scope.startswith("SKU:") and key == "card_rating")):
                 presentation[day] = dict(presentation.get(day, {}), completeness_state="", missing_sku_count=0)

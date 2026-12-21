@@ -19217,6 +19217,9 @@
     }
 
     function formatBaseCellContent(column, row, cell) {
+      if (cell.quality_state === "spp_previous" && cell.quality_label && (cell.value == null || cell.value === "")) {
+        return '<span title="' + escapeHtml(cell.quality_reason) + '">◷ ' + escapeHtml(cell.quality_label) + '</span>';
+      }
       if (String(cell.presentation_state || "") === "unavailable") {
         if (String(cell.quality_state || "") === "inventory_planning_unavailable") {
           return '<span aria-label="Недоступно">Недоступно</span>';
@@ -19265,6 +19268,12 @@
         return '<span class="cell-badge">' + escapeHtml(formatCellValue(cell, row)) + "</span>";
       }
       const formatted = escapeHtml(formatCellValue(cell, row));
+      if (cell.quality_state === "spp_retained") {
+        return '<span title="' + escapeHtml(cell.quality_reason) + '">◷ ' + formatted + '</span>';
+      }
+      if (cell.quality_state === "spp_estimate") {
+        return '<span title="' + escapeHtml(cell.quality_reason || "Расчётная СПП") + '">≈' + formatted + '</span>';
+      }
       if (String(cell.quality_state || "") === "inventory_history_partial" && !completenessMarker(column, row, cell)) {
         return formatted + '<span class="inventory-partial-marker" aria-hidden="true">◐</span>';
       }

@@ -47,6 +47,7 @@ from packages.application.sheet_vitrina_v1_buyout_percent import (
     extend_metrics_with_buyout_percent,
     load_buyout_percent_snapshot_metrics,
 )
+from packages.application import sheet_vitrina_v1_cycle_spp as cycle_spp
 from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     AUTHENTICATED_SPP_METRIC_KEY,
     AVG_EFFECTIVE_DISCOUNT_METRIC_KEY,
@@ -1357,6 +1358,8 @@ def _window_source_row_ids(
     all_proxy_scopes = any(scope == "TOTAL" or scope.startswith("GROUP:")
                            for scope, _ in selected_proxy)
     selected_sku_proxy_scopes = {scope for scope, _ in selected_proxy if scope.startswith("SKU:")}
+    spp_totals = {metric for _, metric in parsed if metric in cycle_spp.TOTALS}
+    included.update("TOTAL|" + metric for metric in spp_totals)
     need_discount_total = any(metric == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY for _, metric in parsed)
     if need_discount_total:
         included.add(f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}")
@@ -1387,6 +1390,7 @@ def _window_source_row_ids(
             included.add(f"{scope}|{PROXY_V4_MARGIN_PER_UNIT_RUB_METRIC_KEY}")
         if need_position:
             included.update(f"{scope}|{metric}" for metric in search_position.OPERANDS)
+        included.update(f"{scope}|{cycle_spp.TOTALS[metric]}" for metric in spp_totals)
         if need_discount_total:
             included.add(f"{scope}|{EFFECTIVE_DISCOUNT_METRIC_KEY}")
         if need_planning:
@@ -1417,6 +1421,9 @@ def _window_source_row_ids(
 def _window_normalized_row_ids(output_row_ids: frozenset[str]) -> frozenset[str]:
     """Only displayed rows and same-scope CTR operands become contract rows."""
     included = set(output_row_ids)
+    for metric in cycle_spp.TOTALS:
+        if any(r.endswith("|" + metric) for r in output_row_ids):
+            included.add("TOTAL|" + metric)
     if any(r.endswith("|" + AVG_EFFECTIVE_DISCOUNT_METRIC_KEY) for r in output_row_ids):
         included.add(f"TOTAL|{AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}")
     if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
@@ -1462,6 +1469,7 @@ def _window_discovered_source_row_ids(
         })
     if need_v4_marker:
         needed_metrics.add(PROXY_V4_MARGIN_PER_UNIT_RUB_METRIC_KEY)
+    needed_metrics.update(cycle_spp.TOTALS[key] for _, key in parsed if key in cycle_spp.TOTALS)
     if need_discount:
         needed_metrics.add(EFFECTIVE_DISCOUNT_METRIC_KEY)
     if need_planning:

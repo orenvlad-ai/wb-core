@@ -48,8 +48,12 @@ from packages.contracts.web_vitrina_contract import WebVitrinaContractRow  # noq
 
 def main() -> None:
     metrics = extend_metrics_with_authenticated_buyer([])
-    assert {item.metric_key for item in metrics} == set(METRIC_KEYS)
-    assert {item.metric_key for item in metrics if item.scope == "TOTAL"} == {AVG_EFFECTIVE_DISCOUNT_METRIC_KEY}
+    from packages.application import sheet_vitrina_v1_cycle_spp as spp
+    assert {item.metric_key for item in metrics} == set(METRIC_KEYS) | set(spp.KEYS)
+    assert {m.metric_key: m.label_ru for m in metrics if m.metric_key in spp.KEYS} == {
+        "guest_spp": "СПП без авторизации", "avg_guest_spp": "СПП без авторизации",
+        "combined_spp": "СПП", "avg_combined_spp": "СПП"}
+    assert {item.metric_key for item in metrics if item.scope == "TOTAL"} == {AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, *spp.TOTALS}
     total_metric = next(item for item in metrics if item.metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY)
     assert total_metric.calc_ref == EFFECTIVE_DISCOUNT_METRIC_KEY
     assert total_metric.label_ru == "СПП с авторизацией"
@@ -76,7 +80,7 @@ def main() -> None:
         visible_authenticated_buyer_metrics(metrics),
         sku_metric_keys={item.metric_key for item in metrics if item.scope == "SKU"},
     )
-    assert {item["metric_key"] for item in options} == set(METRIC_KEYS) - {
+    assert {item["metric_key"] for item in options} == (set(METRIC_KEYS) | {spp.GUEST, spp.COMBINED}) - {
         AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, AUTHENTICATED_SPP_METRIC_KEY, "buyer_nonwallet_price_rub",
     }
     # A previously published ready sheet has SKU values but no new TOTAL row.

@@ -38,6 +38,33 @@ def _labelled_popup_only() -> None:
         assert page.evaluate(price.OPEN_DETAIL) is True
         observed = page.evaluate(price.PRICE_DETAIL)
         assert observed == {"wallet": 139, "nonwallet": 144}, observed
+        from packages.application import sheet_vitrina_v1_cycle_guest_chrome as guest
+        # The production guest reader sees only this local popup, including
+        # the struck-out old price and a second, lower price for the wallet.
+        card_url = "https://www.wildberries.ru/catalog/51/detail.aspx"
+
+        class LocalPipe:
+            closed = False
+
+            def call(self, method, params=None, **kwargs):
+                if method == "Target.createTarget":
+                    assert params == {"url": card_url}
+                    return {"targetId": "test"}
+                if method == "Target.getTargets":
+                    return {"targetInfos": [dict(type="page", url=card_url, targetId="test")]}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "page"}
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": page.evaluate(params["expression"])}}
+                assert method == "Target.closeTarget"
+                self.closed = True
+
+        pipe = LocalPipe()
+        page.evaluate("""() => Object.defineProperty(performance,'getEntriesByType',{value: () => [
+            {name:'https://example.com/?dest=27'}, {name:'https://card.wb.ru/detail?dest=-887'}
+        ]})""")
+        result = guest.read_card(pipe, 51, guest.time.monotonic() + 4)
+        assert pipe.closed and result["normal_price"] == 144 and result["zone"] == "-887", result
         browser.close()
 
 

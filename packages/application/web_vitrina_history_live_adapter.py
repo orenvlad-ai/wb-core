@@ -263,6 +263,27 @@ def _ready_dependency(epoch, contract):
     transit = contract.get("fbo_sale_transit_transition", {})
     if not isinstance(transit, dict) or not isinstance(settlements, dict):
         return epoch
+    # Guest observations and the derived SPP are new rows on newly accepted
+    # snapshots only. No historical public price is reinterpreted as a guest.
+    spp = contract.get("guest_spp_transition", {})
+    if not isinstance(spp, dict):
+        return epoch
+    if revision == spp.get("to"):
+        prior = spp.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "sheet_vitrina_v1_web_vitrina", "sheet_vitrina_v1_live_plan", "web_vitrina_group_blocks",
+            "wb_buyer_authenticated_observations", "sheet_vitrina_v1_authenticated_buyer",
+            "metric_completeness", "metric_directory_catalog", "web_vitrina_history_live_adapter")}
+        added = {"packages/application/sheet_vitrina_v1_cycle_" + name + ".py" for name in ("guest", "spp")}
+        if (set(spp) != {"from", "to", "previous_hashes", "added"} or not isinstance(prior, dict)
+                or set(prior) != expected or spp.get("added") != sorted(added)
+                or not hashes.keys() >= expected | added
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {key: prior.get(key, value) for key, value in hashes.items() if key not in added}
+        revision = prefix + digest(hashes)
+        if revision != spp.get("from") or revision != transit.get("to"):
+            return epoch
     if revision == transit.get("to"):
         prior = transit.get("previous_hashes")
         expected = {"packages/application/fbo_intake_evidence.py",

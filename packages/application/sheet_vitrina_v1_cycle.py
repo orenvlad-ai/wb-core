@@ -661,8 +661,9 @@ def _buyer_source_input(entrypoint, receipt):
         if not scheduled_day:
             result = {'status': 'saved_input_only', 'source_effects_started': False}
         else:
+            from packages.application.sheet_vitrina_v1_cycle_guest_chrome import read as guest_reader
             result = buyer.collect_cycle_stage(runtime, cycle_id=receipt['cycle_id'], slot_utc=slot,
-                business_date=date, now=entrypoint.now_factory)
+                business_date=date, now=entrypoint.now_factory, guest_read=guest_reader)
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         # The durable queue owns any already committed work; do not retry an
         # unknown batch here. Verify our capability before continuing the cycle.
@@ -730,6 +731,8 @@ def _run_cycle_epoch(entrypoint, store, receipt, history_config, log):
         scope, buyer = _buyer_source_input(entrypoint, receipt)
         if buyer and buyer.get('status') != 'saved_input_only':
             receipt.setdefault('wb_bots', {})['buyer'] = bot_status.buyer_evidence(buyer)
+            if buyer.get("guest"):
+                receipt["wb_bots"]["guest"] = buyer["guest"]
             bot_status.record_received(entrypoint.runtime, receipt, buyer)
             store.write(receipt)
         capture = nullcontext() if recovery_day else observe(receipt['business_date'], entrypoint.now_factory)

@@ -195,7 +195,9 @@ def _sources_payload(now: str) -> dict[str, object]:
             key: {"access": "valid", "fresh": True, "result": "success", "verified_at": LOGIN_CHECKED_AT,
                   "last_success": PRICE_MEASURED_AT, "checked_at": now}
             for key in ("buyer", "seller")
-        },
+        } | {"guest": dict(status="partial", checked_at=now, fresh=True, requested=3, covered=2,
+                           last_success=PRICE_MEASURED_AT, history=[dict(status="partial", checked_at=now,
+                           requested=3, covered=2, reasons={"seller_skew": 1})])},
     }
 
 
@@ -239,7 +241,12 @@ def main() -> None:
             page.wait_for_function("() => document.documentElement.dataset.settingsReady === 'true'")
             page.wait_for_function("() => !document.querySelector('#sellerSourceBadge').hidden")
             panel = page.locator('[data-settings-group-panel="sources-sessions"]')
-            assert panel.locator("[data-source-card]").count() == 2
+            assert panel.locator("[data-source-card]").count() == 3
+            assert panel.locator("#guestSourceCard").is_visible()
+            assert panel.locator("#guestSourceCard button").count() == 0
+            assert panel.locator("#guestSourceBadge").inner_text() == "Частично · 2/3 SKU"
+            panel.locator("#guestHistory summary").click()
+            assert "замеры в разное время 1" in panel.locator("#guestHistory").inner_text()
             assert panel.locator("button:visible").count() == 0
             assert panel.inner_text().count("Вход подтверждён") == 2
             assert server.calls.get(("POST", DEFAULT_SOURCES_SESSIONS_PATH))

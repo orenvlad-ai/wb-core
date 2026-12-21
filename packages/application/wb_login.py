@@ -256,6 +256,8 @@ def cards(entry):
                          confirmed_at=confirmed if _time(confirmed) <= _time(now) else "",
                          valid_for_ms=int(remaining * 1000) if current and state["access"] == "valid" else 0,
                          checked_at=state.get("checked_at", ""), fresh=current)
+    from packages.application.sheet_vitrina_v1_cycle_guest import card
+    bots["guest"] = card(entry.runtime, now)
     return {"bots": bots}
 
 
@@ -348,7 +350,7 @@ def request_refresh(entry, *, opening=""):
     from packages.application.business_data_procedure_admission import admitted_thread
     result = cards(entry)
     keys = [key for key, card in result["bots"].items()
-            if not card["fresh"] and not (key == opening and card["needs_login"])]
+            if key in LABELS and not card["fresh"] and not (key == opening and card["needs_login"])]
     if keys:
         admitted_thread(entry.runtime.runtime_dir, name="wb-login-settings",
                         target=_refresh_settings, args=(entry, keys)).start()
