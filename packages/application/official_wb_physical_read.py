@@ -7,6 +7,7 @@ import sqlite3
 from packages.business_time import current_business_date_iso
 from packages.application.fbs_current_snapshot_policy import resolve_current_snapshot_policy
 from packages.application.warehouse_functional import _hash, _stable_id, _wb_snapshot_integrity
+from packages.contracts.stocks_block import wb_district_code
 
 
 def _quantity(value):
@@ -26,12 +27,17 @@ def read_official_wb_physical_snapshot(conn: sqlite3.Connection, *, universe: li
     ids = sorted(set(universe))
     if not ids or len(ids) != len(universe) or any(type(nm) is not int or nm <= 0 for nm in ids):
         raise ValueError('invalid_wb_physical_scope')
-    row = conn.execute(
+    # Historical cells bind one immutable snapshot. Keep the primary-key
+    # lookup usable when a version is specified.
+    query = (
         'SELECT s.*,v.status AS version_status,v.business_effective_date,v.source_watermarks_json '
         'FROM sheet_vitrina_v1_warehouse_wb_snapshots s '
         'JOIN sheet_vitrina_v1_warehouse_functional_versions v USING(version_id) '
-        'WHERE s.snapshot_date=? AND (? IS NULL OR s.snapshot_id=?) '
-        'ORDER BY s.fetched_at DESC,s.snapshot_id DESC LIMIT 1', (day,snapshot_id,snapshot_id)).fetchone()
+        'WHERE s.snapshot_date=? ')
+    if snapshot_id is None:
+        row = conn.execute(query + 'ORDER BY s.fetched_at DESC,s.snapshot_id DESC LIMIT 1', (day,)).fetchone()
+    else:
+        row = conn.execute(query + 'AND s.snapshot_id=?', (day, snapshot_id)).fetchone()
     if row is None:
         raise ValueError('same_date_wb_physical_snapshot_missing')
     snapshot = dict(row)
@@ -43,10 +49,10 @@ def read_official_wb_physical_snapshot(conn: sqlite3.Connection, *, universe: li
         age = (now-observed).total_seconds()
         if not 0 <= age <= resolve_current_snapshot_policy(connection=conn).official_max_age_seconds:
             raise ValueError('wb_physical_snapshot_stale')
-    return _validated_observation(snapshot, ids, day)
+    return _validated_observation(snapshot, ids, day, include_districts=True)
 
 
-def _validated_observation(snapshot, ids, day):
+def _validated_observation(snapshot, ids, day, *, include_districts=False):
     requested = json.loads(snapshot['requested_nm_ids_json'])
     items = json.loads(snapshot['items_json'])
     raw = json.loads(snapshot['raw_rows_json'])
@@ -85,9 +91,38 @@ def _validated_observation(snapshot, ids, day):
     if (not integrity['raw_to_canonical_mapping_matches'] or integrity['exact_duplicate_count']
             or integrity['source_key_duplicate_count']):
         raise ValueError('wb_physical_raw_mapping_mismatch')
-    return dict(date=day,snapshot_id=snapshot['snapshot_id'],source_digest=digest,
+    proof = dict(date=day,snapshot_id=snapshot['snapshot_id'],source_digest=digest,
         version_id=snapshot['version_id'],observed_at=snapshot['fetched_at'],
         quantity_basis='physical_quantity_only',skus=quantities,total=sum(quantities.values()))
+    if include_districts:
+        districts = _district_quantities(raw)
+        if districts:
+            proof['districts'] = districts
+    return proof
+
+
+def _district_quantities(raw):
+    """Project explicit physical rows after digest and per-SKU reconciliation.
+
+    A national or unattributable bucket prevents a full breakdown. Concrete
+    warehouses remain separate. Missing SKU/district pairs stay absent, while
+    an observed zero (including a transit-only row) is preserved.
+    """
+    by_code = {}
+    for row in raw:
+        warehouse_id = row.get('warehouseId')
+        chrt_id = row.get('chrtId')
+        if type(warehouse_id) is not int or type(chrt_id) is not int or chrt_id <= 0:
+            return {}
+        code = 'other' if warehouse_id > 0 else wb_district_code(row)
+        if code is None:
+            return {}
+        skus = by_code.setdefault(code, {})
+        nm = str(row['nmId'])
+        skus[nm] = skus.get(nm, 0) + _quantity(row['quantity'])
+    if not by_code.keys() - {'other'}:
+        return {}
+    return {code: {'skus': skus, 'total': sum(skus.values())} for code, skus in by_code.items()}
 
 
 def read_official_wb_day_observations(conn, *, day, nm_ids, now=None, verified_runs=None):

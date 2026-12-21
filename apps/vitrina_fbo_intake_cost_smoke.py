@@ -6,10 +6,14 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase, main
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from packages.application import vitrina_fbo_intake_cost as intake
+from packages.application import shared_sku_cost_sources as authority
 
 STAMP = "2026-12-10T11:00:00Z"
 DAY = STAMP[:10]
@@ -73,6 +77,237 @@ def project(proof, quantity, issues, **overrides):
         db.execute(f"insert into {intake.BALANCES} values('v',21,'wb',?,null,'0','wb_cost_unavailable',?)",
                    (str(quantity), json.dumps({"source_records": [native]})))
         return intake.estimate_cells(db, shared, wb, DAY, issues=issues)
+
+
+class MixedIntakeTests(TestCase):
+    """The WB count, cumulative unloads and closing confirmations run on different clocks."""
+
+    def setUp(self):
+        from apps.shared_sku_cost_sources_smoke import fixture
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.runtime = SimpleNamespace(runtime_dir=root, db_path=root / "warehouse.sqlite3")
+        self.db = self.enterContext(closing(fixture(self.runtime.db_path)))
+        self.db.row_factory = sqlite3.Row
+        self.db.execute(f"ALTER TABLE {authority.P}warehouse_functional_versions ADD COLUMN version_kind")
+        self.db.execute("CREATE TABLE registry_upload_current_state(slot)")
+        self.db.execute("CREATE TABLE sheet_vitrina_v1_ready_snapshots(snapshot_id)")
+        # Insert in reverse order. A VACUUM or import may change rowids.
+        for hour, quantity, accepted, sealed in (
+                (5, 9, 8, True), (4, 9, 8, False), (3, 4, 2, False), (2, 7, 2, False), (1, 6, 0, False)):
+            self.add(hour, quantity, accepted, sealed)
+        self.db.commit()
+
+    def add(self, hour, quantity, accepted, sealed=False, *, day=DAY):
+        from packages.application.shared_sku_cost_sources import P, _digest, _json
+        version = f"hour-{hour}"
+        stamp = day + f"T{hour:02}:00:00Z"
+        posted = day + f"T{hour:02}:01:00Z"
+        raw = [dict(nmId=1, warehouseId=22, stockCount=quantity - 2, inWayToClient=1, inWayFromClient=1)]
+        items = [dict(nm_id=nm, quantity=quantity - 2 if nm == 1 else 0,
+                      in_way_to_client=int(nm == 1), in_way_from_client=int(nm == 1),
+                      wb_contour_quantity=quantity if nm == 1 else 0) for nm in (1, 2, 3, 4)]
+        mark = dict(fetched_at=stamp, snapshot_id=version, pagination_complete=True, digest=_digest(raw),
+                    requested_count=4, raw_row_count=1)
+        self.db.execute(f"INSERT INTO {P}warehouse_functional_versions VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (version, "warehouse_functional_cutover_v1", "good", day, posted, posted, stamp,
+                         _digest(version), _json({"wb_snapshot": mark}), "hourly_wb_sync"))
+        self.db.execute(f"INSERT INTO {P}warehouse_wb_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        ("stored-" + version, version, stamp, day, "[1,2,3,4]", 1, 1, "[0]", 1,
+                         _digest(raw), _json(raw), _json(items), posted))
+        lots = []
+        for sid, units, price, closed in (("12", 8, "100", True), ("13", accepted, "200", sealed)):
+            if units:
+                lots.append(dict(supply_id=sid, dispatch_operation_id="debit-" + sid, status_id=5 if closed else 4,
+                                 closed_dispatch_verified=closed, accepted_quantity=str(units), packed_quantity="8",
+                                 dispatch_unit_price_rub=price, ff_wac_at_ledger_debit_rub=price,
+                                 source_revision=version + sid, observed_at=stamp, list_observation_id=version))
+        native = dict(source="official_wb_snapshot", snapshot_id=version, fetched_at=stamp,
+                      snapshot_date=day, missing_cost_reason=PHYSICAL, **{intake.PROOF: {"lots": lots}})
+        self.db.execute(f"INSERT INTO {intake.BALANCES} VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (version, "wb", 1, str(quantity), None, "0", "0", "wb_cost_unavailable", 0,
+                         str(quantity - 2), "1", "1", _json({"source_records": [native]})))
+
+    def wb(self, hour, day=DAY):
+        return authority.capture_wb_component(None, day=day, nm_ids=[1, 2, 3, 4],
+                                              version_id=f"hour-{hour}", connection=self.db)
+
+    def book(self, hour):
+        from apps import fbs_accounting_historical_revision_smoke as inventory
+        basis = [("A", 1, 2, "180"), ("A", 2, 4, "250"), ("A", 3, 1, "500"), ("A", 4, 0, "100")]
+        wb = self.wb(hour)
+        _, retained = inventory.dated_sources(DAY, basis)
+        retained["wb_version_id"] = wb["version_id"]
+        for row in wb["rows"]:
+            retained["rows"][str(row["nm_id"])]["stages"]["WB"].update(
+                quantity=str(row["quantity"]), capital_rub=row["capital_rub"], wac_rub=None)
+        retained["source_digest"] = intake.fingerprint({k: v for k, v in retained.items() if k != "source_digest"})
+        with patch.object(inventory, "BASE", DAY), patch.object(inventory, "dated_sources", return_value=(wb, retained)):
+            return inventory.saved_book(end=DAY, basis=basis, fbo=[("A", 1, 3, "80")])[0]
+
+    def test_partial_unloading_withdrawal_and_closure(self):
+        from packages.application import day_capital_sources as capital, metric_day_calculations as calculations
+        from packages.application.shared_sku_cost import SharedSkuCostSnapshot
+        from datetime import date
+        self.db.execute("PRAGMA query_only=ON")
+        for hour, unit in ((1, 100), (2, 125), (3, 125), (4, 170), (5, 170)):
+            with self.subTest(hour=hour):
+                book = self.book(hour)
+                wb, shared, display = (book[key][DAY] for key in ("wb_days", "shared_days", "presentations"))
+                binding = dict(source=intake.SOURCE, book_version=intake.fingerprint(book), date=DAY,
+                               effective_date=DAY, presentation_version=display["version_id"], quality=display["quality"])
+                receipt = capital.bound_capital(self.db, DAY, {"requested_nm_ids": [1, 2, 3, 4]}, binding, book)
+                proof = receipt["preliminary"]["1"]
+                self.assertEqual(Decimal(proof["wb_unit_cost"]), unit)
+                # 6 old + 2 new at 200 give 125. The observed exit leaves 4 at
+                # 125. Only the increment 8 - 2 enters the next pool, yielding 170.
+                qty = wb["rows"][0]["quantity"]
+                self.assertEqual(Decimal(proof["capital_rub"]), qty * unit + 2*180 + 3*80)
+                self.assertEqual(Decimal(proof["quantity"]), qty + 5)
+                self.assertEqual(bool(intake.dated_wac_proof(self.db, wb)), hour != 1)
+                self.assertEqual(bool(proof.get("weighted_intake")), hour != 1)
+                self.assertTrue(calculations.capital_facts(receipt))
+                self.assertIsNone(display["rows"]["1"]["stages"]["WB"]["capital_rub"])
+                self.assertEqual(binding["book_version"], intake.fingerprint(book))
+                # Finance keeps the accounting result even when the display is priced.
+                sale = SharedSkuCostSnapshot([shared], effective_date=DAY).resolve(
+                    nm_id="1", operation_date=date.fromisoformat(DAY))
+                self.assertEqual((sale["status"], sale["reason"]), ("missing", "wb_cost_coverage_incomplete"))
+
+    def test_reject_discontinuity_and_ignore_later_revisions(self):
+        prior = self.wb(2)
+        original = intake.dated_wac_proof(self.db, prior)
+        book = self.book(5)
+        current, shared = (book[key][DAY] for key in ("wb_days", "shared_days"))
+        mixed = intake.dated_wac_proof(self.db, current)
+        base = "$.source_records[0]." + intake.PROOF + ".lots[1]."
+        changes = [("dispatch_operation_id", "other"), ("dispatch_unit_price_rub", "300"),
+                   ("packed_quantity", "12"), ("accepted_quantity", "1"), ("observed_at", DAY + "T08:00:00Z")]
+        mutations = [(f"UPDATE {intake.BALANCES} SET provenance_json=json_set(provenance_json,?,?)",
+                      (base+k, v)) for k, v in changes]
+        mutations += [(f"DELETE FROM {intake.BALANCES}", ()),
+                      (f"UPDATE {intake.BALANCES} SET provenance_json=json_set(provenance_json,'$.source_records[0].source','manual')", ()),
+                      (f"UPDATE {authority.P}warehouse_wb_snapshots SET raw_rows_json='[]'", ()),
+                      (f"UPDATE {authority.P}warehouse_functional_versions SET source_watermarks_json='invalid'", ()),
+                      (f"UPDATE {authority.P}warehouse_functional_versions SET published_at=?", (DAY+"T04:00:00Z",))]
+        for sql, operands in mutations:
+            with self.subTest(sql=sql, operands=operands):
+                self.db.execute("SAVEPOINT damage")
+                self.db.execute(sql + " WHERE version_id='hour-3'", operands)
+                self.assertEqual(intake.dated_wac_proof(self.db, prior), original)
+                self.assertNotEqual(intake.dated_wac_proof(self.db, current), mixed)
+                self.assertFalse(intake.estimate_cells(self.db, shared, current, DAY))
+                self.db.execute("ROLLBACK TO damage")
+                self.db.execute("RELEASE damage")
+
+    def test_sealed_interval_still_requires_positive_coverage(self):
+        for hour in range(6, 16):
+            self.add(hour, 7, 8, sealed=True)
+        current = self.wb(15)
+        cache = {}
+        with patch.object(authority, "capture_wb_intake", wraps=authority.capture_wb_intake) as read:
+            good = intake.dated_wac_proof(self.db, current, cache=cache)
+            self.assertEqual(read.call_count, 6)
+            self.assertEqual(intake.dated_wac_proof(self.db, current, cache=cache), good)
+            self.assertEqual(read.call_count, 6)
+        self.db.execute(f"UPDATE {intake.BALANCES} SET quantity='0' WHERE version_id='hour-9'")
+        self.assertNotEqual(intake.dated_wac_proof(self.db, current), good)
+        self.assertFalse(intake.estimate_cells(self.db, self.book(15)["shared_days"][DAY], current, DAY))
+
+    def test_no_layer_can_cross_an_unobserved_business_day(self):
+        day = "2026-12-12"
+        self.add(7, 8, 8, sealed=True, day=day)
+        current = self.wb(7, day)
+        shared = self.book(5)["shared_days"][DAY]
+        shared["business_date"] = day
+        shared["source"].update(wb_version_id=current["version_id"], wb_source_digest=current["source_digest"])
+        missing = intake.dated_wac_proof(self.db, current)
+        self.assertFalse(intake.estimate_cells(self.db, shared, current, day))
+        self.add(6, 8, 8, sealed=True, day="2026-12-11")
+        self.assertNotEqual(intake.dated_wac_proof(self.db, current), missing)
+        self.assertIn(intake.TOTAL, intake.estimate_cells(self.db, shared, current, day))
+
+    def test_targeted_replay_can_only_copy_its_immediate_base(self):
+        versions = f"{authority.P}warehouse_functional_versions"
+        snapshots = f"{authority.P}warehouse_wb_snapshots"
+        book = self.book(5)
+        current, shared = (book[key][DAY] for key in ("wb_days", "shared_days"))
+        original = intake.dated_wac_proof(self.db, current)
+        for i, base in enumerate(("hour-3", "copy-1"), 1):
+            version, stamp = f"copy-{i}", DAY + f"T03:{i}0:00Z"
+            self.db.execute(f"INSERT INTO {versions} VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                version, "warehouse_functional_cutover_v1", "good", "2026-08-01", stamp, stamp, stamp,
+                version, json.dumps({"base_version_id": base}), "targeted_supplier_replay"))
+            self.db.execute(f"""INSERT INTO {intake.BALANCES}
+                SELECT ?,warehouse_key,nm_id,quantity,wac_rub,capital_rub,cost_covered_quantity,quality,certified,
+                       wb_quantity,wb_in_way_to_client,wb_in_way_from_client,provenance_json
+                FROM {intake.BALANCES} WHERE version_id=?""", (version, base))
+            self.db.execute(f"""INSERT INTO {snapshots}
+                SELECT ?,?,fetched_at,snapshot_date,requested_nm_ids_json,pagination_complete,page_count,
+                       page_offsets_json,raw_row_count,raw_rows_digest,raw_rows_json,items_json,?
+                FROM {snapshots} WHERE version_id=?""", (f"stored-{version}", version, stamp, base))
+        copied = intake.dated_wac_proof(self.db, current)
+        self.assertNotEqual(copied, original)
+        values = {}
+        intake.estimate_cells(self.db, shared, current, DAY, valuations=values)
+        self.assertEqual(Decimal(values["1"]["wb_unit_cost"]), 170)
+        for sql in (
+                f"UPDATE {versions} SET source_watermarks_json=json_object('base_version_id','hour-3')",
+                f"UPDATE {versions} SET source_watermarks_json='{{}}'",
+                f"UPDATE {versions} SET version_kind='hourly_wb_sync'",
+                f"UPDATE {intake.BALANCES} SET wb_in_way_to_client='0'",
+                f"UPDATE {intake.BALANCES} SET provenance_json='{{}}'",
+                f"DELETE FROM {intake.BALANCES}",
+                f"UPDATE {snapshots} SET items_json='[]'",
+                f"DELETE FROM {snapshots}"):
+            with self.subTest(mutation=sql):
+                self.db.execute("SAVEPOINT damage")
+                self.db.execute(sql + " WHERE version_id='copy-2'")
+                self.assertNotEqual(intake.dated_wac_proof(self.db, current), copied)
+                self.assertFalse(intake.estimate_cells(self.db, shared, current, DAY))
+                self.db.execute("ROLLBACK TO damage")
+                self.db.execute("RELEASE damage")
+
+    def test_group_and_total_use_the_same_bound_cost_once(self):
+        from packages.application import fbs_accounting_runtime as accounting, web_vitrina_group_blocks as groups
+        from packages.application.sheet_vitrina_v1_our_wb_costs import extend_metrics_with_our_wb_cost_metrics
+        from packages.application.web_vitrina_window_read_context import window_read_context
+        from packages.contracts.registry_upload_bundle_v1 import ConfigV2Item
+        from packages.contracts.web_vitrina_contract import WebVitrinaContractRow
+
+        book = self.book(5)
+        display = book["presentations"][DAY]
+        version = accounting._save_book(self.runtime.runtime_dir, book, expected=None, operation_id="fixture")
+        binding = dict(source=intake.SOURCE, book_version=version, effective_date=DAY, date=DAY, ready_target="ready",
+                       presentation_version=display["version_id"], quality=display["quality"])
+        meta = dict(ready_publication_target="ready", fbs_accounting_bindings={DAY: binding})
+        metrics = {m.metric_key: m for m in extend_metrics_with_our_wb_cost_metrics([])}
+        config = [ConfigV2Item(n, True, str(n), "B" if n == 3 else "A", n) for n in (1, 2, 3, 4)]
+        rows = []
+        for nm, cost in ((1, None), (2, 250), (3, 500), (4, None), (None, None)):
+            scope, key = (f"SKU:{nm}", intake.COST) if nm else ("TOTAL", "total_" + intake.COST)
+            info = accounting.FbsInventorySnapshot.cell_presentation(cost, data=display, nm=nm, metric_key=key)
+            rows.append(WebVitrinaContractRow(scope+"|"+key, 1, "SKU" if nm else "TOTAL", scope, "", key, "",
+                                              "", "", None, nm, "number", {DAY: cost}, {DAY: dict(info, candidate_only=False)}))
+        with window_read_context(self.runtime.db_path, runtime_dir=self.runtime.runtime_dir), patch.object(
+                groups, "load_buyout_percent_snapshot_metrics", return_value={}):
+            rows = groups.include_group_rows(rows, groups=[dict(group_key=g, label=g) for g in ("A", "B")],
+                config=config, metrics=metrics, formulas={}, dates=[DAY], runtime=self.runtime, today=DAY,
+                parameters3=None, parameters4=None, cost_basis=groups.accepted_cost_basis(self.runtime, meta, [DAY]))
+            def render(metadata):
+                return {r.row_id: r for r in intake.apply_rows(rows, runtime=self.runtime, metadata=metadata, dates=[DAY])}
+            result = render(meta)
+            old = render(dict(meta, ready_publication_target="foreign"))
+            group = "GROUP:A|total_" + intake.COST
+            self.assertEqual(old[group].values_by_date[DAY], 250)
+            self.assertEqual(result["GROUP:B|total_" + intake.COST], old["GROUP:B|total_" + intake.COST])
+            self.assertEqual(result["SKU:4|" + intake.COST], old["SKU:4|" + intake.COST])
+            for key, price in (("SKU:1|" + intake.COST, 2130/14), (group, 3130/18), (intake.TOTAL, 3630/19)):
+                self.assertAlmostEqual(result[key].values_by_date[DAY], price)
+                info = result[key].presentation_by_date[DAY]
+                self.assertEqual(info["state"], "unconfirmed")
+                self.assertEqual(info["source_provenance"]["weighted_intake"]["1"]["opening_quantity"], 6)
+            self.assertEqual(result[group].presentation_by_date[DAY]["aggregation_evidence"]["eligible_nm_ids"], [1, 2])
+            self.assertIsNone(old[intake.TOTAL].values_by_date[DAY])
 
 
 class IntakeTransitionTests(TestCase):
@@ -196,8 +431,6 @@ class IntakeTransitionTests(TestCase):
             self.assertIsNone(intake.capture_list_receipt(db))
 
     def test_warehouse_saves_the_proof_when_transit_becomes_physical(self):
-        from tempfile import TemporaryDirectory
-        from unittest.mock import patch
         from apps.warehouse_wb_initial_valuation_smoke import seed, payload, RegistryUploadDbBackedRuntime
         from packages.application import warehouse_functional as wh
         with TemporaryDirectory() as root:

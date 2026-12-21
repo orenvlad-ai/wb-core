@@ -66,6 +66,50 @@ class LiveSourceUnavailable(HistoryUnavailable):
     pass
 
 
+class _ProofReadFailure(RuntimeError):
+    """An interrupted read must not be accepted as an unpriced SKU."""
+
+
+class _ProofRows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        return self.rows
+
+    def fetchone(self):
+        return next(self.rows, None)
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class _IntakeProofReader:
+    """Charge dated lot evidence to the same pinned capture as the book."""
+
+    def __init__(self, adapter, connection):
+        self.adapter = adapter
+        self.connection = connection
+
+    def execute(self, statement, parameters=()):
+        return _ProofRows(self._read(statement, parameters))
+
+    def _read(self, statement, parameters):
+        adapter = self.adapter
+        adapter.stats['queries'] += 1
+        try:
+            for row in self.connection.execute(statement, parameters):
+                size = len(json.dumps(list(row), ensure_ascii=False, default=str).encode())
+                if size > adapter.max_read_bytes - adapter.stats['bytes']:
+                    raise _ProofReadFailure('bytes')
+                if time.monotonic() >= adapter.deadline:
+                    raise _ProofReadFailure('time')
+                adapter.stats['bytes'] += size
+                yield row
+        except sqlite3.Error as exc:
+            raise _ProofReadFailure('sqlite') from exc
+
+
 def _require_live_sqlite_family(path: Path) -> None:
     """Reject sources whose RO open would need recovery or create WAL sidecars.
 
@@ -261,8 +305,27 @@ def _ready_dependency(epoch, contract):
     # This evidence affects a new Finance report only. A previously published
     # READY object still describes the exact report that was accepted then.
     transit = contract.get("fbo_sale_transit_transition", {})
-    if not isinstance(transit, dict) or not isinstance(settlements, dict):
+    stock = contract.get("wb_stock_intake_transition", {})
+    if not all(isinstance(t, dict) for t in (stock, transit, settlements)):
         return epoch
+    if revision == stock.get("to"):
+        # Dated WB captures remain bound to their own snapshot. The additional
+        # mixed-lot dependency is proved per day in _book, never for the archive
+        # as a whole. Retain the original READY header proof across this change.
+        prior = stock.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "inventory_planning_read_model", "official_wb_physical_read", "shared_sku_cost_sources",
+            "sheet_vitrina_v1_web_vitrina", "vitrina_fbo_intake_cost", "web_vitrina_history_live_adapter")}
+        added = ["packages/application/warehouse_wb_receipt_cost.py",
+                 "packages/application/web_vitrina_wb_districts.py", "packages/contracts/stocks_block.py"]
+        if (set(stock) != {"from", "to", "previous_hashes", "added"} or not isinstance(prior, dict)
+                or set(prior) != expected or stock["added"] != added or not hashes.keys() >= expected.union(added)
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {k: v for k, v in {**hashes, **prior}.items() if k not in added}
+        revision = prefix + digest(hashes)
+        if revision != stock["from"] or revision != transit.get("to"):
+            return epoch
     if revision == transit.get("to"):
         prior = transit.get("previous_hashes")
         expected = {"packages/application/fbo_intake_evidence.py",
@@ -658,7 +721,7 @@ class LiveNativeAdapter:
                 self._finance(conn, tables, per_day)
                 self._archival(conn, tables, per_day)
                 self._breakglass(conn, tables, per_day)
-                self._book(context, nodes, bindings, cache, per_day, business_day)
+                self._book(context, nodes, bindings, cache, per_day, business_day, alarms)
                 current_alarms = {k: v for k, v in alarms.items() if k not in STATIC_TABLES | set(DATED_TABLES) | set(PARAMETERS) | {components, tax_table} and not k.startswith("registry_upload_")}
                 yesterday = (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()
                 current_headers, planning_day = self._current_evidence(conn, tables)
@@ -905,20 +968,34 @@ class LiveNativeAdapter:
         for day in self.days:
             per_day[day]["breakglass"] = digest([operation, [r for r in rows if r[index] <= day]])
 
-    def _book(self, context, nodes, bindings, cache, per_day, business_day):
+    def _book(self, context, nodes, bindings, cache, per_day, business_day, alarms=None):
         conn = context.borrow_book(self.runtime_dir / "fbs-snapshot-accounting.sqlite3")
         if conn is None:
             return
+        from packages.application.fbs_snapshot_cost import fingerprint
+        from packages.application.vitrina_fbo_intake_cost import FIRST_DAY, dated_wac_proof
         current = self._rows(conn, "SELECT version FROM accounting_current WHERE singleton=1")
         versions = {}
+        accepted = {}
         for binding in bindings:
             value = nodes[binding.source_key]["book"].get(binding.date, {}) if binding.source_key else {}
-            version = value.get("book_version")
+            version = accepted[binding.date] = value.get("book_version")
             if binding.date == business_day and current:
+                # Activation and READY publication can be separated. Preserve
+                # the current activation token, but price only the WB observation
+                # the renderer is bound to, even while a new book is staged.
+                if version and version != current[0][0] and binding.date >= FIRST_DAY:
+                    versions.setdefault(version, []).append((binding.date, True))
                 version = current[0][0]
             if version:
-                versions.setdefault(version, []).append(binding.date)
-        from packages.application.fbs_snapshot_cost import fingerprint
+                versions.setdefault(version, []).append((binding.date, False))
+        # A frozen wb_days blob identifies the final observation. Mixed lots also
+        # use earlier observations, up to that exact version. Recheck their
+        # content after a material write, without dirtying dates on revision alone.
+        sources = tuple(PREFIX + name for name in (
+            "warehouse_functional_versions", "warehouse_wb_snapshots", "warehouse_functional_balances"))
+        revisions = [alarms[key] for key in sources] if alarms and all(k in alarms for k in sources) else None
+        intake_cache = {}
         for version, days in versions.items():
             self.used_book.add(version)
             if not conn.execute("SELECT 1 FROM accounting_revisions WHERE version=?", (version,)).fetchone():
@@ -930,14 +1007,23 @@ class LiveNativeAdapter:
                     proofs[field] = dict(index.get(field, {}))
                 cache["book"][version] = {"index": proofs, "verified": []}
             record = cache["book"][version]
-            for day in days:
-                refs = sorted({mapping[day] for mapping in record["index"].values() if day in mapping})
+            for day, intake_only in days:
+                wb_ref = record["index"]["wb_days"].get(day)
+                if intake_only:
+                    refs = [wb_ref] if wb_ref else []
+                else:
+                    refs = sorted({mapping[day] for mapping in record["index"].values() if day in mapping})
+                intake_key = None
+                if version == accepted[day] and day >= FIRST_DAY and wb_ref and revisions is not None:
+                    intake_key = digest(["intake_wac_v1", day, wb_ref, revisions])
+                    self.used_slices.add(intake_key)
                 for ref in refs:
                     size = conn.execute("SELECT length(payload) FROM accounting_blobs WHERE digest=?", (ref,)).fetchone()
                     self.stats["queries"] += 1
                     if size is None:
                         raise LiveSourceUnavailable("bound_book_blob_missing")
-                    if ref not in record["verified"]:
+                    read_intake = ref == wb_ref and intake_key and intake_key not in cache["slices"]
+                    if ref not in record["verified"] or read_intake:
                         # Only a whole verified blob is reusable proof progress.
                         # Refuse an oversized individual blob before fetching it;
                         # a bounded initial capture may resume cumulative work.
@@ -956,14 +1042,33 @@ class LiveNativeAdapter:
                             raise LiveSourceUnavailable("book_source_resource_limit")
                         decoder = zlib.decompressobj()
                         payload = decoder.decompress(row[0], self.max_read_bytes + 1)
-                        if (len(payload) > self.max_read_bytes or not decoder.eof
-                                or decoder.unconsumed_tail or fingerprint(json.loads(payload)) != ref):
+                        if len(payload) > self.max_read_bytes or not decoder.eof or decoder.unconsumed_tail:
                             raise LiveSourceUnavailable("book_blob_content_unknown")
+                        value = json.loads(payload)
+                        if fingerprint(value) != ref:
+                            raise LiveSourceUnavailable("book_blob_content_unknown")
+                        if read_intake:
+                            reader = _IntakeProofReader(self, context.borrow(self.db_path))
+                            try:
+                                proof = dated_wac_proof(reader, value, cache=intake_cache)
+                            except _ProofReadFailure as exc:
+                                if str(exc) == "sqlite":
+                                    raise LiveSourceUnavailable("live_source_read_incomplete") from exc
+                                progress = any(self.stats.get(key, 0) for key in (
+                                    "plans_loaded", "dated_days_loaded", "component_captures_loaded",
+                                    "temporal_proofs_loaded", "book_blobs_loaded"))
+                                raise LiveSourceUnavailable("live_book_bootstrap_pending" if progress and
+                                    str(exc) == "bytes" else "book_source_resource_limit") from exc
+                            cache["slices"][intake_key] = proof
                         if time.monotonic() >= self.deadline:
                             raise LiveSourceUnavailable("book_source_resource_limit")
-                        record["verified"].append(ref)
+                        if ref not in record["verified"]:
+                            record["verified"].append(ref)
                         self.stats["book_blobs_loaded"] = self.stats.get("book_blobs_loaded", 0) + 1
-                per_day[day]["book"] = [version, refs]
+                if not intake_only:
+                    per_day[day]["book"] = [version, refs]
+                if intake_key and (proof := cache["slices"][intake_key]):
+                    per_day[day]["mixed_intake_wac"] = proof
 
     def _bind_quality_resolver(self, conn, context, cache):
         fallback = load_owner_paused_fallback(self.runtime_dir)

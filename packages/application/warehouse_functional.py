@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from packages.application import sku_catalog
 from packages.business_time import business_date_from_timestamp
+from packages.contracts.stocks_block import is_wb_aggregate
 from packages.application.calculation_parameters import CalculationParametersBlock
 from packages.application.canonical_cost_engine import CanonicalCostEngine
 from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
@@ -9646,6 +9647,7 @@ def _compact_wb_option_read_model(snapshot: Mapping[str, Any]) -> dict[str, Any]
             )
     options_by_id: dict[int, dict[str, Any]] = {}
     actual_stock_total = ZERO
+    warehouse_granularity_complete = True
     for row in raw_rows:
         row_date = str(row.get("snapshot_date") or snapshot_date)
         if row_date != snapshot_date:
@@ -9663,7 +9665,7 @@ def _compact_wb_option_read_model(snapshot: Mapping[str, Any]) -> dict[str, Any]
             warehouse_id = int(str(raw_warehouse_id).strip())
         except ValueError:
             continue
-        if warehouse_id < 0:
+        if warehouse_id < 0 and not is_wb_aggregate(row):
             continue
         quantity = max(
             _decimal(
@@ -9673,6 +9675,12 @@ def _compact_wb_option_read_model(snapshot: Mapping[str, Any]) -> dict[str, Any]
             ),
             ZERO,
         )
+        actual_stock_total += quantity
+        if warehouse_id < 0:
+            # Aggregate stock belongs to the total but cannot be selected
+            # as a physical warehouse for an incident.
+            warehouse_granularity_complete = False
+            continue
         to_client = max(
             _decimal(
                 row.get("inWayToClient")
@@ -9719,7 +9727,6 @@ def _compact_wb_option_read_model(snapshot: Mapping[str, Any]) -> dict[str, Any]
         option["stock_quantity"] += quantity
         option["in_way_to_client"] += to_client
         option["in_way_from_client"] += from_client
-        actual_stock_total += quantity
     options: list[dict[str, Any]] = []
     for option in options_by_id.values():
         total_contour = (
@@ -9753,6 +9760,7 @@ def _compact_wb_option_read_model(snapshot: Mapping[str, Any]) -> dict[str, Any]
         "pagination_complete": True,
         "raw_rows_digest": str(snapshot.get("raw_rows_digest") or ""),
         "actual_stock_total_mp": float(actual_stock_total),
+        "warehouse_granularity_complete": warehouse_granularity_complete,
         "options": options,
     }
 

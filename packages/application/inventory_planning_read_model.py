@@ -44,6 +44,7 @@ from packages.application.wb_fbs_orders import (
     WAREHOUSE_MAPPINGS_TABLE,
 )
 from packages.application.wb_incident_policy import canonical_seller_id
+from packages.contracts.stocks_block import is_wb_aggregate
 
 
 CONTRACT_NAME = "inventory_planning_read_model"
@@ -579,21 +580,11 @@ def _has_exact_aggregate_sentinel(snapshot: Mapping[str, Any]) -> bool:
     for item in raw if isinstance(raw, list) else []:
         if not isinstance(item, Mapping):
             continue
-        warehouse_id = item.get("warehouseId", item.get("warehouse_id"))
-        warehouse_name = item.get("warehouseName", item.get("warehouse_name"))
-        region_name = item.get("regionName", item.get("region_name"))
-        if (
-            type(warehouse_id) is int
-            and warehouse_id == -999999
-            # Keep the current-snapshot tuples aligned with the official
-            # adapter. None of these labels provides warehouse geography.
-            and (str(warehouse_name or "").strip().casefold(),
-                 str(region_name or "").strip().casefold()) in {
-                     ("склад wb", "склад wb"),
-                     ("склад wb", "россия"),
-                     ("склад wb рф", "россия"),
-                 }
-        ):
+        if is_wb_aggregate({
+            "warehouseId": item.get("warehouseId", item.get("warehouse_id")),
+            "warehouseName": item.get("warehouseName", item.get("warehouse_name")),
+            "regionName": item.get("regionName", item.get("region_name")),
+        }):
             return True
     return False
 

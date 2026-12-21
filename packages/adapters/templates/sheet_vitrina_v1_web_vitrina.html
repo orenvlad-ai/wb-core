@@ -8263,6 +8263,8 @@
     const AUTH_DISCOUNT_EXPLANATION = "От цены продавца после скидки к цене покупателя без WB Кошелька. Не отдельная скидка WB.";
     const WB_OPEN_IMPRESSION_CAPTION = "Открытия / показы выдачи, %";
     const WB_OPEN_IMPRESSION_EXPLANATION = "Показатель WB: открытия карточки / показы в выдаче. Открытия по прямым ссылкам и другим путям могут не входить в показы, поэтому значение может превышать 100%. Это не доля кликов одной аудитории.";
+    const wbDistrictNames = new Map(WEB_VITRINA_CONFIG.wb_districts || []);
+    const expandedWbRows = new Set();
     const INVENTORY_PLANNING_STATIC_SKU_METRIC_KEYS = new Set([
       "inventory_wb_total_qty_v1",
       "inventory_wb_effective_qty_v1",
@@ -9295,6 +9297,11 @@
             skuButton,
             String(skuButton.getAttribute("data-vitrina-sku-name") || skuButton.textContent || "").trim()
           );
+          return;
+        }
+        const wbToggle = event.target.closest("[data-wb-district-toggle]");
+        if (wbToggle) {
+          toggleWbDistricts(wbToggle);
           return;
         }
         const toggle = event.target.closest("[data-metric-anchor-toggle]");
@@ -16242,6 +16249,7 @@
     }
 
     function isMetricExpandedChildRow(row) {
+      if (row.wbDistrict) return true;
       const scopeId = rowMetricPresentationScopeId(row);
       const metricKey = String(cellValue(row, "metric_key") || "");
       const anchor = metricCollapsedAnchorMetricKey(scopeId, metricKey, row.row_kind);
@@ -18812,11 +18820,91 @@
         if (shouldInsertSkuSeparator(previousRow, row)) {
           bodyParts.push(buildSkuSeparatorRow(tableColumnCount, row, columns));
         }
-        bodyParts.push(buildDataRow(row, columns, stickyOffsets));
+        const breakdown = wbDistrictBreakdown(row, columns);
+        bodyParts.push(buildDataRow(breakdown ? {...row, hasWbDistricts:true} : row, columns, stickyOffsets));
+        if (breakdown && expandedWbRows.has(row.row_id)) {
+          bodyParts.push(wbDistrictMarkup(row, breakdown, columns, stickyOffsets));
+        }
         previousRow = row;
       });
 
       tableBodyNode.innerHTML = bodyParts.join("");
+    }
+
+    // Drilldown belongs to one visible WB row. Keep it out of personal metric
+    // order, pagination, persisted filters and the independently calculated total.
+    function wbDistrictBreakdown(row, columns) {
+      const metric = cellValue(row, "metric_key");
+      if (metric !== "inventory_wb_total_qty_v1" && metric !== "total_inventory_wb_total_qty_v1") return null;
+      const dated = new Map();
+      columns.forEach(function(column) {
+        const day = dateFromColumnId(column.id);
+        const proof = row.source_provenance_by_date?.[day]?.wb_physical_districts_v1;
+        if (!day || !proof || proof.day !== day || !proof.version_id
+            || !proof.snapshot_id || !proof.source_digest || !proof.observed_at || !proof.districts
+            || proof.total !== cellValue(row, column.id) || row.values[column.id].presentation_state === "unavailable") return;
+        const parts = Object.entries(proof.districts);
+        if (parts.length && parts.every(([key, qty]) => (key === "other" || wbDistrictNames.has(key))
+              && Number.isSafeInteger(qty) && qty >= 0)
+            && parts.reduce((sum, [, qty]) => sum + qty, 0) === proof.total) {
+          dated.set(column.id, {districts:proof.districts, observed:formatTimestampDisplay(proof.observed_at)});
+        }
+      });
+      return dated.size ? dated : null;
+    }
+
+    function wbDistrictAction(expanded) {
+      return (expanded ? "Скрыть" : "Показать") + " остатки WB по федеральным округам";
+    }
+
+    function toggleWbDistricts(button) {
+      // Keep focus, scroll and the other SKU blocks in place even on a long history.
+      const tr = button.closest("tr");
+      const id = button.dataset.wbDistrictToggle;
+      const opening = !expandedWbRows.has(id);
+      if (opening) {
+        const surface = state.composition.table_surface;
+        const row = surface.rows.find(item => item.row_id === id);
+        const columns = visibleColumns(surface.columns);
+        const dated = row && wbDistrictBreakdown(row, columns);
+        if (!dated) return;
+        tr.insertAdjacentHTML("afterend", wbDistrictMarkup(row, dated, columns, buildStickyOffsets(columns)));
+        expandedWbRows.add(id);
+      } else {
+        while (tr.nextElementSibling?.classList.contains("wb-district-row")) tr.nextElementSibling.remove();
+        expandedWbRows.delete(id);
+      }
+      button.textContent = opening ? "▾" : "▸";
+      button.title = wbDistrictAction(opening);
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-expanded", String(opening));
+      updateTableObjectIndicator();
+    }
+
+    function wbDistrictMarkup(parent, dated, columns, offsets) {
+      const labels = Array.from(wbDistrictNames, ([key, name]) => [key, name + " ФО"]);
+      if (Array.from(dated.values()).some(proof => proof.districts.other != null)) {
+        labels.push(["other", "Прочие склады"]);
+      }
+      return labels.map(function([key, label]) {
+        const metricKey = (parent.row_kind === "sku" ? "" : "total_") + "inventory_wb_district_qty_v1:" + key;
+        const values = {...parent.values,
+          metric_key: {value: metricKey, display_text: metricKey}, metric_label: {value: label, display_text: label}};
+        columns.forEach(function(column) {
+          if (!dateFromColumnId(column.id)) return;
+          const proof = dated.get(column.id);
+          const qty = proof && proof.districts[key];
+          values[column.id] = qty == null
+            ? {value:null, cell_kind:"empty", presentation_state:"unavailable",
+               quality_reason:proof ? "WB не указал отдельный остаток." : "За эту дату нет разбивки по округам."}
+            : {value:qty, cell_kind:"number", formatter_id:"number_default",
+               quantity_source_observed_at:proof.observed,
+               quality_reason:key === "other" ? "Склады WB вне разбивки по округам России. Товар в пути не включён."
+                                              : "На складах WB в округе. Товар в пути не включён."};
+        });
+        const row_id = parent.row_id.split("|")[0] + "|" + metricKey;
+        return buildDataRow({...parent, row_id, wbDistrict:key, values}, columns, offsets);
+      }).join("");
     }
 
     function buildSpacerHeaderCell() {
@@ -18913,6 +19001,7 @@
     function buildDataRow(row, columns, stickyOffsets) {
       const scopeLabel = tableObjectLabelForRow(row);
       const classes = ["metric-data-row"];
+      if (row.wbDistrict) classes.push("wb-district-row");
       if (isMetricExpandedChildRow(row)) {
         classes.push("metric-child-row");
       }
@@ -19228,7 +19317,15 @@
         const metricKey = String(cellValue(row, "metric_key") || "");
         const explanation = webVitrinaMetricExplanation(metricKey);
         const caption = webVitrinaMetricCaption(metricKey,formatCellValue(cell, row));
-        const content = '<span class="metric-label-text"' + (explanation ? ' title="' + escapeHtml(explanation) + '"' : '') + '>' + escapeHtml(caption) + '</span>';
+        let content = '<span class="metric-label-text"' + (explanation ? ' title="' + escapeHtml(explanation) + '"' : '') + '>' + escapeHtml(caption) + '</span>';
+        if (row.hasWbDistricts) {
+          const expanded = expandedWbRows.has(row.row_id);
+          const action = wbDistrictAction(expanded);
+          content = '<span class="metric-label-with-disclosure"><button class="metric-disclosure-toggle" type="button"'
+            + ' data-wb-district-toggle="' + escapeHtml(row.row_id) + '" aria-expanded="' + expanded
+            + '" aria-label="' + action + '" title="' + action + '">' + (expanded ? "▾" : "▸")
+            + '</button>' + content + '</span>';
+        }
         const collapsedMetricKeys = metricAnchorCollapsedMetricKeys(scopeId, metricKey, row.row_kind);
         const hiddenCount = collapsedMetricKeys.length;
         if (hiddenCount > 0) {
