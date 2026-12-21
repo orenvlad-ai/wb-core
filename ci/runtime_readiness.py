@@ -7,6 +7,11 @@ from apps import github_release_runner as runner
 from ci.loopback_listener_proof import owned_loopback_listener, remote_source
 
 
+# Cold starts can take over two minutes. Only the listener wait gets
+# this budget. The full runtime readback still runs with its own timeouts.
+STARTUP_WAIT_SECONDS = 180
+
+
 def _wait(expected, runtime, operation, seconds):
     """Runs via one read-only SSH session. Only a starting listener may wait."""
     import json
@@ -77,9 +82,10 @@ def wait_for_startup(target, merge, operation):
     runtime = target['runtime_env']['REGISTRY_UPLOAD_RUNTIME_DIR']
     script = ('import sys\n' + f"sys.path.insert(0, {expected['target_dir']!r})\n"
               + _SOURCE
-              + f'\n_wait({expected!r}, {runtime!r}, {operation!r}, 90)\n')
+              + f'\n_wait({expected!r}, {runtime!r}, {operation!r}, {STARTUP_WAIT_SECONDS})\n')
     command = hosted._ssh_command() + [target['ssh_destination'], 'python3 -B -']
     try:
-        subprocess.run(command, input=script, text=True, capture_output=True, timeout=105, check=True)
+        subprocess.run(command, input=script, text=True, capture_output=True,
+                       timeout=STARTUP_WAIT_SECONDS + 15, check=True)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise runner.RunnerError('deploy-startup-readback-failed') from exc
