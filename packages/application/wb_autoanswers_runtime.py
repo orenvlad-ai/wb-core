@@ -25,6 +25,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from packages.application import wb_autoanswers_followups as followups
 from packages.contracts.wb_autoanswers import (
     AUTOANSWERS_CONTRACT_VERSION,
     AUTOANSWER_MODES,
@@ -92,7 +93,7 @@ from packages.application.wb_autoanswers_chat_public import (
 )
 
 
-SCHEMA_VERSION = 12  # owner v6 and bounded Astra reservation, no historical job rewrite
+SCHEMA_VERSION = 13  # Partial indexes on WB thread IDs only. No historical job rewrite.
 AUTOANSWERS_STORE_SCHEMA_VERSION = 1
 # Immutable proof of the one PR1711 pre-v12 snapshot retained under source schema 11.
 _PR1711_ARCHIVE_PROOF = {
@@ -4815,8 +4816,35 @@ class AutoanswersRepository:
                 ),
             )
 
+    def followup_parent_id(self, feedback_id: str) -> str:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?",
+                               (feedback_id,)).fetchone()
+            if row is None:
+                raise followups.FollowupError(followups.MISSING)
+            return followups.parent_id(conn, row)
+
+    def followup_history(self, feedback_id: str) -> tuple[dict[str, Any], str | None]:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?",
+                               (feedback_id,)).fetchone()
+            if row is None:
+                raise followups.FollowupError(followups.MISSING)
+            if followups.has_child(conn, row):
+                raise followups.FollowupError(followups.SUPERSEDED)
+            return followups.history(conn, row)
+
+    def _followup_display(self, conn: sqlite3.Connection, row) -> dict[str, str]:
+        if _feedback_row_officially_resolved(row) or self._has_unconfirmed_write(conn, row["feedback_id"]):
+            return {}
+        return followups.disposition(conn, row)
+
     @staticmethod
     def _simple_positive_template(conn: sqlite3.Connection, feedback: Mapping[str, Any]) -> dict[str, Any] | None:
+        if followups.has_parent(conn, feedback):
+            return None
         media = conn.execute(
             "SELECT 1 FROM sheet_vitrina_v1_wb_feedback_media WHERE feedback_id=? AND content_version=? LIMIT 1",
             (feedback["feedback_id"], feedback["content_version"]),
@@ -4842,6 +4870,8 @@ class AutoanswersRepository:
             ).fetchone()
             if feedback is None:
                 raise AutoanswersRuntimeError("feedback not found", code="feedback_not_found")
+            if followups.has_child(conn, feedback):
+                raise AutoanswersRuntimeError("feedback has a later update", code=followups.SUPERSEDED)
             version = int(content_version or feedback["content_version"])
             if version != int(feedback["content_version"]):
                 raise AutoanswersRuntimeError("stale feedback version", code="stale_content_version")
@@ -6780,6 +6810,29 @@ class AutoanswersRepository:
                     (STATE_NEEDS_REVIEW, iso_utc(now), row["processing_key"]),
                 )
                 return None
+            if followups.has_child(conn, feedback):
+                conn.execute(
+                    "UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=?, last_error_code=?, "
+                    "lease_owner=NULL, lease_until=NULL, updated_at=? WHERE processing_key=?",
+                    (STATE_SKIPPED, followups.SUPERSEDED, iso_utc(now), row["processing_key"]),
+                )
+                return None
+            try:
+                parent_id = followups.parent_id(conn, feedback)
+            except followups.FollowupError as exc:
+                conn.execute(
+                    "UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=?, last_error_code=?, "
+                    "lease_owner=NULL, lease_until=NULL, updated_at=? WHERE processing_key=?",
+                    (STATE_NEEDS_REVIEW, exc.code, iso_utc(now), row["processing_key"]),
+                )
+                return None
+            if parent_id and row["processing_kind"] in {PROCESSING_KIND_SAFE_PUBLIC_TEMPLATE, PROCESSING_KIND_INSTALLATION_RETURN}:
+                conn.execute(
+                    "UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state=?, last_error_code=?, "
+                    "lease_owner=NULL, lease_until=NULL, updated_at=? WHERE processing_key=?",
+                    (STATE_NEEDS_REVIEW, followups.STALE, iso_utc(now), row["processing_key"]),
+                )
+                return None
             # Last free choice for never-started automatic jobs materialized by
             # older releases/backlog recovery. Never reinterpret a paid or unknown attempt.
             if (
@@ -6879,6 +6932,7 @@ class AutoanswersRepository:
             if not paid_blocked:
                 self._set_stop_reason(conn, None, at=now)
             return {
+                "parent_feedback_id": parent_id,
                 **dict(claimed), "role_budget_usd": float(settings.max_reservation_per_review_usd),
                 "requires_draft_approval": self._requires_draft_approval(conn, claimed["processing_key"]),
             }
@@ -6947,6 +7001,7 @@ class AutoanswersRepository:
             "awaiting_work": 0,
             "regular": 0, "overdue": 0, "blocked": 0, "oldest_wait_seconds": None,
             "oldest_active_seconds": None, "oldest_wb_seconds": None,
+            "answered_via_followup": 0, "awaiting_followup": 0,
             "blocked_cases": [], "pending_confirmation": 0,
             "unconfirmed_publications": self._unconfirmed_publications(now),
         }
@@ -6975,6 +7030,12 @@ class AutoanswersRepository:
                 for row in rows:
                     if _feedback_row_officially_resolved(row):
                         continue
+                    status = self._followup_display(conn, row).get("followup_status")
+                    if status == "answered_via_followup":
+                        result[status] += 1
+                        continue
+                    if status == "awaiting_followup":
+                        result[status] += 1
                     result["unresolved"] += 1
                     created = parse_timestamp(row["created_at_wb"])
                     age = int((now - created).total_seconds()) if created and created <= now else None
@@ -7003,7 +7064,7 @@ class AutoanswersRepository:
                             cases.append({
                                 "feedback_id": row["feedback_id"], "supplier_article": row["supplier_article"],
                                 "age_seconds": age, "has_draft": bool(row["has_draft"]),
-                                "reason": code if code in OWNER_REVIEW_ERRORS else bucket,
+                                "reason": code if code in OWNER_REVIEW_ERRORS or code in {followups.STALE, followups.INVALID, followups.MISSING} else bucket,
                             })
                     else:
                         if wait is not None:
@@ -7153,6 +7214,8 @@ class AutoanswersRepository:
             if finished and now >= finished + timedelta(seconds=delay):
                 return PROCESSING_KIND_FROZEN_AI
             return None
+        if followups.has_parent(conn, feedback):
+            return None  # Standalone recovery templates have no conversation context.
         if reservation["status"] != "settled" or job["processing_kind"] != PROCESSING_KIND_FROZEN_AI:
             return None
         refusal = job["state"] == STATE_TERMINAL_ERROR and job["last_error_code"] == "owner_policy_unsafe_public_reply"
@@ -7224,9 +7287,8 @@ class AutoanswersRepository:
 
     @staticmethod
     def _requeue_priority_job(conn: sqlite3.Connection, job: sqlite3.Row, kind: str,
-                              settings: AutoanswersSettings, run_id: str | None, now: datetime) -> None:
-        # The original settled reservation remains charged. Replacement uses
-        # zero provider calls; media retries are eligible only before provider I/O.
+                              settings: AutoanswersSettings, run_id: str | None, now: datetime,
+                              *, reason: str = "priority_unanswered_recovery") -> None:
         revision = int(job["media_processing_version"] or 1)
         conn.execute(
             """INSERT INTO sheet_vitrina_v1_wb_autoanswer_job_revisions(
@@ -7235,7 +7297,7 @@ class AutoanswersRepository:
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (uuid4().hex, job["processing_key"], revision, job["state"], job["result_json"], job["final_route"],
              job["final_reply"], job["final_reply_sha256"], job["media_uncertain"], job["actual_cost_usd"],
-             "priority_unanswered_recovery", iso_utc(now)),
+             reason, iso_utc(now)),
         )
         conn.execute(
             """UPDATE sheet_vitrina_v1_wb_autoanswer_jobs SET state='queued',processing_kind=?,
@@ -7248,6 +7310,79 @@ class AutoanswersRepository:
             (kind, settings.enable_epoch, settings.policy_epoch, settings.policy_version, run_id, revision + 1,
              iso_utc(now), iso_utc(now), job["processing_key"]),
         )
+
+    def _recover_changed_followup(self, conn, job, feedback, settings, run_id, now) -> bool:
+        """Replace a stale automatic draft once, only before any WB write.
+
+        Called inside the verified live inventory transaction. Keep the original
+        draft, publication proof and spend, including transition-run counters.
+        """
+        key = job["processing_key"]
+        reasons = json.loads(job["review_reasons_json"] or "[]")
+        code = job["last_error_code"]
+        if reasons and reasons != [followups.STALE]:
+            return False
+        if code not in {followups.STALE, followups.MISSING} and reasons != [followups.STALE]:
+            return False
+        if job["fallback_used"]:
+            return False
+        if (job["manual_started"] or job["manual_reply"] or job["manual_edit_revision"] or job["approved_by"]
+                or job["media_uncertain"] or job["regeneration_required"] or job["lease_owner"]
+                or job["trigger_source"] == "manual_generate" or self._requires_draft_approval(conn, key)
+                or job["policy_epoch"] != settings.policy_epoch or job["enable_epoch"] != settings.enable_epoch
+                or self._has_unconfirmed_write(conn, job["feedback_id"])):
+            return False
+        if conn.execute("SELECT 1 FROM sheet_vitrina_v1_wb_autoanswer_job_revisions "
+                        "WHERE processing_key=? AND reason='followup_context_recovery'", (key,)).fetchone():
+            return False
+        try:
+            _, digest = followups.history(conn, feedback)
+        except followups.FollowupError:
+            return False
+        result = json.loads(job["result_json"] or "{}")
+        if not digest or digest == result.get("followup_history_sha256"):
+            return False
+        pub = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_publication_jobs WHERE processing_key=?", (key,)).fetchone()
+        # A failed history GET can predate a later valid, review-only result.
+        # Only the terminal pre-model failure or a quarantined unsent draft qualifies.
+        if code == followups.MISSING and not pub and (
+                job["state"] != STATE_TERMINAL_ERROR or job["final_reply"] or job["result_json"]):
+            return False
+        if pub and (pub["request_source"] != "automatic" or pub["state"] != STATE_NEEDS_REVIEW
+                    or pub["attempts"] or pub["write_started_at"] or pub["lease_owner"]
+                    or pub["last_error_code"] not in {followups.STALE, followups.MISSING} or conn.execute(
+                        "SELECT 1 FROM sheet_vitrina_v1_wb_publication_attempts WHERE publication_key=?",
+                        (pub["publication_key"],)).fetchone()):
+            return False
+        budget = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswers_budget_reservations "
+                              "WHERE processing_key=?", (key,)).fetchone()
+        if budget:
+            if budget["status"] == "reserved" or (budget["provider_call_started_at"] and budget["status"] != "settled"):
+                return False
+            if _money(budget["actual_cost_usd"]) > 0:
+                if conn.execute("SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_failed_cost_events "
+                                "WHERE processing_key=? AND attempt_number=?", (key, job["attempts"])).fetchone():
+                    return False
+                conn.execute(
+                    """INSERT INTO sheet_vitrina_v1_wb_autoanswers_failed_cost_events(
+                       event_id,processing_key,attempt_number,transition_run_id,actual_cost_usd,usage_json,
+                       role_calls,error_code,incurred_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (uuid4().hex, key, job["attempts"], budget["transition_run_id"], budget["actual_cost_usd"],
+                     canonical_json(result.get("usage") or {}), int((result.get("pipeline_result") or {}).get("model_call_count") or 0),
+                     followups.STALE, budget["settled_at"] or budget["updated_at"]),
+                )
+            conn.execute("UPDATE sheet_vitrina_v1_wb_autoanswers_budget_reservations SET status='released',"
+                         "reserved_usd=0, actual_cost_usd=0, provider_call_started_at=NULL, updated_at=? WHERE processing_key=?",
+                         (iso_utc(now), key))
+        if pub:
+            self._audit(conn, aggregate_type="processing_job", aggregate_id=key, event_type="unsubmitted_followup_archived",
+                        actor_type="recovery", actor_id="inventory", at=now, details={"publication": dict(pub)})
+            conn.execute("DELETE FROM sheet_vitrina_v1_wb_publication_jobs WHERE publication_key=? AND attempts=0 "
+                         "AND write_started_at IS NULL", (pub["publication_key"],))
+        kind = (PROCESSING_KIND_RATING_ONLY_TEMPLATE if feedback["content_classification"] == CONTENT_CLASS_RATING_ONLY
+                else PROCESSING_KIND_FROZEN_AI)
+        self._requeue_priority_job(conn, job, kind, settings, run_id, now, reason="followup_context_recovery")
+        return True
 
     def recover_unanswered_inventory(self, *, actor_id: str, resumed_at: datetime | None = None) -> dict[str, Any]:
         """Admit/recover bounded work exclusively from a fresh official inventory.
@@ -7304,6 +7439,8 @@ class AutoanswersRepository:
             for row in candidates:
                 if recovered_count >= min(25, settings.max_materialized_processing_jobs):
                     break
+                if followups.has_child(conn, row):
+                    continue
                 if _feedback_row_officially_resolved(row) or row["content_classification"] == CONTENT_CLASS_INDETERMINATE:
                     continue
                 day = str(row["created_at_wb"] or row["first_seen_at"])[:10]
@@ -7318,7 +7455,11 @@ class AutoanswersRepository:
                     job = conn.execute("SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?", (key,)).fetchone()
                     if row["job_state"] in (STATE_NEEDS_REVIEW, STATE_TERMINAL_ERROR):
                         priority_kind = self._priority_recovery_kind(conn, job, row, now)
-                if priority_kind:
+                if (key and capacity > 0 and row["job_state"] in (STATE_NEEDS_REVIEW, STATE_TERMINAL_ERROR)
+                        and self._recover_changed_followup(conn, job, row, settings, run_id, now)):
+                    result["followups_recovered"] = result.get("followups_recovered", 0) + 1
+                    event = "followup_context_recovery"
+                elif priority_kind:
                     if capacity <= 0:
                         continue
                     self._requeue_priority_job(conn, job, priority_kind, settings, run_id, now)
@@ -7956,6 +8097,7 @@ class AutoanswersRepository:
         processing_key_value: str,
         *,
         worker_id: str,
+        history_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Complete one empty review deterministically without any model call."""
 
@@ -7977,9 +8119,13 @@ class AutoanswersRepository:
         if feedback is None or str(feedback["content_classification"]) != CONTENT_CLASS_RATING_ONLY:
             raise AutoanswersRuntimeError("rating-only input changed", code="stale_content_version")
         selected = rating_only_template(str(job["feedback_id"]), int(feedback["rating"]))
+        if history_sha256:
+            selected.update(template_id="followup_rating_v1",
+                            template_policy_version="followup_rating_v1", reply=followups.RATING_REPLY_V1)
         stored = self.complete_generation(
             processing_key_value,
             result={
+                "followup_history_sha256": history_sha256,
                 "final_route": selected["route"],
                 "final_reply": selected["reply"],
                 "case_code": None,
@@ -8763,6 +8909,7 @@ class AutoanswersRepository:
                 UPDATE sheet_vitrina_v1_wb_autoanswer_jobs
                 SET state=?, final_route=?, case_code=?, final_reply=?, final_reply_sha256=?,
                     result_json=?, hard_gates_passed=?, fallback_used=?,
+                    last_error_code=CASE WHEN last_error_code='followup_history_missing' THEN NULL ELSE last_error_code END,
                     media_uncertain=?, node_contract_valid=?,
                     regeneration_required=?, regeneration_reason=?, lease_owner=NULL,
                     lease_until=NULL, completed_at=?, updated_at=?
@@ -8805,6 +8952,11 @@ class AutoanswersRepository:
                 review_reasons.append(
                     "emergency_force_off" if settings.force_off else "master_switched_off_during_processing"
                 )
+            if feedback is not None:
+                try:
+                    self._check_followup_context(conn, feedback, stored_result)
+                except AutoanswersRuntimeError as exc:
+                    review_reasons.append(exc.code)
             if stale:
                 review_reasons.append("stale_content_version")
             if external_answer:
@@ -9274,6 +9426,7 @@ class AutoanswersRepository:
                     raise AutoanswersRuntimeError("reviewed draft changed", code="reviewed_reply_changed")
             if not reply or final_reply_hash(reply) != reply_sha:
                 raise AutoanswersRuntimeError("reviewed reply hash is invalid", code="publication_reply_hash_mismatch")
+            self._check_followup_context(conn, feedback, json.loads(job["result_json"] or "{}"))
             self._validate_reviewed_reply(job, feedback, reply)
             previous = str(job["state"])
             assert_transition(previous, STATE_APPROVED)
@@ -9317,7 +9470,7 @@ class AutoanswersRepository:
         with self.transaction() as conn:
             row = conn.execute(
                 """SELECT p.* FROM sheet_vitrina_v1_wb_publication_jobs p
-                   WHERE p.state='needs_review' AND p.last_error_code='readback_answer_missing'
+                   WHERE p.state='needs_review' AND p.last_error_code IN ('readback_answer_missing','readback_answer_moderating')
                      AND p.write_started_at IS NOT NULL AND p.attempts>0 AND p.available_at<=?
                      AND EXISTS(SELECT 1 FROM sheet_vitrina_v1_wb_publication_attempts a
                                 WHERE a.publication_key=p.publication_key)
@@ -9542,9 +9695,10 @@ class AutoanswersRepository:
                 action = "write"
             if row is None:
                 return None
+            parent_id = ""
             if action == "write":
                 try:
-                    self._assert_publication_invariants(conn, row)
+                    parent_id = self._assert_publication_invariants(conn, row)
                 except AutoanswersRuntimeError as exc:
                     conn.execute(
                         """
@@ -9619,7 +9773,7 @@ class AutoanswersRepository:
                 "SELECT * FROM sheet_vitrina_v1_wb_publication_jobs WHERE publication_key=?",
                 (row["publication_key"],),
             ).fetchone()
-            return {**dict(claimed), "action": action}
+            return {**dict(claimed), "action": action, "parent_feedback_id": parent_id}
 
     def _actor_has_ai_review_permission(self, conn: sqlite3.Connection, actor_id: str) -> bool:
         del conn  # The autoanswers transaction does not own the user directory.
@@ -9659,7 +9813,18 @@ class AutoanswersRepository:
             return False
         return isinstance(sections, list) and "feedbacks.ai_review" in sections
 
-    def _assert_publication_invariants(self, conn: sqlite3.Connection, publication: Mapping[str, Any]) -> None:
+    @staticmethod
+    def _check_followup_context(conn: sqlite3.Connection, feedback, result: Mapping[str, Any]) -> None:
+        if followups.has_child(conn, feedback):
+            raise AutoanswersRuntimeError("feedback has a later update", code=followups.SUPERSEDED)
+        try:
+            _, digest = followups.history(conn, feedback)
+        except followups.FollowupError as exc:
+            raise AutoanswersRuntimeError("invalid followup history", code=exc.code) from exc
+        if digest != result.get("followup_history_sha256"):
+            raise AutoanswersRuntimeError("feedback history changed", code=followups.STALE)
+
+    def _assert_publication_invariants(self, conn: sqlite3.Connection, publication: Mapping[str, Any]) -> str:
         processing = conn.execute(
             "SELECT * FROM sheet_vitrina_v1_wb_autoanswer_jobs WHERE processing_key=?",
             (publication["processing_key"],),
@@ -9707,6 +9872,7 @@ class AutoanswersRepository:
             stored_result = _mapping(json.loads(str(processing["result_json"] or "{}")))
         except (TypeError, ValueError) as exc:
             raise AutoanswersRuntimeError("invalid stored result", code="owner_final_validation_invalid") from exc
+        self._check_followup_context(conn, feedback, stored_result)
         positive_pipeline = _mapping(stored_result.get("pipeline_result"))
         request_source = str(publication["request_source"] or "automatic")
         if self._requires_draft_approval(conn, processing["processing_key"]) and (
@@ -9721,6 +9887,11 @@ class AutoanswersRepository:
             "json_extract(details_json,'$.template_id') GLOB 'simple_positive_*')) LIMIT 1",
             (processing["processing_key"],),
         ).fetchone()
+        if (positive_selection_audit and stored_result.get("followup_history_sha256")
+                and processing["processing_kind"] == PROCESSING_KIND_FROZEN_AI and conn.execute(
+                    "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswer_job_revisions WHERE processing_key=? "
+                    "AND reason='followup_context_recovery'", (processing["processing_key"],)).fetchone()):
+            positive_selection_audit = None  # The obsolete template belongs to the archived revision.
         if (request_source != "manual" and
                 (positive_selection_audit is not None or
                  str(positive_pipeline.get("template_id") or "").startswith("simple_positive_") or
@@ -9801,6 +9972,7 @@ class AutoanswersRepository:
                     and validation.get("publication_route") == ("seller_chat" if stored_result.get("server_policy_transform") else processing["final_route"])
                 ):
                     raise AutoanswersRuntimeError("unverified final reply", code="owner_final_validation_invalid")
+        return followups.parent_id(conn, feedback)
 
     def record_publication_preflight_failure(self, publication_key_value: str, *, worker_id: str,
                                             error_code: str, retry_after_seconds: int | None = None) -> dict[str, Any]:
@@ -9949,6 +10121,7 @@ class AutoanswersRepository:
         worker_id: str,
         lease_until: str | None = None,
         failure_code: str | None = None,
+        wb_detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = self._now()
         if failure_code and answer_text:
@@ -9965,10 +10138,17 @@ class AutoanswersRepository:
             if not self._owns_readback(row, worker_id, lease_until, now):
                 return {"publication_key": publication_key_value, "state": row["state"],
                         "write_attempted": False, "stale_readback": True}
+            if wb_detail and str(wb_detail.get("id") or "") != row["feedback_id"]:
+                raise AutoanswersRuntimeError("readback identity changed", code="wb_readback_identity_mismatch")
+            answer_state = _clean_text(_mapping((wb_detail or {}).get("answer")).get("state"))
             if failure_code:
                 state = STATE_NEEDS_REVIEW
                 error_code = failure_code
                 event = "publication_readback_failed"
+            elif observed and answer_state and answer_state != OFFICIAL_PROCESSED_STATE:
+                state = STATE_NEEDS_REVIEW
+                error_code = "readback_answer_moderating"
+                event = "publication_readback_moderating"
             elif observed_hash == str(row["normalized_reply_sha256"]):
                 state = STATE_PUBLISHED
                 error_code = None
@@ -9982,7 +10162,7 @@ class AutoanswersRepository:
                 error_code = "readback_answer_missing"
                 event = "publication_readback_missing"
             next_check = iso_utc(now)
-            if error_code == "readback_answer_missing":
+            if error_code in {"readback_answer_missing", "readback_answer_moderating"}:
                 age = now - (parse_timestamp(row["write_started_at"]) or now)
                 if age >= READBACK_ESCALATION and not conn.execute(
                     "SELECT 1 FROM sheet_vitrina_v1_wb_autoanswers_audit_events "
@@ -10040,7 +10220,7 @@ class AutoanswersRepository:
                     """,
                     (iso_utc(now), iso_utc(now)),
                 )
-            if observed or error_code == "wb_processed_without_answer":
+            if observed or error_code == "wb_processed_without_answer" or (wb_detail and wb_detail.get("childFeedbackId")):
                 feedback = conn.execute(
                     "SELECT * FROM sheet_vitrina_v1_wb_feedbacks WHERE feedback_id=?",
                     (row["feedback_id"],),
@@ -10056,10 +10236,19 @@ class AutoanswersRepository:
                     raw = {}
                 if not isinstance(raw, dict):
                     raw = {}
-                answer = raw.get("answer")
-                answer_record = dict(answer) if isinstance(answer, Mapping) else {}
-                answer_record["text"] = observed
-                raw["answer"] = answer_record
+                # Persist fresh WB links and moderation in the same leased transaction.
+                # Never erase a known answer when a link-only observation arrives.
+                for field in ("parentFeedbackId", "childFeedbackId"):
+                    if (wb_detail or {}).get(field):
+                        raw[field] = wb_detail[field]
+                if observed or error_code == "wb_processed_without_answer":
+                    answer_record = dict(_mapping((wb_detail or {}).get("answer")))
+                    answer_record["text"] = observed
+                    raw["answer"] = answer_record
+                    if (wb_detail or {}).get("state"):
+                        raw["state"] = wb_detail["state"]
+                else:
+                    observed = feedback["answer_text"]
                 if error_code == "wb_processed_without_answer":
                     raw["state"] = "wbRu"
                 observation = observation_projection(raw)
@@ -11916,7 +12105,7 @@ class AutoanswersRepository:
                 """,
                 [iso_utc(self._now() - timedelta(minutes=15)), *params, size, (page_number - 1) * size],
             ).fetchall()
-        items = [self._feedback_list_item(dict(row)) for row in rows]
+            items = [self._feedback_list_item({**dict(row), **self._followup_display(conn, row)}) for row in rows]
         return {
             "items": items,
             "page": page_number,
@@ -11944,6 +12133,9 @@ class AutoanswersRepository:
             "productDetails": content["product"],
             "tags": content["tags"],
             "answer": observation["answer"],
+            "wb_processed_without_answer": (
+                observation.get("state") == OFFICIAL_PROCESSED_STATE and not observation["answer"]["text"]
+            ),
             "wasViewed": observation["was_viewed"],
             "orderStatus": observation["order_status"],
             "content_version": row["content_version"],
@@ -11959,7 +12151,10 @@ class AutoanswersRepository:
             "cost_usd": float(row.get("actual_cost_usd") or 0),
             "attempts": int(row.get("processing_attempts") or 0),
             "publication_attempts": int(row.get("publication_attempts") or 0),
-            "priority_unanswered": bool(row.get("priority_unanswered")),
+            "priority_unanswered": bool(row.get("priority_unanswered")) and row.get("followup_status") != "answered_via_followup",
+            "parent_feedback_id": row.get("parent_feedback_id") or observation.get("parent_feedback_id") or None,
+            "child_feedback_id": row.get("child_feedback_id") or observation.get("child_feedback_id") or None,
+            "followup_status": row.get("followup_status"),
             "review_reasons": json.loads(row.get("review_reasons_json") or "[]"),
             "error": row.get("last_error_code"),
         }
@@ -12001,7 +12196,12 @@ class AutoanswersRepository:
                 f"SELECT * FROM sheet_vitrina_v1_wb_autoanswers_audit_events WHERE aggregate_id IN ({placeholders}) ORDER BY created_at, event_id",
                 aggregate_ids,
             ).fetchall()
-        merged = dict(feedback)
+            merged = {**dict(feedback), **self._followup_display(conn, feedback)}
+            try:
+                merged["parent_feedback_id"] = followups.parent_id(conn, feedback)
+                merged.setdefault("child_feedback_id", followups.child_id(conn, feedback))
+            except followups.FollowupError:
+                merged["followup_status"] = followups.INVALID
         if jobs:
             latest_job = dict(jobs[0])
             merged.update(
@@ -12012,6 +12212,7 @@ class AutoanswersRepository:
                     "final_reply": latest_job.get("final_reply"),
                     "actual_cost_usd": latest_job.get("actual_cost_usd"),
                     "processing_attempts": latest_job.get("attempts"),
+                    "review_reasons_json": latest_job.get("review_reasons_json"),
                     "last_error_code": latest_job.get("last_error_code"),
                 }
             )
@@ -12339,6 +12540,12 @@ CREATE TABLE IF NOT EXISTS sheet_vitrina_v1_wb_feedbacks(
     last_sync_run_id TEXT,
     content_classification TEXT NOT NULL DEFAULT 'indeterminate'
 );
+CREATE INDEX IF NOT EXISTS idx_sv1_feedbacks_parent
+    ON sheet_vitrina_v1_wb_feedbacks(json_extract(observation_json,'$.parent_feedback_id'))
+    WHERE json_extract(observation_json,'$.parent_feedback_id')<>'';
+CREATE INDEX IF NOT EXISTS idx_sv1_feedbacks_child
+    ON sheet_vitrina_v1_wb_feedbacks(json_extract(observation_json,'$.child_feedback_id'))
+    WHERE json_extract(observation_json,'$.child_feedback_id')<>'';
 CREATE INDEX IF NOT EXISTS idx_sv1_feedbacks_created ON sheet_vitrina_v1_wb_feedbacks(created_at_wb DESC, feedback_id DESC);
 CREATE INDEX IF NOT EXISTS idx_sv1_feedbacks_unanswered ON sheet_vitrina_v1_wb_feedbacks(answer_text, created_at_wb DESC);
 CREATE INDEX IF NOT EXISTS idx_sv1_feedbacks_sku ON sheet_vitrina_v1_wb_feedbacks(nm_id, supplier_article);

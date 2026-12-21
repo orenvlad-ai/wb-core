@@ -60,7 +60,7 @@ async function guardFinal(input) {
     case_code: input.case_code || null,
     draft_reply: String(input.reply),
     covered_issue_codes: input.primary_issue ? [String(input.primary_issue)] : [],
-    covered_positive_codes: [],
+    covered_positive_codes: input.composed ? (input.positive_signals || []) : [],
     used_fact_ids: [],
     applied_cta: CTA_BY_ROUTE[String(input.route)],
     requested_materials: []
@@ -84,6 +84,7 @@ async function guardFinal(input) {
   }
   const writerRequest = {
     ...(input.composed ? {review_input: {review: {text: String(input.review_text || "")}}} : {}),
+    draft_constraints: {positive_signals_to_reflect: draft.covered_positive_codes},
     final_route: String(input.route),
     case_code: input.case_code || null,
     classification: {

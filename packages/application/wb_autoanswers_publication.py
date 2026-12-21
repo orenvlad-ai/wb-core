@@ -9,6 +9,7 @@ from packages.adapters.wb_autoanswers import (
     WbAutoanswersHttpError,
     WbAutoanswersTransportError,
 )
+from packages.application import wb_autoanswers_followups as followups
 from packages.application.wb_autoanswers_runtime import AutoanswersRepository, AutoanswersRuntimeError
 
 
@@ -41,6 +42,17 @@ class AutoanswersPublicationWorker:
         if claimed["action"] == "readback":
             return self.readback(claimed)
 
+        if claimed.get("parent_feedback_id"):
+            try:
+                followups.refresh_parents(self.repository, self.transport, feedback_id=claimed["feedback_id"],
+                                          parent_id=claimed["parent_feedback_id"])
+            except (followups.FollowupError, WbAutoanswersHttpError, WbAutoanswersTransportError) as exc:
+                code = exc.code if isinstance(exc, followups.FollowupError) else followups.MISSING
+                return self.repository.record_publication_preflight_failure(
+                    key, worker_id=self.worker_id, error_code=code,
+                    retry_after_seconds=(getattr(exc, "retry_after_seconds", None) or 120) if code == followups.MISSING else None,
+                )
+
         # The local unanswered observation can be old (or an operator can have
         # answered since sync). Fail closed on a fresh official detail GET.
         try:
@@ -69,9 +81,18 @@ class AutoanswersPublicationWorker:
         if reason:
             return self.repository.record_publication_preflight_failure(key, worker_id=self.worker_id, error_code=reason)
 
+        if detail.get("childFeedbackId"):
+            return self.repository.record_publication_preflight_failure(
+                key, worker_id=self.worker_id, error_code=followups.SUPERSEDED,
+            )
         # begin_publication_write is the last durable OFF/invariant gate.  From
         # this point any transport exception is ambiguous and can only read back.
-        attempt = self.repository.begin_publication_write(key, worker_id=self.worker_id)
+        try:
+            attempt = self.repository.begin_publication_write(key, worker_id=self.worker_id)
+        except AutoanswersRuntimeError as exc:
+            if exc.code not in {followups.SUPERSEDED, followups.STALE, followups.INVALID, followups.MISSING}:
+                raise
+            return self.repository.record_publication_preflight_failure(key, worker_id=self.worker_id, error_code=exc.code)
         try:
             status = self.transport.create_answer(
                 feedback_id=str(attempt["feedback_id"]), text=str(attempt["exact_reply"])
@@ -124,6 +145,7 @@ class AutoanswersPublicationWorker:
         stored = self.repository.record_publication_readback(
             key,
             answer_text=None if failure else _readback_answer(detail),
+            wb_detail=None if failure == "wb_readback_identity_mismatch" else detail,
             failure_code=failure,
             worker_id=self.worker_id, lease_until=claimed["lease_until"],
         )

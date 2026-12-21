@@ -207,7 +207,11 @@ def main():
                 cell = dict(zip(CELL_FIELDS, packed))
                 assert isinstance(cell['value'],(int,float)), (key,cell)
                 assert cell['presentation_state']=='unconfirmed' and cell['quality_state']=='preliminary', (key,cell)
-                assert 'Полнота на конец дня не подтверждена' in cell['quality_reason'], (key,cell)
+                # The native day check supplies the freshness reason. The
+                # original composite warning stays in the presentation.
+                assert 'Полнота на конец дня не подтверждена' in cell['presentation_reason'], (key,cell)
+                assert 'Свежесть отчёта не подтверждена' in cell['quality_reason'], (key,cell)
+                assert cell['completeness_state']=='unknown_scope' and cell['missing_sku_count'] is None, (key,cell)
                 warned.append(key.split(':',1)[0].split('|',1)[0])
         assert {'SKU','TOTAL','GROUP'}.issubset(warned), warned
         # Publication's prior fixture intentionally has a role-only alias date;

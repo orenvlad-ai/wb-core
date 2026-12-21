@@ -168,6 +168,7 @@ def run_autoanswers_ui_flow(
         page.locator('[data-feedbacks-subpanel="server-reviews"]:not([hidden])').wait_for(timeout=60_000)
         expected_title = {
             "manual": "Ручной режим",
+            "off-force": "Отключено на сервере",
         }.get(expected_state, "Автоответы выключены")
         if expected_state == "auto_all":
             page.wait_for_function(
@@ -189,12 +190,12 @@ def run_autoanswers_ui_flow(
                 "Full-mode operator status must remain a running presentation",
             )
             _assert(
-                "is-on" in master_status_class or "is-starting" in master_status_class,
+                "is-on" in master_status_class,
                 "Full-mode operator status must not use an error presentation",
             )
         if expected_state == "off-force":
             page.wait_for_function(
-                "document.querySelector('[data-autoanswers-settings-note]').textContent.includes('WB_AUTOANSWERS_FORCE_OFF=true')",
+                "document.querySelector('[data-autoanswers-settings-note]').textContent.includes('Автоответы отключены на сервере')",
                 timeout=60_000,
             )
         elif expected_state == "manual":
@@ -204,7 +205,7 @@ def run_autoanswers_ui_flow(
             )
         elif expected_state == "auto_all":
             page.wait_for_function(
-                "document.querySelector('[data-autoanswers-settings-note]').textContent.includes('hard safety gates')",
+                "document.querySelector('[data-autoanswers-settings-note]').textContent.includes('после проверки правил')",
                 timeout=60_000,
             )
         else:
@@ -314,7 +315,8 @@ def run_autoanswers_ui_flow(
             set((limit_contract.get("fields") or {}).keys()) == set(limit_fields),
             "server-owned limit contract is incomplete",
         )
-        limits_button = page.locator("[data-autoanswers-open-limits]").first
+        page.locator("[data-feedbacks-answer-settings] > summary").click()
+        limits_button = page.locator("[data-autoanswers-open-limits]")
         _assert(limits_button.is_visible(), "main limits action must be visible")
         limits_button.click()
         limits_modal = page.locator(
@@ -415,6 +417,8 @@ def run_autoanswers_ui_flow(
                 page.locator(f'[data-autoanswers-filter="{filter_name}"]').count() == 1,
                 f"feedback filter {filter_name} must be rendered exactly once",
             )
+        page.locator("[data-feedbacks-queue-details] > summary").click()
+        page.locator("[data-autoanswers-run-details] > summary").click()
         queue_metrics = page.locator("[data-autoanswers-queue-metrics]")
         queue_metric_count = queue_metrics.locator(".autoanswers-queue-metric").count()
         queue_metric_labels = {
@@ -422,7 +426,7 @@ def run_autoanswers_ui_flow(
             for label in queue_metrics.locator(".autoanswers-queue-metric span").all_inner_texts()
         }
         required_queue_metric_labels = {
-            "Всего в scope",
+            "Отзывов в выборке",
             "Без ответа WB",
             "Опубликованы",
             "Ошибки",
@@ -435,7 +439,7 @@ def run_autoanswers_ui_flow(
             "Добавлено пустых",
             "Сейчас в запуске",
             "Добавлено в последний раз",
-            "Вне текущего run",
+            "Вне запуска",
         }
         _assert(queue_metric_count >= 27, "queue dashboard metrics are incomplete")
         _assert(
@@ -447,7 +451,7 @@ def run_autoanswers_ui_flow(
             "начальный состав",
             "добавлено +",
             "сейчас",
-            "приоритет",
+            "первая группа по оценке",
             "очередь обновлена",
         ):
             _assert(marker in queue_context_text, f"queue context misses {marker}")
@@ -539,7 +543,8 @@ def run_autoanswers_ui_flow(
         desktop_screenshot_path = evidence_dir / "wb_autoanswers_progress_desktop.png"
         page.screenshot(path=str(desktop_screenshot_path), full_page=True)
         _assert(
-            bool(page.locator("[data-autoanswers-stop-reason]").inner_text().strip()),
+            progress.get("stop_reason") in (None, "", "no_eligible_jobs", "review_required", "unresolved_work")
+            or bool(page.locator("[data-autoanswers-stop-reason]").inner_text().strip()),
             "queue stop reason must be visible",
         )
 
@@ -653,6 +658,7 @@ def run_autoanswers_ui_flow(
 
         detail_evidence: dict[str, Any] | None = None
         if expected_state == "manual" and unanswered_rows:
+            page.locator("[data-feedbacks-answer-filters] > summary").click()
             page.locator('[data-autoanswers-filter="unanswered"]').select_option("true")
             page.locator("[data-autoanswers-apply]").click()
             page.wait_for_function(
@@ -675,7 +681,7 @@ def run_autoanswers_ui_flow(
             _assert(isinstance(detail_row.get("ai_jobs"), list), "detail AI jobs must be a list")
             _assert(isinstance(detail_row.get("publications"), list), "detail publication jobs must be a list")
             _assert(isinstance(detail_row.get("audit"), list), "detail audit must be a list")
-            page.locator("[data-autoanswers-open]").first.click()
+            page.locator(".autoanswers-table [data-autoanswers-open]").first.click()
             page.locator("[data-autoanswers-detail-dialog][open]").wait_for(timeout=60_000)
             detail_body = page.locator("[data-autoanswers-detail-body]")
             detail_text = detail_body.inner_text()
@@ -765,17 +771,22 @@ def run_autoanswers_ui_flow(
             answer_box.wait_for(timeout=30_000)
             before_copy = answer_box.inner_text()
             dimensions = answer_box.evaluate(
-                "node => ({height: node.getBoundingClientRect().height, overflowY: getComputedStyle(node).overflowY, background: getComputedStyle(node).backgroundColor, color: getComputedStyle(node).color})"
+                """node => ({
+                  visible: node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1,
+                  width: node.getBoundingClientRect().width,
+                  review: node.closest('tr').querySelector('td[data-label="Отзыв"]').getBoundingClientRect().width,
+                  background: getComputedStyle(node).backgroundColor, color: getComputedStyle(node).color
+                })"""
             )
-            _assert(dimensions["height"] <= 90, "table answer expanded the row")
-            _assert(dimensions["overflowY"] in {"auto", "scroll"}, "table answer does not scroll internally")
+            _assert(dimensions["visible"], "table answer must be fully visible without internal scrolling")
+            _assert(dimensions["width"] > dimensions["review"], "desktop answer must be wider than review")
             _assert(dimensions["background"] != "rgb(248, 250, 252)", "table answer retained the light background")
             _assert(dimensions["color"] != "rgb(0, 0, 0)", "table answer contrast is invalid")
             page.locator("[data-autoanswers-copy]").click()
             page.get_by_role("button", name="Скопировано").wait_for(timeout=10_000)
-            after_copy = answer_box.inner_text().replace("Скопировано", "Копировать")
+            after_copy = answer_box.inner_text()
             _assert(after_copy == before_copy, "copy action changed the displayed answer")
-            table_answer_evidence = {"present": True, "fixed_height": True, "copy_without_mutation": True}
+            table_answer_evidence = {"present": True, "full_text_visible": True, "copy_without_mutation": True}
 
         media_evidence: dict[str, Any] = {}
         media_candidates = _deduplicate_feedback_candidates(

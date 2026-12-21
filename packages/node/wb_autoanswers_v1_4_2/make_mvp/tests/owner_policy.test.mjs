@@ -132,3 +132,50 @@ test("role instructions are static and enforce the receipt-only contract", () =>
  assert.ok(ownerPolicyInstructions("validator").includes("точный окончательный текст"));
  assert.equal(ownerPolicyInstructions("unknown"),"");
 });
+
+test("an unacknowledged positive receives a specific rewrite before the final guard", async () => {
+  const s = structuredClone(scenarios.public_only);
+  s.raw.text = "Наклеить удалось легко, но по краям появились пузырьки";
+  s.classification.review_mode = "mixed";
+  s.drafts = [
+    "Здравствуйте. Жаль, что по краям появились пузырьки.",
+    "Здравствуйте. Сначала стекло легло хорошо, и нам жаль, что по краям появились пузырьки."
+  ];
+  s.validator_statuses = ["pass", "pass"];
+  const base = createFixtureRunner(s);
+  const roles = [];
+  const result = await runJob(s.raw, {store: new MemoryStore(), roleRunner: async args => {
+    roles.push(args.role);
+    const response = await base(args);
+    if (args.role === "classifier") {
+      response.output.positive_signals = [{code: "POS_INSTALLATION", confidence: 0.95, evidence: evidence(s.raw.text)}];
+      response.output.primary_positive_signal = "POS_INSTALLATION";
+    } else if (["writer", "rewrite"].includes(args.role)) {
+      response.output.covered_positive_codes = ["POS_INSTALLATION"];
+      if (args.role === "rewrite") assert.match(args.request.validation.rewrite_instructions.join(" "), /поблагодари/u);
+    }
+    return response;
+  }});
+  assert.deepEqual(roles, ["classifier", "writer", "validator", "rewrite", "validator"]);
+  assert.equal(result.result.final_reply, s.drafts[1]);
+});
+
+test("old receipt damage and a previous chat invitation cannot route a resolved update to chat", async () => {
+  const s = structuredClone(scenarios.public_only);
+  s.raw.history = {previous_review_version: "1", previous_review_text: '[{"rating":1,"text":"Пришло разбитое стекло"}]',
+    previous_public_reply: "Напишите в чат продавца с кодом А1234."};
+  s.raw.text = "Всё решилось, спасибо!";
+  s.raw.rating = 5;
+  s.drafts = ["Здравствуйте. Рады, что всё решилось. Спасибо, что дополнили отзыв."];
+  const roles = [];
+  const result = await runJob(s.raw, {store: new MemoryStore(), roleRunner: createFixtureRunner(s, args => {
+    roles.push(args.role);
+    assert.deepEqual(args.request.review_input.history, s.raw.history);
+    assert.equal(args.request.review_input.review.text, s.raw.text);
+    assert.match(args.payload.instructions, /закрытые жалобы/u);
+  })});
+  assert.deepEqual(roles, ["classifier", "writer", "validator"]);
+  assert.equal(result.result.route, "public_only");
+  assert.equal(result.result.case_code, null);
+  assert.equal(result.result.final_reply, s.drafts[0]);
+});

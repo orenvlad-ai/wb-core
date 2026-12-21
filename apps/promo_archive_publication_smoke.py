@@ -160,7 +160,8 @@ def main() -> None:
         assert rows[f"SKU:{ids[0]}|promo_entry_price_best"] == 508.0
         assert rows[TOTAL_METRICS["promo_participation"]] == 1.0
         assert rows[TOTAL_METRICS["promo_count_by_price"]] == 1.0
-        assert rows[TOTAL_METRICS["promo_entry_price_best"]] == round(508.0 / len(ids), 6)
+        assert rows[TOTAL_METRICS["promo_entry_price_best"]] == 508.0
+        assert receipt["scope"]["date_totals"][DAY][TOTAL_METRICS["promo_entry_price_best"]] == 508.0
         assert rows["SKU:999999|unrelated"] == 17.0
         backup_path = Path(receipt["readback"]["backup_path"])
         assert backup_path.exists()

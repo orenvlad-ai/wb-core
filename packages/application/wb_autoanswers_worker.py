@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from packages.adapters.wb_autoanswers import WbFeedbackReadPort
+from packages.adapters.wb_autoanswers import WbFeedbackReadPort, WbAutoanswersHttpError, WbAutoanswersTransportError
+from packages.application import wb_autoanswers_followups as followups
 from packages.application.wb_autoanswers_failures import (
     provider_cost_uncertain, transient_provider_failure,
 )
@@ -56,8 +57,28 @@ class AutoanswersProcessingWorker:
             # including the zero-cost deterministic path.  A claim made before
             # an OFF/downgrade transition must not complete under stale policy.
             self.repository.assert_processing_execution_allowed(key)
+            history, history_sha = {}, None
+            parent_id = claimed.get("parent_feedback_id")
+            if parent_id:
+                try:
+                    if self.draft_reader:
+                        followups.refresh_parents(self.repository, self.draft_reader,
+                                                  feedback_id=claimed["feedback_id"], parent_id=parent_id)
+                    history, history_sha = self.repository.followup_history(claimed["feedback_id"])
+                    if not history_sha:
+                        raise followups.FollowupError(followups.STALE)
+                except (followups.FollowupError, WbAutoanswersHttpError, WbAutoanswersTransportError) as exc:
+                    code = exc.code if isinstance(exc, followups.FollowupError) else followups.MISSING
+                    if code == followups.MISSING and claimed["attempts"] < 3:
+                        self.repository.record_processing_retry(
+                            key, error_code=code, worker_id=self.worker_id,
+                            retry_after_seconds=getattr(exc, "retry_after_seconds", None) or 120,
+                        )
+                        return {"processing_key": key, "state": "retryable_error", "error_code": code, "model_calls": 0}
+                    self.repository.record_processing_terminal(key, error_code=code, worker_id=self.worker_id)
+                    return {"processing_key": key, "state": "terminal_error", "error_code": code, "model_calls": 0}
             if str(claimed.get("processing_kind") or "") == PROCESSING_KIND_RATING_ONLY_TEMPLATE:
-                stored = self.repository.complete_rating_only_template(key, worker_id=self.worker_id)
+                stored = self.repository.complete_rating_only_template(key, worker_id=self.worker_id, history_sha256=history_sha)
                 return {
                     "processing_key": key,
                     "state": stored["state"],
@@ -99,7 +120,7 @@ class AutoanswersProcessingWorker:
             detail = self.repository.get_feedback(str(claimed["feedback_id"]))
             if detail is None:
                 raise AutoanswersRuntimeError("feedback not found", code="feedback_not_found")
-            raw_input = build_frozen_raw_input(detail, processing_key=key)
+            raw_input = build_frozen_raw_input(detail, processing_key=key, history=history)
             local_clarification = is_unspecified_missing_kit_input(raw_input)
             if not local_clarification:
                 if claimed.get("requires_draft_approval"):
@@ -153,6 +174,7 @@ class AutoanswersProcessingWorker:
                     "final_route": result.get("route"),
                     "final_reply": result.get("final_reply"),
                     "case_code": result.get("case_code"),
+                    "followup_history_sha256": history_sha,
                     "pipeline_result": pipeline_result,
                     "usage": pipeline.get("usage") or {},
                     "hard_gates_passed": True,

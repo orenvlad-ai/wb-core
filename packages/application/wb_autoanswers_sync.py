@@ -170,7 +170,7 @@ class WbFeedbackSyncService:
                 trigger_source=trigger, actor_id=actor, respect_capacity=True,
             )
         except AutoanswersRuntimeError as exc:
-            if exc.code not in {"master_switch_off", "emergency_force_off", "processing_queue_depth_limit"}:
+            if exc.code not in {"master_switch_off", "emergency_force_off", "processing_queue_depth_limit", "superseded_by_followup"}:
                 raise
             return 0
         return 1

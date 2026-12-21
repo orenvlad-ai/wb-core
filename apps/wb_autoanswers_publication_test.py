@@ -102,6 +102,238 @@ class PublicationTest(unittest.TestCase):
         self.assertIn(stored["state"], {"generated", "needs_review"})
         return reviewed
 
+    def inventory(self, *ids):
+        self.repo.save_sync_cursor("wb_feedback_full_unanswered_inventory", cursor={
+            "coverage_confirmed": True, "completed_at": self.clock().isoformat(),
+            "remote_count_at_start": len(ids), "remote_count_at_end": len(ids), "feedback_ids": list(ids),
+        }, successful=True)
+        return self.repo.unanswered_inventory_status()
+
+    def observe(self, raw):
+        self.transport.current_details[raw["id"]] = raw
+        self.repo.upsert_feedback(raw, source_stream="fixture", run_kind="steady")
+
+    def test_older_terminal_error_covered_only_after_confirmed_child_reply(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        parent = dict(feedback("early", text="Наклеилось нормально, но есть пузыри"), productValuation=3)
+        self.observe(parent)
+        job = self.repo.enqueue_processing("early", trigger_source="steady_sync", actor_id="sync")
+        self.repo.claim_processing_job(worker_id="ai")
+        self.repo.record_processing_terminal(job["processing_key"], error_code="POSITIVE_ACK_MISSING", worker_id="ai")
+        # The parent observation can lag behind the child by a full sync window.
+        follow = dict(feedback("late", text="За ночь пузырьки исчезли, всё идеально"), parentFeedbackId="early")
+        self.observe(follow)
+        self.assertEqual(self.inventory("early", "late")["awaiting_followup"], 1)
+        self.assertEqual(self.repo.get_feedback("early")["followup_status"], "awaiting_followup")
+        self.repo.recover_unanswered_inventory(actor_id="tick")
+        child = self.repo.claim_processing_job(worker_id="ai")
+        self.assertEqual(child["feedback_id"], "late")
+        history, sha = self.repo.followup_history("late")
+        self.assertIsNone(history["previous_public_reply"])
+        self.assertEqual(json.loads(history["previous_review_text"])[0]["rating"], 3)
+        reply = "Здравствуйте. Рады, что пузырьки исчезли и стекло легло ровно."
+        self.repo.complete_generation(child["processing_key"], worker_id="ai",
+                                      result=successful_result(final_reply=reply, followup_history_sha256=sha))
+        self.assertTrue(self.worker.run_once()["write_attempted"])
+        self.assertEqual(self.inventory("early", "late")["answered_via_followup"], 0)
+        self.transport.readbacks = [
+            dict(follow, answer={"text": reply, "state": "reviewRequired"}),
+            dict(follow, answer={"text": reply, "state": "wbRu"}),
+        ]
+        self.assertEqual(self.worker.run_once()["state"], "needs_review")
+        self.assertEqual(self.repo.get_feedback("late")["answer"]["state"], "reviewRequired")
+        self.assertEqual(self.inventory("early")["answered_via_followup"], 0)
+        self.assertIsNone(self.worker.run_once())
+        self.clock.advance(301)
+        verification = self.repo.claim_missing_readback(worker_id="publication-test")
+        self.assertEqual(self.worker.readback(verification)["state"], "published")
+        self.assertEqual(self.transport.write_calls, [("late", reply)])
+        self.assertIsNone(self.worker.run_once())
+        summary = self.inventory("early")
+        self.assertEqual([summary[k] for k in ("observed_count", "unresolved", "answered_via_followup", "blocked")],
+                         [1, 0, 1, 0])
+        self.assertEqual(summary["blocked_cases"], [])
+        self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="tick")["admitted"], 0)
+        original = self.repo.public_feedback("early")
+        self.assertEqual(original["followup_status"], "answered_via_followup")
+        self.assertFalse(original["answer"]["text"])
+        self.assertEqual(original["publications"], [])
+        listed = self.repo.list_feedbacks(filters={"unanswered": True})["items"]
+        self.assertEqual([(r["id"], r["followup_status"], r["priority_unanswered"]) for r in listed],
+                         [("early", "answered_via_followup", False)])
+
+    def test_new_child_link_during_post_is_preserved_without_another_write(self):
+        self.approved("old")
+        self.assertTrue(self.worker.run_once()["write_attempted"])
+        self.transport.readbacks = [dict(feedback("old", answer=self.transport.write_calls[0][1]),
+                                         childFeedbackId="during-send")]
+        self.assertEqual(self.worker.run_once()["state"], "published")
+        self.assertEqual(self.repo.get_feedback("old")["child_feedback_id"], "during-send")
+        self.assertEqual(len(self.transport.write_calls), 1)
+
+    def test_arrival_at_preflight_cancels_parent_and_never_starts_post(self):
+        self.approved("old")
+        self.transport.current_details["old"]["childFeedbackId"] = "update"
+        self.assertFalse(self.worker.run_once()["write_attempted"])
+        self.assertFalse(self.transport.write_calls)
+        self.assertEqual(self.repo.get_feedback("old")["publications"][0]["attempts"], 0)
+        self.assertEqual(self.repo.get_feedback("old")["followup_status"], "awaiting_followup")
+        self.assertIsNone(self.worker.run_once())
+
+    def test_reverse_link_after_claim_stops_write_under_durable_lock(self):
+        self.approved("old")
+        claim = self.repo.claim_publication_job(worker_id="pub")
+        self.observe(dict(feedback("new"), parentFeedbackId="old"))
+        with self.assertRaises(AutoanswersRuntimeError) as error:
+            self.repo.begin_publication_write(claim["publication_key"], worker_id="pub")
+        self.assertEqual(error.exception.code, "superseded_by_followup")
+        self.assertEqual(self.repo.get_feedback("old")["publications"][0]["attempts"], 0)
+
+    def test_ambiguous_parent_post_remains_readback_only_despite_answered_update(self):
+        self.approved("old")
+        self.transport.status = WbAutoanswersTransportError("timeout")
+        self.worker.run_once()
+        self.observe(dict(feedback("new", answer="Рады, что получилось."), parentFeedbackId="old"))
+        self.assertEqual(self.worker.run_once()["state"], "needs_review")
+        self.assertEqual(self.inventory("old")["pending_confirmation"], 1)
+        self.assertEqual(self.inventory("old")["answered_via_followup"], 0)
+        self.assertIsNone(self.repo.get_feedback("old")["followup_status"])
+        self.assertEqual(len(self.transport.write_calls), 1)
+
+    def test_recheck_history_blocks_different_public_advice_before_write(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        self.observe(dict(feedback("old", answer="Потяните плёнку медленно."), childFeedbackId="new"))
+        self.observe(dict(feedback("new", text="Так и делала, но не получилось"), parentFeedbackId="old"))
+        job = self.repo.enqueue_processing("new", trigger_source="steady_sync", actor_id="sync")
+        self.repo.claim_processing_job(worker_id="ai")
+        _, sha = self.repo.followup_history("new")
+        self.repo.settle_budget(job["processing_key"], actual_cost_usd=0.04)
+        self.repo.complete_generation(job["processing_key"], worker_id="ai",
+                                      result=successful_result(followup_history_sha256=sha))
+        self.transport.current_details["old"]["answer"]["text"] = "Попробуйте другой способ."
+        self.assertFalse(self.worker.run_once()["write_attempted"])
+        self.assertEqual(self.repo.get_feedback("new")["error"], "followup_history_changed")
+        self.assertFalse(self.transport.write_calls)
+
+        self.assertFalse(self.repo.recover_unanswered_inventory(actor_id="tick").get("followups_recovered"))
+        self.inventory("new")
+        self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="tick")["followups_recovered"], 1)
+        self.assertEqual(self.repo.budget_status()["daily_actual_usd"], 0.04)
+        detail = self.repo.get_feedback("new")
+        self.assertEqual(detail["ai_revisions"][0]["reason"], "followup_context_recovery")
+        self.assertEqual(detail["publications"], [])
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["processing_key"], job["processing_key"])
+        history, latest = self.repo.followup_history("new")
+        self.assertNotEqual(latest, sha)
+        self.assertEqual(history["previous_public_reply"], "Попробуйте другой способ.")
+        self.repo.settle_budget(job["processing_key"], actual_cost_usd=0.05)
+        self.assertAlmostEqual(self.repo.budget_status()["daily_actual_usd"], 0.09)
+        self.repo.complete_generation(job["processing_key"], worker_id="ai",
+                                      result=successful_result(followup_history_sha256=latest))
+        self.transport.current_details["old"]["answer"]["text"] = "Третий вариант."
+        self.assertFalse(self.worker.run_once()["write_attempted"])
+        self.inventory("new")
+        self.assertFalse(self.repo.recover_unanswered_inventory(actor_id="tick").get("followups_recovered"))
+        self.assertFalse(self.transport.write_calls)
+
+    def test_pre_upgrade_unsubmitted_draft_recovers_after_parent_is_loaded(self):
+        key, _ = self.approved("old-draft")
+        self.repo.settle_budget(key, actual_cost_usd=0.03)
+        self.observe(dict(feedback("old-draft"), parentFeedbackId="parent"))
+        self.assertIsNone(self.worker.run_once())
+        self.assertEqual(self.repo.get_feedback("old-draft")["error"], "followup_history_missing")
+        self.inventory("old-draft")
+        self.assertFalse(self.repo.recover_unanswered_inventory(actor_id="tick").get("followups_recovered"))
+        self.observe(feedback("parent", answer="Попробуйте медленнее."))
+        self.assertEqual(self.repo.recover_unanswered_inventory(actor_id="tick")["followups_recovered"], 1)
+        self.assertEqual(self.repo.claim_processing_job(worker_id="ai")["parent_feedback_id"], "parent")
+        self.assertFalse(self.transport.write_calls)
+
+    def test_prior_missing_history_cannot_retry_a_review_only_fallback(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        self.observe(dict(feedback("new"), parentFeedbackId="old"))
+        key = self.repo.enqueue_processing("new", trigger_source="steady_sync", actor_id="sync")["processing_key"]
+        self.repo.claim_processing_job(worker_id="ai")
+        self.repo.record_processing_retry(key, error_code="followup_history_missing", worker_id="ai", retry_after_seconds=120)
+        self.clock.advance(121)
+        self.observe(feedback("old"))
+        self.repo.claim_processing_job(worker_id="ai")
+        _, sha = self.repo.followup_history("new")
+        self.repo.settle_budget(key, actual_cost_usd=0.07)
+        self.repo.complete_generation(key, worker_id="ai",
+                                      result=successful_result(followup_history_sha256=sha, fallback_used=True))
+        self.inventory("new")
+        self.assertFalse(self.repo.recover_unanswered_inventory(actor_id="tick").get("followups_recovered"))
+        self.assertIsNone(self.repo.claim_processing_job(worker_id="ai"))
+        self.assertEqual(self.repo.budget_status()["daily_actual_usd"], 0.07)
+        self.assertEqual(self.repo.get_feedback("new")["review_reasons"], ["fallback_used"])
+
+    def test_offset_dates_and_single_direction_links_protect_both_drafts(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        for direction in ("parent", "child"):
+            with self.subTest(direction=direction):
+                old, new = "old-" + direction, "new-" + direction
+                self.observe(dict(feedback(old, text="Были пузыри"), createdDate="2026-07-20T10:00:00+03:00",
+                                  childFeedbackId=new if direction == "parent" else ""))
+                self.observe(dict(feedback(new, text="Всё отлично"), createdDate="2026-07-20T08:00:00Z",
+                                  pros="", photoLinks=[], parentFeedbackId=old if direction == "child" else ""))
+                with self.assertRaises(AutoanswersRuntimeError) as exc:
+                    self.repo.enqueue_processing(old, trigger_source="steady_sync", actor_id="sync")
+                self.assertEqual(exc.exception.code, "superseded_by_followup")
+                self.repo.enqueue_processing(new, trigger_source="steady_sync", actor_id="sync")
+                claim = self.repo.claim_processing_job(worker_id="ai")
+                self.assertEqual(claim["parent_feedback_id"], old)
+                self.assertEqual(claim["processing_kind"], "frozen_ai")
+                history, sha = self.repo.followup_history(new)
+                self.assertIn("Были пузыри", history["previous_review_text"])
+                self.repo.settle_budget(claim["processing_key"], actual_cost_usd=0.02)
+                self.repo.complete_generation(claim["processing_key"], worker_id="ai",
+                                              result=successful_result(followup_history_sha256=sha))
+                self.assertTrue(self.worker.run_once()["write_attempted"])
+                self.transport.readbacks = [feedback(new, answer=self.transport.write_calls[-1][1])]
+                self.assertEqual(self.worker.run_once()["state"], "published")
+                self.assertEqual(self.repo.get_feedback(old)["followup_status"], "answered_via_followup")
+        self.assertEqual([key for key, _ in self.transport.write_calls], ["new-parent", "new-child"])
+
+    def test_preflight_refreshes_indirect_ancestor_even_when_intermediate_link_is_one_way(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        self.observe(dict(feedback("one", answer="Первый совет"), childFeedbackId="two"))
+        self.observe(feedback("two", answer="Второй совет"))
+        self.observe(dict(feedback("three", text="Я уже пробовала"), parentFeedbackId="two"))
+        job = self.repo.enqueue_processing("three", trigger_source="steady_sync", actor_id="sync")
+        self.repo.claim_processing_job(worker_id="ai")
+        history, sha = self.repo.followup_history("three")
+        self.assertEqual(json.loads(history["previous_review_text"])[0]["public_reply"], "Первый совет")
+        self.assertEqual(history["previous_public_reply"], "Второй совет")
+        self.repo.complete_generation(job["processing_key"], worker_id="ai",
+                                      result=successful_result(followup_history_sha256=sha))
+        self.transport.current_details["one"]["answer"]["text"] = "Изменённый совет"
+        self.assertFalse(self.worker.run_once()["write_attempted"])
+        self.assertEqual(self.repo.get_feedback("three")["error"], "followup_history_changed")
+        self.assertFalse(self.transport.write_calls)
+
+    def test_disagreeing_parents_stop_before_generation(self):
+        self.repo.update_settings(master_enabled=True, mode="auto_all", actor_id="admin")
+        self.observe(dict(feedback("one"), childFeedbackId="child"))
+        self.observe(feedback("two"))
+        self.observe(dict(feedback("child", text="Всё отлично"), parentFeedbackId="two", pros="", photoLinks=[]))
+        self.repo.enqueue_processing("child", trigger_source="steady_sync", actor_id="sync")
+        self.assertIsNone(self.repo.claim_processing_job(worker_id="ai"))
+        self.assertEqual(self.repo.get_feedback("child")["error"], "followup_link_invalid")
+        self.assertFalse(self.transport.write_calls)
+
+    def test_unverified_or_inconsistent_links_cannot_cover_parent(self):
+        self.observe(dict(feedback("a"), childFeedbackId="b"))
+        child = dict(feedback("b"), parentFeedbackId="a", state="wbRu")
+        self.observe(child)
+        self.assertEqual(self.inventory("a")["answered_via_followup"], 0)
+        self.observe(dict(child, answer={"text": "На проверке", "state": "reviewRequired"}))
+        self.assertEqual(self.inventory("a")["answered_via_followup"], 0)
+        self.observe(dict(child, answer={"text": "Спасибо"}, productDetails={"nmId": 777}))
+        self.assertEqual(self.repo.get_feedback("a")["followup_status"], "followup_link_invalid")
+        self.observe(dict(child, answer={"text": "Спасибо"}, childFeedbackId="a"))
+        self.assertEqual(self.inventory("a")["answered_via_followup"], 0)
+
     def test_fresh_preflight_external_answer_and_wbru_never_post(self) -> None:
         for state in ("answer", "wbRu"):
             with self.subTest(state=state):

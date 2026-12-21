@@ -57,6 +57,9 @@ function rewriteValidation(rawValidation, guardErrors, mustRewrite) {
         evidence: `Deterministic draft guard: ${guardError}`,
         rewrite_instruction: `Исправить детерминированное нарушение ${guardError}, сохранив classification и final_route.`
       });
+      if (guardError === "POSITIVE_ACK_MISSING") {
+        effective.rewrite_instructions.push("До жалобы один раз поблагодари за конкретную похвалу или отметь, что получилось. Не приписывай покупателю восторг.");
+      }
       effective.rewrite_instructions.push(`Исправить ${guardError}; classification и final_route неизменны.`);
     }
   }
@@ -246,7 +249,8 @@ export async function runJob(rawInput, dependencies = {}) {
 
     // This exact owner-approved class has no factual missing-item detail to
     // classify. Use the guarded clarification, preserving normal job/code audit.
-    if (isUnspecifiedMissingKit(rawInput, rawInput.media)) {
+    const followup = Boolean(reviewInput.history?.previous_review_text);
+    if (!followup && isUnspecifiedMissingKit(rawInput, rawInput.media)) {
       const replacement = missingKitReplacement({review: rawInput, media: rawInput.media,
         processingKey: idempotencyKey, existing: await store.listCaseCodes()});
       const caseCode = replacement.case_code;
@@ -302,7 +306,7 @@ export async function runJob(rawInput, dependencies = {}) {
     // frozen general SIZE_FIT escalation on this narrowly qualified decision.
     const question = applyReturnQuestionPolicy(rawClassification, reviewInput);
     const generic = question !== rawClassification;
-    if (generic || useNoframeGapReply(reviewInput, rawClassification)) {
+    if (!followup && (generic || useNoframeGapReply(reviewInput, rawClassification))) {
       const rule = generic ? RETURN_QUESTION_POLICY : NOFRAME_GAP_POLICY;
       const localReply = generic ? returnQuestionReplacement({review:reviewInput.review, media:reviewInput.media}).final_reply
         : noframeGapReply(reviewInput);

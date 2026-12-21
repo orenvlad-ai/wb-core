@@ -178,6 +178,7 @@ def main():
     check_adapter_one_submit()
     check_native_authority()
     check_real_targets()
+    check_promo_averages()
     print('web_vitrina_source_history_repair_smoke: OK')
 
 
@@ -254,6 +255,161 @@ def check_real_targets():
             assert actual[4]==contract and actual[1].root==root/'extra/web-vitrina-history/history'
             wrong={**request,'runtime_contract':str(runtime/CONTRACT_PATH)}
             expect_error(lambda:WebSourceHistoryRepairAdapter().targets(wrong,'valid-source-history'),ValueError,'contract-path-invalid')
+
+
+
+def check_promo_averages():
+    from types import SimpleNamespace
+    from apps import web_vitrina_source_history_repair_promo as promo
+    from apps.production_apply_contract import AdapterError
+    from apps.production_apply_launcher import execute
+    from apps.promo_archive_publication import _offer_totals
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        day = DAYS[0]
+        catalog, units = setup_units()
+        items = []
+        for n, count, best, pairs in [(100, 2, 500, 1), (101, 1, 400, 0), (102, 0, 0, 0)]:
+            items.append(dict(nm_id=n, snapshot_date=day, promo_candidate_count=count,
+                              promo_entry_price_best=best, promo_participation=int(pairs>0), promo_count_by_price=pairs))
+        report = dict(kind='success', snapshot_date=day, date_from=day, date_to=day, items=items,
+                      covered_count=3, requested_count=3, current_promos=2, current_promos_downloaded=2,
+                      current_promos_blocked=0, observation_quality='complete_observation',
+                      detail='archive_mode=interval_replay; usable_campaigns=2; archive_keys=10__2__one,11__3__two')
+        failure = dict(promo_id=10, date_confidence='high', validation_failure_reason='workbook_observed_after_requested_slot',
+                       coverage_dates=dict(promo_start_at=day, promo_end_at=day))
+        replay = SimpleNamespace(kind='incomplete', snapshot_date=day, diagnostics={
+            'fatal_missing_artifacts':[failure], 'artifact_validation_summary':{'fatal_missing_artifact_count':1}})
+        prices = dict(kind='success', snapshot_date=day,
+                      items=[dict(nm_id=i['nm_id'],price_seller_discounted=450) for i in items])
+        db = root/'native.sqlite3'
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE temporal_source_slot_snapshots(source_key,snapshot_date,snapshot_role,captured_at,payload_json)")
+            conn.execute("INSERT INTO temporal_source_slot_snapshots VALUES('promo_by_price',?,?,?,?)",
+                         (day, promo.ROLE, day+'T22:00:00Z', json.dumps(report)))
+            conn.execute("INSERT INTO temporal_source_slot_snapshots VALUES('prices_snapshot',?,'accepted_current_snapshot',?,?)",
+                         (day, day+'T15:00:00Z', json.dumps(prices)))
+        def add(rid, kind, group, value):
+            row = deepcopy(catalog['rows']['TOTAL|stock'])
+            row.update(row_id=rid, row_kind=kind, group_id='group:'+group)
+            catalog['rows'][rid] = row
+            catalog['order'].append(rid)
+            for unit in units.values():
+                cell = list(unit['cells']['TOTAL|stock'])
+                cell[0] = value
+                unit['cells'][rid] = cell
+                unit['members'].append(rid)
+        for item in items:
+            for metric in promo.SKU_METRICS:
+                add(f"SKU:{item['nm_id']}|{metric}", 'sku', 'empty' if item['nm_id']==102 else 'valid', item[metric])
+        name = promo.offers.AVERAGE
+        group, empty, total = ('GROUP:valid|'+name, 'GROUP:empty|'+name, 'TOTAL|'+name)
+        add(group,'group','valid','')
+        add(empty,'group','empty','')
+        add(total,'total','overview',300.0)
+        catalog['presentation'] = {'renderers':[{'renderer_id':'renderer:money:money_rub','formatter_id':'money_rub'}]}
+        source = HistoryStore(root/'store', max_store_bytes=64*1024**2)
+        vector = vector_for(units)
+        base = source.update(vector=vector, catalog=catalog, compile_day=lambda d:deepcopy(units[d]), revalidate=lambda:vector)['edition_id']
+        # A source overlay already certified different cells on this date.
+        prior = dict(patches={day:{'TOTAL|stock':[401,*units[day]['cells']['TOTAL|stock'][1:]]}}, changed_cells=1)
+        prior['claim'] = dict(contract=promo.CONTRACT, operation_id='test-previous-source', base_edition_id=base,
+            base_pointer_sha256=hashlib.sha256((source.root/'CURRENT.json').read_bytes()).hexdigest(),
+            base_objects={day:source.edition()['days'][day]}, source_observations_sha256=digest(items),
+            audited_nm_ids_by_date={day:[100,101,102]}, authority={}, patches_sha256=digest(prior['patches']),
+            presentation_catalog_id=source.edition()['catalog'], allowlisted_row_ids={day:['TOTAL|stock']},
+            native_proofs_retained=True, fresh_native_watermark_claimed=False)
+        (root/'evidence').mkdir()
+        journal = root/'evidence'/'test-previous-source.source-history-before.json'
+        journal.write_text(json.dumps({'plan':prior}))
+        base = publish_repair(source,HistoryStore(root/'prior'),prior,revalidate=lambda:True)
+        request = dict(mode=promo.MODE, dates=[day], expected_base_edition=base, maintenance_window_id='test-window',
+                       approval_reference='test', audited_nm_ids_by_date={day:[100,101,102]},
+                       expected_row_ids_by_date={day:[group,total]}, accepted_report_sha256_by_date={day:request_digest(report)},
+                       runtime_sha='a'*40, storage_manifest_sha256='b'*64, runtime_contract_sha256='c'*64, supplier_identity_sha256='d'*64)
+        class Adapter(WebSourceHistoryRepairAdapter):
+            def targets(self,request,operation):
+                return root,source,HistoryStore(root/'out'),root/'evidence'/(operation+'.json'),root/'contract',{'formula_epoch':'fixture'}
+            @contextmanager
+            def admission(self,request,runtime):yield
+            def check_window(self,request,runtime):pass
+        adapter = Adapter()
+        op = 'test-promo-history'
+        pointer = source.root/'CURRENT.json'
+        with patch.object(promo.WebSourcePublicationAdapter,'target',return_value=(root,db)), \
+                patch.object(promo.archive,'materialize_promo_result_from_archive',return_value=replay) as materialize, \
+                patch('apps.web_vitrina_source_history_repair.runtime_storage_admission'):
+            before = pointer.read_bytes()
+            def set_time(stamp):
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE temporal_source_slot_snapshots SET captured_at=? WHERE source_key='promo_by_price'",(stamp,))
+            for stamp in ('invalid', day+'T01:00:00Z', day+'T23:59:00', '2999-06-01T00:00:00Z'):
+                set_time(stamp)
+                expect_error(lambda:adapter.preview(request,op),ValueError,'closed-time-invalid')
+            set_time(day+'T22:00:00Z')
+            failure['promo_id'] = 12
+            expect_error(lambda:adapter.preview(request,op), ValueError, 'archive-omission')
+            failure['promo_id'] = 10
+            assert materialize.call_args.kwargs['sync_summary'] is not None
+            assert materialize.call_args.kwargs['price_truth'].price_by_nm_id[100] == 450
+            expect_error(lambda:promo.verify_prior_sources(source,root,source.edition(),prior['patches'],None),
+                         ValueError,'prior-target-overlap')
+            idx = promo.checked_offers(report,day)
+            assert _offer_totals(idx)[total] == 450
+            assert _offer_totals({102:idx[102]})[total] == ''
+            # An explicit zero offer count, an ineligible offer and two
+            # campaigns for one SKU contribute zero, one and one prices.
+            for field, value in [('promo_candidate_count', None), ('promo_candidate_count', 0),
+                                 ('promo_entry_price_best', float('inf')), ('promo_participation', 0)]:
+                invalid = deepcopy(report)
+                invalid['items'][0][field] = value
+                expect_error(lambda:promo.checked_offers(invalid,day),AdapterError,'unproven')
+            bad = {**request, 'expected_row_ids_by_date':{day:[total]}}
+            expect_error(lambda:adapter.preview(bad,op),ValueError,'target-drift')
+            bad = {**request, 'accepted_report_sha256_by_date':{day:'wrong'}}
+            expect_error(lambda:adapter.preview(bad,op),ValueError,'report-unproven')
+            bad = {**request, 'audited_nm_ids_by_date':{day:[100,101]}}
+            expect_error(lambda:adapter.preview(bad,op),ValueError,'roster-drift')
+            bad = deepcopy(units[day])
+            bad['cells']['SKU:101|promo_entry_price_best'][0] = 40
+            expect_error(lambda:promo.project_averages(day,bad,catalog,[100,101,102],idx),ValueError,'sku-drift')
+            bad = deepcopy(units[day])
+            bad['cells'][total][0] = 325
+            expect_error(lambda:promo.project_averages(day,bad,catalog,[100,101,102],idx),ValueError,'unexpected-average')
+            def run(action, **kwargs):
+                return execute(action=action,adapter_name='test',adapters={'test':adapter},request=request,operation_id=op,**kwargs)
+            preview = run('preview')
+            assert preview['scope']['changed_cells']==2 and before==pointer.read_bytes()
+            assert run('readback')['state']=='not_submitted'
+            submit = dict(expected_prestate=preview['prestate_sha256'],expected_candidate=preview['candidate_sha256'])
+            set_time(day+'T22:01:00Z')
+            expect_error(lambda:adapter.apply(request,op,preview), ValueError, 'cas-drift')
+            assert before==pointer.read_bytes() and run('readback')['state']=='not_submitted'
+            set_time(day+'T22:00:00Z')
+            assert run('apply',**submit)['state']=='applied'
+            new = source.edition()
+            new_ref = new['days'][day]
+            actual, new_metadata = object_rows(source,new_ref)
+            original, old_metadata = object_rows(source,source.edition(base)['days'][day])
+            assert new_metadata == old_metadata
+            assert {r for r in actual if original[r]!=actual[r]}=={total,group} and actual[empty]==original[empty]
+            for key in (total,group):
+                cell=json.loads(zlib.decompress(actual[key]))
+                assert cell[0]==450 and cell[2:5]==['money','money_rub','renderer:money:money_rub']
+            assert run('readback')['state']=='applied'
+            assert adapter.preview(request,op)['candidate_sha256']==preview['candidate_sha256']
+            assert actual['TOTAL|stock']==original['TOTAL|stock']
+            verify_retained(source,prior,source.edition(base))
+            damaged = deepcopy(prior)
+            damaged['patches'][day]['TOTAL|stock'][0] = 999
+            journal.write_text(json.dumps({'plan':damaged}))
+            assert run('readback')['state']=='ambiguous'
+            journal.write_text(json.dumps({'plan':prior}))
+            assert run('readback')['state']=='applied'
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE temporal_source_slot_snapshots SET snapshot_role='accepted_current_snapshot'")
+            assert run('readback')['state']=='ambiguous'
+            assert source.edition()['days'][day]==new_ref
 
 
 if __name__=='__main__':main()

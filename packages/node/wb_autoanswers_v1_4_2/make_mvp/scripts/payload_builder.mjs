@@ -1,4 +1,4 @@
-import {OWNER_POLICY_MARKER, ownerPolicyInstructions} from "./owner_policy.mjs";
+import {OWNER_POLICY_MARKER, ownerPolicyInstructions, followupInstructions} from "./owner_policy.mjs";
 import {REASONING_EFFORT} from "./constants.mjs";
 import {createHash} from "node:crypto";
 import {readFile} from "node:fs/promises";
@@ -60,6 +60,7 @@ export async function buildResponsesPayload(role, request, reviewId) {
     schema.required.push("owner_policy_marker");
   }
   const instructions = assets.instructions + ownerPolicyInstructions(role)
+    + followupInstructions(request.review_input?.history)
     + (role === "classifier" && noframeGapCandidate(request.review_input) ? `\nПрименимый идентификатор объяснения No Frame: [${NOFRAME_GAP_POLICY}].` : "");
   const cachePlan = await buildOptimizedInput(role, withoutEmbeddedMedia(request));
   const body = {

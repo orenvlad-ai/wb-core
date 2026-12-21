@@ -675,6 +675,7 @@ def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any)
             primary_issue=pipeline.get("primary_issue"),
             composed=True,
             review_text=_content_text(content_json, include_tags=False),
+            positive_signals=tuple(str(code) for code in pipeline.get("positive_signals") or []),
         )
     errors = list(guard["errors"])
     if not guard["passed"] and not errors:
@@ -688,9 +689,6 @@ def validate_final_owner_policy(*, result: Mapping[str, Any], content_json: Any)
     )
     if (safety_issue or _device_damage_or_injury(_content_text(content_json))) and route != "wb_return":
         errors.append("G004")
-    positives = pipeline.get("positive_signals") or []
-    if positives and not re.search(r"спасибо|благодар|рады|радует|приятно|отметили|оценили", reply, re.IGNORECASE):
-        errors.append("POSITIVE_ACK_MISSING")
     # The immutable pipeline route may be historical; it is not a second
     # decision. Only the versioned pre-writing decision can contradict a route.
     reason = str(pipeline.get("route_reason") or "")

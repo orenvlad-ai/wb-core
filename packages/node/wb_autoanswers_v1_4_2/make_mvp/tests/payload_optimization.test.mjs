@@ -107,3 +107,20 @@ test('offline typical payloads are smaller than frozen request construction for 
     assert.ok(JSON.stringify(after).length<JSON.stringify(before).length,`${role}: request size must decrease`);
   }
 });
+
+test('followup history reaches all roles as buyer data only, including rewrite', async () => {
+  const {input, writer} = await inputs();
+  input.history = {previous_review_version: "1", previous_review_text: '[{"text":"Плёнка застряла","rating":2}]',
+    previous_public_reply: "Попробуйте тянуть медленно."};
+  input.review.text = "Я и так медленно вытягивала, всё равно не вышло";
+  const validator = buildValidatorRequest(writer, {draft_reply:"Здравствуйте. Попробуйте тянуть медленно."});
+  for (const [role, request] of Object.entries({classifier: await buildClassifierRequest(input), writer, validator,
+      rewrite: buildRewriteRequest(validator, {status:"rewrite", rewrite_instructions:["Не повторять совет"]}, 1)})) {
+    const payload = await buildResponsesPayload(role, request, "child");
+    assert.match(payload.instructions, /не повторяй совет/u);
+    assert.doesNotMatch(payload.instructions, /Плёнка застряла|Попробуйте тянуть медленно/u);
+    assert.match(JSON.stringify(payload.input), /Плёнка застряла/u);
+    assert.match(JSON.stringify(payload.input), /Попробуйте тянуть медленно/u);
+    assert.match(JSON.stringify(payload.input), /Я и так медленно вытягивала/u);
+  }
+});
