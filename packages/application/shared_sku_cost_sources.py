@@ -81,13 +81,26 @@ def capture_wb_component(
     rows carry null operands; an unrelated missing SKU does not erase valid
     row evidence. The caller freezes source_digest with its own daily period.
     """
+    return _capture(db_path, day, nm_ids, version_id, connection, intake_only=False)
+
+
+def capture_wb_intake(conn, day, nm_ids, version_id):
+    """The provisional reader needs the full WB snapshot but only its own SKU provenance.
+
+    Use a distinct contract so this narrower proof can never enter the shared cost book.
+    """
+    return _capture(None, day, nm_ids, version_id, conn, intake_only=True)
+
+
+def _capture(db_path, day, nm_ids, version_id, connection, *, intake_only):
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError("exact_business_date_required")
     requested = sorted({_quantity(value) for value in nm_ids})
     if not requested or requested[0] <= 0:
         raise ValueError("positive_requested_nm_ids_required")
     result: dict[str, Any] = {
-        "contract": CONTRACT, "business_date": day, "complete": False,
+        "contract": "vitrina_intake_snapshot_v1" if intake_only else CONTRACT,
+        "business_date": day, "complete": False,
         "authority_complete": False, "reason": "", "version_id": version_id or "",
         "requested_nm_ids": requested, "rows": [],
         "quantity_basis": "wb_stock_plus_to_customer_plus_from_customer",
@@ -100,9 +113,11 @@ def capture_wb_component(
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
+        marks = ("json_object('wb_snapshot',json_extract(source_watermarks_json,'$.wb_snapshot')) "
+                 "AS source_watermarks_json" if intake_only else "source_watermarks_json")
         versions = [dict(row) for row in conn.execute(
             f"SELECT version_id,cutover_id,status,business_effective_date,published_at,"
-            f"created_at,effective_at,plan_fingerprint,source_watermarks_json FROM {P}warehouse_functional_versions "
+            f"created_at,effective_at,plan_fingerprint,{marks} FROM {P}warehouse_functional_versions "
             "WHERE cutover_id='warehouse_functional_cutover_v1' AND status='good' "
             "AND business_effective_date=? "
             + ("AND version_id=? " if version_id is not None else "")
@@ -160,11 +175,15 @@ def capture_wb_component(
         if (not integrity["raw_to_canonical_mapping_matches"]
                 or integrity["exact_duplicate_count"] or integrity["source_key_duplicate_count"]):
             raise ValueError("wb_snapshot_raw_canonical_mismatch")
+        # Still check the entire published balance roster against this snapshot.
+        operands = ("CASE WHEN nm_id IN (" + ",".join("?" for _ in requested) +
+                    ") THEN provenance_json END AS provenance_json" if intake_only else "provenance_json")
         balances = [dict(row) for row in conn.execute(
             f"SELECT version_id,warehouse_key,nm_id,quantity,wac_rub,capital_rub,"
             "cost_covered_quantity,quality,certified,wb_quantity,wb_in_way_to_client,"
-            f"wb_in_way_from_client,provenance_json FROM {P}warehouse_functional_balances "
-            "WHERE version_id=? AND warehouse_key='wb' ORDER BY nm_id", (version["version_id"],),
+            f"wb_in_way_from_client,{operands} FROM {P}warehouse_functional_balances "
+            "WHERE version_id=? AND warehouse_key='wb' ORDER BY nm_id",
+            (*requested, version["version_id"]) if intake_only else (version["version_id"],),
         )]
         evidence["balances"] = balances
         by_nm = {int(row["nm_id"]): row for row in balances}

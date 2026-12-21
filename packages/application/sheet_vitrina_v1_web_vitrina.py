@@ -354,6 +354,14 @@ class SheetVitrinaV1WebVitrinaBlock:
         from packages.application.fulfillment_capital import Basis, KEYS, OTHER, TOTAL_KEYS, apply_capital, seal
         requested = output_row_ids
         if self.group_blocks and output_row_ids is not None and any(
+            rid.startswith("GROUP:") and rid.endswith("|total_our_wb_unit_cost_rub") for rid in output_row_ids
+        ):
+            # Even a one-group request needs the native template and dated
+            # SKU costs before the provisional intake can complete its weight.
+            output_row_ids = output_row_ids.union(
+                {"TOTAL|total_our_wb_unit_cost_rub"},
+                (f"SKU:{item.nm_id}|our_wb_unit_cost_rub" for item in current_state.config_v2 if item.enabled))
+        if self.group_blocks and output_row_ids is not None and any(
             rid.startswith("GROUP:") and rid.partition("|")[2] in (
                 FUNNEL_CTR_METRIC_KEY, FUNNEL_TOTAL_OPEN_CARD_METRIC_KEY, FUNNEL_TOTAL_VIEW_METRIC_KEY)
             for rid in output_row_ids
