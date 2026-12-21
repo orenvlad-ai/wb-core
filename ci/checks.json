@@ -2105,6 +2105,9 @@
         "packages/application/operator_policy_history.py",
         "packages/application/management_tax.py",
         "packages/application/vitrina_incident_rematerialization.py",
+        "packages/application/warehouse_wb_receipt_cost.py",
+        "packages/application/web_vitrina_wb_districts.py",
+        "packages/contracts/stocks_block.py",
         "packages/application/wb_incident_policy.py"
       ],
       "commands": [
