@@ -8340,7 +8340,6 @@
       ai_complaint_fit: 156,
       ai_category: 180,
       ai_reason: 260,
-      ai_confidence: 130,
       answer_status: 112,
       nm_id: 112,
       supplier_article: 140,
@@ -8379,7 +8378,6 @@
       ["ai_complaint_fit_label", "Подходит для жалобы"],
       ["ai_category_label", "Категория AI"],
       ["ai_reason", "Причина AI / текст ситуации"],
-      ["ai_confidence_label", "Уверенность AI"],
       ["feedback_id", "ID отзыва"],
       ["match_status", "Match status"],
       ["match_score", "Match score"],
@@ -22120,8 +22118,7 @@
           video_count: Number(row.video_count || 0),
           ai_complaint_fit_label: String(result.complaint_fit_label || ""),
           ai_category_label: feedbacksAiCategoryLabel(result),
-          ai_reason: feedbacksAiReasonText(result),
-          ai_confidence_label: String(result.confidence_label || "")
+          ai_reason: feedbacksAiReasonText(result)
         };
       });
     }
@@ -22503,7 +22500,7 @@
 	        return false;
 	      }
 	      const decision = feedbacksAiResult(row);
-	      return !!decision && ["yes", "review"].includes(decision.complaint_fit) && !feedbacksComplaintRecordForRow(row);
+	      return !!decision && decision.complaint_fit === "yes" && !feedbacksComplaintRecordForRow(row);
 	    }
 
 	    function feedbacksSelectableRows() {
@@ -23327,7 +23324,7 @@
         const stats = schedule.last_stats || {};
         const when = value => escapeHtml(formatScheduleTimestampDisplay(value, schedule.timezone, {suppressTimezone: true, noSeconds: true}) || "—");
         const labels = {
-          completed: "Завершено", no_new_feedbacks: "Новых отзывов нет", no_low_rating_feedbacks: "Нет оценок 1–2",
+          completed: "Завершено", no_new_feedbacks: "Новых отзывов нет", no_low_rating_feedbacks: "Нет подходящих оценок",
           no_ai_candidates: "Нет оснований", error: "Ошибка", hard_cap_reached: "Лимит исчерпан",
           submit_unconfirmed: "Отправка не подтверждена", status_sync_failed: "Не удалось сверить статус",
           running: "Идёт проверка", queued: "В очереди", skipped_maintenance: "Пауза на время работ"
@@ -23388,22 +23385,22 @@
         category_disagreement: "Разные категории", basis_disagreement: "Разные основания",
         evidence_disagreement: "Не совпали цитаты", variant_not_distinct: "Неясно, какой вариант получен",
         model_not_distinct: "Расхождение моделей не доказано", absence_not_explicit: "Отсутствие товара не доказано",
-        expanded_limit: "Заполнены места расширенной группы", skipped_due_to_hard_cap: "Достигнут лимит", unsupported_evidence: "Недостаточно подтверждений"
+        tags_only: "Только теги", media_unavailable: "Не удалось проверить вложения",
+        missing_media_evidence: "Нет подтверждения по вложениям", unverified_quote: "Цитата не найдена",
+        unverified_description: "Не удалось подтвердить текст жалобы", skipped_due_to_hard_cap: "Достигнут лимит", unsupported_evidence: "Недостаточно подтверждений"
       };
       const reasonText = Object.keys(reasonCounts).map(function(key) {
         return (reasonLabels[key] || key) + " — " + reasonCounts[key];
       }).join(" · ");
-      const funnel = ["В окне 1–2★ " + Number(run.low_rating_feedbacks_count || 0)];
-      if (audit) funnel.push("Проверено ИИ " + Number(audit.analyzed), "Предварительно " + Number(audit.shortlisted),
-                             "Сверено по фактам " + Number(audit.facts), "Вторая проверка ИИ " + Number(audit.second_pass));
+      const currentPolicy = audit && audit.policy === "wb-complaints-v5";
+      const funnel = [(currentPolicy ? "В окне 1–3★ " : "В окне ") + Number(run.low_rating_feedbacks_count || 0)];
+      if (audit) funnel.push("Проверено ИИ " + Number(audit.analyzed || 0));
+      if (audit && audit.media) funnel.push("С вложениями " + Number(audit.media));
       funnel.push("Отобрано " + Number(run.ai_candidates_count || 0));
-      const verdict = {yes: "да", review: "проверить", no: "нет", standard: "основной отбор", expanded: "расширенный отбор"};
-      const basis = {direct: "Нарушение в тексте", different_model: "Другая модель",
-                     different_variant: "Другой вид стекла", no_product: "Пустая упаковка", none: "Нет основания"};
       const decisions = (audit && Array.isArray(audit.cases) ? audit.cases : []).map(function(item) {
-        const second = item.verification === "fact" ? "сверка факта" : verdict[item.second];
+        const send = ["send", "standard", "expanded"].includes(item.result);
         const line = [item.nm_id ? "Арт. " + item.nm_id : "", item.feedback_id,
-          basis[item.basis], verdict[item.first], second, verdict[item.result] || reasonLabels[item.result] || item.result];
+          send ? "Подать" : (item.result === "media_unavailable" ? "Не проверено" : "Пропустить"), send ? FEEDBACKS_WB_CATEGORY_LABELS[item.category] : reasonLabels[item.result]];
         return "<li>" + escapeHtml(line.filter(Boolean).join(" · ")) + "</li>";
       }).join("");
       const detail = decisions ? '<details data-complaint-decisions><summary>Решения по отзывам</summary><ol>' +
@@ -23629,7 +23626,7 @@
       const cards = complaints.loaded && complaints.summary ? [
         {label: "Доля одобрений", value: decided ? (100 * accepted / decided).toLocaleString("ru-RU", {maximumFractionDigits: 1}) + "%" : "—", detail: decided ? accepted + " из " + decided + " решений" : "Пока нет решений"},
         {label: "Ждут ответа", value: Number(summary.waiting_response || 0), detail: "На проверке WB"},
-        {label: "Одобрено", value: accepted, detail: "Отзыв скрыт"},
+        {label: "Одобрено", value: accepted, detail: "Жалоба удовлетворена"},
         {label: "Отклонено", value: Number(summary.rejected || 0), detail: "Отзыв оставлен"},
         {label: "Ошибки", value: Number(summary.error || 0), detail: "Нужна проверка"}
       ] : [];
@@ -23653,19 +23650,11 @@
         return "<p><strong>" + escapeHtml(label) + "</strong> · " + escapeHtml(rate) + " · одобрено " + wins + " из " +
           decisions + " · ждут ответа " + waiting + " · ошибок " + errors + "</p>";
       }
-      const groups = summary.by_selection || {};
-      const methods = summary.by_verification || {};
-      const breakdown = outcomeLine("Основной", groups.standard) + outcomeLine("Расширенный", groups.expanded);
-      const checks = outcomeLine("ИИ и сверка факта", methods.fact) + outcomeLine("Две проверки ИИ", methods.paired);
-      const grounds = Object.values(summary.by_basis || {}).map(group => outcomeLine(group.label, group)).join("");
       const categories = Object.entries(summary.by_category || {}).map(([label, group]) => outcomeLine(label, group)).join("");
-      if (breakdown) {
+      if (categories) {
         feedbacksComplaintsSummaryNode.insertAdjacentHTML("beforeend",
-          '<details class="feedbacks-fold" data-complaint-groups style="grid-column:1/-1"><summary>Результаты отбора</summary>' +
-          breakdown + (checks ? "<h4>По способу проверки</h4>" + checks : "") +
-          (grounds ? "<h4>По основанию жалобы</h4>" + grounds : "") +
-          (categories ? "<h4>По категории WB</h4>" + categories : "") +
-          '<span class="research-result-note">Только автоподачи по текущим правилам. Доля одобрений считается по решениям WB. Один отзыв входит в каждую разбивку.</span></details>');
+          '<details class="feedbacks-fold" data-complaint-groups style="grid-column:1/-1"><summary>Решения WB по причинам жалоб</summary>' +
+          categories + '<span class="research-result-note">Автоподачи по текущим правилам. Доля одобрений считается по решениям WB.</span></details>');
       }
     }
 
@@ -23847,7 +23836,6 @@
         ["ai_complaint_fit", "Подходит для жалобы"],
         ["ai_category", "Категория"],
         ["ai_reason", "Причина"],
-        ["ai_confidence", "Уверенность"],
         ["answer_status", "Статус"],
         ["nm_id", "Артикул WB"],
         ["supplier_article", "Артикул продавца"],
@@ -23973,9 +23961,6 @@
       }
       if (key === "ai_reason") {
         return '<td class="feedbacks-ai-cell feedbacks-text-cell"><span class="feedbacks-text-clip">' + escapeHtml(feedbacksAiReasonText(result) || "—") + "</span></td>";
-      }
-      if (key === "ai_confidence") {
-        return '<td class="feedbacks-ai-cell">' + escapeHtml(result.confidence_label || "—") + "</td>";
       }
       return '<td class="feedbacks-ai-cell">—</td>';
     }

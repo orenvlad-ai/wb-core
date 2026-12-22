@@ -2585,9 +2585,14 @@ def bind_cursor_evidence(api_row, rows, cursor):
             or any(norm(expected[k]) != norm(candidate.get(k + "_snippet")) for k in expected)):
         cursor["identity_incomplete"] = True
         return
+    network_images = set(candidate.get("media_fingerprints") or [])
+    if network_images and not network_images.issubset(api_row.get("media_fingerprints") or []):
+        cursor["identity_incomplete"] = True
+        return
     cursor.update({key: candidate.get(key) for key in
                    ("feedback_id", "review_datetime", "rating", "nm_id", "supplier_article")})
     cursor["cursor_verified"] = True
+    cursor["has_review_media"] = bool(candidate.get("photo_count") or candidate.get("video_count"))
     cursor["display_tags"] = tags
 
 
@@ -2639,16 +2644,29 @@ def find_visible_actionable_row(
         if not _identity_allowed(row, target):
             continue
         tags = expected_ui.get("display_tags")
-        if not (_matches_complete_buyer_text(api_row, row) or (tags and _matches_complete_buyer_text(api_row, row, tags))):
-            continue
         proof = score_visible_row_against_exact_cursor(row, expected_ui)
         if not proof["cursor_confirmed_visible_row"]:
+            continue
+        text_match = _matches_complete_buyer_text(api_row, row) or (tags and _matches_complete_buyer_text(api_row, row, tags))
+        proof_field = "text_exact"
+        if not any(str(api_row.get(k) or "").strip() for k in ("text", "pros", "cons")):
+            # No buyer text to bind the row. Even with a unique, verified cursor
+            # ID, require the exact visible review attachment and all three fields.
+            visible = set(row.get("media_fingerprints") or [])
+            if (not visible or not visible.issubset(api_row.get("media_fingerprints") or [])
+                    or not expected_ui.get("has_review_media") or not proof["exact_visible_row"]
+                    or "nm_id" not in proof["matched_fields"]
+                    or (not text_match and any(row.get(k) for k in
+                        ("text_snippet", "comment_snippet", "pros_snippet", "cons_snippet")))):
+                continue
+            proof_field = "media_exact"
+        elif not text_match:
             continue
         match = match_one_api_row(dict(api_row), [row])
         cursor_confirmed_candidates.append({"row": row, "match": {
             **match, "match_status": "exact", "safe_for_future_submit": True,
-            "matched_fields": [*proof["matched_fields"], "text_exact", "cursor_feedback_id"],
-            "reason": "full buyer text and visible row match the identified WB record",
+            "matched_fields": [*proof["matched_fields"], proof_field, "cursor_feedback_id"],
+            "reason": "buyer text or attachment and visible row match the identified WB record",
         }})
     if len(cursor_confirmed_candidates) == 1:
         return cursor_confirmed_candidates[0]
@@ -3151,8 +3169,7 @@ def summarize_ai_result(result: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": str(result.get("confidence") or ""),
         "confidence_label": str(result.get("confidence_label") or ""),
         "evidence": safe_text(str(result.get("evidence") or ""), 240),
-        **{key: result[key] for key in ("policy", "selection_group", "basis", "verification", "initial_fit",
-                                         "initial_confidence", "model", "prompt_sha256") if result.get(key)},
+        **{key: result[key] for key in ("policy", "model", "prompt_sha256") if result.get(key)},
     }
 
 

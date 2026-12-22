@@ -40,7 +40,7 @@ class FakeAiBlock:
         self.statuses = statuses
         self.calls: list[list[str]] = []
 
-    def analyze(self, payload: dict[str, object], *, verify=False) -> dict[str, object]:
+    def analyze(self, payload: dict[str, object], *, automatic=False) -> dict[str, object]:
         rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
         ids = [str((row or {}).get("feedback_id") or "") for row in rows if isinstance(row, dict)]
         self.calls.append(ids)
@@ -49,10 +49,10 @@ class FakeAiBlock:
             "results": [
                 {
                     "feedback_id": feedback_id,
-                    "complaint_fit": "yes" if verify else self.statuses.get(feedback_id, "no"),
+                    "complaint_fit": "yes" if self.statuses.get(feedback_id) in ("yes", "review") else "no",
                     "reason": "Описан другой товар «test feedback».",
                     "category": "not_about_product",
-                    "confidence": "high",
+                    "category_label": "Отзыв не относится к товару",
                     "evidence": "test feedback",
                     "basis": "direct",
                 }
@@ -270,10 +270,10 @@ def _assert_run_filters_ai_and_skips_existing_journal() -> None:
     current_now = [datetime(2026, 5, 8, 6, 0, tzinfo=timezone.utc)]
     rows = [
         _row("new-yes", "2026-05-08T06:00:00Z", 1),
-        _row("new-review", "2026-05-08T06:01:00Z", 2),
+        _row("new-review", "2026-05-08T06:01:00Z", 3),
         _row("new-no", "2026-05-08T06:02:00Z", 1),
         _row("existing", "2026-05-08T06:03:00Z", 1),
-        _row("cap-skip", "2026-05-08T06:04:00Z", 1),
+        _row("over-old-cap", "2026-05-08T06:04:00Z", 1),
     ]
     with TemporaryDirectory(prefix="auto-complaints-run-") as tmp:
         runtime_dir = Path(tmp)
@@ -294,10 +294,11 @@ def _assert_run_filters_ai_and_skips_existing_journal() -> None:
             submitted_payloads.append(data)
             return {
                 "contract_name": "sheet_vitrina_v1_feedbacks_complaints_submit_job",
-                "aggregate": {"submitted_count": 2, "skipped_count": 0, "error_count": 0},
+                "aggregate": {"submitted_count": 3, "skipped_count": 0, "error_count": 0},
                 "rows": [
                     {"feedback_id": "new-yes", "submitted": True, "submit_clicked": True},
                     {"feedback_id": "new-review", "submitted": True, "submit_clicked": True},
+                    {"feedback_id": "over-old-cap", "submitted": True, "submit_clicked": True},
                 ],
                 "status_sync": {"aggregate": {"statuses_updated": 0}},
             }
@@ -306,7 +307,7 @@ def _assert_run_filters_ai_and_skips_existing_journal() -> None:
         block = SheetVitrinaV1FeedbacksAutoComplaintsBlock(
             runtime_dir=runtime_dir,
             feedbacks_block=FakeFeedbacksBlock(rows),  # type: ignore[arg-type]
-            feedbacks_ai_block=FakeAiBlock({"new-yes": "yes", "new-review": "review", "new-no": "no", "existing": "yes", "cap-skip": "yes"}),  # type: ignore[arg-type]
+            feedbacks_ai_block=FakeAiBlock({"new-yes": "yes", "new-review": "review", "new-no": "no", "existing": "yes", "over-old-cap": "yes"}),  # type: ignore[arg-type]
             complaints_block=complaints,
             now_factory=lambda: current_now[0],
         )
@@ -329,22 +330,22 @@ def _assert_run_filters_ai_and_skips_existing_journal() -> None:
             raise AssertionError(f"due tick must start one run: {tick}")
         runs = block.list_runs()["runs"]
         run = runs[0]
-        if run["status"] != "hard_cap_reached":
-            raise AssertionError(f"cap overflow must be explicit controlled status: {run}")
+        if run["status"] != "completed":
+            raise AssertionError(f"scheduled selection must not be capped: {run}")
         if run["loaded_feedbacks_count"] != 5 or run["low_rating_feedbacks_count"] != 5 or run["ai_candidates_count"] != 4:
             raise AssertionError(f"run counters mismatch: {run}")
-        if run["submitted_count"] != 2:
+        if run["submitted_count"] != 3:
             raise AssertionError(f"fake submit must count submitted rows: {run}")
         reasons = run["reason_counts"]
-        if reasons.get("already_journaled_confirmed") != 1 or reasons.get("skipped_due_to_hard_cap") != 1:
+        if reasons.get("already_journaled_confirmed") != 1 or reasons.get("skipped_due_to_hard_cap"):
             raise AssertionError(f"existing journal and cap skips must be counted: {reasons}")
-        if run["already_confirmed_count"] != 1 or run["skipped_hard_cap_count"] != 1:
+        if run["already_confirmed_count"] != 1 or run["skipped_hard_cap_count"] != 0:
             raise AssertionError(f"detailed counters must split already-confirmed and hard cap: {run}")
-        if not submitted_payloads or submitted_payloads[0]["feedback_ids"] != ["new-yes", "new-review"]:
+        if not submitted_payloads or submitted_payloads[0]["feedback_ids"] != ["new-yes", "new-review", "over-old-cap"]:
             raise AssertionError(f"auto job must submit only safe selected ids through guarded submit: {submitted_payloads}")
         schedules = block.build_schedules()["schedules"]
         if not schedules[0]["last_success_at"]:
-            raise AssertionError(f"controlled hard-cap run must advance last_success_at: {schedules[0]}")
+            raise AssertionError(f"complete uncapped run must advance last_success_at: {schedules[0]}")
         second = block.run_due_schedules_sync()
         if second["status"] != "no_due_schedules":
             raise AssertionError(f"repeated tick must not duplicate completed due run: {second}")

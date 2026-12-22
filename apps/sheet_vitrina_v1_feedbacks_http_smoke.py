@@ -278,7 +278,7 @@ def main() -> None:
     expected_headers = [
         "Дата", "Оценка", "nmId", "Артикул", "Товар", "Текст отзыва", "Теги отзыва", "Плюсы", "Минусы",
         "Есть ответ", "Ответ продавца", "Фото", "Видео", "Подходит для жалобы", "Категория AI",
-        "Причина AI", "Уверенность AI", "ID отзыва",
+        "Причина AI", "ID отзыва",
     ]
     if workbook_rows[0] != expected_headers or len(workbook_rows) != 2:
         raise AssertionError(f"feedbacks export workbook mismatch: {workbook_rows}")

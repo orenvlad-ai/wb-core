@@ -1,6 +1,7 @@
 """End-to-end local complaint selection with synthetic reviews. No seller or OpenAI I/O."""
+import base64
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -45,25 +46,19 @@ class Provider:
         return [MODEL, "gpt-5.5"]
 
     def analyze_batch(self, *, prompt, model, rows, schema):
-        assert model == MODEL and schema == ai.analysis_json_schema()
-        verify = prompt.endswith(ai.VERIFY_PROMPT)
-        self.batches.append((verify, [row["feedback_id"] for row in rows]))
+        assert model == MODEL and schema == ai.analysis_json_schema(visual=any(r.get("_images") for r in rows))
+        self.batches.append(rows)
         results = []
         for row in rows:
             assert "answer_text" not in row and "initial_fit" not in row
             key = row["feedback_id"]
-            if key.startswith("variant-"):
-                assert not verify and "different_variant" in prompt
-                results.append(dict(feedback_id=key, complaint_fit="review", evidence=row["text"],
-                    basis="different_variant", category="not_about_product", confidence="medium",
-                    reason=f'Просим сверить «{row["text"]}» с названием товара.'))
-                continue
-            fit = "no" if key == "negative" else ("yes" if verify and key != "uncertain" else "review")
-            quote = "посторонняя цитата" if key == "invented" else "На куртке разошёлся шов"
-            results.append(dict(feedback_id=key, complaint_fit=fit, evidence=quote, basis="direct",
-                confidence="medium" if key.startswith("medium") else ("low" if key == "weak" else "high"),
-                category="spam_ad_text" if verify and key == "disagreement" else "not_about_product",
-                reason=f"На карточке стекла обсуждается одежда «{quote}»."))
+            quote = "посторонняя цитата" if key == "invented" else row["text"]
+            result = dict(feedback_id=key, send=key != "negative", quote=quote, category="not_about_product",
+                          reason=f'Просим сверить «{quote}» с названием товара.')
+            if row.get("_images"):
+                result.update(visual="Посторонний предмет", category="unrelated_media",
+                              reason="На фото посторонний предмет. Просим проверить вложение.")
+            results.append(result)
         return list(reversed(results)), {"model": MODEL}
 
 
@@ -98,39 +93,37 @@ class Complaints(TestCase):
             self.assertEqual(store.read().model, "gpt-5.5")
             self.assertFalse(store.read().upgraded)
 
-    def test_two_pass_and_negative_cache(self):
-        raw = _normalize_feedback_row({"id":"excluded","text":"Только доставка", "excludedFromRating":{
-            "isExcluded":True,"reasons":["notProduct"]}})
-        rows = [feedback(k) for k in ("verified", "negative", "weak", "uncertain", "disagreement", "invented")]
-        rows += [raw, feedback("tags", text="", review_tags=["Качество"]), feedback("old", has_newer_feedback=True)]
+    def test_binary_decision_and_negative_cache(self):
+        rows = [feedback("yes"), feedback("negative"), feedback("invented"),
+                feedback("superseded", has_newer_feedback=True), feedback("excluded", excluded_from_rating=True),
+                feedback("tags", text="", review_tags=["Плохое качество"]), feedback("outside", product_valuation=4)]
         counts = Counter()
         results = self.block._analyze_rows(rows, counts)
-        self.assertEqual([r["feedback_id"] for r in results], ["verified"])
-        self.assertEqual([x for verify, keys in self.provider.batches if verify for x in keys],
-                         ["verified", "weak", "uncertain", "disagreement", "invented"])
-        self.assertEqual(sum(counts.values()), 8)
-        self.assertEqual(counts["category_disagreement"], 1)
-        self.assertEqual(counts["unverified_quote"], 1)
-        before = len(self.provider.batches)
+        self.assertEqual([r["feedback_id"] for r in results], ["yes"])
+        self.assertEqual(len(self.provider.batches), 1)
+        self.assertEqual(counts, dict(unverified_quote=1, already_excluded_from_rating=1, superseded_feedback=1,
+                                      tags_only=1, rating_out_of_scope=1, no_violation=1))
         self.block._analyze_rows([rows[1]], counts)
-        self.assertEqual(len(self.provider.batches), before)
+        self.assertEqual(len(self.provider.batches), 1)
         self.assertEqual(counts["unchanged_negative"], 1)
         self.block._analyze_rows([dict(rows[1], pros="уточнение")], counts)
         self.ai.save_prompt({"prompt": "custom", "model": MODEL})
         self.block._analyze_rows([rows[1]], counts)
-        self.assertEqual(len(self.provider.batches), before + 2)
-        frozen = {"ai_by_id": {"verified": results[0]}}
+        self.assertEqual(len(self.provider.batches), 3)
+        frozen = {"ai_by_id": {"yes": results[0]}}
         self.assertFalse(policy.validate_selection(frozen, dict(rows[0], answer_text="Спасибо")))
         for changes in (dict(text="Товар"), dict(nm_id=1), dict(excluded_from_rating=True), dict(review_tags=["Брак"])):
             self.assertTrue(policy.validate_selection(frozen, dict(rows[0], **changes)))
-        self.assertTrue(policy.validate_selection({}, rows[0]))
+        for changes in (dict(policy="wb-complaints-v4"), dict(complaint_fit="review"), dict(reason="Не подавать жалобу"),
+                        dict(category_label="Другая причина"), dict(reason="Номер для связи +79991234567")):
+            self.assertTrue(policy.validate_selection({"ai_by_id":{"yes":dict(results[0], **changes)}}, rows[0]))
 
-    def test_broader_selection_priority_and_quota(self):
-        self.source.rows = [feedback(k) for k in ("medium1", "medium2", "medium3", "verified")]
+    def test_all_selected_and_manual_contract(self):
+        self.source.rows = [feedback(str(i), product_valuation=1+i%3) for i in range(24)]
         requests = []
         def fake_submit(payload):
             ids = payload["feedback_ids"]
-            requests.append(ids)
+            requests.append(payload)
             return {"aggregate": {"submitted_count": len(ids)}, "rows": [
                 {"feedback_id": key, "submitted": True, "submit_clicked": True} for key in ids]}
         self.complaints.submit_runner = fake_submit
@@ -138,136 +131,191 @@ class Complaints(TestCase):
         schedule = self.block.store.read()["schedules"][0]
         self.block._start_run(schedule, trigger_source="scheduled", due_at=NOW, async_run=False)
         run = self.block.list_runs()["runs"][0]
-        self.assertEqual(requests, [["verified", "medium1", "medium2"]], run)
-        self.assertEqual(run["reason_counts"]["expanded_limit"], 1)
-        self.assertEqual(run["submitted_count"], 3)
-        self.assertEqual({r["selection_group"] for r in run["attempts"]}, {"standard", "expanded"})
+        self.assertEqual(run["submitted_count"], 24, run)
+        self.assertEqual(requests[0]["feedback_ids"], [str(i) for i in range(24)])
+        self.assertEqual(requests[0]["stars"], [1,2,3])
+        self.assertEqual(requests[0]["max_submit"], 24)
+        self.assertFalse(run["hard_cap_reached"])
+        frozen = complaints.dispatch.ComplaintDispatch(self.root).selection(requests[0]["run_id"])
+        self.assertEqual(complaints._validate_submit_selected_payload(requests[0], frozen=frozen)["max_submit"],24)
+        for changed in (dict(stars=[1,2,3,4]), dict(max_submit=25), dict(feedback_ids=["unselected"])):
+            with self.assertRaises(ValueError):
+                complaints._validate_submit_selected_payload(dict(requests[0], **changed), frozen=frozen)
+        with self.assertRaises(ValueError):
+            complaints._validate_submit_selected_payload(requests[0])
 
-    def test_specific_review_grounds_and_evidence(self):
-        def evaluate(text, basis, category, product="Защитное стекло iPhone 17 Pro",
-                     first=None, second=None, changes=None):
-            row = feedback("f", product_name=product, text=text)
-            result = dict(feedback_id="f", category=category, confidence="medium", basis=basis, evidence=text,
-                          complaint_fit="review", reason=f"Просим проверить «{text}».")
-            pair = policy.paired_result(row, {**result, **(first or {})}, {**result, **(second or {})})
-            frozen = {"ai_by_id": {"f": pair}}
-            return policy.validate_selection(frozen, {**row, **(changes or {})}), pair, row
-        model = ("Заказала на 18 про", "different_model", "not_about_product")
-        empty = ("В упаковке нет стекла", "no_product", "other")
-        for case in (model, empty):
-            blocker, result, row = evaluate(*case)
-            self.assertFalse(blocker, result)
-            self.assertIn(f"«{case[0]}»", result["reason"])
-            self.assertEqual(result["selection_group"], "expanded")
-            for invalid in ({"complaint_fit":"no"}, {"confidence":"low"}, {"category":"spam_ad_text"},
-                            {"basis":"direct"}, {"reason":"Жалобу не подавать"}, {"evidence":"другая фраза"}):
-                self.assertTrue(evaluate(*case, first=invalid)[0])
-                self.assertTrue(evaluate(*case, second=invalid)[0])
-            self.assertTrue(evaluate(*case, changes=dict(excluded_from_rating=True))[0])
-        for title in ("Стекло iPhone 17 Pro/18 Pro", "Стекло iPhone 18 Pro", "Защитное стекло"):
-            self.assertTrue(evaluate(*model, product=title)[0])
-        for text in ("На 18 день треснуло", "Не подошло", "На 17 про"):
-            self.assertTrue(evaluate(text, *model[1:])[0])
-        for text in ("Пришло битое", "Не было салфеток", "Не пустая коробка", "Сломалось при установке"):
-            self.assertTrue(evaluate(text, *empty[1:])[0])
-        for text, case, quote in (
-            ("Не пустая коробка", empty, "пустая коробка"),
-            ("У стекла нет олеофобного покрытия. Упаковка хорошая.", empty, "стекла нет"),
-            ("Внутри коробки нет стекла для камеры, а стекло для экрана на месте.", empty, "нет стекла"),
-            ("В упаковке нет стекла для камеры", empty, "В упаковке нет стекла"),
-            ("В упаковке нет стекла, стекло было в чехле", empty, "В упаковке нет стекла"),
-            ("В коробке нет стекла, но второе стекло целое", empty, "нет стекла"),
-            ("Самого стекла нет, оно маленькое", empty, "стекла нет"),
-            ("Написано, что подходит на 18 про", model, "на 18 про"),
-            ("Брала на 18 про, а раньше на 17 про", model, "на 18 про"),
-            ("Выслали не на 18 про", model, "на 18 про"),
-        ):
-            partial = dict(evidence=quote)
-            self.assertTrue(evaluate(text, *case[1:], first=partial, second=partial)[0], text)
-        self.assertTrue(evaluate("На 13 про", *model[1:], product="Стекло iPhone 13/13 Pro/14/17e")[0])
-        self.assertTrue(evaluate("отлично", "direct", "other", second={"complaint_fit":"yes"})[0])
-        direct = ("На куртке шов", "direct", "not_about_product")
-        self.assertTrue(evaluate(*direct)[0])
-        self.assertFalse(evaluate(*direct, first={"complaint_fit":"yes"})[0])
-        self.assertFalse(evaluate(*direct, second={"complaint_fit":"yes"})[0])
-        self.assertTrue(evaluate(model[0], *direct[1:], first={"complaint_fit":"yes"})[0])
-        for title in ("Стекло iPhone 17 Pro / Pro Max", "Стекло iPhone 17 Pro и 17 Pro Max"):
-            self.assertTrue(evaluate("Для iPhone 17 Pro Max края отходят", *model[1:], product=title)[0])
-        final = {"complaint_fit":"yes", "confidence":"high"}
-        self.assertTrue(evaluate(*direct, first={"evidence":"Выдуманная фраза"}, second=final)[0])
-        self.assertTrue(evaluate(*direct, first={"evidence":"куртке"},
-                                 second=dict(final, evidence="шов", reason="Описание «шов»"))[0])
-        for text, quote in (("Пришла пустая коробка", "пустая коробка"), ("В упаковке нет стекла", "нет стекла")):
-            high = dict(final, evidence=quote, reason=f"Проверить «{quote}»")
-            self.assertEqual(evaluate(text, *direct[1:], first=high, second=high)[0], "no_product_basis_required")
-        abuse = dict(final, evidence="вы идиоты", reason="Оскорбление «вы идиоты».")
-        blocker, data, _ = evaluate("Пришла пустая коробка, вы идиоты!", "direct", "threats_insults",
-                                    first=abuse, second=abuse)
-        self.assertFalse(blocker)
-        self.assertEqual(data["selection_group"], "standard")
-        for text in ("Пришла пустая коробка", "В упаковке нет стекла", "Всё есть, а самого стекла нет"):
-            self.assertFalse(evaluate(text, *empty[1:])[0], text)
+    def test_large_selected_window_uses_durable_operation(self):
+        ids = [f"generated-review-{i:05d}" for i in range(700)]
+        self.source.rows = [feedback(k, text="Комментарий покупателя " * 4) for k in ids]
+        def accept(payload):
+            frozen = complaints.dispatch.ComplaintDispatch(self.root).selection(payload["run_id"])
+            checked = complaints._validate_submit_selected_payload(payload, frozen=frozen)
+            self.assertEqual(checked["feedback_ids"], ids)
+            self.assertEqual(checked["max_submit"], len(ids))
+            return {"aggregate": {"submitted_count": len(ids)}, "rows": [
+                {"feedback_id": key, "submitted": True, "submit_clicked": True} for key in ids]}
+        self.complaints.submit_runner = accept
+        self.block.store.save_schedules([{"id":"daily", "enabled":True}])
+        self.block._start_run(self.block.store.read()["schedules"][0], trigger_source="scheduled",
+                              due_at=NOW, async_run=False)
+        run = self.block.list_runs()["runs"][0]
+        self.assertEqual(run["submitted_count"], len(ids), run.get("sanitized_error_message"))
 
-    def test_selection_in_journal_and_measured_outcomes(self):
-        from apps.seller_portal_feedbacks_complaint_dry_run_plan import build_candidate_records
-        rows = [feedback("medium1"), feedback("verified")]
-        decisions = self.block._analyze_rows(rows, Counter())
-        indexed = {r["feedback_id"]: r for r in decisions}
-        candidates = build_candidate_records(rows, indexed, list(indexed))
-        for row, candidate in zip(rows, candidates):
-            record = submit.journal_record_for_submit(row, candidate, {}, status="waiting_response", run_id="fixture")
-            self.complaints.journal.create_or_update(record)
-        self.complaints.journal.create_or_update(_record("legacy", "старый", "Другое"))
-        self.complaints.journal.update_status("medium1", status="satisfied", status_sync_run_id="fixture")
-        data = self.complaints.journal.list_records()
-        expanded = next(x for x in data if x["feedback_id"] == "medium1")
-        self.assertEqual((expanded["selection_group"], expanded["initial_fit"], expanded["selection_model"]),
-                         ("expanded", "review", MODEL))
-        self.assertEqual(len(expanded["selection_prompt_sha256"]), 64)
-        summary = complaints._summary(data)
-        self.assertEqual(summary["total"], 3)
-        self.assertEqual(summary["by_selection"]["expanded"]["satisfied"], 1)
-        self.assertEqual(summary["by_selection"]["standard"]["waiting_response"], 1)
-        self.assertEqual(sum(sum(v.values()) for v in summary["by_selection"].values()), 2)
+    def test_old_job_without_an_accepted_version_is_not_expanded(self):
+        with patch.object(self.block.store, "update_run", side_effect=lambda k,v:v):
+            for source in ({}, {"dispatch_schedule":{"selection_policy":"wb-complaints-v4"}}):
+                result = self.block._run_locked("legacy", {}, source, hard_cap=5, storage_state_path="")
+                self.assertEqual(result["blocker_reason"], "old_complaint_policy")
+        self.assertFalse(self.source.calls)
 
-    def test_single_verdict_requires_independent_fact_and_fresh_version(self):
-        glass = "Стекло антишпион для iPhone 17 Pro"
-        variant = "Пришло обычное глянцевое стекло по цене анти шпиона"
-        def check(text, basis, title=glass, **changes):
-            row = feedback("id", text=text, product_name=title, excluded_from_rating=False)
-            vote = dict(feedback_id="id", complaint_fit="review", evidence=text, basis=basis,
-                        category="other" if basis == "no_product" else "not_about_product",
-                        confidence="medium", reason=f"Проверьте «{text}».")
-            return policy.fact_checked_result(row, {**vote, **changes}), row
+    def test_evidence_required_and_related_context(self):
+        rows = [feedback("negative", nm_id=1, order_status="buyout", _order_time="first"),
+                feedback("also", nm_id=2, order_status="buyout", _order_time="second"),
+                feedback("distant", nm_id=3, created_at="2026-05-08T06:03:02Z")]
+        self.block._analyze_rows(rows[:1], Counter())
+        result = self.block._analyze_rows(rows, Counter())
+        self.assertEqual(len(result),2)
+        seen = self.provider.batches[-1]
+        self.assertEqual(len(seen),3)  # new cross-card context invalidates cached rejection
+        self.assertEqual(seen[0]["same_text_on_other_cards"][0]["nm_id"],2)
+        self.assertFalse(seen[0]["same_text_on_other_cards"][0]["same_order_time"])
+        self.assertFalse(seen[2]["same_text_on_other_cards"])
+        self.assertTrue(all("_order_time" not in row for row in seen))
+        with self.assertRaisesRegex(Exception, "invalid binary"):
+            ai._validated_results([{"feedback_id":"yes","send":"false"}],expected_rows=[feedback("yes")])
 
-        for text, basis in ((variant, "different_variant"), ("В упаковке нет стекла", "no_product"),
-                            ("Заказала на 18 про", "different_model")):
-            result, row = check(text, basis)
-            self.assertIsNotNone(result, text)
-            frozen = {"ai_by_id": {"id": result}}
-            self.assertEqual((result["verification"], result["selection_group"]), ("fact", "expanded"))
-            self.assertFalse(policy.validate_selection(frozen, dict(row, is_answered=True)))
-            self.assertTrue(policy.validate_selection(frozen, dict(row, text=text + " Исправлено")))
-            for changes in (dict(complaint_fit="no"), dict(confidence="low"), dict(evidence="Чужая цитата"),
-                            dict(feedback_id="other"), dict(reason="Жалобу не подавать")):
-                self.assertIsNone(check(text, basis, **changes)[0])
-            negative = dict(result, reason="Нет оснований для жалобы. Личный опыт покупателя")
-            self.assertFalse(policy.fact_checked_result(row, negative))
-            for initial, final in ((negative, result), (result, negative)):
-                self.assertTrue(policy.decision_blocker(row, policy.paired_result(row, initial, final)))
-            for changes in (dict(excluded_from_rating=True), dict(excluded_from_rating=None),
-                            dict(is_followup=True), dict(has_newer_feedback=True)):
-                self.assertIsNone(policy.fact_checked_result(dict(row, **changes), result))
-        for text in ("Антишпион не работает", "Пришло как обычное стекло вместо антишпиона",
-                     "Не пришло обычное стекло вместо антишпиона", "Возможно, " + variant,
-                     "Как будто " + variant, "В прошлый раз " + variant, variant + "?"):
-            self.assertIsNone(check(text, "different_variant")[0], text)
-        self.assertFalse(check("Думала, что " + variant + ", но ошиблась", "different_variant", evidence=variant)[0])
-        self.assertFalse(check("Пустая коробка. Стекло лежало отдельно", "no_product", evidence="Пустая коробка")[0])
-        for title in ("Обычное стекло", "Стекло без антишпиона", "Стекло обычное / антишпион"):
-            self.assertIsNone(check(variant, "different_variant", title)[0])
-        self.assertIsNone(check("Не заказала на 18 про", "different_model")[0])
-        self.assertIsNone(check("В упаковке нет стекла для камеры", "no_product")[0])
+    def test_media_only_review_and_fresh_attachment_binding(self):
+        link = "https://mow-feedback-uuid-01-cdn-01.geobasket.ru/a.webp"
+        original = {"id":"photo","productValuation":1,"photoLinks":[{"fullSize":link}],
+                    "excludedFromRating":{"isExcluded":False},"productDetails":{"nmId":123}}
+        row = _normalize_feedback_row(original, complaint_input=True)
+        public = _normalize_feedback_row(original)
+        self.assertNotIn("geobasket",json.dumps(public))
+        from packages.adapters import wb_feedbacks_media as media
+        image = base64.b64decode("UklGRhoAAABXRUJQVlA4TA4AAAAvAUAAAAcQEf0PRET/Aw==")
+        with patch.object(media, "_read", return_value=image):
+            chosen = self.block._analyze_rows([row], Counter())
+        self.assertEqual(len(chosen),1)
+        self.assertNotIn("image_url",json.dumps(chosen))
+        self.assertNotIn(link,json.dumps(chosen))
+        self.assertEqual(chosen[0]["category"],"unrelated_media")
+        for category in ("threats_insults", "profanity", "spam_ad_text", "other"):
+            unsupported = dict(chosen[0], category=category, category_label=policy.CATEGORY_LABELS[category],
+                               reason="Здесь содержатся угрозы продавцу, просим проверить отзыв.")
+            self.assertEqual(policy.decision_blocker(row, unsupported), "unverified_quote")
+        snap = {"ai_by_id":{"photo":chosen[0]}}
+        self.assertEqual(policy.validate_selection(snap,public),"")
+        changed = _normalize_feedback_row(dict(original,photoLinks=[{"fullSize":link+"2.webp"}]))
+        self.assertEqual(policy.validate_selection(snap,changed),"complaint_selection_stale")
+        record = dict(chosen[0], visual="")
+        self.assertTrue(policy.decision_blocker(row,record))
+        # Requests to the operator API cannot supply images or initiate URL fetching.
+        self.ai.analyze({"rows":[dict(public, text="На куртке разошёлся шов", _images=["untrusted"], _wb_media=link)]})
+        self.assertNotIn("_images", self.provider.batches[-1][0])
+
+    def test_unsupported_media_isolated_and_bounded(self):
+        from packages.adapters import wb_feedbacks_media as media
+        row = _normalize_feedback_row({"id":"bad","productValuation":2, "text":"Чужой товар",
+            "photoLinks":[{"fullSize":"https://example.invalid/a.webp"}]}, complaint_input=True)
+        counts = Counter()
+        with patch.object(media.request,"build_opener",side_effect=AssertionError("untrusted domain")):
+            chosen = self.block._analyze_rows([row,feedback("valid")],counts)
+        self.assertEqual(counts["media_unavailable"],1)
+        self.assertEqual([r["feedback_id"] for r in chosen],["valid"])
+        with patch.object(media, "_read",return_value=b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\nseg.ts\n#EXT-X-ENDLIST"):
+            with self.assertRaises(media.MediaUnavailable):
+                media._frames("https://videofeedback09.wbbasket.ru/a.m3u8", 42)
+
+    def test_partial_media_failure_does_not_advance_success(self):
+        from packages.adapters import wb_feedbacks_media as media, openai_feedbacks_ai as provider
+        from packages.application import sheet_vitrina_v1_feedbacks_auto_complaints as auto
+        row = feedback("image", photo_count=1, media_key="key")
+        self.block.store.save_schedules([{"id":"daily", "enabled":True}])
+        sent = []
+        def submit_batch(payload):
+            sent.extend(payload["feedback_ids"])
+            return {"aggregate":{"submitted_count":1}, "rows":[{"feedback_id":"ok","submitted":True}]}
+        self.complaints.submit_runner = submit_batch
+        self.source.rows = [row]
+        self.block._start_run(self.block.store.read()["schedules"][0], trigger_source="scheduled",
+                              due_at=NOW, async_run=False)
+        first = self.block.list_runs()["runs"][0]
+        self.assertEqual(first["blocker_reason"], "media_unavailable")
+        self.assertFalse(self.block.store.read()["schedules"][0]["last_success_at"])
+        self.assertFalse(sent)
+        # A different failure between two media reads must not erase the
+        # original lower bound before the very first success.
+        self.block.now_factory = lambda: NOW + timedelta(days=1)
+        with patch.object(self.source, "build", side_effect=ValueError("incomplete source")):
+            self.block._start_run(self.block.store.read()["schedules"][0], trigger_source="scheduled",
+                                  due_at=NOW + timedelta(days=1), async_run=False)
+        self.assertEqual(self.block.store.read()["schedules"][0]["last_status"], "window_fetch_failed")
+        self.source.rows.append(feedback("ok"))
+        self.block.now_factory = lambda: NOW + timedelta(days=2)
+        original = self.provider.analyze_batch
+        def classify(**kwargs):
+            if kwargs["rows"][0].get("_images"):
+                provider._check_image_error(400, {"error":{"code":"invalid_image_format"}})
+            return original(**kwargs)
+        with patch.object(auto,"load_images",return_value=[{"type":"input_image"}]), \
+             patch.object(self.provider,"analyze_batch",side_effect=classify):
+            self.block._start_run(self.block.store.read()["schedules"][0], trigger_source="scheduled",
+                                  due_at=NOW + timedelta(days=2), async_run=False)
+        self.assertEqual(sent, ["ok"])
+        self.assertFalse(self.block.store.read()["schedules"][0]["last_success_at"])
+        with patch.object(media, "_read", return_value=b"RIFF0000WEBPimage"):
+            with self.assertRaisesRegex(media.MediaUnavailable, "format"):
+                media.load_images(media.ReviewMedia(("test",), ""), photo_count=1, video_count=0)
+        with patch.object(auto,"load_images",return_value=[{"type":"input_image"}]), \
+             patch.object(self.provider,"analyze_batch",side_effect=provider.OpenAiFeedbacksAnalysisError("API unavailable")):
+            with self.assertRaisesRegex(ai.SheetVitrinaV1FeedbacksAiError, "API unavailable"):
+                self.block._analyze_rows([row], Counter())
+
+    def test_rate_limit_between_media_including_rejected_first_image(self):
+        from packages.adapters import openai_feedbacks_ai as provider
+        from packages.application import sheet_vitrina_v1_feedbacks_auto_complaints as auto
+        self.ai.min_analyze_interval_seconds = 3.0
+        clock = [100.0]
+        self.block.sleep_fn = lambda seconds: clock.append(clock[-1] + seconds)
+        rows = [feedback(k, text="", photo_count=1, media_key=k) for k in ("bad", "ok")]
+        original = self.provider.analyze_batch
+        def analyze(**kwargs):
+            if kwargs["rows"][0]["feedback_id"] == "bad":
+                raise provider.OpenAiFeedbacksImageError("bad image")
+            return original(**kwargs)
+        with patch.object(ai.time, "monotonic", side_effect=lambda:clock[-1]), \
+             patch.object(self.provider, "analyze_batch", side_effect=analyze), \
+             patch.object(auto,"load_images",return_value=[{"type":"input_image"}]):
+            results = self.block._analyze_rows(rows, Counter())
+        self.assertEqual([item["feedback_id"] for item in results], ["ok"])
+        self.assertEqual(clock, [100.0,103.0])
+
+    def test_extended_retry_reads_bounded_contiguous_windows(self):
+        self.block.store.save_schedules([{"id":"daily", "enabled":True}])
+        schedule = dict(self.block.store.read()["schedules"][0], last_success_at="2026-01-01T00:00:00Z")
+        self.block._start_run(schedule, trigger_source="scheduled", due_at=NOW, async_run=False)
+        periods = [(datetime.fromisoformat(p["date_from"]), datetime.fromisoformat(p["date_to"])) for p in self.source.calls]
+        self.assertEqual(len(periods), 3)
+        self.assertTrue(all((b-a).days < 62 for a,b in periods))
+        self.assertTrue(all(a[1]+timedelta(days=1) == b[0] for a,b in zip(periods,periods[1:])))
+        self.assertEqual(periods[-1][1].date(), NOW.date())
+
+    def test_video_frames_are_bound_to_one_id_only(self):
+        from packages.adapters import wb_feedbacks_media as media
+        refs = media.ReviewMedia((), "https://videofeedback09.wbbasket.ru/a.m3u8")
+        frame = b"\xff\xd8image\xff\xd9"
+        with patch.object(media, "_read",side_effect=[b"#EXTM3U\nseg.ts\n#EXT-X-ENDLIST",b"segments"]), \
+             patch.object(media.subprocess, "run", return_value=SimpleNamespace(stdout=frame*3)) as run:
+            images = media.load_images(refs,photo_count=0,video_count=1)
+        self.assertEqual(len(images),3)
+        self.assertNotIn("https",str(run.call_args))
+        payload = OpenAiFeedbacksAnalysisProvider()._build_payload(prompt="prompt",model=MODEL,
+            rows=[{"feedback_id":"one","_images":images}],schema=ai.analysis_json_schema(visual=True),
+            include_temperature=True)
+        content = payload["input"][1]["content"]
+        self.assertNotIn("base64",content[0]["text"])
+        self.assertIn("feedback_id=one",content[1]["text"])
+        self.assertEqual(content[2:],images)
 
     def test_transient_read_restarts_both_streams_never_a_write(self):
         source = Mock()
@@ -331,7 +379,7 @@ class Complaints(TestCase):
                         blocker="ambiguous_feedback_row", target_row_unresolved=True)]}
             self.assertEqual([r["feedback_id"] for r in api_rows], ["variant-live"])
             self.assertEqual(config.target_feedback_id, "variant-live")
-            self.assertEqual(candidates[0]["ai"]["verification"], "fact")
+            self.assertEqual(candidates[0]["ai"]["policy"], policy.POLICY_VERSION)
             receipt = dict(feedback_id=config.target_feedback_id, submit_clicked=True, submit_success=True,
                            selected_category=ai.CATEGORY_LABELS["not_about_product"], submit_result="submitted")
             journal.create_or_update(submit.journal_record_for_submit(
@@ -346,7 +394,7 @@ class Complaints(TestCase):
             self.block._start_run(schedule, trigger_source="scheduled", due_at=NOW, async_run=False)
         result = self.block.list_runs()["runs"][0]
         self.assertEqual((result["error_count"], result["submit_confirmed_count"]), (2, 1), result)
-        self.assertEqual([call.args[0].target_feedback_id for call in clicks.call_args_list], ["unresolved", "variant-live"])
+        self.assertEqual([call.args[0].target_feedback_id for call in clicks.call_args_list], ["variant-live", "unresolved"])
         sync.assert_called_once()
         self.assertFalse(self.block.store.read()["schedules"][0]["last_success_at"])
         self.assertEqual(len(refreshed.calls), 3)
@@ -355,25 +403,24 @@ class Complaints(TestCase):
                              ("2026-05-08", "2026-05-08", "all"))
         audit = result["selection_audit"]
         self.assertNotIn("cases", audit)
-        self.assertEqual([audit[k] for k in ("analyzed", "shortlisted", "facts", "second_pass")], [4, 3, 1, 2])
+        self.assertEqual([audit[k] for k in ("analyzed", "media")], [4,0])
         cases = self.block.get_run(result["run_id"])["run"]["selection_audit"]["cases"]
         self.assertEqual({r["feedback_id"]: r["result"] for r in cases},
-                         {"negative": "no_violation", "variant-live": "expanded", "stale": "standard", "unresolved": "standard"})
+                         {"negative": "no_violation", "variant-live": "send", "stale": "send", "unresolved": "send"})
         self.assertNotIn("стекло", json.dumps(cases, ensure_ascii=False))
         journal = self.complaints.journal
         summary = complaints._summary(journal.list_records())
-        self.assertEqual(summary["by_verification"]["fact"]["waiting_response"], 1)
+        self.assertEqual(summary["by_category"][ai.CATEGORY_LABELS["not_about_product"]]["waiting_response"], 1)
         response = {"session": {"live_supplier_context": {"supplier_id": "seller"}}}
         _apply_status_updates(response, journal, journal.list_records(), {"answered": {"rows": [
             {"feedback_id": "variant-live", "decision_label": "approved"}]}}, run_id="wb", strict_identity=True)
         summary = complaints._summary(journal.list_records())
-        self.assertEqual(summary["by_basis"]["different_variant"]["satisfied"], 1)
+        self.assertNotIn("by_selection", summary)
         self.assertEqual(summary["by_category"][ai.CATEGORY_LABELS["not_about_product"]]["satisfied"], 1)
-        self.assertEqual(summary["by_verification"]["fact"]["waiting_response"], 0)
-        self.assertEqual(summary["by_selection"]["expanded"]["satisfied"], 1)
+        self.assertEqual(summary["waiting_response"], 0)
 
     def test_distinct_skip_counts(self):
-        counts = _attempt_counters([{"action": "already_journaled_confirmed"}, {"action": "skipped_expanded_limit"}],
+        counts = _attempt_counters([{"action": "already_journaled_confirmed"}, {"action": "skipped_due_to_wb_ui_unavailable_or_not_actionable"}],
                                    selected_count=0, submit_report={})
         self.assertEqual(counts["skipped_existing_confirmed_count"], 1)
         self.assertEqual(counts["skipped_other_count"], 1)
@@ -659,6 +706,45 @@ class Complaints(TestCase):
                 self.assertTrue(resolver.find_exact_visible_dom_row(page, api, expected_ui=ui)["row"])
                 page.locator("td div").evaluate("el => el.textContent='Комментарий: Не пришло обычное стекло вместо антишпиона'")
                 self.assertFalse(resolver.find_exact_visible_dom_row(page, api, expected_ui=ui)["row"])
+            browser.close()
+
+    def test_anonymous_image_requires_visible_matching_wb_attachment(self):
+        from apps import seller_portal_feedbacks_complaint_dry_run_plan as dry
+        from apps import seller_portal_feedbacks_actionable_resolver as resolver
+        link = "https://mow-feedback-uuid-01-cdn-01.geobasket.ru/review/a.webp"
+        api = _normalize_feedback_row({"id":"photo","productValuation":1,"createdDate":NOW.isoformat(),
+            "photoLinks":[{"fullSize":link}],"productDetails":{"nmId":12345678}})
+        network = {"id":"photo", "createdDate":int(NOW.timestamp()*1000), "valuation":1,
+                   "productInfo":{"wbArticle":12345678}, "feedbackInfo":{"photos":[link]}}
+        cursor = {}
+        dry.bind_cursor_evidence(api,[resolver.seller_portal_network_feedback_to_ui_row(network,is_answered=False)],cursor)
+        self.assertTrue(cursor.get("cursor_verified"))
+        changed = dict(network, feedbackInfo={"photos":[{"fullSize": link.replace("a.webp", "b.webp")}]})
+        conflict = {}
+        dry.bind_cursor_evidence(api,[resolver.seller_portal_network_feedback_to_ui_row(changed,is_answered=False)],conflict)
+        self.assertTrue(conflict.get("identity_incomplete"))
+        with sync_playwright() as pw:
+            browser = launch_complaint_test_browser(pw)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.abort())
+            page.set_content(f"""<table><tr data-testid="Base-table-row" role="button">
+                <td>08.05.2026 в 13:00</td><td><button>12345678</button></td>
+                <td><button aria-label="1 из 5">1 из 5</button></td>
+                <td><img width="48" height="48" src="{link}"></td><td><button>Меню</button></td>
+                </tr></table>""")
+            row = scout.extract_visible_feedback_rows(page, max_rows=10)[0]
+            self.assertNotIn(link, json.dumps(row))
+            def match(visible, ui=cursor):
+                return dry.find_visible_actionable_row(api,[visible],expected_ui=ui)["row"]
+            self.assertTrue(match(row), (row,cursor))
+            for change in (dict(media_fingerprints=[]), dict(media_fingerprints=["other"]),
+                           dict(rating=""), dict(nm_id="87654321"), dict(text_snippet="Другая строка")):
+                self.assertFalse(match(dict(row, **change)))
+            self.assertFalse(match(row,conflict))
+            self.assertFalse(match(row,dict(cursor,anonymous_conflict=True)))
+            self.assertFalse(match(row,dict(cursor,has_review_media=False)))
+            page.locator("img").evaluate("el => el.src = el.src.replace('a.webp', 'b.webp')")
+            self.assertFalse(page.locator("tr").evaluate("el => el.__wbCoreSameFeedback()"))
             browser.close()
 
     def test_recycled_row_and_direct_tab_redirects(self):

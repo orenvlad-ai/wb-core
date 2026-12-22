@@ -579,9 +579,8 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             if run:
                 run = {**run, "status": "no_ai_candidates", "loaded_feedbacks_count": 1,
                        "low_rating_feedbacks_count": 1, "selection_audit": {
-                           "analyzed": 1, "shortlisted": 1, "facts": 0, "second_pass": 1,
-                           "cases": [{"feedback_id": "demo<id>", "basis": "different_model", "first": "review",
-                                      "second": "no", "result": "not_confirmed"}]}}
+                           "analyzed": 1, "policy": "wb-complaints-v5", "media": 1,
+                           "cases": [{"feedback_id": "demo<id>", "result": "no_violation"}]}}
             identity = parse_qs(urlparse(route.request.url).query).get("operation_id", [""])[0]
             if identity:
                 if route.request.method != "GET":
@@ -742,7 +741,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             decisions = page.locator("[data-complaint-decisions]")
             decisions.locator("summary").click()
             assert "Проверено ИИ 1" in page.locator("[data-complaint-funnel]").text_content()
-            assert "demo<id> · Другая модель · проверить · нет · Не подтверждено" in decisions.inner_text()
+            assert "demo<id> · Пропустить · Нет основания" in decisions.inner_text()
             if complaints_sync_requests:
                 raise AssertionError("complaints status sync must not auto-run on page load")
             page.locator("[data-feedbacks-subtab='complaints']").click()
@@ -759,10 +758,9 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             groups = page.locator("[data-complaint-groups]")
             assert not groups.evaluate("node => node.open")
             groups.locator("summary").click()
-            assert "Расширенный · нет решений" in groups.inner_text()
+            assert "Отзыв не относится к товару · нет решений" in groups.inner_text()
             assert "ждут ответа 1" in groups.inner_text()
-            assert "Другой вид стекла · нет решений" in groups.inner_text()
-            assert "ИИ и сверка факта · нет решений" in groups.inner_text()
+            assert "Расширенный" not in groups.inner_text() and "Основной" not in groups.inner_text()
             for expected in ("Категория WB", "Текст жалобы", "Текст отзыва"):
                 if expected not in complaints_header_text:
                     raise AssertionError(f"complaints table must render {expected!r}; header={complaints_header_text!r}")
@@ -799,7 +797,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 raise AssertionError("complaints table must refresh after fake status sync completion")
             if "Отклонена" not in page.locator("[data-feedbacks-complaints-table]").inner_text():
                 raise AssertionError("complaints table must render refreshed rows after status sync")
-            assert "Расширенный · 0% · одобрено 0 из 1" in groups.text_content()
+            assert "Отзыв не относится к товару · 0% · одобрено 0 из 1" in groups.text_content()
             page.locator("[data-feedbacks-subtab='reviews']").click()
             page.wait_for_selector('[data-feedbacks-subpanel="reviews"]:not([hidden])')
             try:
@@ -914,7 +912,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 raise AssertionError(f"feedbacks fixture must render 24 table rows, got {row_count}")
             if not page.locator("[data-feedbacks-table-scroll]").evaluate("node => node.scrollHeight > node.clientHeight"):
                 raise AssertionError("feedbacks table must use an internal scroll container")
-            for expected_header in ("Подходит для жалобы", "Категория", "Причина", "Уверенность"):
+            for expected_header in ("Подходит для жалобы", "Категория", "Причина"):
                 if expected_header not in page.locator("[data-feedbacks-table] thead").inner_text():
                     raise AssertionError(f"feedbacks table must include AI header {expected_header!r}")
             if "Теги" not in page.locator("[data-feedbacks-table] thead").inner_text():
@@ -1328,10 +1326,8 @@ def _complaints_payload(*, status_label: str = "Ждёт ответа") -> dict[
         "summary": {
             "total": 1,
             "waiting_response": waiting_count,
-            "by_selection": {"expanded": {"waiting_response": waiting_count, "rejected": rejected_count}},
-            "by_verification": {"fact": {"waiting_response": waiting_count, "rejected": rejected_count}},
-            "by_basis": {"different_variant": {"label": "Другой вид стекла", "waiting_response": waiting_count,
-                                                  "rejected": rejected_count}},
+            "by_category": {"Отзыв не относится к товару": {
+                "waiting_response": waiting_count, "rejected": rejected_count}},
             "satisfied": 0,
             "rejected": rejected_count,
             "error": 0,

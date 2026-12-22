@@ -21,7 +21,7 @@ from uuid import uuid4
 from apps.seller_portal_automation_guard import current_lock_status, busy_response_payload
 from packages.application import feedback_complaints_dispatch as dispatch
 from packages.application.feedback_complaints_readback import browser_wait_reason
-from packages.application.feedback_complaints_policy import BASIS_LABELS, GROUP_LABELS, POLICY_VERSION
+from packages.application.feedback_complaints_policy import POLICY_VERSION
 
 
 CONTRACT_NAME = "sheet_vitrina_v1_feedbacks_complaints"
@@ -80,8 +80,6 @@ COMPLAINT_TABLE_COLUMNS = [
     ("ai_complaint_fit_label", "Подходит для жалобы"),
     ("ai_category_label", "Категория AI"),
     ("ai_reason", "Причина AI / текст ситуации"),
-    ("ai_confidence_label", "Уверенность AI"),
-    ("selection_group_label", "Отбор"),
     ("feedback_id", "ID отзыва"),
     ("match_status", "Match status"),
     ("match_score", "Match score"),
@@ -1184,7 +1182,7 @@ def _scoped_submit_busy(actor,now_factory):
     return result
 
 
-def _validate_submit_selected_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _validate_submit_selected_payload(payload: Mapping[str, Any], *, frozen=None) -> dict[str, Any]:
     if payload.get('request_key') and set(payload)-SUBMIT_SOURCE_FIELDS-{'request_key','requested_by','run_id'}:
         raise ValueError('unsupported_complaint_request_fields')
     for field in ('request_key','account_id'):
@@ -1202,12 +1200,20 @@ def _validate_submit_selected_payload(payload: Mapping[str, Any]) -> dict[str, A
             feedback_ids.append(feedback_id)
     if not feedback_ids:
         raise ValueError("feedback_ids must contain at least one non-empty feedback_id")
-    if len(feedback_ids) > SUBMIT_JOB_MAX_SELECTED_IDS:
+    # Manual API requests always retain the bounded operator contract. Only a
+    # durable automatic operation can authorize its exact complete selection.
+    automatic = bool(frozen and frozen.get("policy") == POLICY_VERSION)
+    if automatic and (feedback_ids != frozen["selected_ids"] or payload.get("max_submit") != len(feedback_ids)
+                      or frozen["hard_cap"] != len(feedback_ids) or set(frozen["ai_by_id"]) != set(feedback_ids)
+                      or payload.get("stars") != frozen["stars"] or payload.get("date_from") != frozen["date_from"]
+                      or payload.get("date_to") != frozen["date_to"]):
+        raise ValueError("complaint_accepted_send_budget_conflict")
+    if not automatic and len(feedback_ids) > SUBMIT_JOB_MAX_SELECTED_IDS:
         raise ValueError(f"feedback_ids hard cap is {SUBMIT_JOB_MAX_SELECTED_IDS}")
     max_submit = _safe_int(payload.get("max_submit") or 1)
     if max_submit < 1:
         raise ValueError("max_submit must be positive")
-    if max_submit > SUBMIT_JOB_MAX_SUBMIT_HARD_CAP:
+    if not automatic and max_submit > SUBMIT_JOB_MAX_SUBMIT_HARD_CAP:
         raise ValueError(f"max_submit hard cap is {SUBMIT_JOB_MAX_SUBMIT_HARD_CAP}")
     date_from = _safe_text(payload.get("date_from"), 40)
     date_to = _safe_text(payload.get("date_to"), 40)
@@ -1239,7 +1245,9 @@ def _validate_submit_selected_payload(payload: Mapping[str, Any]) -> dict[str, A
         "is_answered": _safe_text(payload.get("is_answered") or "all", 20) or "all",
         "max_api_rows": max(1, _safe_int(payload.get("max_api_rows") or 100)),
     }
-    if len(json.dumps(_submit_request_operands(normalized), ensure_ascii=False, indent=2).encode('utf-8')) > SUBMIT_JOB_SOURCE_MAX_BYTES:
+    # Only manual jobs persist this request in the size-limited JSON receipt.
+    # Scheduled IDs have already been compared to the immutable SQLite snapshot.
+    if not automatic and len(json.dumps(_submit_request_operands(normalized), ensure_ascii=False, indent=2).encode('utf-8')) > SUBMIT_JOB_SOURCE_MAX_BYTES:
         raise ValueError('complaint_source_exceeds_bound')
     return normalized
 
@@ -1269,10 +1277,15 @@ def _run_guarded_submit_selected_for_runtime(
     except Exception as exc:  # pragma: no cover - import fallback
         raise SheetVitrinaV1FeedbacksComplaintsError(f"submit runner unavailable: {exc}") from exc
 
-    request_payload = _validate_submit_selected_payload(payload)
+    frozen = None
+    if payload.get("requested_by") == "auto_complaints":
+        frozen = dispatch.ComplaintDispatch(runtime_dir).selection(payload.get("run_id"))
+        if not frozen:
+            raise dispatch.ComplaintDeferred("complaint_automatic_selection_missing")
+    request_payload = _validate_submit_selected_payload(payload, frozen=frozen)
     run_id = str(request_payload.get("run_id") or _new_submit_run_id(now_factory)).strip()
     selected_ids = list(request_payload.get("feedback_ids") or [])
-    max_submit = min(SUBMIT_JOB_MAX_SUBMIT_HARD_CAP, _safe_int(request_payload.get("max_submit") or 1))
+    max_submit = request_payload["max_submit"]
     retry_errors = bool(request_payload.get("retry_errors"))
     output_root = DEFAULT_OUTPUT_ROOT if Path("/opt/wb-core-runtime/state").exists() else LOCAL_OUTPUT_ROOT
     report: dict[str, Any] = {
@@ -1289,7 +1302,7 @@ def _run_guarded_submit_selected_for_runtime(
             "is_answered": request_payload.get("is_answered"),
             "max_api_rows": request_payload.get("max_api_rows"),
             "max_submit": max_submit,
-            "hard_max_submit": SUBMIT_JOB_MAX_SUBMIT_HARD_CAP,
+            "hard_max_submit": max_submit if frozen else SUBMIT_JOB_MAX_SUBMIT_HARD_CAP,
         },
         "events": [_submit_event("job_started", message="Submit job started", status="running")],
         "rows": [],
@@ -1363,9 +1376,16 @@ def _run_guarded_submit_selected_for_runtime(
             from packages.application.feedback_complaints_readback import exact_fresh_confirmation
             proof = exact_fresh_confirmation(fresh_report, feedback_id=feedback_id,
                 seller_id=seller_id, request_id=request_id)
-            queue.confirm_effect(feedback_id, proof)
-            journal.update_status(feedback_id, status=proof['status'], status_sync_run_id=request_id,
-                last_error='', checked_at=proof['observed_at'])
+            # Keep the intent readback-only until BOTH local writes have succeeded.
+            # A failed journal write must not strand the rest of this operation.
+            try:
+                updated = journal.update_status(feedback_id, status=proof['status'], status_sync_run_id=request_id,
+                    last_error='', checked_at=proof['observed_at'])
+                if not updated:
+                    raise ValueError("missing complaint intent in journal")
+                queue.confirm_effect(feedback_id, proof)
+            except Exception as exc:
+                raise dispatch.ComplaintDeferred('complaint_reconcile_persist_failed:' + feedback_id) from exc
             existing = journal.find_by_feedback_id(feedback_id)
             effect = queue.effect(feedback_id)
         if effect and effect['state'] == 'confirmed' and effect['operation_id'] == run_id:
@@ -2038,7 +2058,6 @@ def _normalize_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "ai_category_label": _safe_text(record.get("ai_category_label"), 180),
         "ai_reason": _safe_text(record.get("ai_reason"), 1000),
         "selection_group": _safe_text(record.get("selection_group"), 20),
-        "selection_group_label": GROUP_LABELS.get(str(record.get("selection_group") or ""), ""),
         "selection_basis": _safe_text(record.get("selection_basis"), 40),
         "selection_verification": _safe_text(record.get("selection_verification"), 20),
         "selection_policy": _safe_text(record.get("selection_policy"), 40),
@@ -2094,30 +2113,15 @@ def _normalize_bool_unknown(value: Any) -> bool | str:
 
 def _summary(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     counts = {status: 0 for status in COMPLAINT_STATUS_IDS}
-    by_selection = {key: counts.copy() for key in GROUP_LABELS}
-    by_basis = {}
-    by_verification = {}
     by_category = {}
     for row in rows:
         status = str(row.get("complaint_status") or "")
         if status in counts:
             counts[status] += 1
-            group = row.get("selection_group")
-            if group in by_selection and row.get("selection_policy") == POLICY_VERSION:
-                by_selection[group][status] += 1
-                basis = row.get("selection_basis")
-                if basis in BASIS_LABELS:
-                    by_basis.setdefault(basis, {"label": BASIS_LABELS[basis], **dict.fromkeys(counts, 0)})[status] += 1
-                category = row.get("wb_category_label")
-                if category:
-                    by_category.setdefault(category, dict.fromkeys(counts, 0))[status] += 1
-                method = row.get("selection_verification")
-                if method in ("fact", "paired"):
-                    by_verification.setdefault(method, dict.fromkeys(counts, 0))[status] += 1
+            category = row.get("wb_category_label")
+            if category and row.get("selection_policy") == POLICY_VERSION:
+                by_category.setdefault(category, dict.fromkeys(counts, 0))[status] += 1
     return {
-        "by_selection": by_selection,
-        "by_basis": by_basis,
-        "by_verification": by_verification,
         "by_category": by_category,
         "total": len(rows),
         "waiting_response": counts["waiting_response"],

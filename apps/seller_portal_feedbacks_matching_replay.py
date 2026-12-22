@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright  # noqa: E402
 
+from packages.adapters.wb_feedbacks_media import media_fingerprints
 from packages.application.feedback_complaints_readback import feedback_ids  # noqa: E402
 from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     BUSINESS_TZ,
@@ -808,6 +809,7 @@ def seller_portal_network_feedback_to_ui_row(feedback: Mapping[str, Any], *, is_
         "cons_snippet": safe_text(cons, 700),
         "comment_snippet": "",
         "media_indicators": media_indicators,
+        "media_fingerprints": _portal_media_fingerprints(info),
         "photo_count": int(bool("photo" in media_indicators)),
         "video_count": int(bool("video" in media_indicators)),
         "is_answered": bool(is_answered or feedback.get("answer") or feedback.get("brandAnswer")),
@@ -823,6 +825,17 @@ def seller_portal_network_feedback_to_ui_row(feedback: Mapping[str, Any], *, is_
         "selector_hints": ["seller_portal_network_cursor"],
         "three_dot_menu_found": bool(feedback_complaint.get("isAvailable")),
     }
+
+
+def _portal_media_fingerprints(info):
+    photos = info.get("photos") or []
+    sources = []
+    for media in [*(photos if isinstance(photos, list) else [photos]), info.get("video")]:
+        if isinstance(media, str):
+            sources.append(media)
+        elif isinstance(media, Mapping):
+            sources.extend(media.get(k) for k in ("fullSize", "miniSize", "url", "src", "previewImage"))
+    return media_fingerprints(sources)
 
 
 def seller_portal_media_indicators(info: Mapping[str, Any]) -> list[str]:

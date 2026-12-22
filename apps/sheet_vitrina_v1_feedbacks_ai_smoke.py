@@ -66,33 +66,21 @@ class FakeAiProvider:
             }
         )
         if self.fail:
-            return [{"feedback_id": "unexpected", "complaint_fit": "yes"}], {"model": "fake"}
+            return [{"feedback_id": "unexpected", "send": True}], {"model": "fake"}
         results = []
         for index, row in enumerate(rows):
-            fit = "yes" if index == 0 else ("review" if index == 1 else "no")
-            category = "profanity" if fit == "yes" else ("not_about_product" if fit == "review" else "other")
-            confidence = "high" if fit == "yes" else ("medium" if fit == "review" else "low")
-            results.append(
-                {
-                    "feedback_id": str(row["feedback_id"]),
-                    "complaint_fit": fit,
-                    "complaint_fit_label": {"yes": "Да", "review": "Проверить", "no": "Нет"}[fit],
-                    "category": category,
-                    "category_label": {
-                        "profanity": "Нецензурная лексика",
-                        "not_about_product": "Отзыв не относится к товару",
-                        "other": "Другое",
-                    }[category],
-                    "reason": {
-                        "yes": "В отзыве присутствует нецензурная лексика, что нарушает правила публикации отзывов.",
-                        "review": "Просим проверить отзыв: покупатель описывает доставку/получение заказа, а не свойства товара.",
-                        "no": "Жалобу не подавать: отзыв содержит обычную претензию к товару.",
-                    }[fit],
-                    "confidence": confidence,
-                    "confidence_label": {"high": "Высокая", "medium": "Средняя", "low": "Низкая"}[confidence],
-                    "evidence": "фрагмент",
-                }
-            )
+            category = ("profanity", "not_about_product", "other")[index]
+            results.append({
+                "feedback_id": str(row["feedback_id"]),
+                "send": index < 2,
+                "category": category,
+                "reason": (
+                    "В отзыве присутствует нецензурная лексика, что нарушает правила публикации отзывов.",
+                    "Просим проверить отзыв о доставке и получении заказа.",
+                    "Обычная претензия к товару.",
+                )[index],
+                "quote": "фрагмент" if index < 2 else "",
+            })
         return results, {"model": model, "response_id": "fake-response"}
 
 
@@ -135,14 +123,14 @@ def main() -> None:
         analysis = block.analyze({"rows": _rows()})
         if analysis.get("contract_name") != "sheet_vitrina_v1_feedbacks_ai_analysis":
             raise AssertionError(f"analysis contract mismatch: {analysis}")
-        if [item["complaint_fit"] for item in analysis["results"]] != ["yes", "review", "no"]:
+        if [item["complaint_fit"] for item in analysis["results"]] != ["yes", "yes", "no"]:
             raise AssertionError(f"analysis result order/mapping mismatch: {analysis}")
         if analysis["results"][0]["category_label"] != "Нецензурная лексика":
             raise AssertionError(f"category label mismatch: {analysis}")
         if analysis["results"][1]["category_label"] != "Отзыв не относится к товару" or "Опишите ситуацию" not in initial["starter_prompt"]:
             raise AssertionError(f"WB category/prompt semantics mismatch: {analysis} {initial}")
         if not analysis["results"][0]["reason"].startswith("В отзыве присутствует"):
-            raise AssertionError(f"yes/review reason must be ready complaint text: {analysis}")
+            raise AssertionError(f"positive reason must be ready complaint text: {analysis}")
         if fake_provider.calls[-1]["model"] != "gpt-5.5" or analysis["meta"]["model"] != "gpt-5.5":
             raise AssertionError(f"selected model must be passed to provider and metadata: {fake_provider.calls} {analysis}")
         provider_rows = fake_provider.calls[-1]["rows"]
@@ -305,8 +293,8 @@ def _assert_wb_category_schema_and_prompt() -> None:
     result_schema = schema["properties"]["results"]["items"]["properties"]
     if set(result_schema["category"]["enum"]) != expected_categories:
         raise AssertionError(f"schema category enum mismatch: {result_schema['category']['enum']}")
-    if set(result_schema["category_label"]["enum"]) != set(CATEGORY_LABELS.values()):
-        raise AssertionError(f"schema category labels must be exact WB labels: {result_schema['category_label']['enum']}")
+    if result_schema["send"] != {"type": "boolean"} or set(result_schema) != {"send", "quote", "reason", "feedback_id", "category"}:
+        raise AssertionError("exactly one binary decision is required")
     forbidden_text = [
         "too_little_information",
         "product_quality_claim",
@@ -318,11 +306,7 @@ def _assert_wb_category_schema_and_prompt() -> None:
     ]
     if any(fragment in STARTER_PROMPT for fragment in forbidden_text):
         raise AssertionError("starter prompt must not present old categories as selectable categories")
-    if "Опишите ситуацию" not in STARTER_PROMPT or "reason = готовый короткий текст" not in STARTER_PROMPT:
-        raise AssertionError("starter prompt must define reason as WB complaint description text")
-    if "category=other" not in STARTER_PROMPT or "Недостаточно данных" not in STARTER_PROMPT:
-        raise AssertionError("starter prompt must force weak/empty cases into WB category other")
-    for fragment in ("review_tags", "отзыв НЕ пустой", "тег: Плохое качество", "товарный тег"):
+    for fragment in ("Опишите ситуацию", "review_tags", "Плохое качество", "товарный тег", "send=true", "пустая упаковка"):
         if fragment not in STARTER_PROMPT:
             raise AssertionError(f"starter prompt must explain WB review tags, missing {fragment!r}")
 
@@ -339,14 +323,11 @@ class BadReasonProvider(FakeAiProvider):
         return [
             {
                 "feedback_id": str(rows[0]["feedback_id"]),
-                "complaint_fit": "yes",
-                "complaint_fit_label": "Да",
+                "send": True,
                 "category": "other",
                 "category_label": "Другое",
                 "reason": "Недостаточно данных.",
-                "confidence": "low",
-                "confidence_label": "Низкая",
-                "evidence": "",
+                "quote": "",
             }
         ], {"model": model, "response_id": "bad-reason"}
 
@@ -363,14 +344,11 @@ class OldCategoryProvider(FakeAiProvider):
         return [
             {
                 "feedback_id": str(rows[0]["feedback_id"]),
-                "complaint_fit": "yes",
-                "complaint_fit_label": "Да",
+                "send": True,
                 "category": "product_quality_claim",
                 "category_label": "Претензия к товару",
                 "reason": "Просим проверить отзыв: покупатель описывает получение заказа, а не свойства товара.",
-                "confidence": "medium",
-                "confidence_label": "Средняя",
-                "evidence": "фрагмент",
+                "quote": "фрагмент",
             }
         ], {"model": model, "response_id": "old-category"}
 
@@ -387,14 +365,11 @@ class TagContradictionProvider(FakeAiProvider):
         return [
             {
                 "feedback_id": str(rows[0]["feedback_id"]),
-                "complaint_fit": "no",
-                "complaint_fit_label": "Нет",
+                "send": False,
                 "category": "other",
                 "category_label": "Другое",
                 "reason": "Жалобу не подавать: отзыв без текста и описания.",
-                "confidence": "low",
-                "confidence_label": "Низкая",
-                "evidence": "",
+                "quote": "",
             }
         ], {"model": model, "response_id": "tag-contradiction"}
 
