@@ -13,6 +13,9 @@ import tempfile
 import time
 
 
+DOCUMENT_STATUS = "performance.getEntriesByType('navigation')[0]?.responseStatus || 0"
+
+
 # Only retain a public delivery-zone number. Never pass navigation URLs, address
 # labels, headers or the browser profile across the reader boundary.
 ZONE = r"""(() => {
@@ -51,6 +54,17 @@ def read_card(pipe, nm, deadline):
             time.sleep(.45)
             if price._product_target(pipe, nm) != target:
                 continue
+            # A new guest session can start with a temporary document before
+            # WB loads the actual card. Let the browser finish navigating.
+            try:
+                status = price._evaluate(pipe, session, DOCUMENT_STATUS)
+            except RuntimeError:
+                status = None  # Navigation replaced the execution context.
+            if status in (401, 403, 429):
+                return dict(nm_id=nm, status="price_unavailable")
+            if status != 200:
+                previous = None
+                continue
             _, value = price._labelled_prices(price._evaluate(pipe, session, price.PRICE_DETAIL))
             if value is None:
                 price._evaluate(pipe, session, price.OPEN_DETAIL)
@@ -63,6 +77,40 @@ def read_card(pipe, nm, deadline):
         return dict(nm_id=nm, status="price_unavailable")
     finally:
         pipe.call("Target.closeTarget", {"targetId": target})
+
+
+def _open_browser(home, pipe, chrome, env):
+    # The buyer owns :98. xvfb-run allocates a different display and creates
+    # its own Xauthority inside this guest's temporary directory. Keep the
+    # wrapper and its children in the reader's bounded process group.
+    return subprocess.Popen([
+        "/usr/bin/xvfb-run", "-a", "-n", "114", "-s", "-screen 0 1600x900x24 -nolisten tcp",
+        "/bin/bash", "-c",
+        'exec 3<>"$1"; exec 4<>"$2"; shift 2; exec "$@"',
+        "guest", str(pipe.input), str(pipe.output), str(chrome), "--remote-debugging-pipe",
+        f"--user-data-dir={home}/profile", "--window-size=1600,900", "--lang=ru-RU",
+        "--no-first-run", "--no-default-browser-check", "--disk-cache-size=16777216", "about:blank",
+    ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+
+
+def _close_browser(process, pipe):
+    # The direct child is now xvfb-run. Shut Chrome down first so the wrapper
+    # can reap Xvfb and remove the display lock on a normal exit.
+    if process is None or process.poll() is not None:
+        return
+    try:
+        pipe.call("Browser.close", timeout=1)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=.5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=.5)
 
 
 def run_guest(ids, budget, home):
@@ -96,13 +144,7 @@ def run_guest(ids, budget, home):
     pipe = auth.ChromePipe(Path(tempfile.mkdtemp(dir=home)))
     chrome = None
     try:
-        chrome = subprocess.Popen([
-            "/bin/bash", "-c",
-            'exec 3<>"$1"; exec 4<>"$2"; shift 2; exec "$@"',
-            "guest", str(pipe.input), str(pipe.output), str(runtime.CHROME), "--remote-debugging-pipe",
-            f"--user-data-dir={home}/profile", "--headless=new", "--window-size=1600,900", "--lang=ru-RU",
-            "--no-first-run", "--no-default-browser-check", "--disk-cache-size=16777216", "about:blank",
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        chrome = _open_browser(home, pipe, runtime.CHROME, env)
         pipe.connect()
         pipe.call("Browser.getVersion")
         for nm in ids:
@@ -114,14 +156,10 @@ def run_guest(ids, budget, home):
                 row = dict(nm_id=nm, status="card_failed")
             print(json.dumps(row, separators=(",", ":")), flush=True)
     finally:
-        if chrome is not None and chrome.poll() is None:
-            chrome.terminate()
-            try:
-                chrome.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                chrome.kill()
-                chrome.wait(timeout=2)
-        pipe.close()
+        try:
+            _close_browser(chrome, pipe)
+        finally:
+            pipe.close()
 
 
 def read(ids, *, root, budget, during):
