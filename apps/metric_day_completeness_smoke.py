@@ -449,6 +449,32 @@ class DayChecks(unittest.TestCase):
             self.values[f"SKU:{A}|{key}"] = None
         self.assertTrue(self.run_day()["parts"]["main"]["coverage_complete"])
 
+    def test_estimated_buyout_checks_both_late_operands_only_after_maturity(self):
+        self.ctx["orders_complete"] = False
+        self.values[f"SKU:{A}|buyoutPercent"] = None
+        self.values[f"SKU:{B}|buyoutPercent"] = 0
+        self.values["GROUP:clean|buyoutPercent"] = 0
+        self.values["TOTAL|buyoutPercent"] = 0.75
+        weights = {str(B): observed(0, order_count=1, agreement=0.95),
+                   str(CTR): observed(1, order_count=3, agreement=0.95)}
+        parts = self.run_day(DUE)["parts"]
+        def check():
+            result = self.run_day(DUE, buyout=weights)
+            self.assertEqual(result["parts"], parts)
+            return result["cells"]["TOTAL|buyoutPercent"]
+        self.assertIn(DUE, self.run_day(buyout=weights)["cells"]["TOTAL|buyoutPercent"]["quality_reason"])
+        self.assertEqual(check()["completeness_state"], "complete")
+        self.values["TOTAL|buyoutPercent"] = 0.5
+        self.assertEqual(check()["reasons"][0]["code"], "buyout_weight")
+        self.values[f"SKU:{B}|buyoutPercent"] = None
+        self.values["GROUP:clean|buyoutPercent"] = None
+        self.values["TOTAL|buyoutPercent"] = 1
+        del weights[str(B)]
+        group = self.run_day(DUE, buyout=weights)["cells"]["GROUP:clean|buyoutPercent"]
+        self.assertIn("Нет пар", group["quality_reason"])
+        weights[str(CTR)]["agreement"] = 0.94
+        self.assertEqual(check()["reasons"][0]["code"], "orders_unknown")
+
     def test_independent_original_orders_missing_on_d6(self):
         for nm in (A, B):
             self.no_orders(nm, missing=True)

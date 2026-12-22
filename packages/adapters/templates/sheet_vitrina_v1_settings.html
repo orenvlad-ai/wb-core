@@ -685,9 +685,9 @@
         </div>
         <div data-formula-panel="v4">
         <h2>Прибыль и маржинальность · V4</h2>
-        <p class="calculation-reference-meta">С 1 августа 2026 года V4 берёт последнюю полную неделю с понедельника по воскресенье, за которую подтверждены и выкуп, и финансы. Данные за 1–3 недели в таблице выше даны для справки. Ставка налога задаётся на вкладке «Налоги».</p>
+        <p class="calculation-reference-meta">Выкуп рассчитывается по заказам последней подходящей недели с понедельника по воскресенье. Через 6 дней после воскресенья достаточно 4 дней с совпадением от 95% известных заказов. Если их меньше, сохраняется предыдущий коэффициент. Ставки расходов WB обновляются отдельно по подтверждённой неделе. Данные за 1–3 недели в таблице выше даны для справки. Ставка налога задаётся на вкладке «Налоги».</p>
         <div id="proxyV4ParametersForm" class="calculation-grid">
-          <label class="field"><span>Расчётный выкуп (подтверждённый), %</span><input type="number" readonly data-proxy-v4-rate="buyout_rate"></label>
+          <label class="field"><span>Расчётный выкуп, %</span><input type="number" readonly data-proxy-v4-rate="buyout_rate"></label>
           <label class="field"><span>Налог, %</span><input id="proxyV4TaxRate" readonly title="Общая ставка на сегодня" type="number" min="0" max="100" step="0.01"></label>
           <label class="field"><span>Агентское вознаграждение WB, %</span><input type="number" readonly data-proxy-v4-rate="agent_remuneration_rate"></label>
           <label class="field"><span>Эквайринг, %</span><input type="number" readonly data-proxy-v4-rate="acquiring_rate"></label>
@@ -3459,7 +3459,7 @@
         calculationReferenceHead.innerHTML = "<tr><th>Статья</th>" + weeks.map((week) => (
           "<th>" + escapeHtml(week.week_start) + " — " + escapeHtml(week.week_end) +
           (String(week.status || "") !== "ready" ? "<span class=\"calculation-reference-week-status\">" + escapeHtml(({missing:"нет данных", partial:"неполный набор", stale:"устаревшая семантика"})[week.status] || String(week.status || "нет данных")) + "</span>" : "") + "</th>"
-        )).join("") + "<th>Итог подтверждённых недель<br><span class=\"calculation-reference-meta\">1–3 недели · SUM / SUM</span></th></tr>";
+        )).join("") + "<th>Итог по доступным неделям<br><span class=\"calculation-reference-meta\">1–3 недели · SUM / SUM</span></th></tr>";
         const buyoutWeeks = Array.isArray(buyoutReference.weeks) ? buyoutReference.weeks : [];
         const buyoutWeekByRange = new Map(buyoutWeeks.map((week) => (
           [String(week.week_start || "") + "|" + String(week.week_end || ""), week]
@@ -3469,7 +3469,7 @@
         ));
         const buyoutWeekStatus = buyoutWeeks.map((week) => (
           String(week.week_start || "") + " — " + String(week.week_end || "") + ": " +
-          (({ready:"подтверждена", immature:"ещё не достигла D-6", missing:"нет snapshot", partial:"неполное покрытие"})[String(week.status || "")] || String(week.status || "нет данных"))
+          (({ready:"в расчёте", immature:"ждём 6 дней после воскресенья", missing:"нет отчёта", partial:"неполное покрытие"})[String(week.status || "")] || String(week.status || "нет данных"))
         )).join("; ");
         const buyoutRow = {
           key: "buyout_percent_confirmed",
@@ -3483,7 +3483,8 @@
           weekly_rate_pct: alignedBuyoutWeeks.map((week) => week.weighted_average_pct),
           weekly_cell_titles: alignedBuyoutWeeks.map((week) => (
             String(week.status || "") === "ready"
-              ? "Подтверждённая неделя: " + String(week.week_start || "—") + " — " + String(week.week_end || "—")
+              ? "В расчёте " + String(week.week_start || "—") + " — " + String(week.week_end || "—") +
+                " · " + String(week.covered_day_count ?? "—") + "/7 дней"
               : "Неделя не опубликована: " + String(week.status || "нет полного подтверждения")
           )),
           weighted_average_pct: buyoutReference.weighted_average_pct,

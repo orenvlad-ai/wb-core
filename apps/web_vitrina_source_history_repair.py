@@ -9,6 +9,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from apps.production_apply_contract import AmbiguousSubmit
+from apps import web_vitrina_source_history_repair_buyout as buyout
 from apps import web_vitrina_source_history_repair_promo as promo
 from apps.web_vitrina_web_source_publication import (
     WebSourcePublicationAdapter, validate_observations, digest as request_digest, durable_json,
@@ -44,6 +45,8 @@ class WebSourceHistoryRepairAdapter:
         return runtime, source, candidate, journal, contract_path, contract
 
     def authority(self, request, runtime, *, retained=False):
+        if request.get('mode') == buyout.MODE:
+            return buyout.accepted_reports(request)[0]
         if request.get('mode') == promo.MODE:
             return promo.accepted_reports(request)[0]
         native = WebSourcePublicationAdapter()
@@ -84,6 +87,10 @@ class WebSourceHistoryRepairAdapter:
 
     def build(self, request, operation_id, *, deadline=None):
         runtime, source, _, _, _, _ = self.targets(request, operation_id)
+        if request.get('mode') == buyout.MODE:
+            return promo.plan_projections(source, runtime, request, operation_id, deadline,
+                buyout.accepted_reports(request), buyout.project_estimates,
+                {'money_rub', 'percent_default', 'money_rub_per_unit'})
         if request.get('mode') == promo.MODE:
             return promo.plan_averages(source, runtime, request, operation_id, deadline)
         authority = self.authority(request, runtime)
@@ -169,7 +176,7 @@ class WebSourceHistoryRepairAdapter:
             # remain readable. Do not invoke apply or rebuild on uncertainty.
             deadline = time.monotonic()+180
             verify_retained(source, plan, current, deadline=deadline)
-            if request.get('mode') == promo.MODE:
+            if request.get('mode') in (promo.MODE, buyout.MODE):
                 promo.verify_prior_sources(source, runtime, source.edition(plan['claim']['base_edition_id']),
                                            plan['patches'], deadline)
             if self.authority(request, runtime, retained=True) != plan['claim']['authority']:

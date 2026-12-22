@@ -523,6 +523,10 @@ class HistoryStore:
                 "consumed": {"coverage": vector["coverage"], "epoch": vector["epoch"],
                     "dates": {day: p["token"] for day, p in proofs.items() if p["epoch"] == vector["epoch"]}},
                 "rolling14": metadata}
+            if old and "buyout_proxy_weeks" in old:
+                # Keep the approved input for a future recompile, independently
+                # of the short-lived proof of the originally repaired cells.
+                edition["buyout_proxy_weeks"] = deepcopy(old["buyout_proxy_weeks"])
             if old and "group_repair" in old:
                 # The claim describes repaired immutable objects, not fresh
                 # compiler output. Derive the first retention map after repair;

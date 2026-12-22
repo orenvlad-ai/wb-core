@@ -179,6 +179,7 @@ def main():
     check_native_authority()
     check_real_targets()
     check_promo_averages()
+    check_buyout_recovery()
     print('web_vitrina_source_history_repair_smoke: OK')
 
 
@@ -410,6 +411,164 @@ def check_promo_averages():
                 conn.execute("UPDATE temporal_source_slot_snapshots SET snapshot_role='accepted_current_snapshot'")
             assert run('readback')['state']=='ambiguous'
             assert source.edition()['days'][day]==new_ref
+
+
+def check_buyout_recovery():
+    from datetime import datetime
+    from types import SimpleNamespace
+    from apps import web_vitrina_source_history_repair_buyout as recovery
+    from apps.production_apply_launcher import execute
+    from apps.sheet_vitrina_v1_proxy_v4_smoke import _install_historical_versions, _unit_margin_parameters
+    from packages.application import web_vitrina_source_history_repair as repair
+    from packages.application import vitrina_daily_sales_history as sales_history
+    from packages.application.registry_upload_db_backed_runtime import RegistryUploadDbBackedRuntime
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat("2026-12-22T04:00:00Z")
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(recovery, "datetime", FixedTime):
+        root = Path(tmp)
+        rt = RegistryUploadDbBackedRuntime(root)
+        day, proxy, ids = "2026-12-10", "2026-12-19", [100, 101]
+        _install_historical_versions(rt.db_path, [_unit_margin_parameters()])
+        for n in range(7, 11):
+            d = f"2026-12-{n:02d}"
+            items = [dict(date=d, nm_id=nm, metric="orderCount", value=qty) for nm, qty in zip(ids, [100, 0])]
+            report = dict(kind="success", date_from=d, date_to=d, count=len(items), items=items)
+            rt.save_temporal_source_slot_snapshot(source_key="sales_funnel_history", snapshot_date=d,
+                snapshot_role="accepted_closed_day_snapshot", captured_at=f"2026-12-{n+1:02d}T12:00:00Z", payload=report)
+            if d != day:
+                rows = items + [dict(date=d, nm_id=100, metric="buyoutPercent", value=0.8)]
+                rt.save_temporal_source_snapshot(source_key="sales_funnel_history", snapshot_date=d,
+                    captured_at="2026-12-16T12:00:00Z", payload=dict(report, items=rows, count=len(rows)))
+        raw = dict(snapshot_date=day, requested_nm_ids=ids, observation=dict(
+            batch_count=1, requested_nm_ids=ids, source_observed_at="2026-12-22T03:00:00Z"),
+            data=dict(products=[dict(product=dict(nmId=100), statistic=dict(selected=dict(
+                period=dict(start=day, end=day), orderCount=95, conversions=dict(buyoutPercent=80))))]))
+        reports = recovery.collect_reports({day: ids}, source=SimpleNamespace(fetch=lambda _: raw))
+        req = dict(dates=[day], reports=reports, audited_nm_ids_by_date={day: ids},
+                   source_sha256=request_digest(reports))
+        op = "recover-buyout-test"
+        recover = recovery.BuyoutObservationRecovery()
+        with patch.object(recovery.WebSourcePublicationAdapter, "target", return_value=(root, rt.db_path)), \
+                patch.object(WebSourceHistoryRepairAdapter, "admission", lambda *a: _unlocked()):
+            for key, value in (("error", True), ("additionalErrors", {"errors": ["partial"]})):
+                failed = {day: dict(raw, **{key: value})}
+                bad = dict(req, reports=failed, source_sha256=request_digest(failed))
+                expect_error(lambda: recover.preview(bad, op), ValueError, "error-envelope")
+            preview = recover.preview(req, op)
+            assert preview["scope"]["agreement"][day] == "0.95"
+            assert recover.readback(req, op)["state"] == "not_submitted"
+            expect_error(lambda: recover.apply(req, op, dict(preview, candidate_sha256="stale")), ValueError, "cas-drift")
+            result = execute(action="apply", adapter_name="wb_buyout_observation_recovery_v1",
+                             operation_id=op, request=req, expected_prestate=preview["prestate_sha256"],
+                             expected_candidate=preview["candidate_sha256"])
+            assert result["state"] == "applied" and recover.readback(req, op)["state"] == "applied"
+            journal = recover.target(req, op)[2]
+            recorded = journal.read_text()
+            journal.write_text(json.dumps(dict(json.loads(recorded), rows={})))
+            assert recover.readback(req, op)["state"] == "ambiguous"
+            journal.write_text(recorded)
+            expect_error(lambda: recover.preview(req, op+"2"), ValueError, "already-covered")
+            request = dict(mode=recovery.MODE, dates=[day, proxy], buyout_dates=[day], proxy_dates=[proxy],
+                           audited_nm_ids_by_date={day: ids, proxy: ids}, runtime_sha="a"*40,
+                           storage_manifest_sha256="b"*64, runtime_contract_sha256="c"*64,
+                           supplier_identity_sha256="d"*64)
+            _buyout_history(root, rt, day, proxy, request, recovery, repair, sales_history)
+
+
+@contextmanager
+def _unlocked():
+    yield
+
+
+def _buyout_history(root, rt, day, proxy, request, recovery, repair, sales_history):
+    catalog, originals = setup_units()
+    rows = catalog["rows"]
+    units = {d: dict(deepcopy(originals[DAYS[0]]), date=d, dated_group_ids={"100": "group:old", "101": "group:old"})
+             for d in (day, proxy)}
+    renderers = {}
+    def add(scope, metric, value, fmt="rub"):
+        rid = scope + "|" + metric
+        row = deepcopy(rows["TOTAL|stock"])
+        row.update(row_id=rid, group_id="group:old" if scope.startswith("GROUP") else "group:current",
+                   row_kind=scope.split(":")[0].lower())
+        row["values"]["metric_key"] = [metric]
+        rows[rid] = row
+        catalog["order"].append(rid)
+        for d, unit in units.items():
+            cell = repair._estimate_cell(d, value or 0, fmt, "Исходное предупреждение")
+            renderers[cell[4]] = cell[3]
+            if value is None:
+                cell[:2] = ["", "—"]
+            unit["cells"][rid] = cell
+            unit["members"].append(rid)
+    for scope in ("SKU:100", "SKU:101", "GROUP:old", "TOTAL"):
+        add(scope, "buyoutPercent", None, "percent")
+        if scope.startswith("SKU"):
+            values = (100, 1, 0, 0, 91, 1, 100) if scope == "SKU:100" else (0, 0, None, 9.5, -9.5, None, None)
+            for key, value in zip(("orderSum", "orderCount", "our_wb_unit_cost_rub", "ads_sum",
+                                   "proxy_profit_4_rub", "proxy_margin_4_pct", "proxy_margin_per_unit_rub"), values):
+                add(scope, key, value, "percent" if "pct" in key else "rub_per_unit" if "per_unit" in key else "rub")
+        else:
+            add(scope, "total_proxy_profit_4_rub", 81.5)
+            add(scope, "proxy_margin_4_pct_total", 81.5/91, "percent")
+            add(scope, "proxy_margin_per_unit_rub_total", 81.5/0.91, "rub_per_unit")
+    catalog["presentation"] = {"renderers": [dict(renderer_id=r, formatter_id=f) for r, f in renderers.items()]}
+    source = HistoryStore(root/"history")
+    vector = vector_for(units)
+    def write(compile_day):
+        return source.update(vector=vector, catalog=catalog, compile_day=compile_day, revalidate=lambda:vector,
+                             business_date="2026-12-22")
+    sale = "TOTAL|" + sales_history.sales.TOTAL
+    entry = dict(contract=sales_history.sales.CONTRACT, day=day, cells={sale: [[120]+[""]*15, {"status":"ready"}]})
+    identity = sales_history.sales.fingerprint(entry)
+    (source.root/"daily-sales").mkdir(parents=True)
+    def sales_writer(store, refs, catalogs, md):
+        _atomic(source.root/"daily-sales"/(identity+".json"), entry)
+        return {day: dict(day=refs[day], ref=identity)}, None
+    source.daily_sales_writer = sales_writer
+    request["expected_base_edition"] = write(lambda d: deepcopy(units[d]))["edition_id"]
+    authority, inputs = recovery.accepted_reports(request)
+    def project(d, obj):
+        return recovery.project_estimates(d, obj, catalog, [100, 101], inputs[d])
+    damaged = deepcopy(units[proxy])
+    damaged["cells"]["TOTAL|total_proxy_profit_4_rub"][0] += 1
+    expect_error(lambda: project(proxy, damaged), ValueError, "baseline-drift")
+    missing = deepcopy(units[day])
+    del missing["dated_group_ids"]["101"]
+    expect_error(lambda: project(day, missing), ValueError, "dated-groups-incomplete")
+    patches = {d: project(d, unit) for d, unit in units.items()}
+    assert sorted(patches[day]) == ["GROUP:old|buyoutPercent", "SKU:100|buyoutPercent", "TOTAL|buyoutPercent"]
+    assert patches[day]["TOTAL|buyoutPercent"][0] == 0.8
+    assert patches[proxy]["TOTAL|total_proxy_profit_4_rub"][0] == 70.5
+    assert patches[proxy]["GROUP:old|proxy_margin_per_unit_rub_total"][0] == 70.5/0.8
+    request["expected_row_ids_by_date"] = {d: sorted(values) for d, values in patches.items()}
+    class Adapter(WebSourceHistoryRepairAdapter):
+        def targets(self, request, operation_id):
+            return root, source, HistoryStore(root/"out"), root/"journal.json", root/"contract", {"formula_epoch":"test"}
+        def check_window(self, request, runtime):
+            pass
+    adapter = Adapter()
+    op = "publish-buyout-test"
+    before = adapter.preview(request, op)
+    with patch("apps.web_vitrina_source_history_repair.runtime_storage_admission"):
+        adapter.apply(request, op, before)
+    assert adapter.readback(request, op)["state"] == "applied"
+    rendered = {sale: {"values": {"metric_key": [sales_history.sales.TOTAL]}, "cells": {day: [""]*16}}}
+    sales_history.overlay(source, source.edition(), rendered, day)
+    assert rendered[sale]["cells"][day][0] == 120
+    for index in range(2):
+        vector["dates"][proxy] = digest(["new-native", index])
+        def compile_day(d):
+            unit = deepcopy(units[d])
+            repair.reapply_buyout_week(rt, unit, catalog, source.edition()["buyout_proxy_weeks"][d])
+            return unit
+        assert write(compile_day)["recomputes"] == 1
+        blob = object_rows(source, source.edition()["days"][proxy])[0]["TOTAL|total_proxy_profit_4_rub"]
+        assert json.loads(zlib.decompress(blob))[0] == 70.5
 
 
 if __name__=='__main__':main()

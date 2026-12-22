@@ -628,7 +628,7 @@ def include_group_rows(rows, *, groups, config, metrics, formulas, dates,
                     values[own_stage_metric_key(stage, count)] = qty * ratio if qty is not None and ratio is not None else None
     mature = [day for day in dates if buyout_snapshot_is_mature(snapshot_date=day, today=date.fromisoformat(today))]
     buyout = load_buyout_percent_snapshot_metrics(runtime=runtime, snapshot_dates=mature,
-        nm_ids=[x.nm_id for x in config], require_mature_capture=True)
+        nm_ids=[x.nm_id for x in config], require_mature_capture=True, include_estimates=True)
     for group in groups:
         key = group['group_key']
         members_by_day = {day: ([item for item in members if item.group == key] if members is not None else None)

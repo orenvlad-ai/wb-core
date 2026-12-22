@@ -6,7 +6,8 @@ The caller supplies validated, durably published observations and holds writer
 admission. A fresh native watermark is never manufactured here.
 """
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from decimal import Decimal
 import hashlib
 from types import SimpleNamespace
 import uuid
@@ -20,6 +21,7 @@ from packages.application.web_vitrina_compact_table import CELL_FIELDS
 from packages.application.web_vitrina_view_model import _build_cell, _FORMATTER_LIBRARY
 from packages.application.web_vitrina_gravity_table_adapter import _renderer_id
 
+BUYOUT_MODE = "accepted_buyout_estimates_v1"
 CONTRACT = 'dated_observed_web_source_history_repair_v1'
 SKU = {'seller_funnel_snapshot': ('view_count', 'open_card_count', 'ctr'),
        'web_source_snapshot': ('views_current', 'ctr_current', 'orders_current', 'position_avg')}
@@ -280,6 +282,17 @@ def repaired_edition(old, refs, claim):
     for day in claim['base_objects']:
         claims[day] = retained_claim(claim, day, refs[day])
     edition = {**deepcopy(old), 'days': refs, 'source_repair': claims}
+    if claim['authority'].get('kind') == BUYOUT_MODE:
+        # verify_candidate proves identical dated metadata and every non-target
+        # cell. Keep the existing daily sales receipt on that same membership.
+        sales = edition.get('rolling14', {}).get('daily_sales', {})
+        for day in claim['base_objects']:
+            if day in sales and sales[day].get('day') == old['days'][day]:
+                sales[day]['day'] = refs[day]
+        for day, week in claim['authority']['proxy_weeks'].items():
+            if day not in claim['base_objects']:
+                raise HistoryUnavailable('buyout_repair_outside_scope')
+            edition.setdefault('buyout_proxy_weeks', {})[day] = deepcopy(week)
     if 'group_repair' in old:
         # The prior GROUP claim attested entire immutable objects. An overlay
         # preserves non-target GROUP cells but cannot retain that whole-object
@@ -340,3 +353,129 @@ def publish_repair(source, candidate, plan, *, revalidate, deadline=None):
         source._reserve(4096)
         _atomic(source.root/'CURRENT.json', {'current': edition_id, 'previous': base})
         return edition_id
+
+
+def _estimate_cell(day, value, fmt, reason, previous=None):
+    presentation = dict(state="unconfirmed", tone="warning", quality_state="management_estimate",
+                        quality_label="Расчётный выкуп", reason=reason, quality_reason=reason,
+                        completeness_state="complete", missing_sku_count=0)
+    cell = asdict(_build_cell(SimpleNamespace(id="date:" + day, value_type="decimal"),
+        dict(format=fmt, values_by_date={day: float(value)}, presentation_by_date={day: presentation})))
+    cell["renderer_id"] = _renderer_id(cell_kind=cell["cell_kind"], formatter_id=cell["formatter_id"])
+    result = [cell[k] for k in CELL_FIELDS]
+    if previous is not None:
+        # Preserve incomplete spend, cost quality warnings and dated coverage.
+        if previous[3:5] != result[3:5]:
+            raise ValueError("buyout-repair-formatter-drift")
+        result[11:] = previous[11:]
+        if previous[8] not in ("", "exact"):
+            result[8:10] = previous[8:10]
+        for index in (7, 10):
+            if previous[index]:
+                result[index] += " " + previous[index]
+    return result
+
+
+def project_estimates(day, unit, catalog, ids, data):
+    from packages.application import sheet_vitrina_v1_buyout_percent as buyout
+    if not ids or ids != roster(unit):
+        raise ValueError("buyout-repair-roster-drift")
+    groups = {"TOTAL": ids}
+    members, cells, patch = set(unit["members"]), unit["cells"], {}
+    metric = "buyoutPercent" if "pairs" in data else "proxy_profit_4_rub"
+    dated = unit.get("dated_group_ids")
+    if dated is not None and (not isinstance(dated, dict) or not set(map(str, ids)) <= dated.keys()):
+        raise ValueError("buyout-repair-dated-groups-incomplete")
+    for n in ids:
+        group = dated[str(n)] if dated is not None else catalog["rows"][f"SKU:{n}|{metric}"]["group_id"]
+        if not isinstance(group, str) or not group.startswith("group:") or not group[6:]:
+            raise ValueError("buyout-repair-group-missing")
+        groups.setdefault("GROUP:" + group[6:], []).append(n)
+    if "pairs" in data:
+        pairs = {n: p for n, p in data["pairs"].items() if p.order_count}
+        if not pairs or not pairs.keys() <= set(ids):
+            raise ValueError("buyout-repair-unexpected-orders")
+        agreement = next(iter(pairs.values())).agreement
+        percent = f"{agreement if agreement is not None else 1:.2%}".replace(".", ",")
+        note = f"Расчётный выкуп. Совпадение известных заказов за день {percent}. В расчёте {len(pairs)} карточек с заказами."
+        for scope, subset in {**groups, **{f"SKU:{n}": [n] for n in ids}}.items():
+            rid = scope + "|buyoutPercent"
+            result = buyout.aggregate_buyout_percent(
+                (pairs[n].buyout_percent, pairs[n].order_count) for n in subset if n in pairs)
+            old = cells[rid][0]
+            if old not in ("", None):
+                if result.value is None or abs(old - float(result.value)) > 1e-6:
+                    raise ValueError("buyout-repair-existing-value-conflict")
+            elif result.value is not None:
+                patch[rid] = _estimate_cell(day, result.value, "percent", note)
+    if "proxy" in data:
+        patch.update(_proxy_cells(day, cells, groups, *data["proxy"]))
+    if not patch.keys() <= members:
+        raise ValueError("buyout-repair-outside-catalog")
+    return patch
+
+
+def _proxy_cells(day, cells, groups, old, week):
+    from packages.application import calculation_parameters_v4 as v4
+    rate = Decimal(week["weighted_average_pct"]) / 100
+    new = replace(old, buyout_rate=rate)
+    note = (f"Пересчёт V4 по выкупу {rate:.2%} за {week['week_start']} — {week['week_end']} "
+            f"({week['covered_day_count']}/7 дней). Ставки расходов сохранены.").replace(".", ",", 1)
+    patch, before, after = {}, {}, {}
+
+    def check(scope, original, revised):
+        sku = scope.startswith("SKU:")
+        for field, key, fmt in (
+            ("proxy_profit_4", "proxy_profit_4_rub" if sku else "total_proxy_profit_4_rub", "rub"),
+            ("proxy_margin_4", "proxy_margin_4_pct" if sku else "proxy_margin_4_pct_total", "percent"),
+            ("proxy_margin_per_unit", "proxy_margin_per_unit_rub" if sku else "proxy_margin_per_unit_rub_total",
+             "rub_per_unit")):
+            rid = scope + "|" + key
+            prior = cells[rid]
+            if prior[0] in ("", None):
+                continue
+            tolerance = Decimal("0.000001" if fmt == "percent" else "0.005")
+            if (original[field] is None or revised[field] is None
+                    or abs(Decimal(str(prior[0])) - original[field]) > tolerance):
+                raise ValueError("buyout-repair-proxy-baseline-drift")
+            if original[field] != revised[field]:
+                patch[rid] = _estimate_cell(day, revised[field], fmt, note, previous=prior)
+
+    for n in groups["TOTAL"]:
+        scope = f"SKU:{n}"
+        if cells[scope + "|proxy_profit_4_rub"][0] in (None, ""):
+            continue
+        revenue, qty, cost, ads = (cells[scope + "|" + k][0] for k in
+                                  ("orderSum", "orderCount", "our_wb_unit_cost_rub", "ads_sum"))
+        for versions, params in ((before, old), (after, new)):
+            versions[n] = v4.calculate_proxy_4(order_sum=revenue, order_count=qty,
+                canonical_wb_wac=0 if qty == 0 else cost, ads_sum=ads, parameters=params, business_date=day)
+        check(scope, before[n], after[n])
+    for scope, subset in groups.items():
+        results = []
+        for values in (before, after):
+            total = v4.aggregate_proxy_4([values[n] for n in subset if n in values])
+            # The published economic pool includes advertising on zero-order
+            # SKUs in both group and TOTAL profit per expected unit.
+            if total["expected_buyout_qty"]:
+                total["proxy_margin_per_unit"] = total["proxy_profit_4"] / total["expected_buyout_qty"]
+            results.append(total)
+        check(scope, *results)
+    return patch
+
+def reapply_buyout_week(runtime, unit, catalog, week):
+    """A D+6 refresh can recompile an explicitly corrected proxy date.
+
+    Re-evaluate the approved rate on today's native projection of the dated
+    operands. Never reuse old costs, ads or taxes, or override a newer rate.
+    """
+    from packages.application.calculation_parameters_v4 import load_proxy_v4_parameters_for_date
+    day = unit["date"]
+    params = load_proxy_v4_parameters_for_date(runtime=runtime, effective_date=day)
+    if params is None or params.source_window_to > week["week_end"]:
+        return
+    if (params.source_window_to == week["week_end"] and (not params.buyout_dates
+            or not set(params.buyout_dates) < set(week["included_dates"]))):
+        return
+    changes = project_estimates(day, unit, catalog, roster(unit), {"proxy": (params, week)})
+    unit["cells"].update(changes)

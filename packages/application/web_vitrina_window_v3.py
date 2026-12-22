@@ -359,16 +359,24 @@ def _temporal_buyout_hash(
     if not dates:
         return _digest([])
     from packages.application.sheet_vitrina_v1_buyout_percent import (
-        BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY,
+        BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY, BUYOUT_OBSERVATION_SOURCE_KEY,
         SALES_FUNNEL_HISTORY_SOURCE_KEY,
     )
     placeholders = ",".join("?" for _ in dates)
-    return _hash_query(conn,
+    reports = _hash_query(conn,
         "SELECT source_key,snapshot_date,captured_at,payload_json "
-        "FROM temporal_source_snapshots WHERE source_key IN (?,?) "
+        "FROM temporal_source_snapshots WHERE source_key IN (?,?,?) "
         f"AND snapshot_date IN ({placeholders}) ORDER BY source_key,snapshot_date",
-        (BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY, SALES_FUNNEL_HISTORY_SOURCE_KEY, *dates),
+        (BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY, BUYOUT_OBSERVATION_SOURCE_KEY, SALES_FUNNEL_HISTORY_SOURCE_KEY, *dates),
     )
+    if "temporal_source_slot_snapshots" not in tables:
+        return reports
+    orders = _hash_query(conn,
+        "SELECT snapshot_date,captured_at,payload_json FROM temporal_source_slot_snapshots "
+        "WHERE source_key=? AND snapshot_role='accepted_closed_day_snapshot' "
+        f"AND snapshot_date IN ({placeholders}) ORDER BY snapshot_date",
+        (SALES_FUNNEL_HISTORY_SOURCE_KEY, *dates))
+    return _digest([orders, reports])
 
 
 def _current_supplier_certification_material(

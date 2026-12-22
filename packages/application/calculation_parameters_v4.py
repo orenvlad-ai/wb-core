@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -14,7 +14,7 @@ from packages.application.registry_upload_db_backed_runtime import (
     RegistryUploadDbBackedRuntime,
 )
 from packages.application.sheet_vitrina_v1_buyout_percent import (
-    BUYOUT_PERCENT_AGGREGATION_RULE,
+    BUYOUT_PERCENT_AGGREGATION_RULE, ESTIMATED_BUYOUT_FROM, BUYOUT_PERCENT_MATURITY_DAYS,
     aggregate_buyout_percent,
     buyout_source_payload_digest,
     build_three_closed_week_buyout_reference,
@@ -35,6 +35,7 @@ from packages.business_time import (
 )
 
 
+MANAGEMENT_SELECTION = "independent_buyout_v1"
 PROXY_V4_BLOCK_KEY = "proxy_profit_margin_v4"
 PROXY_V4_FIXED_BOUNDARY = "2026-08-01"
 PROXY_V4_CONTRACT_VERSION = "sheet_vitrina_v1_proxy_v4_parameters_v3_no_transit"
@@ -119,6 +120,8 @@ class ProxyV4Parameters:
     created_at: str = ""
     created_by: str = ""
     fingerprint: str = ""
+    finance_week: tuple[str, ...] = ()
+    buyout_dates: tuple[str, ...] = ()
 
     @property
     def included_expense_rate(self) -> Decimal:
@@ -155,6 +158,10 @@ class ProxyV4Parameters:
                 f"{len(self.source_week_ranges)} подтверждённым неделям"
             )
         )
+        if self.finance_week:
+            source_selection_mode = MANAGEMENT_SELECTION
+            coverage_text = _source_note((self.source_window_from, self.source_window_to),
+                                         self.finance_week, self.buyout_dates)
         return {
             "version_id": self.version_id,
             "revision": self.revision,
@@ -173,6 +180,8 @@ class ProxyV4Parameters:
             "source_week_ranges": [list(item) for item in self.source_week_ranges],
             "source_week_count": len(self.source_week_ranges),
             "source_selection_mode": source_selection_mode,
+            **({"buyout_dates": list(self.buyout_dates), "finance_week": list(self.finance_week)}
+               if self.finance_week else {}),
             "selected_week_range": (
                 list(self.source_week_ranges[0]) if latest_week_mode else None
             ),
@@ -617,6 +626,73 @@ def build_latest_confirmed_week_window(
     }
 
 
+def _source_note(buyout, finance, dates):
+    return (f"Выкуп {buyout[0]} — {buyout[1]} ({len(dates)}/7 дней). "
+            f"Расходы WB {finance[0]} — {finance[1]}.")
+
+
+def management_window(runtime, today, current):
+    """Advance each input independently, never losing accepted days or backdating a revision."""
+    slots = three_closed_week_keys(today)
+    if current is None or today < date.fromisoformat(ESTIMATED_BUYOUT_FROM) + timedelta(days=6 + BUYOUT_PERCENT_MATURITY_DAYS):
+        return build_latest_confirmed_week_window(runtime=runtime, today=today)
+    reference = build_three_closed_week_buyout_reference(runtime=runtime, today=today, include_estimates=True)
+    finance = _build_finance_window(runtime=runtime, week_keys=slots, available_by=today.isoformat())
+    rates = {field: _text(getattr(current, field)) for field in AUTOMATIC_RATE_FIELDS}
+    buyout_range = (current.source_window_from, current.source_window_to)
+    finance_range = current.finance_week or buyout_range
+    dates = current.buyout_dates or tuple(
+        (date.fromisoformat(buyout_range[0]) + timedelta(days=i)).isoformat() for i in range(7))
+    order_weight = _text(current.buyout_order_count_weight)
+    net = _text(current.finance_net_revenue_weight)
+    improved = False
+    eligible = [w for w in reference["weeks"] if w["status"] == "ready" and w.get("included_dates")]
+    if eligible:
+        week = eligible[-1]
+        candidate = (week["week_start"], week["week_end"])
+        # An additional late report can complete a provisional week. Same-set
+        # corrections still require the separate, explicit historical repair.
+        if candidate > buyout_range or (candidate == buyout_range and set(dates) < set(week["included_dates"])):
+            dates = tuple(week["included_dates"])
+            buyout_range = candidate
+            rates["buyout_rate"] = _text(_decimal(week["weighted_average_pct"]) / 100)
+            order_weight = week["order_count_weight"]
+            improved = True
+
+    by_week = {(w["week_start"], w["week_end"]): w for w in finance["weeks"] if w["status"] == "ready"}
+    if by_week and max(by_week) > finance_range:
+        finance_range = max(by_week)
+        fresh = _combine_finance_week_results(by_week, [finance_range])
+        net = fresh["net_revenue"]
+        rates.update(fresh["rates"])
+        improved = True
+
+    note = _source_note(buyout_range, finance_range, dates)
+    stale = (not eligible or eligible[-1]["week_end"] < buyout_range[1]
+             or (eligible[-1]["week_end"] == buyout_range[1]
+                 and not set(dates) <= set(eligible[-1]["included_dates"])))
+    if stale:
+        note += " Свежих данных недостаточно, сохранён предыдущий выкуп."
+    selection = {"buyout_dates": list(dates), "finance_week": list(finance_range)}
+    fingerprint = _digest({
+        "policy": MANAGEMENT_SELECTION, **selection, "week": buyout_range,
+        "rates": rates, "orders": order_weight, "net_revenue": net,
+    }) if improved else current.source_window_fingerprint
+    return {
+        "selection_policy": MANAGEMENT_SELECTION, "selection_contract_version": MANAGEMENT_SELECTION,
+        **selection, "status": "unavailable" if stale and not improved else "ready",
+        "coverage_text": note, "status_message": note, "business_date": today.isoformat(),
+        "source_window_from": buyout_range[0], "source_window_to": buyout_range[1],
+        "source_slot_from": slots[0][0], "source_slot_to": slots[-1][1],
+        "source_week_ranges": [list(buyout_range)], "selected_week_range": list(buyout_range),
+        "automatic_rates": rates, "source_window_fingerprint": fingerprint,
+        "aligned_buyout": {"value": rates["buyout_rate"], "order_count_weight": order_weight,
+                           "weighted_average_pct": _text(_decimal(rates["buyout_rate"]) * 100)},
+        "aligned_finance": {"net_revenue": net, "rates": {k: v for k, v in rates.items() if k != "buyout_rate"}},
+        "buyout": reference, "finance": finance,
+    }
+
+
 class ProxyV4ParametersBlock:
     def __init__(
         self,
@@ -662,11 +738,12 @@ class ProxyV4ParametersBlock:
                 "effective_date": effective_date,
                 "detail": "Guarded historical initialization must create the 2026-08-01 as-of version first.",
             }
-        window = build_latest_confirmed_week_window(
-            runtime=self.runtime,
-            today=date.fromisoformat(effective_date),
-        )
         current = _parameters_from_row(history[0])
+        if current.effective_date > effective_date or (effective_date >= ESTIMATED_BUYOUT_FROM
+                and effective_date != current_business_date_iso(self.now_factory())):
+            return {"status": "stale", "created": False, "effective_date": effective_date}
+        window = management_window(self.runtime, date.fromisoformat(effective_date), current)
+        independent = window.get("selection_policy") == MANAGEMENT_SELECTION
         if window["status"] != "ready":
             return {
                 "status": "stale",
@@ -689,7 +766,7 @@ class ProxyV4ParametersBlock:
                 "current_version_id": current.version_id,
                 "window": window,
             }
-        if candidate_weeks == current_weeks:
+        if not independent and candidate_weeks == current_weeks:
             return {
                 "status": "historical_repair_required",
                 "created": False,
@@ -704,7 +781,7 @@ class ProxyV4ParametersBlock:
             and candidate_weeks[0] == current_weeks[-1]
         )
         if (
-            not legacy_to_latest_transition
+            not independent and not legacy_to_latest_transition
             and candidate_weeks
             and candidate_weeks[-1][1] <= current.source_window_to
         ):
@@ -724,11 +801,14 @@ class ProxyV4ParametersBlock:
                 latest = self.parameters_for_date(effective_date)
                 if latest is None:
                     raise ValueError("Proxy V4 historical initialization is not complete")
+                if independent and (latest.version_id != current.version_id
+                                    or effective_date != current_business_date_iso(self.now_factory())):
+                    return {"status": "stale", "created": False, "effective_date": effective_date}
                 return self._insert_window_version_locked(
                     window=window,
                     effective_date=effective_date,
                     tax_rate=latest.tax_rate,
-                    version_kind="automatic_latest_week",
+                    version_kind="automatic_buyout" if independent else "automatic_latest_week",
                     created_by=created_by,
                 )
         except WarehouseSyncBusyError:
@@ -807,6 +887,7 @@ class ProxyV4ParametersBlock:
                 source_slot_to=current.source_slot_to,
                 buyout_order_count_weight=current.buyout_order_count_weight,
                 finance_net_revenue_weight=current.finance_net_revenue_weight,
+                buyout_dates=current.buyout_dates, finance_week=current.finance_week,
                 version_kind="operator_tax",
                 created_by=created_by,
                 operator_command=operator_command,
@@ -827,14 +908,20 @@ class ProxyV4ParametersBlock:
             (item for item in history if str(item["effective_date"]) <= today.isoformat()),
             None,
         )
-        window = build_latest_confirmed_week_window(runtime=self.runtime, today=today)
+        applied = self.parameters_for_date(today.isoformat()) if current is not None else None
+        window = management_window(self.runtime, today, applied)
+        independent = window.get("selection_policy") == MANAGEMENT_SELECTION
         status = "initialization_required"
         message = "V4 ожидает guarded historical initialization с 2026-08-01."
         if current is not None:
-            applied = self.parameters_for_date(today.isoformat())
             current_parameters = {**applied.public(), "fingerprint": current["fingerprint"]}
             current = {**current, "parameters": current_parameters}
-            if window["status"] != "ready":
+            if independent:
+                status = ("stale" if window["status"] != "ready" else
+                          "ready" if window["source_window_fingerprint"] == applied.source_window_fingerprint
+                          else "pending_new_window")
+                message = window["coverage_text"]
+            elif window["status"] != "ready":
                 status = "stale"
                 message = (
                     "Используется последняя подтверждённая V4 version; "
@@ -883,7 +970,7 @@ class ProxyV4ParametersBlock:
         return {
             "contract_name": "sheet_vitrina_v1_proxy_v4_parameters",
             "contract_version": PROXY_V4_CONTRACT_VERSION,
-            "selection_contract_version": PROXY_V4_LATEST_WEEK_SELECTION_CONTRACT_VERSION,
+            "selection_contract_version": window["selection_contract_version"],
             "formula_version": PROXY_V4_FORMULA_VERSION,
             "fixed_boundary": PROXY_V4_FIXED_BOUNDARY,
             "business_timezone": CANONICAL_BUSINESS_TIMEZONE_NAME,
@@ -892,7 +979,7 @@ class ProxyV4ParametersBlock:
             "current_business_date": today.isoformat(),
             "current": current,
             "history": history,
-            "formula_input_policy": "latest_confirmed_common_week",
+            "formula_input_policy": window["selection_policy"],
             "latest_confirmed_week": window,
             "aligned_window": window,
             "automatic_rate_fields": list(AUTOMATIC_RATE_FIELDS),
@@ -943,6 +1030,7 @@ class ProxyV4ParametersBlock:
                 field: _decimal(window["automatic_rates"][field])
                 for field in AUTOMATIC_RATE_FIELDS
             },
+            buyout_dates=tuple(window.get("buyout_dates", ())), finance_week=tuple(window.get("finance_week", ())),
             source_window_from=str(window["source_window_from"]),
             source_window_to=str(window["source_window_to"]),
             source_window_fingerprint=str(window["source_window_fingerprint"]),
@@ -984,6 +1072,8 @@ class ProxyV4ParametersBlock:
         finance_net_revenue_weight: Decimal,
         version_kind: str,
         created_by: str,
+        buyout_dates: tuple[str, ...] = (),
+        finance_week: tuple[str, ...] = (),
         operator_command: Any = None,
     ) -> dict[str, Any]:
         now = _timestamp(self.now_factory())
@@ -1003,6 +1093,7 @@ class ProxyV4ParametersBlock:
                 effective_date=effective_date,
                 tax_rate=tax_rate,
                 automatic_rates=automatic_rates,
+                buyout_dates=buyout_dates, finance_week=finance_week,
                 source_window_from=source_window_from,
                 source_window_to=source_window_to,
                 source_window_fingerprint=source_window_fingerprint,
@@ -1535,8 +1626,11 @@ def _parameters_from_values(
     created_at: str,
     created_by: str,
     formula_version: str = PROXY_V4_FORMULA_VERSION,
+    buyout_dates: tuple[str, ...] = (),
+    finance_week: tuple[str, ...] = (),
 ) -> ProxyV4Parameters:
     result = ProxyV4Parameters(
+        buyout_dates=buyout_dates, finance_week=finance_week,
         effective_date=date.fromisoformat(effective_date).isoformat(),
         tax_rate=_bounded_rate(tax_rate, "tax_rate"),
         source_window_from=date.fromisoformat(source_window_from).isoformat(),
@@ -1583,6 +1677,7 @@ def _parameters_from_row(row: sqlite3.Row) -> ProxyV4Parameters:
     )
     return _parameters_from_values(
         effective_date=str(row["effective_date"]),
+        buyout_dates=tuple(raw.get("buyout_dates", ())), finance_week=tuple(raw.get("finance_week", ())),
         tax_rate=_decimal(raw.get("tax_rate")),
         automatic_rates={field: _decimal(raw.get(field)) for field in AUTOMATIC_RATE_FIELDS},
         source_window_from=str(row["source_window_from"]),

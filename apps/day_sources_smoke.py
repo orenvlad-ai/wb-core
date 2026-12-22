@@ -604,8 +604,9 @@ class DelayedBuyoutTests(TestCase):
         repeated = self.capture()
         self.assertEqual(len(self.calls),1)
         for run in (result,repeated):
-            self.assertEqual(run.status,"partial")
-            self.assertEqual(run.failed_dates,self.days)
+            self.assertIn(run.status, ("captured", "already_captured"))
+            self.assertEqual(run.estimated_dates, self.days)
+            self.assertFalse(run.failed_dates)
             self.assertFalse(run.saved_dates or run.proof_dates)
             for day in self.days:
                 self.assertEqual(run.dated_orders[day]["state"],"legacy")
@@ -705,6 +706,123 @@ class DelayedBuyoutTests(TestCase):
             self.assertEqual(result.dated_orders[DAY]["weight_mismatch_nm_ids"],[nm])
             self.assertFalse(result.dated_orders[DAY]["buyout_complete"])
             self.assertNotIn(DAY,self.read()[101])
+
+    def test_agreement_cutoff_late_weights_binding_and_strict_isolation(self):
+        for day in self.days:
+            self.seed(day, {101: 50, 102: 50})
+        self.returned = {self.days[0]: {101: (44, 0), 102: (56, 1)},
+                         DAY: {101: (45, 0), 102: (55, 1)}}
+        before = self.original()
+        result = self.capture()
+        self.assertEqual(result.estimated_dates, (DAY,))
+        self.assertEqual(result.failed_dates, (self.days[0],))
+        self.assertEqual(self.read(), {})
+        def read():
+            return deferred.load_buyout_percent_snapshot_metrics(
+                runtime=self.rt, snapshot_dates=self.days, require_mature_capture=True, include_estimates=True)
+        rows = read()
+        self.assertEqual(set(rows[101]), {DAY})
+        self.assertEqual(rows[101][DAY].agreement, Decimal("0.95"))
+        self.assertEqual(rows[101][DAY].buyout_percent, 0)
+        self.assertEqual(rows[102][DAY].order_count, 55)
+        self.assertEqual(self.original(), before)
+        self.seed(DAY, {101: 49, 102: 51})
+        self.assertEqual(read(), {})  # A changed early report invalidates the late binding.
+
+    def test_retry_on_seventh_day_prefers_confirmation_and_retains_usable_estimates(self):
+        self.seed(self.days[0], {101: 0})
+        self.seed(DAY, {101: 100})
+        self.returned[DAY][101] = (95, 1)
+        self.assertEqual(self.capture().estimated_dates, (DAY,))
+        self.assertFalse(self.capture().requested_dates)
+        self.now += timedelta(days=1)
+        tomorrow = "2026-12-15"
+        self.seed(tomorrow, {101: 0})
+        self.returned[DAY][101] = (90, 1)
+        retry = self.capture()
+        self.assertEqual(retry.requested_dates, (DAY,))
+        self.assertEqual(retry.estimated_dates, (DAY,))
+        self.assertEqual(retry.dated_orders[DAY]["estimated_agreement"], "0.95")
+        self.returned[DAY][101] = (100, 1)
+        self.assertEqual(self.capture().saved_dates, (DAY,))
+        final = self.capture()
+        self.assertFalse(final.estimated_dates)
+        self.assertIn(DAY, final.proof_dates)
+        self.assertTrue(final.dated_orders[DAY]["buyout_complete"])
+
+    def test_estimate_rejects_wrong_date_duplicate_fraction_and_roster_conflict(self):
+        self.seed(DAY, {101: 100})
+        orders = deferred.original_order_scope(self.rt, DAY)
+        at = "2026-12-20T02:00:00Z"
+        items = [dict(date=DAY, nm_id=101, metric=k, value=v) for k, v in
+                 (("orderCount", 99), ("buyoutPercent", 0.92))]
+        report = dict(kind="success", observation_only=True, requested_nm_ids=[101],
+                      order_scope_version=orders["version"], items=items)
+        def accepted(**overrides):
+            return deferred.estimate_pairs(DAY, orders, dict(report, **overrides), at, observation=True)
+        self.assertTrue(accepted())
+        self.assertFalse(accepted(items=items + items[:1]))
+        self.assertFalse(accepted(items=[dict(items[0], value=99.5), items[1]]))
+        self.assertFalse(accepted(items=[items[0], dict(items[1], date=self.days[0])]))
+        self.assertFalse(accepted(roster_conflict=True))
+        self.assertFalse(accepted(requested_nm_ids=[102]))
+        self.assertFalse(accepted(items=[items[0]]))
+        self.assertFalse(deferred.estimate_pairs(DAY, orders, report, "2026-12-19T18:59:59Z", observation=True))
+
+    def test_v4_rollover_partial_to_full_then_independent_expenses(self):
+        from apps.sheet_vitrina_v1_proxy_v4_smoke import (
+            _install_historical_versions, _unit_margin_parameters, _ensure_finance_tables, _save_finance_week)
+        from packages.application.calculation_parameters_v4 import ProxyV4ParametersBlock
+        self.rt.load_current_state = lambda: NS(config_v2=[NS(nm_id=101, enabled=True)])
+        first = replace(_unit_margin_parameters(), version_id="previous", revision=1,
+                        effective_date="2026-12-12", tax_rate=Decimal("0.06"),
+                        source_window_from="2026-11-30", source_window_to="2026-12-06",
+                        source_week_ranges=(("2026-11-30", "2026-12-06"),))
+        _install_historical_versions(self.rt.db_path, [first])
+        block = ProxyV4ParametersBlock(runtime=self.rt, now_factory=lambda: self.now)
+        def append(n):
+            day = f"2026-12-{n:02d}"
+            self.seed(day, {101: n + 1})
+            rows = [dict(nm_id=101, date=day, metric=k, value=v)
+                    for k, v in (("orderCount", n + 1), ("buyoutPercent", 0 if n == 7 else 1))]
+            self.rt.save_temporal_source_snapshot(source_key=sources.FUNNEL, snapshot_date=day,
+                captured_at="2026-12-19T02:00:00Z", payload=dict(kind="success", items=rows))
+        def refresh(day):
+            self.now = datetime.fromisoformat(day + "T06:00:00+05:00")
+            return block.materialize_latest_confirmed_window(business_date=day)
+        for n in range(7, 10):
+            append(n)
+        self.assertFalse(refresh("2026-12-19")["created"])
+        append(10)
+        self.assertFalse(refresh("2026-12-18")["created"])
+        with patch.object(block, "now_factory", side_effect=[
+                datetime.fromisoformat("2026-12-19T18:59:59Z"), datetime.fromisoformat("2026-12-19T19:00:00Z")]):
+            self.assertFalse(block.materialize_latest_confirmed_window(business_date="2026-12-19")["created"])
+        self.assertTrue(refresh("2026-12-19")["created"])
+        current = block.parameters_for_date("2026-12-19")
+        self.assertEqual(current.buyout_rate, Decimal(30)/38)
+        self.assertEqual(current.buyout_order_count_weight, 38)
+        self.assertEqual(current.finance_week, first.source_week_ranges[0])
+        self.assertEqual(current.included_expense_rate, first.included_expense_rate)
+        self.assertEqual(len(current.buyout_dates), 4)
+        self.assertFalse(refresh("2026-12-19")["created"])
+        for n in range(11, 14):
+            append(n)
+        self.assertTrue(refresh("2026-12-20")["created"])
+        full = block.parameters_for_date("2026-12-20")
+        self.assertEqual(len(full.buyout_dates), 7)
+        self.assertEqual(full.buyout_rate, Decimal(69)/77)
+        self.assertEqual(block.parameters_for_date("2026-12-19"), current)
+        self.assertFalse(refresh("2026-12-20")["created"])
+        _ensure_finance_tables(self.rt.db_path)
+        _save_finance_week(self.rt.db_path, "2026-12-14", "2026-12-21T07:00:00Z")
+        self.assertTrue(refresh("2026-12-21")["created"])
+        fresh = block.parameters_for_date("2026-12-21")
+        self.assertEqual(fresh.finance_week, ("2026-12-14", "2026-12-20"))
+        self.assertEqual(fresh.buyout_rate, full.buyout_rate)
+        self.assertEqual(fresh.tax_rate, first.tax_rate)
+        self.assertNotEqual(fresh.included_expense_rate, first.included_expense_rate)
+        self.assertFalse(refresh("2026-12-21")["created"])
 
     def test_mature_original_fallback_with_wrong_weight_cannot_close_the_week(self):
         self._wrong_weight_week(legacy=False)
@@ -1200,7 +1318,8 @@ class DayTests(TestCase):
                     sales_funnel_history_block=NS(execute=execute), independent_orders=True)
             first = run()
             self.assertEqual(first.dated_orders[DAY]["missing_buyout_nm_ids"], [66])
-            self.assertEqual(first.failed_dates, (DAY,))
+            self.assertEqual(first.estimated_dates, (DAY,))
+            self.assertNotIn(DAY, first.failed_dates)
             returned.append(66)
             second = run()
             self.assertEqual(second.saved_dates, (DAY,))

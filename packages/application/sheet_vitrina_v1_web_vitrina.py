@@ -552,7 +552,7 @@ class SheetVitrinaV1WebVitrinaBlock:
             metric=metrics_by_key[BUYOUT_PERCENT_METRIC_KEY],
             current_business_date=date.fromisoformat(current_business_date_iso(now)),
             output_row_ids=output_row_ids,
-            weights=buyout_weights if day_coverage else None,
+            weights=buyout_weights,
             )
         inventory_planning_model = InventoryPlanningReadModel(
             db_path=self.runtime.db_path
@@ -833,6 +833,8 @@ class SheetVitrinaV1WebVitrinaBlock:
                                       compact_operands=window_operands, buyout_by_date=buyout_weights)
             from packages.application.web_vitrina_group_blocks import check_funnel_aggregates
             rows = check_funnel_aggregates(rows, day_coverage, (snapshot.metadata or {}).get("sku_catalog_scopes") or {})
+        if buyout_weights:
+            rows = _label_buyout_estimates(rows, buyout_weights)
         from packages.application.day_publication_projection import apply_retained
         rows = apply_retained(rows, snapshot.metadata)
         from packages.application.web_vitrina_wb_districts import add_wb_districts
@@ -2632,6 +2634,33 @@ def _insert_metric_row_after(
     rows.insert(scope_indexes[-1] + 1 if scope_indexes else len(rows), row)
 
 
+def _label_buyout_estimates(rows, weights):
+    estimates = {d: pairs for d, pairs in weights.items()
+                 if pairs and all(p.get("agreement") is not None for p in pairs.values())}
+    if not estimates:
+        return rows
+    result = []
+    for row in rows:
+        if row.metric_key != BUYOUT_PERCENT_METRIC_KEY:
+            result.append(row)
+            continue
+        cells = dict(row.presentation_by_date)
+        for day, pairs in estimates.items():
+            if row.values_by_date.get(day) in (None, ""):
+                continue
+            agreement = next(iter(pairs.values()))["agreement"]
+            percent = f"{agreement:.2%}".replace(".", ",")
+            reason = (f"Расчётный выкуп. Совпадение известных заказов за день {percent}. "
+                      f"В расчёте {len(pairs)} карточек с заказами.")
+            prior = cells.get(day, {})
+            if prior.get("completeness_state") in ("partial", "unknown_scope") and prior.get("quality_reason"):
+                reason += " " + prior["quality_reason"]
+            cells[day] = dict(prior, state="unconfirmed", tone="warning", quality_state="management_estimate",
+                              quality_label="Расчётный выкуп", quality_reason=reason, reason=reason)
+        result.append(replace(row, presentation_by_date=cells))
+    return result
+
+
 def _include_buyout_percent_rows(
     rows: list[WebVitrinaContractRow],
     *,
@@ -2663,7 +2692,7 @@ def _include_buyout_percent_rows(
             )
         ],
         nm_ids=[item.nm_id for item in enabled_config],
-        require_mature_capture=True,
+        require_mature_capture=True, include_estimates=True,
     )
 
     total_values_by_date: dict[str, Any] = {}
@@ -2675,7 +2704,8 @@ def _include_buyout_percent_rows(
                     weights.setdefault(day, {})[str(nm)] = dict(
                         order_count=float(observation.order_count),
                         value=float(observation.buyout_percent) if observation.buyout_percent is not None else None,
-                        origin="observed", captured_at=observation.captured_at)
+                        origin="observed", captured_at=observation.captured_at,
+                        agreement=float(observation.agreement) if observation.agreement is not None else None)
     for column_date in date_columns:
         if not buyout_snapshot_is_mature(
             snapshot_date=column_date,
