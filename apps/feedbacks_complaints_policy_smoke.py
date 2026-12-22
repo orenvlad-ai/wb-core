@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from playwright.sync_api import sync_playwright
 from apps import seller_portal_feedbacks_complaint_submit as submit
 from apps import seller_portal_feedbacks_complaints_scout as scout
+from apps.seller_portal_feedbacks_complaint_dry_run_plan_smoke import launch_complaint_test_browser
 from apps.seller_portal_feedbacks_complaints_status_sync import _apply_status_updates
 from apps.seller_portal_feedbacks_complaints_status_sync_smoke import _record
 from apps.sheet_vitrina_v1_feedbacks_auto_complaints_smoke import FakeFeedbacksBlock, _row
@@ -428,7 +429,7 @@ class Complaints(TestCase):
 
     def test_same_label_but_unchanged_selected_control(self):
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = launch_complaint_test_browser(playwright)
             page = browser.new_page()
             page.set_content("""<section role="dialog">
                 <label><input type="radio" name="reason" checked>Другое</label>
@@ -646,7 +647,7 @@ class Complaints(TestCase):
             else:
                 route.fulfill(content_type="text/html; charset=utf-8", body=html)
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = launch_complaint_test_browser(playwright)
             page = browser.new_page()
             page.route("**/*", serve)
             page.goto("https://seller-reviews.wildberries.ru/test")
@@ -663,7 +664,7 @@ class Complaints(TestCase):
     def test_recycled_row_and_direct_tab_redirects(self):
         from apps import seller_portal_feedbacks_complaint_dry_run_plan as plan
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = launch_complaint_test_browser(playwright)
             page = browser.new_page()
             page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8",
                 body="<h1>Отзывы</h1>Ждут ответа · Есть ответ"))
@@ -701,7 +702,7 @@ class Complaints(TestCase):
 
     def test_direct_navigation_and_strict_receipts(self):
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = launch_complaint_test_browser(playwright)
             page = browser.new_page()
             page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="<h1>Отзывы</h1>Ждут ответа · Есть ответ"))
             report = scout.navigate_to_feedbacks_questions(page, SimpleNamespace(start_url=scout.DEFAULT_START_URL, timeout_ms=1000))
