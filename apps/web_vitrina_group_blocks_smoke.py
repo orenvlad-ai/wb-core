@@ -91,16 +91,26 @@ def semantic_checks(runtime):
     mature = {nm: {'2026-09-14': SimpleNamespace(buyout_percent=percent,order_count=count)} for nm,percent,count in [(11,.5,10),(12,.9,30),(13,.2,2)]}
     # These pure native readers have their own parity tests; owned accepted
     # observations isolate the group aggregation/late-injection boundary.
-    with patch.object(groups_module, 'load_buyout_percent_snapshot_metrics', return_value=mature):
+    with patch.object(groups_module, 'load_buyout_percent_snapshot_metrics', return_value=mature) as read_buyout:
         result = include_group_rows(totals+sku, groups=groups, config=config, metrics=metrics,
             formulas={f.formula_id:f for f in state.formulas_v2}, dates=days, runtime=runtime,
             today='2026-09-20', parameters3=lambda d: params, parameters4=lambda d: params,
             cost_basis=basis_for(values,days))
+    assert read_buyout.call_args.kwargs["require_mature_capture"] is True
+    assert read_buyout.call_args.kwargs["include_estimates"] is True
     projected = {r.row_id:r for r in result if r.scope_kind == 'GROUP'}
     assert len(projected) == len(totals)*2 and not any(k.startswith('GROUP:empty') for k in projected)
     for key in projected:
         assert set(projected[key].values_by_date) == set(days)
-        assert all(projected[key].presentation_by_date[d]['source'] == 'native_reporting_group_v1' for d in days)
+        if projected[key].metric_key in groups_module.spp.TOTALS:
+            # This fixture has no guest SPP roster. Do not expect a source
+            # attribution or a calculated discount on those missing reports.
+            for d in days:
+                info = projected[key].presentation_by_date[d]
+                assert projected[key].values_by_date[d] == '' and info['state'] == 'unavailable'
+                assert info['completeness_state'] == 'unknown_scope' and info['missing_sku_count'] is None
+        else:
+            assert all(projected[key].presentation_by_date[d]['source'] == 'native_reporting_group_v1' for d in days)
     def val(g,k,d='2026-09-20'): return projected[f'GROUP:{g}|{k}'].values_by_date[d]
     assert val('a','total_orderCount') == 40 and val('b','total_orderCount') == 2
     assert val('a','weighted_price_seller_discounted') == 250 and val('b','weighted_price_seller_discounted') == 800
