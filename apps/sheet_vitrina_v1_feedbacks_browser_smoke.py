@@ -534,6 +534,7 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 "window_to": "2026-05-08T13:00:00+05:00",
                 "loaded_feedbacks_count": 0,
                 "low_rating_feedbacks_count": 0,
+                "selection_audit": {"analyzed": 0, "shortlisted": 0, "facts": 0, "second_pass": 0},
                 "ai_candidates_count": 0,
                 "submitted_count": 0,
                 "skipped_count": 0,
@@ -575,6 +576,12 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
         def fulfill_automation_run_detail(route: object) -> None:
             automation_run_detail_requests.append(route.request.url)
             run = automation_runs_state[0] if automation_runs_state else {}
+            if run:
+                run = {**run, "status": "no_ai_candidates", "loaded_feedbacks_count": 1,
+                       "low_rating_feedbacks_count": 1, "selection_audit": {
+                           "analyzed": 1, "shortlisted": 1, "facts": 0, "second_pass": 1,
+                           "cases": [{"feedback_id": "demo<id>", "basis": "different_model", "first": "review",
+                                      "second": "no", "result": "not_confirmed"}]}}
             identity = parse_qs(urlparse(route.request.url).query).get("operation_id", [""])[0]
             if identity:
                 if route.request.method != "GET":
@@ -732,6 +739,10 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
                 raise AssertionError(f"automation schedule summary must refresh after run-now, got {schedule_text_after_run!r}")
             page.locator("[data-feedbacks-auto-log-schedule]").first.click()
             page.wait_for_function("() => document.querySelector('[data-feedbacks-auto-log-body]')?.textContent.includes('run_id: auto-run-now-smoke')")
+            decisions = page.locator("[data-complaint-decisions]")
+            decisions.locator("summary").click()
+            assert "Проверено ИИ 1" in page.locator("[data-complaint-funnel]").text_content()
+            assert "demo<id> · Другая модель · проверить · нет · Не подтверждено" in decisions.inner_text()
             if complaints_sync_requests:
                 raise AssertionError("complaints status sync must not auto-run on page load")
             page.locator("[data-feedbacks-subtab='complaints']").click()
@@ -750,6 +761,8 @@ def run_browser_checks(base_url: str, *, ignore_https_errors: bool) -> dict[str,
             groups.locator("summary").click()
             assert "Расширенный · нет решений" in groups.inner_text()
             assert "ждут ответа 1" in groups.inner_text()
+            assert "Другой вид стекла · нет решений" in groups.inner_text()
+            assert "ИИ и сверка факта · нет решений" in groups.inner_text()
             for expected in ("Категория WB", "Текст жалобы", "Текст отзыва"):
                 if expected not in complaints_header_text:
                     raise AssertionError(f"complaints table must render {expected!r}; header={complaints_header_text!r}")
@@ -1316,6 +1329,9 @@ def _complaints_payload(*, status_label: str = "Ждёт ответа") -> dict[
             "total": 1,
             "waiting_response": waiting_count,
             "by_selection": {"expanded": {"waiting_response": waiting_count, "rejected": rejected_count}},
+            "by_verification": {"fact": {"waiting_response": waiting_count, "rejected": rejected_count}},
+            "by_basis": {"different_variant": {"label": "Другой вид стекла", "waiting_response": waiting_count,
+                                                  "rejected": rejected_count}},
             "satisfied": 0,
             "rejected": rejected_count,
             "error": 0,

@@ -7,9 +7,11 @@ import json
 import re
 from typing import Any, Mapping
 
-POLICY_VERSION = "wb-complaints-v3"
+POLICY_VERSION = "wb-complaints-v4"
 EXPANDED_LIMIT = 2
-BASES = ("direct", "different_model", "no_product", "none")
+BASES = ("direct", "different_model", "no_product", "different_variant", "none")
+BASIS_LABELS = {"direct": "Нарушение в тексте", "different_model": "Другая модель",
+                "different_variant": "Другой вид стекла", "no_product": "Пустая упаковка"}
 GROUP_LABELS = {"standard": "Основной", "expanded": "Расширенный"}
 TEXT_CATEGORIES = ("threats_insults", "profanity", "spam_ad_text", "not_about_product")
 CONTENT_FIELDS = (
@@ -18,6 +20,18 @@ CONTENT_FIELDS = (
     "photo_count", "video_count", "excluded_from_rating", "rating_exclusion_reasons",
     "has_newer_feedback", "is_followup",
 )
+
+
+NO_COMPLAINT_REASON_PHRASES = (
+    "не подавать", "не следует подавать жалобу", "не надо подавать жалобу",
+    "нет оснований для жалобы", "оснований для жалобы нет", "не является основанием для жалобы",
+    "жалоба не нужна", "не нужно подавать", "не стоит подавать",
+)
+
+
+def reason_says_no_complaint(reason: str) -> bool:
+    text = _normal(reason).casefold()
+    return any(phrase in text for phrase in NO_COMPLAINT_REASON_PHRASES)
 
 
 def prompt_key(prompt: str) -> str:
@@ -74,7 +88,7 @@ def _missing_product(row, quote):
     if re.search(
         r"\b(?:не\s+(?:был[ао]?\s+)?пуст|думал|оказал|наш[её]л|прошл|другой\s+заказ|"
         r"накле|установил|тресн|разби|оскол|пузыр|маленьк|тонк|качество\s+стекла|"
-        r"второе\s+стекло|из\s+двух|только\s+одн|на\s+месте|стекло\s+(?:есть|было|целое|пришло))",
+        r"отдельно|лежал|приложил|достал|вытащил|вложен|был[оа]?\s+внутри|второе\s+стекло|из\s+двух|только\s+одн|на\s+месте|стекло\s+(?:есть|было|целое|пришло))",
         _buyer_text(row), re.I
     ):
         return False
@@ -89,7 +103,7 @@ def _model_context(row, quote):
     text = _buyer_text(row)
     return (different_model(row, quote) and _models(text) == _models(quote)
             and not re.search(r"\b(?:обеща|написа|указа|заявлен|описани|карточк|что\s+подходит|"
-                              r"не\s+на\s+1\d|прошл|предыдущ|сравнен|раньше|прислал|выслал)", text, re.I))
+                              r"не\s+(?:на\s+1\d|заказ|брал|купил|взял)|прошл|предыдущ|сравнен|раньше|прислал|выслал)", text, re.I))
 
 
 def _models(text):
@@ -120,6 +134,41 @@ def different_model(row, quote):
     return claimed.isdisjoint(listed)
 
 
+# Product variants are not inferred from glare, privacy performance or price.
+# Require an explicit delivered item and a named alternative in the title.
+_PRIVACY = r"(?:анти[ -]?шпион\w*|приватн\w*)"
+_ORDINARY = r"(?:обычн\w*(?:\s+глянцев\w*)?|прозрачн\w*)"
+_RECEIVED = re.compile(
+    rf"\b(?:пришло|приехало|прислали|доставили|получил[аи]?)\s+"
+    rf"(?P<kind>{_ORDINARY}|{_PRIVACY}|матов\w*)\s+стекло\b", re.I
+)
+_DOUBT = re.compile(
+    r"\b(?:не\s+(?:пришло|прислали|приехало|получил\w*|доставили|заказ\w*|вместо|по цене)|если|как будто|будто|"
+    r"думал\w*|ошиб\w*|сначал\w*|оказал\w*|показал\w*|перепутал\w*|кажется|похоже|наверно\w*|"
+    r"возможно|вроде|цитир\w*|пишут|раньше|предыдущ\w*|"
+    r"прошл\w*|иной заказ|другой заказ|заказывал\w*\s+(?:два|несколько)|другие отзывы)\b|[?«»“”\"]", re.I
+)
+
+
+def _variant_context(row, quote):
+    title = _normal(row.get("product_name"))
+    if not re.search(r"\bстекл[оа]\b", title, re.I) or _DOUBT.search(_buyer_text(row)):
+        return False
+    hits = list(_RECEIVED.finditer(_buyer_text(row)))
+    if len(hits) != 1 or hits[0][0] not in quote:
+        return False
+    # An alternative must be named by the buyer too. One feature alone is
+    # not proof, e.g. matte and privacy are compatible on the same glass.
+    kind = hits[0]["kind"]
+    if not re.fullmatch(_ORDINARY, kind, re.I):
+        return False
+    if (not re.search(rf"\b{_PRIVACY}\b", title, re.I)
+            or re.search(rf"\b(?:без|не)\s+{_PRIVACY}|обычн\w*|прозрачн\w*|[/+]\s*глянцев", title, re.I)):
+        return False
+    return bool(re.search(rf"\b(?:вместо|по цене|заказывал[аи]?|заказал[аи]?)\s+(?:стекл[ао]\s+)?{_PRIVACY}\b",
+                          quote, re.I))
+
+
 def _quoted(row, value):
     quote = _normal(value).strip('«»"')
     if len(quote) >= 3 and any(quote in _normal(row.get(k)) for k in ("text", "pros", "cons")):
@@ -138,13 +187,53 @@ def _neutral_request(row, basis, quote):
     if basis == "different_model":
         return (f'В отзыве указано «{quote}». Название товара на карточке — «{_normal(row.get("product_name"))}». '
                 'Просим проверить, относится ли оценка к модели на этой карточке.')
+    if basis == "different_variant":
+        return (f'Покупатель пишет «{quote}». На карточке указано «{_normal(row.get("product_name"))}». '
+                'Просим проверить, относится ли отзыв к этому варианту товара.')
     if basis == "no_product":
         return f'Покупатель пишет «{quote}». Просим проверить, есть ли в отзыве оценка самого товара.'
     return ""
 
 
+def _fact_matches(row, basis, category, quote):
+    """Independent local check for a short, explicit statement in a single buyer field."""
+    if (not quote or _DOUBT.search(_buyer_text(row)) or row.get("excluded_from_rating") is not False
+            or row.get("is_followup")):
+        return False
+    if basis == "different_variant":
+        return category == "not_about_product" and _variant_context(row, quote)
+    if basis == "no_product":
+        return (category == "other" and _buyer_text(row).strip(" .,!") == quote.strip(" .,!")
+                and _missing_product(row, quote) and bool(re.fullmatch(
+                    r"(?:пришл[ао]\s+)?пуст(?:ая|ой)\s+(?:коробка|упаковка|пакет)|"
+                    r"в\s+(?:упаковке|коробке|пакете)\s+нет\s+(?:самого\s+)?(?:стекла|товара)",
+                    quote.strip(" .,!"), re.I)))
+    if basis == "different_model" and category == "not_about_product":
+        return (_model_context(row, quote) and len(_models(_normal(row.get("product_name")))) == 1
+                and bool(re.search(
+                    r"\b(?:заказал[аи]?|брал[аи]?|купил[аи]?|взял[аи]?)\s+(?:на|для)\s+(?:iphone\s*)?"
+                    r"1[0-9]\s*(?:pro(?:\s*max)?|про(?:\s*макс)?|плюс|plus|mini|мини)\b", quote, re.I)))
+    return False
+
+
+def fact_checked_result(row, first):
+    """One positive model verdict plus a separately reproducible rule, never a synthetic second vote."""
+    quote = _quoted(row, first.get("evidence"))
+    if (first.get("feedback_id") != row.get("feedback_id") or first.get("complaint_fit") not in ("review", "yes")
+            or first.get("confidence") not in ("medium", "high")
+            or reason_says_no_complaint(first.get("reason"))
+            or not _fact_matches(row, first.get("basis"), first.get("category"), quote)):
+        return None
+    result = {**first, "verification": "fact", "selection_group": "expanded",
+              "policy": POLICY_VERSION, "content_key": content_key(row), "veto": False,
+              "initial_feedback_id": first["feedback_id"], "initial_fit": first["complaint_fit"],
+              "initial_confidence": first["confidence"],
+              "reason": _neutral_request(row, first["basis"], quote)}
+    return result if not decision_blocker(row, result) else None
+
+
 def decision_blocker(row: Mapping[str, Any], result: Mapping[str, Any]) -> str:
-    """Same checks after both model calls and again on the fresh WB row."""
+    """Re-run the recorded verification method on the fresh WB row."""
     if reason := prefilter(row):
         return reason
     if {result.get("feedback_id"), result.get("initial_feedback_id")} != {row["feedback_id"]}:
@@ -155,19 +244,30 @@ def decision_blocker(row: Mapping[str, Any], result: Mapping[str, Any]) -> str:
             or result.get("confidence") not in {"medium", "high"}
             or result.get("initial_confidence") not in {"medium", "high"}):
         return "not_confirmed"
-    if result.get("category") != result.get("initial_category"):
-        return "category_disagreement"
     basis = result.get("basis")
-    if basis != result.get("initial_basis") or basis not in BASES or basis == "none":
-        return "basis_disagreement"
     category = result.get("category")
     quote = _quoted(row, result.get("evidence"))
     if not quote:
         return "unverified_quote"
-    first_quote = _quoted(row, result.get("initial_evidence"))
-    if not first_quote or not (quote in first_quote or first_quote in quote):
-        return "evidence_disagreement"
+    if result.get("verification") == "fact":
+        if (result.get("initial_fit") != result.get("complaint_fit")
+                or result.get("initial_confidence") != result.get("confidence")
+                or not _fact_matches(row, basis, category, quote)):
+            return "fact_unconfirmed"
+        first_quote = quote
+    else:
+        if result.get("verification") != "paired":
+            return "unknown_verification"
+        if category != result.get("initial_category"):
+            return "category_disagreement"
+        if basis != result.get("initial_basis") or basis not in BASES or basis == "none":
+            return "basis_disagreement"
+        first_quote = _quoted(row, result.get("initial_evidence"))
+        if not first_quote or not (quote in first_quote or first_quote in quote):
+            return "evidence_disagreement"
     if basis == "direct":
+        if category == "not_about_product" and _RECEIVED.search(_buyer_text(row)):
+            return "variant_basis_required"
         if category == "not_about_product" and _models(_buyer_text(row)) and re.search(
                 r"iphone|айфон", _normal(row.get("product_name")), re.I):
             return "model_basis_required"
@@ -184,6 +284,9 @@ def decision_blocker(row: Mapping[str, Any], result: Mapping[str, Any]) -> str:
     elif basis == "different_model":
         if category != "not_about_product" or not all(_model_context(row, q) for q in (first_quote, quote)):
             return "model_not_distinct"
+    elif basis == "different_variant":
+        if category != "not_about_product" or not all(_variant_context(row, q) for q in (first_quote, quote)):
+            return "variant_not_distinct"
     elif basis == "no_product":
         if category != "other" or not all(_missing_product(row, q) for q in (first_quote, quote)):
             return "absence_not_explicit"
@@ -193,7 +296,7 @@ def decision_blocker(row: Mapping[str, Any], result: Mapping[str, Any]) -> str:
     neutral = _neutral_request(row, basis, quote)
     if neutral and reason != neutral:
         return "unverified_description"
-    if f"«{quote}»" not in reason or len(reason) > 300 or "не подавать" in reason.casefold():
+    if f"«{quote}»" not in reason or len(reason) > 300 or reason_says_no_complaint(reason):
         return "unverified_description"
     if re.search(r"(?:\+?\d[ ().-]*){10,}|\S+@\S+\.\w+", reason):
         return "contact_in_description"
@@ -202,12 +305,12 @@ def decision_blocker(row: Mapping[str, Any], result: Mapping[str, Any]) -> str:
 
 def paired_result(row, initial, final):
     result = {
-        **final, "basis": final.get("basis", "none"), "initial_basis": initial.get("basis", "none"),
+        **final, "verification": "paired", "basis": final.get("basis", "none"), "initial_basis": initial.get("basis", "none"),
         "initial_fit": initial.get("complaint_fit"), "initial_category": initial.get("category"),
         "initial_confidence": initial.get("confidence"), "initial_evidence": initial.get("evidence"),
         "policy": POLICY_VERSION, "content_key": content_key(row),
         "initial_feedback_id": initial.get("feedback_id"),
-        "veto": any("не подавать" in _normal(r.get("reason")).casefold() for r in (initial, final)),
+        "veto": any(reason_says_no_complaint(r.get("reason")) for r in (initial, final)),
     }
     result["selection_group"] = selection_group(result)
     neutral = _neutral_request(row, result["basis"], _quoted(row, result.get("evidence")))
@@ -218,7 +321,7 @@ def paired_result(row, initial, final):
 
 def priority(result):
     return (result["selection_group"] == "expanded",
-            (*TEXT_CATEGORIES, "other").index(result["category"]))
+            (*TEXT_CATEGORIES, "other").index(result["category"]), result.get("verification") == "fact")
 
 
 def validate_selection(selection, row):

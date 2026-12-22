@@ -21,7 +21,7 @@ from uuid import uuid4
 from apps.seller_portal_automation_guard import current_lock_status, busy_response_payload
 from packages.application import feedback_complaints_dispatch as dispatch
 from packages.application.feedback_complaints_readback import browser_wait_reason
-from packages.application.feedback_complaints_policy import GROUP_LABELS, POLICY_VERSION
+from packages.application.feedback_complaints_policy import BASIS_LABELS, GROUP_LABELS, POLICY_VERSION
 
 
 CONTRACT_NAME = "sheet_vitrina_v1_feedbacks_complaints"
@@ -1305,6 +1305,7 @@ def _run_guarded_submit_selected_for_runtime(
         "errors": [],
     }
     submitted_ids: list[str] = []
+    unavailable_targets = 0
     skipped: list[dict[str, Any]] = []
     attempts: list[dict[str, Any]] = []
     current_journal_ids = [
@@ -1482,6 +1483,16 @@ def _run_guarded_submit_selected_for_runtime(
             report["errors"].append({"feedback_id": feedback_id, "stage": "before_submit", "message": error})
             attempts.append(_submit_attempt(feedback_id, status="error", label="Ошибка",
                                             code="before_submit", reason=error, run_id=run_id))
+            # A vanished or changed review cannot invalidate the next independent
+            # target. Never continue on a shared failure or a possible WB write.
+            errors = submit_report.get("errors") or []
+            api_miss = (not submit_report.get("candidates") and errors
+                        and all(err.get("stage") in {"verify_selection", "target_feedback_id"} for err in errors))
+            row_miss = not errors and error == "complaint_target_row_unresolved"
+            if not effect_after and not row_result.get("submit_clicked") and (api_miss or row_miss):
+                unavailable_targets += 1
+                publish()
+                continue
             publish(status="error", error=error)
             break
         elif row_result.get("submit_clicked"):
@@ -1500,7 +1511,7 @@ def _run_guarded_submit_selected_for_runtime(
             report["aggregate"]["skipped_count"] += 1
         publish()
 
-    if submitted_ids and not report["aggregate"]["error_count"]:
+    if submitted_ids and report["aggregate"]["error_count"] == unavailable_targets:
         try:
             status_sync_report = dict(
                 status_sync_runner(
@@ -1561,6 +1572,8 @@ def _submit_selected_row_result(feedback_id: str, submit_report: Mapping[str, An
             failure = runner_error or str(submit_report["final_conclusion"])
         elif (ui.get("submit_ui") or {}).get("blocker") or ui.get("blocker"):
             failure = "complaint_reviews_unavailable"
+        elif modal.get("target_row_unresolved") and not modal.get("modal_opened"):
+            failure = "complaint_target_row_unresolved"
         elif (modal.get("blocker") and not modal.get("complaint_action_disabled")
               and "already_complained_in_wb" not in str(modal["blocker"]).lower()):
             failure = str(modal["blocker"])
@@ -2027,6 +2040,7 @@ def _normalize_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "selection_group": _safe_text(record.get("selection_group"), 20),
         "selection_group_label": GROUP_LABELS.get(str(record.get("selection_group") or ""), ""),
         "selection_basis": _safe_text(record.get("selection_basis"), 40),
+        "selection_verification": _safe_text(record.get("selection_verification"), 20),
         "selection_policy": _safe_text(record.get("selection_policy"), 40),
         "selection_model": _safe_text(record.get("selection_model"), 120),
         "selection_prompt_sha256": _safe_text(record.get("selection_prompt_sha256"), 64),
@@ -2081,6 +2095,9 @@ def _normalize_bool_unknown(value: Any) -> bool | str:
 def _summary(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     counts = {status: 0 for status in COMPLAINT_STATUS_IDS}
     by_selection = {key: counts.copy() for key in GROUP_LABELS}
+    by_basis = {}
+    by_verification = {}
+    by_category = {}
     for row in rows:
         status = str(row.get("complaint_status") or "")
         if status in counts:
@@ -2088,8 +2105,20 @@ def _summary(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
             group = row.get("selection_group")
             if group in by_selection and row.get("selection_policy") == POLICY_VERSION:
                 by_selection[group][status] += 1
+                basis = row.get("selection_basis")
+                if basis in BASIS_LABELS:
+                    by_basis.setdefault(basis, {"label": BASIS_LABELS[basis], **dict.fromkeys(counts, 0)})[status] += 1
+                category = row.get("wb_category_label")
+                if category:
+                    by_category.setdefault(category, dict.fromkeys(counts, 0))[status] += 1
+                method = row.get("selection_verification")
+                if method in ("fact", "paired"):
+                    by_verification.setdefault(method, dict.fromkeys(counts, 0))[status] += 1
     return {
         "by_selection": by_selection,
+        "by_basis": by_basis,
+        "by_verification": by_verification,
+        "by_category": by_category,
         "total": len(rows),
         "waiting_response": counts["waiting_response"],
         "satisfied": counts["satisfied"],

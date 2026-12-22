@@ -165,6 +165,8 @@ def _assert_exact_only_guard() -> None:
 
 def _assert_visible_row_cursor_guard() -> None:
     expected = {
+        "feedback_id": "f1",
+        "cursor_verified": True,
         "review_datetime": "01.05.2026 в 17:24",
         "rating": "1",
         "nm_id": "391662965",

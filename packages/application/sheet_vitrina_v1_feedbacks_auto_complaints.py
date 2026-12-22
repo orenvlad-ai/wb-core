@@ -10,6 +10,7 @@ import json
 from uuid import uuid4
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -21,7 +22,7 @@ from apps.seller_portal_automation_guard import (
     seller_portal_storage_state_path,
     validate_storage_state_path_for_runtime,
 )
-from packages.application.sheet_vitrina_v1_feedbacks import SheetVitrinaV1FeedbacksBlock
+from packages.application.sheet_vitrina_v1_feedbacks import SheetVitrinaV1FeedbacksBlock, read_complaint_window
 from packages.application.sheet_vitrina_v1_feedbacks_ai import MAX_ROWS_PER_RUN, SheetVitrinaV1FeedbacksAiBlock
 from packages.application import operator_feedback_complaint_schedules as operator_schedules
 from packages.application import feedback_complaints_dispatch as dispatch
@@ -348,7 +349,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
         self.complaints_block = complaints_block
         self.now_factory = now_factory or (lambda: datetime.now(timezone.utc))
         self.store = store or JsonFileFeedbacksAutoComplaintsStore(runtime_dir, now_factory=self.now_factory)
-        self.sleep_fn = sleep_fn or (lambda seconds: None)
+        self.sleep_fn = sleep_fn or time.sleep
 
     def recover_dispatch(self):
         if not dispatch.isolated(self.runtime_dir):return
@@ -699,14 +700,13 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             date_from = window_fetch_from.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
             date_to = window_to.astimezone(ZoneInfo(str(run.get("timezone") or DEFAULT_TIMEZONE))).date().isoformat()
             try:
-                feedbacks_payload = self.feedbacks_block.build(
+                feedbacks_payload = read_complaint_window(
+                    self.feedbacks_block, sleep_fn=self.sleep_fn,
                     date_from=date_from,
                     date_to=date_to,
                     stars=[1, 2],
                     is_answered="all",
                 )
-                if (feedbacks_payload.get("meta") or {}).get("truncated") or not isinstance(feedbacks_payload.get("rows"), list):
-                    raise ValueError("incomplete WB feedback window")
             except Exception as exc:
                 return self.store.update_run(
                     run_id,
@@ -745,8 +745,9 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     ),
                 )
             reason_counts = Counter()
+            selection_audit = {}
             try:
-                ai_results = self._analyze_rows(low_rating_rows, reason_counts)
+                ai_results = self._analyze_rows(low_rating_rows, reason_counts, audit=selection_audit)
             except Exception as exc:
                 return self.store.update_run(
                     run_id,
@@ -859,6 +860,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                         loaded_feedbacks_count=len(rows),
                         low_rating_feedbacks_count=len(low_rating_rows),
                         ai_candidates_count=0,
+                        selection_audit=selection_audit,
                         attempts=attempts,
                         reason_counts=dict(reason_counts),
                         events=[_event("no_ai_candidates", "No verified complaints", status="success")],
@@ -871,6 +873,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                     "date_from": date_from, "date_to": date_to,
                     "loaded_count": len(rows), "low_rating_count": len(low_rating_rows),
                     "candidate_count": len(candidate_ids), "filters": dict(reason_counts),
+                    "selection_audit": selection_audit,
                     "ai_by_id": {identity: ai_by_id[identity] for identity in selected_ids},
                     "attempts": attempts, "diagnostic_events": diagnostic_events,
                     "retry_errors_for_selected": retry_errors_for_selected,
@@ -889,6 +892,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             retry_errors_for_selected = selection['retry_errors_for_selected']
             unconfirmed_existing_count = selection['unconfirmed_existing_count']
             reason_counts = Counter(selection.get("filters", {}))
+            selection_audit = selection.get("selection_audit")
         pre_submit_attempt_count = len(attempts)
         submit_report: dict[str, Any] = {}
         if selected_ids:
@@ -946,6 +950,7 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 loaded_feedbacks_count=len(rows),
                 low_rating_feedbacks_count=len(low_rating_rows),
                 ai_candidates_count=len(candidate_ids),
+                selection_audit=selection_audit,
                 submitted_count=submitted_count,
                 skipped_count=skipped_count,
                 hard_cap_reached=bool(reason_counts.get("skipped_due_to_hard_cap")),
@@ -958,8 +963,8 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
             ),
         )
 
-    def _analyze_rows(self, rows, counts):
-        """Verify only shortlisted rows. A second call never sees the first verdict."""
+    def _analyze_rows(self, rows, counts, *, audit=None):
+        """Verify explicit facts locally. Other candidates need an independent second call."""
         by_id = {}
         for row in rows:
             blocker = policy.prefilter(row)
@@ -1032,20 +1037,50 @@ class SheetVitrinaV1FeedbacksAutoComplaintsBlock:
                 except OSError:
                     counts["negative_cache_unavailable"] += 1
         verified = []
-        for batch in batches(shortlist):
-            decisions = classify(batch, verify=True)
+        pending = []
+        second = {}
+        blocked = {}
+        for row in shortlist:
+            proof = policy.fact_checked_result(row, first[row["feedback_id"]])
+            if proof:
+                verified.append(proof)
+            else:
+                pending.append(row)
+        for batch in batches(pending):
+            second.update(classify(batch, verify=True))
             for row in batch:
                 identity = row["feedback_id"]
-                initial, final = first[identity], decisions[identity]
-                paired = policy.paired_result(row, initial, final)
+                paired = policy.paired_result(row, first[identity], second[identity])
                 blocker = policy.decision_blocker(row, paired)
                 if blocker:
                     counts[blocker] += 1
+                    blocked[identity] = blocker
                     continue
-                verified.append({
-                    **paired, "rating": row.get("product_valuation"),
-                    "model": settings[0], "prompt_sha256": settings[1],
+                verified.append(paired)
+        for result in verified:
+            row = by_id[result["feedback_id"]]
+            result.update(rating=row.get("product_valuation"), review_date=row.get("created_date", ""),
+                          model=settings[0], prompt_sha256=settings[1])
+        if audit is not None:
+            chosen = {v["feedback_id"]: v for v in verified}
+            # Prioritize decisions that reached verification. No buyer text in diagnostics.
+            examples = []
+            for key in sorted(first, key=lambda k: k not in chosen and k not in second)[:100]:
+                initial = first[key]
+                final = second.get(key, {})
+                selection = chosen.get(key, {})
+                examples.append({
+                    "feedback_id": key, "nm_id": by_id[key].get("nm_id", ""),
+                    "basis": initial.get("basis"), "category": initial.get("category"),
+                    "first": initial.get("complaint_fit"), "confidence": initial.get("confidence"),
+                    "second": final.get("complaint_fit"), "second_confidence": final.get("confidence"),
+                    "verification": selection.get("verification") or ("paired" if final else ""),
+                    "result": selection.get("selection_group") or blocked.get(key, "no_violation"),
                 })
+            model, prompt = settings or expected or ("", "")
+            audit.update(policy=policy.POLICY_VERSION, model=model, prompt_sha256=prompt,
+                         analyzed=len(first), shortlisted=len(shortlist), second_pass=len(second),
+                         facts=len(shortlist) - len(pending), cases=examples, omitted=len(first) - len(examples))
         return sorted(verified, key=policy.priority)
 
     def _journal_by_feedback_id(self) -> dict[str, Mapping[str, Any]]:
@@ -1201,6 +1236,20 @@ def _normalize_run(run: Mapping[str, Any]) -> dict[str, Any]:
         "events": [_normalize_event(item) for item in events if isinstance(item, Mapping)][-200:],
     }
 
+    # Preserve the digest of terminal operations recorded before selection audits.
+    audit = run.get("selection_audit")
+    if isinstance(audit, Mapping):
+        normalized["selection_audit"] = {
+            "policy": _safe_text(audit.get("policy"), 40), "model": _safe_text(audit.get("model"), 120),
+            "prompt_sha256": _safe_text(audit.get("prompt_sha256"), 64),
+            **{key: _safe_int(audit.get(key)) for key in ("analyzed", "shortlisted", "second_pass", "facts", "omitted")},
+            "cases": [
+                {key: _safe_text(row.get(key), 100) for key in (
+                    "feedback_id", "nm_id", "basis", "category", "first", "confidence",
+                    "second", "second_confidence", "verification", "result")}
+                for row in (audit.get("cases") or [])[:100] if isinstance(row, Mapping)
+            ],
+        }
     return operator_runs.normalize(run,normalized)
 
 
@@ -1241,6 +1290,8 @@ def _public_run(run: Mapping[str, Any], *, details: bool = False) -> dict[str, A
     if details:
         return normalized
     compact = dict(normalized)
+    if "selection_audit" in compact:
+        compact["selection_audit"] = {k: v for k, v in compact["selection_audit"].items() if k != "cases"}
     compact["attempts"] = compact["attempts"][-20:]
     compact["events"] = compact["events"][-20:]
     return compact
@@ -1582,15 +1633,12 @@ def _attempt_counters(attempts: list[Mapping[str, Any]], *, selected_count: int,
         + actions.get("already_confirmed_in_wb", 0)
         + actions.get("already_confirmed_in_prior_run", 0)
     )
-    skipped_existing_confirmed = (
-        actions.get("already_journaled_confirmed", 0)
-        + actions.get("already_confirmed_in_prior_run", 0)
-        + actions.get("already_confirmed_in_wb", 0)
-    )
+    skipped_existing_confirmed = already_confirmed
     skipped_existing_unconfirmed = actions.get("skipped_existing_unconfirmed", 0)
     skipped_hard_cap = actions.get("skipped_due_to_hard_cap", 0)
-    skipped_known = skipped_existing_confirmed + skipped_existing_unconfirmed + skipped_hard_cap + already_confirmed
-    skipped_other = max(0, sum(1 for item in attempts if str(item.get("action") or "").startswith(("skipped_", "safety_"))) - skipped_known)
+    skipped_other = sum(n for action, n in actions.items()
+                        if action.startswith(("skipped_", "safety_"))
+                        and action not in {"skipped_existing_unconfirmed", "skipped_due_to_hard_cap"})
     return {
         "eligible_for_submit_count": selected_count,
         "submit_attempted_count": submit_attempted,

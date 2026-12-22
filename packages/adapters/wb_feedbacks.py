@@ -176,16 +176,13 @@ class HttpBackedWbFeedbacksSource:
 
 
 def _extract_feedback_rows(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if not isinstance(payload, Mapping):
+        raise WbFeedbacksTransportError("WB feedbacks API returned invalid payload")
     if bool(payload.get("error")):
         detail = str(payload.get("errorText") or "unknown WB feedbacks API error")
         raise WbFeedbacksTransportError(f"WB feedbacks API returned error payload: {detail}")
-    data = payload.get("data")
-    if isinstance(data, Mapping):
-        feedbacks = data.get("feedbacks") or data.get("items") or data.get("rows")
-    else:
-        feedbacks = payload.get("feedbacks") or payload.get("items") or payload.get("rows")
-    if feedbacks is None:
-        return []
-    if not isinstance(feedbacks, list):
+    data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
+    feedbacks = next((data[key] for key in ("feedbacks", "items", "rows") if key in data), None)
+    if not isinstance(feedbacks, list) or any(not isinstance(item, Mapping) for item in feedbacks):
         raise WbFeedbacksTransportError("WB feedbacks API returned invalid feedbacks shape")
-    return [item for item in feedbacks if isinstance(item, Mapping)]
+    return feedbacks

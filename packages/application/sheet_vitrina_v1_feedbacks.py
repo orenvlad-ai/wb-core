@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
+from http.client import IncompleteRead
 from typing import Any, Mapping, Protocol
 
 from packages.adapters.wb_feedbacks import (
@@ -11,6 +12,7 @@ from packages.adapters.wb_feedbacks import (
     WbFeedbacksHttpStatusError,
     WbFeedbacksTransportError,
 )
+from packages.application.feedback_complaints_policy import content_key as complaint_content_key
 from packages.application.feedback_review_tags import extract_official_wb_review_tags, review_tags_display
 from packages.application.simple_xlsx import build_single_sheet_workbook_bytes
 from packages.business_time import CANONICAL_BUSINESS_TIMEZONE, current_business_date_iso
@@ -65,6 +67,35 @@ class SheetVitrinaV1FeedbacksError(RuntimeError):
     def __init__(self, message: str, *, http_status: int = 502) -> None:
         self.http_status = http_status
         super().__init__(message)
+
+
+def read_complaint_window(block, *, sleep_fn, **filters):
+    """Retry only transient GET failures, before a complaint intent can exist."""
+    for delay in (2, 5, None):
+        try:
+            payload = block.build(**filters)
+        except (SheetVitrinaV1FeedbacksError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+            # urlopen wraps connect failures. Reading the response body may
+            # raise the socket/HTTP error directly after a successful connect.
+            cause = exc.__cause__
+            transient = isinstance(exc, (TimeoutError, ConnectionError, IncompleteRead)) or (
+                isinstance(cause, WbFeedbacksHttpStatusError) and cause.status_code in (500, 502, 503, 504)
+            ) or (
+                isinstance(cause, WbFeedbacksTransportError)
+                and str(cause).startswith("WB feedbacks API transport failed:")
+            )
+            if not transient or delay is None:
+                raise
+            sleep_fn(delay)
+            continue
+        meta = payload.get("meta") or {}
+        rows = payload.get("rows")
+        if (meta.get("truncated") or not isinstance(rows, list)
+                or any(not isinstance(row, Mapping) for row in rows)):
+            raise ValueError("incomplete WB feedback window")
+        if meta.get("conflicting_feedback_count"):
+            raise ValueError("conflicting WB feedback versions")
+        return payload
 
 
 class SheetVitrinaV1FeedbacksBlock:
@@ -153,7 +184,8 @@ class SheetVitrinaV1FeedbacksBlock:
             raise SheetVitrinaV1FeedbacksError(str(exc), http_status=502) from exc
 
         normalized_rows = [_normalize_feedback_row(item) for item in raw_rows]
-        deduped_rows = _dedupe_feedback_rows(normalized_rows)
+        conflicts: set[str] = set()
+        deduped_rows = _dedupe_feedback_rows(normalized_rows, conflicts=conflicts)
         rows = [
             row
             for row in deduped_rows
@@ -195,6 +227,7 @@ class SheetVitrinaV1FeedbacksBlock:
                 "upstream_page_count": sum(int(fetch.get("page_count") or 0) for fetch in fetches),
                 "raw_fetched_count": len(raw_rows),
                 "deduped_count": len(deduped_rows),
+                "conflicting_feedback_count": len(conflicts),
                 "final_filtered_count": len(rows),
                 "tag_source": ",".join(tag_sources) if tag_sources else "none",
                 "rows_with_tags_count": rows_with_tags_count,
@@ -441,7 +474,7 @@ def _media_count(value: Any) -> int:
     return 1 if bool(value) else 0
 
 
-def _dedupe_feedback_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedupe_feedback_rows(rows: list[dict[str, Any]], *, conflicts: set[str] | None = None) -> list[dict[str, Any]]:
     seen: dict[str, int] = {}
     deduped: list[dict[str, Any]] = []
     for row in rows:
@@ -455,6 +488,9 @@ def _dedupe_feedback_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if identity in seen:
             existing_index = seen[identity]
             existing = deduped[existing_index]
+            if (conflicts is not None and row.get("feedback_id")
+                    and complaint_content_key(row) != complaint_content_key(existing)):
+                conflicts.add(identity)
             if bool(row.get("is_answered")) and not bool(existing.get("is_answered")):
                 deduped[existing_index] = row
             continue
