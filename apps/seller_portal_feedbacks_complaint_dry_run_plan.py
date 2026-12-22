@@ -12,6 +12,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ from apps.seller_portal_feedbacks_matching_replay import (  # noqa: E402
     collect_feedback_rows_from_seller_portal_network,
     collect_feedback_rows_with_scroll,
     match_one_api_row,
+    combine_reason_text,
     normalize_article,
     normalize_date_key,
     normalize_datetime_minute,
@@ -81,7 +83,7 @@ from apps.seller_portal_automation_guard import (  # noqa: E402
     validate_storage_state_path_for_runtime,
 )
 from packages.application.feedback_review_tags import normalize_review_tags, reason_contradicts_review_tags  # noqa: E402
-from packages.application.sheet_vitrina_v1_feedbacks import SheetVitrinaV1FeedbacksBlock  # noqa: E402
+from packages.application.sheet_vitrina_v1_feedbacks import SheetVitrinaV1FeedbacksBlock, read_complaint_window  # noqa: E402
 from packages.application.sheet_vitrina_v1_feedbacks_ai import (  # noqa: E402
     MAX_ROWS_PER_RUN,
     SheetVitrinaV1FeedbacksAiBlock,
@@ -370,7 +372,8 @@ def load_api_feedback_rows(config: DryRunConfig) -> dict[str, Any]:
         "blocker": "",
     }
     try:
-        payload = SheetVitrinaV1FeedbacksBlock().build(
+        payload = read_complaint_window(
+            SheetVitrinaV1FeedbacksBlock(), sleep_fn=time.sleep,
             date_from=config.date_from,
             date_to=config.date_to,
             stars=list(config.stars),
@@ -382,6 +385,9 @@ def load_api_feedback_rows(config: DryRunConfig) -> dict[str, Any]:
         return report
 
     all_rows = [row for row in payload.get("rows") or [] if isinstance(row, dict)]
+    if target_feedback_id and sum(row.get("feedback_id") == target_feedback_id for row in all_rows) > 1:
+        report.update(error_code="target_not_unique", blocker="Feedback ID occurs more than once")
+        return report
     rows = all_rows[: config.max_api_rows]
     target_included_beyond_limit = False
     if target_feedback_id and target_feedback_id not in {str(row.get("feedback_id") or "") for row in rows}:
@@ -613,6 +619,12 @@ def apply_exact_matches(
         target = str(api_row["feedback_id"])
         match = match_one_api_row(api_row, [row for row in ui_rows if _identity_allowed(row, target)])
         candidate["match"] = match
+        # Keep collision evidence even if the first page only contained
+        # the other review and the target appears after article search.
+        evidence = {}
+        bind_cursor_evidence(api_row, ui_rows, evidence)
+        if evidence:
+            match["cursor_evidence"] = evidence
         review_tags = normalize_review_tags(
             [
                 *((candidate.get("api_summary") or {}).get("review_tags") or []),
@@ -651,10 +663,11 @@ def should_try_actionability_resolver(candidate: Mapping[str, Any]) -> bool:
 
 def expected_ui_for_filter_aware_resolver(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
     match = candidate.get("match") if isinstance(candidate.get("match"), Mapping) else {}
+    evidence = match.get("cursor_evidence") or {}
     if not should_open_modal_for_match(match):
-        return {}
+        return evidence
     best_ui = match.get("best_ui_candidate") if isinstance(match.get("best_ui_candidate"), Mapping) else {}
-    return best_ui or {}
+    return {**best_ui, **evidence}
 
 
 def draft_modals_for_exact_candidates(
@@ -2538,13 +2551,78 @@ def empty_actionability_resolver_state() -> dict[str, Any]:
     }
 
 
+def bind_cursor_evidence(api_row, rows, cursor):
+    """Prove UI identity from a complete WB list row. Never use snippets alone."""
+    target = api_row.get("feedback_id")
+    article = normalize_nm_id(api_row.get("nm_id"))
+    minute = normalize_datetime_minute(api_row.get("created_at"))
+    if not target or not article or not minute:
+        return
+    matches = []
+    for row in rows:
+        if row.get("source") != "seller_portal_network_cursor":
+            continue
+        ids = visible_review_ids(row)
+        same_position = (normalize_nm_id(row.get("nm_id")) == article
+                         and normalize_datetime_minute(row.get("review_datetime")) == minute)
+        if target in ids:
+            if not same_position or ids != {target} or row.get("identity_incomplete"):
+                cursor["identity_incomplete"] = True
+                return
+            matches.append(row)
+        elif same_position:
+            # A second review of this article in the same minute may be a
+            # different recycled DOM row, even if its buyer text is identical.
+            cursor["anonymous_conflict"] = True
+    if not matches:
+        return
+    candidate = matches[0]
+    tags = candidate.get("display_tags") or {}
+    def norm(value):
+        return " ".join(str(value or "").split()).casefold()
+    expected = {k: combine_reason_text(api_row.get(k), tags.get(k)) for k in ("text", "pros", "cons")}
+    if (len(matches) != 1 or normalize_rating(api_row.get("product_valuation")) != normalize_rating(candidate.get("rating"))
+            or any(norm(expected[k]) != norm(candidate.get(k + "_snippet")) for k in expected)):
+        cursor["identity_incomplete"] = True
+        return
+    network_images = set(candidate.get("media_fingerprints") or [])
+    if network_images and not network_images.issubset(api_row.get("media_fingerprints") or []):
+        cursor["identity_incomplete"] = True
+        return
+    cursor.update({key: candidate.get(key) for key in
+                   ("feedback_id", "review_datetime", "rating", "nm_id", "supplier_article")})
+    cursor["cursor_verified"] = True
+    cursor["has_review_media"] = bool(candidate.get("photo_count") or candidate.get("video_count"))
+    cursor["display_tags"] = tags
+
+
+def _matches_complete_buyer_text(api_row, row, tags=None):
+    """Anonymous DOM rows must show the full buyer text, including negations."""
+    def norm(value):
+        return " ".join(str(value or "").split()).casefold()
+
+    labels = {"text": "(?:комментарий|отзыв)", "pros": "(?:достоинства|плюсы)", "cons": "(?:недостатки|минусы)"}
+    fields = {key: norm(combine_reason_text(api_row.get(key), (tags or {}).get(key))) for key in labels}
+    visible = norm(row.get("text_snippet"))
+    extra = {key: norm(row.get(snippet)) for key, snippet in (
+        ("text", "comment_snippet"), ("pros", "pros_snippet"), ("cons", "cons_snippet"))}
+    # The scout caps raw text at 240. A prefix at the limit is not evidence.
+    if (not any(fields.values()) or len(visible) >= 240
+            or any(v and (v != fields[k] or len(v) >= 240) for k, v in extra.items())):
+        return False
+    if visible == fields["text"] and all(extra[k] == fields[k] for k in ("pros", "cons")):
+        return True
+    # WB also presents the fields as one string in display order.
+    parts = [rf"(?:{labels[key]}\s*:?\s*)?{re.escape(value)}" for key, value in fields.items() if value]
+    return any(re.fullmatch(r"\s+".join(order), visible) for order in permutations(parts))
+
+
 def find_visible_actionable_row(
     api_row: Mapping[str, Any],
     visible_rows: list[dict[str, Any]],
     *,
     expected_ui: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    best: dict[str, Any] = {}
     cursor_confirmed_candidates: list[dict[str, Any]] = []
     expected_ui = expected_ui or {}
     target = str(api_row.get("feedback_id") or "")
@@ -2552,57 +2630,44 @@ def find_visible_actionable_row(
         return {"row": {}, "match": {"match_status": "not_found", "safe_for_future_submit": False}}
     explicit = [row for row in visible_rows if target in visible_review_ids(row)]
     if len(explicit) > 1 or any(not _identity_allowed(row, target) for row in explicit):
-        return {"row": {}, "match": {"match_status": "ambiguous", "safe_for_future_submit": False}}
-    for row in explicit or visible_rows:
+        return {"row": {}, "match": {"match_status": "ambiguous", "identity_conflict": True,
+                                     "safe_for_future_submit": False}}
+    if explicit:
+        row = explicit[0]
+        return {"row": row, "match": {**match_one_api_row(dict(api_row), [row]), "match_status": "exact",
+                                      "safe_for_future_submit": True, "matched_fields": ["feedback_id"],
+                                      "match_score": 1.0, "reason": "explicit feedback id"}}
+    if (visible_review_ids(expected_ui) != {target} or not expected_ui.get("cursor_verified")
+            or expected_ui.get("anonymous_conflict")):
+        return {"row": {}, "match": {"match_status": "not_found", "safe_for_future_submit": False}}
+    for row in visible_rows:
         if not _identity_allowed(row, target):
             continue
+        tags = expected_ui.get("display_tags")
+        proof = score_visible_row_against_exact_cursor(row, expected_ui)
+        if not proof["cursor_confirmed_visible_row"]:
+            continue
+        text_match = _matches_complete_buyer_text(api_row, row) or (tags and _matches_complete_buyer_text(api_row, row, tags))
+        proof_field = "text_exact"
+        if not any(str(api_row.get(k) or "").strip() for k in ("text", "pros", "cons")):
+            # No buyer text to bind the row. Even with a unique, verified cursor
+            # ID, require the exact visible review attachment and all three fields.
+            visible = set(row.get("media_fingerprints") or [])
+            if (not visible or not visible.issubset(api_row.get("media_fingerprints") or [])
+                    or not expected_ui.get("has_review_media") or not proof["exact_visible_row"]
+                    or "nm_id" not in proof["matched_fields"]
+                    or (not text_match and any(row.get(k) for k in
+                        ("text_snippet", "comment_snippet", "pros_snippet", "cons_snippet")))):
+                continue
+            proof_field = "media_exact"
+        elif not text_match:
+            continue
         match = match_one_api_row(dict(api_row), [row])
-        if explicit or match.get("match_status") == "exact":
-            cursor_confirmed_candidates.append({"row": row, "match": {
-                **match, "match_status": "exact", "safe_for_future_submit": True,
-                **({"matched_fields": ["feedback_id"], "match_score": 1.0, "reason": "explicit feedback id"} if explicit else {}),
-            }})
-            continue
-        # Minute, rating and article alone can identify several different reviews.
-        if not {"text_exact", "text_high_similarity", "text_contained"}.intersection(match.get("matched_fields") or []):
-            continue
-        strong_visible = score_visible_row_against_exact_cursor(row, expected_ui)
-        if strong_visible.get("exact_visible_row"):
-            cursor_confirmed_candidates.append({
-                "row": row,
-                "match": {
-                    **match,
-                    "match_status": "exact",
-                    "match_score": max(float(match.get("match_score") or 0.0), 0.91),
-                    "matched_fields": strong_visible.get("matched_fields") or [],
-                    "reason": "visible DOM row matched exact Seller Portal cursor row by "
-                    + ", ".join(str(item) for item in strong_visible.get("matched_fields") or []),
-                    "safe_for_future_submit": True,
-                },
-            })
-            continue
-        if (
-            strong_visible.get("cursor_confirmed_visible_row")
-            and bool(row.get("menu_action_available") or row.get("complaint_action_found") or row.get("three_dot_menu_found"))
-            and float(match.get("match_score") or 0.0) >= 0.75
-        ):
-            cursor_confirmed_candidates.append(
-                {
-                    "row": row,
-                    "match": {
-                        **match,
-                        "match_status": "exact",
-                        "match_score": max(float(match.get("match_score") or 0.0), 0.9),
-                        "matched_fields": sorted(set(match.get("matched_fields") or []) | set(strong_visible.get("matched_fields") or [])),
-                        "missing_fields": sorted(set(match.get("missing_fields") or []) | set(strong_visible.get("missing_fields") or [])),
-                        "reason": "visible DOM row uniquely matched exact Seller Portal cursor row by "
-                        + ", ".join(str(item) for item in strong_visible.get("matched_fields") or []),
-                        "safe_for_future_submit": True,
-                    },
-                }
-            )
-        if not best or float(match.get("match_score") or 0.0) > float((best.get("match") or {}).get("match_score") or 0.0):
-            best = {"row": row, "match": match}
+        cursor_confirmed_candidates.append({"row": row, "match": {
+            **match, "match_status": "exact", "safe_for_future_submit": True,
+            "matched_fields": [*proof["matched_fields"], proof_field, "cursor_feedback_id"],
+            "reason": "buyer text or attachment and visible row match the identified WB record",
+        }})
     if len(cursor_confirmed_candidates) == 1:
         return cursor_confirmed_candidates[0]
     if len(cursor_confirmed_candidates) > 1:
@@ -2610,9 +2675,10 @@ def find_visible_actionable_row(
         ambiguous["match_status"] = "ambiguous"
         ambiguous["safe_for_future_submit"] = False
         ambiguous["reason"] = "multiple visible DOM rows matched exact Seller Portal cursor row fields"
+        ambiguous["identity_conflict"] = True
         ambiguous["ambiguity_count"] = len(cursor_confirmed_candidates)
         return {"row": {}, "match": ambiguous}
-    return {"row": {}, "match": best.get("match") or {}}
+    return {"row": {}, "match": {"match_status": "not_found", "safe_for_future_submit": False}}
 
 
 def score_visible_row_against_exact_cursor(row: Mapping[str, Any], expected_ui: Mapping[str, Any]) -> dict[str, Any]:
@@ -2637,6 +2703,8 @@ def score_visible_row_against_exact_cursor(row: Mapping[str, Any], expected_ui: 
     row_nm = normalize_nm_id(row.get("nm_id") or row.get("wb_article"))
     if expected_nm and row_nm and expected_nm == row_nm:
         matched.append("nm_id")
+    elif expected_nm and row_nm:
+        mismatched.append("nm_id")
     elif expected_nm:
         missing.append("nm_id")
     expected_article = normalize_article(expected_ui.get("supplier_article"))
@@ -2645,11 +2713,12 @@ def score_visible_row_against_exact_cursor(row: Mapping[str, Any], expected_ui: 
         matched.append("supplier_article")
     elif expected_article:
         missing.append("supplier_article")
-    exact = "exact_datetime" in matched and "rating" in matched and bool({"nm_id", "supplier_article"} & set(matched))
+    exact = (not mismatched and "exact_datetime" in matched and "rating" in matched
+             and bool({"nm_id", "supplier_article"} & set(matched)))
     cursor_confirmed = (
         "exact_datetime" in matched
         and bool({"nm_id", "supplier_article"} & set(matched))
-        and "rating" not in mismatched
+        and not mismatched
     )
     return {
         "exact_visible_row": exact,
@@ -3100,8 +3169,7 @@ def summarize_ai_result(result: Mapping[str, Any]) -> dict[str, Any]:
         "confidence": str(result.get("confidence") or ""),
         "confidence_label": str(result.get("confidence_label") or ""),
         "evidence": safe_text(str(result.get("evidence") or ""), 240),
-        **{key: result[key] for key in ("policy", "selection_group", "basis", "initial_fit",
-                                         "initial_confidence", "model", "prompt_sha256") if result.get(key)},
+        **{key: result[key] for key in ("policy", "model", "prompt_sha256") if result.get(key)},
     }
 
 

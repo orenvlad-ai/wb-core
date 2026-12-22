@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright  # noqa: E402
 
+from packages.adapters.wb_feedbacks_media import media_fingerprints
 from packages.application.feedback_complaints_readback import feedback_ids  # noqa: E402
 from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
     BUSINESS_TZ,
@@ -747,14 +748,18 @@ def capture_seller_portal_feedback_headers(
 
 
 def parse_seller_portal_feedbacks_payload(payload: Any) -> tuple[list[dict[str, Any]], str]:
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("error"):
+        return [], ""
+    if isinstance(payload.get("data"), dict) and payload["data"].get("error"):
         return [], ""
     data = payload.get("data")
     if isinstance(data, dict) and isinstance(data.get("data"), dict):
         data = data.get("data")
     if not isinstance(data, dict):
         return [], ""
-    feedbacks = [item for item in data.get("feedbacks") or [] if isinstance(item, dict)]
+    feedbacks = data.get("feedbacks")
+    if data.get("error") or not isinstance(feedbacks, list) or any(not isinstance(r, dict) for r in feedbacks):
+        return [], ""
     pages = data.get("pages") if isinstance(data.get("pages"), dict) else {}
     next_cursor = str(pages.get("next") or "") if pages else ""
     return feedbacks, next_cursor
@@ -770,10 +775,12 @@ def seller_portal_network_feedback_to_ui_row(feedback: Mapping[str, Any], *, is_
     review_date = review_datetime[:10] if review_datetime else normalize_date_key(created_at)
     feedback_id = str(feedback.get("id") or "").strip()
     text = str(info.get("feedbackText") or "").strip()
-    pros = combine_reason_text(info.get("feedbackTextPros"), info.get("goodReasons"))
-    cons = combine_reason_text(info.get("feedbackTextCons"), info.get("badReasons"))
-    pros_tags = normalize_review_tags(info.get("goodReasons") or known_review_tags_from_text(pros))
-    cons_tags = normalize_review_tags(info.get("badReasons") or known_review_tags_from_text(cons))
+    good = normalize_review_tags(info.get("goodReasons") or [])
+    bad = normalize_review_tags(info.get("badReasons") or [])
+    pros = combine_reason_text(info.get("feedbackTextPros"), good)
+    cons = combine_reason_text(info.get("feedbackTextCons"), bad)
+    pros_tags = good or normalize_review_tags(known_review_tags_from_text(pros))
+    cons_tags = bad or normalize_review_tags(known_review_tags_from_text(cons))
     review_tags = normalize_review_tags([*pros_tags, *cons_tags, *known_review_tags_from_text(text)])
     media_indicators = seller_portal_media_indicators(info)
     row_text = " ".join(part for part in (text, pros, cons) if part)
@@ -797,10 +804,12 @@ def seller_portal_network_feedback_to_ui_row(feedback: Mapping[str, Any], *, is_
         "pros_tags": pros_tags,
         "cons_tags": cons_tags,
         "tag_source": "seller_portal_cursor" if review_tags else "none",
+        "display_tags": {"pros": good, "cons": bad},
         "pros_snippet": safe_text(pros, 700),
         "cons_snippet": safe_text(cons, 700),
         "comment_snippet": "",
         "media_indicators": media_indicators,
+        "media_fingerprints": _portal_media_fingerprints(info),
         "photo_count": int(bool("photo" in media_indicators)),
         "video_count": int(bool("video" in media_indicators)),
         "is_answered": bool(is_answered or feedback.get("answer") or feedback.get("brandAnswer")),
@@ -816,6 +825,17 @@ def seller_portal_network_feedback_to_ui_row(feedback: Mapping[str, Any], *, is_
         "selector_hints": ["seller_portal_network_cursor"],
         "three_dot_menu_found": bool(feedback_complaint.get("isAvailable")),
     }
+
+
+def _portal_media_fingerprints(info):
+    photos = info.get("photos") or []
+    sources = []
+    for media in [*(photos if isinstance(photos, list) else [photos]), info.get("video")]:
+        if isinstance(media, str):
+            sources.append(media)
+        elif isinstance(media, Mapping):
+            sources.extend(media.get(k) for k in ("fullSize", "miniSize", "url", "src", "previewImage"))
+    return media_fingerprints(sources)
 
 
 def seller_portal_media_indicators(info: Mapping[str, Any]) -> list[str]:

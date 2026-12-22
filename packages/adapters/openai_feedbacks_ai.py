@@ -17,6 +17,22 @@ class OpenAiFeedbacksAnalysisError(RuntimeError):
     pass
 
 
+class OpenAiFeedbacksImageError(OpenAiFeedbacksAnalysisError):
+    """An invalid attachment, rather than a shared provider or authorization failure."""
+
+
+def _check_image_error(code, payload):
+    if code not in (400, 422) or not isinstance(payload, Mapping):
+        return
+    error = payload.get("error")
+    if isinstance(error, Mapping) and error.get("code") in {
+        "invalid_image", "image_too_large", "invalid_image_format", "unsupported_image_media_type",
+        "image_parse_error", "invalid_base64_image", "image_too_small", "image_file_not_found",
+        "image_content_policy_violation", "invalid_image_url",
+    }:
+        raise OpenAiFeedbacksImageError("image rejected by analysis provider")
+
+
 class OpenAiFeedbacksAnalysisProvider:
     """Narrow HTTP client for the feedbacks AI flow.
 
@@ -137,6 +153,7 @@ class OpenAiFeedbacksAnalysisProvider:
         model: str,
         include_temperature: bool,
     ) -> dict[str, Any]:
+        reviews = [{key: value for key, value in row.items() if key != "_images"} for row in rows]
         payload: dict[str, Any] = {
             "model": model,
             "input": [
@@ -149,7 +166,7 @@ class OpenAiFeedbacksAnalysisProvider:
                     "content": json.dumps(
                         {
                             "task": "classify_feedbacks_for_possible_marketplace_complaint",
-                            "reviews": rows,
+                            "reviews": reviews,
                         },
                         ensure_ascii=False,
                     ),
@@ -165,6 +182,14 @@ class OpenAiFeedbacksAnalysisProvider:
             },
             "max_output_tokens": 6000,
         }
+        if any(row.get("_images") for row in rows):
+            user = payload["input"][-1]
+            parts = [{"type": "input_text", "text": user["content"]}]
+            for row in rows:
+                if row.get("_images"):
+                    parts.append({"type": "input_text", "text": "Вложения отзыва feedback_id=" + row["feedback_id"]})
+                    parts.extend(row["_images"])
+            user["content"] = parts
         if model == "gpt-6.3-astra":
             payload["reasoning"] = {"effort": "medium"}
             payload["store"] = False
@@ -188,7 +213,12 @@ class OpenAiFeedbacksAnalysisProvider:
             with urllib_request.urlopen(request, timeout=self._timeout_seconds()) as response:
                 decoded = response.read().decode("utf-8")
         except error.HTTPError as exc:
-            detail = _friendly_openai_http_error(exc.code, exc.read().decode("utf-8", errors="replace"))
+            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                _check_image_error(exc.code, json.loads(body))
+            except json.JSONDecodeError:
+                pass
+            detail = _friendly_openai_http_error(exc.code, body)
             raise OpenAiFeedbacksAnalysisError(detail) from exc
         except error.URLError as exc:
             raise OpenAiFeedbacksAnalysisError(f"OpenAI API transport failed: {exc}") from exc
@@ -199,6 +229,7 @@ class OpenAiFeedbacksAnalysisProvider:
         if not isinstance(payload, Mapping):
             raise OpenAiFeedbacksAnalysisError("OpenAI API returned invalid response shape")
         if payload.get("error"):
+            _check_image_error(400, payload)
             raise OpenAiFeedbacksAnalysisError(_friendly_openai_error_payload(payload.get("error")))
         return payload
 

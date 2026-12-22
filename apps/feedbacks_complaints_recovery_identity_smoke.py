@@ -659,7 +659,40 @@ def actual_tick_does_not_starve_due_schedules():
         assert effects == []
 
 
+def large_selection_after_journal_failure():
+    """A lost seventh reply and one failed local write must not drop IDs 8..24."""
+    original = [f"case-{i}" for i in range(24)]
+    with TemporaryDirectory() as tmp, simulator() as (base, effects):
+        runtime = Path(tmp)
+        manual = fixture(runtime, base)
+        queue = dispatch.ComplaintDispatch(runtime)
+        auto, accepted = auto_block(runtime, manual, original, 5)
+        auto.sleep_fn = lambda _: None
+
+        def lose_reply(identity):
+            if identity == original[6]:
+                raise RuntimeError("lost seventh response")
+
+        with dom_transport(base, runtime, after_post=lose_reply):
+            dispatch.drain(runtime)
+        assert effects == original[:7]
+        wake(runtime)
+        with patch.object(manual.journal, "update_status", side_effect=OSError("disk unavailable")), dom_transport(base, runtime):
+            dispatch.drain(runtime)
+        assert effects == original[:7] and queue.effect(original[6])["state"] != "confirmed"
+        assert auto.store.get_run(accepted["run_id"])["status"] == "queued"
+        with patch.object(auto.feedbacks_ai_block, "analyze", side_effect=AssertionError("reselection")), dom_transport(base, runtime):
+            wake(runtime)
+            dispatch.drain(runtime)
+            dispatch.drain(runtime)
+        final = auto.store.get_run(accepted["run_id"])
+        assert final["submitted_count"] == len(original) and effects == original, (effects, final["status"])
+        assert manual.journal.find_by_feedback_id(original[6])["complaint_status"] == "waiting_response"
+        assert queue.status()["pending"] == 0
+
+
 def main():
+    large_selection_after_journal_failure()
     observed_complaint_beyond_other_tab_limit()
     immutable_selection()
     exact_readback_counterexamples()

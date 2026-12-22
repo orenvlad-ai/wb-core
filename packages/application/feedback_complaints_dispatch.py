@@ -389,7 +389,10 @@ class ComplaintDispatch:
         encoded = json.dumps(
             selection, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
-        if len(encoded.encode()) > 256 * 1024:
+        # This internal snapshot contains per-review evidence and audit records.
+        # Bound its size by the accepted window, independent of the manual job cap.
+        rows = min(100_000, max(0, int(selection.get("loaded_count", 0))))
+        if len(encoded.encode()) > 256 * 1024 + rows * 8192:
             raise ValueError("complaint_selection_capacity_exceeded")
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         with self.connect() as db:
