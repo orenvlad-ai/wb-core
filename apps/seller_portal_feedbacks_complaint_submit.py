@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from packages.application.business_data_procedure_admission import admitted_write
+from packages.application.feedback_complaints_policy import reason_says_no_complaint
 from packages.application.feedback_complaints_dispatch import ComplaintDispatch, require_send_owner, require_authority
 
 from playwright.sync_api import Error as PlaywrightError, Page, Request, Response, sync_playwright  # noqa: E402
@@ -126,15 +127,6 @@ BAD_REASON_PHRASES = (
     "недостаточно данных",
     "оценить вручную",
     "оценить основание вручную",
-)
-NO_COMPLAINT_REASON_PHRASES = (
-    "жалобу не подавать",
-    "не подавать жалобу",
-    "не следует подавать жалобу",
-    "не надо подавать жалобу",
-    "нет оснований для жалобы",
-    "оснований для жалобы нет",
-    "не является основанием для жалобы",
 )
 
 
@@ -265,6 +257,16 @@ def _run_submit_locked(
     if config.max_submit > MAX_SUBMIT_HARD_CAP:
         raise RuntimeError(f"max_submit hard cap is {MAX_SUBMIT_HARD_CAP}")
     journal = JsonFileFeedbacksComplaintJournal(config.runtime_dir)
+    frozen = ComplaintDispatch(config.runtime_dir).selection(config.operation_id) if config.operation_id else None
+    if config.require_frozen_selection and not frozen:
+        raise RuntimeError("complaint_automatic_selection_missing")
+    if frozen:
+        if config.target_feedback_id not in frozen['selected_ids']:
+            raise RuntimeError('complaint_target_outside_frozen_selection')
+        # Re-read both answer streams for the original business day only.
+        day = frozen.get("ai_by_id", {}).get(config.target_feedback_id, {}).get("review_date", "")
+        if day and config.date_from <= day <= config.date_to:
+            config = replace(config, date_from=day, date_to=day)
     dry_config = to_dry_run_config(config)
     report: dict[str, Any] = {
         "contract_name": CONTRACT_NAME,
@@ -325,17 +327,15 @@ def _run_submit_locked(
         return report
     api_rows = api_report.get("rows") if isinstance(api_report.get("rows"), list) else []
     if not api_rows:
+        if config.target_feedback_id:
+            report["errors"].append({"stage": "target_feedback_id", "code": "target_not_in_api_rows",
+                                     "message": "Target missing from fresh WB read"})
         report["aggregate"] = build_submit_aggregate([])
         report["final_conclusion"] = "no_safe_candidate"
         report["finished_at"] = iso_now()
         return report
 
-    frozen = ComplaintDispatch(config.runtime_dir).selection(config.operation_id) if config.operation_id else None
-    if config.require_frozen_selection and not frozen:
-        raise RuntimeError("complaint_automatic_selection_missing")
     if frozen:
-        if config.target_feedback_id not in frozen['selected_ids']:
-            raise RuntimeError('complaint_target_outside_frozen_selection')
         from packages.application.feedback_complaints_policy import validate_selection
         targets = [row for row in api_rows if row.get("feedback_id") == config.target_feedback_id]
         blocker = validate_selection(frozen, targets[0]) if len(targets) == 1 else "target_not_unique"
@@ -812,6 +812,12 @@ def submit_one_candidate(
     }
     if not resolver.get("actionable_row_found"):
         result["blocker"] = str(resolver.get("block_reason") or "Exact cursor match exists, but actionable DOM row was not found")
+        result["target_row_unresolved"] = (
+            result["blocker"] in {
+                "ambiguous_feedback_row", "exact actionable DOM row was not found after target-probe filter/materialization path",
+            } and not any(attempt.get("row_menu_click") or attempt.get("modal_opened") or attempt.get("submit_clicked")
+                          for attempt in resolver.get("attempts", []))
+        )
         return result
     assert_safe_click_label(ROW_MENU_COMPLAINT_LABEL, purpose="open_complaint_modal")
     action_click = click_open_row_menu_complaint_action(page)
@@ -1739,8 +1745,6 @@ def journal_record_for_submit(
         "answer_text": str(api_row.get("answer_text") or ""),
         "photo_count": int(api_row.get("photo_count") or 0),
         "video_count": int(api_row.get("video_count") or 0),
-        "selection_group": str(ai.get("selection_group") or ""),
-        "selection_basis": str(ai.get("basis") or "") if ai.get("selection_group") else "",
         "selection_policy": str(ai.get("policy") or ""),
         "selection_model": str(ai.get("model") or ""),
         "selection_prompt_sha256": str(ai.get("prompt_sha256") or ""),
@@ -1829,11 +1833,6 @@ def is_reason_submit_ready(reason: str) -> bool:
     if len(text) < 12:
         return False
     return not any(phrase in text for phrase in BAD_REASON_PHRASES)
-
-
-def reason_says_no_complaint(reason: str) -> bool:
-    text = " ".join(str(reason or "").strip().lower().split())
-    return any(phrase in text for phrase in NO_COMPLAINT_REASON_PHRASES)
 
 
 def ai_result_submit_readiness(ai: Mapping[str, Any]) -> dict[str, Any]:

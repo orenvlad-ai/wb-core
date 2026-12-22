@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
+from http.client import IncompleteRead
 from typing import Any, Mapping, Protocol
 
 from packages.adapters.wb_feedbacks import (
@@ -11,6 +12,8 @@ from packages.adapters.wb_feedbacks import (
     WbFeedbacksHttpStatusError,
     WbFeedbacksTransportError,
 )
+from packages.adapters.wb_feedbacks_media import ReviewMedia, wb_media_fingerprints
+from packages.application.feedback_complaints_policy import content_key as complaint_content_key
 from packages.application.feedback_review_tags import extract_official_wb_review_tags, review_tags_display
 from packages.application.simple_xlsx import build_single_sheet_workbook_bytes
 from packages.business_time import CANONICAL_BUSINESS_TIMEZONE, current_business_date_iso
@@ -44,7 +47,6 @@ FEEDBACKS_EXPORT_COLUMNS = [
     ("Подходит для жалобы", "ai_complaint_fit_label"),
     ("Категория AI", "ai_category_label"),
     ("Причина AI", "ai_reason"),
-    ("Уверенность AI", "ai_confidence_label"),
     ("ID отзыва", "feedback_id"),
 ]
 
@@ -67,6 +69,37 @@ class SheetVitrinaV1FeedbacksError(RuntimeError):
         super().__init__(message)
 
 
+def read_complaint_window(block, *, sleep_fn, for_analysis=False, **filters):
+    """Retry only transient GET failures, before a complaint intent can exist."""
+    if for_analysis and isinstance(block, SheetVitrinaV1FeedbacksBlock):
+        filters["_complaint_input"] = True
+    for delay in (2, 5, None):
+        try:
+            payload = block.build(**filters)
+        except (SheetVitrinaV1FeedbacksError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+            # urlopen wraps connect failures. Reading the response body may
+            # raise the socket/HTTP error directly after a successful connect.
+            cause = exc.__cause__
+            transient = isinstance(exc, (TimeoutError, ConnectionError, IncompleteRead)) or (
+                isinstance(cause, WbFeedbacksHttpStatusError) and cause.status_code in (500, 502, 503, 504)
+            ) or (
+                isinstance(cause, WbFeedbacksTransportError)
+                and str(cause).startswith("WB feedbacks API transport failed:")
+            )
+            if not transient or delay is None:
+                raise
+            sleep_fn(delay)
+            continue
+        meta = payload.get("meta") or {}
+        rows = payload.get("rows")
+        if (meta.get("truncated") or not isinstance(rows, list)
+                or any(not isinstance(row, Mapping) for row in rows)):
+            raise ValueError("incomplete WB feedback window")
+        if meta.get("conflicting_feedback_count"):
+            raise ValueError("conflicting WB feedback versions")
+        return payload
+
+
 class SheetVitrinaV1FeedbacksBlock:
     """Builds normalized read-only feedback payloads for the public operator UI."""
 
@@ -86,6 +119,7 @@ class SheetVitrinaV1FeedbacksBlock:
         date_to: str | None = None,
         stars: list[int] | None = None,
         is_answered: str = "all",
+        _complaint_input: bool = False,
     ) -> dict[str, Any]:
         normalized_from, normalized_to = self._resolve_date_window(date_from, date_to)
         normalized_stars = self._normalize_stars(stars)
@@ -152,8 +186,9 @@ class SheetVitrinaV1FeedbacksBlock:
         except RuntimeError as exc:
             raise SheetVitrinaV1FeedbacksError(str(exc), http_status=502) from exc
 
-        normalized_rows = [_normalize_feedback_row(item) for item in raw_rows]
-        deduped_rows = _dedupe_feedback_rows(normalized_rows)
+        normalized_rows = [_normalize_feedback_row(item, complaint_input=_complaint_input) for item in raw_rows]
+        conflicts: set[str] = set()
+        deduped_rows = _dedupe_feedback_rows(normalized_rows, conflicts=conflicts)
         rows = [
             row
             for row in deduped_rows
@@ -195,6 +230,7 @@ class SheetVitrinaV1FeedbacksBlock:
                 "upstream_page_count": sum(int(fetch.get("page_count") or 0) for fetch in fetches),
                 "raw_fetched_count": len(raw_rows),
                 "deduped_count": len(deduped_rows),
+                "conflicting_feedback_count": len(conflicts),
                 "final_filtered_count": len(rows),
                 "tag_source": ",".join(tag_sources) if tag_sources else "none",
                 "rows_with_tags_count": rows_with_tags_count,
@@ -329,7 +365,7 @@ def _coerce_fetch_result(value: WbFeedbacksFetchResult | list[Mapping[str, Any]]
     raise WbFeedbacksTransportError("WB feedbacks source returned invalid result shape")
 
 
-def _normalize_feedback_row(item: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize_feedback_row(item: Mapping[str, Any], *, complaint_input=False) -> dict[str, Any]:
     product = _mapping(item.get("productDetails")) or _mapping(item.get("product")) or {}
     tag_info = extract_official_wb_review_tags(item)
     answer = item.get("answer")
@@ -350,7 +386,15 @@ def _normalize_feedback_row(item: Mapping[str, Any]) -> dict[str, Any]:
         else item.get("valuation", item.get("rating"))
     )
     exclusion = _mapping(item.get("excludedFromRating")) or {}
+    media = ReviewMedia.from_wb(item)
+    # Only the internal, server-sourced analysis gets raw references. Neither the
+    # operator API nor a submit report can supply URLs to the media loader.
+    private = {"_wb_media": media, "_order_time": item.get("lastOrderCreatedAt")} if complaint_input else {}
     return {
+        **private,
+        "media_key": media.digest if media.photos or media.video else "",
+        "media_fingerprints": wb_media_fingerprints(item),
+        "order_status": str(item.get("orderStatus") or "")[:32],
         "excluded_from_rating": _bool_or_none(exclusion.get("isExcluded")),
         "rating_exclusion_reasons": [str(value) for value in exclusion.get("reasons") or []]
         if isinstance(exclusion.get("reasons"), list) else [],
@@ -441,7 +485,7 @@ def _media_count(value: Any) -> int:
     return 1 if bool(value) else 0
 
 
-def _dedupe_feedback_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedupe_feedback_rows(rows: list[dict[str, Any]], *, conflicts: set[str] | None = None) -> list[dict[str, Any]]:
     seen: dict[str, int] = {}
     deduped: list[dict[str, Any]] = []
     for row in rows:
@@ -455,6 +499,9 @@ def _dedupe_feedback_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if identity in seen:
             existing_index = seen[identity]
             existing = deduped[existing_index]
+            if (conflicts is not None and row.get("feedback_id")
+                    and complaint_content_key(row) != complaint_content_key(existing)):
+                conflicts.add(identity)
             if bool(row.get("is_answered")) and not bool(existing.get("is_answered")):
                 deduped[existing_index] = row
             continue

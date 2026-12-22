@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -47,7 +49,19 @@ from apps.seller_portal_feedbacks_complaint_dry_run_plan import (  # noqa: E402
     wait_for_description_field_ready,
     write_report_artifacts,
 )
-from playwright.sync_api import sync_playwright  # noqa: E402
+from playwright.sync_api import Error as PlaywrightError, sync_playwright  # noqa: E402
+
+
+def launch_complaint_test_browser(playwright):
+    # Changed tests can run ahead of browser setup on either PR Gate worker.
+    try:
+        return playwright.chromium.launch(headless=True)
+    except PlaywrightError as exc:
+        if os.environ.get("GITHUB_ACTIONS") != "true" or "Executable doesn't exist at" not in str(exc):
+            raise
+        subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
+                       check=True, timeout=600)
+        return playwright.chromium.launch(headless=True)
 
 
 def main() -> None:
@@ -165,6 +179,8 @@ def _assert_exact_only_guard() -> None:
 
 def _assert_visible_row_cursor_guard() -> None:
     expected = {
+        "feedback_id": "f1",
+        "cursor_verified": True,
         "review_datetime": "01.05.2026 в 17:24",
         "rating": "1",
         "nm_id": "391662965",
@@ -258,7 +274,7 @@ def _assert_filter_controller_sequence() -> None:
         raise AssertionError("filter stars must prefer the candidate rating")
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = launch_complaint_test_browser(playwright)
         page = browser.new_page()
         try:
             page.set_content(
@@ -342,7 +358,7 @@ def _assert_filter_controller_sequence() -> None:
 
 def _assert_status_tab_opens_direct_url() -> None:
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = launch_complaint_test_browser(playwright)
         context = browser.new_context()
         page = context.new_page()
         try:
@@ -367,7 +383,7 @@ def _assert_status_tab_opens_direct_url() -> None:
 
 def _assert_date_filter_commits_without_apply_button() -> None:
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = launch_complaint_test_browser(playwright)
         page = browser.new_page()
         try:
             page.set_content(
@@ -414,7 +430,7 @@ def _assert_date_filter_commits_without_apply_button() -> None:
 
 def _assert_calendar_date_filter_uses_save_button() -> None:
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = launch_complaint_test_browser(playwright)
         page = browser.new_page()
         try:
             page.set_content(
@@ -494,7 +510,7 @@ def _assert_draft_text_builder() -> None:
 def _assert_description_fill_sequence() -> None:
     intended = "Отзыв описывает другой товар, а не свойства товара из карточки."
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = launch_complaint_test_browser(playwright)
         page = browser.new_page()
         try:
             page.set_content(

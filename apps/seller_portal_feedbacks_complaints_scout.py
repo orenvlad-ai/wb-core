@@ -43,6 +43,7 @@ from apps.seller_portal_relogin_session import (  # noqa: E402
     DEFAULT_WB_BOT_PYTHON,
     probe_storage_state,
 )
+from packages.adapters.wb_feedbacks_media import media_fingerprints
 from apps.seller_portal_automation_guard import (  # noqa: E402
     SellerPortalAutomationBusy,
     SellerPortalStorageStatePolicyError,
@@ -1201,7 +1202,10 @@ def parse_feedback_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
     nm_id = str(structured.get("nm_id") or wb_article or _guess_article(text, label_re=r"(?:nm\s*id|nmid)") or "")
     review_datetime = str(structured.get("review_datetime") or _guess_datetime(text) or "")
     review_date = str(structured.get("review_date") or _guess_date(review_datetime or text) or "")
-    review_text = str(structured.get("review_text") or _guess_review_text(text) or "")
+    fingerprints = media_fingerprints(structured.get("media_sources") or [])
+    # A photo-only review has an empty structured text block. Do not use
+    # product titles, dates or other line guesses as if they were buyer text.
+    review_text = str(structured.get("review_text") or ("" if fingerprints else _guess_review_text(text)) or "")
     pros = str(structured.get("pros") or _field_after_label(text, ("Достоинства", "Плюсы")) or "")
     cons = str(structured.get("cons") or _field_after_label(text, ("Недостатки", "Минусы")) or "")
     pros_tags = normalize_review_tags(structured.get("pros_tags") or known_review_tags_from_text(pros))
@@ -1243,6 +1247,7 @@ def parse_feedback_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         "answer_status": _guess_answer_status(text),
         "purchase_status": str(structured.get("purchase_status") or _guess_purchase_status(text) or ""),
         "media_indicators": media_indicators,
+        "media_fingerprints": fingerprints,
         "three_dot_menu_found": bool(structured.get("row_menu_button_found") or _has_three_dot_button(buttons)),
         "hidden_feedback_id": hidden_feedback_id,
         "identity_cells": candidate.get("identity_cells") or [],
@@ -2921,6 +2926,9 @@ _DOM_CANDIDATE_SCRIPT = r"""
     }
     return '';
   };
+  const reviewMedia = (el) => Array.from(el.querySelectorAll('img, video[poster]'))
+    .filter(visible).map(node => node.poster || node.currentSrc || node.src || '')
+    .filter(src => /^https:\/\/(?:mow-feedback-uuid-|videofeedback)/.test(src)).slice(0, 20);
   const structuredFor = (el, norm) => {
     const labels = buttonLabels(el);
     const hrefs = links(el);
@@ -2983,6 +2991,7 @@ _DOM_CANDIDATE_SCRIPT = r"""
       cons: fieldAfter(blocks, ['Минусы', 'Недостатки']),
       comment: fieldAfter(blocks, ['Комментарий']),
       purchase_status: /выкуп/i.test(norm) ? 'buyout' : '',
+      media_sources: reviewMedia(el),
       media_indicators: [
         el.querySelector('[class*="Photo-item"], button[class*="Photo"], [class*="photo"]') ? 'photo' : '',
         el.querySelector('[class*="Video"], [class*="video"]') ? 'video' : ''
@@ -3076,7 +3085,7 @@ _DOM_CANDIDATE_SCRIPT = r"""
     const scoutId = [kind, scanId, rows.length].join('-');
     if (kind === 'feedback') {
       const snapshot = () => JSON.stringify([
-        el.innerText, ...[el, ...el.querySelectorAll('td,th,[role="cell"],[role="gridcell"],[data-testid="Base-table-cell"]')]
+        el.innerText, reviewMedia(el), ...[el, ...el.querySelectorAll('td,th,[role="cell"],[role="gridcell"],[data-testid="Base-table-cell"]')]
           .map(cell => identityAttributes.map(name => cell.getAttribute(name)))
       ]);
       const captured = snapshot();

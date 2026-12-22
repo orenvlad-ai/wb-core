@@ -7,14 +7,15 @@ and optional complaint-modal dry-run. It never clicks final submit.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Mapping
 
 from playwright.sync_api import Error as PlaywrightError, Page  # noqa: E402
 
 from apps.seller_portal_feedbacks_complaint_dry_run_plan import (  # noqa: E402
     apply_article_search_for_candidate,
+    bind_cursor_evidence,
     apply_seller_portal_date_filter,
     apply_seller_portal_star_filter,
     choose_complaint_category,
@@ -45,15 +46,17 @@ from apps.seller_portal_feedbacks_complaints_scout import (  # noqa: E402
 )
 from apps.seller_portal_feedbacks_matching_replay import (  # noqa: E402
     NO_SUBMIT_MODE,
-    ReplayConfig,
+    MAX_SCROLL_ATTEMPTS,
+    SELLER_PORTAL_FEEDBACKS_ENDPOINT,
+    parse_seller_portal_feedbacks_payload,
+    seller_portal_network_feedback_to_ui_row,
     classify_match,
-    collect_feedback_rows_with_scroll,
+    scroll_feedback_list,
     normalize_date_key,
     safe_text,
     score_candidate,
     summarize_api_row,
     summarize_ui_row,
-    ui_row_matches_requested_filters,
 )
 
 
@@ -100,6 +103,44 @@ def config_from_target_probe(config: Any) -> ActionableResolverConfig:
     )
 
 
+@contextmanager
+def observe_filtered_target(page, api_row, expected_ui):
+    """Bind an anonymous row to the list GET triggered by the portal filters.
+
+    Older reviews can be beyond the first unfiltered cursor pages. Observe
+    only the WB list in this page, without issuing or replaying any requests.
+    """
+    target = api_row.get("feedback_id")
+    endpoints = {SELLER_PORTAL_FEEDBACKS_ENDPOINT, SELLER_PORTAL_FEEDBACKS_ENDPOINT.replace("/v2/", "/v3/")}
+
+    def observe(response):
+        if (response.url.partition("?")[0] not in endpoints or response.request.method != "GET"
+                or not response.ok or expected_ui.get("identity_incomplete")):
+            return
+        try:
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("error"):
+                expected_ui["anonymous_conflict"] = True
+                return
+            rows, _ = parse_seller_portal_feedbacks_payload(payload)
+            bind_cursor_evidence(api_row, [
+                seller_portal_network_feedback_to_ui_row(item, is_answered=bool(api_row.get("is_answered")))
+                for item in rows
+            ], expected_ui)
+        except (PlaywrightError, ValueError, TypeError, KeyError, AttributeError):
+            # An unreadable response supplies no additional identity evidence.
+            return
+
+    if not page or not target:
+        yield
+        return
+    page.on("response", observe)
+    try:
+        yield
+    finally:
+        page.remove_listener("response", observe)
+
+
 def resolve_feedback_actionability(
     page: Page,
     config: ActionableResolverConfig,
@@ -109,7 +150,7 @@ def resolve_feedback_actionability(
     preferred_category: str = "",
     description_text: str = "",
 ) -> dict[str, Any]:
-    expected_ui = expected_ui or {}
+    expected_ui = dict(expected_ui or {})
     result = empty_actionability_result()
     feedback_id = str(api_row.get("feedback_id") or expected_ui.get("feedback_id") or "")
     result["feedback_id"] = feedback_id
@@ -118,15 +159,11 @@ def resolve_feedback_actionability(
     result["tabs_tried"] = tabs
     last_blocker = ""
     for tab_label in tabs:
-        attempt = resolve_in_tab(
-            page,
-            config,
-            api_row,
-            expected_ui=expected_ui,
-            tab_label=tab_label,
-            preferred_category=preferred_category,
-            description_text=description_text,
-        )
+        with observe_filtered_target(page, api_row, expected_ui):
+            attempt = resolve_in_tab(
+                page, config, api_row, expected_ui=expected_ui, tab_label=tab_label,
+                preferred_category=preferred_category, description_text=description_text,
+            )
         result["attempts"].append(attempt)
         result["dom_rows_collected"] += int(attempt.get("dom_rows_collected") or 0)
         result["visible_rows_checked"] += int(attempt.get("visible_rows_checked") or 0)
@@ -147,12 +184,18 @@ def resolve_feedback_actionability(
         if attempt.get("targeted_search"):
             result["targeted_search"] = attempt.get("targeted_search") or {}
         last_blocker = str(attempt.get("block_reason") or last_blocker)
+        if attempt.get("block_reason") == "ambiguous_feedback_row":
+            result["block_reason"] = last_blocker
+            return result
         if attempt.get("complaint_action_disabled"):
             result["complaint_action_found"] = bool(attempt.get("complaint_action_found"))
             result["complaint_action_available"] = False
             result["complaint_action_disabled"] = True
             result["complaint_action_disabled_reason"] = str(attempt.get("complaint_action_disabled_reason") or "")
             result["complaint_action_disabled_category"] = str(attempt.get("complaint_action_disabled_category") or "")
+            # A disabled action on the exact row is terminal for this review.
+            result["block_reason"] = last_blocker
+            return result
         if attempt.get("actionable_row_found"):
             result.update(
                 {
@@ -229,80 +272,52 @@ def resolve_in_tab(
 
     visible = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
     attempt["visible_rows_checked"] = int(visible.get("visible_rows_checked") or 0)
+    attempt["visible_row_match"] = visible.get("match") or {}
+    if attempt["visible_row_match"].get("identity_conflict"):
+        attempt["block_reason"] = "ambiguous_feedback_row"
+        return attempt
     if visible.get("row"):
         return confirm_and_maybe_draft(page, attempt, visible, config, preferred_category=preferred_category, description_text=description_text)
 
-    collected_rows, scroll_stats = collect_filtered_dom_rows(page, config, api_row, expected_ui=expected_ui, tab_label=tab_label)
-    attempt["scroll_used"] = True
-    attempt["scroll_attempts"].append(scroll_stats)
-    attempt["dom_rows_collected"] = len(collected_rows)
-    attempt["visible_rows_checked_after_scroll"] = len(collected_rows)
-    # Scrolling de-duplicates observations and virtualizes row nodes. Only a
-    # fresh, unambiguous row can authorize opening a feedback menu.
-    collected_visible = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
-    match = collected_visible.get("match") or match_one_api_row_to_dom(api_row, collected_rows)
-    attempt["visible_row_match"] = match
-    if collected_visible.get("row"):
-        return confirm_and_maybe_draft(
-            page,
-            attempt,
-            {
-                "row": collected_visible.get("row") or {},
-                "match": match,
-                "visible_rows_checked": len(collected_rows),
-                "locator_strategy": "shared_target_probe_collected_dom",
-            },
-            config,
-            preferred_category=preferred_category,
-            description_text=description_text,
-        )
-
-    search_result = apply_article_search_for_candidate(page, api_row, expected_ui=expected_ui)
-    attempt["targeted_search"] = search_result
-    attempt["search_used"] = bool(search_result.get("ok"))
-    if search_result.get("ok"):
-        _wait_settle(page, 2500)
-        after_search = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
-        attempt["visible_rows_checked_after_search"] = int(after_search.get("visible_rows_checked") or 0)
-        if after_search.get("row"):
-            after_search = {
-                **after_search,
-                "locator_strategy": "shared_target_probe_article_search_visible",
-            }
-            return confirm_and_maybe_draft(
-                page,
-                attempt,
-                after_search,
-                config,
-                preferred_category=preferred_category,
-                description_text=description_text,
-            )
-        searched_rows, searched_scroll_stats = collect_filtered_dom_rows(
-            page,
-            config,
-            api_row,
-            expected_ui=expected_ui,
-            tab_label=tab_label,
-        )
-        attempt["scroll_attempts"].append({"after_search": True, **searched_scroll_stats})
-        attempt["dom_rows_collected"] += len(searched_rows)
-        attempt["visible_rows_checked_after_scroll"] += len(searched_rows)
-        searched_visible = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
-        if searched_visible.get("row"):
-            return confirm_and_maybe_draft(
-                page,
-                attempt,
-                {
-                    "row": searched_visible.get("row") or {},
-                    "match": searched_visible.get("match") or {},
-                    "visible_rows_checked": len(searched_rows),
-                    "locator_strategy": "shared_target_probe_article_search_collected_dom",
-                },
-                config,
-                preferred_category=preferred_category,
-                description_text=description_text,
-            )
-        attempt["visible_row_match"] = searched_visible.get("match") or attempt["visible_row_match"]
+    # Search before scrolling. The portal recycles row elements as it scrolls,
+    # so inspect each viewport while the exact row can still be acted upon.
+    search = apply_article_search_for_candidate(page, api_row, expected_ui=expected_ui)
+    attempt["targeted_search"] = search
+    attempt["search_used"] = bool(search.get("ok"))
+    for targeted in ([True, False] if attempt["search_used"] else [False]):
+        if targeted:
+            _wait_settle(page, 2500)
+        elif attempt["search_used"]:
+            clear_article_search(page)
+            _wait_for_feedback_rows(page, timeout_ms=7000)
+        unchanged = 0
+        checked = 0
+        for step in range(MAX_SCROLL_ATTEMPTS + 1):
+            if step:
+                moved = scroll_feedback_list(page)
+                attempt["scroll_used"] = True
+                attempt["scroll_attempts"].append({"after_search": targeted, "changed": bool(moved.get("changed"))})
+                unchanged = 0 if moved.get("changed") else unchanged + 1
+                _wait_settle(page, 900)
+            visible = find_exact_visible_dom_row(page, api_row, expected_ui=expected_ui)
+            count = visible["visible_rows_checked"]
+            checked += count
+            attempt["dom_rows_collected"] += count
+            if targeted:
+                attempt["visible_rows_checked_after_search"] += count
+            if step:
+                attempt["visible_rows_checked_after_scroll"] += count
+            attempt["visible_row_match"] = visible.get("match") or {}
+            if attempt["visible_row_match"].get("identity_conflict"):
+                attempt["block_reason"] = "ambiguous_feedback_row"
+                return attempt
+            if visible.get("row"):
+                visible["locator_strategy"] = ("shared_target_probe_article_search" if targeted
+                                               else "shared_target_probe") + ("_scroll" if step else "_visible")
+                return confirm_and_maybe_draft(page, attempt, visible, config,
+                                               preferred_category=preferred_category, description_text=description_text)
+            if unchanged >= 2 or checked >= getattr(config, "max_ui_rows", 120):
+                break
     attempt["block_reason"] = "exact actionable DOM row was not found after target-probe filter/materialization path"
     return attempt
 
@@ -348,35 +363,6 @@ def apply_target_filters(
         "selectors_used": [*(date_result.get("selectors_used") or []), *(star_result.get("selectors_used") or [])],
         "blocker": str(date_result.get("reason") or star_result.get("reason") or ""),
     }
-
-
-def collect_filtered_dom_rows(
-    page: Page,
-    config: ActionableResolverConfig,
-    api_row: Mapping[str, Any],
-    *,
-    expected_ui: Mapping[str, Any],
-    tab_label: str,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    date_from, date_to = feedback_filter_date_range(config, api_row, expected_ui=expected_ui)
-    rows, scroll_stats = collect_feedback_rows_with_scroll(
-        page,
-        max_rows=config.max_ui_rows,
-        date_from=date_from or config.date_from,
-    )
-    replay_config = to_replay_config(config, date_from=date_from or config.date_from, date_to=date_to or config.date_to)
-    filtered: list[dict[str, Any]] = []
-    for row in rows:
-        if not ui_row_matches_requested_filters(row, replay_config):
-            continue
-        enriched = dict(row)
-        enriched["source"] = "seller_portal_dom"
-        enriched["status_tab"] = tab_label
-        enriched["tab_used"] = tab_label
-        filtered.append(enriched)
-    for index, row in enumerate(filtered):
-        row["row_index"] = index
-    return filtered, scroll_stats
 
 
 def find_exact_visible_dom_row(page: Page, api_row: Mapping[str, Any], *, expected_ui: Mapping[str, Any]) -> dict[str, Any]:
@@ -548,8 +534,9 @@ def feedback_filter_date_range(
     expected_ui: Mapping[str, Any],
 ) -> tuple[str, str]:
     candidate_date = (
-        normalize_date_key(expected_ui.get("review_datetime") or expected_ui.get("review_date") or expected_ui.get("created_at"))
-        or normalize_date_key(api_row.get("created_at") or api_row.get("created_date") or api_row.get("review_datetime"))
+        normalize_date_key(api_row.get("created_date"))
+        or normalize_date_key(expected_ui.get("review_datetime") or expected_ui.get("review_date") or expected_ui.get("created_at"))
+        or normalize_date_key(api_row.get("created_at") or api_row.get("review_datetime"))
     )
     if candidate_date:
         return candidate_date, candidate_date
@@ -593,28 +580,6 @@ def status_tabs_for_row(config: ActionableResolverConfig, api_row: Mapping[str, 
     if config.is_answered == "all":
         return [STATUS_TAB_UNANSWERED, STATUS_TAB_ANSWERED]
     return [STATUS_TAB_ALL, STATUS_TAB_UNANSWERED, STATUS_TAB_ANSWERED]
-
-
-def to_replay_config(config: ActionableResolverConfig, *, date_from: str, date_to: str) -> ReplayConfig:
-    return ReplayConfig(
-        date_from=date_from,
-        date_to=date_to,
-        stars=config.stars,
-        is_answered=config.is_answered,
-        max_api_rows=config.max_api_rows,
-        max_ui_rows=config.max_ui_rows,
-        mode=NO_SUBMIT_MODE,
-        storage_state_path=Path("."),
-        wb_bot_python=Path("."),
-        output_dir=Path("."),
-        start_url="",
-        headless=True,
-        timeout_ms=20000,
-        write_artifacts=False,
-        apply_ui_filters="yes",
-        targeted_search="no",
-        max_targeted_searches=0,
-    )
 
 
 def empty_actionability_result() -> dict[str, Any]:
