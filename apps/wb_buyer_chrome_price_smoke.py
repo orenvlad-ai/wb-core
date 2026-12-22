@@ -9,7 +9,7 @@ import os
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -45,6 +45,8 @@ def _labelled_popup_only() -> None:
 
         class LocalPipe:
             closed = False
+            documents = iter((498, 200, 200))
+            prices_checked = 0
 
             def call(self, method, params=None, **kwargs):
                 if method == "Target.createTarget":
@@ -55,6 +57,10 @@ def _labelled_popup_only() -> None:
                 if method == "Target.attachToTarget":
                     return {"sessionId": "page"}
                 if method == "Runtime.evaluate":
+                    if params["expression"] == guest.DOCUMENT_STATUS:
+                        return {"result": {"value": next(self.documents)}}
+                    if params["expression"] == price.PRICE_DETAIL:
+                        self.prices_checked += 1
                     return {"result": {"value": page.evaluate(params["expression"])}}
                 assert method == "Target.closeTarget"
                 self.closed = True
@@ -64,8 +70,40 @@ def _labelled_popup_only() -> None:
             {name:'https://example.com/?dest=27'}, {name:'https://card.wb.ru/detail?dest=-887'}
         ]})""")
         result = guest.read_card(pipe, 51, guest.time.monotonic() + 4)
-        assert pipe.closed and result["normal_price"] == 144 and result["zone"] == "-887", result
+        assert pipe.closed and pipe.prices_checked == 2
+        assert result["normal_price"] == 144 and result["zone"] == "-887", result
+        denied = LocalPipe()
+        denied.documents = iter((403,))
+        result = guest.read_card(denied, 51, guest.time.monotonic() + 4)
+        assert denied.closed and not denied.prices_checked and result["status"] == "price_unavailable"
         browser.close()
+
+
+def _guest_private_display() -> None:
+    from packages.application import sheet_vitrina_v1_cycle_guest_chrome as guest
+
+    with TemporaryDirectory() as home, patch.object(guest.subprocess, "Popen") as launch:
+        pipe = Mock(input=Path(home) / "in", output=Path(home) / "out")
+        env = {"TMPDIR": home, "HOME": home}
+        process = guest._open_browser(Path(home), pipe, runtime.CHROME, env)
+        args, kwargs = launch.call_args
+        cmd, = args
+        assert cmd[:3] == ["/usr/bin/xvfb-run", "-a", "-n"] and int(cmd[3]) > 98
+        assert "-nolisten tcp" in cmd[5] and "--remote-debugging-pipe" in cmd
+        assert f"--user-data-dir={home}/profile" in cmd and kwargs["env"] == env
+        assert not any(arg.startswith(("--headless", "--no-sandbox", "--remote-debugging-port")) for arg in cmd)
+        assert not kwargs.get("start_new_session")
+        process.poll.return_value = None
+        guest._close_browser(process, pipe)
+        pipe.call.assert_called_once_with("Browser.close", timeout=1)
+        process.wait.assert_called_once_with(timeout=2)
+        process.terminate.assert_not_called()
+        pipe.call.side_effect = BrokenPipeError()
+        timeout = guest.subprocess.TimeoutExpired(cmd, 2)
+        process.wait.side_effect = (timeout, timeout, 0)
+        guest._close_browser(process, pipe)
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
 
 
 def _missing_price_is_not_zero_or_spp() -> None:
@@ -259,6 +297,7 @@ def _early_reader_failure_carries_current_login_generation() -> None:
 
 def main() -> None:
     _labelled_popup_only()
+    _guest_private_display()
     _missing_price_is_not_zero_or_spp()
     _settings_reader_does_not_replace_spp_source()
     _reader_blocks_orphan_and_serializes_profile()
