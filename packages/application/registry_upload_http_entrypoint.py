@@ -213,6 +213,7 @@ from packages.application.sheet_vitrina_v1_source_groups import (
     WEB_VITRINA_SOURCE_GROUPS,
     WEB_VITRINA_SOURCE_KEY_TO_GROUP,
 )
+from packages.application import sheet_vitrina_v1_cycle_spp as cycle_spp
 from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     SOURCE_KEY as AUTHENTICATED_BUYER_SOURCE_KEY,
     METRIC_KEYS as AUTHENTICATED_BUYER_METRIC_KEYS,
@@ -589,7 +590,7 @@ WEB_VITRINA_SOURCE_METRIC_KEYS = {
         "avg_spp",
         "spp",
     ),
-    AUTHENTICATED_BUYER_SOURCE_KEY: AUTHENTICATED_BUYER_METRIC_KEYS,
+    AUTHENTICATED_BUYER_SOURCE_KEY: (*AUTHENTICATED_BUYER_METRIC_KEYS, *cycle_spp.KEYS),
     "sku_action_events": (
         SELLER_PRICE_CHANGE_RUB_METRIC_KEY,
         ADVERTISING_BID_CHANGE_RUB_METRIC_KEY,
@@ -4422,6 +4423,8 @@ class RegistryUploadHttpEntrypoint:
         now = self.activated_at_factory()
         bots = project(history, seller=seller, buyer={**buyer, "capability": buyer_capability, "access": access},
                        now=now, schedule=schedule_state(self.runtime, history, now))
+        from packages.application.sheet_vitrina_v1_cycle_guest import card
+        bots["guest"] = card(self.runtime, now)
         transit = self.wb_supplies_block.get_transit_cost_enrichment_status({})
         # The settings panel needs counters and classified statuses only. Run
         # records and collector exceptions can contain private upstream data.
@@ -13998,7 +14001,7 @@ def _merge_source_group_ready_snapshot(
         row_id for row_id in merged_row_ids
         if row_id == WEIGHTED_PRICE_ROW_ID
         or _metric_key_from_row_id(row_id) in {"card_rating", "avg_card_rating", "open_card_count", "total_open_card_count"}
-        or _metric_key_from_row_id(row_id) in AUTHENTICATED_BUYER_METRIC_KEYS
+        or _metric_key_from_row_id(row_id) in (*AUTHENTICATED_BUYER_METRIC_KEYS, *cycle_spp.KEYS)
     }
     if presentation_row_ids:
         presentation = deepcopy(previous_metadata.get("server_cell_presentation", {}))

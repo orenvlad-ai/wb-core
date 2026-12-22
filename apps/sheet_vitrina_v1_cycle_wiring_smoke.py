@@ -156,6 +156,61 @@ class WiringTests(unittest.TestCase):
             for key, source in item['sources'].items():
                 self.assertEqual(source['anchor'], after['dates'][day]['sources'][key]['anchor'])
         self.assertEqual([day for day in self.case.counters['seller_funnel_block'].request_dates if day in OLD], list(OLD))
+    def test_guest_stays_independent_through_scheduled_ready_and_history(self):
+        from apps import wb_buyer_chrome_price as chrome
+        from apps.wb_buyer_cycle_stage_smoke import Seller
+        from packages.application import wb_buyer_cycle_stage as stage, sheet_vitrina_v1_cycle_guest_chrome as guest
+        from packages.application.business_data_heavy_admission import heavy_admitted
+        from packages.application.business_data_cycle_dispatch import latest_slot
+        runtime = self.case.runtime
+        entry = FixedDomainEntry(self.case)
+        day = NOW.date().isoformat()
+        roster = self.case.nm_ids
+        visits = []
+
+        def guest_read(ids, **options):
+            visits.extend(ids)
+            options["during"]()
+            return {n: dict(nm_id=n, normal_price=425, zone="-44", status="observed", measured_at=STAMP) for n in ids}
+
+        def seller(ids, **kwargs):
+            return dict(goods=Seller().fetch(SimpleNamespace(nm_ids=ids)), received_at=STAMP)
+
+        def buyer(ids, **kwargs):
+            return [dict(nm_id=n, status="observed", session_status="authenticated_surface",
+                         authenticated_session_proof=True, measured_at=STAMP, normal_price=400,
+                         wallet_price=390, zone="-44") if n == roster[0] else
+                    dict(chrome._session_failure(n, "sms"), measured_at=STAMP, session_checked_at=STAMP) for n in ids]
+
+        with (patch.object(stage.schedule, "load_selector", return_value={"profile": stage.schedule.PROFILE}),
+              patch.object(chrome, "read_cycle_context", return_value=dict(profile_reference="fixture", auth_run_reference="a")),
+              patch.object(chrome, "read_prices", side_effect=buyer),
+              patch.object(chrome, "read_cycle_seller", side_effect=seller),
+              patch.object(guest, "read", side_effect=guest_read)):
+            with heavy_admitted(runtime.runtime_dir, operation="switch"):
+                stage.switch_owner(runtime, mode="cycle", now=entry.now_factory)
+            receipt, lease = self.store.accept(request_key="dual-price-fixture", slot_utc=latest_slot(NOW),
+                                                config=self.config, now=NOW)
+            try:
+                result = run_cycle(entry, self.store, receipt, self.config, lambda _: None)
+            finally:
+                lease.close()
+        self.assertEqual(tuple(item["stage"] for item in result["stages"]), STAGES)
+        self.assertCountEqual(visits, roster)
+        ready = runtime.load_sheet_vitrina_ready_snapshot(as_of_date="2026-04-19")
+        rows = {r[1]: r[2 + ready.date_columns.index(day)] for sheet in ready.sheets
+                if sheet.sheet_name == "DATA_VITRINA" for r in sheet.rows if len(r) > 2}
+        self.assertEqual(rows[f"SKU:{roster[0]}|combined_spp"], .2)
+        self.assertEqual(rows[f"SKU:{roster[0]}|guest_spp"], .15)
+        key = f"SKU:{roster[1]}|combined_spp"
+        self.assertEqual(rows[key], .15)
+        self.assertEqual(rows[f"SKU:{roster[1]}|effective_nonwallet_discount"], "")
+        self.assertEqual(ready.metadata["server_cell_presentation"][key][day]["quality_state"], "spp_estimate")
+        self.assertIn(day, entry.history_store.edition()["days"])
+        saved = entry.history_store.read(date_from=day, date_to=day, scope="sku", row_ids=[key])
+        self.assertIn("spp_estimate", json.dumps(saved))
+        self.assertIn("0.15", json.dumps(saved))
+
     def test_real_full_core_chain_and_frozen_14_union_old2(self):
         entry = FixedDomainEntry(self.case)
         with patch.object(entry.source_adapter, 'collect_sources', wraps=entry.source_adapter.collect_sources) as full_capture, \

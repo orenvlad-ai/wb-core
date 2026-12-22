@@ -114,7 +114,12 @@ class LoginEvidence(unittest.TestCase):
             future = (now + timedelta(hours=1)).isoformat()
             receipt(5, 9, future, future)
             now += timedelta(seconds=299)
-            for row in login.cards(entry)["bots"].values():
+            cards = login.cards(entry)["bots"]
+            self.assertEqual(set(cards), {"buyer", "seller", "guest"})
+            self.assertFalse(cards["guest"]["needs_login"])
+            self.assertNotIn("access", cards["guest"])
+            for key in login.LABELS:
+                row = cards[key]
                 self.assertEqual((row["access"], row["valid_for_ms"]), ("valid", 1000))
             now += timedelta(seconds=1)
             for key, second in (("seller", 2), ("buyer", 3)):
@@ -290,7 +295,9 @@ class LoginEvidence(unittest.TestCase):
         with patch.object(login, "profile", return_value="demo"), patch.object(login, "_probe", side_effect=probe):
             login._refresh_settings(entry, ["buyer", "seller"])
             self.assertEqual(calls, ["buyer", "seller"])
-            self.assertTrue(all(card["access"] == "valid" for card in login.cards(entry)["bots"].values()))
+            cards = login.cards(entry)["bots"]
+            self.assertTrue(all(cards[key]["access"] == "valid" for key in login.LABELS))
+            self.assertNotIn("guest", calls)
 
     def test_background_and_cycle_exclusion(self):
         from packages.application.business_data_heavy_admission import heavy_admitted

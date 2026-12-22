@@ -136,9 +136,12 @@ class DayChecks(unittest.TestCase):
         legacy = [day_policy(k, "", "stock") for k in RETIRED_REGIONAL_METRIC_KEYS
                   if k.startswith("stock_ru_") or k == "localizationPercent"]
         policies = list(self.rules["policies"].values())
-        self.assertEqual(len(policies + legacy), 78)
+        self.assertEqual(len(policies + legacy), 80)
+        derived = {p["levels"]["SKU"]["key"] for p in policies
+                   if p["group"] == "prices" and p["role"] == "reference"}
+        self.assertEqual(derived, {"guest_spp", "combined_spp"})
         self.assertEqual(Counter(p["role"] for p in policies + legacy),
-                         dict(main=59, finance=6, reference=5, retired=7, deferred=1))
+                         dict(main=59, finance=6, reference=7, retired=7, deferred=1))
         self.assertEqual(len({p["group"] for p in policies}), 10)
         result = self.run_day()
         for part in result["parts"].values():

@@ -7,6 +7,7 @@ from math import isfinite
 from types import SimpleNamespace
 from typing import Any, Iterable, Mapping
 
+from packages.application import sheet_vitrina_v1_cycle_spp as spp
 from packages.business_time import business_date_from_timestamp
 from packages.contracts.registry_upload_bundle_v1 import MetricV2Item
 
@@ -35,6 +36,10 @@ def extend_metrics_with_authenticated_buyer(metrics: Iterable[MetricV2Item]) -> 
         (EFFECTIVE_DISCOUNT_METRIC_KEY, AUTHENTICATED_DISCOUNT_LABEL, "percent", 518, "SKU"),
         (AVG_EFFECTIVE_DISCOUNT_METRIC_KEY, AUTHENTICATED_DISCOUNT_LABEL, "percent", 518, "TOTAL"),
         (AUTHENTICATED_SPP_METRIC_KEY, "СПП покупателя, %", "percent", 519, "SKU"),
+        (spp.GUEST, "СПП без авторизации", "percent", 519, "SKU"),
+        ("avg_" + spp.GUEST, "СПП без авторизации", "percent", 519, "TOTAL"),
+        (spp.COMBINED, "СПП", "percent", 520, "SKU"),
+        ("avg_" + spp.COMBINED, "СПП", "percent", 520, "TOTAL"),
     )
     return [
         *existing,
@@ -45,7 +50,7 @@ def extend_metrics_with_authenticated_buyer(metrics: Iterable[MetricV2Item]) -> 
                 scope=scope,
                 label_ru=label,
                 calc_type="metric",
-                calc_ref=(EFFECTIVE_DISCOUNT_METRIC_KEY if key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY else key),
+                calc_ref=(EFFECTIVE_DISCOUNT_METRIC_KEY if key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY else spp.TOTALS.get(key, key)),
                 show_in_data=True,
                 format=metric_format,
                 display_order=order,

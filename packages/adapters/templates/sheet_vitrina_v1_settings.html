@@ -249,11 +249,16 @@
     .source-card { position:relative; min-width:0; padding:13px 15px 15px; border:1px solid #31323b; border-radius:12px; background:#18191f; }
     .source-card { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:15px; min-height:64px; }
     .source-card strong { font-weight:600; }
+    #guestSourceCard { grid-column:1/-1; }
+    #guestHistory { flex-basis:100%; color:#b9bac6; font-size:12px; line-height:1.7; font-variant-numeric:tabular-nums; }
+    #guestHistory summary { cursor:pointer; }
+    #guestSourceBadge[data-tone="warning"] { color:#ffda66; }
+    #guestSourceBadge[data-tone="neutral"] { color:#b9bac6; }
     .wb-login { width:auto; min-height:34px; background:#ffda66; color:#392600; font-size:14px; font-weight:600; padding:6px 15px; border-radius:8px; border:none; cursor:pointer; }
     .wb-login:hover { background:#ffe38b; }
-    .wb-valid { color:#78e0a4; font-size:13px; font-weight:500; }
-    .wb-check, .wb-session { color:#b9bac6; font-size:13px; font-weight:400; }
-    .wb-session { flex-basis:100%; font-size:12px; font-variant-numeric:tabular-nums; text-wrap:balance; }
+    .wb-valid, #guestSourceBadge { color:#78e0a4; font-size:13px; font-weight:500; }
+    .wb-check, .wb-session, .wb-guest-summary { color:#b9bac6; font-size:13px; font-weight:400; }
+    .wb-session, .wb-guest-summary { flex-basis:100%; font-size:12px; font-variant-numeric:tabular-nums; text-wrap:balance; }
     #sourcesSessionsMessage:empty { display:none; }
     #sourcesSessionsGroupPanel [hidden] { display:none !important; }
     @container (max-width:654px) { .sources-grid { grid-template-columns:minmax(0,1fr); gap:9px; } }
@@ -772,6 +777,15 @@
             <button type="button" id="buyerAction" class="wb-login" aria-haspopup="dialog" aria-controls="buyerViewerDialog" hidden>Требуется вход</button>
             <span id="buyerSourceCheck" class="wb-check">Ожидаем проверки</span>
             <span id="buyerSession" class="wb-session" hidden></span>
+          </article>
+          <article id="guestSourceCard" class="source-card" data-source-card="guest" aria-live="polite">
+            <strong>Гость WB</strong>
+            <span id="guestSourceBadge" data-tone="neutral">Ожидаем первого сбора</span>
+            <span id="guestSourceCheck" class="wb-guest-summary">СПП без авторизации · по расписанию витрины</span>
+            <details id="guestHistory" hidden>
+              <summary>Последние сборы</summary>
+              <div id="guestHistoryRows"></div>
+            </details>
           </article>
         </div>
         <dialog id="sellerViewerDialog" class="buyer-viewer-dialog" aria-labelledby="sellerViewerTitle">
@@ -1411,7 +1425,37 @@
         timeZone:"Asia/Tbilisi", day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit"
       });
       const validTimers = {};
+      function showGuest(card) {
+        const badge = document.getElementById("guestSourceBadge");
+        const check = document.getElementById("guestSourceCheck");
+        const history = document.getElementById("guestHistory");
+        const rows = document.getElementById("guestHistoryRows");
+        const labels = {complete:"Собрано", partial:"Частично", failed:"Сбор не удался",
+          waiting:"Ожидаем первого сбора", unavailable:"Статус недоступен"};
+        const errors = {price_unavailable:"нет цены без кошелька", reader_unavailable:"нет ответа гостя",
+          seller_unavailable:"нет цены продавца", seller_variants:"разные цены вариантов",
+          seller_price:"цены несопоставимы", seller_skew:"замеры в разное время",
+          outside_window:"вне окна", invalid_read:"ошибка замера", unvisited:"не проверено",
+          storage_error:"ошибка сохранения"};
+        const when = stamp => Number.isFinite(Date.parse(stamp)) ? sessionTime.format(Date.parse(stamp)) : "";
+        const status = item => [labels[item?.status] || labels.unavailable,
+          item?.requested ? item.covered + "/" + item.requested + " SKU" : ""].filter(Boolean).join(" · ");
+        const stale = card?.checked_at && !card.fresh;
+        badge.dataset.tone = stale || !card?.checked_at ? "neutral" : card.status === "complete" ? "ok" : "warning";
+        badge.textContent = stale ? "Нет свежего сбора" : status(card);
+        check.textContent = ["СПП без авторизации", card?.checked_at ? "Попытка " + when(card.checked_at) : "По расписанию витрины",
+          card?.last_success ? "Последний замер " + when(card.last_success) : ""].filter(Boolean).join(" · ");
+        rows.replaceChildren();
+        for (const item of card?.history || []) {
+          const line = document.createElement("div");
+          const details = Object.entries(item.reasons || {}).map(([key,count]) => (errors[key] || "ошибка") + " " + count);
+          line.textContent = [when(item.checked_at),status(item),...details].join(" · ");
+          rows.appendChild(line);
+        }
+        history.hidden = !rows.childElementCount;
+      }
       function showCards(bots, elapsed = 0) {
+        showGuest(bots?.guest);
         for (const key of ["seller", "buyer"]) {
           const card = bots?.[key];
           const action = document.getElementById(key + "Action");
@@ -1484,7 +1528,7 @@
             history.replaceState(null, "", url);
           }
           const pending = Object.entries(payload.bots).filter(([key, card]) =>
-            !viewers[key] && (!card.fresh || (!card.needs_login && card.access === "unknown")));
+            key !== "guest" && !viewers[key] && (!card.fresh || (!card.needs_login && card.access === "unknown")));
           if (!pending.length) nextCheck = 0;
           if (pending.length && nextCheck && Date.now() >= nextCheck && Date.now() < watchUntil)
             scheduleCards(100, "retry", token);

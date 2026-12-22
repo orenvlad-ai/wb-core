@@ -78,6 +78,7 @@ from packages.application.sheet_vitrina_v1_buyout_percent import (
     capture_mature_buyout_percent_snapshots,
     extend_metrics_with_buyout_percent,
 )
+from packages.application import sheet_vitrina_v1_cycle_spp as cycle_spp
 from packages.application.sheet_vitrina_v1_authenticated_buyer import (
     SOURCE_KEY as AUTHENTICATED_BUYER_SOURCE_KEY,
     METRIC_KEYS as AUTHENTICATED_BUYER_METRIC_KEYS,
@@ -465,6 +466,8 @@ class SlotLookups:
     rating_report_end: str | None = None
     rating_requested_groups: dict[str, list[int]] = field(default_factory=dict)
     authenticated_buyer_lookup: dict[int, Any] = field(default_factory=dict)
+    spp_observations: dict[int, Any] = field(default_factory=dict)
+    spp_hints: dict[int, Any] = field(default_factory=dict)
     our_wb_cost_lookup: dict[int, dict[str, Any]] = field(default_factory=dict)
     daily_sales: dict = field(default_factory=dict)
     daily_sales_roster: frozenset[int] = frozenset()
@@ -1541,10 +1544,18 @@ class SheetVitrinaV1LivePlanBlock:
             closure_config=closure_config,
             catalog=cycle_catalog if current_date >= EFFECTIVE_DATE and cycle_catalog.version else None,
         )
+        # Freeze guest history with this collection. Local re-derivation cannot
+        # see a subsequent browser read or issue another network request.
+        spp_inputs = _collection.effects.setdefault("spp_inputs", {}) if _collection is not None else {}
+        if any(m.metric_key in cycle_spp.KEYS for m in displayed_metrics):
+            for slot in temporal_slots:
+                if slot.column_date not in spp_inputs:
+                    spp_inputs[slot.column_date] = cycle_spp.collect(self.runtime, slot.column_date)
         if _collect_only:
             diagnostics["finished_at"] = self._diagnostic_timestamp()
             _collection.effects["collection_diagnostics"] = deepcopy(diagnostics)
             return None
+        cycle_spp.bind(live_sources, temporal_slots, spp_inputs)
         daily_sales.bind_slots(self.runtime, live_sources, temporal_slots, enabled_config)
         from packages.application.cycle_catalog_scopes import shadow_completeness
         shadow = shadow_completeness(cycle_catalog, live_sources)
@@ -1731,6 +1742,7 @@ class SheetVitrinaV1LivePlanBlock:
                     card_rating_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
                     authenticated_buyer_presentation(rows=data_rows, slots=temporal_slots,
                         live_sources=live_sources, evaluator=evaluator),
+                    cycle_spp.presentation(data_rows, temporal_slots, evaluator),
                     promo.offer_evidence(data_rows, temporal_slots, evaluator),
                     daily_sales.plan_presentation(data_rows, temporal_slots, evaluator),
                     _promo_composite_cell_presentation(rows=data_rows, slots=temporal_slots, live_sources=live_sources),
@@ -3680,7 +3692,7 @@ class _MetricEvaluator:
 
     def config_for_metric(self, metric_key, temporal_slot):
         from packages.application.cycle_catalog_scopes import WORKING_FUNNEL_METRICS
-        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+        if (metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY or metric_key in cycle_spp.TOTALS) and temporal_slot in self.discount_by_slot:
             return self.discount_by_slot[temporal_slot][1]
         if self.working_config_by_slot is not None and metric_key in WORKING_FUNNEL_METRICS:
             return self.working_config_by_slot.get(temporal_slot)
@@ -3708,7 +3720,7 @@ class _MetricEvaluator:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
             return None
-        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+        if (metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY or metric_key in cycle_spp.TOTALS) and temporal_slot in self.discount_by_slot:
             return self._aggregate_avg(self.metrics_by_key[metric_key].calc_ref, selected, temporal_slot)
         if selected is not self.enabled_config:
             return self._working_evaluator(temporal_slot).resolve_total(metric_key, temporal_slot)
@@ -3948,7 +3960,7 @@ class _MetricEvaluator:
         selected = self.config_for_metric(metric_key, temporal_slot)
         if selected is None:
             return None
-        if metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY and temporal_slot in self.discount_by_slot:
+        if (metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY or metric_key in cycle_spp.TOTALS) and temporal_slot in self.discount_by_slot:
             return self._aggregate_avg(self.metrics_by_key[metric_key].calc_ref,
                                        (item for item in selected if item.group == group_name), temporal_slot)
         if selected is not self.enabled_config:
@@ -4547,6 +4559,8 @@ class _MetricEvaluator:
             if metric_key == "ctr":
                 pair = day_sources.funnel_pair(lookup, nm_id)
                 return _divide_or_none(pair["api_opens"], pair["views"]) if pair.get("display") else None
+        if metric_key in (cycle_spp.GUEST, cycle_spp.COMBINED):
+            return _lookup_attr(self._slot_lookups(temporal_slot), "spp_observations", nm_id, metric_key, 1.0)
         if metric_key == AUTHENTICATED_SPP_METRIC_KEY:
             return None  # Buyer and seller prices do not identify the WB SPP component.
         if metric_key in AUTHENTICATED_BUYER_METRIC_KEYS:
@@ -4805,7 +4819,7 @@ def _build_metric_rows(
             value = evaluator.resolve_total(metric.metric_key, slot.slot_key)
             # The source already rounded each discount. Keep the exact mean
             # for a dated slot without changing the precision of legacy cells.
-            if (metric.metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY
+            if ((metric.metric_key == AVG_EFFECTIVE_DISCOUNT_METRIC_KEY or metric.metric_key in cycle_spp.TOTALS)
                     and slot.slot_key in evaluator.discount_by_slot):
                 return "" if value is None else float(value)
             return sheet_value(value)

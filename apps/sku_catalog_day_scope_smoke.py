@@ -403,7 +403,8 @@ class NativeScopeTests(unittest.TestCase):
                     if item.scope == 'SKU' and item.metric_key in live.RETIRED_REGIONAL_METRIC_KEYS}
         self.assertFalse(expected_keys & regional)
         self.assertEqual(len(regional), 7)
-        self.assertEqual(len(expected_keys), 78 - len(regional))
+        self.assertEqual(len(expected_keys), 80 - len(regional))
+        self.assertTrue({"guest_spp", "combined_spp"} <= expected_keys)
         for nm in self.ids:
             self.assertEqual(sku_keys[nm], expected_keys)
         self.assertEqual(set(self.ids) - set(proof['ordered_nm_ids']), {missing} if missing else set())

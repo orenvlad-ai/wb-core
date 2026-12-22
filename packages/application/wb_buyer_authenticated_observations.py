@@ -379,6 +379,9 @@ def classify_observation(
         "seller_discounted_price_rub": None,
         "seller_size_ids": [row["size_id"] for row in seller_sizes],
     }
+    zone = buyer.get("zone")
+    if isinstance(zone, str) and zone.removeprefix("-").isdigit() and len(zone) <= 15:
+        result["zone"] = zone
     if not observed or not seller:
         return result
     if seller_currency != "RUB":

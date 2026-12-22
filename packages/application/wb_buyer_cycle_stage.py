@@ -410,7 +410,7 @@ def _state(runtime, slot_key):
 def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publication_cutoff=None,
                         requested_nm_ids=None, priority_nm_ids=None, profile_reference=None,
                         auth_run_reference=None, buyer_read=None, buyer_command=None,
-                        seller_source=None, now=utc_now, monotonic=time.monotonic):
+                        seller_source=None, guest_read=None, now=utc_now, monotonic=time.monotonic):
     """Give the admitted stage one bounded window, including setup and retries.
 
     buyer_command is the external-boundary simulator seam. It receives actual
@@ -560,6 +560,25 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
     run_ids = []
     consecutive_empty_batches = 0
     notifications = 0
+
+    def quote(ids):
+        seller = {}
+        try:
+            if seller_source is not None:
+                from packages.contracts.prices_snapshot_block import PricesSnapshotRequest
+                raw = seller_source.fetch(PricesSnapshotRequest(snapshot_type='current', snapshot_date=business_date, nm_ids=ids))
+                received_at = stamp(now()).isoformat()
+            else:
+                transport = chrome.read_cycle_seller(ids, business_date=business_date, runtime_dir=root, budget_seconds=min(15, remaining()))
+                raw, received_at = transport['goods'], transport['received_at']
+            seller = _sanitize_seller_goods(raw, ids, received_at)
+        except Exception:
+            pass
+        return seller
+
+    from packages.application.sheet_vitrina_v1_cycle_guest import GuestStage
+    guest = (GuestStage(runtime, guest_read, slot_key, business_date, roster, now, measurement_deadline)
+             if guest_read is not None else None)
     while not reason:
         reason = window_stop()
         if reason:
@@ -589,36 +608,36 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
             with connect(runtime, True) as con:
                 con.execute('UPDATE wb_buyer_cycle_slots SET next_batch=next_batch+1 WHERE slot_key=?', (slot_key,))
             continue
-        seller = {}
         reason = window_stop()
         if reason:
             break
-        try:
-            if seller_source is not None:
-                from packages.contracts.prices_snapshot_block import PricesSnapshotRequest
-                raw = seller_source.fetch(PricesSnapshotRequest(snapshot_type='current', snapshot_date=business_date, nm_ids=ids))
-                received_at = stamp(now()).isoformat()
-            else:
-                quote = chrome.read_cycle_seller(ids, business_date=business_date, runtime_dir=root, budget_seconds=min(15, remaining()))
-                raw, received_at = quote['goods'], quote['received_at']
-            seller = _sanitize_seller_goods(raw, ids, received_at)
-        except Exception:
-            pass
+        seller = quote(ids)
         reason = window_stop()
         if reason:
             break
-        try:
-            if buyer_command is not None:
-                output, code = chrome.run_inherited_reader(root, buyer_command, budget_seconds=remaining(),
-                    input_payload={'nm_ids': ids, 'business_date': business_date, 'now': stamp(now()).isoformat(),
-                                   'profile_reference': profile_reference, 'auth_run_reference': auth_run_reference})
-                rows = list(chrome._parse_batch_lines(output, ids).values())
-            elif buyer_read is not None:
-                rows = buyer_read(ids, budget_seconds=remaining())
-            else:
-                rows = chrome.read_prices(ids, runtime_dir=root, budget_seconds=remaining())
-        except Exception:
-            rows = []
+        rows = []
+
+        def authenticated_read():
+            nonlocal rows
+            if window_stop():
+                return
+            try:
+                if buyer_command is not None:
+                    output, code = chrome.run_inherited_reader(root, buyer_command, budget_seconds=remaining(),
+                        input_payload={'nm_ids': ids, 'business_date': business_date, 'now': stamp(now()).isoformat(),
+                                       'profile_reference': profile_reference, 'auth_run_reference': auth_run_reference})
+                    rows = list(chrome._parse_batch_lines(output, ids).values())
+                elif buyer_read is not None:
+                    rows = buyer_read(ids, budget_seconds=remaining())
+                else:
+                    rows = chrome.read_prices(ids, runtime_dir=root, budget_seconds=remaining())
+            except Exception:
+                rows = []
+
+        if guest:
+            guest.collect(ids, seller, remaining, during=authenticated_read, run_id=run_id)
+        else:
+            authenticated_read()
         by_nm = {r['nm_id']: r for r in rows if isinstance(r, dict) and r.get('nm_id') in ids}
         batch_session = ''
         checks = set()
@@ -755,6 +774,17 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
                 reason = batch_session
         elif consecutive_empty_batches >= 2:
             reason = window_stop() or 'buyer_reader_no_progress'
+    # Paused login, interrupted account batch or an already credited auth row
+    # must not remove any SKU from the independent guest roster.
+    if guest and not guest.failed:
+        tail = [n for n in sorted(roster, key=lambda n: (n not in priority, n)) if n not in guest.done]
+        # A 12 s timeout per card still fits inside the 250 s guest budget
+        # for these smaller standalone batches, even after an interrupted stream.
+        for position in range(0, len(tail), 18):
+            if window_stop() or guest.failed:
+                break
+            group = tail[position:position + 18]
+            guest.collect(group, quote(group), remaining)
     slot, jobs = _state(runtime, slot_key)
     pending = [r['nm_id'] for r in jobs if r['state'] == 'pending']
     if reason == 'budget_exhausted' and jobs and all(r['state'] == 'observed' for r in jobs):
@@ -791,6 +821,8 @@ def collect_cycle_stage(runtime, *, cycle_id, slot_utc, business_date, publicati
               'next_retry_at': next_slot.isoformat() if pending else '',
               'historical_debt': bool(pending and business_date_from_timestamp(next_slot.isoformat()) != business_date) if jobs else None,
               'finished_at': finished.isoformat()}
+    if guest:
+        result['guest'] = guest.summary()
     with connect(runtime, True) as con:
         _, closed = _close_accepted_batches(con, slot, finished, reason)
         result['closed_unfinished_run_ids'] = closed

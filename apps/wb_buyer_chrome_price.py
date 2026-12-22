@@ -359,6 +359,9 @@ def _probe_product_in_batch(pipe: auth.ChromePipe, nm_id: int, account_target_id
                     wallet, nonwallet = _labelled_prices(prices)
                     if wallet is None or nonwallet is None:
                         _evaluate(pipe, session, OPEN_DETAIL)
+                    elif previous == (wallet, nonwallet):
+                        from packages.application.sheet_vitrina_v1_cycle_guest_chrome import zone
+                        result["zone"] = zone(pipe, session)
                 finally:
                     pipe.call("Target.detachFromTarget", {"sessionId": session})
                 if wallet is not None and nonwallet is not None:
@@ -492,7 +495,7 @@ def _parse_batch_lines(output: str | bytes, nm_ids: list[int]) -> dict[int, dict
 
 def run_inherited_reader(runtime_dir: Path, command: list[str], *, budget_seconds: float,
                          input_payload: dict | None = None, extra_fds: tuple[int, ...] = (),
-                         env: dict | None = None) -> tuple[str, int | None]:
+                         env: dict | None = None, during=None) -> tuple[str, int | None]:
     """Bound spawn/read/TERM/KILL/reap by one deadline; retain parent EX/SH.
 
     A new process group includes Chrome descendants. No child may reacquire
@@ -521,6 +524,8 @@ def run_inherited_reader(runtime_dir: Path, command: list[str], *, budget_second
         except ProcessLookupError:
             pass
     try:
+        if during is not None:
+            during()  # Overlap the admitted buyer read with the isolated guest process.
         try:
             output, _ = child.communicate(json.dumps(input_payload) if input_payload is not None else None,
                                           timeout=max(.001, deadline - time.monotonic() - cleanup))
@@ -876,7 +881,8 @@ def current_context_references() -> dict[str, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("read", "access", "read-batch", "cycle-read", "cycle-context", "check-login"))
+    parser.add_argument("command", choices=("read", "access", "read-batch", "cycle-read", "cycle-context", "check-login", "cycle-guest"))
+    parser.add_argument("--guest-home", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--nm-id", type=int)
     parser.add_argument("--nm-ids", default="")
     parser.add_argument("--budget-seconds", type=float, default=300)
@@ -913,6 +919,10 @@ def main() -> None:
             def interrupt_batch(_signum: int, _frame: Any) -> None:
                 raise BatchInterrupted()
             signal.signal(signal.SIGTERM, interrupt_batch)
+            if arguments.command == "cycle-guest":
+                from packages.application.sheet_vitrina_v1_cycle_guest_chrome import run_guest
+                run_guest(nm_ids, arguments.budget_seconds, arguments.guest_home)
+                return
             if arguments.command in {'cycle-read', 'check-login'}:
                 try:
                     _read_cycle_in_runner(nm_ids, runtime_dir=arguments.runtime_dir, budget_seconds=arguments.budget_seconds,
