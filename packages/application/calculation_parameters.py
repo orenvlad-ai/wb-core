@@ -893,6 +893,7 @@ class CalculationParametersBlock:
         today = date.fromisoformat(current_business_date_iso())
         week_keys = three_closed_week_keys(today)
         buyout_percent = build_three_closed_week_buyout_reference(
+            include_estimates=True,
             runtime=self.runtime,
             today=today,
         )

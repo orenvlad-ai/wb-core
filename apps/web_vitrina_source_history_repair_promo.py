@@ -185,7 +185,13 @@ def verify_prior_sources(source, runtime, base, patches, deadline):
 
 
 def plan_averages(source, runtime, request, operation_id, deadline):
-    authority, reports = accepted_reports(request)
+    return plan_projections(source, runtime, request, operation_id, deadline,
+                            accepted_reports(request), project_averages, {"money_rub"})
+
+
+def plan_projections(source, runtime, request, operation_id, deadline, accepted, project, formats):
+    """Keep one copy-on-write publication contract for dated, audited inputs."""
+    authority, reports = accepted
     base = request['expected_base_edition']
     pointer = (source.root/'CURRENT.json').read_bytes()
     if source._current()['current'] != base:
@@ -202,11 +208,11 @@ def plan_averages(source, runtime, request, operation_id, deadline):
         refs[day] = ref = old['days'][day]
         catalog = _catalog(source, source.day_catalogs(old)[day], deadline, cache)
         unit, _, _ = _unit(source, source.root/'objects'/(ref+'.sqlite3'), ref, day, catalog, deadline)
-        patch = project_averages(day, unit, catalog, rosters[day], index)
+        patch = project(day, unit, catalog, rosters[day], index)
         if not patch or sorted(patch) != request['expected_row_ids_by_date'][day]:
             raise ValueError('promo-history-target-drift')
-        if any(c[3] != 'money_rub' or renderers.get(c[4]) != c[3] for c in patch.values()):
-            raise ValueError('promo-history-money-renderer-missing')
+        if any(c[3] not in formats or renderers.get(c[4]) != c[3] for c in patch.values()):
+            raise ValueError('source-history-renderer-missing')
         patches[day] = patch
     verify_prior_sources(source, runtime, old, patches, deadline)
     if (source.root/'CURRENT.json').read_bytes() != pointer:

@@ -31,7 +31,7 @@ SALES_FUNNEL_HISTORY_SOURCE_KEY = "sales_funnel_history"
 BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY = (
     "sales_funnel_history_buyout_confirmation_v1"
 )
-# The observation is outside the published sources consumed by History and V4.
+# Observations can supply an estimate, never a strict confirmation.
 BUYOUT_OBSERVATION_SOURCE_KEY = "sales_funnel_history_buyout_observation_v1"
 BUYOUT_PERCENT_METRIC_KEY = "buyoutPercent"
 LEGACY_AVG_BUYOUT_PERCENT_METRIC_KEY = "avg_buyoutPercent"
@@ -43,6 +43,10 @@ BUYOUT_PERCENT_AGGREGATION_RULE = (
 )
 BUYOUT_PERCENT_MATURITY_DAYS = 6
 BUYOUT_PERCENT_UPSTREAM_DEPTH_DAYS = 7
+# First affected Monday. Previously accepted closed weeks stay frozen.
+ESTIMATED_BUYOUT_FROM = "2026-12-07"
+MIN_ORDER_AGREEMENT = Decimal("0.95")
+MIN_BUYOUT_DAYS = 4
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class BuyoutPercentSnapshotMetrics:
     buyout_percent: Decimal | None
     order_count: Decimal | None
     captured_at: str
+    agreement: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,7 @@ class MatureBuyoutCaptureResult:
     detail: str
     dated_orders: dict | None = None
     observed_dates: tuple[str, ...] = ()
+    estimated_dates: tuple[str, ...] = ()
 
     def public(self) -> dict[str, Any]:
         return {
@@ -92,6 +98,7 @@ class MatureBuyoutCaptureResult:
             "requested_dates": list(self.requested_dates),
             "saved_dates": list(self.saved_dates),
             "observed_dates": list(self.observed_dates),
+            "estimated_dates": list(self.estimated_dates),
             "failed_dates": list(self.failed_dates),
             "proof_dates": list(self.proof_dates),
             "requested_nm_id_count": self.requested_nm_id_count,
@@ -187,44 +194,55 @@ def capture_mature_buyout_percent_snapshots(
     confirmation_nm_ids = sorted(set().union(*by_date.values()))
     proof_dates: list[str] = []
     unavailable: list[str] = []
+    estimated: list[str] = []
     requested_dates: list[str] = []
+    prior_estimates = {}
     for snapshot_date in inspected_dates:
         needed = by_date[snapshot_date]
-        if independent_orders:
-            orders = dated[snapshot_date]
-            if not orders["complete"]:
-                observation, at = runtime.load_temporal_source_snapshot(
-                    source_key=BUYOUT_OBSERVATION_SOURCE_KEY, snapshot_date=snapshot_date)
-                if _reusable_observation(observation, at, snapshot_date, orders, requested_nm_ids):
-                    orders["requested_nm_ids"] = _item_value(observation, "requested_nm_ids")
-                    _record_buyout(orders, observation, at, snapshot_date)
-                    unavailable.append(snapshot_date)
-                else:
-                    requested_dates.append(snapshot_date)
-                continue
-            if not needed:
-                orders.update(received_nm_ids=[], requested_nm_ids=[])
+        orders = dated.get(snapshot_date)
+        if independent_orders and orders["complete"] and not needed:
+            orders.update(received_nm_ids=[], requested_nm_ids=[])
+            proof_dates.append(snapshot_date)
+            continue
+        if not independent_orders or orders["complete"]:
+            payload, captured_at = runtime.load_temporal_source_snapshot(
+                source_key=BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY if independent_orders else SALES_FUNNEL_HISTORY_SOURCE_KEY,
+                snapshot_date=snapshot_date,
+            )
+            if _confirmed_capture(payload, captured_at, snapshot_date, orders, needed):
+                if independent_orders:
+                    orders["requested_nm_ids"] = _item_value(payload, "requested_nm_ids")
+                    _record_buyout(orders, payload, captured_at, snapshot_date)
                 proof_dates.append(snapshot_date)
                 continue
-        payload, captured_at = runtime.load_temporal_source_snapshot(
-            source_key=BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY if independent_orders else SALES_FUNNEL_HISTORY_SOURCE_KEY,
-            snapshot_date=snapshot_date,
-        )
-        if _confirmed_capture(payload, captured_at, snapshot_date, dated.get(snapshot_date), needed):
-            if independent_orders:
-                orders["requested_nm_ids"] = _item_value(payload, "requested_nm_ids")
-                _record_buyout(orders, payload, captured_at, snapshot_date)
-            proof_dates.append(snapshot_date)
-        else:
-            requested_dates.append(snapshot_date)
+        if independent_orders:
+            observation, at = runtime.load_temporal_source_snapshot(
+                source_key=BUYOUT_OBSERVATION_SOURCE_KEY, snapshot_date=snapshot_date)
+            estimate = estimate_pairs(snapshot_date, orders, observation, at, observation=True)
+            if estimate:
+                # Retry D+6 differences on D+7. A worse response must never
+                # discard yesterday's usable pairs or outrank a confirmation.
+                prior_estimates[snapshot_date] = observation, at, estimate
+                if (set(orders["ordered_nm_ids"]) <= estimate.keys()
+                        and business_date_from_timestamp(at) == business_date.isoformat()):
+                    _use_estimate(orders, snapshot_date, observation, at, estimate)
+                    estimated.append(snapshot_date)
+                    continue
+            elif not orders["complete"] and _reusable_observation(
+                    observation, at, snapshot_date, orders, requested_nm_ids):
+                orders["requested_nm_ids"] = _item_value(observation, "requested_nm_ids")
+                _record_buyout(orders, observation, at, snapshot_date)
+                unavailable.append(snapshot_date)
+                continue
+        requested_dates.append(snapshot_date)
 
     if not requested_dates and unavailable:
         return MatureBuyoutCaptureResult("partial", business_date.isoformat(), trusted_cutoff.isoformat(),
             inspected_dates, (), (), tuple(unavailable), tuple(proof_dates), len(requested_nm_ids), len(confirmation_nm_ids),
-            "Independent order roster missing or incomplete.", dated, observed_dates=tuple(unavailable))
+            "Independent order roster missing or incomplete.", dated, observed_dates=tuple(sorted(unavailable+estimated)), estimated_dates=tuple(estimated))
     if not requested_dates:
         return MatureBuyoutCaptureResult(
-            status="already_captured",
+            status="already_captured", observed_dates=tuple(estimated), estimated_dates=tuple(estimated),
             business_date=business_date.isoformat(),
             trusted_cutoff=trusted_cutoff.isoformat(),
             inspected_dates=inspected_dates,
@@ -234,7 +252,7 @@ def capture_mature_buyout_percent_snapshots(
             proof_dates=tuple(proof_dates),
             requested_nm_id_count=len(requested_nm_ids),
             confirmation_nm_id_count=len(confirmation_nm_ids),
-            detail="Persisted mature capture proof already covers the bounded window.", dated_orders=dated,
+            detail="Mature observations already cover the bounded window.", dated_orders=dated,
         )
 
     if not requested_nm_ids:
@@ -256,7 +274,7 @@ def capture_mature_buyout_percent_snapshots(
         else now.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     )
     saved_dates: list[str] = []
-    observed_dates = list(unavailable)
+    observed_dates = unavailable + estimated
     failed_dates = list(unavailable)
     for snapshot_date in requested_dates:
         exact_payload = exact_payloads.get(snapshot_date)
@@ -273,14 +291,28 @@ def capture_mature_buyout_percent_snapshots(
                 continue
             _record_buyout(proof, exact_payload, captured_at, snapshot_date)
             if not proof["buyout_complete"]:
-                failed_dates.append(snapshot_date)
-                if (not proof["complete"] and not proof["weight_mismatch_nm_ids"]
-                        and _valid_observation(exact_payload, captured_at, snapshot_date, requested_nm_ids)):
+                prior = prior_estimates.get(snapshot_date)
+                valid = _valid_observation(exact_payload, captured_at, snapshot_date, requested_nm_ids)
+                candidate = {**vars(exact_payload), "observation_only": True,
+                             "order_scope_version": proof["version"], "requested_nm_ids": requested_nm_ids,
+                             "roster_conflict": proof["state"] == "dated_roster_conflict"} if valid else None
+                estimate = estimate_pairs(snapshot_date, proof, candidate, captured_at, observation=True)
+                if prior and (not estimate or not prior[2].keys() <= estimate.keys()
+                              or _agreement(estimate) < _agreement(prior[2])):
+                    _use_estimate(proof, snapshot_date, *prior)
+                    observed_dates.append(snapshot_date)
+                    estimated.append(snapshot_date)
+                    continue
+                if valid and (estimate or (not proof["complete"] and not proof["weight_mismatch_nm_ids"])):
                     runtime.save_temporal_source_snapshot(
                         source_key=BUYOUT_OBSERVATION_SOURCE_KEY, snapshot_date=snapshot_date,
-                        captured_at=captured_at, payload={**vars(exact_payload), "observation_only": True,
-                            "order_scope_version": proof["version"], "requested_nm_ids": requested_nm_ids})
+                        captured_at=captured_at, payload=candidate)
                     observed_dates.append(snapshot_date)
+                if estimate:
+                    proof["estimated_agreement"] = str(_agreement(estimate))
+                    estimated.append(snapshot_date)
+                    continue
+                failed_dates.append(snapshot_date)
                 continue
         elif exact_payload is None or not buyout_snapshot_has_enabled_sku_coverage(
             exact_payload, snapshot_date=snapshot_date, enabled_nm_ids=by_date[snapshot_date],
@@ -304,13 +336,13 @@ def capture_mature_buyout_percent_snapshots(
         inspected_dates=inspected_dates,
         requested_dates=tuple(requested_dates),
         saved_dates=tuple(saved_dates),
-        observed_dates=tuple(sorted(observed_dates)),
+        observed_dates=tuple(sorted(observed_dates)), estimated_dates=tuple(sorted(estimated)),
         failed_dates=tuple(sorted(failed_dates)),
         proof_dates=tuple(proof_dates),
         requested_nm_id_count=len(requested_nm_ids),
         confirmation_nm_id_count=len(confirmation_nm_ids),
         detail=(
-            "Authoritative mature exact-date payload persisted for the required confirmation scope."
+            "Mature buyout available. Estimates are separate from strict confirmations."
             if not failed_dates
             else "The original order roster or its exact mature buyout weights remain unconfirmed."
         ),
@@ -431,6 +463,7 @@ def load_buyout_percent_snapshot_metrics(
     snapshot_dates: Sequence[str],
     nm_ids: Iterable[int] | None = None,
     require_mature_capture: bool = False,
+    include_estimates: bool = False,
 ) -> dict[int, dict[str, BuyoutPercentSnapshotMetrics]]:
     """Read valid buyoutPercent/orderCount pairs from exact-date snapshots."""
 
@@ -442,6 +475,10 @@ def load_buyout_percent_snapshot_metrics(
     values: dict[int, dict[str, BuyoutPercentSnapshotMetrics]] = {}
     for snapshot_date in dict.fromkeys(str(item) for item in snapshot_dates):
         orders = original_order_scope(runtime, snapshot_date)
+        if include_estimates and require_mature_capture and snapshot_date >= ESTIMATED_BUYOUT_FROM:
+            for nm_id, metric in management_buyout_day(runtime, snapshot_date, orders).items():
+                values.setdefault(nm_id, {})[snapshot_date] = metric
+            continue
         # A new dated proof with an incomplete roster cannot fall back to today's membership.
         if require_mature_capture and orders.get("dated") and (not orders["complete"] or not orders["ordered_nm_ids"]):
             continue
@@ -464,6 +501,78 @@ def load_buyout_percent_snapshot_metrics(
                 captured_at=str(captured_at or ""),
             )
     return values
+
+
+def _agreement(estimate):
+    return next(iter(estimate.values())).agreement
+
+
+def _use_estimate(orders, day, report, at, estimate):
+    orders["requested_nm_ids"] = _item_value(report, "requested_nm_ids")
+    _record_buyout(orders, report, at, day)
+    orders["estimated_agreement"] = str(_agreement(estimate))
+
+
+def order_agreement(orders, late):
+    """Match units per SKU, so opposite revisions never cancel each other."""
+    if (not orders.get("known_weights_valid") or orders.get("state") == "dated_roster_conflict"
+            or set(orders.get("excluded_no_orders", ())).intersection(n for n, q in late.items() if q)):
+        return None
+    early = orders["order_counts"]
+    total = max(sum(early.values()), sum(late.values()))
+    if not total:
+        return None
+    matched = sum(min(early.get(str(n), 0), q) for n, q in late.items())
+    return Decimal(matched) / Decimal(total)
+
+
+def estimate_pairs(day, orders, payload, at, *, observation):
+    """Validate one exact, mature report; take both operands from that same report."""
+    if day < ESTIMATED_BUYOUT_FROM or not orders.get("version") or not _mature_at(day, at):
+        return {}
+    if observation:
+        if (_item_value(payload, "observation_only") is not True or _item_value(payload, "roster_conflict")
+                or _item_value(payload, "order_scope_version") != orders["version"]):
+            return {}
+        requested = _item_value(payload, "requested_nm_ids")
+        if (not isinstance(requested, (list, tuple)) or not requested
+                or any(type(n) is not int or n <= 0 for n in requested)
+                or len(set(requested)) != len(requested)
+                or not set(orders["ordered_nm_ids"]) <= set(requested)):
+            return {}
+    else:
+        # Pre-transition reports have no separate request list. Only allow
+        # identities actually present in the original accepted report.
+        requested = [int(n) for n in orders["order_counts"]]
+        if _item_value(payload, "observation_only"):
+            return {}
+    if not _valid_observation(payload, at, day, requested):
+        return {}
+    pairs = _snapshot_metrics_by_nm_id(_successful_snapshot_items(payload), snapshot_date=day)
+    counts = {n: row[ORDER_COUNT_METRIC_KEY] for n, row in pairs.items()}
+    agreement = order_agreement(orders, counts)
+    if agreement is None or agreement < MIN_ORDER_AGREEMENT:
+        return {}
+    return {n: BuyoutPercentSnapshotMetrics(row[BUYOUT_PERCENT_METRIC_KEY], counts[n], at, agreement)
+            for n, row in pairs.items() if counts[n] > 0}
+
+
+def management_buyout_day(runtime, day, orders):
+    """One selection shared by daily, group and weekly management results."""
+    payload, at, _ = resolve_buyout_percent_snapshot(runtime=runtime, snapshot_date=day, orders=orders)
+    if not orders.get("known_weights_valid"):
+        return {}
+    if _confirmed_capture(payload, at, day, orders, () if orders["complete"] else _current_confirmation_nm_ids(runtime)):
+        rows = _snapshot_metrics_by_nm_id(_successful_snapshot_items(payload), snapshot_date=day)
+        if (all(ORDER_COUNT_METRIC_KEY in row for row in rows.values())
+                and order_agreement(orders, {n: r[ORDER_COUNT_METRIC_KEY] for n, r in rows.items()}) == 1):
+            return {n: BuyoutPercentSnapshotMetrics(row.get(BUYOUT_PERCENT_METRIC_KEY),
+                                                     row[ORDER_COUNT_METRIC_KEY], at)
+                    for n, row in rows.items()}
+    report, stamp = runtime.load_temporal_source_snapshot(
+        source_key=BUYOUT_OBSERVATION_SOURCE_KEY, snapshot_date=day)
+    estimated = estimate_pairs(day, orders, report, stamp, observation=True)
+    return estimated or estimate_pairs(day, orders, payload, at, observation=False)
 
 
 def aggregate_buyout_percent(
@@ -502,10 +611,33 @@ def three_closed_week_keys(today: date) -> list[tuple[str, str]]:
     ]
 
 
+def management_buyout_week(runtime, days):
+    metrics = load_buyout_percent_snapshot_metrics(
+        runtime=runtime, snapshot_dates=days, require_mature_capture=True, include_estimates=True)
+    included, estimated, pairs = [], [], []
+    for day in days:
+        rows = [series[day] for series in metrics.values()
+                if day in series and series[day].order_count and series[day].buyout_percent is not None]
+        if rows:
+            included.append(day)
+            if any(row.agreement is not None for row in rows):
+                estimated.append(day)
+            pairs.extend((row.buyout_percent, row.order_count) for row in rows)
+    ready = len(included) >= MIN_BUYOUT_DAYS
+    result = _buyout_week_result(week_start=days[0], week_end=days[-1],
+        status="ready" if ready else "partial", aggregation=aggregate_buyout_percent(pairs if ready else []),
+        covered_day_count=len(included), missing_dates=sorted(set(days)-set(included)), invalid_dates=[])
+    result.update(included_dates=included, estimated_dates=estimated, required_day_count=MIN_BUYOUT_DAYS)
+    if ready:
+        result["_pairs"] = pairs
+    return result
+
+
 def build_three_closed_week_buyout_reference(
     *,
     runtime: RegistryUploadDbBackedRuntime,
     today: date,
+    include_estimates: bool = False,
 ) -> dict[str, Any]:
     """Build fail-closed weekly and combined confirmed-buyout references."""
 
@@ -544,6 +676,14 @@ def build_three_closed_week_buyout_reference(
             )
             continue
 
+        if include_estimates and week_start >= ESTIMATED_BUYOUT_FROM:
+            week = management_buyout_week(runtime, week_dates)
+            week_results.append(week)
+            available_snapshot_dates.extend(week["included_dates"])
+            if week["status"] == "ready":
+                ready_week_ranges.append((week_start, week_end))
+                combined_pairs.extend(week.pop("_pairs"))
+            continue
         for snapshot_date in week_dates:
             orders = original_order_scope(runtime, snapshot_date)
             if orders.get("dated") and not orders["complete"]:
@@ -628,9 +768,10 @@ def build_three_closed_week_buyout_reference(
     pending_text = "; ".join(
         f"{week_start} — {week_end}" for week_start, week_end in pending_week_ranges
     )
+    calculated = include_estimates and any("included_dates" in w for w in week_results)
     return {
         "key": "buyout_percent_three_closed_weeks",
-        "label": CONFIRMED_BUYOUT_LABEL_RU,
+        "label": "Расчётный выкуп" if calculated else CONFIRMED_BUYOUT_LABEL_RU,
         "status": status,
         "weighted_average_pct": (
             _decimal_text(weighted_average * Decimal("100"))
@@ -658,6 +799,9 @@ def build_three_closed_week_buyout_reference(
         "available_snapshot_day_count": len(available_snapshot_dates),
         "available_snapshot_dates": available_snapshot_dates,
         "status_message": (
+            "Выкуп по числу заказов. Учитываем недели с четырьмя и более днями после ожидания 6 дней. "
+            + " · ".join(f"{w['week_start']} — {w['week_end']} ({w['covered_day_count']}/7)"
+                         for w in week_results) if calculated else
             f"Расчёт по {ready_week_count} из {len(week_keys)} подтверждённых недель"
             + (f": {contributing_text}." if contributing_text else ".")
             + (
@@ -753,7 +897,7 @@ def buyout_source_payload_digest(
             # The existing version already hashes all original quantities.
             # Keep the digest of an unchanged, valid choice byte-compatible.
             digest_rows.append([snapshot_date, {"original_orders": {
-                key: value for key, value in orders.items() if key != "order_counts"}}])
+                key: value for key, value in orders.items() if key not in {"order_counts", "known_weights_valid"}}}])
         if overlay is not None and _confirmed_capture(overlay[0], overlay[1], snapshot_date, orders, confirmation_nm_ids):
             digest_rows.append(
                 [
@@ -942,7 +1086,7 @@ def _item_int(item: Any, field: str) -> int | None:
 
 
 def _finite_decimal(value: Any) -> Decimal | None:
-    if value in {None, ""}:
+    if value is None or value == "":
         return None
     try:
         parsed = Decimal(str(value))
@@ -1017,6 +1161,9 @@ def _valid_observation(payload, at, day, requested):
     items = _successful_snapshot_items(payload)
     ids = {_item_int(item, "nm_id") for item in items}
     return bool(ids and ids <= set(requested) and _mature_at(day, at)
+                and all(type(_item_value(item, "nm_id")) is int for item in items)
+                and all(_item_value(payload, name) in (None, day) for name in ("date_from", "date_to"))
+                and _item_value(payload, "count") in (None, len(items))
                 and all(_item_text(item, "date") == day for item in items)
                 and len({(_item_int(item, "nm_id"), _item_text(item, "metric")) for item in items}) == len(items)
                 and buyout_snapshot_has_enabled_sku_coverage(payload, snapshot_date=day, enabled_nm_ids=ids))
@@ -1130,7 +1277,12 @@ def original_order_scope(runtime, day):
     # A list of order IDs may prove membership but cannot supply a missing
     # quantity. Only the original date's order facts can weight a late rate.
     complete = valid and (counts.keys() | absent) == expected and ordered == counted
-    return {"dated": dated, "state": state, "ordered_nm_ids": sorted(ordered), "complete": complete,
+    # A partial but well-formed D+1 response is usable for comparing known
+    # quantities. An invalid clock, request, duplicate or conflict is not.
+    known_valid = bool(valid_items and counts and (
+        not dated or (valid and counts.keys() <= expected and ordered == counted)))
+    return {"dated": dated, "state": state, "ordered_nm_ids": sorted(ordered),
+            "known_weights_valid": known_valid, "complete": complete,
             "order_counts": {str(nm): count for nm, count in counts.items()},
             "version": version, "source_observed_at": evidence.get("source_observed_at"),
             "excluded_no_orders": sorted(absent), "expected_nm_ids": sorted(expected),

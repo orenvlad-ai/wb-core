@@ -12,7 +12,7 @@ from packages.application.metric_directory_catalog import (
     INVENTORY_FBS_FACILITY_PREFIX, INVENTORY_FBS_TOTAL_KEY, RATIOS,
 )
 from packages.application.sheet_vitrina_v1_buyout_percent import (
-    BUYOUT_PERCENT_MATURITY_DAYS, aggregate_buyout_percent,
+    BUYOUT_PERCENT_MATURITY_DAYS, MIN_ORDER_AGREEMENT, aggregate_buyout_percent,
 )
 
 ADS_FIELDS = {'ads_views', 'ads_clicks', 'ads_atbs', 'ads_orders', 'ads_sum',
@@ -274,6 +274,9 @@ class _Day:
         self.due = (date.fromisoformat(self.day) + timedelta(days=BUYOUT_PERCENT_MATURITY_DAYS)).isoformat()
         self.waiting = today < self.due
         self.buyout = buyout
+        self.estimated_buyout = bool(buyout and not self.waiting and all(
+            number(f.get("agreement")) and float(MIN_ORDER_AGREEMENT) <= f["agreement"] <= 1
+            for f in buyout.values()))
         self.spend_issues = spend_issues
         self.discount_conflicts = set(context.get("discount_conflicts", ()))
         if presentations is not None:
@@ -301,6 +304,17 @@ class _Day:
             return Check(False, note="Ждём до " + self.due)
         if not proof.known:
             return _failed("catalog", "catalog_unknown")
+        if key == "buyoutPercent" and self.estimated_buyout:
+            # Check the projected pair against the admitted late report. The
+            # strict D+1 order cell and all its other consumers are unchanged.
+            fact = self.buyout.get(str(nm))
+            value = self.value(nm, key)
+            if fact is None and value in (None, ""):
+                return Check(False, note="Нет пары для расчёта выкупа.")
+            if (not fact or not _confirmed(value, fact) or not 0 <= value <= 1
+                    or not number(fact.get("order_count")) or fact["order_count"] <= 0):
+                return _failed(key, "buyout_weight", nm)
+            return Check(note="Расчёт по позднему отчёту WB.")
         if key == "ads_sum" and self.spend_issues.get(nm) in SPEND_ISSUES:
             return _failed(ADS, self.spend_issues[nm], nm)
         if spec["scope"] == "campaigns" and nm in proof.ad_exclusions:
@@ -556,6 +570,8 @@ class _Day:
             errors.add(Issue(key, "rule_unknown"))
         if not waiting:
             for source in spec["sources"]:
+                if key == "buyoutPercent" and self.estimated_buyout and source == ORDERS:
+                    continue
                 error = self.proof.scope_issue(source)
                 if error:
                     errors.add(Issue(source, error))
@@ -584,7 +600,8 @@ class _Day:
                     errors.add(Issue(row_id, "stock_unconfirmed"))
                 optional = True
             if spec["gap"] == "no_orders" and optional:
-                note = "Нет заказов за дату."
+                note = ("Нет пар для расчёта выкупа." if key == "buyoutPercent" and self.estimated_buyout
+                        else "Нет заказов за дату.")
             if row_id not in self.values or (not present and not optional):
                 errors.add(Issue(row_id, "not_published"))
             if optional and present and not errors and (spec["gap"] in ("no_orders", "zero_quantity", "verified_absence")

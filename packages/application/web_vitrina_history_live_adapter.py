@@ -33,6 +33,7 @@ from packages.application.web_vitrina_window_v3 import (
 from packages.application.sheet_vitrina_v1_web_vitrina import default_business_as_of_date
 from packages.application.sheet_vitrina_v1_buyout_percent import (
     SALES_FUNNEL_HISTORY_SOURCE_KEY, BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY,
+    BUYOUT_OBSERVATION_SOURCE_KEY, ESTIMATED_BUYOUT_FROM,
 )
 from packages.application.registry_upload_db_backed_runtime import _deserialize_sheet_vitrina_plan
 from packages.application.calculation_parameters import PROXY_BLOCK_KEY
@@ -58,7 +59,7 @@ STATIC_TABLES = {
 }
 PARAMETERS = (PREFIX + "calculation_parameter_versions", PREFIX + "proxy_v4_parameter_versions")
 POLICIES = (".auto-updates-policy.json", ".web-vitrina-fbs-lifecycle-last-good.json")
-SOURCES = (SALES_FUNNEL_HISTORY_SOURCE_KEY, BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY,
+SOURCES = (SALES_FUNNEL_HISTORY_SOURCE_KEY, BUYOUT_CONFIRMATION_OVERLAY_SOURCE_KEY, BUYOUT_OBSERVATION_SOURCE_KEY,
            'seller_funnel_snapshot', 'web_source_snapshot')
 
 
@@ -313,6 +314,26 @@ def _ready_dependency(epoch, contract):
     spp = contract.get("guest_spp_transition", {})
     if not isinstance(spp, dict):
         return epoch
+    # Buyout uses an independently versioned, dated report. No READY object
+    # changes globally. Explicit repairs and new reports invalidate only their dates.
+    buyout = contract.get("buyout_estimate_transition", {})
+    if not isinstance(buyout, dict):
+        return epoch
+    if revision == buyout.get("to"):
+        prior = buyout.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "sheet_vitrina_v1_web_vitrina", "sheet_vitrina_v1_buyout_percent",
+            "calculation_parameters", "calculation_parameters_v4", "web_vitrina_group_blocks",
+            "metric_completeness", "web_vitrina_history_live_adapter", "web_vitrina_source_history_repair",
+            "web_vitrina_history_store")}
+        if (set(buyout) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != buyout["from"] or revision != spp.get("to"):
+            return epoch
     if revision == spp.get("to"):
         prior = spp.get("previous_hashes")
         expected = {"packages/application/" + name + ".py" for name in (
@@ -754,6 +775,10 @@ class LiveNativeAdapter:
                 for day in self.days:
                     age = (date.fromisoformat(business_day) - date.fromisoformat(day)).days
                     per_day[day]["clock"] = {"current": age == 0, "yesterday": age == 1, "mature": age >= 6}
+                    # The first projection can use an already archived mature
+                    # funnel. Its bytes did not change when estimates became valid.
+                    if day >= ESTIMATED_BUYOUT_FROM and age >= 6:
+                        per_day[day]["buyout_estimate"] = 1
                     if day in {business_day, yesterday, planning_day}:
                         per_day[day]["current_sources"] = current_alarms
                         per_day[day]["current_evidence"] = current_headers
@@ -916,6 +941,8 @@ class LiveNativeAdapter:
                 continue
             rows = self._rows(conn, "SELECT t.source_key,t.snapshot_date," + role + ",t.captured_at,COALESCE(r.revision,0) FROM " + table + " t LEFT JOIN sheet_vitrina_v1_ready_temporal_revisions r ON r.source_key=t.source_key AND r.snapshot_date=t.snapshot_date AND r.snapshot_role=" + role + " WHERE t.source_key IN (" + ','.join('?' for _ in SOURCES) + ") AND t.snapshot_date>=? AND t.snapshot_date<=? ORDER BY 1,2,3", (*SOURCES, self.days[0], self.days[-1]))
             for source, day, snapshot_role, captured, revision in rows:
+                if source == BUYOUT_OBSERVATION_SOURCE_KEY and day < ESTIMATED_BUYOUT_FROM:
+                    continue
                 key = digest([table, source, day, snapshot_role, captured, revision])
                 self.used_slices.add(key)
                 if key not in cache["slices"]:
@@ -1320,6 +1347,10 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
                 from packages.application.fulfillment_history import protect_past
                 unit = protect_past(store, old, compiler.compile(day), business_day=business_day,
                                     deadline=deadline_monotonic, historical_receipt=adapter.historical_receipt)
+                week = (old or {}).get("buyout_proxy_weeks", {}).get(day)
+                if week and day < business_day:
+                    from packages.application.web_vitrina_source_history_repair import reapply_buyout_week
+                    reapply_buyout_week(runtime, unit, compiler.catalog, week)
                 if not rolling14 or day >= business_day:
                     return unit
                 from packages.application.day_publication_retention import protect_rolling, ready_evidence
