@@ -5653,7 +5653,8 @@ class WarehouseFunctionalBlock:
                 FROM (
                     SELECT document_id,version_id,warehouse_key,document_type,
                            occurred_at,source_id,source_fingerprint,quantity,
-                           capital_rub,created_at
+                           capital_rub,created_at,
+                           json_extract(provenance_json,'$.valuation_complete') AS cost_complete
                     FROM sheet_vitrina_v1_warehouse_functional_documents
                     WHERE warehouse_key=?
                     ORDER BY occurred_at DESC,created_at DESC,document_id
@@ -5680,7 +5681,9 @@ class WarehouseFunctionalBlock:
         }
         for item in rows:
             quantity = _decimal(item.get("quantity"))
-            capital = _decimal(item.get("capital_rub"))
+            if item.pop("cost_complete") == 0:
+                item.update(known_capital_rub=item["capital_rub"], capital_rub=None, valuation_complete=False)
+            capital = _optional_decimal(item.get("capital_rub"))
             warehouse_from, warehouse_to = directions.get(
                 str(item.get("document_type") or ""), ("source", warehouse_key)
             )
@@ -5694,9 +5697,9 @@ class WarehouseFunctionalBlock:
                     "warehouse_to_key": warehouse_to,
                     "source_basis": str(item.get("source_id") or ""),
                     "total_quantity": _text(quantity),
-                    "total_cost_rub": _text(capital / quantity) if quantity else None,
-                    "total_capital_rub": _text(capital),
-                    "status_label": "Проведено",
+                    "total_cost_rub": _text(capital / quantity) if quantity and capital is not None else None,
+                    "total_capital_rub": _text(capital) if capital is not None else None,
+                    "status_label": "Стоимость не подтверждена" if capital is None else "Проведено",
                     "detail_loaded": False,
                     "lines": [],
                 }
@@ -5751,6 +5754,8 @@ class WarehouseFunctionalBlock:
         parent_quality = str((item.get("provenance") or {}).get("quality") or "")
         for line in lines:
             provenance = _loads(line.get("provenance_json"), {})
+            if provenance.get("valuation_complete") is False:
+                line.update(known_capital_rub=line["capital_rub"], capital_rub=None, wac_rub=None)
             nm_id = int(line.get("nm_id") or 0)
             identity = names.get(nm_id, {})
             quality = str(provenance.get("quality") or parent_quality)
@@ -6029,7 +6034,8 @@ class WarehouseFunctionalBlock:
                     "total_quantity": _text(quantity),
                     "total_cost_rub": _text(capital / quantity) if quantity != ZERO and capital is not None else None,
                     "total_capital_rub": _text(capital) if capital is not None else None,
-                    "status_label": "Аудит · не склад" if document_type in {"wb_unmatched_doprinato_audit", "wb_pre_cutover_unmatched_audit"} else "Проведено",
+                    "status_label": ("Стоимость не подтверждена" if capital is None else
+                                     "Аудит · не склад" if document_type in {"wb_unmatched_doprinato_audit", "wb_pre_cutover_unmatched_audit"} else "Проведено"),
                     "human_evidence": _warehouse_human_evidence(
                         item.get("provenance"),
                         quantity=item.get("quantity"),
@@ -6731,6 +6737,12 @@ class WarehouseFunctionalBlock:
         forward_receipts = bool(forward_state and not cutover_mode)
         accepted_event_totals = self._accepted_event_totals()
         open_movements = _open_wb_movements(previous) if forward_receipts else {}
+        prior_pending = {
+            item["provenance"]["supply_id"]
+            for (stage, _), line in previous.items() if stage == STAGE_DISCREPANCY
+            for group in line.provenance.get("source_records", []) for item in group.get("receipts", [])
+            if item.get("provenance", {}).get("pending_ff_assignment")
+        }
         pending_dispatches = capture.get("pending_fbo_dispatches", {})
         for raw in _wb_supplies_for_current_replay(capture):
             record = _normalized_wb_record(raw)
@@ -6756,10 +6768,18 @@ class WarehouseFunctionalBlock:
                 record.get("fact_date") or record.get("actual_acceptance_date")
                 or any(_decimal(g.get("accepted_quantity")) > ZERO for g in goods)))
             monitor = forward_receipts and not absorbed and not before_boundary and not is_doprinato and receiving
+            shortage = capture.get("unposted_fbo_shortages", {}).get(supply_id) if pending_ff is not None else None
+            if supply_id in prior_pending:
+                from packages.application.fbo_supply_lifecycle import settled_discrepancy_basis
+                proof = shortage or settled_discrepancy_basis(
+                    raw, forward_state.get("lifecycle", []), ff_outbound_wac_by_supply_nm)
+                if (not monitor or raw.get("box_correction") or not proof or not expected
+                        or not _same_pending_discrepancy(previous, expected, proof, supply_id)):
+                    raise WarehouseFunctionalError(f"unconfirmed change to pending FF discrepancy {supply_id}")
+                prior_pending.remove(supply_id)
             if monitor:
                 goods = receipt_cost.receipt_goods(goods)
-                shortage = capture.get("unposted_fbo_shortages", {}).get(supply_id)
-                if shortage and pending_ff is not None:
+                if shortage:
                     accepted_by_nm = shortage.get("accepted_by_nm", {})
                     # Keep WB receipt observations below. A missing FF posting
                     # cannot create transit or erase a previous movement.
@@ -6997,8 +7017,11 @@ class WarehouseFunctionalBlock:
                         }
                     )
                 elif status_id == WB_FINAL_ACCEPTED_STATUS_ID:
-                    if monitor and shortage and pending_ff is not None:
+                    if monitor and shortage:
+                        fact = _pending_discrepancy_fact(shortage)
+                        source_fingerprint = _hash([supply_id, nm_id, fact])
                         provenance.update(valuation_complete=False, pending_ff_assignment=shortage["assignment_id"],
+                                          pending_ff_fact=fact,
                                           quality="pooled_discrepancy_cost_unavailable")
                     final_layers[nm_id][supply_id] = dict(provenance, business_date=business_date)
                     quantity = max(packed - accepted, ZERO)
@@ -7095,6 +7118,8 @@ class WarehouseFunctionalBlock:
                             }
                         )
 
+        if prior_pending:
+            raise WarehouseFunctionalError(f"missing pending FF discrepancy {sorted(prior_pending)}")
         closed = {r["supply_id"] for r in capture.get("current_fbo_warehouse_closures") or []}
         if missing := set(open_movements) - closed:
             raise WarehouseFunctionalError(f"absent WB supply would erase open movement {sorted(missing)}")
@@ -9170,6 +9195,11 @@ def _ff_reservation_public_state_from_snapshot(
     }
 
 
+def _pending_discrepancy_fact(proof):
+    # An updatedDate change alone does not create another physical receipt.
+    return _hash({key: proof[key] for key in ("assignment_id", "fact_date", "composition", "accepted_by_nm")})
+
+
 def _same_pending_discrepancy(previous, expected, shortage, supply_id):
     """A replay must preserve the previously unpriced SKU and exact quantities."""
     accepted = shortage.get("accepted_by_nm", {})
@@ -9189,6 +9219,7 @@ def _same_pending_discrepancy(previous, expected, shortage, supply_id):
             return False
         source = receipts[0]["provenance"]
         if (source.get("pending_ff_assignment") != shortage["assignment_id"]
+                or source.get("pending_ff_fact") != _pending_discrepancy_fact(shortage)
                 or source.get("valuation_complete") is not False
                 or _decimal(source.get("packed_quantity")) != shortage["composition"][str(nm)]
                 or _decimal(source.get("accepted_quantity")) != accepted[str(nm)]):
@@ -10555,6 +10586,7 @@ def _document_public(item: Mapping[str, Any]) -> dict[str, Any]:
     if provenance.get("valuation_complete") is False:
         value["known_capital_rub"] = value.get("capital_rub")
         value["capital_rub"] = None
+        value.update(valuation_complete=False, status_label="Стоимость не подтверждена")
     return {**value, "provenance": provenance}
 
 

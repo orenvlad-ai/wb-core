@@ -395,9 +395,32 @@ def unposted_warehouse_shortages(conn):
             'cache_key': state['cache_key'], 'status_id': row['status_id'],
             'assignment_id': origin['assignment_id'], 'facility_id': origin['facility_id'],
             'composition': state['composition'], 'reason': state['reason'],
-            **({'accepted_by_nm': accepted} if final else {}),
+            **({'accepted_by_nm': accepted, 'fact_date': row['fact_date']} if final else {}),
         }
     return pending
+
+
+def settled_discrepancy_basis(row, lifecycle, unit_costs):
+    """Proof for replacing an unpriced discrepancy after the actual FF debit."""
+    from packages.application.registry_upload_db_backed_runtime import _wb_supply_record_from_row
+    sid = row['supply_id']
+    states = [json.loads(r['state_json']) for r in lifecycle
+              if r['supply_id'] == sid and r['cache_key'] == row['cache_key']]
+    if len(states) != 1 or row['status_id'] != 5 or row['enrichment_status'] != 'ok':
+        return None
+    state, = states
+    origin = state.get('origin') or {}
+    packed = state.get('composition') or {}
+    if (state.get('status') != 'debited' or not state.get('operation_id') or not packed
+            or origin.get('pool') != 'FBO' or not origin.get('assignment_id')
+            or any((unit_costs.get((sid, int(nm))) or 0) <= 0 for nm in packed)):
+        return None
+    record = _wb_supply_record_from_row(row)
+    accepted = _final_discrepancy_intake(record, packed)
+    if not accepted or not _confirmed_intake(row, record, packed, accepted):
+        return None
+    return dict(assignment_id=origin['assignment_id'], composition=packed,
+                accepted_by_nm=accepted, fact_date=row['fact_date'])
 
 
 def _quantity_matches(value, expected):

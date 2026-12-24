@@ -396,13 +396,16 @@ class UnpostedWarehouseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'missing WB supply with an open FBO shortage'):
                     block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
 
-    def final_shortage(self):
-        from apps.warehouse_wb_initial_valuation_smoke import DAY, NOW as stamp
+    def final_shortage(self, block=None, *, contradictory=False, updated=None):
+        from apps.warehouse_wb_initial_valuation_smoke import DAY, NOW
         from packages.application.wb_supplies import _normalize_supply_row
-        block = self.fixture(4)
+        block = block or self.fixture(4)
+        stamp = updated or NOW
         head = dict(statusID=5, factDate=DAY+'T09:30:00Z', supplyID=11, updatedDate=stamp)
         goods = [dict(nmID=n, quantity=q, acceptedQuantity=a, readyForSaleQuantity=a, unloadingQuantity=0)
                  for n, q, a in [(104, 5, 5), (200, 10, 9)]]
+        if contradictory:
+            goods[1]['acceptedQuantity'] = 10
         row = _normalize_supply_row(raw_list=head, raw_goods=goods, raw_package=None,
             raw_detail=dict(head, quantity=15, acceptedQuantity=14, readyForSaleQuantity=14, unloadingQuantity=0),
             warehouse_by_id={}, synced_at=stamp, warnings=[])
@@ -413,10 +416,12 @@ class UnpostedWarehouseTests(unittest.TestCase):
         return block
 
     def test_final_shortage_records_only_the_unpriced_difference_and_replays(self):
-        from apps.warehouse_wb_initial_valuation_smoke import payload
+        from apps.warehouse_wb_initial_valuation_smoke import payload, DAY, WarehouseFunctionalError
         from packages.application import warehouse_functional as wh
         block = self.final_shortage()
-        for _ in range(2):
+        for replay in range(2):
+            if replay:
+                self.final_shortage(block, updated=DAY+'T10:01:00Z')
             plan = block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
             self.assertFalse(plan['new_events'])
             pending, = plan['source_watermarks']['wb_valuation']['pending_ff_dispatches']
@@ -436,6 +441,26 @@ class UnpostedWarehouseTests(unittest.TestCase):
                                     "WHERE document_type='wb_final_acceptance_discrepancy'")
                 self.assertIsNone(wh._document_public(doc)['capital_rub'])
                 self.assertFalse(core.evaluate_owned(conn, core._record(conn, '11'))['operation_id'])
+            documents = block.warehouse_documents_page(wh.STAGE_DISCREPANCY)['documents']
+            current = [item for item in documents if int(item['quantity']) > 0]
+            self.assertEqual(sum(item['document_type']=='wb_final_acceptance_discrepancy' for item in current), 1)
+            self.assertTrue(any(item['document_type']=='warehouse_sync' for item in current))
+            for item in current:
+                for key in ('capital_rub', 'total_capital_rub', 'total_cost_rub'):
+                    self.assertIsNone(item[key])
+                self.assertEqual(item['status_label'], 'Стоимость не подтверждена')
+                detail = block.warehouse_document_detail(wh.STAGE_DISCREPANCY, item['document_id'])['document']
+                self.assertIsNone(detail['capital_rub'])
+                self.assertEqual(detail['known_capital_rub'], '0')
+                line, = detail['lines']
+                self.assertIsNone(line['capital_rub'])
+                self.assertIsNone(line['average_unit_cost_rub'])
+        self.final_shortage(block, updated=DAY+'T10:02:00Z', contradictory=True)
+        with self.assertRaisesRegex(WarehouseFunctionalError, 'unconfirmed change to pending FF discrepancy'):
+            block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+        with sqlite3.connect(block.runtime.db_path) as conn:
+            active, = conn.execute('SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active').fetchone()
+            self.assertEqual(active, result['active_version']['version_id'])
 
     def test_only_exact_final_deficit_can_be_unpriced(self):
         from apps.warehouse_wb_initial_valuation_smoke import payload, WarehouseFunctionalError, WarehouseLine
