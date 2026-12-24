@@ -49,12 +49,14 @@ def prepare(conn, *, plan, expected, default_date, degraded=None):
         return []
     dates = [d for d in prior.date_columns if d < plan.as_of_date]
     consumed = 0
+    recovery_sources = []
     def recovery(connection, header, day):
         nonlocal consumed
         size = connection.execute(f"SELECT length(CAST(plan_json AS BLOB)) FROM {ready.TABLE} WHERE bundle_version=? AND as_of_date=?", header.key).fetchone()[0]
         consumed += size
         if consumed > MAX_BYTES:
             raise ready.ReadyPublicationConflict('ready_rollover_source_limit')
+        recovery_sources.append(header.key)
         from packages.application.web_vitrina_window_v3 import _covering_recovery
         return _covering_recovery(connection, header, day)
     before_bindings, _ = _select_bindings(conn, selected_headers, dates, bundle, default_date, recovery_check=recovery)
@@ -64,10 +66,17 @@ def prepare(conn, *, plan, expected, default_date, degraded=None):
     if not lost:
         return []
     size = conn.execute(f'SELECT length(CAST(plan_json AS BLOB)) FROM {ready.TABLE} WHERE bundle_version=? AND as_of_date=?', prior.key).fetchone()[0]
-    if consumed + size * (len(lost) + 1) > MAX_BYTES:
+    # For one missing day the recovery probe can read the very same row
+    # we promote. Its temporary projection is gone by now. Bound that
+    # one input and its serialized output separately. Keep the aggregate
+    # reservation for multiple dates, repeated probes or another source.
+    single_donor = len(lost) == 1 and recovery_sources == [prior.key]
+    reserved = size if single_donor else consumed + size * (len(lost) + 1)
+    if reserved > MAX_BYTES:
         raise ready.ReadyPublicationConflict('ready_rollover_source_limit')
     donor = ready.capture_expected(conn, bundle_version=bundle, as_of_date=prior.as_of_date, authority=expected.authority)
     result = []
+    result_bytes = 0
     for day in lost:
         target = ready.capture_expected(conn, bundle_version=bundle, as_of_date=day, authority=expected.authority)
         if target.exists:
@@ -78,7 +87,11 @@ def prepare(conn, *, plan, expected, default_date, degraded=None):
             'ready_publication_target': {'bundle_version': bundle, 'as_of_date': day},
             'ready_rollover': {'source_as_of_date': prior.as_of_date, 'source_digest': ready.digest(donor.plan_json),
                 'source_refreshed_at': prior.refreshed_at, 'status': 'retained_prior_default'}})
-        result.append(dict(expected=target, donor=donor, plan_json=_serialize_sheet_vitrina_plan(promoted),
+        plan_json = _serialize_sheet_vitrina_plan(promoted)
+        result_bytes += len(plan_json.encode('utf-8'))
+        if result_bytes > MAX_BYTES:
+            raise ready.ReadyPublicationConflict('ready_rollover_result_limit')
+        result.append(dict(expected=target, donor=donor, plan_json=plan_json,
             activated_at=prior.activated_at, refreshed_at=prior.refreshed_at,
             snapshot_id=promoted.snapshot_id, plan_version=promoted.plan_version))
     return result

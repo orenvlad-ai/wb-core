@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Default rollover preserves accepted intraday columns without closing them."""
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -180,6 +181,57 @@ class RolloverTests(unittest.TestCase):
     def test_header_budget_fails_closed(self):
         self.donor()
         with patch.object(ready_rollover,'MAX_BYTES',1), self.assertRaisesRegex(ready.ReadyPublicationConflict,'header_limit'):
+            self.advance()
+
+    def padded_donor(self, characters=65536):
+        self.donor()
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            raw, = conn.execute('SELECT plan_json FROM '+ready.TABLE+' WHERE as_of_date=?',
+                                ('2026-09-07',)).fetchone()
+            body = json.loads(raw)
+            body['metadata']['fixture_note'] = 'я' * characters
+            raw = json.dumps(body, ensure_ascii=False)
+            conn.execute('UPDATE '+ready.TABLE+' SET plan_json=? WHERE as_of_date=?',
+                         (raw,'2026-09-07'))
+        return raw
+
+    def test_single_donor_fits_once_and_retains_exact_column(self):
+        raw = self.padded_donor()
+        limit = len(raw.encode()) + 4096
+        self.assertGreater(len(raw.encode()), limit // 2)
+        with patch.object(ready_rollover, 'MAX_BYTES', limit):
+            self.advance()
+        retained = self.runtime.load_sheet_vitrina_ready_snapshot('2026-09-08')
+        self.assertEqual(retained.metadata['ready_rollover']['source_digest'], ready.digest(raw))
+        self.assertEqual(retained.metadata['fixture_note'], 'я' * 65536)
+        self.assertEqual(retained.metadata['fbs_accounting_unavailable']['dates'], ['2026-09-08'])
+        self.assertEqual(accounting.load(self.root), (self.book,self.version))
+        with ready.readonly(self.runtime.db_path) as conn:
+            self.assertEqual(conn.execute('SELECT plan_json FROM '+ready.TABLE+' WHERE as_of_date=?',
+                                          ('2026-09-07',)).fetchone()[0], raw)
+
+    def test_source_and_promoted_utf8_bytes_are_bounded_before_intent(self):
+        raw = self.padded_donor()
+        size = len(raw.encode())
+        for limit, error in [(size - 1, 'ready_rollover_source_limit'), (size, 'ready_rollover_result_limit')]:
+            with self.subTest(limit=limit), patch.object(ready_rollover, 'MAX_BYTES', limit), \
+                    self.assertRaisesRegex(ready.ReadyPublicationConflict, error):
+                self.advance()
+            with ready.readonly(self.runtime.db_path) as conn:
+                for table in (ready.TABLE, 'sheet_vitrina_v1_ready_publications'):
+                    self.assertFalse(conn.execute('SELECT 1 FROM '+table+' WHERE as_of_date>?',
+                                                  ('2026-09-07',)).fetchone())
+        self.assertEqual(accounting.load(self.root), (self.book,self.version))
+
+    def test_foreign_cover_with_same_date_is_a_separate_source(self):
+        raw = self.padded_donor()
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            ready.replace_ready(conn, expected=ready.ExpectedReady('other', '2026-09-07', None),
+                plan_json=raw, activated_at='2026-09-09T00:00:00Z', refreshed_at='2026-09-09T00:00:00Z',
+                snapshot_id='other', plan_version='v')
+        with patch.object(ready_rollover, 'MAX_BYTES', len(raw.encode()) + 4096), \
+                self.assertRaisesRegex(ready.ReadyPublicationConflict, 'ready_rollover_source_limit'):
             self.advance()
 
 
