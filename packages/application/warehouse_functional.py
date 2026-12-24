@@ -5681,7 +5681,7 @@ class WarehouseFunctionalBlock:
         }
         for item in rows:
             quantity = _decimal(item.get("quantity"))
-            if item.pop("cost_complete") == 0:
+            if item.pop("cost_complete", None) == 0:
                 item.update(known_capital_rub=item["capital_rub"], capital_rub=None, valuation_complete=False)
             capital = _optional_decimal(item.get("capital_rub"))
             warehouse_from, warehouse_to = directions.get(
