@@ -402,13 +402,26 @@ def check_ready_transition(root, runtime, now):
         "promo_ready_transition", "buyer_history_reader_transition", "regional_ready_transition",
         "daily_sales_transition", "fulfillment_transition", "day_closure_transition", "rolling_retention_transition",
         "sales_settlements_transition", "fbo_sale_transit_transition", "wb_stock_intake_transition", "guest_spp_transition",
-        "buyout_estimate_transition")]
+        "buyout_estimate_transition", "wb_pfc_transition")]
     active = [transition for transition in transitions if epoch == transition.get("to")]
     if not active:
         # A later formula release must get its own ordinary invalidation.
         return
     transition, = active
     dependency = transition["from"]
+    if transition == contract.get("wb_pfc_transition"):
+        from packages.application.web_vitrina_history_live_adapter import _ready_dependency
+        for part in ("previous_hashes", "from", "to"):
+            broken = deepcopy(contract)
+            del broken["wb_pfc_transition"][part]
+            assert _ready_dependency(epoch, broken) == epoch
+        for path in (*transition["previous_hashes"], "extra.py"):
+            broken = deepcopy(contract)
+            broken["wb_pfc_transition"]["previous_hashes"][path] = "0" * 64
+            assert _ready_dependency(epoch, broken) == epoch
+        transition = contract["buyout_estimate_transition"]
+        assert dependency == transition["to"]
+        dependency = transition["from"]
     if transition == contract.get("buyout_estimate_transition"):
         from packages.application.web_vitrina_history_live_adapter import _ready_dependency
         for part in ("previous_hashes", "from", "to"):

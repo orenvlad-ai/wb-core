@@ -7,7 +7,7 @@ import sqlite3
 from packages.business_time import current_business_date_iso
 from packages.application.fbs_current_snapshot_policy import resolve_current_snapshot_policy
 from packages.application.warehouse_functional import _hash, _stable_id, _wb_snapshot_integrity
-from packages.contracts.stocks_block import wb_district_code
+from packages.contracts.stocks_block import is_wb_pfc, wb_district_code
 
 
 def _quantity(value):
@@ -105,7 +105,7 @@ def _district_quantities(raw):
     """Project explicit physical rows after digest and per-SKU reconciliation.
 
     A national or unattributable bucket prevents a full breakdown. Concrete
-    warehouses remain separate. Missing SKU/district pairs stay absent, while
+    warehouses and non-geographic PFC stock stay in "other". Missing pairs stay absent, while
     an observed zero (including a transit-only row) is preserved.
     """
     by_code = {}
@@ -114,7 +114,7 @@ def _district_quantities(raw):
         chrt_id = row.get('chrtId')
         if type(warehouse_id) is not int or type(chrt_id) is not int or chrt_id <= 0:
             return {}
-        code = 'other' if warehouse_id > 0 else wb_district_code(row)
+        code = 'other' if warehouse_id > 0 or is_wb_pfc(row) else wb_district_code(row)
         if code is None:
             return {}
         skus = by_code.setdefault(code, {})

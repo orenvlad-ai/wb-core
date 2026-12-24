@@ -86,6 +86,14 @@ update_note: "Общий Seller Analytics CSV transport сохраняет `STOC
   - `read_official_wb_physical_snapshot` формирует `districts` из исходных строк проверенного снимка той же даты. В `skus` и `total` каждого округа входит только `quantity`. Отдельные склады с положительным номером учитываются в `other`. Явный ноль сохраняется, отсутствующая пара SKU и округа остаётся без значения. Без строк округов или при наличии общего итога России либо служебной группы без разреза поле `districts` отсутствует.
   - historical `OfficeName=Склад WB` has the same aggregate-only meaning. A date containing that row is incomplete even when concrete offices are mixed into the same CSV; the aggregate quantity remains in exact SKU/TOTAL `stock_total` and is never allocated through a persisted `OfficeName -> regionName` fallback. Regional stock and incident actual/excluded/effective cells stay explicit blanks, not zeros.
 
+Для ПФЦ признаётся только целое `warehouseId=-1000078` при точном совпадении
+`warehouseName` и `regionName` со строкой «Склад ПФЦ». Это отдельная группа
+остатков. Она учитывается один раз в итоге по размеру вместе с округами.
+При одновременном общем итоге по России для того же размера или дубликате
+группы снимок отклоняется. Исходные строки и их отпечаток сохраняются.
+В детализации по округам количество ПФЦ входит в «Прочие склады». По этому
+признаку нельзя определить конкретный склад, округ или зону планирования.
+
 ## 2.1 Current inventory resilience and total deadline
 
 `HttpBackedStocksSource.fetch` starts one monotonic deadline before runtime
