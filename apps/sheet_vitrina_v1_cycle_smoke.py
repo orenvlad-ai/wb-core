@@ -1246,7 +1246,8 @@ class BoundWarehouseTests(unittest.TestCase):
                 self.assertEqual(proof.versions['fbs_accounting_status'], 'unavailable')
                 self.assertEqual(proof.versions['fbs_accounting_blocked_date'], '2026-09-28')
                 self.assertNotIn('weekly_cost_fingerprint', proof.versions)
-                self.assertTrue(proof.warnings)
+                self.assertEqual([w['policy'] for w in proof.warnings],
+                    ['unavailable_costs_dependents_skipped', 'insufficient_fbo_stock'])
                 operator_reconcile.assert_not_called()
                 fulfillment_reconcile.assert_not_called()
                 publication_read.assert_not_called()

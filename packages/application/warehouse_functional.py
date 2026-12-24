@@ -6303,12 +6303,17 @@ class WarehouseFunctionalBlock:
                 "contour_quantities_by_date": contour_quantities_by_date,
             }
         )
+        active_version = _version_public(active)
+        valuation = _wb_valuation_report([_line_from_payload(item) for item in public_balances])
+        published = active_version["source_watermarks"].get("wb_valuation") or {}
+        if published.get("pending_ff_dispatches"):
+            valuation["pending_ff_dispatches"] = published["pending_ff_dispatches"]
         return {
             "contract_name": CONTRACT_NAME,
             "contract_version": CONTRACT_VERSION,
             "status": "ready",
             "cutover": _cutover_public(cutover_row),
-            "active_version": _version_public(active),
+            "active_version": active_version,
             "sync": dict(sync) if sync else {},
             "recent_versions": recent_versions,
             "wb_snapshot": (
@@ -6317,7 +6322,7 @@ class WarehouseFunctionalBlock:
                 else {}
             ),
             "balances": public_balances,
-            "wb_valuation": _wb_valuation_report([_line_from_payload(item) for item in public_balances]),
+            "wb_valuation": valuation,
             "documents": [_document_public(item) for item in documents],
             "unmatched_doprinato": [_unmatched_public(item) for item in unmatched],
             "historical_wb_cost_projection": historical_public,
@@ -7121,6 +7126,14 @@ class WarehouseFunctionalBlock:
         if forward_receipts:
             with closing(_connect_readonly(self.runtime.db_path)) as receipt_conn:
                 receipt_conn.execute("BEGIN")
+                if pending_ff:
+                    _, register = receipt_cost._base(receipt_conn, capture["base_active_version_id"])
+                    pending_ids = {row["supply_id"] for row in pending_ff}
+                    for state in register.values():
+                        # Also guard any SKU omitted from the latest composition.
+                        for sid, lot in state["lots"].items():
+                            if sid in pending_ids and (lot["accepted"] != 0 or Decimal(lot["weight"]) != ZERO):
+                                raise WarehouseFunctionalError(f"prior WB receipt for FF shortage {sid}")
                 decisions = receipt_cost.calculate(
                     receipt_conn, capture, previous, receipt_observations,
                     wb_items, new_events, cost_map)
