@@ -4247,11 +4247,13 @@ class WarehouseFunctionalBlock:
             )
         capture["base_active_version_id"] = base_active_version_id
         cutover = self._cutover_row()
+        pending_ff = []
         lines, unmatched, events, opening_cost_map, movement_documents = self._calculate_lines(
             capture=capture,
             previous=previous,
             cutover=cutover,
             cutover_mode=kind == "functional_cutover",
+            pending_ff=pending_ff if kind == "hourly_wb_sync" else None,
         )
         supplier_cost_states = _supplier_cost_version_states(capture)
         effective_date = _current_snapshot_effective_date(
@@ -4382,6 +4384,8 @@ class WarehouseFunctionalBlock:
         if negatives:
             raise WarehouseFunctionalError("negative warehouse quantity or capital is forbidden")
         wb_valuation = _wb_valuation_report(lines)
+        if pending_ff:
+            wb_valuation["pending_ff_dispatches"] = pending_ff
         capture["watermarks"]["wb_valuation"] = wb_valuation
         plan = {
             "contract_name": CONTRACT_NAME,
@@ -6299,12 +6303,17 @@ class WarehouseFunctionalBlock:
                 "contour_quantities_by_date": contour_quantities_by_date,
             }
         )
+        active_version = _version_public(active)
+        valuation = _wb_valuation_report([_line_from_payload(item) for item in public_balances])
+        published = active_version["source_watermarks"].get("wb_valuation") or {}
+        if published.get("pending_ff_dispatches"):
+            valuation["pending_ff_dispatches"] = published["pending_ff_dispatches"]
         return {
             "contract_name": CONTRACT_NAME,
             "contract_version": CONTRACT_VERSION,
             "status": "ready",
             "cutover": _cutover_public(cutover_row),
-            "active_version": _version_public(active),
+            "active_version": active_version,
             "sync": dict(sync) if sync else {},
             "recent_versions": recent_versions,
             "wb_snapshot": (
@@ -6313,7 +6322,7 @@ class WarehouseFunctionalBlock:
                 else {}
             ),
             "balances": public_balances,
-            "wb_valuation": _wb_valuation_report([_line_from_payload(item) for item in public_balances]),
+            "wb_valuation": valuation,
             "documents": [_document_public(item) for item in documents],
             "unmatched_doprinato": [_unmatched_public(item) for item in unmatched],
             "historical_wb_cost_projection": historical_public,
@@ -6445,6 +6454,7 @@ class WarehouseFunctionalBlock:
         previous: Mapping[tuple[str, int], WarehouseLine],
         cutover: Mapping[str, Any] | None,
         cutover_mode: bool,
+        pending_ff: list[dict[str, Any]] | None = None,
     ) -> tuple[
         list[WarehouseLine],
         list[dict[str, Any]],
@@ -6747,6 +6757,22 @@ class WarehouseFunctionalBlock:
             monitor = forward_receipts and not absorbed and not before_boundary and not is_doprinato and receiving
             if monitor:
                 goods = receipt_cost.receipt_goods(goods)
+                shortage = capture.get("unposted_fbo_shortages", {}).get(supply_id)
+                if shortage and pending_ff is not None:
+                    # Keep WB receipt observations below. A missing FF posting
+                    # cannot create transit or erase a previous movement.
+                    if (incomplete or expected or raw.get("box_correction")
+                            or record["cache_key"] != shortage["cache_key"]
+                            or status_id != shortage["status_id"]
+                            or any(g.get("unconfirmed_quantity") or _decimal(g["accepted_quantity"]) != ZERO
+                                   for g in goods)
+                            or {str(g["nm_id"]): _decimal(g["quantity"]) for g in goods} != shortage["composition"]
+                            or any(sid == supply_id for sid, _ in ff_outbound_wac_by_supply_nm)
+                            or any(source.startswith(supply_id + ":") for source, _ in accepted_event_totals)):
+                        raise WarehouseFunctionalError(f"conflicting FF shortage evidence for WB supply {supply_id}")
+                    pending_ff.append({**shortage, "supply_id": supply_id, "source_revision": revision,
+                                       "quantity": sum(shortage["composition"].values())})
+                    waiting = True
             for good in goods:
                 nm_id = int(good["nm_id"])
                 if monitor:
@@ -7100,6 +7126,14 @@ class WarehouseFunctionalBlock:
         if forward_receipts:
             with closing(_connect_readonly(self.runtime.db_path)) as receipt_conn:
                 receipt_conn.execute("BEGIN")
+                if pending_ff:
+                    _, register = receipt_cost._base(receipt_conn, capture["base_active_version_id"])
+                    pending_ids = {row["supply_id"] for row in pending_ff}
+                    for state in register.values():
+                        # Also guard any SKU omitted from the latest composition.
+                        for sid, lot in state["lots"].items():
+                            if sid in pending_ids and (lot["accepted"] != 0 or Decimal(lot["weight"]) != ZERO):
+                                raise WarehouseFunctionalError(f"prior WB receipt for FF shortage {sid}")
                 decisions = receipt_cost.calculate(
                     receipt_conn, capture, previous, receipt_observations,
                     wb_items, new_events, cost_map)
@@ -8457,6 +8491,10 @@ def _source_rows(
     forward_cost_state = capture_forward_costs(conn)
     if forward_cost_state:
         result["fbo_forward_cost_policy"] = forward_cost_state
+        from packages.application.fbo_supply_lifecycle import unposted_warehouse_shortages
+        shortages = unposted_warehouse_shortages(conn)
+        if shortages:
+            result["unposted_fbo_shortages"] = shortages
     result["ff_operations"] = sorted(
         result["ff_operations"],
         key=_ff_operation_replay_sort_key,

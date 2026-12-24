@@ -3332,8 +3332,15 @@ class RegistryUploadHttpEntrypoint:
         active = result.get('active_version') or {}
         finance = result.get('wb_finance_cost_recalculation') or {}
         economics = result.get('functional_economics_publication') or {}
+        valuation = result.get('wb_valuation') or {}
+        pending_warnings = tuple(
+            {'source_key': 'fbo_supply_lifecycle', 'policy': pending['reason'],
+             'supply_id': pending['supply_id'], 'quantity': str(pending['quantity']),
+             'facility_id': pending['facility_id'], 'date': receipt['business_date']}
+            for pending in valuation.get('pending_ff_dispatches', []))
         if result.get('status') == 'degraded':
-            return self._cycle_unavailable_accounting_proof(receipt, run_id, result)
+            proof = self._cycle_unavailable_accounting_proof(receipt, run_id, result)
+            return replace(proof, warnings=proof.warnings + pending_warnings)
         if (result.get('status') != 'success' or not active.get('version_id')
                 or accounting.get('status') != 'published' or accounting.get('ready_obligation') != 'complete'
                 or not accounting.get('operation_id') or not economics.get('plan_fingerprint')
@@ -3352,7 +3359,6 @@ class RegistryUploadHttpEntrypoint:
                 or version != accounting['version'] or snapshot.get('id') != fbs['fbs_generation']
                 or snapshot.get('digest') != fbs['fbs_digest']):
             raise CycleStageFailure('warehouse_generation_or_journal_changed')
-        valuation = result.get('wb_valuation') or {}
         valuation_warnings = []
         for key, policy in (('missing', 'cost_unavailable'), ('provisional', 'provisional_fbs_valuation')):
             for row in valuation.get(key, []):
@@ -3367,7 +3373,7 @@ class RegistryUploadHttpEntrypoint:
             'fbo_snapshot': stocks[0]['snapshot_id'], 'fbo_digest': stocks[0]['raw_rows_digest'],
             'fbs_book': version, 'fbs_ready_operation': accounting['operation_id'],
             'economics_fingerprint': economics['plan_fingerprint'], 'weekly_cost_fingerprint': finance['fingerprint']},
-            tuple(valuation_warnings))
+            tuple(valuation_warnings) + pending_warnings)
 
     def _cycle_unavailable_accounting_proof(self, receipt, run_id, result):
         from packages.application.sheet_vitrina_v1_cycle import StageProof, CycleStageFailure

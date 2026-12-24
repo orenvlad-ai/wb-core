@@ -1206,7 +1206,9 @@ class BoundWarehouseTests(unittest.TestCase):
                     conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_wb_snapshots VALUES('fbo','functional',1,'fbo-digest','2026-09-29')")
                 return {'active_version':{'version_id':'functional'}}
             valuation={'status':'partial','missing':[{'nm_id':101,'reason':'wb_cost_unavailable'}],
-                'provisional':[{'nm_id':102}]}
+                'provisional':[{'nm_id':102}],
+                'pending_ff_dispatches':[{'supply_id':'11','quantity':15,'facility_id':'facility-b',
+                                          'reason':'insufficient_fbo_stock'}]}
             entry.warehouse_functional_block=SimpleNamespace(build_sync_plan=Mock(return_value={'plan_fingerprint':'plan','diff':{},'wb_valuation':valuation}),
                 apply_plan=Mock(side_effect=apply),record_failed_sync=Mock())
             entry.inventory_planning=SimpleNamespace(current=lambda:{})
@@ -1244,7 +1246,8 @@ class BoundWarehouseTests(unittest.TestCase):
                 self.assertEqual(proof.versions['fbs_accounting_status'], 'unavailable')
                 self.assertEqual(proof.versions['fbs_accounting_blocked_date'], '2026-09-28')
                 self.assertNotIn('weekly_cost_fingerprint', proof.versions)
-                self.assertTrue(proof.warnings)
+                self.assertEqual([w['policy'] for w in proof.warnings],
+                    ['unavailable_costs_dependents_skipped', 'insufficient_fbo_stock'])
                 operator_reconcile.assert_not_called()
                 fulfillment_reconcile.assert_not_called()
                 publication_read.assert_not_called()
@@ -1273,7 +1276,9 @@ class BoundWarehouseTests(unittest.TestCase):
                 return
             self.assertEqual(proof.warnings, (
                 {'source_key':'warehouse_valuation','policy':'cost_unavailable','nm_id':'101','date':'2026-09-29'},
-                {'source_key':'warehouse_valuation','policy':'provisional_fbs_valuation','nm_id':'102','date':'2026-09-29'}))
+                {'source_key':'warehouse_valuation','policy':'provisional_fbs_valuation','nm_id':'102','date':'2026-09-29'},
+                {'source_key':'fbo_supply_lifecycle','policy':'insufficient_fbo_stock','supply_id':'11',
+                 'quantity':'15','facility_id':'facility-b','date':'2026-09-29'}))
             historical_refresh.assert_called_once()
             self.assertIs(historical_refresh.call_args.args[0], entry.runtime)
             historical_refresh.call_args.kwargs['before_capture'](NOW)

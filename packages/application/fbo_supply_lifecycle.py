@@ -343,6 +343,93 @@ def pending_warehouse_dispatches(conn):
     return pending
 
 
+def unposted_warehouse_shortages(conn):
+    """Prove an addressed shortage without a debit, reservation or accepted goods.
+
+    The shipment is real. It remains an open manager task, not permission
+    to move stock or use an unrelated FF price. Rechecked by the source CAS.
+    """
+    if not {CURRENT, EVENTS, CONFIG} <= _tables(conn) or not feature_enabled(conn):
+        return {}
+    from packages.application.registry_upload_db_backed_runtime import _wb_supply_record_from_row
+    pending = {}
+    for row in conn.execute(f"""SELECT s.*, c.state_json FROM {CURRENT} c
+            LEFT JOIN {SUPPLIES} s ON c.cache_key=s.cache_key AND c.supply_id=s.supply_id
+            WHERE c.admission='new_source' AND (s.supply_id IS NULL OR s.status_id IN (4,6))
+            ORDER BY c.supply_id"""):
+        saved = json.loads(row['state_json'])
+        if saved.get('status') != 'shortage':
+            continue
+        if row['supply_id'] is None and saved['supply']['status_id'] in (4, 6):
+            raise ValueError(f"missing WB supply with an open FBO shortage: {saved['supply_id']}")
+        if row['enrichment_status'] != 'ok':
+            continue
+        record = _wb_supply_record_from_row(row)
+        state = evaluate_owned(conn, record)
+        origin = state['origin'] or {}
+        if (state != saved or state['reason'] != 'insufficient_fbo_stock'
+                or not state['shortages'] or origin.get('pool') != 'FBO'
+                or state['operation_id'] or state['frozen_costs'] or state['reservation']
+                or state['legacy_reserved_qty'] or _legacy(conn, state['supply_id'])
+                or not _confirmed_zero_intake(row, record, state['composition'])):
+            continue
+        # A regression of the WB header cannot undo an earlier physical event.
+        last = None
+        for event in conn.execute(f'SELECT state_json FROM {EVENTS} WHERE cache_key=? ORDER BY sequence',
+                                  (state['cache_key'],)):
+            old = json.loads(event[0])
+            prior = old.get('supply') or {}
+            if old.get('operation_id') or prior.get('status_id') == 5 or not _quantity_matches(prior.get('accepted_quantity'), 0):
+                last = None
+                break
+            last = old
+        if last != state:
+            continue
+        pending[state['supply_id']] = {
+            'cache_key': state['cache_key'], 'status_id': row['status_id'],
+            'assignment_id': origin['assignment_id'], 'facility_id': origin['facility_id'],
+            'composition': state['composition'], 'reason': state['reason'],
+        }
+    return pending
+
+
+def _quantity_matches(value, expected):
+    return type(value) in (int, float) and value == expected
+
+
+def _confirmed_zero_intake(row, record, composition):
+    from packages.application.wb_supplies import _detail_is_fresh_for_list
+    sid = row['supply_id']
+    header = record['normalized']
+    listing, detail = record['raw_list'] or {}, record['raw_detail'] or {}
+    fact = row['fact_date']
+    packed = sum(composition.values())
+    if (not fact or not sid.isdigit() or row['wb_supply_id'] != sid
+            or row['cache_key'] != 'supply:' + sid or str(listing.get('supplyID')) != sid
+            or not row['last_list_synced_at'] or row['last_list_synced_at'] != row['last_enriched_at']
+            or not _detail_is_fresh_for_list(raw_detail=detail, raw_list=listing)
+            or any(header.get(k) != row[k] for k in ('supply_id', 'wb_supply_id', 'cache_key', 'enrichment_status'))
+            or header.get('status_id') != row['status_id'] or header.get('fact_date') != fact
+            or header.get('actual_acceptance_date')
+            or not _quantity_matches(header.get('accepted_quantity'), 0)
+            or not _quantity_matches(header.get('unloading_quantity'), 0)
+            or not _quantity_matches(detail.get('quantity'), packed)
+            or any(h.get('statusID') != row['status_id'] or h.get('factDate') != fact
+                   for h in (listing, detail))):
+        return False
+    for item in (listing, header, detail):
+        if any(k in item and not _quantity_matches(item[k], packed) for k in
+               ('quantity', 'packedQuantity', 'packed_quantity', 'quantity_added', 'goods_quantity_total')):
+            return False
+    for item in (listing, header, detail, *record['raw_goods']):
+        if (any(k in item and not _quantity_matches(item[k], 0) for k in
+                ('acceptedQuantity', 'accepted_quantity', 'readyForSaleQuantity', 'unloadingQuantity', 'unloading_quantity'))
+                or any(item.get(k, row['status_id']) != row['status_id'] for k in ('status_id', 'statusID', 'statusId'))
+                or any(str(item.get(k, sid)) != sid for k in ('supply_id', 'supplyID', 'supplyId', 'wb_supply_id'))):
+            return False
+    return all('acceptedQuantity' in item for item in (detail, *record['raw_goods']))
+
+
 def _unshipped_observations(row):
     """A newer or contradictory shipment observation disqualifies the exception."""
     try:
