@@ -319,6 +319,23 @@ def _ready_dependency(epoch, contract):
     buyout = contract.get("buyout_estimate_transition", {})
     if not isinstance(buyout, dict):
         return epoch
+    # PFC rows were rejected before this version. Only a new, dated stock
+    # observation can supply them. Older READY input identities remain intact.
+    pfc = contract.get("wb_pfc_transition", {})
+    if not isinstance(pfc, dict):
+        return epoch
+    if revision == pfc.get("to"):
+        prior = pfc.get("previous_hashes")
+        expected = {"packages/contracts/stocks_block.py", "packages/application/official_wb_physical_read.py",
+                    "packages/application/web_vitrina_history_live_adapter.py"}
+        if (set(pfc) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != pfc["from"] or revision != buyout.get("to"):
+            return epoch
     if revision == buyout.get("to"):
         prior = buyout.get("previous_hashes")
         expected = {"packages/application/" + name + ".py" for name in (

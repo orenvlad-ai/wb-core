@@ -22,6 +22,12 @@ _WB_DISTRICTS = {
 WB_DISTRICT_NAMES = dict(_WB_DISTRICTS.values())
 
 
+def is_wb_pfc(item: Mapping[str, Any]) -> bool:
+    """Exact WB fulfilment-centre summary, with no geographic attribution."""
+    return (type(item.get("warehouseId")) is int and item["warehouseId"] == -1000078
+            and item.get("warehouseName") == "Склад ПФЦ" and item.get("regionName") == "Склад ПФЦ")
+
+
 def wb_district_code(item: Mapping[str, Any]) -> str | None:
     """Accept only the observed, typed ID/name/region triples."""
     warehouse_id = item.get("warehouseId")
@@ -39,7 +45,7 @@ def is_wb_aggregate(item: Mapping[str, Any]) -> bool:
     if type(warehouse_id) is not int or warehouse_id >= 0:
         return False
     if warehouse_id != WB_AGGREGATE_WAREHOUSE_ID:
-        return wb_district_code(item) is not None
+        return wb_district_code(item) is not None or is_wb_pfc(item)
     warehouse_name = str(item.get("warehouseName") or "").strip().casefold()
     region_name = str(item.get("regionName") or "").strip().casefold()
     return (

@@ -249,7 +249,9 @@ class DiagnosticsTests(unittest.TestCase):
                  'regionName': name, 'quantity': quantity, 'inWayToClient': 2, 'inWayFromClient': 1}
                 for index, ((_, name), quantity) in enumerate(zip(districts, [1, 2, 3, 4, 0, 6, 7, 8]))]
         rows.extend([{**rows[0], 'chrtId': 11, 'quantity': 4, 'inWayToClient': 0, 'inWayFromClient': 0},
-                     {**item(20), 'nmId': 2, 'regionName': '', 'quantity': 7}])
+                     {**item(20), 'nmId': 2, 'regionName': '', 'quantity': 7},
+                     {**item(), 'warehouseId': -1000078, 'warehouseName': 'Склад ПФЦ', 'regionName': 'Склад ПФЦ',
+                      'quantity': 11, 'inWayToClient': 0, 'inWayFromClient': 0}])
         ids = [1, 2, 3]
         now = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
         with TemporaryDirectory() as tmp, loopback([(200, body(rows))]) as (url, received):
@@ -263,6 +265,11 @@ class DiagnosticsTests(unittest.TestCase):
             data = payload['data']
             self.assertEqual(data['raw_rows'], rows)
             self.assertEqual(data['normalization']['district_aggregate_row_count'], 9)
+            self.assertEqual(data['normalization']['pfc_aggregate_row_count'], 1)
+            self.assertEqual(data['normalization']['aggregate_sentinel_row_count'], 10)
+            pfc = data['rows'][-1]
+            self.assertEqual((pfc['sourceWarehouseId'], pfc['sourceRegionName'], pfc['normalizationReason'],
+                              pfc['warehouseId']), (-1000078, 'Склад ПФЦ', 'exact_wb_pfc_aggregate', 0))
             for normalized, raw in zip(data['rows'][:9], rows[:9]):
                 self.assertEqual(normalized['warehouseId'], 0)
                 self.assertEqual(normalized['sourceWarehouseId'], raw['warehouseId'])
@@ -272,7 +279,7 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(stock.count, 3)
             self.assertTrue(all(row.planning_zone_key is None for row in stock.warehouse_rows))
             self.assertEqual(stock.items[0].stock_ru_central, 0)
-            self.assertEqual(stock.items[0].wb_contour_total, 59)
+            self.assertEqual(stock.items[0].wb_contour_total, 70)
             day = payload['snapshot_date']
             snapshot = dict(data, snapshot_id='source', snapshot_date=day, requested_nm_ids=ids,
                             items=payload['canonical_items'])
@@ -291,14 +298,14 @@ class DiagnosticsTests(unittest.TestCase):
                 options = json.loads(conn.execute(
                     'SELECT payload_json FROM sheet_vitrina_v1_warehouse_wb_option_read_models').fetchone()[0])
                 self.assertFalse(options['warehouse_granularity_complete'])
-                self.assertEqual(options['actual_stock_total_mp'], 42)
+                self.assertEqual(options['actual_stock_total_mp'], 53)
                 self.assertEqual([option['warehouse_id'] for option in options['options']], [1])
                 kwargs = dict(universe=ids, day=day, now=now, snapshot_id=saved['snapshot_id'])
                 proof = read_official_wb_physical_snapshot(conn, **kwargs)
-                self.assertEqual(proof['skus'], {'1': 35, '2': 7, '3': 0})
+                self.assertEqual(proof['skus'], {'1': 46, '2': 7, '3': 0})
                 expected = {code: {'skus': {'1': qty}, 'total': qty}
                             for (code, _), qty in zip(districts, [5, 2, 3, 4, 0, 6, 7, 8])}
-                expected['other'] = {'skus': {'2': 7}, 'total': 7}
+                expected['other'] = {'skus': {'1': 11, '2': 7}, 'total': 18}
                 self.assertEqual(proof['districts'], expected)
                 self.assertEqual(sum(d['total'] for d in expected.values()), proof['total'])
                 conn.execute("UPDATE sheet_vitrina_v1_warehouse_wb_snapshots SET pagination_complete=0")
@@ -316,10 +323,23 @@ class DiagnosticsTests(unittest.TestCase):
             with self.subTest(diff=diff), self.assertRaisesRegex(RuntimeError, 'invalid warehouseId'):
                 stocks.HttpBackedStocksSource._validate_official_item({**row, **diff}, requested_nm_ids={1})
 
+    def test_pfc_requires_exact_identity_and_never_proves_a_district(self):
+        pfc = {**item(), 'warehouseId': -1000078, 'warehouseName': 'Склад ПФЦ', 'regionName': 'Склад ПФЦ'}
+        self.assertFalse(_district_quantities([pfc]))
+        for diff in ({'warehouseId': -1000079}, {'warehouseId': -1000078.0}, {'warehouseId': '-1000078'},
+                     {'warehouseId': True}, {'warehouseName': 'Склад WB'}, {'warehouseName': 'Склад ПФЦ '},
+                     {'regionName': 'Приволжский'}, {'regionName': 'склад пфц'}, {'regionName': None}):
+            with self.subTest(diff=diff), self.assertRaisesRegex(RuntimeError, 'invalid warehouseId'):
+                stocks.HttpBackedStocksSource._validate_official_item({**pfc, **diff}, requested_nm_ids={1})
+
     def test_aggregate_overlap_across_pages_stops_before_publication(self):
         national = {**item(), 'warehouseId': -999999, 'warehouseName': 'Склад WB РФ', 'regionName': 'Россия'}
         district = {**item(), 'warehouseId': -1000070, 'warehouseName': 'Склад WB', 'regionName': 'Центральный'}
-        for first, second, reason in ((national, district, 'mixed_aggregate_levels'),
+        pfc = {**item(), 'warehouseId': -1000078, 'warehouseName': 'Склад ПФЦ', 'regionName': 'Склад ПФЦ'}
+        for first, second, reason in ((national, pfc, 'mixed_aggregate_levels'),
+                                      (pfc, national, 'mixed_aggregate_levels'),
+                                      (pfc, pfc, 'duplicate_row'),
+                                      (national, district, 'mixed_aggregate_levels'),
                                       (district, national, 'mixed_aggregate_levels'),
                                       (district, district, 'duplicate_row')):
             with self.subTest(reason=reason), loopback([(200, body([first])), (200, body([second]))]) as (url, sent):

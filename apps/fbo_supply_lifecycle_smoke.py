@@ -396,6 +396,102 @@ class UnpostedWarehouseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'missing WB supply with an open FBO shortage'):
                     block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
 
+    def final_shortage(self, block=None, *, contradictory=False, updated=None):
+        from apps.warehouse_wb_initial_valuation_smoke import DAY, NOW
+        from packages.application.wb_supplies import _normalize_supply_row
+        block = block or self.fixture(4)
+        stamp = updated or NOW
+        head = dict(statusID=5, factDate=DAY+'T09:30:00Z', supplyID=11, updatedDate=stamp)
+        goods = [dict(nmID=n, quantity=q, acceptedQuantity=a, readyForSaleQuantity=a, unloadingQuantity=0)
+                 for n, q, a in [(104, 5, 5), (200, 10, 9)]]
+        if contradictory:
+            goods[1]['acceptedQuantity'] = 10
+        row = _normalize_supply_row(raw_list=head, raw_goods=goods, raw_package=None,
+            raw_detail=dict(head, quantity=15, acceptedQuantity=14, readyForSaleQuantity=14, unloadingQuantity=0),
+            warehouse_by_id={}, synced_at=stamp, warnings=[])
+        row.update(cache_key='supply:11', last_list_synced_at=stamp, last_enriched_at=stamp, enrichment_status='ok')
+        block.runtime.save_wb_supply_rows(rows=[row], warehouses=[], synced_at=stamp)
+        service = core.FboSupplyLifecycle(db_path=block.runtime.db_path, timestamp_factory=lambda: stamp)
+        self.assertEqual(service.reconcile('11')['status'], 'shortage')
+        return block
+
+    def test_final_shortage_records_only_the_unpriced_difference_and_replays(self):
+        from apps.warehouse_wb_initial_valuation_smoke import payload, DAY, WarehouseFunctionalError
+        from packages.application import warehouse_functional as wh
+        block = self.final_shortage()
+        for replay in range(2):
+            if replay:
+                self.final_shortage(block, updated=DAY+'T10:01:00Z')
+            plan = block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+            self.assertFalse(plan['new_events'])
+            pending, = plan['source_watermarks']['wb_valuation']['pending_ff_dispatches']
+            self.assertEqual(pending['accepted_by_nm'], {'104': 5, '200': 9})
+            result = block.apply_plan(plan, confirm_fingerprint=plan['plan_fingerprint'])
+            balances = {(r['warehouse_key'], r['nm_id']): r for r in result['balances']}
+            self.assertEqual(int(balances[wh.STAGE_WB, 200]['quantity']), 2)
+            self.assertFalse(any(stage == wh.STAGE_FF_TO_WB for stage, _ in balances))
+            line = balances[wh.STAGE_DISCREPANCY, 200]
+            self.assertEqual((line['quantity'], line['wac_rub'], line['capital_rub']), ('1', None, None))
+            summary = plan['summaries'][wh.STAGE_DISCREPANCY]
+            self.assertFalse(summary['valuation_complete'])
+            self.assertIsNone(summary['capital_rub'])
+            with sqlite3.connect(block.runtime.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                doc, = conn.execute("SELECT * FROM sheet_vitrina_v1_warehouse_functional_documents "
+                                    "WHERE document_type='wb_final_acceptance_discrepancy'")
+                self.assertIsNone(wh._document_public(doc)['capital_rub'])
+                self.assertFalse(core.evaluate_owned(conn, core._record(conn, '11'))['operation_id'])
+            documents = block.warehouse_documents_page(wh.STAGE_DISCREPANCY)['documents']
+            current = [item for item in documents if int(item['quantity']) > 0]
+            self.assertEqual(sum(item['document_type']=='wb_final_acceptance_discrepancy' for item in current), 1)
+            self.assertTrue(any(item['document_type']=='warehouse_sync' for item in current))
+            for item in current:
+                for key in ('capital_rub', 'total_capital_rub', 'total_cost_rub'):
+                    self.assertIsNone(item[key])
+                self.assertEqual(item['status_label'], 'Стоимость не подтверждена')
+                detail = block.warehouse_document_detail(wh.STAGE_DISCREPANCY, item['document_id'])['document']
+                self.assertIsNone(detail['capital_rub'])
+                self.assertEqual(detail['known_capital_rub'], '0')
+                line, = detail['lines']
+                self.assertIsNone(line['capital_rub'])
+                self.assertIsNone(line['average_unit_cost_rub'])
+        self.final_shortage(block, updated=DAY+'T10:02:00Z', contradictory=True)
+        with self.assertRaisesRegex(WarehouseFunctionalError, 'unconfirmed change to pending FF discrepancy'):
+            block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+        with sqlite3.connect(block.runtime.db_path) as conn:
+            active, = conn.execute('SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active').fetchone()
+            self.assertEqual(active, result['active_version']['version_id'])
+
+    def test_only_exact_final_deficit_can_be_unpriced(self):
+        from apps.warehouse_wb_initial_valuation_smoke import payload, WarehouseFunctionalError, WarehouseLine
+        from packages.application import warehouse_functional as wh
+        block = self.final_shortage()
+        plan = block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+        pending = plan['source_watermarks']['wb_valuation']['pending_ff_dispatches']
+        mixed = WarehouseLine(wh.STAGE_DISCREPANCY, 200, Decimal(8), Decimal(70), Decimal(7),
+                              'pooled_discrepancy_cost_unavailable', {})
+        self.assertTrue(wh._verified_pending_discrepancy(mixed, pending))
+        self.assertFalse(wh._verified_pending_discrepancy(mixed, []))
+        self.assertFalse(wh._verified_pending_discrepancy(mixed, pending * 2))
+        self.assertEqual(wh._summaries([mixed])[wh.STAGE_DISCREPANCY]['known_capital_rub'], '70')
+        with sqlite3.connect(block.runtime.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            for path, value in [('$.acceptedQuantity', 13), ('$.readyForSaleQuantity', 12),
+                                ('$.depersonalizedQuantity', 1), ('$.unloadingQuantity', 1)]:
+                conn.execute(f"UPDATE {core.SUPPLIES} SET raw_detail_json=json_set(raw_detail_json,?,?)", (path, value))
+                self.assertEqual(core.unposted_warehouse_shortages(conn), {})
+                conn.rollback()
+            for path, value in [('$[1].acceptedQuantity', None), ('$[1].acceptedQuantity', 10),
+                                ('$[0].quantity', 4), ('$[0].acceptedQuantity', 6)]:
+                conn.execute(f"UPDATE {core.SUPPLIES} SET raw_goods_json=json_set(raw_goods_json,?,?)", (path, value))
+                self.assertEqual(core.unposted_warehouse_shortages(conn), {})
+                conn.rollback()
+            conn.execute(f"UPDATE {core.SUPPLIES} SET raw_detail_json=json_set(raw_detail_json,'$.readyForSaleQuantity',0)")
+        with self.assertRaisesRegex(WarehouseFunctionalError, 'local sources drifted'):
+            block.apply_plan(plan, confirm_fingerprint=plan['plan_fingerprint'])
+        with self.assertRaisesRegex(WarehouseFunctionalError, 'positive cost coverage'):
+            block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+
     def test_prior_transit_or_pricing_cannot_disappear(self):
         from apps.warehouse_wb_initial_valuation_smoke import payload, WarehouseFunctionalError, WarehouseLine
         from packages.application import warehouse_functional as wh

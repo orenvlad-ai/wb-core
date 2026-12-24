@@ -31,6 +31,7 @@ from packages.contracts.stocks_block import (
     WB_RF_AGGREGATE_WAREHOUSE_NAME,
     StocksRequest,
     is_wb_aggregate,
+    is_wb_pfc,
     wb_district_code,
 )
 from packages.contracts.stocks_failure_diagnostics import (
@@ -626,6 +627,7 @@ class HttpBackedStocksSource:
                     "contract_version": 1,
                     "aggregate_sentinel_row_count": aggregate_sentinel_row_count,
                     "district_aggregate_row_count": district_row_count,
+                    "pfc_aggregate_row_count": sum(1 for item in raw_items if is_wb_pfc(item)),
                     "aggregate_sentinel_normalized_to_service_bucket": (
                         aggregate_sentinel_row_count > 0
                     ),
@@ -743,7 +745,7 @@ class HttpBackedStocksSource:
                         f"for nmId {identity[0]}"
                     )
                 if identity[2] < 0:
-                    # National and district totals for a given size overlap,
+                    # A national total overlaps district/PFC rows for a size,
                     # even if received on different pages of the same batch.
                     national = identity[2] == WB_AGGREGATE_WAREHOUSE_ID
                     if national_by_size.setdefault(identity[:2], national) != national:
@@ -783,15 +785,17 @@ class HttpBackedStocksSource:
         warehouse_name = str(item.get("warehouseName") or "").strip()
         region_name = str(item.get("regionName") or "").strip()
         district = wb_district_code(item)
+        pfc = is_wb_pfc(item)
         return {
             **dict(item),
             "warehouseId": 0,
             "warehouseName": "Остальные",
-            "regionName": "Россия" if district else region_name,
+            "regionName": "Россия" if district or pfc else region_name,
             "sourceWarehouseId": item["warehouseId"],
             "sourceWarehouseName": warehouse_name,
             "sourceRegionName": region_name,
             "normalizationReason": (
+                "exact_wb_pfc_aggregate" if pfc else
                 "exact_wb_district_aggregate" if district else "exact_wb_aggregate_sentinel"
             ),
         }
