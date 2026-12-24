@@ -333,4 +333,96 @@ class LifecycleTests(unittest.TestCase):
         detail=self.origins.assignment_detail('2')
         self.assertEqual(detail['current_assignment']['request_id'],'retry-durable-0001')
 
+class UnpostedWarehouseTests(unittest.TestCase):
+    """Exercise actual assignment, warehouse plan, guarded apply and readback."""
+
+    def fixture(self, status):
+        from apps.warehouse_wb_initial_valuation_smoke import seed, DAY, NOW as stamp
+        from packages.application import fbo_forward_costs, warehouse_functional as wh
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        runtime = RegistryUploadDbBackedRuntime(runtime_dir=Path(root.name))
+        block = wh.WarehouseFunctionalBlock(runtime=runtime, timestamp_factory=lambda: DAY+'T09:00:00Z')
+        seed(block)
+        block.timestamp_factory = lambda: stamp
+        _seed_nomenclature(runtime, [104, 200, 201])
+        _enable_fixture_writer(runtime.db_path, Clock())
+        fact = DAY + 'T09:30:00Z'
+        head = dict(statusID=status, factDate=fact, supplyID=11)
+        normalized = dict(supply_id='11', wb_supply_id='11', cache_key='supply:11', status_id=status,
+                          fact_date=fact, accepted_quantity=0, enrichment_status='ok', synced_at=stamp)
+        goods = [dict(nmID=n, quantity=q, acceptedQuantity=0) for n, q in [(104, 5), (200, 10)]]
+        with sqlite3.connect(runtime.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            core.ensure_schema(conn)
+            fbo_forward_costs.ensure_schema(conn)
+            conn.execute(f'INSERT INTO {fbo_forward_costs.CONFIG} VALUES(1,?)', (stamp,))
+            conn.execute(f"INSERT INTO {core.CONFIG} VALUES(1,?,'fixture','fixture',?)", (stamp, stamp))
+            conn.execute(f"""INSERT INTO {core.SUPPLIES}(supply_id,wb_supply_id,cache_key,status_id,
+                normalized_row_json,raw_goods_json,raw_list_json,raw_detail_json,synced_at,last_list_synced_at,
+                last_enriched_at,enrichment_status,fact_date) VALUES('11','11','supply:11',?,?,?,?,?,?,?,?,'ok',?)""",
+                (status, json.dumps(normalized), json.dumps(goods), json.dumps(head),
+                 json.dumps(dict(head, quantity=15, acceptedQuantity=0)), stamp, stamp, stamp, fact))
+            core._save(conn, dict(cache_key='supply:11', supply_id='11', supply=normalized,
+                                  status='missing_source', operation_id=''), stamp)
+            self.assertEqual(core.unposted_warehouse_shortages(conn), {})
+        origins = FfWbSupplyOriginAssignments(db_path=runtime.db_path, timestamp_factory=lambda: stamp)
+        assignment = origins.assign_origin('11', dict(request_id='fixture-shipped-supply',
+            facility_id='facility-b', expected_assignment_id=''), actor='fixture')
+        self.assertEqual(assignment['fbo_lifecycle']['status'], 'shortage')
+        return block
+
+    def test_addressed_shortage_stays_visible_without_transit_or_debit(self):
+        from apps.warehouse_wb_initial_valuation_smoke import payload
+        for status in (6, 4):
+            with self.subTest(status=status):
+                block = self.fixture(status)
+                service = core.FboSupplyLifecycle(db_path=block.runtime.db_path)
+                before = service.notifications()['items']
+                self.assertEqual([(s['supply_id'], s['status']) for s in before], [('11', 'shortage')])
+                plan = block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+                pending, = plan['source_watermarks']['wb_valuation']['pending_ff_dispatches']
+                self.assertEqual((pending['quantity'], pending['composition'], pending['facility_id']),
+                                 (15, {'104': 5, '200': 10}, 'facility-b'))
+                self.assertEqual((plan['new_events'], plan['movement_documents']), ([], []))
+                result = block.apply_plan(plan, confirm_fingerprint=plan['plan_fingerprint'])
+                self.assertEqual({(b['warehouse_key'], b['nm_id']): int(b['quantity']) for b in result['balances']},
+                                 {('wb', 104): 1, ('wb', 200): 2, ('wb', 201): 1})
+                self.assertEqual(service.notifications()['items'], before)
+                self.assertEqual((before[0]['reserved_qty'], before[0]['operation_id']), (0, ''))
+                self.assertEqual(block.runtime.list_ff_stock_reservations(supply_id='11'), [])
+
+    def test_prior_transit_or_pricing_cannot_disappear(self):
+        from apps.warehouse_wb_initial_valuation_smoke import payload, WarehouseFunctionalError, WarehouseLine
+        from packages.application import warehouse_functional as wh
+        block = self.fixture(4)
+        for prior in (
+                patch.object(block, '_active_lines', return_value={
+                    ('ff_to_wb', 104): WarehouseLine('ff_to_wb', 104, Decimal(5), Decimal(50), Decimal(5),
+                                                   'fixture', {'source_records': [{'supply_id': '11'}]})}),
+                patch.object(block, '_accepted_event_totals', return_value={('11:999', 999): {'quantity': 1}}),
+                patch.object(wh, 'replay_ff_cost_pools', return_value=({}, {('11', 104): Decimal(10)}))):
+            with prior, self.assertRaisesRegex(WarehouseFunctionalError, 'conflicting FF shortage'):
+                block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+
+    def test_missing_acceptance_or_changed_evidence_cannot_use_the_plan(self):
+        from apps.warehouse_wb_initial_valuation_smoke import payload, WarehouseFunctionalError
+        block = self.fixture(4)
+        plan = block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+        with sqlite3.connect(block.runtime.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            for column, path, value in [('raw_list_json', '$.statusID', 5),
+                    ('raw_detail_json', '$.acceptedQuantity', None), ('raw_detail_json', '$.quantity', 99),
+                    ('raw_goods_json', '$[1].acceptedQuantity', None), ('raw_goods_json', '$[0].acceptedQuantity', 1)]:
+                with self.subTest(column=column, path=path):
+                    conn.execute(f'UPDATE {core.SUPPLIES} SET {column}=json_set({column},?,?)', (path, value))
+                    self.assertEqual(core.unposted_warehouse_shortages(conn), {})
+                    conn.rollback()
+            conn.execute(f"UPDATE {core.SUPPLIES} SET raw_detail_json=json_set(raw_detail_json,'$.acceptedQuantity',1)")
+        with self.assertRaisesRegex(WarehouseFunctionalError, 'local sources drifted'):
+            block.apply_plan(plan, confirm_fingerprint=plan['plan_fingerprint'])
+        with self.assertRaisesRegex(WarehouseFunctionalError, 'positive cost coverage'):
+            block._build_plan(kind='hourly_wb_sync', wb_payload=payload())
+
+
 if __name__=='__main__':unittest.main()
