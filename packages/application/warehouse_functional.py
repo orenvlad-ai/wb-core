@@ -4375,7 +4375,8 @@ class WarehouseFunctionalBlock:
         gaps = [line for line in positive if line.wac is None or line.wac <= ZERO or line.capital <= ZERO]
         negatives = [line for line in lines if min(line.quantity, line.capital) < ZERO]
         if gaps and (kind != "hourly_wb_sync" or any(
-            line.warehouse_key != STAGE_WB or line.quality != "wb_cost_unavailable" for line in gaps
+            not (line.warehouse_key == STAGE_WB and line.quality == "wb_cost_unavailable")
+            and not _verified_pending_discrepancy(line, pending_ff) for line in gaps
         )):
             raise WarehouseFunctionalError(
                 "positive warehouse balances have no positive cost coverage: "
@@ -6759,12 +6760,15 @@ class WarehouseFunctionalBlock:
                 goods = receipt_cost.receipt_goods(goods)
                 shortage = capture.get("unposted_fbo_shortages", {}).get(supply_id)
                 if shortage and pending_ff is not None:
+                    accepted_by_nm = shortage.get("accepted_by_nm", {})
                     # Keep WB receipt observations below. A missing FF posting
                     # cannot create transit or erase a previous movement.
-                    if (incomplete or expected or raw.get("box_correction")
+                    if (incomplete or raw.get("box_correction")
+                            or (expected and not _same_pending_discrepancy(previous, expected, shortage, supply_id))
                             or record["cache_key"] != shortage["cache_key"]
                             or status_id != shortage["status_id"]
-                            or any(g.get("unconfirmed_quantity") or _decimal(g["accepted_quantity"]) != ZERO
+                            or any(g.get("unconfirmed_quantity")
+                                   or _decimal(g["accepted_quantity"]) != accepted_by_nm.get(str(g["nm_id"]), 0)
                                    for g in goods)
                             or {str(g["nm_id"]): _decimal(g["quantity"]) for g in goods} != shortage["composition"]
                             or any(sid == supply_id for sid, _ in ff_outbound_wac_by_supply_nm)
@@ -6772,7 +6776,9 @@ class WarehouseFunctionalBlock:
                         raise WarehouseFunctionalError(f"conflicting FF shortage evidence for WB supply {supply_id}")
                     pending_ff.append({**shortage, "supply_id": supply_id, "source_revision": revision,
                                        "quantity": sum(shortage["composition"].values())})
-                    waiting = True
+                    # A settled receipt still contributes its actual discrepancy.
+                    # WB quantity and the receipt register follow their normal paths.
+                    waiting = not accepted_by_nm
             for good in goods:
                 nm_id = int(good["nm_id"])
                 if monitor:
@@ -6991,6 +6997,9 @@ class WarehouseFunctionalBlock:
                         }
                     )
                 elif status_id == WB_FINAL_ACCEPTED_STATUS_ID:
+                    if monitor and shortage and pending_ff is not None:
+                        provenance.update(valuation_complete=False, pending_ff_assignment=shortage["assignment_id"],
+                                          quality="pooled_discrepancy_cost_unavailable")
                     final_layers[nm_id][supply_id] = dict(provenance, business_date=business_date)
                     quantity = max(packed - accepted, ZERO)
                     if quantity > ZERO:
@@ -7089,6 +7098,10 @@ class WarehouseFunctionalBlock:
         closed = {r["supply_id"] for r in capture.get("current_fbo_warehouse_closures") or []}
         if missing := set(open_movements) - closed:
             raise WarehouseFunctionalError(f"absent WB supply would erase open movement {sorted(missing)}")
+        # Never apportion a partially known pool to a supplemental acceptance.
+        unpriced = {r["nm_id"] for r in discrepancy_receipts if r["provenance"].get("pending_ff_assignment")}
+        if any(row["nm_id"] in unpriced and _decimal(row["quantity"]) > ZERO for row in doprinato_rows):
+            raise WarehouseFunctionalError("supplemental acceptance needs the unresolved FF discrepancy basis")
         doprinato_audit: list[dict[str, Any]] = []
         discrepancy_balances, unmatched = reconcile_discrepancies(
             discrepancies=discrepancy_receipts,
@@ -7128,11 +7141,14 @@ class WarehouseFunctionalBlock:
                 receipt_conn.execute("BEGIN")
                 if pending_ff:
                     _, register = receipt_cost._base(receipt_conn, capture["base_active_version_id"])
-                    pending_ids = {row["supply_id"] for row in pending_ff}
-                    for state in register.values():
+                    pending_ids = {row["supply_id"]: row for row in pending_ff}
+                    for nm, state in register.items():
                         # Also guard any SKU omitted from the latest composition.
                         for sid, lot in state["lots"].items():
                             if sid in pending_ids and (lot["accepted"] != 0 or Decimal(lot["weight"]) != ZERO):
+                                if (pending_ids[sid].get("accepted_by_nm", {}).get(str(nm)) == lot["accepted"]
+                                        and lot.get("closed") and not lot.get("priced") and lot.get("unit") is None):
+                                    continue
                                 raise WarehouseFunctionalError(f"prior WB receipt for FF shortage {sid}")
                 decisions = receipt_cost.calculate(
                     receipt_conn, capture, previous, receipt_observations,
@@ -9152,6 +9168,43 @@ def _ff_reservation_public_state_from_snapshot(
         "rows": reservation_rows,
         "formula_ru": "Доступно = max(физический остаток − резерв, 0); необеспеченный резерв не создаёт отрицательный остаток или капитал.",
     }
+
+
+def _same_pending_discrepancy(previous, expected, shortage, supply_id):
+    """A replay must preserve the previously unpriced SKU and exact quantities."""
+    accepted = shortage.get("accepted_by_nm", {})
+    for nm in expected:
+        if not accepted or str(nm) not in accepted:
+            return False
+        prior_transit = previous.get((STAGE_FF_TO_WB, nm))
+        if prior_transit and any(r.get("supply_id") == supply_id
+                                 for r in prior_transit.provenance.get("source_records", [])):
+            return False
+        prior = previous.get((STAGE_DISCREPANCY, nm))
+        if not prior:
+            return False
+        receipts = [r for rec in prior.provenance.get("source_records", []) for r in rec.get("receipts", [])
+                    if r.get("provenance", {}).get("supply_id") == supply_id]
+        if len(receipts) != 1:
+            return False
+        source = receipts[0]["provenance"]
+        if (source.get("pending_ff_assignment") != shortage["assignment_id"]
+                or source.get("valuation_complete") is not False
+                or _decimal(source.get("packed_quantity")) != shortage["composition"][str(nm)]
+                or _decimal(source.get("accepted_quantity")) != accepted[str(nm)]):
+            return False
+    return True
+
+
+def _verified_pending_discrepancy(line, pending_ff):
+    """Only the proven shortfall may lack a unit price. Keep all known capital."""
+    if line.warehouse_key != STAGE_DISCREPANCY or line.quality != "pooled_discrepancy_cost_unavailable":
+        return False
+    nm = str(line.nm_id)
+    missing = sum(row["composition"][nm] - row["accepted_by_nm"][nm] for row in pending_ff
+                  if nm in row.get("accepted_by_nm", {}))
+    return (missing > 0 and line.quantity - line.cost_covered_quantity == missing
+            and (line.capital > ZERO or line.cost_covered_quantity == ZERO))
 
 
 def _open_wb_movements(previous):

@@ -344,7 +344,7 @@ def pending_warehouse_dispatches(conn):
 
 
 def unposted_warehouse_shortages(conn):
-    """Prove an addressed shortage without a debit, reservation or accepted goods.
+    """Prove an addressed shortage without a debit or reservation.
 
     The shipment is real. It remains an open manager task, not permission
     to move stock or use an unrelated FF price. Rechecked by the source CAS.
@@ -355,12 +355,12 @@ def unposted_warehouse_shortages(conn):
     pending = {}
     for row in conn.execute(f"""SELECT s.*, c.state_json FROM {CURRENT} c
             LEFT JOIN {SUPPLIES} s ON c.cache_key=s.cache_key AND c.supply_id=s.supply_id
-            WHERE c.admission='new_source' AND (s.supply_id IS NULL OR s.status_id IN (4,6))
+            WHERE c.admission='new_source' AND (s.supply_id IS NULL OR s.status_id IN (4,5,6))
             ORDER BY c.supply_id"""):
         saved = json.loads(row['state_json'])
         if saved.get('status') != 'shortage':
             continue
-        if row['supply_id'] is None and saved['supply']['status_id'] in (4, 6):
+        if row['supply_id'] is None and saved['supply']['status_id'] in (4, 5, 6):
             raise ValueError(f"missing WB supply with an open FBO shortage: {saved['supply_id']}")
         if row['enrichment_status'] != 'ok':
             continue
@@ -370,8 +370,11 @@ def unposted_warehouse_shortages(conn):
         if (state != saved or state['reason'] != 'insufficient_fbo_stock'
                 or not state['shortages'] or origin.get('pool') != 'FBO'
                 or state['operation_id'] or state['frozen_costs'] or state['reservation']
-                or state['legacy_reserved_qty'] or _legacy(conn, state['supply_id'])
-                or not _confirmed_zero_intake(row, record, state['composition'])):
+                or state['legacy_reserved_qty'] or _legacy(conn, state['supply_id'])):
+            continue
+        final = row['status_id'] == 5
+        accepted = _final_discrepancy_intake(record, state['composition']) if final else {}
+        if accepted is None or not _confirmed_intake(row, record, state['composition'], accepted):
             continue
         # A regression of the WB header cannot undo an earlier physical event.
         last = None
@@ -379,7 +382,10 @@ def unposted_warehouse_shortages(conn):
                                   (state['cache_key'],)):
             old = json.loads(event[0])
             prior = old.get('supply') or {}
-            if old.get('operation_id') or prior.get('status_id') == 5 or not _quantity_matches(prior.get('accepted_quantity'), 0):
+            prior_final = prior.get('status_id') == 5
+            if (old.get('operation_id') or (prior_final and not final)
+                    or not _quantity_matches(prior.get('accepted_quantity'), sum(accepted.values()) if prior_final else 0)
+                    or (prior_final and old.get('composition') != state['composition'])):
                 last = None
                 break
             last = old
@@ -389,6 +395,7 @@ def unposted_warehouse_shortages(conn):
             'cache_key': state['cache_key'], 'status_id': row['status_id'],
             'assignment_id': origin['assignment_id'], 'facility_id': origin['facility_id'],
             'composition': state['composition'], 'reason': state['reason'],
+            **({'accepted_by_nm': accepted} if final else {}),
         }
     return pending
 
@@ -397,13 +404,33 @@ def _quantity_matches(value, expected):
     return type(value) in (int, float) and value == expected
 
 
-def _confirmed_zero_intake(row, record, composition):
+def _final_discrepancy_intake(record, composition):
+    """Only a settled short receipt, without surplus or unresolved unloading."""
+    accepted, packed = {}, {}
+    for item in record['raw_goods']:
+        nm, qty, count = item.get('nmID'), item.get('quantity'), item.get('acceptedQuantity')
+        if (type(nm) is not int or type(qty) is not int or type(count) is not int
+                or not 0 < count <= qty or not _quantity_matches(item.get('readyForSaleQuantity'), count)
+                or not _quantity_matches(item.get('unloadingQuantity'), 0)):
+            return None
+        key = str(nm)
+        accepted[key] = accepted.get(key, 0) + count
+        packed[key] = packed.get(key, 0) + qty
+    if packed != composition or sum(accepted.values()) >= sum(packed.values()):
+        return None
+    return accepted
+
+
+def _confirmed_intake(row, record, composition, accepted):
     from packages.application.wb_supplies import _detail_is_fresh_for_list
     sid = row['supply_id']
     header = record['normalized']
     listing, detail = record['raw_list'] or {}, record['raw_detail'] or {}
     fact = row['fact_date']
     packed = sum(composition.values())
+    received = sum(accepted.values())
+    if accepted and not _quantity_matches(detail.get('readyForSaleQuantity'), received):
+        return False
     if (not fact or not sid.isdigit() or row['wb_supply_id'] != sid
             or row['cache_key'] != 'supply:' + sid or str(listing.get('supplyID')) != sid
             or not row['last_list_synced_at'] or row['last_list_synced_at'] != row['last_enriched_at']
@@ -411,7 +438,7 @@ def _confirmed_zero_intake(row, record, composition):
             or any(header.get(k) != row[k] for k in ('supply_id', 'wb_supply_id', 'cache_key', 'enrichment_status'))
             or header.get('status_id') != row['status_id'] or header.get('fact_date') != fact
             or header.get('actual_acceptance_date')
-            or not _quantity_matches(header.get('accepted_quantity'), 0)
+            or not _quantity_matches(header.get('accepted_quantity'), received)
             or not _quantity_matches(header.get('unloading_quantity'), 0)
             or not _quantity_matches(detail.get('quantity'), packed)
             or any(h.get('statusID') != row['status_id'] or h.get('factDate') != fact
@@ -421,9 +448,12 @@ def _confirmed_zero_intake(row, record, composition):
         if any(k in item and not _quantity_matches(item[k], packed) for k in
                ('quantity', 'packedQuantity', 'packed_quantity', 'quantity_added', 'goods_quantity_total')):
             return False
-    for item in (listing, header, detail, *record['raw_goods']):
-        if (any(k in item and not _quantity_matches(item[k], 0) for k in
-                ('acceptedQuantity', 'accepted_quantity', 'readyForSaleQuantity', 'unloadingQuantity', 'unloading_quantity'))
+    for i, item in enumerate((listing, header, detail, *record['raw_goods'])):
+        count = item['acceptedQuantity'] if accepted and i >= 3 else received
+        if (any(k in item and not _quantity_matches(item[k], count) for k in
+                ('acceptedQuantity', 'accepted_quantity', 'readyForSaleQuantity'))
+                or any(k in item and not _quantity_matches(item[k], 0) for k in
+                       ('unloadingQuantity', 'unloading_quantity', 'depersonalizedQuantity'))
                 or any(item.get(k, row['status_id']) != row['status_id'] for k in ('status_id', 'statusID', 'statusId'))
                 or any(str(item.get(k, sid)) != sid for k in ('supply_id', 'supplyID', 'supplyId', 'wb_supply_id'))):
             return False
