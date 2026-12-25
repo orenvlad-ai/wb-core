@@ -333,6 +333,7 @@ def _ready_dependency(epoch, contract):
     if revision == binding.get("to"):
         prior = binding.get("previous_hashes")
         expected = {"packages/application/sheet_vitrina_v1_web_vitrina.py",
+                    "packages/application/fbs_accounting_runtime.py",
                     "packages/application/web_vitrina_history_live_adapter.py"}
         if (set(binding) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
                 or set(prior) != expected or not hashes.keys() >= expected

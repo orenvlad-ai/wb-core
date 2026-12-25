@@ -193,6 +193,24 @@ class RolloverTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'group_cost_basis_ready_binding_mismatch'):
                 accepted_cost_basis(self.runtime, bad.metadata, [day])
 
+        # Re-publishing a retained Ready can materialize a new binding under
+        # its own date. A dated override from the old owner must not survive it.
+        other = '2026-09-06'
+        unrelated = {'bundle_version': current.bundle_version, 'as_of_date': other}
+        retained.metadata['fbs_accounting_targets'][other] = unrelated
+        self.assertEqual(save(self.runtime, retained, now=datetime(2026,9,10,14,tzinfo=timezone.utc)).status,
+                         'success')
+        updated = self.runtime.load_sheet_vitrina_ready_snapshot(day)
+        targets = updated.metadata['fbs_accounting_targets']
+        self.assertEqual(targets[other], unrelated)
+        self.assertEqual(targets[day], updated.metadata['ready_publication_target'])
+        self.assertEqual(targets[day], updated.metadata['fbs_accounting_bindings'][day]['ready_target'])
+        self.assertEqual(targets[day]['as_of_date'], day)
+        with window_read_context(self.runtime.db_path, runtime_dir=self.root):
+            period, _ = _build_period_snapshot(runtime=self.runtime, date_from=day, date_to=day,
+                                               default_visible_snapshot=None)
+            self.assertEqual(accepted_cost_basis(self.runtime, period.metadata, [day])[day], basis[day])
+
     def test_recovery_rejects_mutated_donor_witness(self):
         preview = self.recovery_preview()
         with sqlite3.connect(self.runtime.db_path) as conn:
