@@ -8,6 +8,7 @@ import socket
 import sqlite3
 
 from apps.web_vitrina_management_history import WebVitrinaManagementHistoryAdapter, readonly, private_json
+from apps.web_vitrina_management_history import scoped_parent, scoped_receipt, scoped_confirmed, scoped_undo
 from packages.application.web_vitrina_management_history import digest, dated_parameters
 from packages.application.ads_partial_publication import assemble, project, retained_result, RETAINED_CLOSED_DAY, HISTORICAL_ADS10, RETAINED_ACCEPTED_CLOSED
 from packages.application.registry_upload_db_backed_runtime import _load_metric_items, _load_formula_items, _load_config_items
@@ -18,6 +19,42 @@ from packages.contracts.registry_upload_bundle_v1 import ConfigV2Item
 
 CONTROL_FILES = ('.business-data-write-barrier.json', '.auto-updates-policy.json',
                  '.business-data-maintenance.json', '.warehouse-functional-maintenance.json')
+
+
+def reviewed_ads_inputs(request, before, sheet, after_sheet, result, captured, observed, now):
+    from packages.application.day_publication_retention import ads_operands
+    from packages.application.day_sources import AD_VALUES, morning, stamp
+    from packages.business_time import business_date_iso, default_business_as_of_date
+    day = request['date']
+    archive = request['archive_object']
+    original = before['metadata']['day_sources_v1'][day]['ads_compact']
+    intraday = stamp(original.get('source_observed_at'))
+    if (len(archive) != 64 or any(c not in '0123456789abcdef' for c in archive)
+            or day >= default_business_as_of_date(now)
+            or not intraday or business_date_iso(intraday) != day
+            or original.get('fresh') is not False or original.get('response_complete') is not False
+            or original.get('zero_fill_applied') is not False or original.get('kind') != 'incomplete'
+            or original.get('source_key') != 'ads_compact' or original.get('column_date') != day
+            or original.get('source_as_of_date') != day or original.get('preview')
+            or min(captured, observed) < morning(day)):
+        raise ValueError('ads-archive-transition-unproven')
+
+    def values(data):
+        j = data['header'].index(day)
+        return ads_operands({r[1]: r[j] for r in data['rows']})
+
+    old, new = values(sheet), values(after_sheet)
+    expected = {f'SKU:{item.nm_id}|{field}': getattr(item, field)
+                for item in result.items for field in AD_VALUES}
+    previous = {f'SKU:{nm}|{field}': value for field in AD_VALUES
+                for nm, value in original['sku_values'][field].items() if type(value) in (int, float)}
+    if (previous.keys() != expected.keys() or old.keys() != new.keys() or old == new
+            or any(old.get(k) != value for k, value in previous.items())
+            or any(new.get(k) != value for k, value in expected.items())
+            or any(k not in expected and (k.split('|')[1] in AD_VALUES or old[k] != new[k]) for k in new)):
+        raise ValueError('ads-archive-operand-drift')
+    return dict(day=day, archive_object=archive, before=digest(old), after=digest(new),
+                source_sha256=request['source_sha256'], request_sha256=digest(request))
 
 
 class AdsPartialPublicationAdapter:
@@ -93,6 +130,14 @@ class AdsPartialPublicationAdapter:
                           parameters=params, operation_id=operation_id)
         index = sheet['header'].index(day)
         after_sheet = next(s for s in revised['sheets'] if s['sheet_name']=='DATA_VITRINA')
+        extra = {}
+        if 'ready_parent' in request or 'archive_object' in request:
+            if not retained:
+                raise ValueError('ads-archive-requires-accepted-slot')
+            inputs = reviewed_ads_inputs(request, plan, sheet, after_sheet, result, captured, observed, actual_now)
+            inputs['parent'] = scoped_parent(conn, request, before)
+            extra['scoped_inputs'] = inputs
+            revised['metadata']['ads_partial_publications'][day]['archive_object'] = inputs['archive_object']
         after_rows = {r[1]:r for r in after_sheet['rows']}
         from packages.application.metric_completeness import ads_dependencies
         affected = ads_dependencies(metrics, formulas)
@@ -128,7 +173,7 @@ class AdsPartialPublicationAdapter:
                     'config':[asdict(x) for x in manual.values()], 'parameters':[asdict(x) for x in params]}
         # Parameter Decimals are canonicalized explicitly, not silently discarded.
         prestate['parameters'] = json.loads(json.dumps(prestate['parameters'],default=str,sort_keys=True))
-        return {'operation_id':operation_id,'date':day,'prestate_sha256':digest(prestate),
+        return {**extra,'operation_id':operation_id,'date':day,'prestate_sha256':digest(prestate),
             'source_sha256':request['source_sha256'],'before_image':prestate,
             'preserve_temporal':retained,
             'slot_after':accepted if retained else {'source_key':'ads_compact','snapshot_date':day,'snapshot_role':'accepted_closed_day_snapshot',
@@ -174,8 +219,12 @@ class AdsPartialPublicationAdapter:
                     conn.execute('INSERT OR REPLACE INTO temporal_source_slot_snapshots('+','.join(slot)+') VALUES('+','.join('?' for _ in slot)+')',tuple(slot.values()))
                     conn.execute('INSERT OR REPLACE INTO temporal_source_closure_state('+','.join(closure)+') VALUES('+','.join('?' for _ in closure)+')',tuple(closure.values()))
                 before=candidate['before_image']['ready']
-                replace_ready(conn,expected=ExpectedReady(before['bundle_version'],before['as_of_date'],before['plan_json']),
+                expected=ExpectedReady(before['bundle_version'],before['as_of_date'],before['plan_json'])
+                replace_ready(conn,expected=expected,
                               plan_json=candidate['ready_after_json'],refreshed_at=request['prepared_at'])
+                if 'scoped_inputs' in candidate:
+                    scoped_receipt(conn, expected=expected, after=candidate['ready_after_json'],
+                        operation=operation_id, kind='retained_ads_observation', inputs=candidate['scoped_inputs'])
                 conn.commit()
         return {'operation_id':operation_id,'disposition':'submitted'}
 
@@ -202,6 +251,9 @@ class AdsPartialPublicationAdapter:
                 private_json(receipt,{'operation_id':operation_id,'candidate_sha256':digest(candidate),'kind':'exact-after-image-cas-restore'})
                 replace_ready(conn,expected=ExpectedReady(current['bundle_version'],current['as_of_date'],current['plan_json']),
                     plan_json=before['ready']['plan_json'],refreshed_at=before['ready']['refreshed_at'])
+                if 'scoped_inputs' in candidate:
+                    scoped_undo(conn, operation_id, 'retained_ads_observation', candidate['scoped_inputs'],
+                                candidate['ready_after_json'])
                 for table, originals, after in (('temporal_source_slot_snapshots',before['slots'],candidate['slot_after']),
                                                 ('temporal_source_closure_state',before['closures'],candidate['closure_after'])):
                     if candidate.get('preserve_temporal'):
@@ -227,6 +279,9 @@ class AdsPartialPublicationAdapter:
             slot=conn.execute("SELECT * FROM temporal_source_slot_snapshots WHERE source_key='ads_compact' AND snapshot_date=? AND snapshot_role='accepted_closed_day_snapshot'",(candidate['date'],)).fetchone()
             closure=conn.execute("SELECT * FROM temporal_source_closure_state WHERE source_key='ads_compact' AND target_date=? AND slot_kind='yesterday_closed'",(candidate['date'],)).fetchone()
             if not row or row[0] != candidate['ready_after_json']:bad.append('ready')
+            elif 'scoped_inputs' in candidate and not scoped_confirmed(conn, operation_id,
+                    'retained_ads_observation', candidate['scoped_inputs'], row[0]):
+                bad.append('scoped-receipt')
             if not slot or dict(slot) != candidate['slot_after']:bad.append('slot')
             if not closure or dict(closure) != candidate['closure_after']:bad.append('closure')
             old_slot = next((r for r in before['slots'] if r['snapshot_role']=='accepted_closed_day_snapshot'),None)

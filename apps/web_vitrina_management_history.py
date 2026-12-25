@@ -1,7 +1,7 @@
 """One-submit adapter for explicitly reviewed, dated management estimates.
 
-Defaults to preview. The only SQL write is CAS of existing ready plans; the
-original plan images and source snapshot are saved before the transaction.
+Defaults to preview. The optional scoped publication also records its actual
+Ready successor in the same transaction, without changing the accounting book.
 """
 from __future__ import annotations
 
@@ -43,6 +43,48 @@ def private_json(path: Path, value: Any) -> None:
         json.dump(value, handle, ensure_ascii=False, sort_keys=True)
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def scoped_parent(conn, request, before):
+    """Pin a completed publisher by its exact after-image, never by book id alone."""
+    from packages.application.ready_publication import digest as ready_digest
+    parent = request['ready_parent']
+    row = conn.execute("""SELECT kind,book_version,after_digest FROM sheet_vitrina_v1_ready_publications
+        WHERE operation_id=? AND attempt_id=? AND bundle_version=? AND as_of_date=?
+        AND ready_required=1 AND state='complete'""", (parent['operation_id'], parent['attempt_id'],
+        before['bundle_version'], before['as_of_date'])).fetchone()
+    if (not row or row[0] not in ('ready', 'book_ready') or not row[1]
+            or row[2] != ready_digest(before['plan_json']) or not request.get('approval_reference')):
+        raise ValueError('scoped-ready-parent-unproven')
+    return dict(operation_id=parent['operation_id'], attempt_id=parent['attempt_id'],
+                book_version=row[1], after_digest=row[2])
+
+
+def scoped_receipt(conn, *, expected, after, operation, kind, inputs):
+    """Same transaction as replace_ready. No book command or new quantity capture."""
+    from packages.application.ready_publication import complete_publication, digest as ready_digest, record_intent
+    now = datetime.now(timezone.utc).isoformat()
+    book = inputs['parent']['book_version']
+    record_intent(conn, operation_id=operation, attempt_id='1', kind=kind, expected=expected,
+                  inputs=inputs, expected_book=book, book_required=False, ready_required=True, created_at=now)
+    complete_publication(conn, operation_id=operation, attempt_id='1', book_version=book,
+                         after_digest=ready_digest(after), finished_at=now)
+
+
+def scoped_confirmed(conn, operation, kind, inputs, after):
+    from packages.application.ready_publication import canonical, digest as ready_digest
+    return conn.execute("""SELECT 1 FROM sheet_vitrina_v1_ready_publications
+        WHERE operation_id=? AND attempt_id='1' AND kind=? AND inputs_json=? AND after_digest=?
+        AND book_version=? AND book_required=0 AND ready_required=1 AND state='complete'""",
+        (operation, kind, canonical(inputs), ready_digest(after), inputs['parent']['book_version'])).fetchone() is not None
+
+
+def scoped_undo(conn, operation, kind, inputs, after):
+    """Restore the original receipt as the book's latest completed publication."""
+    if not scoped_confirmed(conn, operation, kind, inputs, after):
+        raise ValueError('scoped-rollback-receipt-drift')
+    conn.execute("""UPDATE sheet_vitrina_v1_ready_publications SET state='rolled_back'
+        WHERE operation_id=? AND attempt_id='1' AND kind=? AND state='complete'""", (operation, kind))
 
 
 class WebVitrinaManagementHistoryAdapter:
@@ -172,7 +214,14 @@ class WebVitrinaManagementHistoryAdapter:
                     "snapshot_id": record["snapshot_id"], "before_sha256": digest(record["plan_json"]), "after_plan_json": after,
                     "non_target_before": before_untouched, "non_target_after": after_untouched})
                 changes.extend({**c, "snapshot_id": record["snapshot_id"], "outer_date": record["as_of_date"]} for c in result["changes"])
-        return {"updates": updates, "changes": changes, "remaining": remaining,
+        extra = {}
+        if 'ready_parent' in request:
+            if (not last_known or len(days) != 1 or len(records) != 1 or len(updates) != 1
+                    or days != [records[0]['as_of_date']] or any(c['date'] != days[0] for c in changes)):
+                raise ValueError('scoped-estimate-not-single-ready')
+            extra['scoped_inputs'] = dict(parent=scoped_parent(conn, request, records[0]),
+                source_sha256=digest(source), request_sha256=digest(request))
+        return {**extra, "updates": updates, "changes": changes, "remaining": remaining,
             "prestate_sha256": digest({"records": records, "parameters": param_records}),
             "before_images": [r for r in records if any(u["bundle_version"] == r["bundle_version"] and u["as_of_date"] == r["as_of_date"] for u in updates)],
             "source_sha256": digest(source), "operation_id": operation_id}
@@ -234,7 +283,7 @@ class WebVitrinaManagementHistoryAdapter:
                 backup = evidence / (operation_id + ".before.json")
                 before = {"operation_id": operation_id, "target": str(db), "runtime_sha": request["runtime_sha"],
                     "candidate_sha256": preview["candidate_sha256"], "candidate": candidate, "source": request["source"]}
-                if request.get('reconcile_recovered_accounting') is True:
+                if request.get('reconcile_recovered_accounting') is True or 'scoped_inputs' in candidate:
                     before['request_sha256']=digest(request)
                 if backup.exists():
                     raise ValueError("operation-already-attempted-use-readback")
@@ -250,6 +299,10 @@ class WebVitrinaManagementHistoryAdapter:
                     count = replace_ready(conn, expected=ExpectedReady(update["bundle_version"],update["as_of_date"],before_row["plan_json"],candidate.get('authority')), plan_json=update["after_plan_json"]).rowcount
                     if count != 1:
                         raise ValueError("snapshot-cas-failed")
+                    if 'scoped_inputs' in candidate:
+                        scoped_receipt(conn, expected=ExpectedReady(update['bundle_version'], update['as_of_date'], before_row['plan_json']),
+                            after=update['after_plan_json'], operation=operation_id, kind='dated_cost_estimate',
+                            inputs=candidate['scoped_inputs'])
                 conn.commit()
         return {"operation_id": operation_id, "disposition": "submitted"}
 
@@ -273,6 +326,9 @@ class WebVitrinaManagementHistoryAdapter:
                 if row is None:
                     bad.append(update["as_of_date"])
                     continue
+                if 'scoped_inputs' in candidate and (row[0] != update['after_plan_json'] or not scoped_confirmed(
+                        conn, operation_id, 'dated_cost_estimate', candidate['scoped_inputs'], row[0])):
+                    bad.append('scoped-receipt:' + update['as_of_date'])
                 plan = json.loads(row[0]); sheet = data_sheet(plan)
                 selected_changes = [c for c in candidate['changes'] if c['snapshot_id'] == update['snapshot_id']]
                 if non_target_digest(plan, selected_changes) != update['non_target_before']:
@@ -309,6 +365,9 @@ class WebVitrinaManagementHistoryAdapter:
                 for update, before in zip(candidate['updates'], candidate['before_images']):
                     count = replace_ready(conn, expected=ExpectedReady(update['bundle_version'],update['as_of_date'],update['after_plan_json'],candidate.get('authority')), plan_json=before['plan_json']).rowcount
                     if count != 1: raise ValueError('rollback-cas-drift')
+                    if 'scoped_inputs' in candidate:
+                        scoped_undo(conn, operation_id, 'dated_cost_estimate', candidate['scoped_inputs'],
+                                    update['after_plan_json'])
                 conn.commit()
         return {'operation_id':operation_id, 'restored_snapshots':len(candidate['updates'])}
 

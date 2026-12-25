@@ -42,6 +42,7 @@ class Tests(unittest.TestCase):
   self.request={'runtime_dir':str(self.runtime),'storage_manifest_sha256':'m','runtime_sha':'a'*40,'hostname':socket.gethostname(),'control_digests':{n:digest(v) for n,v in controls.items()},'source':src,'source_sha256':digest(src),'prepared_at':'2026-09-11T19:20:00Z','bundle_version':'fixture','ready_as_of_date':'2026-09-10'}
   keys=['orderSum','orderCount','our_wb_unit_cost_rub','ads_sum',*METRICS];metrics=[MetricV2Item(k,True,'SKU',k,'metric',k,True,'number',i,'fixture') for i,k in enumerate(keys)];metrics.append(MetricV2Item('total_ads_sum',True,'TOTAL','total','metric','ads_sum',True,'number',99,'ads'))
   metrics.extend(MetricV2Item(k,True,'TOTAL',k,'metric',k,True,'number',100+i,'proxy') for i,k in enumerate(TOTALS))
+  self.adapter_metrics=metrics
   rows=[['total','TOTAL|'+k,123,''] for k in ['total_ads_sum',*TOTALS]]
   for n in (101,102):
    data={'orderSum':100,'orderCount':2,'our_wb_unit_cost_rub':10,'ads_sum':''}
@@ -108,6 +109,81 @@ class Tests(unittest.TestCase):
   a,b=json.loads(after[0][0][2]),json.loads(before[0][0][2]);self.assertEqual([r[3] for r in a['sheets'][0]['rows']],[r[3] for r in b['sheets'][0]['rows']])
   self.assertEqual(a['sheets'][1]['rows'][0],b['sheets'][1]['rows'][0]);self.assertEqual(a['sheets'][1]['rows'][1][1],'incomplete')
   self.assertEqual(self.adapter.rollback(self.request,'fixture-retained')['state'],'restored');self.assertEqual(self.snapshot(),before)
+ def test_scoped_publication_through_archive_guards(self):
+  from copy import deepcopy
+  from types import SimpleNamespace as NS
+  from packages.application import ready_publication as pub,day_publication_retention as guard
+  from packages.application.day_sources import AD_VALUES
+  self.retained_fixture()
+  before=self.snapshot()
+  plan=json.loads(before[0][0][2])
+  data=plan['sheets'][0]
+  values={field:{'101':1} for field in AD_VALUES}
+  plan['metadata']['day_sources_v1']={DAY:{'ads_compact':dict(source_key='ads_compact',
+    column_date=DAY,source_as_of_date=DAY,source_observed_at=OBS,fresh=False,response_complete=False,
+    kind='incomplete',zero_fill_applied=False,sku_values=values)}}
+  next(r for r in data['rows'] if r[1]=='SKU:101|ads_sum')[2]=1
+  for field in set(AD_VALUES)-{'ads_sum'}:
+   data['rows'].append(['101','SKU:101|'+field,1,123])
+   self.adapter_metrics.append(MetricV2Item(field,True,'SKU',field,'metric',field,True,'number',88,'ads'))
+  raw=json.dumps(plan)
+  closed='2026-09-12T08:30:00Z'
+  payload=json.loads(before[1][0][4]);payload['diagnostics']['source_observed_at']=closed
+  with closing(sqlite3.connect(self.db)) as c,c:
+   pub.ensure_publication_schema(c)
+   c.execute('UPDATE sheet_vitrina_v1_ready_snapshots SET plan_json=?',(raw,))
+   c.execute('UPDATE temporal_source_slot_snapshots SET captured_at=?,payload_json=?',(closed,json.dumps(payload)))
+   pub.record_intent(c,operation_id='owner',attempt_id='1',kind='ready',expected=pub.ExpectedReady('fixture',DAY,None),
+    inputs={},expected_book='book',book_required=False,ready_required=True,created_at=OBS)
+   pub.complete_publication(c,operation_id='owner',attempt_id='1',book_version='book',after_digest=pub.digest(raw),finished_at=OBS)
+   c.row_factory=sqlite3.Row
+   slot=dict(c.execute('SELECT * FROM temporal_source_slot_snapshots').fetchone())
+  self.adapter.now_factory=lambda:datetime(2026,9,13,12,tzinfo=timezone.utc)
+  ref='a'*64
+  self.request.update(source_sha256=digest(slot),prepared_at='2026-09-13T11:00:00Z',archive_object=ref,
+    ready_parent=dict(operation_id='owner',attempt_id='1'),approval_reference='fixture')
+  op='scoped-ads'
+  with self.assertRaisesRegex(ValueError,'parent-unproven'):
+   self.adapter.preview(dict(self.request,ready_parent=dict(operation_id='other',attempt_id='1')),op)
+  preview=self.adapter.preview(self.request,op)
+  self.adapter.apply(self.request,op,preview)
+  self.assertEqual(self.adapter.readback(self.request,op)['state'],'applied')
+  runtime=NS(db_path=self.db)
+  def evidence():return guard.ready_evidence(runtime,DAY,('fixture',DAY))[1]
+  reports=evidence()
+  self.assertEqual(reports[guard._SCOPED_ADS],preview['candidate']['scoped_inputs'])
+  def unit(snapshot):
+   cells={r[1]:[r[2]] for r in snapshot['sheets'][0]['rows']}
+   return dict(date=DAY,cells=cells,members=list(cells),accepted_ready_available=True)
+  previous=unit(plan)
+  current=unit(json.loads(self.snapshot()[0][0][2]))
+  spend='SKU:101|ads_sum'
+  self.assertNotEqual(current['cells'][spend],[1])
+  def publish(ref=ref,source=reports):
+   store=NS(day_catalogs=lambda old:{DAY:{}})
+   with patch('packages.application.owned_history_native_ack._object',return_value=previous):
+    return guard.protect_rolling(store,{'days':{DAY:ref}},deepcopy(current),
+      business_day='2026-09-13',deadline=None,issues={},reports=source)
+  result=publish()
+  self.assertEqual(result['cells'][spend],current['cells'][spend])
+  self.assertNotIn('ads_compact',result.get('publication_reports',{}))
+  self.assertEqual(publish('b'*64)['cells'][spend],[1])
+  changed='SKU:101|orderSum'
+  current['cells'][changed][0]+=1
+  self.assertEqual(publish()['cells'][spend],[1])
+  current['cells'][changed][0]-=1
+  previous['publication_reports']={'ads_compact':dict(version='complete')}
+  self.assertEqual(publish()['cells'][spend],[1])
+  previous.pop('publication_reports')
+  with closing(sqlite3.connect(self.db)) as c,c:
+   c.execute("UPDATE temporal_source_slot_snapshots SET captured_at='new'")
+  self.assertEqual(publish(source=evidence())['cells'][spend],[1])
+  with closing(sqlite3.connect(self.db)) as c,c:
+   c.execute('UPDATE temporal_source_slot_snapshots SET captured_at=?',(closed,))
+  self.adapter.rollback(self.request,op)
+  self.assertNotIn(guard._SCOPED_ADS,evidence())
+  self.assertEqual(self.snapshot()[0][0][2],raw)
+
  def test_retained_drift_and_unqualified_source_fail_closed(self):
   self.retained_fixture();p=self.adapter.preview(self.request,'fixture-retained-drift')
   with closing(sqlite3.connect(self.db)) as c,c:c.execute("UPDATE temporal_source_slot_snapshots SET captured_at='2026-09-11T18:11:00Z'")

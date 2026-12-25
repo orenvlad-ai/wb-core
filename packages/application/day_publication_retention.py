@@ -17,6 +17,7 @@ from packages.business_time import business_date_iso
 BUYOUT = 'buyoutPercent'
 RETAINED = 'publication_retention_by_date'
 _CTR_SCOPES = 'publication_ctr_scopes'
+_SCOPED_ADS = 'reviewed_ads_replacement'
 _FUNNEL_TOTALS = ('|total_open_card_count', '|total_view_count')
 _FIELDS = {
     FUNNEL: ('orderCount', 'orderSum', 'open_card_count', 'cartCount', 'addToWishlistCount'),
@@ -158,19 +159,50 @@ def ready_losses(plan, previous, day, *, excluded=()):
     return issues
 
 
+def ads_operands(rows):
+    """Pin the SKU observations, including the denominator. Keep blanks distinct from zero."""
+    return {rid: float(value) for rid, value in rows.items() if rid.startswith('SKU:')
+            and rid.partition('|')[2] in (*AD_VALUES, 'orderSum', 'orderCount') and _number(value)}
+
+
+def _ads_evidence(conn, day, key, marker):
+    """The marker alone grants nothing. Check both persisted images in this snapshot."""
+    if not marker or not marker.get('archive_object') or marker.get('kind') != 'incomplete' or key[1] != day:
+        return None
+    row = conn.execute(f"""SELECT p.inputs_json,p.after_digest,s.plan_json FROM
+        sheet_vitrina_v1_ready_publications p JOIN {TABLE} s USING(bundle_version,as_of_date)
+        WHERE p.operation_id=? AND p.attempt_id='1' AND p.kind='retained_ads_observation'
+        AND p.state='complete' AND p.book_required=0 AND p.ready_required=1
+        AND p.bundle_version=? AND p.as_of_date=?""", (marker.get('operation_id'), *key)).fetchone()
+    if not row or row[1] != digest(row[2]):
+        return None
+    proof = json.loads(row[0])
+    source = conn.execute("""SELECT * FROM temporal_source_slot_snapshots WHERE source_key='ads_compact'
+        AND snapshot_date=? AND snapshot_role='accepted_closed_day_snapshot'""", (day,))
+    record = source.fetchone()
+    if (record and proof.get('day') == day and proof.get('archive_object') == marker['archive_object']
+            and proof.get('source_sha256') == digest(canonical(dict(zip((c[0] for c in source.description), record))))):
+        return proof
+
+
 def ready_evidence(runtime, day, key):
     """Same binding and snapshot as the compiler. Never load another day's source."""
     from packages.application.day_publication_projection import ctr_scopes
     if not key:
         return {}, {}
     with readonly(runtime.db_path) as conn:
-        row = conn.execute(f"""SELECT json_extract(plan_json, ?, ?, '$.metadata.sku_catalog_scopes') FROM {TABLE}
+        row = conn.execute(f"""SELECT json_extract(plan_json, ?, ?, '$.metadata.sku_catalog_scopes', ?) FROM {TABLE}
             WHERE bundle_version=? AND as_of_date=?""",
-            (f'$.metadata.{RETAINED}."{day}"', f'$.metadata.day_sources_v1."{day}"', *key)).fetchone()
-    if not row:
-        raise ReadyPublicationConflict('day_ready_binding_missing')
-    issues, reports, catalog = json.loads(row[0])
+            (f'$.metadata.{RETAINED}."{day}"', f'$.metadata.day_sources_v1."{day}"',
+             f'$.metadata.ads_partial_publications."{day}"', *key)).fetchone()
+        if not row:
+            raise ReadyPublicationConflict('day_ready_binding_missing')
+        issues, reports, catalog, marker = json.loads(row[0])
+        proof = _ads_evidence(conn, day, key, marker)
     reports = reports or {}
+    reports.pop(_SCOPED_ADS, None)
+    if proof:
+        reports[_SCOPED_ADS] = proof
     reports.pop(_CTR_SCOPES, None)
     if scopes := ctr_scopes(catalog or {}, day):
         reports[_CTR_SCOPES] = scopes
@@ -455,6 +487,14 @@ def protect_rolling(store, old, unit, *, business_day, deadline, issues, reports
             # A single rejected weight may drop every buyout cell. A partial
             # replacement is equally unsafe: keep the entire dated slice.
             rejected.setdefault(sources[0], 'buyout_weights_unproven' if field == BUYOUT else 'observation_missing')
+    # One explicitly reviewed intraday -> closed partial observation. This is
+    # never a complete witness and cannot replace an earlier complete report.
+    proof = reports.get(_SCOPED_ADS)
+    if (archived and proof and proof['archive_object'] == ref and proof['day'] == day
+            and 'ads_compact' not in earlier and 'ads_compact' not in witnesses and 'ads_compact' not in rejected
+            and proof['before'] == digest(canonical(ads_operands({k: v[0] for k, v in prior.items()})))
+            and proof['after'] == digest(canonical(ads_operands({k: v[0] for k, v in current.items()})))):
+        refreshed.add('ads_compact')
     first = witnesses.keys() - earlier.keys() - rejected.keys() if archived else set()
     changes, conflicts = _changed_operands(common, prior, current, refreshed - rejected.keys(), first)
     for key in conflicts:
