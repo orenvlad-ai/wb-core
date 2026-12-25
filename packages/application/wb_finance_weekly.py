@@ -3196,6 +3196,7 @@ class WbFinanceWeeklyBlock:
         from packages.application.fbo_intake_reporting import resolve_sale, sales_volume, METHOD
         intake = getattr(self.shared_cost_snapshot, "intake", {})
         sale_counts = sales_volume(rows, intake)
+        review = getattr(daily_sales, "reviewed_costs", None)
         intake_sales = {}
         dependency_digest = _StreamingCostDependencyDigest()
         shared_used = False
@@ -3340,7 +3341,8 @@ class WbFinanceWeeklyBlock:
                     and resolution.get("reason") == "wb_cost_coverage_incomplete"):
                 from packages.application.fbo_forward_cost_consumers import effects_for_day
                 if not effects_for_day(self._forward_cost_effects, nm_id, operation_day):
-                    resolution = resolve_sale(intake, sale_counts, row, resolution)
+                    resolution = resolve_sale(intake, sale_counts, row, resolution,
+                                              office_evidence=review.wb_sale if review else None)
                 if resolution.get("selection_method") == METHOD:
                     proof = intake_sales.setdefault(resolution["canonical_source_identity"], {
                         "operation_date": operation_day, "nm_id": nm_id, "supply_id": resolution["supply_id"],
@@ -3349,6 +3351,11 @@ class WbFinanceWeeklyBlock:
                         "reason": resolution["exact_cost_missing_reason"], "selection_method": METHOD,
                         "source_digest": resolution["source_digest"], "units": 0})
                     proof["units"] += gross_qty
+            if (review and shared_applies and identity_method == "direct_nm_id"
+                    and resolution.get("reason") == "shared_cost_exact_date_missing"):
+                from packages.application.fbo_forward_cost_consumers import effects_for_day
+                if not effects_for_day(self._forward_cost_effects, nm_id, operation_day):
+                    resolution = review.estimate(row, resolution, signed_qty)
             if shared_applies and resolution.get("status") != "resolved":
                 resolution.update(
                     formula_version=shared.formula_version,

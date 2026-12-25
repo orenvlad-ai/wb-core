@@ -221,9 +221,10 @@ class RestartTests(unittest.TestCase):
         source = json.loads((Path(__file__).resolve().parents[1] / HISTORY_CONTRACT).read_text())
         source['candidate_root'] = str(self.f.root)
         # Reproduce the exact historical pair. A later change is never retry authority.
-        manual = source.pop('retained_ads_correction_transition')
-        source['formula_epoch'] = manual['from']
-        source['formula_code_hashes'].update(manual['previous_hashes'])
+        for key in ('reviewed_daily_estimates_transition', 'retained_ads_correction_transition'):
+            previous = source.pop(key)
+            source['formula_epoch'] = previous['from']
+            source['formula_code_hashes'].update(previous['previous_hashes'])
         transition = source['retained_accounting_target_transition']
         prior = dict(source, formula_epoch=transition['from'],
                      formula_code_hashes={**source['formula_code_hashes'], **transition['previous_hashes']})

@@ -335,6 +335,23 @@ def _ready_dependency(epoch, contract):
     manual = contract.get("retained_ads_correction_transition", {})
     if not isinstance(manual, dict):
         return epoch
+    # Reviewed daily estimates only affect the receipts of the corresponding
+    # Finance batches. No READY metric or historical inventory input is rewritten.
+    finance = contract.get("reviewed_daily_estimates_transition", {})
+    if not isinstance(finance, dict):
+        return epoch
+    if revision == finance.get("to"):
+        prior = finance.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "wb_finance_daily", "wb_finance_weekly", "fbo_intake_reporting", "web_vitrina_history_live_adapter")}
+        if (set(finance) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != finance["from"] or revision != manual.get("to"):
+            return epoch
     if revision == manual.get("to"):
         prior = manual.get("previous_hashes")
         expected = {"packages/application/day_publication_retention.py",
