@@ -195,6 +195,49 @@ class DiagnosticsTests(unittest.TestCase):
             "reason_code": "history_transport_outcome_unknown", "outcome": "outcome_unknown"})
         self.assertEqual(calls, ["capture", "verify", "portion", "verify"])
 
+    def test_dated_deadline_cannot_replace_proof_or_hide_other_failures(self):
+        old = {"2026-10-01": "a" * 64}
+        more = {**old, "2026-10-02": "b" * 64}
+        for case in ("no_progress", "reused", "changed", "lost_baseline", "no_intent",
+                     "wrong_mode", "corrupt", "wrong_invocation", "verify_failed"):
+            with self.subTest(case=case):
+                worker, calls = self.worker(("unused", None))
+                reason = "history_dated_object_corrupt" if case == "corrupt" else "history_dated_readback_deadline"
+                failure = history_child_failure(HistoryDelegationError(reason),
+                    mode="verify" if case == "wrong_mode" else "portion")
+                def invoke(mode, now, anchor):
+                    calls.append(mode)
+                    if mode == "capture":
+                        return {"status":"complete","result":{"status":"captured","anchor":{"now":now,"base":None}}}
+                    self.assertEqual(calls.count("portion"), 1)
+                    intent = {"contract":supervisor.CONTRACT, "invocation":"foreign" if case == "wrong_invocation" else "part",
+                        "anchor_digest":supervisor.fingerprint(anchor), "base":None,
+                        "fresh_catalog":"f", "merged_catalog":"m", "target":"t", "baseline_completed":old}
+                    if case == "reused":
+                        intent["baseline_completed"] = more
+                    if case == "lost_baseline":
+                        intent["baseline_completed"] = {}
+                    return {"status":"complete","invocation":"part","result":failure,
+                            "readback":{} if case == "no_intent" else {"intent":intent}}
+                worker._invoke = invoke
+                final = dict(more)
+                if case == "no_progress":
+                    final = old
+                if case == "changed":
+                    final["2026-10-01"] = "c" * 64
+                after = (HistoryDelegationError("history_dated_object_corrupt") if case == "verify_failed"
+                         else {"terminal":False,"completed":final})
+                worker._verified_state = Mock(side_effect=[{"terminal":False,"completed":old}, after])
+                with self.assertRaises(HistoryDelegationError) as caught:
+                    worker.complete(NOW)
+                self.assertEqual(calls, ["capture","portion"])
+                expected = {"wrong_invocation":"history_completion_intent_unbound",
+                            "verify_failed":"history_dated_object_corrupt"}.get(case,"history_completion_portion_failed")
+                self.assertEqual(caught.exception.code, expected)
+                self.assertEqual(worker._verified_state.call_count, 1 if case == "wrong_invocation" else 2)
+                if expected == "history_completion_portion_failed":
+                    self.assertEqual(caught.exception.reason_code, reason)
+
     def test_untrusted_child_reason_and_generic_exception_are_sanitized(self):
         failures = [history_child_failure(ValueError(SECRET), mode="capture"),
                     {"status": "failed", "reason": SECRET, "diagnostic": {"reason_code": SECRET, "mode": SECRET}}]

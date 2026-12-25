@@ -631,6 +631,42 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(result['edition_id'], HistoryStore(root / 'history')._current()['current'])
 
 
+    def test_dated_deadline_after_real_checkpoints_resumes_same_target(self):
+        from packages.application.owned_history_worker_capability import history_child_failure
+        runtime, root, keeper = self.fixture()
+        before = logical_source_digest(runtime.db_path)
+        with ownership(runtime, root, seconds=60) as worker:
+            worker.config.max_recomputes = 10
+            invoke = worker._invoke
+            calls, refs, targets = [], {}, []
+            def wrapped(mode, now, anchor):
+                calls.append(mode)
+                result = invoke(mode, now, anchor)
+                if mode == 'portion':
+                    intent = result['readback']['intent']
+                    targets.append((intent['anchor_digest'], intent['target']))
+                    if len(targets) == 1:
+                        self.assertEqual(result['result']['status'], 'pending')
+                        pending = json.loads((root / 'history' / 'PENDING.json').read_text())
+                        refs.update(pending['refs'])
+                        self.assertEqual(len(refs), 10)
+                        self.assertFalse((root / 'history' / 'CURRENT.json').exists())
+                        # Only the child response is injected. The immutable files,
+                        # intent, verifier and second portion all run normally.
+                        result['result'] = history_child_failure(
+                            HistoryDelegationError('history_dated_readback_deadline'), mode='portion')
+                return result
+            with patch.object(worker, '_invoke', side_effect=wrapped):
+                result = worker.complete(NOW, total_seconds=180)
+            self.assertEqual(calls, ['capture','verify','portion','verify','portion','verify'])
+            self.assertEqual(targets[0], targets[1])
+            self.assertEqual((result['portions'], result['completed']), (2, 14))
+            store = HistoryStore(root / 'history')
+            self.assertEqual(store._current()['current'], result['edition_id'])
+            self.assertFalse((store.root / 'PENDING.json').exists())
+            self.assertTrue(refs.items() <= store.edition()['days'].items())
+        self.assertEqual(before, logical_source_digest(runtime.db_path))
+
     def test_no_dated_progress_stops_even_if_cache_grows(self):
         runtime, root, keeper = self.fixture()
         with ownership(runtime, root, seconds=60) as worker:
