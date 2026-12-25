@@ -37,6 +37,106 @@ def _source_hash(rows: list[Mapping[str, Any]]) -> str:
     ).hexdigest()
 
 
+class _ReviewedCosts:
+    """Two closed, content-addressed approvals. No estimate for a successor batch.
+
+    These are commitments, not a price list. The first corroborates a missing
+    office via the unique WB Statistics sale (same srid, barcode, nm, instant,
+    price and sale class). The second admits only the reviewed intersection of
+    this day's WB+FF quotes and financial movements. No new book or stock fact.
+    """
+
+    SALE_SCOPE = "9d1a69ead83472e9ee326eca60f9ecd61ee0f55c38be1de3ab5bf7b308aa62f1"
+    SALE = "544a0e64f495c656e5916d15ff9b2a6cc3fd8536844d21c1369089acc8f4779e"
+    PRICE_SCOPE = "11bdf5e08e704000c0e6b2937d1f053521a59df89f783b3d0df8567306f625ee"
+    BUNDLE = "c8ca0750d95de20a87b8e9cacb753cddcd2642eba3352e46fb4b96eae81ed91d"
+    READY = "sha256:9fd675369233c6b477b6198467bfd8e36c3d65ee19034419d5bbd7506c87ba9d"
+    QUOTES = "f0835a1e899c4571eccece05940890df57911b64d78f5d6883ac762b28492123"
+
+    def __init__(self, scope, identity, *, bundle=None, ready=None):
+        self.scope, self.identity = scope, identity
+        self.bundle, self.ready = bundle, ready
+        self.quotes = {}
+        self.used = {}
+
+    @classmethod
+    def load(cls, block, reader, day):
+        from packages.application.vitrina_daily_sales import fingerprint
+        from packages.application.ready_publication import digest
+        if day not in ("2026-12-23", "2026-12-24") or block.shared_cost_is_candidate:
+            return None
+        pointer = reader.execute(
+            f"SELECT batch_id FROM {block._raw_pointer_table(reader)} WHERE seller_id=? AND report_day=?",
+            (block.seller_id, day)).fetchone()
+        if not pointer:
+            return None
+        scope = [block.seller_id, day, pointer[0]]
+        key = fingerprint(scope)
+        if key == cls.SALE_SCOPE:
+            return cls(scope, cls.SALE)
+        if key != cls.PRICE_SCOPE:
+            return None
+        row = reader.execute(
+            "SELECT r.bundle_version,r.plan_json FROM main.sheet_vitrina_v1_ready_snapshots r "
+            "JOIN main.registry_upload_current_state s ON s.slot=1 AND s.bundle_version=r.bundle_version "
+            "WHERE r.as_of_date=?", (day,)).fetchone()
+        if not row or fingerprint(row[0]) != cls.BUNDLE or digest(row[1]) != cls.READY:
+            return None
+        return cls(scope, cls.QUOTES, bundle=row[0], ready=row[1])
+
+    def bind(self, rows, content_hash):
+        from packages.application.vitrina_daily_sales import fingerprint
+        from packages.application.vitrina_last_known_cost import COST, _positive_finite, data_sheet
+        seller, day, batch = self.scope
+        if (_source_hash(rows) != content_hash or
+                hashlib.sha256(f"daily/{seller}/{day}/{content_hash}".encode()).hexdigest() != batch):
+            raise ValueError("daily reviewed raw content mismatch")
+        if self.ready is None:
+            return
+        plan = json.loads(self.ready)
+        sheet = data_sheet(plan)
+        column = sheet["header"].index(day)
+        meta = plan["metadata"]["server_cell_presentation"]
+        wanted = {str(row.get("nmId")) for row in rows if row.get("quantity")
+                  and str(row.get("docTypeName")).casefold() in ("продажа", "возврат")}
+        for values in sheet["rows"]:
+            key = values[1]
+            if not key.startswith("SKU:") or not key.endswith("|" + COST):
+                continue
+            nm = key[4:].split("|")[0]
+            cell = meta.get(key, {}).get(day, {})
+            if (nm in wanted and cell.get("state") == "unconfirmed"
+                    and cell.get("source") == "WebCore · WB+FF" and len(values) > column
+                    and _positive_finite(values[column]) is not None):
+                self.quotes[nm] = str(values[column])
+        if fingerprint([*self.scope, self.bundle, self.quotes]) != self.QUOTES:
+            raise ValueError("daily reviewed quotes mismatch")
+
+    def wb_sale(self, row, offer):
+        from packages.application.vitrina_daily_sales import fingerprint
+        return self.identity == self.SALE and fingerprint(
+            [*self.scope, row, "Склад WB", offer["version"], offer["unit_cost_rub"]]) == self.SALE
+
+    def estimate(self, row, missing, signed_qty):
+        from packages.application.vitrina_daily_sales import fingerprint
+        nm, day = str(row.get("nmId")), self.scope[1]
+        if (nm not in self.quotes or missing.get("status") != "missing"
+                or missing.get("reason") != "shared_cost_exact_date_missing"
+                or str(missing["nm_id"]) != nm or missing["operation_date"] != day
+                or str(row.get("rrDate"))[:10] != day):
+            return missing
+        method = "reviewed_daily_wb_ff_quote_v1"
+        unit = self.quotes[nm]
+        proof = fingerprint([method, self.identity, day, nm, unit])
+        usage = self.used.setdefault(nm, {"unit_cost_rub": unit, "sales": 0, "returns": 0})
+        usage["sales" if signed_qty > 0 else "returns"] += abs(signed_qty)
+        return {**missing, "status": "resolved", "reason": "", "unit_cost_rub": unit,
+                "selection_method": method, "quality": "management_estimate",
+                "projection_quality": "management_estimate", "canonical_source_date": day,
+                "canonical_source_version": self.READY, "canonical_source_identity": method + ":" + proof,
+                "source_digest": proof}
+
+
 class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
     allocation_raw_table = "wb_finance_daily_current_rows"
     allocation_sync_table = "wb_finance_daily_sync"
@@ -235,8 +335,12 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             raw_table="wb_finance_daily_current_rows", report_table=None,
             snapshot_override=snapshot, scoped_daily_dependencies=True,
         )["digest"])
+        dependencies = ["daily_cost_dependencies_v2", exact]
+        review = _ReviewedCosts.load(self, conn, day.isoformat())
+        if review:
+            dependencies.extend(["reviewed_daily_costs_v1", review.identity])
         return hashlib.sha256(json.dumps(
-            ["daily_cost_dependencies_v2", exact], sort_keys=True,
+            dependencies, sort_keys=True,
             ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
 
@@ -330,9 +434,17 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         allocation_dependency_hash = self._allocation_dependency_hash(reader, day)
         from packages.application.vitrina_daily_sales import SalesBreakdown
         sales = SalesBreakdown()
+        review = _ReviewedCosts.load(self, reader, day_text)
+        if review:
+            review.bind(rows, content_hash)
+            sales.reviewed_costs = review
         # Keep the normal daily aggregation, including tax rows for monetary
         # adjustments without units. Observe sales during its single cost pass.
         metrics, coverage, unknown = self._aggregate_rows(reader, rows, day, daily_sales=sales)
+        if review and review.used:
+            coverage["reviewed_wb_ff_estimates"] = {
+                "source": "WebCore · WB+FF", "quality": "management_estimate", "date": day_text,
+                "ready_digest": review.READY, "approval_digest": review.identity, "items": review.used}
         cost_source_hash = self._cost_source_hash(reader, day, cost_snapshot)
         cost_state_hash = str(coverage["cost_state_hash"])
         spp = project_spp(rows)

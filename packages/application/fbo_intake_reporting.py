@@ -315,7 +315,7 @@ def sales_volume(rows, index):
     return totals
 
 
-def resolve_sale(index, totals, row, missing):
+def resolve_sale(index, totals, row, missing, *, office_evidence=None):
     day, nm, sid = _sale_key(row)
     offer = index.get(day, {}).get(nm, {}).get(sid)
     if not offer:
@@ -324,6 +324,7 @@ def resolve_sale(index, totals, row, missing):
         identity = movement_key(row)
     except INVALID:
         return missing
+    office = str(row.get("officeName") or "").strip()
     if (missing.get("status") != "missing" or missing["reason"] != "wb_cost_coverage_incomplete"
             or str(missing["nm_id"]) != nm or missing["operation_date"] != day
             or any(str(row.get(k) or "").strip().casefold() != "продажа" for k in ("docTypeName", "sellerOperName"))
@@ -335,7 +336,8 @@ def resolve_sale(index, totals, row, missing):
             or any(row.get(k) not in (None, "", 0, False, "0", "false")
                    for k in ("isFbs", "isFBS", "srvDbs", "fbsOrderId", "articleSubstitution"))
             or str(row.get("saleDt") or "")[:10] != day
-            or OFFICE_CHANNEL.get(str(row.get("officeName") or "").strip()) != "FBO"
+            or (OFFICE_CHANNEL.get(office) != "FBO"
+                and (office or office_evidence is None or not office_evidence(row, offer)))
             or identity not in offer["sales"] or totals.get(identity) != 1):
         return missing
     digest = fingerprint([METHOD, missing["source_digest"], nm, day, sid, offer])

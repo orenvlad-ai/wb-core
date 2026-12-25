@@ -471,6 +471,90 @@ def _scoped_cost_freshness_contract() -> None:
         assert block.build_daily_payload()["days"][-1]["status"] == "stale_projection"
 
 
+def _reviewed_daily_cost_contract() -> None:
+    from contextlib import closing
+    from packages.application.wb_finance_daily import _ReviewedCosts
+    from packages.application.fbo_intake_sales import movement_key
+    from packages.application.ready_publication import digest
+    from packages.application.vitrina_daily_sales import fingerprint
+
+    class Shared:
+        formula_version = version_id = "test"
+        effective_date = "2026-09-08"
+        _days = {}
+        intake = {}
+
+        def applies_to(self, operation_date):
+            return True
+
+        def metadata(self):
+            return dict(effective_date="2026-09-08", cost_method_version="test", candidate_only=False)
+
+        def resolve(self, *, nm_id, operation_date):
+            return dict(status="missing", reason=("wb_cost_coverage_incomplete" if operation_date == sale_day
+                        else "shared_cost_exact_date_missing"), nm_id=nm_id, operation_date=operation_date.isoformat(),
+                        source_digest=fingerprint(self.intake), formula_version="test", channel="COMMON",
+                        pool="WB+FBS+FBO", facility_id="")
+
+    sale_day, price_day = date(2026, 12, 23), date(2026, 12, 24)
+    first, second = sale_day.isoformat(), price_day.isoformat()
+    sale = dict(_rows(sale_day)[0], rrDate=first, saleDt=first, giId=17, officeName="", quantity=1, srid="only")
+    quotes = [dict(row, rrDate=second, saleDt=second) for row in _rows(price_day)[:2]]
+    offer = dict(version="test-v1", unit_cost_rub="12.34", sales=[movement_key(sale)])
+    Shared.intake = {first: {"101": {"17": offer}}}
+    key = "SKU:101|our_wb_unit_cost_rub"
+    plan = json.dumps({"sheets": [{"sheet_name": "DATA_VITRINA", "header": ["", "", second],
+                                    "rows": [["", key, 21.123456]]}],
+                       "metadata": {"server_cell_presentation": {key: {second: {
+                           "state": "unconfirmed", "source": "WebCore · WB+FF"}}}}})
+    with TemporaryDirectory(prefix="wb-daily-review-") as tmp, patch(
+            "packages.application.fbs_accounting_runtime.load_shared", return_value=Shared()):
+        block = WbFinanceDailyBlock(Path(tmp), seller_id="seller", now_factory=lambda: NOW.replace(month=12, day=25))
+        with patch("packages.application.fbs_accounting_runtime.load_shared", return_value=None):
+            block.ensure_schema()
+        _seed_canonical_cost(block.db_path)
+        block._store_complete_raw(sale_day, [sale], "sha256:test")
+        block._store_complete_raw(price_day, quotes, "sha256:test")
+        with sqlite3.connect(block.db_path) as c:
+            c.executescript("UPDATE registry_upload_current_state SET bundle_version='v1' WHERE slot=1;"
+                            "CREATE TABLE sheet_vitrina_v1_ready_snapshots(as_of_date,bundle_version,plan_json);")
+            c.execute("INSERT INTO sheet_vitrina_v1_ready_snapshots VALUES(?,'v1',?)", (second, plan))
+            scopes = {day: ["seller", day, batch] for day, batch in c.execute(
+                "SELECT report_day,batch_id FROM wb_finance_daily_pointers")}
+        block.project_pointer(sale_day)
+        block.project_pointer(price_day)
+        payload = lambda: block.build_daily_payload()["days"][-2:]
+        assert [d["cost_coverage"]["unmatched_units"] for d in payload()] == [1, 4]
+        with patch.multiple(_ReviewedCosts, SALE_SCOPE=fingerprint(scopes[first]),
+                SALE=fingerprint([*scopes[first], sale, "Склад WB", "test-v1", "12.34"]),
+                PRICE_SCOPE=fingerprint(scopes[second]), BUNDLE=fingerprint("v1"), READY=digest(plan),
+                QUOTES=fingerprint([*scopes[second], "v1", {"101": "21.123456"}])):
+            assert all(d["status"] == "stale_projection" for d in payload())
+            for day in (sale_day, price_day):
+                block.project_pointer(day)
+            a, b = payload()
+            assert [d["metrics"]["cogs"] for d in (a, b)] == ["12.3400", "42.2469"], (a, b)
+            assert [d["cost_coverage"]["estimated_units"] for d in (a, b)] == [1, 4]
+            assert b["cost_coverage"]["reviewed_wb_ff_estimates"]["items"]["101"]["returns"] == 1
+            with closing(block._connect_daily_read()) as reader:
+                # Shared weekly path without a daily collector remains uncovered.
+                for day, rows, count in ((sale_day, [sale], 1), (price_day, quotes, 4)):
+                    assert block._calculate_cogs(reader, rows, day)["unmatched_units"] == count
+                    result = block._prepare_projection(reader, day)
+                    assert result["sales_breakdown"]["items"][0][2] == "estimated"
+                    assert result["coverage"]["unmatched_units"] == 0
+                review = _ReviewedCosts.load(block, reader, first)
+                assert not review.wb_sale(dict(sale, srid="second"), offer)
+                assert not review.wb_sale(sale, dict(offer, unit_cost_rub="1"))
+            with sqlite3.connect(block.db_path) as c:
+                c.execute("UPDATE sheet_vitrina_v1_ready_snapshots SET plan_json=?", (plan.replace("21.12", "32.12"),))
+            assert payload()[-1]["status"] == "stale_projection"
+            block._store_complete_raw(sale_day, [dict(sale, officeName="Склад поставщика")], "sha256:other")
+            block.project_pointer(sale_day)
+            block.project_pointer(price_day)
+            assert [d["cost_coverage"]["unmatched_units"] for d in payload()] == [1, 4]
+
+
 def _full_visible_repair_before_fetch_contract() -> None:
     class BrokenClient:
         def fetch_report(self, **_kwargs):
@@ -527,6 +611,7 @@ def main() -> None:
     _weekly_spp_bound_contract()
     _weekly_refresh_wiring_contract()
     _scoped_cost_freshness_contract()
+    _reviewed_daily_cost_contract()
     _full_visible_repair_before_fetch_contract()
     print("wb_finance_daily: ok -> SPP, 204/429, replay, parity, cost freshness, allocation, due policy")
 
