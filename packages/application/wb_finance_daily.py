@@ -65,6 +65,9 @@ class _ReviewedCosts:
         from packages.application.ready_publication import digest
         if day not in ("2026-12-23", "2026-12-24") or block.shared_cost_is_candidate:
             return None
+        invalid = getattr(block.shared_cost_snapshot, "invalid_from_date", None)
+        if block.shared_cost_snapshot is None or (invalid and day >= invalid):
+            return None
         pointer = reader.execute(
             f"SELECT batch_id FROM {block._raw_pointer_table(reader)} WHERE seller_id=? AND report_day=?",
             (block.seller_id, day)).fetchone()
@@ -338,7 +341,13 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         dependencies = ["daily_cost_dependencies_v2", exact]
         review = _ReviewedCosts.load(self, conn, day.isoformat())
         if review:
-            dependencies.extend(["reviewed_daily_costs_v1", review.identity])
+            # The eligibility check in the cost pass excludes intraday FBO
+            # adjustments. Bind that same boundary on HTTP reads and on commit.
+            from packages.application.fbo_forward_cost_consumers import effects_for_day, load_effects
+            effects = load_effects(conn)
+            affected = sorted({str(e["nm_id"]) for e in effects
+                               if effects_for_day([e], e["nm_id"], day.isoformat())})
+            dependencies.extend(["reviewed_daily_costs_v1", review.identity, affected])
         return hashlib.sha256(json.dumps(
             dependencies, sort_keys=True,
             ensure_ascii=False,

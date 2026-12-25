@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:28c2fcb4d690321f12cc2034b50c00f6cf2deeae8de402ac6d202170c03a4ee6",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:120547cccf35a3b986e67de855b99ec7dffd842bf9eee43491a3fa24c133c904",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "fad2d39521941275943ec5ffe3ff8df041561539d1033d4f099e5e7bd5132dab",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "6b0f0328101eeca26e4e5b2c0d9e3f6d420e7f9d87a89586a7ebe5044cb3f9ed",
@@ -77,7 +77,7 @@
     "packages/application/vitrina_daily_sales.py": "bb82828267eb9543bbb90a77243d36f7f46fd05f036c620ad984471ba3b322f0",
     "packages/application/vitrina_daily_sales_history.py": "d2426b33c098adec50fe7eeb47fdde3a6a9aa1e0659682fe69525dd97026e0db",
     "packages/application/vitrina_daily_sales_receipt.py": "30f847745faa45c7fe8363d830e67f8c04f390878ac92ee4b3cf7915e7dba1ed",
-    "packages/application/wb_finance_daily.py": "aca70774d6d5654d4f336b66b3a5aaf678ae1b61a5fc16eefe9d41c3bf4b69d8",
+    "packages/application/wb_finance_daily.py": "41be7b84efd33be87fa99767217ea4a85308c105ab600e9d8258c20986e6df51",
     "packages/application/wb_finance_weekly.py": "10d90da9063db263823f0dad7c11b99b61b848763192075edbb1c3c2e8a6dc91",
     "packages/application/web_vitrina_history_store.py": "e9af0d275838c87442b963b85b48619cf72edf67eec73e85d0bf5e8977dbe6a8",
     "packages/application/fulfillment_capital.py": "5aefd6a83567d5c3b40da83fd84adf5e4e98f4a218d08d4a1351dd3ad5f7e0f8",
@@ -354,7 +354,7 @@
   },
   "reviewed_daily_estimates_transition": {
     "from": "wbc0069k16-reviewed-native-v1:6a3451d5f77b8f17099698524b608aa6bc204b44f41fb557dc74c1b834b89438",
-    "to": "wbc0069k16-reviewed-native-v1:28c2fcb4d690321f12cc2034b50c00f6cf2deeae8de402ac6d202170c03a4ee6",
+    "to": "wbc0069k16-reviewed-native-v1:120547cccf35a3b986e67de855b99ec7dffd842bf9eee43491a3fa24c133c904",
     "previous_hashes": {
       "packages/application/wb_finance_daily.py": "b1b17cf50a4ebc7b33460d76e98f733f4178528351d30809028162050d1aad91",
       "packages/application/wb_finance_weekly.py": "de5aa8f07d8efbf85498dfd68e2ccfe5aae9a12835b33e7f0570bbfb014ef8cc",

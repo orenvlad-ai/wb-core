@@ -536,6 +536,16 @@ def _reviewed_daily_cost_contract() -> None:
             assert [d["metrics"]["cogs"] for d in (a, b)] == ["12.3400", "42.2469"], (a, b)
             assert [d["cost_coverage"]["estimated_units"] for d in (a, b)] == [1, 4]
             assert b["cost_coverage"]["reviewed_wb_ff_estimates"]["items"]["101"]["returns"] == 1
+            with patch.object(Shared, "invalid_from_date", second, create=True):
+                assert payload()[-1]["status"] == "stale_projection"
+                with closing(block._connect_daily_read()) as reader:
+                    assert block._prepare_projection(reader, price_day)["coverage"]["unmatched_units"] == 4
+            effect = {"nm_id": 101, "posted_at": second + "T08:00:00Z", "effect_id": "forward"}
+            with patch("packages.application.fbo_forward_cost_consumers.load_effects", return_value=[effect]):
+                previous, changed = payload()
+                assert previous["metrics"]["cogs"] == "12.3400" and changed["status"] == "stale_projection"
+                with closing(block._connect_daily_read()) as reader:
+                    assert block._prepare_projection(reader, price_day)["coverage"]["unmatched_units"] == 4
             with closing(block._connect_daily_read()) as reader:
                 # Shared weekly path without a daily collector remains uncovered.
                 for day, rows, count in ((sale_day, [sale], 1), (price_day, quotes, 4)):
