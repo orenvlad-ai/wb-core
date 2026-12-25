@@ -119,10 +119,11 @@ class Tests(unittest.TestCase):
   plan=json.loads(before[0][0][2])
   data=plan['sheets'][0]
   values={field:{'101':1} for field in AD_VALUES}
+  values['ads_sum']['101']=188.76000000000002
   plan['metadata']['day_sources_v1']={DAY:{'ads_compact':dict(source_key='ads_compact',
     column_date=DAY,source_as_of_date=DAY,source_observed_at=OBS,fresh=False,response_complete=False,
     kind='incomplete',zero_fill_applied=False,sku_values=values)}}
-  next(r for r in data['rows'] if r[1]=='SKU:101|ads_sum')[2]=1
+  next(r for r in data['rows'] if r[1]=='SKU:101|ads_sum')[2]=188.76
   for field in set(AD_VALUES)-{'ads_sum'}:
    data['rows'].append(['101','SKU:101|'+field,1,123])
    self.adapter_metrics.append(MetricV2Item(field,True,'SKU',field,'metric',field,True,'number',88,'ads'))
@@ -146,6 +147,14 @@ class Tests(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'parent-unproven'):
    self.adapter.preview(dict(self.request,ready_parent=dict(operation_id='other',attempt_id='1')),op)
   preview=self.adapter.preview(self.request,op)
+  altered=deepcopy(plan)
+  altered['metadata']['day_sources_v1'][DAY]['ads_compact']['sku_values']['ads_sum']['101']=188.760001
+  from apps.ads_partial_publication import reviewed_ads_inputs
+  from packages.application.ads_partial_publication import retained_result
+  clock=datetime.fromisoformat(closed)
+  with self.assertRaisesRegex(ValueError,'operand-drift'):
+   reviewed_ads_inputs(self.request,altered,data,json.loads(preview['candidate']['ready_after_json'])['sheets'][0],
+                       retained_result(payload,[101,102],DAY),clock,clock,self.adapter.now_factory())
   self.adapter.apply(self.request,op,preview)
   self.assertEqual(self.adapter.readback(self.request,op)['state'],'applied')
   runtime=NS(db_path=self.db)
@@ -158,7 +167,7 @@ class Tests(unittest.TestCase):
   previous=unit(plan)
   current=unit(json.loads(self.snapshot()[0][0][2]))
   spend='SKU:101|ads_sum'
-  self.assertNotEqual(current['cells'][spend],[1])
+  self.assertNotEqual(current['cells'][spend],[188.76])
   def publish(ref=ref,source=reports):
    store=NS(day_catalogs=lambda old:{DAY:{}})
    with patch('packages.application.owned_history_native_ack._object',return_value=previous):
@@ -167,17 +176,17 @@ class Tests(unittest.TestCase):
   result=publish()
   self.assertEqual(result['cells'][spend],current['cells'][spend])
   self.assertNotIn('ads_compact',result.get('publication_reports',{}))
-  self.assertEqual(publish('b'*64)['cells'][spend],[1])
+  self.assertEqual(publish('b'*64)['cells'][spend],[188.76])
   changed='SKU:101|orderSum'
   current['cells'][changed][0]+=1
-  self.assertEqual(publish()['cells'][spend],[1])
+  self.assertEqual(publish()['cells'][spend],[188.76])
   current['cells'][changed][0]-=1
   previous['publication_reports']={'ads_compact':dict(version='complete')}
-  self.assertEqual(publish()['cells'][spend],[1])
+  self.assertEqual(publish()['cells'][spend],[188.76])
   previous.pop('publication_reports')
   with closing(sqlite3.connect(self.db)) as c,c:
    c.execute("UPDATE temporal_source_slot_snapshots SET captured_at='new'")
-  self.assertEqual(publish(source=evidence())['cells'][spend],[1])
+  self.assertEqual(publish(source=evidence())['cells'][spend],[188.76])
   with closing(sqlite3.connect(self.db)) as c,c:
    c.execute('UPDATE temporal_source_slot_snapshots SET captured_at=?',(closed,))
   self.adapter.rollback(self.request,op)
