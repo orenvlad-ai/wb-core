@@ -24,6 +24,7 @@ CONTROL_FILES = ('.business-data-write-barrier.json', '.auto-updates-policy.json
 def reviewed_ads_inputs(request, before, sheet, after_sheet, result, captured, observed, now):
     from packages.application.day_publication_retention import ads_operands
     from packages.application.day_sources import AD_VALUES, morning, stamp
+    from packages.application.sheet_vitrina_v1_live_plan import _to_sheet_value
     from packages.business_time import business_date_iso, default_business_as_of_date
     day = request['date']
     archive = request['archive_object']
@@ -46,7 +47,9 @@ def reviewed_ads_inputs(request, before, sheet, after_sheet, result, captured, o
     old, new = values(sheet), values(after_sheet)
     expected = {f'SKU:{item.nm_id}|{field}': getattr(item, field)
                 for item in result.items for field in AD_VALUES}
-    previous = {f'SKU:{nm}|{field}': value for field in AD_VALUES
+    # The daily receipt keeps WB's float sum. The intraday READY writer
+    # renders it at sheet precision. Never round the replacement or either pin.
+    previous = {f'SKU:{nm}|{field}': _to_sheet_value(value) if field == 'ads_sum' else value for field in AD_VALUES
                 for nm, value in original['sku_values'][field].items() if type(value) in (int, float)}
     if (previous.keys() != expected.keys() or old.keys() != new.keys() or old == new
             or any(old.get(k) != value for k, value in previous.items())
