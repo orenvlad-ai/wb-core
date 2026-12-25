@@ -324,6 +324,25 @@ def _ready_dependency(epoch, contract):
     pfc = contract.get("wb_pfc_transition", {})
     if not isinstance(pfc, dict):
         return epoch
+    # A retained column whose accounting owner differed from its outer
+    # snapshot previously failed group validation. The owner and the book
+    # for already accepted dates do not change.
+    binding = contract.get("retained_accounting_target_transition", {})
+    if not isinstance(binding, dict):
+        return epoch
+    if revision == binding.get("to"):
+        prior = binding.get("previous_hashes")
+        expected = {"packages/application/sheet_vitrina_v1_web_vitrina.py",
+                    "packages/application/fbs_accounting_runtime.py",
+                    "packages/application/web_vitrina_history_live_adapter.py"}
+        if (set(binding) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != binding["from"] or revision != pfc.get("to"):
+            return epoch
     if revision == pfc.get("to"):
         prior = pfc.get("previous_hashes")
         expected = {"packages/contracts/stocks_block.py", "packages/application/official_wb_physical_read.py",

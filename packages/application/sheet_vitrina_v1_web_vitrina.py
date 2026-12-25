@@ -1201,9 +1201,16 @@ def _build_period_snapshot(
     from packages.application.day_publication_projection import KEY as retained_key
     retained = {}
     day_coverage = {}
+    accounting_targets = {}
     for binding in materialized_bindings:
+        source = snapshots_by_as_of_date[binding.storage_key]
+        metadata = source.metadata or {}
+        # A retained date can live in a new snapshot while its immutable
+        # accounting presentation still belongs to the original publication.
+        day = binding.requested_date
+        accounting_targets[day] = metadata.get("fbs_accounting_targets", {}).get(
+            day, metadata.get("ready_publication_target"))
         if binding.requested_date == binding.column_date:
-            source = snapshots_by_as_of_date[binding.storage_key]
             if calculation := (source.metadata or {}).get(retained_key, {}).get(binding.column_date):
                 retained[binding.column_date] = calculation
             coverage = (source.metadata or {}).get("metric_completeness_by_date", {})
@@ -1329,11 +1336,7 @@ def _build_period_snapshot(
                 if not binding.missing and binding.requested_date in
                     dict(snapshots_by_as_of_date[binding.storage_key].metadata or {}).get("fbs_accounting_bindings", {})
             },
-            "fbs_accounting_targets": {
-                binding.requested_date: dict(snapshots_by_as_of_date[binding.storage_key].metadata or {})
-                    .get("ready_publication_target")
-                for binding in period_date_bindings if not binding.missing
-            },
+            "fbs_accounting_targets": accounting_targets,
             "incident_projection_quality_by_date": _merge_period_incident_projection_quality(
                 period_date_bindings=period_date_bindings,
                 snapshots_by_as_of_date=snapshots_by_as_of_date,

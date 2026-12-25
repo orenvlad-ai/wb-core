@@ -791,6 +791,13 @@ def materialize(plan, *, runtime_dir, now=None, book=_UNSET, book_version=None, 
               "ready_target": ready_target}
         for day, payload in book["presentations"].items() if day in plan.date_columns
     }
+    # A re-published retained column may already have an explicit owner.
+    # Update only overrides for bindings written in this materialization.
+    if ready_target:
+        targets = metadata.get("fbs_accounting_targets", {})
+        for day in metadata["fbs_accounting_bindings"]:
+            if day in targets:
+                targets[day] = deepcopy(ready_target)
     return replace(plan, sheets=sheets, metadata=metadata)
 
 

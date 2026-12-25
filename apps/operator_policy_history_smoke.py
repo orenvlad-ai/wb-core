@@ -162,9 +162,12 @@ class Tests(unittest.TestCase):
         book,_=case.opening()
         version=accounting._save_book(self.runtime.runtime_dir,book,expected=None,operation_id='native-policy-book-fixture')
         with closing(sqlite3.connect(self.runtime.db_path)) as conn:
-            raw=json.loads(conn.execute('SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots LIMIT 1').fetchone()[0]);meta=raw['metadata'];payload=book['presentations'][day]
-            meta.setdefault('fbs_accounting_bindings',{})[day]={'book_version':version,'presentation_version':payload['version_id'],'effective_date':book['effective_date'],'date':day,'quality':payload['quality'],'source':accounting.SOURCE,'ready_target':'native-book-target'}
-            meta.setdefault('fbs_accounting_targets',{})[day]='native-book-target'
+            bundle,as_of,encoded=conn.execute('SELECT bundle_version,as_of_date,plan_json FROM sheet_vitrina_v1_ready_snapshots LIMIT 1').fetchone()
+            raw=json.loads(encoded);meta=raw['metadata'];payload=book['presentations'][day]
+            # History uses the dated owner for both book and inventory reads.
+            target={'bundle_version':bundle,'as_of_date':as_of}
+            meta.setdefault('fbs_accounting_bindings',{})[day]={'book_version':version,'presentation_version':payload['version_id'],'effective_date':book['effective_date'],'date':day,'quality':payload['quality'],'source':accounting.SOURCE,'ready_target':target}
+            meta.setdefault('fbs_accounting_targets',{})[day]=target
             conn.execute('UPDATE sheet_vitrina_v1_ready_snapshots SET plan_json=?',(op.canonical(raw),));conn.commit()
         return book,version
 
