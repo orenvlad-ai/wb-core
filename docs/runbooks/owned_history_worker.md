@@ -37,6 +37,17 @@ hash, catalog row set, exact dated vector token, pending target/base and CURRENT
 Only a strict increase of completed dated proofs, retaining every previous
 reference, permits another portion. Cache size/mtime, file presence, transient
 quality cache or a newly adopted source vector do not count as progress.
+For an ordinary cycle, an exact `history_dated_readback_deadline` reported
+by a writing portion can follow completed checkpoints. After reaping the
+child, the supervisor requires its bound intent, the same target and a fresh
+verification showing strictly more proven dates than the pre-write baseline.
+Previously verified references must still match. Only then can the next
+portion run under the original limits. The journal records
+`dated_readback_deadline / verified_progress`. An unfinished date remains
+unproven. Failures of the independent verifier and other child errors still
+stop completion. This rule excludes standalone, historical, policy and
+supplier operations.
+
 A separately admitted supervisor may read an older pending checkpoint only in
 its first pre-write baseline: matching fresh-catalog/epoch/token day objects
 are verified and counted as prior reuse, never new progress. Unsafe/corrupt

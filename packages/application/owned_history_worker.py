@@ -24,6 +24,7 @@ from uuid import uuid4
 from packages.application.owned_history_worker_capability import (
     CONTRACT, SUPPLIER_PHASE_PROTOCOL, HistoryDelegationError, file_digest, fingerprint, linux_required,
     lock_proof, process_generation, read_json, receive_message, send_message, history_result_error,
+    history_child_failure,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -327,10 +328,24 @@ class _OwnedHistoryWorker:
                 progress = intent["baseline_completed"]
             if observed["terminal"]:
                 return self._finish_completion(observed, closed_receipt, portions=number)
-            if result.get("status") == "complete" and result["result"].get("status") not in {"pending"}:
-                raise history_result_error("history_completion_portion_failed", result, mode="portion")
             current = observed["completed"]
-            if not (set(progress) < set(current) and all(current[day] == ref for day, ref in progress.items())):
+            advanced = (set(progress) < set(current)
+                        and all(current[day] == ref for day, ref in progress.items()))
+            if result.get("status") == "complete" and result["result"].get("status") not in {"pending"}:
+                # A deadline inside one dated read can follow durable checkpoints.
+                # Continue only the same cycle target after independent verification.
+                # The unfinished day has no proof and must be built in full.
+                deadline_failure = history_child_failure(
+                    HistoryDelegationError("history_dated_readback_deadline"), mode="portion")
+                if not (self.operation == "cycle" and historical_receipt is None
+                        and policy_receipt is None and supplier_receipt is None
+                        and result["result"] == deadline_failure and intent
+                        and intent["baseline_completed"] == progress and advanced
+                        and previous["completed"].items() <= progress.items()):
+                    raise history_result_error("history_completion_portion_failed", result, mode="portion")
+                journal_log.event("history", "dated_readback_deadline", "verified_progress",
+                                  invocation=result["invocation"], completed=len(current), attempt=number)
+            if not advanced:
                 raise history_result_error("history_completion_no_dated_progress", result, mode="portion")
             progress = current
         raise HistoryDelegationError("history_completion_portion_limit")
