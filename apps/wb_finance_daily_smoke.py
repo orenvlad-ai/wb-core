@@ -556,6 +556,25 @@ def _reviewed_daily_cost_contract() -> None:
                 review = _ReviewedCosts.load(block, reader, first)
                 assert not review.wb_sale(dict(sale, srid="second"), offer)
                 assert not review.wb_sale(sale, dict(offer, unit_cost_rub="1"))
+            # A warehouse publication refreshes the accounting binding on
+            # the same dated plan. Neither that nor an unrelated SKU reprices it.
+            updated = json.loads(plan)
+            updated["metadata"]["fbs_accounting_bindings"] = {"2026-12-25": {"book_version": "next"}}
+            updated["sheets"][0]["rows"].append(["", key.replace("101", "999"), 9])
+            with sqlite3.connect(block.db_path) as c:
+                c.execute("UPDATE sheet_vitrina_v1_ready_snapshots SET plan_json=?", (json.dumps(updated),))
+            assert payload()[-1]["metrics"]["cogs"] == "42.2469"
+            with closing(block._connect_daily_read()) as reader:
+                prepared = block._prepare_projection(reader, price_day)
+                assert prepared["metrics"] == result["metrics"]
+                assert prepared["cost_source_hash"] == result["cost_source_hash"]
+                assert prepared["sales_breakdown"] == result["sales_breakdown"]
+            updated["sheets"][0]["rows"].append(["", key, 21.123456])
+            for invalid in (json.dumps(updated), plan.replace("unconfirmed", "invalid"),
+                            plan.replace("WebCore", "Other"), plan.replace("21.123456", "null")):
+                with sqlite3.connect(block.db_path) as c:
+                    c.execute("UPDATE sheet_vitrina_v1_ready_snapshots SET plan_json=?", (invalid,))
+                assert payload()[-1]["status"] == "stale_projection"
             with sqlite3.connect(block.db_path) as c:
                 c.execute("UPDATE sheet_vitrina_v1_ready_snapshots SET plan_json=?", (plan.replace("21.12", "32.12"),))
             assert payload()[-1]["status"] == "stale_projection"

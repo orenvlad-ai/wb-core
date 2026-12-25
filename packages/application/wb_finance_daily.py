@@ -50,19 +50,19 @@ class _ReviewedCosts:
     SALE = "544a0e64f495c656e5916d15ff9b2a6cc3fd8536844d21c1369089acc8f4779e"
     PRICE_SCOPE = "11bdf5e08e704000c0e6b2937d1f053521a59df89f783b3d0df8567306f625ee"
     BUNDLE = "c8ca0750d95de20a87b8e9cacb753cddcd2642eba3352e46fb4b96eae81ed91d"
+    # Historical source of approval. A book refresh can replace the outer
+    # READY envelope without changing a single approved quote.
     READY = "sha256:9fd675369233c6b477b6198467bfd8e36c3d65ee19034419d5bbd7506c87ba9d"
     QUOTES = "f0835a1e899c4571eccece05940890df57911b64d78f5d6883ac762b28492123"
 
-    def __init__(self, scope, identity, *, bundle=None, ready=None):
+    def __init__(self, scope, identity):
         self.scope, self.identity = scope, identity
-        self.bundle, self.ready = bundle, ready
         self.quotes = {}
         self.used = {}
 
     @classmethod
-    def load(cls, block, reader, day):
+    def load(cls, block, reader, day, *, rows=None):
         from packages.application.vitrina_daily_sales import fingerprint
-        from packages.application.ready_publication import digest
         if day not in ("2026-12-23", "2026-12-24") or block.shared_cost_is_candidate:
             return None
         invalid = getattr(block.shared_cost_snapshot, "invalid_from_date", None)
@@ -83,37 +83,52 @@ class _ReviewedCosts:
             "SELECT r.bundle_version,r.plan_json FROM main.sheet_vitrina_v1_ready_snapshots r "
             "JOIN main.registry_upload_current_state s ON s.slot=1 AND s.bundle_version=r.bundle_version "
             "WHERE r.as_of_date=?", (day,)).fetchone()
-        if not row or fingerprint(row[0]) != cls.BUNDLE or digest(row[1]) != cls.READY:
+        if not row or fingerprint(row[0]) != cls.BUNDLE:
             return None
-        return cls(scope, cls.QUOTES, bundle=row[0], ready=row[1])
+        if rows is None:
+            rows = (json.loads(r[0]) for r in reader.execute(
+                "SELECT raw_json FROM wb_finance_daily_current_rows WHERE seller_id=? AND week_start=?",
+                (block.seller_id, day)))
+        review = cls(scope, cls.QUOTES)
+        try:
+            review._read_quotes(rows, json.loads(row[1]))
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError, StopIteration):
+            return None
+        if fingerprint([*scope, row[0], review.quotes]) != cls.QUOTES:
+            return None
+        return review
 
     def bind(self, rows, content_hash):
-        from packages.application.vitrina_daily_sales import fingerprint
-        from packages.application.vitrina_last_known_cost import COST, _positive_finite, data_sheet
         seller, day, batch = self.scope
         if (_source_hash(rows) != content_hash or
                 hashlib.sha256(f"daily/{seller}/{day}/{content_hash}".encode()).hexdigest() != batch):
             raise ValueError("daily reviewed raw content mismatch")
-        if self.ready is None:
-            return
-        plan = json.loads(self.ready)
+    def _read_quotes(self, rows, plan):
+        from packages.application.vitrina_last_known_cost import COST, _positive_finite, data_sheet
+        day = self.scope[1]
+        if sum(s["sheet_name"] == "DATA_VITRINA" for s in plan["sheets"]) != 1:
+            raise ValueError("ambiguous reviewed sheet")
         sheet = data_sheet(plan)
+        if sheet["header"].count(day) != 1:
+            raise ValueError("ambiguous reviewed date")
         column = sheet["header"].index(day)
         meta = plan["metadata"]["server_cell_presentation"]
-        wanted = {str(row.get("nmId")) for row in rows if row.get("quantity")
+        wanted = {f"SKU:{row.get('nmId')}|{COST}" for row in rows if row.get("quantity")
                   and str(row.get("docTypeName")).casefold() in ("продажа", "возврат")}
+        seen = set()
         for values in sheet["rows"]:
             key = values[1]
-            if not key.startswith("SKU:") or not key.endswith("|" + COST):
+            if key not in wanted:
                 continue
+            if key in seen:
+                raise ValueError("ambiguous reviewed quote")
+            seen.add(key)
             nm = key[4:].split("|")[0]
             cell = meta.get(key, {}).get(day, {})
-            if (nm in wanted and cell.get("state") == "unconfirmed"
-                    and cell.get("source") == "WebCore · WB+FF" and len(values) > column
+            if (cell.get("state") == "unconfirmed" and cell.get("source") == "WebCore · WB+FF"
+                    and len(values) > column and type(values[column]) in (int, float)
                     and _positive_finite(values[column]) is not None):
                 self.quotes[nm] = str(values[column])
-        if fingerprint([*self.scope, self.bundle, self.quotes]) != self.QUOTES:
-            raise ValueError("daily reviewed quotes mismatch")
 
     def wb_sale(self, row, offer):
         from packages.application.vitrina_daily_sales import fingerprint
@@ -443,7 +458,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         allocation_dependency_hash = self._allocation_dependency_hash(reader, day)
         from packages.application.vitrina_daily_sales import SalesBreakdown
         sales = SalesBreakdown()
-        review = _ReviewedCosts.load(self, reader, day_text)
+        review = _ReviewedCosts.load(self, reader, day_text, rows=rows)
         if review:
             review.bind(rows, content_hash)
             sales.reviewed_costs = review
