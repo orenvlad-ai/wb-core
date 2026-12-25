@@ -215,6 +215,88 @@ class RestartTests(unittest.TestCase):
             self.assertIsNone(self.restart().readback(op))
             self.assertIn('pending',status(self.entry.runtime,DAY,'main'))
 
+    def retained_transition(self):
+        from packages.application.sheet_vitrina_v1_cycle import CycleHistoryConfig
+        from packages.application.business_data_cycle_dispatch import HISTORY_CONTRACT
+        source = json.loads((Path(__file__).resolve().parents[1] / HISTORY_CONTRACT).read_text())
+        source['candidate_root'] = str(self.f.root)
+        transition = source['retained_accounting_target_transition']
+        prior = dict(source, formula_epoch=transition['from'],
+                     formula_code_hashes={**source['formula_code_hashes'], **transition['previous_hashes']})
+        del prior['retained_accounting_target_transition']
+        path = self.f.root / 'contract.json'
+        def install(data):
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+            return CycleHistoryConfig(self.f.root, path, data['formula_epoch'], budget_seconds=240)
+        self.config = install(prior)
+        self.previous['history_config_fingerprint'] = self.config.fingerprint()
+        self.previous['stages'][-1].update(status='failed', error_code='history_completion_portion_failed')
+        self.previous['error_code'] = 'history_completion_portion_failed'
+        self.start_history()
+        self.config = install(source)
+        self.owner['history_config_fingerprint'] = self.config.fingerprint()
+        return status(self.f.runtime, DAY, 'finance')['pending']
+
+    def test_failed_history_across_retained_transition_proves_only_absence(self):
+        op = self.retained_transition()
+        run = self.restart()
+        self.assertNotEqual(self.owner['history_config_fingerprint'], self.previous['history_config_fingerprint'])
+        self.assertEqual(run.readback(op), dict(operation=op, terminal=True, outcome='absent'))
+        with patch.object(run, '_owner', side_effect=RuntimeError('no sender')), patch.object(run, 'deliver') as send:
+            run.run(DAY)
+            send.assert_not_called()
+        self.assertFalse(pub.unresolved(self.f.runtime, DAY))
+        for part in pub.PARTS:
+            row = status(self.f.runtime, DAY, part)
+            self.assertEqual(row['reason'], 'delivery_absent')
+            self.assertFalse(row.get('confirmed_at'))
+            self.assertEqual([a['target'] for a in run.service.due(DAY, part)], ['history'])
+
+    def test_prior_contract_is_not_general_retry_or_confirmation_authority(self):
+        from dataclasses import replace
+        from packages.application.web_vitrina_snapshot_admission import process_identity
+        op = self.retained_transition()
+        run = self.restart()
+        running = dict(status='running', owner_pid=os.getpid(), process_identity=process_identity(os.getpid()))
+        proof = self.previous['day_publication']['finance']
+        for change in (running, dict(status='complete'), dict(day_publication={}),
+                       dict(day_publication={'finance': dict(proof, history_intent='other')}),
+                       dict(day_publication={'finance': dict(proof, revision='other')}),
+                       dict(day_publication={'finance': dict(proof, confirmed_at=fixture.STAMP)}),
+                       dict(stages=[dict(self.previous['stages'][-1], versions=self.f.versions)]),
+                       dict(stages=[]), dict(history_config_fingerprint='other'),
+                       dict(final_versions=self.f.versions), dict(final_versions={}),
+                       dict(final_versions=dict(self.ready, snapshot_id='other'))):
+            with self.subTest(fields=list(change)):
+                self.store.write({**self.previous, **change})
+                self.assertIsNone(run.readback(op))
+        self.store.write(self.previous)
+        other = replace(self.config, budget_seconds=239)
+        altered = dict(self.owner, history_config_fingerprint=other.fingerprint())
+        self.assertIsNone(CycleRecovery(self.entry, self.store, altered, other).readback(op))
+        path = self.config.runtime_contract
+        raw = path.read_text()
+        for mutation in ('other field', 'hash', 'format'):
+            changed = json.loads(raw)
+            if mutation == 'other field':
+                changed['reserve_bytes'] += 1
+            elif mutation == 'hash':
+                prior = changed['retained_accounting_target_transition']['previous_hashes']
+                prior[next(iter(prior))] = '0' * 64
+            path.write_text(json.dumps(changed, ensure_ascii=False, indent=2) + ('\n' if mutation != 'format' else ''))
+            altered = dict(self.owner, history_config_fingerprint=self.config.fingerprint())
+            self.assertIsNone(CycleRecovery(self.entry, self.store, altered, self.config).readback(op))
+        path.write_text(raw)
+        before = op['before']
+        for key in before:
+            with patch('packages.application.day_cycle_recovery.destination', return_value={**before, key:'changed'}):
+                self.assertIsNone(run.readback(op))
+        self.assertIsNotNone(run.readback(op))
+        self.f.publish(fixture.sample(), 'B')
+        self.assertIsNone(run.readback(op))
+        self.assertTrue(pub.unresolved(self.f.runtime, DAY))
+        self.assertFalse(status(self.f.runtime, DAY, 'finance').get('confirmed_at'))
+
     def test_ready_crash_after_commit_requests_only_history(self):
         op=self.intent(history=False)
         self.previous.update(status='failed',final_versions={})
