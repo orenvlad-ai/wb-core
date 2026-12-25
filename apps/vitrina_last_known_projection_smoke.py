@@ -98,5 +98,30 @@ class Integration(unittest.TestCase):
             adapter.rollback(req,'last-known-test')
             with sqlite3.connect(db) as c:self.assertEqual(json.loads(c.execute('SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots').fetchone()[0]),plan)
 
+            from packages.application import ready_publication as pub
+            with sqlite3.connect(db) as c:
+                pub.ensure_publication_schema(c)
+                pub.record_intent(c, operation_id='owner', attempt_id='1', kind='book_ready',
+                    expected=pub.ExpectedReady('b',DAY,None), inputs={}, expected_book=None,
+                    book_required=True,ready_required=True,created_at=DAY)
+                pub.complete_publication(c,operation_id='owner',attempt_id='1',book_version='existing',
+                    after_digest=pub.digest(json.dumps(plan)),finished_at=DAY)
+            op='scoped-estimate'
+            req.update(ready_parent=dict(operation_id='owner',attempt_id='1'),approval_reference='test')
+            pre=adapter.preview(req,op)
+            with self.assertRaisesRegex(ValueError,'parent-unproven'):
+                adapter.preview(dict(req,approval_reference=''),op)
+            adapter.apply(req,op,pre)
+            self.assertEqual(adapter.readback(req,op)['state'],'applied')
+            with sqlite3.connect(db) as c:
+                raw=c.execute('SELECT plan_json FROM sheet_vitrina_v1_ready_snapshots').fetchone()[0]
+                self.assertTrue(all(r[3]==777 for r in data_sheet(json.loads(raw))['rows']))
+                self.assertEqual(c.execute("""SELECT book_version,book_required,after_digest
+                    FROM sheet_vitrina_v1_ready_publications WHERE state='complete'
+                    ORDER BY finished_at DESC LIMIT 1""").fetchone(),('existing',0,pub.digest(raw)))
+            adapter.rollback(req,op)
+            with sqlite3.connect(db) as c:
+                self.assertEqual(c.execute("SELECT operation_id FROM sheet_vitrina_v1_ready_publications WHERE state='complete'").fetchall(),[('owner',)])
+
 
 if __name__=='__main__':unittest.main()

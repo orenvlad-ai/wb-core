@@ -330,6 +330,23 @@ def _ready_dependency(epoch, contract):
     binding = contract.get("retained_accounting_target_transition", {})
     if not isinstance(binding, dict):
         return epoch
+    # A reviewed replacement changes its own READY digest. It is not a
+    # request to recompile any unrelated date.
+    manual = contract.get("retained_ads_correction_transition", {})
+    if not isinstance(manual, dict):
+        return epoch
+    if revision == manual.get("to"):
+        prior = manual.get("previous_hashes")
+        expected = {"packages/application/day_publication_retention.py",
+                    "packages/application/web_vitrina_history_live_adapter.py"}
+        if (set(manual) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != manual["from"] or revision != binding.get("to"):
+            return epoch
     if revision == binding.get("to"):
         prior = binding.get("previous_hashes")
         expected = {"packages/application/sheet_vitrina_v1_web_vitrina.py",

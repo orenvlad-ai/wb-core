@@ -220,6 +220,10 @@ class RestartTests(unittest.TestCase):
         from packages.application.business_data_cycle_dispatch import HISTORY_CONTRACT
         source = json.loads((Path(__file__).resolve().parents[1] / HISTORY_CONTRACT).read_text())
         source['candidate_root'] = str(self.f.root)
+        # Reproduce the exact historical pair. A later change is never retry authority.
+        manual = source.pop('retained_ads_correction_transition')
+        source['formula_epoch'] = manual['from']
+        source['formula_code_hashes'].update(manual['previous_hashes'])
         transition = source['retained_accounting_target_transition']
         prior = dict(source, formula_epoch=transition['from'],
                      formula_code_hashes={**source['formula_code_hashes'], **transition['previous_hashes']})
