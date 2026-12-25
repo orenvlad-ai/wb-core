@@ -340,6 +340,22 @@ def _ready_dependency(epoch, contract):
     finance = contract.get("reviewed_daily_estimates_transition", {})
     if not isinstance(finance, dict):
         return epoch
+    # Revalidate the same approved quotes after book-only republication.
+    quotes = contract.get("reviewed_quote_scope_transition", {})
+    if not isinstance(quotes, dict):
+        return epoch
+    if revision == quotes.get("to"):
+        prior = quotes.get("previous_hashes")
+        expected = {"packages/application/wb_finance_daily.py",
+                    "packages/application/web_vitrina_history_live_adapter.py"}
+        if (set(quotes) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != quotes["from"] or revision != finance.get("to"):
+            return epoch
     if revision == finance.get("to"):
         prior = finance.get("previous_hashes")
         expected = {"packages/application/" + name + ".py" for name in (
