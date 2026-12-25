@@ -1,6 +1,8 @@
 """Native handoff regression group; also run by the selected worker smoke command."""
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 import json
 import sqlite3
@@ -44,21 +46,44 @@ class HandoffTests(unittest.TestCase):
             created_at,captured_versions,targets) VALUES('handoff','fixture','scan','manual',
             'running','scan',?,'{}','[]')""", (NOW.isoformat(),))
         keeper.commit()
+        from packages.application.day_sources import FUNNEL
+        current = runtime.load_current_state()
+        days = [row[0] for row in keeper.execute(
+            'SELECT as_of_date FROM sheet_vitrina_v1_ready_snapshots WHERE bundle_version=? '
+            'ORDER BY as_of_date LIMIT 2', (current.bundle_version,))]
+        expected = {}
+        def publish_changed_ready(day, increment):
+            # The archive only accepts a changed total with a later report
+            # and changed SKU operands. Seed both versions through the real CAS.
+            plan = deepcopy(runtime.load_sheet_vitrina_ready_snapshot(as_of_date=day))
+            sheet = plan.sheets[0]
+            counts = {r[1].split('|')[0][4:]: r[2] for r in sheet.rows
+                      if r[1].startswith('SKU:') and r[1].endswith('|orderCount')}
+            first, second = sorted(counts)
+            amounts = {first: 600 + increment, second: 400}
+            rows = [r for r in sheet.rows if not r[1].endswith('|orderSum')]
+            rows.extend([f'SKU {nm}', f'SKU:{nm}|orderSum', value] for nm, value in amounts.items())
+            total = next(r for r in rows if r[1] == 'TOTAL|total_orderSum')
+            total[2] = sum(amounts.values())
+            observed = NOW - timedelta(minutes=2 if not increment else 1 if increment == 1 else 0)
+            report = dict(source_key=FUNNEL, column_date=day, source_as_of_date=day,
+                          source_observed_at=observed.isoformat(), version=f'{day}-{increment}',
+                          response_complete=True, fresh=True, sku_values=dict(orderCount=counts, orderSum=amounts))
+            plan.metadata.setdefault('day_sources_v1', {})[day] = {FUNNEL: report}
+            sheet = replace(sheet, rows=rows, row_count=len(rows), write_rect=f'A1:C{len(rows)+1}')
+            plan = replace(plan, sheets=[sheet, *plan.sheets[1:]])
+            save_ready_fixture(runtime, current_state=current, refreshed_at=NOW.isoformat().replace('+00:00','Z'), plan=plan)
+            return total[2]
+        for day in days:
+            self.assertEqual(publish_changed_ready(day, 0), 1000)
         with ownership(runtime, root, seconds=60) as worker:
             worker.complete(NOW, total_seconds=180)
         store = HistoryStore(root / 'history')
         pointer = (store.root / 'CURRENT.json').read_bytes()
-        current = runtime.load_current_state()
-        days = sorted(store.edition()['days'])[:2]
-        expected = {}
-        def publish_changed_ready(day, increment):
-            plan = deepcopy(runtime.load_sheet_vitrina_ready_snapshot(as_of_date=day))
-            row = next(row for row in plan.sheets[0].rows if row[1] == 'TOTAL|total_orderSum')
-            row[2] += increment
-            save_ready_fixture(runtime, current_state=current, refreshed_at=NOW.isoformat().replace('+00:00','Z'), plan=plan)
-            return row[2]
+        self.assertEqual(sorted(store.edition()['days'])[:2], days)
         for day in days:
             expected[day] = publish_changed_ready(day, 1)
+            self.assertEqual(expected[day], 1001)
         calls, verified = [], []
         with ownership(runtime, root, seconds=60) as worker:
             worker.config.max_recomputes = 1
