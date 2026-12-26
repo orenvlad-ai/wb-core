@@ -357,6 +357,7 @@ def _ready_dependency(epoch, contract):
     if revision == resources.get("to"):
         prior = resources.get("previous_hashes")
         expected = {"packages/application/fbs_accounting_runtime.py",
+                    "packages/application/inventory_quantity.py",
                     "packages/application/web_vitrina_history_live_adapter.py"}
         if (set(resources) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
                 or set(prior) != expected or not hashes.keys() >= expected
