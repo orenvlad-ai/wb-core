@@ -1203,6 +1203,7 @@ def _build_period_snapshot(
     from packages.application.day_publication_projection import KEY as retained_key
     retained = {}
     day_coverage = {}
+    closed_costs = {}
     accounting_targets = {}
     for binding in materialized_bindings:
         source = snapshots_by_as_of_date[binding.storage_key]
@@ -1213,6 +1214,8 @@ def _build_period_snapshot(
         accounting_targets[day] = metadata.get("fbs_accounting_targets", {}).get(
             day, metadata.get("ready_publication_target"))
         if binding.requested_date == binding.column_date:
+            if quotes := metadata.get("daily_closed_costs", {}).get(day):
+                closed_costs[day] = deepcopy(quotes)
             if calculation := (source.metadata or {}).get(retained_key, {}).get(binding.column_date):
                 retained[binding.column_date] = calculation
             coverage = (source.metadata or {}).get("metric_completeness_by_date", {})
@@ -1322,6 +1325,7 @@ def _build_period_snapshot(
         ],
         metadata={
             "server_cell_presentation": combined_presentation,
+            **({"daily_closed_costs": closed_costs} if closed_costs else {}),
             **({retained_key: retained} if retained else {}),
             **({"metric_completeness_by_date": day_coverage} if day_coverage else {}),
             "group_source_statuses": group_source_statuses,
@@ -1372,6 +1376,9 @@ def _window_source_row_ids(
     if any(r.startswith("GROUP:") and r.endswith("|avg_card_rating") for r in output_row_ids):
         included.add("TOTAL|avg_card_rating")
     parsed = [row_id.split("|", 1) for row_id in output_row_ids if "|" in row_id]
+    # An estimated SKU price is displayed only if this exact proxy used it.
+    included.update(scope + "|proxy_profit_4_rub" for scope, metric in parsed
+                    if scope.startswith("SKU:") and metric == "our_wb_unit_cost_rub")
     selected_proxy = [(scope, metric) for scope, metric in parsed if "proxy_" in metric]
     all_proxy_scopes = any(scope == "TOTAL" or scope.startswith("GROUP:")
                            for scope, _ in selected_proxy)

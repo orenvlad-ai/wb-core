@@ -40,7 +40,7 @@ def set_value(plan, key, value):
 
 
 def previous_closed_cost():
-    from dataclasses import dataclass, replace
+    from dataclasses import replace
     from apps.vitrina_last_known_cost_smoke import shared_day
     from apps.fbs_inventory_presentation_smoke import row
     from packages.application.day_sources import bind_material_inputs
@@ -48,32 +48,22 @@ def previous_closed_cost():
     from packages.application.vitrina_last_known_cost import COST, display_closed_costs, proxy_quote
     from packages.application.web_vitrina_management_history import INVENTORY_SOURCE, recalculate_yesterday_envelope
 
-    @dataclass
-    class Plan:
-        date_columns: list
-        sheets: list
-        metadata: dict
-        as_of_date: str
-
-    @dataclass
-    class Sheet:
-        sheet_name: str
-        header: list
-        rows: list
-        row_count: int
+    from packages.contracts.sheet_vitrina_v1 import SheetVitrinaV1Envelope, SheetVitrinaWriteTarget
+    from packages.application.sheet_vitrina_v1_web_vitrina import _build_period_snapshot, _window_source_row_ids
 
     prior, day, today = '2026-12-23', '2026-12-25', '2026-12-26'
     cost_key, proxy = 'SKU:1|' + COST, 'SKU:1|proxy_profit_4_rub'
     template = fixture()['sheets'][0]
     template['header'][-1] = day
-    sheet = Sheet(**template, row_count=len(template['rows']))
+    sheet = SheetVitrinaWriteTarget('DATA_VITRINA', 'A1', 'A1:D999', 'A:D', 'replace', False,
+                                   template['header'], template['rows'], len(template['rows']), 4)
     price = next(r for r in sheet.rows if r[1] == cost_key)
     price[-1] = ''
     binding = dict(book_version='b', presentation_version='p', date=day, source=INVENTORY_SOURCE)
     cost_cell = dict(source=INVENTORY_SOURCE, candidate_only=False, state='unavailable',
                      source_as_of_date=day, source_version_id='p', management_value='')
     meta = dict(fbs_accounting_bindings={day: binding}, server_cell_presentation={cost_key: {day: cost_cell}})
-    plan = Plan(sheet.header[2:], [sheet], meta, day)
+    plan = SheetVitrinaV1Envelope('v1', 'test', day, sheet.header[2:], [], {}, [sheet], metadata=meta)
     base = shared_day(prior, {'1': ('resolved', '10')})
     missing = shared_day(day, {'1': ('missing', '')})
     sku = missing['rows']['1']
@@ -101,6 +91,28 @@ def previous_closed_cost():
     raw = replace(row(COST), values_by_date={day: ''}, presentation_by_date={day: cost_cell})
     visible, = display_closed_costs([raw], result.metadata, [day])
     assert visible.values_by_date[day] == 10 and prior in visible.presentation_by_date[day]['reason']
+    warning = dict(cost_cell, reason='Приёмка не сверена.', completeness_state='partial',
+                   quality_reason='Расхождение в 1 шт.', missing_sku_count=1)
+    flagged = replace(raw, presentation_by_date={day: warning})
+    preserved, = display_closed_costs([flagged], result.metadata, [day])
+    shown = preserved.presentation_by_date[day]
+    assert prior in shown['reason'] and warning['reason'] in shown['reason']
+    assert all(shown[k] == warning[k] for k in ('quality_reason', 'completeness_state', 'missing_sku_count'))
+    assert 'source_version_id' not in shown and 'candidate_only' not in shown
+    empty_price = dict(cost_cell, reason='Оценка недоступна: нет согласованных данных.')
+    labeled, = display_closed_costs([replace(raw, presentation_by_date={day: empty_price})], result.metadata, [day])
+    assert 'Оценка недоступна' not in labeled.presentation_by_date[day]['reason']
+    assert 'Точная цена' in labeled.presentation_by_date[day]['reason']
+    runtime = SimpleNamespace(list_sheet_vitrina_ready_snapshot_dates_any_bundle=lambda **kw: [day],
+                              load_sheet_vitrina_ready_snapshot_any_bundle=lambda **kw: result)
+    for requested in (None, frozenset([cost_key])):
+        source = _window_source_row_ids(requested, []) if requested else None
+        period, _ = _build_period_snapshot(runtime=runtime, date_from=day, date_to=day,
+            default_visible_snapshot=None, output_row_ids=requested, source_row_ids=source)
+        view, = display_closed_costs([raw], period.metadata, [day])
+        assert view == visible
+        period.metadata['server_cell_presentation'].pop(proxy)
+        assert display_closed_costs([raw], period.metadata, [day]) == [raw]
     assert not proxy_quote(result.metadata, day, 'SKU:2', cost_cell)
     assert not proxy_quote(result.metadata, day, 'SKU:1', dict(cost_cell, source_version_id='stale'))
     effect = dict(effect_id='forward', nm_id=1, posted_at=day + 'T11:00:00Z')

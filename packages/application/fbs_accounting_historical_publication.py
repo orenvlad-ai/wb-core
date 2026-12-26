@@ -350,6 +350,9 @@ def materialize_exact_dates(plan, *, book, version, runtime_dir, target, dates, 
     require=stages.require
     require(changed,"historical_ready_target_has_no_revised_date")
     result=accounting.materialize(plan,runtime_dir=runtime_dir,book=book,book_version=version,ready_target=target,now=now)
+    # Rebind surviving gaps only on the dates owned by this revision.
+    from packages.application.vitrina_last_known_cost import bind_closed_costs
+    result=bind_closed_costs(result,book,changed)
     payload=json.loads(_serialize_sheet_vitrina_plan(result))
     # Native materialize regenerates all book bindings. Restore every other
     # binding and cell byte-for-byte, including non-book source presentations.

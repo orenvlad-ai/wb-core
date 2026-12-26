@@ -141,10 +141,17 @@ def proxy_quote(meta, day, scope, cell):
     source = meta.get("daily_closed_costs", {}).get(day, {})
     quote = source.get("items", {}).get(nm)
     binding = meta.get("fbs_accounting_bindings", {}).get(day)
-    if (not quote or day < DAILY_FROM or binding != source.get("binding")
+    if not quote:
+        return None
+    try:
+        prior = _business_date(quote.get("source_as_of_date"))
+    except ValueError:
+        return None
+    if (day < DAILY_FROM or binding != source.get("binding")
             or quote.get("method") != DAILY_METHOD or quote.get("target_date") != day
             or quote.get("nm_id") != nm or not quote.get("source_digest")
-            or not quote.get("source_day_version_id") or not "0001-01-01" <= quote.get("source_as_of_date", "") < day
+            or not quote.get("source_day_version_id") or prior >= day
+            or quote.get("quality") != "management_estimate" or quote.get("reason") not in PRICE_GAPS
             or not _positive_finite(quote.get("unit_cost_rub"))
             or effects_for_day(meta.get("fbo_forward_cost_epochs", []), nm, day)):
         return None
@@ -152,6 +159,7 @@ def proxy_quote(meta, day, scope, cell):
         if (cell.get("source") != INVENTORY_SOURCE or cell.get("source_as_of_date") != day
                 or cell.get("candidate_only") is not False or cell.get("state") != "unavailable"
                 or cell.get("management_value") not in ("", None)
+                or not binding.get("presentation_version")
                 or cell.get("source_version_id") != binding["presentation_version"]):
             return None
     elif cell or quote["reason"] != "shared_cost_exact_date_missing":
@@ -168,22 +176,30 @@ def display_closed_costs(rows, metadata, dates):
     pinned = metadata.get("daily_closed_costs", {})
     if not pinned:
         return rows
+    eligible = pinned.keys() & set(dates)
     result = []
     for row in rows:
         if row.scope_kind == "SKU" and row.metric_key == COST:
             scope = row.row_id.partition("|")[0]
-            for day in pinned.keys() & set(dates):
+            for day in eligible:
                 if row.values_by_date.get(day) not in ("", None):
                     continue
                 proof = metadata["server_cell_presentation"].get(scope + "|proxy_profit_4_rub", {}).get(day, {})
-                quote = proxy_quote(metadata, day, scope, row.presentation_by_date.get(day, {}))
+                original = row.presentation_by_date.get(day, {})
+                quote = proxy_quote(metadata, day, scope, original)
                 if not quote or proof.get("evidence", {}).get("closed_cost") != quote:
                     continue
                 unit = quote["unit_cost_rub"]
-                cell = {"source": DAILY_METHOD, "source_as_of_date": quote["source_as_of_date"],
+                detail = original.get("reason") or ""
+                if detail.startswith("Оценка недоступна: нет согласованных данных."):
+                    detail = "Точная цена на дату отчёта недоступна."
+                reason = " ".join(filter(None, [estimate_label(quote), detail]))
+                cell = {**{k: original[k] for k in ("completeness_state", "missing_sku_count", "quality_reason")
+                           if k in original},
+                        "source": DAILY_METHOD, "source_as_of_date": quote["source_as_of_date"],
                         "target_date": day, "source_provenance": quote, "management_value": unit,
                         "tone": "warning", "state": "unconfirmed", "quality_state": "management_estimate",
-                        "quality_label": "Управленческая оценка", "reason": estimate_label(quote)}
+                        "quality_label": "Управленческая оценка", "reason": reason}
                 row = replace(row, values_by_date={**row.values_by_date, day: float(unit)},
                               presentation_by_date={**row.presentation_by_date, day: cell})
         result.append(row)

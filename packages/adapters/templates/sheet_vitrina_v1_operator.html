@@ -15531,6 +15531,12 @@
         const sources = quality.source_units || {};
         const parts = [];
         if (Number(coverage.estimated_units || 0)) parts.push("Управленческая оценка: " + formatFinanceMetric(coverage.estimated_units, "count") + " шт.; точная стоимость заменит оценку после пересчёта");
+        const closed = Object.values(coverage.previous_closed_wb_ff_estimates || {}).flatMap(items => Object.values(items));
+        if (closed.length) {
+          const dates = [...new Set(closed.map(item => item.source_as_of_date))].sort();
+          const skus = new Set(closed.map(item => item.nm_id));
+          parts.push("Для " + skus.size + " арт. использованы цены WB+ФФ за " + dates.map(formatHumanDate).join(", "));
+        }
         if (Number(sources.projected_from_2026_07_01 || 0)) parts.push("проекция от 01.07: " + formatFinanceMetric(sources.projected_from_2026_07_01, "count") + " шт.");
         if (Number(sources.canonical_exact_date || 0)) parts.push("exact-date Our WB Cost: " + formatFinanceMetric(sources.canonical_exact_date, "count") + " шт.");
         if (Number(coverage.unmatched_units || 0)) parts.push("без себестоимости: " + formatFinanceMetric(coverage.unmatched_units, "count") + " шт.");
