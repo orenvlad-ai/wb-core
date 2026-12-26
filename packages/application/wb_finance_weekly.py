@@ -3197,6 +3197,7 @@ class WbFinanceWeeklyBlock:
         intake = getattr(self.shared_cost_snapshot, "intake", {})
         sale_counts = sales_volume(rows, intake)
         review = getattr(daily_sales, "reviewed_costs", None)
+        closed_costs = getattr(daily_sales, "closed_costs", None)
         intake_sales = {}
         dependency_digest = _StreamingCostDependencyDigest()
         shared_used = False
@@ -3356,6 +3357,9 @@ class WbFinanceWeeklyBlock:
                 from packages.application.fbo_forward_cost_consumers import effects_for_day
                 if not effects_for_day(self._forward_cost_effects, nm_id, operation_day):
                     resolution = review.estimate(row, resolution, signed_qty)
+            if (closed_costs and shared_applies and identity_method == "direct_nm_id"
+                    and operation_day and resolution.get("status") == "missing"):
+                resolution = closed_costs.estimate(operation_day, nm_id, resolution, signed_qty)
             if shared_applies and resolution.get("status") != "resolved":
                 resolution.update(
                     formula_version=shared.formula_version,
@@ -6609,6 +6613,7 @@ class WbFinanceWeeklyBlock:
         report_table: str | None = "wb_finance_weekly_reports",
         snapshot_override: CanonicalChannelCostSnapshot | None = None,
         scoped_daily_dependencies: bool = False,
+        daily_quote=None,
     ) -> dict[str, Any]:
         """Fingerprint only inputs that can alter the reviewed target images.
 
@@ -6815,6 +6820,10 @@ class WbFinanceWeeklyBlock:
                 resolution = shared.resolve(
                     nm_id=nm_id, operation_date=date.fromisoformat(operation_day)
                 ) if shared is not None else None
+                if daily_quote and resolution and resolution.get("status") == "missing":
+                    quote = daily_quote(operation_day, nm_id, resolution)
+                    if quote:
+                        add("previous_closed_wb_ff", [operation_day, nm_id], quote)
                 add("shared_cost_exact_day_sku", [operation_day, nm_id], (
                     {key: resolution.get(key) for key in (
                         "status", "reason", "unit_cost_rub", "source_digest",

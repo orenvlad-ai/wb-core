@@ -155,6 +155,50 @@ class _ReviewedCosts:
                 "source_digest": proof}
 
 
+class _ClosedCosts:
+    """Daily-only fallback. Use the same selector on calculation, admission and CAS."""
+
+    def __init__(self, block, conn):
+        self.shared = None if block.shared_cost_is_candidate else block.shared_cost_snapshot
+        self.conn = conn
+        self.effects = None
+        self.cache = {}
+        self.used = {}
+
+    def quote(self, day, nm, missing):
+        from packages.application.vitrina_last_known_cost import DAILY_FROM, previous_closed_cost
+        if (not self.shared or day < DAILY_FROM or missing.get("status") != "missing"
+                or missing.get("operation_date") != day or str(missing.get("nm_id")) != nm
+                or getattr(self.shared, "publication_blocked", False)):
+            return None
+        invalid = getattr(self.shared, "invalid_from_date", None)
+        if invalid and day >= invalid:
+            return None
+        key = day, nm, missing.get("reason")
+        if key not in self.cache:
+            from packages.application.fbo_forward_cost_consumers import load_effects, effects_for_day
+            if self.effects is None:
+                self.effects = load_effects(self.conn)
+            self.cache[key] = None if effects_for_day(self.effects, nm, day) else previous_closed_cost(
+                getattr(self.shared, "_days", {}), effective_date=self.shared.effective_date,
+                day=day, nm=nm, reason=missing.get("reason"))
+        return self.cache[key]
+
+    def estimate(self, day, nm, missing, signed_qty):
+        from packages.application.fbs_snapshot_cost import fingerprint
+        quote = self.quote(day, nm, missing)
+        if not quote:
+            return missing
+        usage = self.used.setdefault(day, {}).setdefault(nm, {**quote, "sales": 0, "returns": 0})
+        usage["sales" if signed_qty > 0 else "returns"] += abs(signed_qty)
+        proof = fingerprint([quote, missing.get("source_digest")])
+        return {**missing, "status": "resolved", "reason": "", "unit_cost_rub": quote["unit_cost_rub"],
+                "selection_method": quote["method"], "quality": quote["quality"],
+                "projection_quality": quote["quality"], "canonical_source_date": quote["source_as_of_date"],
+                "canonical_source_version": quote["source_day_version_id"],
+                "canonical_source_identity": quote["method"] + ":" + proof, "source_digest": proof}
+
+
 class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
     allocation_raw_table = "wb_finance_daily_current_rows"
     allocation_sync_table = "wb_finance_daily_sync"
@@ -352,6 +396,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             conn, target_keys={(self.seller_id, day.isoformat(), day.isoformat())},
             raw_table="wb_finance_daily_current_rows", report_table=None,
             snapshot_override=snapshot, scoped_daily_dependencies=True,
+            daily_quote=_ClosedCosts(self, conn).quote,
         )["digest"])
         dependencies = ["daily_cost_dependencies_v2", exact]
         review = _ReviewedCosts.load(self, conn, day.isoformat())
@@ -458,6 +503,7 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         allocation_dependency_hash = self._allocation_dependency_hash(reader, day)
         from packages.application.vitrina_daily_sales import SalesBreakdown
         sales = SalesBreakdown()
+        sales.closed_costs = _ClosedCosts(self, reader)
         review = _ReviewedCosts.load(self, reader, day_text, rows=rows)
         if review:
             review.bind(rows, content_hash)
@@ -465,6 +511,8 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         # Keep the normal daily aggregation, including tax rows for monetary
         # adjustments without units. Observe sales during its single cost pass.
         metrics, coverage, unknown = self._aggregate_rows(reader, rows, day, daily_sales=sales)
+        if sales.closed_costs.used:
+            coverage["previous_closed_wb_ff_estimates"] = sales.closed_costs.used
         if review and review.used:
             coverage["reviewed_wb_ff_estimates"] = {
                 "source": "WebCore · WB+FF", "quality": "management_estimate", "date": day_text,

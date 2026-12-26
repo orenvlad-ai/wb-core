@@ -107,6 +107,12 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
             cost = estimate['management_value']
         operands = dict(order_sum=value(scope, 'orderSum'), order_count=value(scope, 'orderCount'),
                         ads_sum=value(scope, 'ads_sum'), cost=cost)
+        closed = None
+        if number(cost) is None and (number(operands['order_count']) or 0) > 0:
+            from packages.application.vitrina_last_known_cost import proxy_quote, estimate_label
+            closed = proxy_quote(working['metadata'], day, scope, cell)
+            if closed:
+                operands['cost'] = closed['unit_cost_rub']
         partial_inputs = {metric: cells.get(scope + '|' + metric, {}).get(day, {})
                           for metric in ('orderSum', 'orderCount', 'ads_sum', COST)
                           if cells.get(scope + '|' + metric, {}).get(day, {}).get('quality_state') == 'partial'}
@@ -160,6 +166,13 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
                     evidence['quality_reason'] = evidence['reason'] = (
                         'Предварительная оценка: точное время новых наблюдённых заказов относительно расхода неизвестно. '
                         + evidence['reason'])
+            if closed and result['available']:
+                result['closed_date'] = closed['source_as_of_date']
+                evidence['evidence']['closed_cost'] = closed
+                note = estimate_label(closed)
+                if result['partial']:
+                    note += ' ' + evidence['reason']
+                evidence['reason'] = evidence['quality_reason'] = note
             put(scope + f'|proxy_profit_{version}_rub', profit, evidence)
             put(scope + f'|proxy_margin_{version}_pct', profit / revenue if revenue else None, evidence)
             if version == 4:
@@ -199,6 +212,12 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
             evidence['reason'] = evidence['quality_reason'] = ('Итог по согласованным наблюдаемым входам. '
                 'Неполные SKU: ' + ', '.join(sorted(partial)) + '. ' +
                 ('Полный состав затронутых SKU неизвестен. ' if unknown_scope else '') + reason)
+        previous = {s: r['closed_date'] for s, r in eligible.items() if 'closed_date' in r}
+        if previous:
+            evidence['evidence']['closed_cost_dates'] = previous
+            dates = ', '.join(sorted(set(previous.values())))
+            note = f'По {len(previous)} арт. использована оценка по цене WB+ФФ за {dates}. '
+            evidence['reason'] = evidence['quality_reason'] = note + evidence['reason']
         put(f'TOTAL|total_proxy_profit_{version}_rub', profit, evidence)
         put(f'TOTAL|proxy_margin_{version}_pct_total', profit / revenue if revenue else None, evidence)
         if version == 4:

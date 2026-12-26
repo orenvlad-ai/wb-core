@@ -643,6 +643,7 @@ def load_shared(runtime_dir, *, bound_book=None):
                if (not error or p["status"] == "closed") and (not invalid_from or day < invalid_from)]
     snapshot = ActiveSharedCostSnapshot(periods, effective_date=book["effective_date"])
     object.__setattr__(snapshot, "invalid_from_date", invalid_from)
+    object.__setattr__(snapshot, "publication_blocked", bool(error and not invalid_from))
     return snapshot
 
 
