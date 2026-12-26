@@ -23,6 +23,7 @@ from packages.application.owned_history_mismatch_diagnostics import safe_mismatc
 
 CONTRACT = "owned_history_portion_fd_v1"
 SUPPLIER_PHASE_PROTOCOL = "owned_supplier_history_phases_v2"
+CYCLE_PHASE_PROTOCOL = "owned_cycle_history_phases_v1"
 MAX_MESSAGE = 256 * 1024
 MAX_JSON_FILE = 16 * 1024 * 1024
 
@@ -44,6 +45,7 @@ HISTORY_ERROR_CODES = frozenset({
     'supplier_history_worker_binding_changed',
     'supplier_history_worker_scope_changed',
     'supplier_history_phase_unproven',
+    'cycle_history_phase_unproven',
     'supplier_history_native_anchor_changed',
     'supplier_history_terminal_unproven',
     'supplier_history_ack_not_supervised',

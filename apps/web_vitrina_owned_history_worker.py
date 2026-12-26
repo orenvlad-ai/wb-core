@@ -9,7 +9,7 @@ import sys
 import time
 
 from packages.application.owned_history_worker_capability import (
-    CONTRACT, SUPPLIER_PHASE_PROTOCOL, HistoryDelegationError, child_bootstrap, file_digest, fingerprint,
+    CONTRACT, CYCLE_PHASE_PROTOCOL, SUPPLIER_PHASE_PROTOCOL, HistoryDelegationError, child_bootstrap, file_digest, fingerprint,
     lock_proof, process_generation, read_json, receive_message, send_message, history_child_failure,
 )
 
@@ -47,17 +47,18 @@ def _bound(cap):
             raise HistoryDelegationError("history_worker_standalone_admission_changed")
 
 
-def _supplier_phase(channel, cap, phase):
+def _grant_phase(channel, cap, phase):
+    error = "cycle_history_phase_unproven" if "cycle_phase_protocol" in cap else "supplier_history_phase_unproven"
     request = {"contract": CONTRACT, "invocation": cap["invocation"], "phase": phase}
     send_message(channel, request)
     grant = receive_message(channel, deadline=time.monotonic() + cap["inner_seconds"])
     if not isinstance(grant, dict):
-        raise HistoryDelegationError("supplier_history_phase_unproven")
+        raise HistoryDelegationError(error)
     deadline = grant.get("inner_deadline")
     now = time.monotonic()
     if (grant != {**request, "inner_deadline": deadline} or type(deadline) not in (int, float)
             or not now < deadline <= now + cap["inner_seconds"]):
-        raise HistoryDelegationError("supplier_history_phase_unproven")
+        raise HistoryDelegationError(error)
     return deadline
 
 
@@ -212,7 +213,12 @@ def execute(cap, channel=None):
     phased = "supplier_phase_protocol" in cap
     if phased and (cap["supplier_phase_protocol"] != SUPPLIER_PHASE_PROTOCOL or channel is None or supplier is None):
         raise HistoryDelegationError("supplier_history_phase_unproven")
-    work_until = _supplier_phase(channel, cap, "derived_work") if phased else None
+    cycle_phased = "cycle_phase_protocol" in cap
+    if cycle_phased and (cap["cycle_phase_protocol"] != CYCLE_PHASE_PROTOCOL or channel is None
+            or cap.get("owner_kind") != "cycle" or cap["mode"] != "portion" or phased
+            or any(x is not None for x in (supplier, historical, policy))):
+        raise HistoryDelegationError("cycle_history_phase_unproven")
+    work_until = _grant_phase(channel, cap, "derived_work") if phased else None
 
     class AnchoredAdapter(LiveNativeAdapter):
         def capture(self):
@@ -313,7 +319,7 @@ def execute(cap, channel=None):
                 observed['policy']={key:native[key] for key in ('receipt_digest','native')}
             if observed['terminal'] and supplier is not None:
                 if phased:
-                    deadline = _supplier_phase(channel, cap, "supplier_native_proof")
+                    deadline = _grant_phase(channel, cap, "supplier_native_proof")
                 canonical_adapter=LiveNativeAdapter(db_path=runtime.db_path,runtime_dir=runtime_dir,cache_dir=root/'proofs',
                     now=now,date_from=source_dates[0],date_to=source_dates[-1],formula_epoch=cap['formula_epoch'])
                 native=supplier.validate_native_readonly(adapter=canonical_adapter,store=store,now=now)
@@ -376,7 +382,7 @@ def execute(cap, channel=None):
             if phased:
                 # The native catalog and exact point of continuation are known.
                 # Use the remaining invocation allowance for durable dated work.
-                deadline = _supplier_phase(channel, cap, "dated_write")
+                deadline = _grant_phase(channel, cap, "dated_write")
                 _bound(cap)
                 check_base()
                 adapter.deadline = deadline
@@ -400,7 +406,17 @@ def execute(cap, channel=None):
     check_base()
     if cap.get("target") is None:
         settle_published_checkpoint(store, anchor["base"], deadline)
+    def begin_phase(name):
+        nonlocal deadline
+        if time.monotonic() >= deadline:
+            raise HistoryDelegationError("history_dated_readback_deadline")
+        deadline = _grant_phase(channel, cap, name)
+        _bound(cap)
+        check_base()
+        return deadline
+
     result = update_live_history(adapter=adapter, runtime=runtime, store=AnchoredStore(store.root),
+        begin_phase=begin_phase if cycle_phased else None,
         max_recomputes=cap["max_recomputes"], deadline_monotonic=deadline, rolling14=True,
         metric_start_dates=contract.get("metric_start_dates", {}), group_blocks=True, backfill_dates=backfill_dates)
     _bound(cap)

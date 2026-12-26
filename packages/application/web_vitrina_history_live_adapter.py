@@ -349,6 +349,23 @@ def _ready_dependency(epoch, contract):
     closed = contract.get("closed_cost_estimates_transition", {})
     if not isinstance(closed, dict):
         return epoch
+    # Only resource handling changed. Existing READY objects still use identical
+    # accounting digests and the same dated formulas.
+    resources = contract.get("cycle_resources_transition", {})
+    if not isinstance(resources, dict):
+        return epoch
+    if revision == resources.get("to"):
+        prior = resources.get("previous_hashes")
+        expected = {"packages/application/fbs_accounting_runtime.py",
+                    "packages/application/web_vitrina_history_live_adapter.py"}
+        if (set(resources) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != resources["from"] or revision != closed.get("to"):
+            return epoch
     if revision == closed.get("to"):
         prior = closed.get("previous_hashes")
         expected = {"packages/application/" + name + ".py" for name in (
@@ -1379,7 +1396,8 @@ def capture_initial_proofs(adapter: LiveNativeAdapter, deadline_monotonic=None) 
 def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistoryStore,
                         max_recomputes: int = 31, deadline_monotonic=None,
                         rolling14: bool = False, backfill_dates: list[str] | None = None,
-                        metric_start_dates: dict[str, str] | None = None, group_blocks: bool = False) -> dict:
+                        metric_start_dates: dict[str, str] | None = None, group_blocks: bool = False,
+                        begin_phase=None) -> dict:
     if Path(runtime.db_path).resolve() != adapter.db_path or Path(runtime.runtime_dir).resolve() != adapter.runtime_dir:
         raise ValueError("runtime differs from live source bridge")
     if store.root.resolve().is_relative_to(adapter.runtime_dir):
@@ -1398,6 +1416,8 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
         from packages.application.vitrina_daily_sales_history import prepare_writer
         store.daily_sales_writer = prepare_writer(runtime, adapter.now, old,
                                                   writable_days, rolling_status["dirty_dates"], store=store)
+        if begin_phase is not None:
+            deadline_monotonic = begin_phase("catalog")
     if old:
         for day, available in adapter.availability.items():
             if not available and day in writable_days and day in old["days"]:
@@ -1414,6 +1434,8 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
             def revalidate_status():
                 current = adapter.capture()
                 return current if adapter.fence == initial_fence else {**current, "publication_fence": "changed"}
+            if begin_phase is not None:
+                deadline_monotonic = begin_phase("dated_write")
             result = store.update_rolling_status(vector=vector, business_date=business_day,
                 backfill_dates=backfill_dates or [], revalidate=revalidate_status,
                 expected_base=pointer["current"], deadline_monotonic=deadline_monotonic)
@@ -1463,6 +1485,10 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
                 return protect_rolling(store, old, unit, business_day=business_day, deadline=deadline_monotonic,
                                        issues=issues, reports=reports)
 
+            if begin_phase is not None:
+                # The compiler and the writer keep the same source snapshot.
+                # Both dated closures must see the granted deadline as well.
+                deadline_monotonic = adapter.deadline = begin_phase("dated_write")
             result = store.update(vector=vector, catalog=compiler.catalog, compile_day=compile_day,
                 revalidate=revalidate, max_recomputes=max_recomputes,
                 deadline_monotonic=deadline_monotonic, expected_base=pointer["current"] if pointer else None,

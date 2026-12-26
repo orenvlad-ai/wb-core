@@ -88,7 +88,7 @@ def fake_spawn(code):
 class SupplierPhaseBudgetTests(unittest.TestCase):
     """Exercise the supervisor clock separately from the real supplier/FD integration."""
 
-    def exchange(self, mode, sequence, *, body_deadline=1000, owner_error=None):
+    def exchange(self, mode, sequence, *, body_deadline=1000, owner_error=None, cycle=False):
         from packages.application.owned_history_worker_capability import CONTRACT
         directory = self.enterContext(tempfile.TemporaryDirectory())
         runtime = simple_runtime(directory)
@@ -100,6 +100,8 @@ class SupplierPhaseBudgetTests(unittest.TestCase):
         invocation = "a" * 32
         identity = dict(contract=CONTRACT, invocation=invocation)
         cap = dict(**identity, mode=mode, inner_seconds=235)
+        if cycle:
+            cap["cycle_phase_protocol"] = supervisor.CYCLE_PHASE_PROTOCOL
         clock, frames, grants = [100.0], iter(sequence), []
         self.grants = grants
 
@@ -111,8 +113,25 @@ class SupplierPhaseBudgetTests(unittest.TestCase):
         with patch.object(supervisor, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
              patch.object(supervisor, "receive_message", side_effect=receive), \
              patch.object(supervisor, "send_message", side_effect=lambda channel, value: grants.append(value)):
-            response, deadline = owner._receive_supplier_reply(Mock(), cap, 240, 340, {})
+            response, deadline = owner._receive_phased_reply(Mock(), cap, 240, 340, {})
         return response["result"], deadline, grants
+
+    def test_ordinary_cycle_separates_inputs_catalog_and_publication_within_one_total(self):
+        frames = [(270, {"phase": "catalog"}), (380, {"phase": "dated_write"}),
+                  (540, {"result": {"status": "published"}})]
+        result, deadline, grants = self.exchange("portion", frames, cycle=True)
+        self.assertEqual((result["status"], deadline), ("published", 580))
+        self.assertEqual([g["inner_deadline"] for g in grants], [505, 575])
+        _, end, grants = self.exchange("portion", frames, body_deadline=553, cycle=True)
+        self.assertEqual((end, grants[-1]["inner_deadline"]), (553, 548))
+        for fault in ([(260, frames[1][1])], [frames[0], frames[0]], [frames[0], (291, frames[-1][1])]):
+            with self.assertRaisesRegex(HistoryDelegationError, "cycle_history_phase_unproven"):
+                self.exchange("portion", fault, cycle=True)
+        with self.assertRaises(TimeoutError):
+            self.exchange("portion", [(340, {"phase": "catalog"})], cycle=True)
+        with self.assertRaises(HistoryDelegationError):
+            self.exchange("portion", frames, cycle=True, owner_error=[None, HistoryDelegationError("lost")])
+        self.assertEqual([g["phase"] for g in self.grants], ["catalog"])
 
     def test_supplier_preparation_leaves_a_full_derived_interval(self):
         result, deadline, grants = self.exchange("portion", [
@@ -141,7 +160,7 @@ class SupplierPhaseBudgetTests(unittest.TestCase):
         self.assertEqual([g["phase"] for g in self.grants], ["derived_work"])
 
     def test_child_uses_only_the_bound_parent_deadline(self):
-        from apps.web_vitrina_owned_history_worker import _supplier_phase
+        from apps.web_vitrina_owned_history_worker import _grant_phase
         from packages.application.owned_history_worker_capability import CONTRACT, receive_message, send_message
         invocation = "a" * 32
         cap = {"invocation": invocation, "inner_seconds": 235}
@@ -155,10 +174,10 @@ class SupplierPhaseBudgetTests(unittest.TestCase):
             with self.subTest(deadline=deadline, identity=grant_invocation), parent, child:
                 send_message(parent, {**request, "invocation": grant_invocation, "inner_deadline": deadline})
                 if accepted:
-                    self.assertEqual(_supplier_phase(child, cap, "derived_work"), deadline)
+                    self.assertEqual(_grant_phase(child, cap, "derived_work"), deadline)
                 else:
                     with self.assertRaises(HistoryDelegationError):
-                        _supplier_phase(child, cap, "derived_work")
+                        _grant_phase(child, cap, "derived_work")
                 self.assertEqual(receive_message(parent), request)
 
     def test_fragmented_frame_shares_one_deadline(self):
@@ -231,12 +250,12 @@ class LinuxWorkerSmoke(unittest.TestCase):
                 import json, os, sys, time
                 from pathlib import Path
                 from packages.application.owned_history_worker_capability import child_bootstrap
-                from apps.web_vitrina_owned_history_worker import _supplier_phase
+                from apps.web_vitrina_owned_history_worker import _grant_phase
                 channel, cap = child_bootstrap(int(sys.argv[1]))
                 time.sleep(1.4)
-                _supplier_phase(channel, cap, "derived_work")
+                _grant_phase(channel, cap, "derived_work")
                 time.sleep(1.4)
-                deadline = _supplier_phase(channel, cap, "supplier_native_proof")
+                deadline = _grant_phase(channel, cap, "supplier_native_proof")
                 Path({str(note)!r}).write_text(json.dumps([os.getpid(), deadline, time.monotonic()]))
                 time.sleep(30)
             """)
@@ -269,10 +288,10 @@ class LinuxWorkerSmoke(unittest.TestCase):
                 import os, sys, time
                 from pathlib import Path
                 from packages.application.owned_history_worker_capability import child_bootstrap
-                from apps.web_vitrina_owned_history_worker import _supplier_phase
+                from apps.web_vitrina_owned_history_worker import _grant_phase
                 channel, cap = child_bootstrap(int(sys.argv[1]))
                 Path({str(prepared)!r}).write_text(str(os.getpid()))
-                _supplier_phase(channel, cap, "derived_work")
+                _grant_phase(channel, cap, "derived_work")
                 Path({str(granted)!r}).touch()
                 time.sleep(30)
             """)
