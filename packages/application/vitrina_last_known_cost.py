@@ -19,6 +19,13 @@ from packages.application.shared_sku_cost import _validate as validate_shared_da
 from packages.application.web_vitrina_management_history import SOURCE, data_sheet, digest
 
 COST = "our_wb_unit_cost_rub"
+DAILY_FROM = "2026-12-25"
+DAILY_METHOD = "daily_previous_closed_wb_ff_v1"
+PRICE_GAPS = frozenset({
+    "wb_cost_coverage_incomplete", "no_inventory_weight_for_shared_cost",
+    "shared_cost_exact_date_missing", "shared_cost_sku_missing",
+    "component_capital_not_covered", "component_row_missing",
+})
 
 
 def _business_date(value: Any) -> str:
@@ -36,6 +43,151 @@ def _positive_finite(value: Any) -> Decimal | None:
     except (InvalidOperation, TypeError, ValueError):
         return None
     return number if number.is_finite() and number > 0 else None
+
+
+def previous_closed_cost(periods, *, effective_date, day, nm, reason, validated=None):
+    """One reporting quote, never a new book price. Periods belong to one pinned book.
+
+    Finance supplies an already validated immutable snapshot. The Ready builder
+    passes a set to validate each selected raw period once per build.
+    """
+    if (reason not in PRICE_GAPS or day < max(DAILY_FROM, effective_date)
+            or not nm.isdecimal() or int(nm) <= 0 or str(int(nm)) != nm):
+        return None
+    target = periods.get(day, {})
+    if target.get("reason") or (target and target.get("business_date") != day):
+        return None
+    for prior in sorted(periods, reverse=True):
+        if not effective_date <= prior < day:
+            continue
+        period = periods[prior]
+        row = period.get("rows", {}).get(nm)
+        if (period.get("business_date") != prior or period.get("status") != "closed"
+                or period.get("reason") or not period.get("version_id") or not row
+                or row.get("status") != "resolved" or str(row.get("nm_id")) != nm):
+            continue
+        if validated is not None and prior not in validated:
+            validate_shared_day(period)
+            validated.add(prior)
+        # Frozen snapshots use mapping proxies, including nested components.
+        data = json.loads(json.dumps(dict(row), default=dict))
+        digest = data.pop("source_digest", None)
+        unit = _positive_finite(data.get("unit_cost_rub"))
+        if not unit or fingerprint(data) != digest:
+            continue
+        return {"method": DAILY_METHOD, "quality": "management_estimate", "nm_id": nm,
+                "target_date": day, "reason": reason, "unit_cost_rub": format(unit, "f"),
+                "source_as_of_date": prior, "source_day_version_id": period["version_id"],
+                "source_digest": digest}
+    return None
+
+
+def bind_closed_costs(plan, book, days):
+    """Pin proxy operands separately from inventory, including when a date is absent."""
+    from packages.application.web_vitrina_management_history import INVENTORY_SOURCE
+    meta = plan.metadata or {}
+    pinned = dict(meta.get("daily_closed_costs", {}))
+    validated = set()
+    for day in days:
+        if day < DAILY_FROM or day not in plan.date_columns:
+            continue
+        pinned.pop(day, None)
+        if (not book or not book.get("active") or book.get("publication_error")
+                or day < book["effective_date"]):
+            continue
+        periods = book["shared_days"]
+        period = periods.get(day)
+        display = book["presentations"].get(day)
+        binding = meta.get("fbs_accounting_bindings", {}).get(day)
+        if period or display or binding:
+            if (not period or period.get("reason") or not display or display.get("pending_documents")
+                    or not binding or binding.get("source") != INVENTORY_SOURCE
+                    or not binding.get("book_version") or binding.get("date") != day
+                    or display["date"] != day or display["quality"] == "unavailable"
+                    or display["version_id"] != binding.get("presentation_version")
+                    or display["shared_cost_version"] != period["version_id"]):
+                continue
+        sheet = next((s for s in plan.sheets if s.sheet_name == "DATA_VITRINA"), None)
+        if not sheet:
+            continue
+        idx = plan.date_columns.index(day) + 2
+        quotes = {}
+        for row in sheet.rows:
+            scope, _, metric = row[1].partition("|")
+            if (not scope.startswith("SKU:") or metric != "orderCount" or len(row) <= idx
+                    or not _positive_finite(row[idx])):
+                continue
+            nm = scope[4:]
+            exact = period["rows"].get(nm) if period else None
+            if exact and exact.get("status") != "missing":
+                continue
+            reason = exact.get("reason") if exact else (
+                "shared_cost_sku_missing" if period else "shared_cost_exact_date_missing")
+            quote = previous_closed_cost(periods, effective_date=book["effective_date"],
+                day=day, nm=nm, reason=reason, validated=validated)
+            if quote:
+                quotes[nm] = quote
+        if quotes:
+            pinned[day] = {"binding": binding, "items": quotes}
+    if not pinned and "daily_closed_costs" not in meta:
+        return plan
+    return replace(plan, metadata={**meta, "daily_closed_costs": pinned})
+
+
+def proxy_quote(meta, day, scope, cell):
+    from packages.application.fbo_forward_cost_consumers import effects_for_day
+    from packages.application.web_vitrina_management_history import INVENTORY_SOURCE
+    nm = scope.removeprefix("SKU:")
+    source = meta.get("daily_closed_costs", {}).get(day, {})
+    quote = source.get("items", {}).get(nm)
+    binding = meta.get("fbs_accounting_bindings", {}).get(day)
+    if (not quote or day < DAILY_FROM or binding != source.get("binding")
+            or quote.get("method") != DAILY_METHOD or quote.get("target_date") != day
+            or quote.get("nm_id") != nm or not quote.get("source_digest")
+            or not quote.get("source_day_version_id") or not "0001-01-01" <= quote.get("source_as_of_date", "") < day
+            or not _positive_finite(quote.get("unit_cost_rub"))
+            or effects_for_day(meta.get("fbo_forward_cost_epochs", []), nm, day)):
+        return None
+    if binding:
+        if (cell.get("source") != INVENTORY_SOURCE or cell.get("source_as_of_date") != day
+                or cell.get("candidate_only") is not False or cell.get("state") != "unavailable"
+                or cell.get("management_value") not in ("", None)
+                or cell.get("source_version_id") != binding["presentation_version"]):
+            return None
+    elif cell or quote["reason"] != "shared_cost_exact_date_missing":
+        return None
+    return quote
+
+
+def estimate_label(quote):
+    return f'Оценка по цене WB+ФФ этого артикула за {quote["source_as_of_date"]}.'
+
+
+def display_closed_costs(rows, metadata, dates):
+    """Label only an empty SKU cell after all inventory and group calculations."""
+    pinned = metadata.get("daily_closed_costs", {})
+    if not pinned:
+        return rows
+    result = []
+    for row in rows:
+        if row.scope_kind == "SKU" and row.metric_key == COST:
+            scope = row.row_id.partition("|")[0]
+            for day in pinned.keys() & set(dates):
+                if row.values_by_date.get(day) not in ("", None):
+                    continue
+                proof = metadata["server_cell_presentation"].get(scope + "|proxy_profit_4_rub", {}).get(day, {})
+                quote = proxy_quote(metadata, day, scope, row.presentation_by_date.get(day, {}))
+                if not quote or proof.get("evidence", {}).get("closed_cost") != quote:
+                    continue
+                unit = quote["unit_cost_rub"]
+                cell = {"source": DAILY_METHOD, "source_as_of_date": quote["source_as_of_date"],
+                        "target_date": day, "source_provenance": quote, "management_value": unit,
+                        "tone": "warning", "state": "unconfirmed", "quality_state": "management_estimate",
+                        "quality_label": "Управленческая оценка", "reason": estimate_label(quote)}
+                row = replace(row, values_by_date={**row.values_by_date, day: float(unit)},
+                              presentation_by_date={**row.presentation_by_date, day: cell})
+        result.append(row)
+    return result
 
 
 def capture_source(runtime_dir: str | Path, *, dates: list[str], bundle_version: str) -> dict[str, Any]:

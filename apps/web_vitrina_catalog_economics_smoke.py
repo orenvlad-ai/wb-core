@@ -39,7 +39,93 @@ def set_value(plan, key, value):
     next(r for r in plan['sheets'][0]['rows'] if r[1] == key)[3] = value
 
 
+def previous_closed_cost():
+    from dataclasses import dataclass, replace
+    from apps.vitrina_last_known_cost_smoke import shared_day
+    from apps.fbs_inventory_presentation_smoke import row
+    from packages.application.day_sources import bind_material_inputs
+    from packages.application.fbs_snapshot_cost import fingerprint
+    from packages.application.vitrina_last_known_cost import COST, display_closed_costs, proxy_quote
+    from packages.application.web_vitrina_management_history import INVENTORY_SOURCE, recalculate_yesterday_envelope
+
+    @dataclass
+    class Plan:
+        date_columns: list
+        sheets: list
+        metadata: dict
+        as_of_date: str
+
+    @dataclass
+    class Sheet:
+        sheet_name: str
+        header: list
+        rows: list
+        row_count: int
+
+    prior, day, today = '2026-12-23', '2026-12-25', '2026-12-26'
+    cost_key, proxy = 'SKU:1|' + COST, 'SKU:1|proxy_profit_4_rub'
+    template = fixture()['sheets'][0]
+    template['header'][-1] = day
+    sheet = Sheet(**template, row_count=len(template['rows']))
+    price = next(r for r in sheet.rows if r[1] == cost_key)
+    price[-1] = ''
+    binding = dict(book_version='b', presentation_version='p', date=day, source=INVENTORY_SOURCE)
+    cost_cell = dict(source=INVENTORY_SOURCE, candidate_only=False, state='unavailable',
+                     source_as_of_date=day, source_version_id='p', management_value='')
+    meta = dict(fbs_accounting_bindings={day: binding}, server_cell_presentation={cost_key: {day: cost_cell}})
+    plan = Plan(sheet.header[2:], [sheet], meta, day)
+    base = shared_day(prior, {'1': ('resolved', '10')})
+    missing = shared_day(day, {'1': ('missing', '')})
+    sku = missing['rows']['1']
+    sku['reason'] = 'wb_cost_coverage_incomplete'
+    sku['source_digest'] = fingerprint({k: v for k, v in sku.items() if k != 'source_digest'})
+    missing['version_id'] = fingerprint({k: v for k, v in missing.items() if k != 'version_id'})
+    display = dict(date=day, quality='preliminary', version_id='p', shared_cost_version=missing['version_id'])
+    book = dict(active=True, effective_date=DAY, shared_days={prior: base, day: missing}, presentations={day: display})
+
+    def publish(original=plan, current=book):
+        bound = bind_material_inputs(original, None, now=None, business_day=today, book=current)
+        return recalculate_yesterday_envelope(bound, business_date=today, parameters=(P, P))
+
+    def cell(result, key=proxy):
+        return result.metadata['server_cell_presentation'][key][day]
+
+    before = deepcopy((plan, book))
+    result = publish()
+    assert before == (plan, book)
+    assert cell(result)['evidence']['closed_cost']['source_as_of_date'] == prior
+    assert cell(result)['quality_state'] == 'management_estimate' and prior in cell(result)['reason']
+    total = cell(result, 'TOTAL|total_proxy_profit_4_rub')
+    assert Decimal(total['management_value']) == 1188 and prior in total['reason']
+    assert cell(result, cost_key) == cost_cell and price[-1] == ''
+    raw = replace(row(COST), values_by_date={day: ''}, presentation_by_date={day: cost_cell})
+    visible, = display_closed_costs([raw], result.metadata, [day])
+    assert visible.values_by_date[day] == 10 and prior in visible.presentation_by_date[day]['reason']
+    assert not proxy_quote(result.metadata, day, 'SKU:2', cost_cell)
+    assert not proxy_quote(result.metadata, day, 'SKU:1', dict(cost_cell, source_version_id='stale'))
+    effect = dict(effect_id='forward', nm_id=1, posted_at=day + 'T11:00:00Z')
+    assert not proxy_quote(dict(result.metadata, fbo_forward_cost_epochs=[effect]), day, 'SKU:1', cost_cell)
+    for other in (None, dict(book, active=False), dict(book, publication_error={'invalid_from_date': day}),
+                  dict(book, presentations={day: dict(display, pending_documents=['a'])}),
+                  dict(book, shared_days={day: missing, today: shared_day(today, {'1': ('resolved', '37')})})):
+        assert cell(publish(result, other))['state'] == 'unavailable'
+    empty = dict(book, shared_days={prior: base}, presentations={})
+    assert cell(publish(replace(plan, metadata={}), empty))['evidence']['closed_cost']['source_as_of_date'] == prior
+    partial = deepcopy(plan)
+    partial.metadata['server_cell_presentation']['SKU:1|ads_sum'] = {day: dict(quality_state='partial', reason='ads gap')}
+    info = cell(publish(partial))
+    assert info['quality_state'] == 'partial' and 'ads gap' in info['reason'] and prior in info['reason']
+    # A later exact cost supersedes the pinned estimate even on a repeated build.
+    book['shared_days'][day] = exact = shared_day(day, {'1': ('resolved', '15')})
+    display['shared_cost_version'] = exact['version_id']
+    cell(result, cost_key).update(management_value='15', state='unconfirmed')
+    repaired = publish(result)
+    assert Decimal(cell(repaired)['management_value']) == 28
+    assert 'closed_cost' not in cell(repaired)['evidence'] and not repaired.metadata['daily_closed_costs']
+
+
 def main():
+    previous_closed_cost()
     original = fixture()
     plan = recalculate_current(original, business_date=DAY, parameters=(P, P))
     v = values(plan)

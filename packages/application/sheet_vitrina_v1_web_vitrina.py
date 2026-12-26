@@ -827,6 +827,8 @@ class SheetVitrinaV1WebVitrinaBlock:
         if management_book_mode:
             rows = apply_intake_cost(rows, runtime=self.runtime, metadata=snapshot.metadata or {},
                                      dates=intake_dates)
+            from packages.application.vitrina_last_known_cost import display_closed_costs
+            rows = display_closed_costs(rows, snapshot.metadata or {}, intake_dates)
         if day_coverage:
             from packages.application.metric_completeness import apply_day_coverage
             rows = apply_day_coverage(rows, by_date=day_coverage, today=current_business_date_iso(now),

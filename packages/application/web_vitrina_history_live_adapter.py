@@ -344,6 +344,25 @@ def _ready_dependency(epoch, contract):
     quotes = contract.get("reviewed_quote_scope_transition", {})
     if not isinstance(quotes, dict):
         return epoch
+    # Quotes are pinned during a new Ready build. The daily diagnostic has
+    # its own Finance receipt. Neither changes an unrelated stored date.
+    closed = contract.get("closed_cost_estimates_transition", {})
+    if not isinstance(closed, dict):
+        return epoch
+    if revision == closed.get("to"):
+        prior = closed.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "day_sources", "fbs_accounting_runtime", "sheet_vitrina_v1_web_vitrina",
+            "vitrina_economics", "vitrina_last_known_cost", "wb_finance_daily",
+            "wb_finance_weekly", "web_vitrina_history_live_adapter")}
+        if (set(closed) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != closed["from"] or revision != quotes.get("to"):
+            return epoch
     if revision == quotes.get("to"):
         prior = quotes.get("previous_hashes")
         expected = {"packages/application/wb_finance_daily.py",

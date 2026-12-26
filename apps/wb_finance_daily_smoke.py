@@ -632,6 +632,79 @@ def _full_visible_repair_before_fetch_contract() -> None:
         assert by_day[days[1].isoformat()]["status"] != "stale_projection"
 
 
+def _previous_closed_cost_contract() -> None:
+    from contextlib import closing
+    from apps.vitrina_last_known_cost_smoke import shared_day, save_book
+    from packages.application.fbs_snapshot_cost import fingerprint
+    from packages.application.fbs_accounting_runtime import load_shared
+
+    day = date(2027, 1, 5)
+    target = day.isoformat()
+    before, prior, future = "2027-01-02", "2027-01-04", "2027-01-06"
+    rows = [dict(r, rrDate=target, saleDt=target) for r in _rows(day)[:2]]
+    periods = {before: shared_day(before, {"101": ("resolved", "12.34")}),
+               prior: shared_day(prior, {"102": ("resolved", "88")}),
+               future: shared_day(future, {"101": ("resolved", "99")})}
+    with TemporaryDirectory(prefix="wb-closed-pricing-") as tmp:
+        root = Path(tmp)
+        block = WbFinanceDailyBlock(root, seller_id="seller",
+            now_factory=lambda: NOW.replace(year=2027, month=1, day=6))
+        block.ensure_schema()
+        _seed_canonical_cost(block.db_path)
+        block._store_complete_raw(day, rows, "sha256:test")
+
+        def latest():
+            return block.build_daily_payload()["days"][-1]
+
+        def reprice():
+            block.project_pointer(day)
+            return latest()
+
+        save_book(root, periods)
+        first = reprice()
+        assert first["metrics"]["cogs"] == "24.6800", first
+        usage = first["cost_coverage"]["previous_closed_wb_ff_estimates"][target]["101"]
+        assert (usage["sales"], usage["returns"], usage["source_as_of_date"]) == (3, 1, before)
+        assert first["cost_coverage"]["estimated_units"] == 4
+        with closing(block._connect_daily_read()) as reader:
+            assert block._calculate_cogs(reader, rows, day)["unmatched_units"] == 4
+            assert block._prepare_projection(reader, day)["sales_breakdown"]["items"][0][2] == "estimated"
+
+        periods[target] = shared_day(target, {"101": ("missing", "")})
+        item = periods[target]["rows"]["101"]
+        item["reason"] = "wb_cost_coverage_incomplete"
+        item["source_digest"] = fingerprint({k: v for k, v in item.items() if k != "source_digest"})
+        periods[target]["version_id"] = fingerprint({k: v for k, v in periods[target].items() if k != "version_id"})
+        save_book(root, periods)
+        assert latest()["status"] == "stale_projection"
+        assert reprice()["metrics"]["cogs"] == "24.6800"
+        periods[prior] = shared_day(prior, {"101": ("resolved", "15.67891")})
+        save_book(root, periods)
+        assert latest()["status"] == "stale_projection"
+        assert reprice()["metrics"]["cogs"] == "31.3578"
+        effects = [{"effect_id": "forward", "nm_id": 101, "posted_at": target + "T10:00:00Z"}]
+        with patch("packages.application.fbo_forward_cost_consumers.load_effects", return_value=effects):
+            assert latest()["status"] == "stale_projection"
+            with closing(block._connect_daily_read()) as reader:
+                assert block._prepare_projection(reader, day)["coverage"]["unmatched_units"] == 4
+        save_book(root, periods, publication_error={"invalid_from_date": target})
+        assert latest()["status"] == "stale_projection"
+        assert reprice()["cost_coverage"]["unmatched_units"] == 4
+        save_book(root, {d: periods[d] for d in (target, future)})
+        assert reprice()["cost_coverage"]["unmatched_units"] == 4
+        save_book(root, periods)
+        assert reprice()["cost_coverage"]["estimated_units"] == 4
+        periods[target] = shared_day(target, {"101": ("resolved", "19.87")})
+        save_book(root, periods)
+        assert latest()["status"] == "stale_projection"
+        block.repair_visible_projections()
+        actual = latest()
+        assert actual["metrics"]["cogs"] == "39.7400"
+        assert actual["cost_coverage"]["estimated_units"] == 0
+        assert "previous_closed_wb_ff_estimates" not in actual["cost_coverage"]
+        assert load_shared(root).resolve(nm_id="101", operation_date=day)["unit_cost_rub"] == "19.87"
+
+
 def main() -> None:
     _spp_contract()
     _daily_contract()
@@ -641,6 +714,7 @@ def main() -> None:
     _weekly_refresh_wiring_contract()
     _scoped_cost_freshness_contract()
     _reviewed_daily_cost_contract()
+    _previous_closed_cost_contract()
     _full_visible_repair_before_fetch_contract()
     print("wb_finance_daily: ok -> SPP, 204/429, replay, parity, cost freshness, allocation, due policy")
 
