@@ -136,8 +136,62 @@ def previous_closed_cost():
     assert 'closed_cost' not in cell(repaired)['evidence'] and not repaired.metadata['daily_closed_costs']
 
 
+def revised_intake_cost():
+    """A new binding for the same intake must not select an older closed price."""
+    from contextlib import closing
+    import sqlite3
+    from unittest.mock import patch
+    from apps import day_totals_link_smoke as link, fbs_accounting_historical_revision_smoke as inventory
+    from packages.application import day_capital_sources, fbs_accounting_runtime as accounting
+    from packages.application import fbs_accounting_historical_publication as publication
+    from packages.application import web_vitrina_management_history as history
+    from packages.application.fbs_snapshot_cost import fingerprint
+    from packages.application.vitrina_last_known_cost import bind_closed_costs, COST
+    from packages.contracts.sheet_vitrina_v1 import (SheetVitrinaV1Envelope, SheetVitrinaWriteTarget,
+                                                     SheetVitrinaV1TemporalSlot)
+    day, today = '2026-12-25', '2026-12-26'
+    with closing(sqlite3.connect(':memory:')) as conn, patch.object(inventory, 'BASE', '2026-12-24'), \
+            patch.object(link, 'DAY', day), patch.object(history, 'dated_parameters', return_value=(P, P)):
+        conn.row_factory = sqlite3.Row
+        book, _ = inventory.saved_book(end=today, basis=[
+            ('A', 101, 1000, '100'), ('B', 101, 1000, '200'), ('A', 102, 1000, '200'), ('B', 102, 1000, '200')])
+        link.intake_balance(conn, book)
+        conn.execute('PRAGMA query_only=ON')
+        wb = book['wb_days'][day]
+        wb['rows'][0].update(status='missing')
+        wb['source_digest'] = fingerprint({k: v for k, v in wb.items() if k != 'source_digest'})
+        book['shared_days'][day] = inventory.build_shared_cost_day(book['state'], wb, day)
+        book['presentations'][day] = inventory.FbsInventorySnapshot(fbs_state=book['state'], wb_capture=wb,
+            retained=book['retained_days'][day], day=day).payload()
+        dates = [day, today]
+        rows = [['SKU', f'SKU:{n}|{k}', v, v] for n in (101, 102) for k, v in
+                (('orderSum', 1000), ('orderCount', 2), ('ads_sum', 5), (COST, ''))]
+        rows.append(['TOTAL', 'TOTAL|total_proxy_profit_4_rub', '', ''])
+        data = SheetVitrinaWriteTarget('DATA_VITRINA', 'A1', 'A1:D10', 'A:D', 'replace', False,
+                                     ['label', 'key', *dates], rows, len(rows), 4)
+        status = SheetVitrinaWriteTarget('STATUS', 'A1', 'A1:A2', 'A:A', 'replace', False, ['test'], [['ok']], 1, 1)
+        plan = SheetVitrinaV1Envelope('v1', 'test', day, dates,
+            [SheetVitrinaV1TemporalSlot(d, d, d) for d in dates], {}, [data, status], metadata={})
+        target = {'bundle_version': 'b', 'as_of_date': day}
+        now = datetime.fromisoformat(today + 'T19:01:00+00:00')
+        plan = accounting.materialize(plan, runtime_dir=None, now=now, book=book,
+                                      book_version=fingerprint(book), ready_target=target)
+        receipt = day_capital_sources.bound_capital(conn, day, {'requested_nm_ids': [101, 102]},
+            plan.metadata['fbs_accounting_bindings'][day], book)
+        plan.metadata['day_sources_v1'] = {day: {'own_product_capital': receipt}}
+        plan = history.recalculate_yesterday_envelope(bind_closed_costs(plan, book, {day}),
+                                                     business_date=today, parameters=(P, P))
+        new = dict(book, revision_note='new book')
+        fresh = publication.materialize_exact_dates(plan, book=new, version=fingerprint(new), runtime_dir=None,
+            target=target, dates=[day], now=now, connection=conn)
+        for saved in (plan, fresh):
+            info = saved.metadata['server_cell_presentation']['SKU:101|proxy_profit_4_rub'][day]
+            assert 'intake_cost' in info['evidence'] and Decimal(info['management_value']) == 331, info
+
+
 def main():
     previous_closed_cost()
+    revised_intake_cost()
     original = fixture()
     plan = recalculate_current(original, business_date=DAY, parameters=(P, P))
     v = values(plan)

@@ -1441,5 +1441,6 @@ def bind_material_inputs(plan, conn, *, now, business_day, book, evidence_reader
                     "reason": "invalid_inventory_operands", "failure": type(error).__name__}
     from packages.application.vitrina_last_known_cost import bind_closed_costs
     plan = replace(plan, metadata={**plan.metadata, "day_sources_v1": dates}) if dates else plan
-    return bind_closed_costs(plan, book, {business_day, getattr(plan, "as_of_date", business_day),
-                                         (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()})
+    yesterday = (date.fromisoformat(business_day) - timedelta(days=1)).isoformat()
+    targets = {business_day, yesterday, getattr(plan, "as_of_date", None) or business_day}
+    return bind_closed_costs(plan, book, targets, connection=conn)

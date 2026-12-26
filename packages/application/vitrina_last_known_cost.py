@@ -82,13 +82,16 @@ def previous_closed_cost(periods, *, effective_date, day, nm, reason, validated=
     return None
 
 
-def bind_closed_costs(plan, book, days):
+def bind_closed_costs(plan, book, days, *, connection=None):
     """Pin proxy operands separately from inventory, including when a date is absent."""
     from packages.application.web_vitrina_management_history import INVENTORY_SOURCE
-    meta = plan.metadata or {}
+    from packages.application.day_capital_sources import bound_capital
+    meta = plan.metadata if plan.metadata is not None else {}
+    sources = dict(meta.get("day_sources_v1", {}))
+    rebound = False
     pinned = dict(meta.get("daily_closed_costs", {}))
     validated = set()
-    for day in days:
+    for day in sorted(days):
         if day < DAILY_FROM or day not in plan.date_columns:
             continue
         pinned.pop(day, None)
@@ -106,6 +109,17 @@ def bind_closed_costs(plan, book, days):
                     or display["date"] != day or display["quality"] == "unavailable"
                     or display["version_id"] != binding.get("presentation_version")
                     or display["shared_cost_version"] != period["version_id"]):
+                continue
+            # A historical book refresh can invalidate the previous intake
+            # binding without changing the shipment. Recheck it before pricing.
+            capital = sources.get(day, {}).get("own_product_capital")
+            if capital and capital.get("binding") != binding:
+                if connection is None or not capital.get("binding") or not capital.get("fresh"):
+                    continue
+                capital = bound_capital(connection, day, capital, binding, book)
+                sources[day] = {**sources[day], "own_product_capital": capital}
+                rebound = True
+            if capital and not capital.get("fresh"):
                 continue
         sheet = next((s for s in plan.sheets if s.sheet_name == "DATA_VITRINA"), None)
         if not sheet:
@@ -129,9 +143,11 @@ def bind_closed_costs(plan, book, days):
                 quotes[nm] = quote
         if quotes:
             pinned[day] = {"binding": binding, "items": quotes}
-    if not pinned and "daily_closed_costs" not in meta:
-        return plan
-    return replace(plan, metadata={**meta, "daily_closed_costs": pinned})
+    if rebound:
+        meta = {**meta, "day_sources_v1": sources}
+    if pinned or "daily_closed_costs" in meta:
+        meta = {**meta, "daily_closed_costs": pinned}
+    return replace(plan, metadata=meta) if meta is not plan.metadata else plan
 
 
 def proxy_quote(meta, day, scope, cell):
