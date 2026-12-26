@@ -189,8 +189,10 @@ class HandoffTests(unittest.TestCase):
             def wrapped(mode, now, anchor):
                 calls.append(mode)
                 if mode == 'portion':
-                    def lose(channel):
-                        receive(channel)
+                    def lose(channel, **kw):
+                        reply = receive(channel, **kw)
+                        if "phase" in reply:
+                            return reply
                         raise HistoryDelegationError('fixture_lost_after_commit')
                     with patch.object(supervisor, 'receive_message', side_effect=lose):
                         return invoke(mode, now, anchor)

@@ -129,6 +129,24 @@ def prepared_backfill_fixture():
 
 
 class TypedInventoryTests(unittest.TestCase):
+    def test_checked_prepared_book_hashed_once_and_changed_candidate_refused(self):
+        day = DAYS[0]
+        book = book_fixture([1, 2])
+        target = {'bundle_version': 'b', 'as_of_date': day}
+        proof = binding(book, day, target)
+        plan = replace(plan_fixture([1, 2], day), metadata={'fbs_accounting_bindings': {day: proof}})
+        with patch.object(accounting, 'book_fingerprint', wraps=accounting.book_fingerprint) as hashed:
+            result = resolve_plan_quantities(plan, day=day, prepared_book=book,
+                                             ready_target=target, require_closed=True)
+            hashed.assert_called_once_with(book)
+        self.assertEqual(result, self.operands(book))
+        changed = {**book, 'prepared_at': 'changed'}
+        with self.assertRaisesRegex(ValueError, 'bound_book_required'):
+            resolve_plan_quantities(plan, day=day, prepared_book=changed, ready_target=target)
+        with self.assertRaisesRegex(ValueError, 'book_binding_mismatch'):
+            bound_book_quantities(book=changed, book_version=fingerprint(book), binding=proof,
+                                  target=target, day=day)
+
     def operands(self, book=None, day=DAYS[0], nms=None):
         book = book or book_fixture(nms or [1,2])
         target = {'bundle_version': 'b', 'as_of_date': day}
