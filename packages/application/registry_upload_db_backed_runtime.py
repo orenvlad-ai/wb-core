@@ -610,6 +610,10 @@ class RegistryUploadDbBackedRuntime:
             # Freeze sealed dates now and evaluate the incoming evidence on its own.
             plan = preserve_ready(conn, expected, plan, sealed_only=True)
             if not _retained_closed_replay:
+                if (degraded is None and plan.as_of_date < publication_date
+                        and (management_cutoff is None or plan.as_of_date >= management_cutoff)):
+                    from packages.application.day_publication_retention import reprice_retained
+                    plan = reprice_retained(plan, conn, book, expected.plan_json)
                 from packages.application.day_material_coverage import attach_final_coverage
                 plan = attach_final_coverage(plan, runtime=self, state=current_state, connection=conn,
                                              business_day=publication_date)

@@ -354,6 +354,24 @@ def _ready_dependency(epoch, contract):
     resources = contract.get("cycle_resources_transition", {})
     if not isinstance(resources, dict):
         return epoch
+    # Only a newly priced Ready column can replace a retained projection.
+    # Reading an unchanged date grants no permission to revise its reports.
+    pricing = contract.get("retained_proxy_cost_transition", {})
+    if not isinstance(pricing, dict):
+        return epoch
+    if revision == pricing.get("to"):
+        prior = pricing.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "day_capital_sources", "day_publication_retention", "vitrina_economics",
+            "vitrina_last_known_cost", "web_vitrina_history_live_adapter")}
+        if (set(pricing) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != pricing["from"] or revision != resources.get("to"):
+            return epoch
     if revision == resources.get("to"):
         prior = resources.get("previous_hashes")
         expected = {"packages/application/fbs_accounting_runtime.py",

@@ -224,6 +224,12 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
             put('TOTAL|proxy_margin_per_unit_rub_total', profit / qty if qty else None, evidence)
         coverage[str(version)] = evidence['evidence']
     working['metadata'].setdefault('catalog_economics_coverage', {})[day] = coverage
+    # A dated inventory revision can replace the last estimate with an exact
+    # price. Refresh the existing projection proof on the same retained day.
+    from packages.application.day_publication_retention import _REPRICED, _signature
+    pricing = working['metadata'].get(_REPRICED, {})
+    if day in pricing and p4:
+        pricing[day] = _signature(day, {key: row[index] for key, row in rows.items()}, p4.buyout_rate)
     return working
 
 

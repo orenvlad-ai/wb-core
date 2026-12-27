@@ -18,6 +18,8 @@ BUYOUT = 'buyoutPercent'
 RETAINED = 'publication_retention_by_date'
 _CTR_SCOPES = 'publication_ctr_scopes'
 _SCOPED_ADS = 'reviewed_ads_replacement'
+_REPRICED = 'retained_proxy_pricing_v1'
+_INPUTS = ('orderCount', 'orderSum', 'ads_sum')
 _FUNNEL_TOTALS = ('|total_open_card_count', '|total_view_count')
 _FIELDS = {
     FUNNEL: ('orderCount', 'orderSum', 'open_card_count', 'cartCount', 'addToWishlistCount'),
@@ -165,6 +167,121 @@ def ads_operands(rows):
             and rid.partition('|')[2] in (*AD_VALUES, 'orderSum', 'orderCount') and _number(value)}
 
 
+def _proxy_values(rows, *, inputs):
+    """History can add empty structural rows. Zero is a measured value."""
+    return {rid: float(value) for rid, value in rows.items() if _number(value) and (
+        rid.startswith('SKU:') and rid.partition('|')[2] in (_INPUTS if inputs else PROXY)
+        or not inputs and rid.startswith('TOTAL|') and rid.partition('|')[2] in PROXY_TOTALS)}
+
+
+def _signature(day, values, buyout_rate):
+    rate = float(buyout_rate)
+    return dict(rate=rate, digest=digest(canonical(
+        [day, rate, _proxy_values(values, inputs=True), _proxy_values(values, inputs=False)])))
+
+
+def reprice_retained(plan, conn, book, previous_json):
+    """Price the accepted orders, not the failed retry's observations.
+
+    The first protection pass has restored the original inputs AND their old
+    dependent projections. Rebind prices after that pass, before coverage and
+    the final seal checks. Never make a missing input or rejected report fresh.
+    """
+    from dataclasses import asdict, replace
+    from packages.application.vitrina_last_known_cost import DAILY_FROM, bind_closed_costs
+    from packages.application.vitrina_economics import project_catalog_economics
+    from packages.application.web_vitrina_management_history import data_sheet, dated_parameters
+    day, meta = plan.as_of_date, plan.metadata or {}
+    issues = meta.get(RETAINED, {}).get(day, {})
+    affected = {k: issues[k].get('report') for k in (FUNNEL, 'ads_compact') if k in issues}
+    if (day < DAILY_FROM or day not in plan.date_columns or not affected or not all(affected.values())
+            or not previous_json or not book or not book.get('active') or book.get('publication_error')):
+        return plan
+    bound = bind_closed_costs(plan, book, {day}, connection=conn)
+    total = 'TOTAL|total_proxy_profit_4_rub'
+    old = meta.get('server_cell_presentation', {}).get(total, {}).get(day, {}).get('evidence', {})
+    if not (bound.metadata.get('daily_closed_costs', {}).get(day) or old.get('closed_cost_dates')
+            or old.get('preliminary_scope') or old.get('missing_scope')):
+        return plan
+    original = data_sheet(json.loads(previous_json))
+    previous_index = original['header'].index(day)
+    prior = _proxy_values({r[1]: r[previous_index] for r in original['rows']}, inputs=True)
+    parameters = dated_parameters(conn, day)
+    if not parameters or not parameters[1]:
+        return plan
+    payload = asdict(bound)
+    idx = data_sheet(payload)['header'].index(day)
+    before = {r[1]: r[idx] for r in data_sheet(payload)['rows']}
+    if not prior or prior != _proxy_values(before, inputs=True):
+        return plan
+    revised = project_catalog_economics(payload, day=day, parameters=parameters)
+    sheet = data_sheet(revised)
+    after = {r[1]: r[idx] for r in sheet['rows']}
+    # Price recovery never permits the loss of an accepted projection.
+    if (not _number(after.get(total))
+            or _proxy_values(before, inputs=False).keys() - _proxy_values(after, inputs=False).keys()):
+        return plan
+    final = revised['metadata']
+    coverage = final['catalog_economics_coverage'][day]['4']
+    # A previously priced SKU may move from quote to intake to exact, never
+    # in reverse. An older reporting day is also a loss of price evidence.
+    for scope in coverage['eligible_scope']:
+        if not _number(before.get(scope + '|proxy_profit_4_rub')):
+            continue
+        was = old.get('closed_cost_dates', {}).get(scope)
+        now = coverage.get('closed_cost_dates', {}).get(scope)
+        if now and (not was or now < was):
+            return plan
+        if scope in coverage.get('preliminary_scope', ()) and not was and scope not in old.get('preliminary_scope', ()):
+            return plan
+    final.setdefault(_REPRICED, {})[day] = _signature(day, after, parameters[1].buyout_rate)
+    return replace(plan, metadata=final, sheets=[
+        replace(s, rows=sheet['rows'], row_count=len(sheet['rows'])) if s.sheet_name == 'DATA_VITRINA'
+        else s for s in plan.sheets])
+
+
+def _priced_groups(before, after, groups, rate):
+    """Groups are compiled from the verified SKU rows and do not exist in Ready."""
+    keys = {k for k in before.keys() | after.keys() if k.startswith('GROUP:') and _field(k) in _PROXY}
+    if not keys:
+        return True
+    if not groups or any(_number(before.get(k)) and not _number(after.get(k)) for k in keys):
+        return False
+    for prefix in {k.partition('|')[0] for k in keys}:
+        members = ['SKU:' + nm + '|' for nm, group in groups.items()
+                   if group == 'group:' + prefix[6:] and _number(after.get('SKU:' + nm + '|proxy_profit_4_rub'))]
+        if any(not _number(after.get(s + key)) for s in members for key in _INPUTS):
+            return False
+        profit = sum(after[s + 'proxy_profit_4_rub'] for s in members) if members else None
+        revenue = sum(after[s + 'orderSum'] for s in members) * rate
+        quantity = sum(after[s + 'orderCount'] for s in members) * rate
+        expected = (profit, profit / revenue if revenue else None, profit / quantity if quantity else None)
+        for metric, value in zip(PROXY_TOTALS, expected):
+            key = prefix + '|' + metric
+            if key not in keys:
+                continue
+            actual = after.get(key)
+            if value is None:
+                if actual not in (None, ''):
+                    return False
+            elif not _number(actual) or not math.isclose(actual, value, rel_tol=1e-12, abs_tol=1e-8):
+                return False
+    return True
+
+
+def _same_priced_inputs(previous, unit, proof):
+    """Even a genuine Ready witness cannot license changed or swapped inputs."""
+    if (not isinstance(proof, dict) or not _number(proof.get('rate')) or proof['rate'] <= 0
+            or previous.get('dated_group_ids') != unit.get('dated_group_ids')):
+        return False
+    before, after = ({k: obj['cells'][k][0] for k in obj['members']} for obj in (previous, unit))
+    raw = _proxy_values(before, inputs=True)
+    return (bool(raw) and raw == _proxy_values(after, inputs=True)
+            and _proxy_values(before, inputs=False).keys() <= _proxy_values(after, inputs=False).keys()
+            and proof == _signature(unit['date'], after, proof['rate'])
+            and _priced_groups(before, after, unit.get('dated_group_ids'), proof['rate']))
+
+
 def _ads_evidence(conn, day, key, marker):
     """The marker alone grants nothing. Check both persisted images in this snapshot."""
     if not marker or not marker.get('archive_object') or marker.get('kind') != 'incomplete' or key[1] != day:
@@ -191,15 +308,18 @@ def ready_evidence(runtime, day, key):
     if not key:
         return {}, {}
     with readonly(runtime.db_path) as conn:
-        row = conn.execute(f"""SELECT json_extract(plan_json, ?, ?, '$.metadata.sku_catalog_scopes', ?) FROM {TABLE}
+        row = conn.execute(f"""SELECT json_extract(plan_json, ?, ?, '$.metadata.sku_catalog_scopes', ?, ?) FROM {TABLE}
             WHERE bundle_version=? AND as_of_date=?""",
             (f'$.metadata.{RETAINED}."{day}"', f'$.metadata.day_sources_v1."{day}"',
-             f'$.metadata.ads_partial_publications."{day}"', *key)).fetchone()
+             f'$.metadata.ads_partial_publications."{day}"', f'$.metadata.{_REPRICED}."{day}"', *key)).fetchone()
         if not row:
             raise ReadyPublicationConflict('day_ready_binding_missing')
-        issues, reports, catalog, marker = json.loads(row[0])
+        issues, reports, catalog, marker, pricing = json.loads(row[0])
         proof = _ads_evidence(conn, day, key, marker)
     reports = reports or {}
+    reports.pop(_REPRICED, None)
+    if key[1] == day and pricing:
+        reports[_REPRICED] = pricing
     reports.pop(_SCOPED_ADS, None)
     if proof:
         reports[_SCOPED_ADS] = proof
@@ -507,6 +627,7 @@ def protect_rolling(store, old, unit, *, business_day, deadline, issues, reports
         unit['publication_reports'] = witnesses
     else:
         unit.pop('publication_reports', None)
+    repriced = _same_priced_inputs(previous, unit, reports.get(_REPRICED))
     diagnostics = {}
     for rid in common:
         sources = dependencies(rid)
@@ -514,7 +635,7 @@ def protect_rolling(store, old, unit, *, business_day, deadline, issues, reports
             continue
         reason = next((rejected[k] for k in sources if k in rejected), None)
         if _field(rid) in _PROXY:
-            if reason:
+            if reason and not repriced:
                 diagnostics[rid] = reason
             continue
         if not reason and _number(prior[rid][0]) and current[rid][0] in (None, ''):

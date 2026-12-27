@@ -91,7 +91,9 @@ def preliminary_cost(metadata, day, scope, cell):
     """Only the same bound, unavailable cell may use the independently witnessed estimate."""
     from packages.application.vitrina_economics import number as decimal_value
 
-    source = metadata.get("day_sources_v1", {}).get(day, {}).get("own_product_capital", {})
+    source = metadata.get("day_sources_v1", {}).get(day, {}).get("own_product_capital")
+    if source is None:
+        source = metadata.get("daily_closed_costs", {}).get(day, {}).get("intake", {})
     binding = metadata.get("fbs_accounting_bindings", {}).get(day, {})
     proof = source.get("preliminary", {}).get(scope.removeprefix("SKU:"), {})
     if (not proof or not source.get("fresh") or binding != source.get("binding")

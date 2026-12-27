@@ -127,6 +127,7 @@ def previous_closed_cost():
     partial.metadata['server_cell_presentation']['SKU:1|ads_sum'] = {day: dict(quality_state='partial', reason='ads gap')}
     info = cell(publish(partial))
     assert info['quality_state'] == 'partial' and 'ads gap' in info['reason'] and prior in info['reason']
+    retained_cost(publish(partial, None), partial, book, day, today)
     # A later exact cost supersedes the pinned estimate even on a repeated build.
     book['shared_days'][day] = exact = shared_day(day, {'1': ('resolved', '15')})
     display['shared_cost_version'] = exact['version_id']
@@ -134,6 +135,88 @@ def previous_closed_cost():
     repaired = publish(result)
     assert Decimal(cell(repaired)['management_value']) == 28
     assert 'closed_cost' not in cell(repaired)['evidence'] and not repaired.metadata['daily_closed_costs']
+
+
+def retained_cost(old, candidate, book, day, today):
+    """A missing retry restores real orders. Only their cost projection may change."""
+    from contextlib import closing
+    from dataclasses import asdict
+    import sqlite3
+    from unittest.mock import patch
+    from packages.application import day_publication_retention as retention
+    from packages.application.day_publication_protection import preserve_ready
+    from packages.application.ready_publication import ExpectedReady, TABLE
+    from packages.application.web_vitrina_management_history import recalculate_dated_proxy
+    from packages.application.vitrina_last_known_cost import bind_closed_costs
+    old.metadata['day_sources_v1'] = {day: {retention.FUNNEL: dict(
+        source_key=retention.FUNNEL, column_date=day, source_as_of_date=day, version='original',
+        source_observed_at=today + 'T11:00:00Z', fresh=True, response_complete=True)}}
+    prior = json.dumps(asdict(old))
+    expected = ExpectedReady('bundle', day, prior)
+    failed = deepcopy(candidate)
+    order, profit = 'SKU:1|orderCount', 'SKU:1|proxy_profit_4_rub'
+    total = 'TOTAL|total_proxy_profit_4_rub'
+    next(r for r in failed.sheets[0].rows if r[1] == order)[3] = ''
+    with closing(sqlite3.connect(':memory:')) as conn, \
+            patch('packages.application.day_capital_sources.bound_capital', return_value={'fresh': True}), \
+            patch('packages.application.web_vitrina_management_history.dated_parameters', return_value=(P, P)):
+        saved = preserve_ready(conn, expected, failed, sealed_only=True)
+        assert values(asdict(saved))[order] == 2 and values(asdict(saved))[profit] == ''
+        reprice = lambda plan: retention.reprice_retained(plan, conn, book, prior)
+        revised = reprice(saved)
+        assert revised == reprice(revised)
+        assert reprice(failed) == failed
+        moved = deepcopy(saved)
+        next(r for r in moved.sheets[0].rows if r[1] == 'SKU:1|ads_sum')[3] += 1
+        assert reprice(moved) == moved
+        assert retention.reprice_retained(saved, conn, None, prior) is saved
+        assert values(asdict(revised))[total] == 1188 and values(asdict(revised))[profit] == 36
+        detail = revised.metadata['server_cell_presentation'][profit][day]
+        assert 'ads gap' in detail['reason'] and '2026-12-23' in detail['reason']
+        assert 'day_sources_v1' not in revised.metadata
+        with patch('packages.application.day_publication_retention.readonly', return_value=conn):
+            conn.execute(f'CREATE TABLE {TABLE}(bundle_version,as_of_date,plan_json)')
+            conn.execute(f'INSERT INTO {TABLE} VALUES(?,?,?)', ('bundle', day, json.dumps(asdict(revised))))
+            issues, reports = retention.ready_evidence(SimpleNamespace(db_path=''), day, ('bundle', day))
+
+    group = 'GROUP:clean|total_proxy_profit_4_rub'
+    def unit(payload):
+        data = values(payload)
+        data[group] = data[profit] if data[profit] != '' else ''
+        data['GROUP:clean|proxy_margin_4_pct_total'] = data['SKU:1|proxy_margin_4_pct']
+        data['GROUP:clean|proxy_margin_per_unit_rub_total'] = data['SKU:1|proxy_margin_per_unit_rub']
+        return dict(date=day, accepted_ready_available=True, members=list(data), dated_group_ids={'1': 'group:clean'},
+                    cells={key: [value] for key, value in data.items()})
+
+    previous = unit(asdict(old))
+    previous['publication_reports'] = {retention.FUNNEL: issues[retention.FUNNEL]['report']}
+    def protect(current, proof=reports):
+        with patch('packages.application.owned_history_native_ack._object', return_value=previous):
+            result = retention.protect_rolling(SimpleNamespace(day_catalogs=lambda _: {day: None}),
+                {'days': {day: 'old'}}, current, business_day=today, deadline=None, issues=issues, reports=proof)
+        return result['cells'][total][0]
+
+    assert protect(unit(asdict(revised))) == 1188
+    assert protect(unit(asdict(revised)), {}) == 1152
+    for key in (order, 'SKU:2|ads_sum', profit, total, group,
+                'GROUP:clean|proxy_margin_4_pct_total', 'GROUP:clean|proxy_margin_per_unit_rub_total'):
+        damaged = unit(asdict(revised))
+        damaged['cells'][key][0] += 1
+        assert protect(damaged) == 1152
+    for value in ('', 9999):
+        damaged = unit(asdict(revised))
+        damaged['cells'][group][0] = value
+        assert protect(damaged) == 1152
+    changed = unit(asdict(revised))
+    changed['dated_group_ids']['1'] = 'group:other'
+    assert protect(changed) == 1152
+    # Exact replacement with no remaining estimate refreshes the signature.
+    exact = bind_closed_costs(revised, None, {day})
+    price = 'SKU:1|our_wb_unit_cost_rub'
+    exact.metadata['server_cell_presentation'][price][day].update(state='unconfirmed', management_value='15')
+    fresh = recalculate_dated_proxy(asdict(exact), day=day, parameters=(P, P), operation_id='exact')['plan']
+    witness = fresh['metadata'][retention._REPRICED][day]
+    assert protect(unit(fresh), {retention._REPRICED: witness}) == 1180
 
 
 def revised_intake_cost():
@@ -155,6 +238,7 @@ def revised_intake_cost():
         conn.row_factory = sqlite3.Row
         book, _ = inventory.saved_book(end=today, basis=[
             ('A', 101, 1000, '100'), ('B', 101, 1000, '200'), ('A', 102, 1000, '200'), ('B', 102, 1000, '200')])
+        exact = deepcopy(book)
         link.intake_balance(conn, book)
         conn.execute('PRAGMA query_only=ON')
         wb = book['wb_days'][day]
@@ -184,9 +268,35 @@ def revised_intake_cost():
         new = dict(book, revision_note='new book')
         fresh = publication.materialize_exact_dates(plan, book=new, version=fingerprint(new), runtime_dir=None,
             target=target, dates=[day], now=now, connection=conn)
-        for saved in (plan, fresh):
+        manual = deepcopy(fresh)
+        manual.metadata.pop('day_sources_v1')
+        archived = publication.materialize_exact_dates(manual, book=new, version=fingerprint(new), runtime_dir=None,
+            target=target, dates=[day], now=now, connection=conn)
+        assert 'day_sources_v1' not in archived.metadata
+        for saved in (plan, fresh, archived):
             info = saved.metadata['server_cell_presentation']['SKU:101|proxy_profit_4_rub'][day]
             assert 'intake_cost' in info['evidence'] and Decimal(info['management_value']) == 331, info
+        # A failed funnel retry must upgrade an intake quote to exact, but
+        # cannot use a preliminary quote to displace an accepted exact price.
+        from dataclasses import asdict
+        from packages.application.day_publication_retention import FUNNEL, reprice_retained
+        from packages.application.day_publication_protection import preserve_ready
+        from packages.application.ready_publication import ExpectedReady
+        resolved = publication.materialize_exact_dates(manual, book=exact, version=fingerprint(exact),
+            runtime_dir=None, target=target, dates=[day], now=now, connection=conn)
+        for old, incoming, selected in ((archived, resolved, exact), (resolved, archived, new)):
+            previous = asdict(old)
+            previous['metadata']['day_sources_v1'] = {day: {FUNNEL: dict(
+                source_key=FUNNEL, column_date=day, source_as_of_date=day, version='baseline',
+                source_observed_at=today + 'T11:00:00Z', fresh=True, response_complete=True)}}
+            encoded = json.dumps(previous)
+            retry = deepcopy(incoming)
+            next(r for r in retry.sheets[0].rows if r[1] == 'SKU:101|orderCount')[2] = ''
+            saved = preserve_ready(conn, ExpectedReady('b', day, encoded), retry, sealed_only=True)
+            result = reprice_retained(saved, conn, selected, encoded)
+            info = result.metadata['server_cell_presentation']['SKU:101|proxy_profit_4_rub'][day]
+            assert 'intake_cost' not in info['evidence'] and Decimal(info['management_value']) == 299, info
+            assert Decimal(info['evidence']['operands']['cost']) == 160
 
 
 def main():
