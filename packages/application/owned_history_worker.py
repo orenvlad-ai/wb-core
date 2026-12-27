@@ -22,7 +22,7 @@ import time
 from uuid import uuid4
 
 from packages.application.owned_history_worker_capability import (
-    CONTRACT, SUPPLIER_PHASE_PROTOCOL, HistoryDelegationError, file_digest, fingerprint, linux_required,
+    CONTRACT, CYCLE_PHASE_PROTOCOL, SUPPLIER_PHASE_PROTOCOL, HistoryDelegationError, file_digest, fingerprint, linux_required,
     lock_proof, process_generation, read_json, receive_message, send_message, history_result_error,
     history_child_failure,
 )
@@ -482,13 +482,18 @@ class _OwnedHistoryWorker:
                               budget_ms=int(seconds * 1000)) as diag:
             return self._exchange(mode, now, anchor, invocation, seconds, deadline, diag)
 
-    def _receive_supplier_reply(self, channel, cap, seconds, deadline, diag):
-        """Grant work on this same FD after the bound supplier sources have been checked."""
-        phases = ["supplier_preparation", "derived_work"]
-        if cap["mode"] == "verify":
-            phases.append("supplier_native_proof")
-        elif cap["mode"] == "portion":
-            phases.append("dated_write")
+    def _receive_phased_reply(self, channel, cap, seconds, deadline, diag):
+        """Grant only the next phase on the same child's authenticated FD."""
+        cycle = "cycle_phase_protocol" in cap
+        error = "cycle_history_phase_unproven" if cycle else "supplier_history_phase_unproven"
+        if cycle:
+            phases = ["cycle_inputs", "catalog", "dated_write"]
+        else:
+            phases = ["supplier_preparation", "derived_work"]
+            if cap["mode"] == "verify":
+                phases.append("supplier_native_proof")
+            elif cap["mode"] == "portion":
+                phases.append("dated_write")
         identity = {"contract": CONTRACT, "invocation": cap["invocation"]}
         started = deadline - seconds
         window = min(240.0, float(self.config.budget_seconds) + PARENT_GRACE_SECONDS)
@@ -503,19 +508,20 @@ class _OwnedHistoryWorker:
                     raise TimeoutError()
                 if (not isinstance(reply, dict) or reply.get("contract") != CONTRACT
                         or reply.get("invocation") != cap["invocation"]):
-                    raise HistoryDelegationError("supplier_history_phase_unproven")
+                    raise HistoryDelegationError(error)
                 if "result" in reply:
                     result = reply["result"]
                     if set(reply) != {"contract", "invocation", "result"} or not isinstance(result, dict):
-                        raise HistoryDelegationError("supplier_history_phase_unproven")
+                        raise HistoryDelegationError(error)
                     if result.get("status") != "failed":
                         native = phase == "supplier_native_proof"
-                        if (index == 0 or (cap["mode"] == "verify" and
+                        if (index == 0 or (cycle and phase != "dated_write" and
+                                result.get("status") not in {"unchanged", "superseded"}) or (cap["mode"] == "verify" and
                                 (result.get("terminal") is not native or ("supplier" in result) != native))):
-                            raise HistoryDelegationError("supplier_history_phase_unproven")
+                            raise HistoryDelegationError(error)
                     return reply, deadline
                 if index + 1 >= len(phases) or reply != {**identity, "phase": phases[index + 1]}:
-                    raise HistoryDelegationError("supplier_history_phase_unproven")
+                    raise HistoryDelegationError(error)
             self._check()
             phase_start = time.monotonic()
             if phase_start >= deadline:
@@ -527,7 +533,7 @@ class _OwnedHistoryWorker:
             diag["budget_ms"] = round(1000 * (deadline - started))
             channel.settimeout(deadline - phase_start)
             send_message(channel, {**reply, "inner_deadline": inner})
-        raise HistoryDelegationError("supplier_history_phase_unproven")
+        raise HistoryDelegationError(error)
 
     def _exchange(self, mode, now, anchor, invocation, seconds, deadline, diag):
         config, runtime = self.config, self.runtime
@@ -563,6 +569,9 @@ class _OwnedHistoryWorker:
                     cap["day_operation"] = claim
             if self.operation == "cycle" and self._supplier_receipt is not None:
                 cap["supplier_phase_protocol"] = SUPPLIER_PHASE_PROTOCOL
+            elif (self.operation == "cycle" and self._completion_deadline is not None and mode == "portion"
+                  and self._historical_receipt is None and self._policy_receipt is None):
+                cap["cycle_phase_protocol"] = CYCLE_PHASE_PROTOCOL
             pass_fds = (child.fileno(), *self.lock_fds)
             if mode == "verify":
                 cap["source_watch_fd"] = self._source_watch.fd
@@ -605,13 +614,14 @@ class _OwnedHistoryWorker:
                 phase = "send"
                 send_message(parent, cap)
                 phase = "receive"
-                if "supplier_phase_protocol" in cap:
-                    response, deadline = self._receive_supplier_reply(parent, cap, seconds, deadline, diag)
+                phased = "supplier_phase_protocol" in cap or "cycle_phase_protocol" in cap
+                if phased:
+                    response, deadline = self._receive_phased_reply(parent, cap, seconds, deadline, diag)
                 else:
                     response = receive_message(parent)
                 phase = "wait"
                 process.wait(timeout=max(0.001, deadline - time.monotonic()))
-                if "supplier_phase_protocol" in cap and time.monotonic() >= deadline:
+                if phased and time.monotonic() >= deadline:
                     raise TimeoutError()
                 if (process.returncode != 0 or not isinstance(response, dict) or not isinstance(response.get("result"), dict)
                         or response.get("invocation") != invocation or response.get("contract") != CONTRACT):

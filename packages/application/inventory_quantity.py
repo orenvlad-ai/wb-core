@@ -46,14 +46,15 @@ def bound_book_quantities(*, book: Mapping[str, Any], book_version: str,
                           binding: Mapping[str, Any], target: Mapping[str, Any],
                           day: str, require_closed: bool = False) -> dict[str, Any]:
     """Validate the bound retained book and return only typed quantity operands."""
-    if fingerprint(book) != book_version:
+    from packages.application.fbs_accounting_runtime import book_fingerprint
+    if book_fingerprint(book) != book_version:
         raise ValueError("inventory_quantity_book_binding_mismatch")
     return _verified_book_quantities(book=book, book_version=book_version, binding=binding,
                                      target=target, day=day, require_closed=require_closed)
 
 
 def _verified_book_quantities(*, book, book_version, binding, target, day, require_closed):
-    """For the immediate, hash-checked result of accounting.load only."""
+    """For an immediately hash-checked prepared book or accounting.load result."""
     if (book.get("schema") != "fbs_active_snapshot_accounting_v1"
             or binding.get("book_version") != book_version):
         raise ValueError("inventory_quantity_book_binding_mismatch")
@@ -160,12 +161,13 @@ def resolve_plan_quantities(plan, *, day, runtime_dir=None, prepared_book=None, 
         return None
     target = (ready_target or dict(plan.metadata or {}).get("fbs_accounting_targets", {}).get(day)
               or dict(plan.metadata or {}).get("ready_publication_target"))
-    if prepared_book is not None and fingerprint(prepared_book) == binding.get("book_version"):
-        book, version = prepared_book, fingerprint(prepared_book)
+    from packages.application.fbs_accounting_runtime import book_fingerprint, load
+    version = book_fingerprint(prepared_book) if prepared_book is not None else None
+    if prepared_book is not None and version == binding.get("book_version"):
+        book = prepared_book
     else:
         if runtime_dir is None:
             raise ValueError("inventory_quantity_bound_book_required")
-        from packages.application.fbs_accounting_runtime import load
         book, version = load(runtime_dir, version=binding["book_version"], connection=book_connection)
-    return bound_book_quantities(book=book, book_version=version, binding=binding, target=target,
-                                 day=day, require_closed=require_closed)
+    return _verified_book_quantities(book=book, book_version=version, binding=binding, target=target,
+                                    day=day, require_closed=require_closed)

@@ -57,6 +57,10 @@ class RetainedRepairFixture(unittest.TestCase):
     seed_closed_cache = backlog_fixture.BacklogTests.seed_closed_cache
     pending = backlog_fixture.BacklogTests.pending
 
+    def original_blocks(self):
+        sheet = next(s for s in self.original.sheets if s.sheet_name == "DATA_VITRINA")
+        return [key for key, _ in groupby(sheet.rows, key=lambda row: row[1].rsplit('|', 1)[-1])]
+
     def seed_header(self, rows, metadata):
         # Pre-retirement fixture (7a5eac2f): 7 totals and 7 blocks of 33 SKUs.
         # Neither date supplied any regional/localization observation. Restore
@@ -181,7 +185,16 @@ class RetainedRepairTests(RetainedRepairFixture):
         self.assertEqual(plan.metadata["last_full_refresh_preservation"], {
             "preserved_row_ids": ["TOTAL|ads_drr_total"], "preserved_row_count": 1})
         self.assertNotIn("previous_header_slots_v1", self.original.metadata)
-        self.assertEqual(plan.metadata["previous_header_slots_v1"], [*range(40, 47), *range(95, 102)])
+        # The fixture inserts exactly seven regional blocks after each stock
+        # total. Other metrics in the registry can move these two anchors.
+        blocks = self.original_blocks()
+        first, second = (blocks.index(key) + 1 for key in ("total_stock_total", "stock_total"))
+        expected = [*range(first, first + 7), *range(second, second + 7)]
+        from packages.application.sheet_vitrina_v1_archived_metrics import REGIONAL_STOCK_KEYS
+        self.assertEqual(set(blocks[first:first + 7]),
+                         {'total_' + key for key in REGIONAL_STOCK_KEYS} | {'avg_localizationPercent'})
+        self.assertEqual(set(blocks[second:second + 7]), set(REGIONAL_STOCK_KEYS) | {'localizationPercent'})
+        self.assertEqual(plan.metadata["previous_header_slots_v1"], expected)
         from packages.application.web_vitrina_history_live_adapter import _previous_header_for_proof
         def labels(source):
             return [r[:2] for s in source.sheets if s.sheet_name == 'DATA_VITRINA' for r in s.rows]
@@ -527,7 +540,7 @@ class TransferredHeaderTests(RetainedRepairFixture):
                    for m in self.runtime.load_current_state().metrics_v2 if m.enabled and m.show_in_data}
         slots = plan.metadata['previous_header_slots_v1']
         hashes = plan.metadata['previous_header_hashes_v1']
-        self.assertEqual(slots, [40])
+        self.assertEqual(slots, [self.original_blocks().index('total_stock_total') + 1])
         self.assertEqual(len(hashes), 1)
         self.assertEqual(_previous_header_for_proof(labels(plan), metrics, slots, hashes), labels(self.original))
         del metrics['avg_localizationPercent']
@@ -552,7 +565,9 @@ class MixedHeaderTests(RetainedRepairFixture):
             LiveNativeAdapter, LiveSourceUnavailable, update_live_history)
         self.assertEqual(len(self.original.metadata['previous_header_slots_v1']), 14)
         plan = self.candidate()
-        self.assertEqual(plan.metadata['previous_header_slots_v1'], [141])
+        blocks = self.original_blocks()
+        self.assertEqual(blocks[-1], 'avg_localizationPercent')
+        self.assertEqual(plan.metadata['previous_header_slots_v1'], [len(blocks) - 1])
         self.publish(plan)
         _, store, config = backlog_fixture.BacklogTests.native(self)
         adapter = LiveNativeAdapter(db_path=self.runtime.db_path, runtime_dir=self.runtime.runtime_dir,

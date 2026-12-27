@@ -463,9 +463,8 @@ class RegistryUploadDbBackedRuntime:
         publication_date = current_business_date_iso(publication_now)
         from packages.application.fbs_accounting_runtime import (
             load, inventory_from_book, materialize, writer_lock, _save_book, _after_book_commit,
-            management_cost_history_cutoff, retain_management_cost_history,
+            management_cost_history_cutoff, retain_management_cost_history, book_fingerprint,
         )
-        from packages.application.fbs_snapshot_cost import fingerprint
         from packages.application.ready_publication import (
             readonly, capture_material, check_material, check_expected, replace_ready, check_build_inputs, capture_history,
             record_intent, complete_publication, digest, ReadyPublicationConflict,
@@ -537,7 +536,7 @@ class RegistryUploadDbBackedRuntime:
                     conn, bundle_version=current_state.bundle_version, dates=plan.date_columns,
                 ), business_date=publication_date)
                 plan = materialize(plan, runtime_dir=self.runtime_dir, now=publication_now,
-                                   book=book, book_version=(fingerprint(book) if _prepared_book else expected_book),
+                                   book=book, book_version=(book_fingerprint(book) if _prepared_book else expected_book),
                                    ready_target={"bundle_version": expected.bundle_version, "as_of_date": expected.as_of_date})
                 from packages.application.day_sources import bind_material_inputs
                 from packages.application.day_source_reader import ready_evidence_reader

@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -84,13 +85,43 @@ def unpack(conn, text):
     return index
 
 
+_DATED_FIELDS = ("shared_days", "wb_days", "retained_days", "presentations")
+
+
+def book_fingerprint(book):
+    """Hash the same canonical JSON, serializing dated records one day at a time."""
+    hashed = hashlib.sha256()
+
+    def emit(value, path):
+        # Split only the book, state and their dated indexes. The native encoder
+        # still owns all leaf escaping, nested ordering and number formatting.
+        if (path in ((), ("state",), ("state", "periods")) or
+                (len(path) == 1 and path[0] in _DATED_FIELDS)) and (
+                isinstance(value, dict) and all(isinstance(k, str) for k in value)):
+            hashed.update(b"{")
+            for i, key in enumerate(sorted(value)):
+                if i:
+                    hashed.update(b",")
+                hashed.update(canonical(key).encode())
+                hashed.update(b":")
+                emit(value[key], path + (key,))
+            hashed.update(b"}")
+        else:
+            hashed.update(canonical(value).encode())
+
+    emit(book, ())
+    return "sha256:" + hashed.hexdigest()
+
+
 def pack(conn, book):
-    index = deepcopy(book)
+    # Only these two mappings receive assignments. Each dated index below is
+    # replaced as a whole, and all nested payloads are read-only.
+    index = {**book, "state": dict(book["state"])}
     def blob(value):
         key = fingerprint(value)
         conn.execute("INSERT OR IGNORE INTO accounting_blobs VALUES(?,?)", (key, zlib.compress(canonical(value).encode(), 6)))
         return key
-    for field in ("shared_days", "wb_days", "retained_days", "presentations"):
+    for field in _DATED_FIELDS:
         index[field] = {day: blob(value) for day, value in index[field].items()}
     index["state"]["baseline"] = blob(index["state"]["baseline"])
     index["state"]["periods"] = {day: blob(value) for day, value in index["state"]["periods"].items()}
@@ -150,7 +181,7 @@ def load(runtime_dir, *, version=None, connection=None):
                 raise ValueError("fbs_accounting_bound_revision_missing")
             return None, None
         book = unpack(conn, row[1])
-        if book.get("schema") != SCHEMA or fingerprint(book) != row[0]:
+        if book.get("schema") != SCHEMA or book_fingerprint(book) != row[0]:
             raise ValueError("fbs_accounting_book_corrupt")
         return book, row[0]
 
@@ -172,7 +203,7 @@ def load_detached(runtime_dir, connection):
     if row is None:
         raise ValueError('fbs_accounting_bound_revision_missing')
     book = unpack(connection, row[1])
-    if book.get('schema') != SCHEMA or fingerprint(book) != row[0]:
+    if book.get('schema') != SCHEMA or book_fingerprint(book) != row[0]:
         raise ValueError('fbs_accounting_book_corrupt')
     if connection.execute('PRAGMA data_version').fetchone()[0] != token:
         raise ValueError('fbs_accounting_detached_revision_changed')
@@ -191,7 +222,7 @@ def _save_book(runtime_dir, book, *, expected, operation_id):
     if book.get("schema") != SCHEMA:
         raise ValueError("invalid_accounting_book")
     load(runtime_dir)  # Admit an existing file before any writing connection.
-    version = fingerprint(book)
+    version = book_fingerprint(book)
     with connect_sqlite(path(runtime_dir), timeout_ms=30_000) as conn:
         conn.execute("BEGIN IMMEDIATE")
         admit(conn)
@@ -212,6 +243,7 @@ def _save_book(runtime_dir, book, *, expected, operation_id):
                 if period["status"] == "closed" and (book["state"]["periods"].get(day) != period
                         or book["presentations"].get(day) != previous["presentations"].get(day)):
                     raise ValueError("closed_accounting_day_is_immutable")
+        del previous
         conn.execute("INSERT INTO accounting_revisions VALUES(?,?,?,?)", (version, operation_id, pack(conn, book), expected))
         conn.execute("INSERT INTO accounting_current VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET version=excluded.version", (version,))
     return version
@@ -320,8 +352,11 @@ def _prepare_from_snapshot(runtime_dir, *, db, conn, now, opening, before, expec
     capture = capture_current(db, now=now, include_baseline=opening, connection=conn)
     day = capture["business_date"]
     state = initialize_candidate(capture, open_initial_day=True) if opening else before["state"]
-    book = {"schema": SCHEMA, "active": True, "effective_date": day,
-            "shared_days": {}, "wb_days": {}, "retained_days": {}, "presentations": {}} if opening else deepcopy(before)
+    # evaluate_candidate owns its state copy. Existing dated values are only
+    # read, with new/closed dates replaced in the private indexes below.
+    book = ({"schema": SCHEMA, "active": True, "effective_date": day,
+             **{field: {} for field in _DATED_FIELDS}} if opening else
+            {**before, **{field: dict(before[field]) for field in _DATED_FIELDS}})
     state = evaluate_candidate(state, capture, allow_cost_continuity_gap=not opening)
     # A new-day capture first reconciles documents against the saved prior-day
     # quantity, then closes that day and starts the current one. No gap filling.
@@ -477,6 +512,7 @@ def refresh(runtime_dir, *, ready_runtime=None, before_capture=None):
     prior, prior_version = load(runtime_dir)
     if prior is None or not prior["active"]:
         return {"status": "not_active"}
+    del prior  # prepare pins its own revision. Only the failure CAS needs prior_version.
     plan_now = datetime.now(timezone.utc)
     if before_capture is not None:
         before_capture(plan_now)
@@ -502,6 +538,7 @@ def refresh(runtime_dir, *, ready_runtime=None, before_capture=None):
             current, expected_ready = bind_local_derive_publication(ready_runtime, plan, current, expected_ready)
             previous = ready_runtime.load_sheet_vitrina_ready_snapshot()
             plan = _retain_ready_history(plan, previous, business_date=current_business_date_iso(plan_now))
+            del previous
             build_inputs = plan.metadata["publication_inputs"]
     try:
         # ``prepare`` timestamps its capture after pinning the source snapshot.
@@ -533,15 +570,15 @@ def refresh(runtime_dir, *, ready_runtime=None, before_capture=None):
         return {"status": "not_active"}
     if before_capture is not None:
         before_capture(datetime.now(timezone.utc))
-    operation_id = "refresh-" + fingerprint(book)[7:]
     if ready_runtime is None:
+        operation_id = "refresh-" + book_fingerprint(book)[7:]
         version = save(runtime_dir, book, expected=expected, operation_id=operation_id)
     else:
         ready_result = ready_runtime.save_sheet_vitrina_ready_snapshot(current_state=current, plan=plan,
             refreshed_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             expected=expected_ready, build_inputs=build_inputs, _prepared_book=(book, expected),
             **({'_before_publication': before_capture} if before_capture is not None else {}))
-        version = fingerprint(book)
+        version = book_fingerprint(book)
         operation_id = ready_result.publication_operation_id
     return {"status": "published", "version": version, "date": max(book["shared_days"]),
             "operation_id": operation_id, "attempt_id": "1", "ready_obligation": "complete" if ready_runtime else "not_applicable",

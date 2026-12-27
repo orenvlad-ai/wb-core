@@ -457,8 +457,19 @@ class Native(unittest.TestCase):
             reopened=context.new_page();_open_stable_manual_panel(reopened,f.base_url)
             reopened.wait_for_function('() => document.querySelector("[data-spp-test-acceptance]").innerText.includes("Задание сохранено")',timeout=10000)
             reopened.locator('[data-spp-test-read]').click();self.assertEqual(len(posts),1)
-            recovered=context.request.get(f.base_url+operator.PATH+'?request_id='+identity).json()
-            self.assertEqual(recovered['job']['job_id'],saved[0]['job']['job_id']);self.assertTrue(recovered['recovered'])
+            # Saving the request precedes asynchronous completion. Only read
+            # the original id, and fail immediately on a different operation.
+            deadline=time.monotonic()+10
+            while True:
+                response=context.request.get(f.base_url+operator.PATH+'?request_id='+identity,timeout=5000)
+                self.assertEqual(response.status,200)
+                recovered=response.json()
+                self.assertEqual(recovered['job']['job_id'],saved[0]['job']['job_id'])
+                self.assertTrue(recovered['recovered'])
+                self.assertEqual(len(posts),1)
+                if recovered['acceptance']['state']!='processing' or time.monotonic()>=deadline:
+                    break
+                time.sleep(.1)
             self.assertEqual(recovered['acceptance']['state'],'completed',recovered)
             self.assertTrue(reopened.locator('[data-spp-test-start]').is_disabled())
             reopened.locator('[data-spp-test-new]').wait_for(state='visible');reopened.locator('[data-spp-test-new]').click()

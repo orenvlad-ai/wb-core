@@ -8149,6 +8149,7 @@ class RegistryUploadHttpEntrypoint:
                 build_warehouse_plan,
             )
             def publish_functional() -> dict[str, Any]:
+                nonlocal plan
                 from apps.warehouse_functional_runner import _publish_fbs_snapshot_accounting
                 from packages.application.sheet_vitrina_v1_cycle import CycleDateRollover
                 from packages.application.warehouse_functional import WarehouseBusinessDateBoundaryError
@@ -8165,6 +8166,12 @@ class RegistryUploadHttpEntrypoint:
                 from packages.application.fbs_snapshot_cost import FbsSourceCaptureError
                 try:
                     if before_capture is not None:
+                        # The functional commit has returned. Keep its evidence,
+                        # release the source payloads before expanding the book.
+                        from packages.application.cycle_memory import release_cycle_memory
+                        plan = {key: plan[key] for key in ("plan_fingerprint", "diff", "wb_valuation")
+                                if key in plan}
+                        release_cycle_memory()
                         before_capture(self.now_factory())
                     accounting = (_publish_fbs_snapshot_accounting(self.runtime, before_capture=before_capture)
                                   if before_capture is not None else _publish_fbs_snapshot_accounting(self.runtime))

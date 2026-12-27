@@ -49,6 +49,31 @@ class RuntimeTests(unittest.TestCase):
         version = runtime.save(self.root, book, expected=expected, operation_id="activate-test")
         return book, version
 
+    def test_chunked_revision_is_byte_equivalent_and_preserves_source(self):
+        book, version = self.opening()
+        self.assertEqual(runtime.book_fingerprint(book), version)
+        self.assertEqual(fingerprint(book), version)
+        book['annotation'] = {'строка': ['"\n🍂', None, False, -0.0, 1e-7]}
+        before = deepcopy(book)
+        with sqlite3.connect(runtime.path(self.root)) as conn:
+            packed = runtime.pack(conn, book)
+            self.assertEqual(runtime.unpack(conn, packed), before)
+        self.assertEqual(book, before)
+        self.assertEqual(runtime.book_fingerprint(book), fingerprint(book))
+        self.assertNotEqual(runtime.book_fingerprint(book), version)
+        book['state']['periods'][self.day]['tag'] = 'А'
+        self.assertEqual(runtime.book_fingerprint(book), fingerprint(book))
+
+    def test_prepare_keeps_existing_revision_immutable(self):
+        initial, version = self.opening()
+        before = deepcopy(initial)
+        with patch.object(runtime, 'load', return_value=(initial, version)):
+            result, expected = runtime.prepare(self.root, now=self.now)
+        self.assertEqual(expected, version)
+        self.assertEqual(initial, before)
+        for name in (*runtime._DATED_FIELDS, 'state'):
+            self.assertIsNot(result[name], initial[name])
+
     def test_book_commit_contention_rolls_back_without_partial_revision(self):
         initial, version = self.opening()
         from packages.application.sqlite_contention import connect_sqlite, SQLiteContentionExhausted

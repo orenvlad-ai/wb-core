@@ -404,14 +404,15 @@ def check_ready_transition(root, runtime, now):
         "sales_settlements_transition", "fbo_sale_transit_transition", "wb_stock_intake_transition", "guest_spp_transition",
         "buyout_estimate_transition", "wb_pfc_transition", "retained_accounting_target_transition",
         "retained_ads_correction_transition", "reviewed_daily_estimates_transition", "reviewed_quote_scope_transition",
-        "closed_cost_estimates_transition")]
+        "closed_cost_estimates_transition", "cycle_resources_transition")]
     active = [transition for transition in transitions if epoch == transition.get("to")]
     if not active:
         # A later formula release must get its own ordinary invalidation.
         return
     transition, = active
     dependency = transition["from"]
-    for key, predecessor in (("closed_cost_estimates_transition", "reviewed_quote_scope_transition"),
+    for key, predecessor in (("cycle_resources_transition", "closed_cost_estimates_transition"),
+                             ("closed_cost_estimates_transition", "reviewed_quote_scope_transition"),
                              ("reviewed_quote_scope_transition", "reviewed_daily_estimates_transition"),
                              ("reviewed_daily_estimates_transition", "retained_ads_correction_transition"),
                              ("retained_ads_correction_transition", "retained_accounting_target_transition"),
