@@ -161,7 +161,8 @@ class FormulaResumeTests(unittest.TestCase):
                 (self.units / unit).write_bytes(data)
                 value = self.systemd.states[unit]
                 value.update(is_enabled='static', is_active='failed')
-                command = '/usr/bin/python3 ' + str(source) + ' ' + arguments.format(runtime=self.runtime)
+                command = next(line[len('ExecStart='):] for line in data.decode().splitlines()
+                               if line.startswith('ExecStart='))
                 value['properties'].update(Result='exit-code', ExecMainCode='1', ExecMainStatus='1',
                     ExecStart='{ path=/usr/bin/python3 ; argv[]=' + command + ' ; ignore_errors=no ; ' + RESET_TAIL + ' }')
                 self.systemd.states[unit.replace('.service', '.timer')].update(is_enabled='enabled', is_active='active')
@@ -283,7 +284,7 @@ class FormulaResumeTests(unittest.TestCase):
                 patch.object(formula, '_service_journal', side_effect=lambda unit,*a:self.buyer_journal_bytes(events[unit])):
             yield
 
-    def test_guarded_known_three_services_and_buyer_preserve_all_proofs(self):
+    def test_guarded_known_services_and_buyer_preserve_all_proofs(self):
         plan, events = self.known_guarded_fixture()
         with self.known_journals(events):
             receipt = self.apply(plan)
@@ -298,6 +299,33 @@ class FormulaResumeTests(unittest.TestCase):
         calls=list(self.systemd.calls)
         self.assertEqual(self.apply(plan),receipt)
         self.assertEqual(self.systemd.calls,calls)
+
+    def test_guarded_known_scheduled_observer_skips_before_scan_and_environment(self):
+        from apps import change_registry_observer as observer
+        plan, events = self.known_guarded_fixture()
+        unit = formula.OBSERVER_UNIT
+        args = ['apps/change_registry_observer.py', '--runtime-dir', str(self.runtime),
+                '--env-file', '/opt/wb-ai/.env', 'scan', '--trigger', 'scheduled', '--requested-by', 'systemd']
+        output = io.StringIO()
+        with patch.object(sys, 'argv', args), patch.object(observer, 'build_parser') as parse, \
+                patch.object(observer, '_load_env_file') as env, patch.object(observer, 'run') as scan, \
+                redirect_stdout(output):
+            self.assertEqual(observer.main(), 0)
+        for effect in (parse, env, scan):
+            effect.assert_not_called()
+        self.assertEqual(output.getvalue().strip(), events[unit][1]['MESSAGE'])
+        props = self.systemd.states[unit]['properties']
+        original = props['ExecStart']
+        with self.known_journals(events):
+            for old, new in (('scheduled', 'activation'), ('/opt/wb-ai/.env', '/other/.env'),
+                             ('apps/change_registry_observer.py', str(self.app / args[0]))):
+                props['ExecStart'] = original.replace(old, new)
+                with self.assertRaises(RuntimeError):
+                    formula._observe(self.runtime, plan, **self.options)
+            props['ExecStart'] = original
+            events[unit][1]['MESSAGE'] = '{"status": "completed"}'
+            with self.assertRaisesRegex(RuntimeError, 'native identity/outcome'):
+                formula._observe(self.runtime, plan, **self.options)
 
     def test_guarded_known_wrong_source_command_timer_and_journal_refuse(self):
         plan, events = self.known_guarded_fixture()

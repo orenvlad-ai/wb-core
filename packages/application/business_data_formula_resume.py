@@ -94,9 +94,17 @@ JOURNALED_GUARD_SOURCES = {
 }
 
 
-# Exact additional default-guarded CLIs in reviewed installed base 678f6130.
+# Exact additional default-guarded CLIs in reviewed installed bases.
 # No arbitrary failed service or disabled original timer can use this proof.
+OBSERVER_UNIT = 'wb-core-change-registry-observer.service'
 GUARDED_SERVICE_SPECS = {
+    # Installed 7fd8f49b. The scheduled entrypoint uses a relative script.
+    # Its default guard runs before parsing, environment loading or scan().
+    OBSERVER_UNIT: (
+        'apps/change_registry_observer.py',
+        '728956ca95bb6a54bbf1e60929a9afe31cb86b8c672f74d11488c618ade5f5e3',
+        'WB Core read-only Prices and Ads Change Registry observer',
+        '--runtime-dir {runtime} --env-file /opt/wb-ai/.env scan --trigger scheduled --requested-by systemd'),
     'wb-core-feedbacks-auto-complaints-tick.service': (
         'apps/sheet_vitrina_v1_feedbacks_auto_complaints_tick.py',
         ('72fe10ab5b945544876af534ee9fa4e1b7caca64ea364e8f6b15cb87905d2430',
@@ -632,7 +640,8 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
         path, source_hash, description, arguments = GUARDED_SERVICE_SPECS[unit]
         sources = {k:v for k,v in BUYER_GUARD_SOURCES.items() if k != 'apps/wb_buyer_authenticated_collect.py'}
         sources[path] = source_hash
-        argv = '/usr/bin/python3 ' + str(Path(plan['app_dir']) / path) + ' ' + arguments.format(runtime=runtime)
+        script = path if unit == OBSERVER_UNIT else str(Path(plan['app_dir']) / path)
+        argv = '/usr/bin/python3 ' + script + ' ' + arguments.format(runtime=runtime)
         journal = lambda boot, start, stop: _service_journal(unit, boot, start, stop)
         invocation_reader = lambda: _service_invocation(unit)
         reset_reader = lambda: _service_reset_terminal(unit)
