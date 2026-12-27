@@ -94,9 +94,17 @@ JOURNALED_GUARD_SOURCES = {
 }
 
 
-# Exact additional default-guarded CLIs in reviewed installed base 678f6130.
+# Exact additional default-guarded CLIs in reviewed installed bases.
 # No arbitrary failed service or disabled original timer can use this proof.
+OBSERVER_UNIT = 'wb-core-change-registry-observer.service'
 GUARDED_SERVICE_SPECS = {
+    # Installed 7fd8f49b. The scheduled entrypoint uses a relative script.
+    # Its default guard runs before parsing, environment loading or scan().
+    OBSERVER_UNIT: (
+        'apps/change_registry_observer.py',
+        '728956ca95bb6a54bbf1e60929a9afe31cb86b8c672f74d11488c618ade5f5e3',
+        'WB Core read-only Prices and Ads Change Registry observer',
+        '--runtime-dir {runtime} --env-file /opt/wb-ai/.env scan --trigger scheduled --requested-by systemd'),
     'wb-core-feedbacks-auto-complaints-tick.service': (
         'apps/sheet_vitrina_v1_feedbacks_auto_complaints_tick.py',
         ('72fe10ab5b945544876af534ee9fa4e1b7caca64ea364e8f6b15cb87905d2430',
@@ -578,6 +586,14 @@ def _service_invocation(unit):
     return result.decode().strip().split('=', 1)[1]
 
 
+def _observer_directory(app):
+    raw = _buyer_native_read(['/usr/bin/systemctl', 'show', OBSERVER_UNIT,
+                              '--property=WorkingDirectory', '--no-pager'])
+    expected = ('WorkingDirectory=' + str(app)).encode()
+    if raw not in (expected, expected + b'\n'):
+        raise RuntimeError('formula resume observer working directory differs')
+
+
 def _buyer_reset_terminal():
     return _service_reset_terminal(BUYER_UNIT)
 
@@ -632,7 +648,8 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
         path, source_hash, description, arguments = GUARDED_SERVICE_SPECS[unit]
         sources = {k:v for k,v in BUYER_GUARD_SOURCES.items() if k != 'apps/wb_buyer_authenticated_collect.py'}
         sources[path] = source_hash
-        argv = '/usr/bin/python3 ' + str(Path(plan['app_dir']) / path) + ' ' + arguments.format(runtime=runtime)
+        script = path if unit == OBSERVER_UNIT else str(Path(plan['app_dir']) / path)
+        argv = '/usr/bin/python3 ' + script + ' ' + arguments.format(runtime=runtime)
         journal = lambda boot, start, stop: _service_journal(unit, boot, start, stop)
         invocation_reader = lambda: _service_invocation(unit)
         reset_reader = lambda: _service_reset_terminal(unit)
@@ -663,6 +680,10 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
     app, directory = Path(plan['app_dir']), Path(plan['unit_directory'])
     if _bytes(directory / unit) != _bytes(app / ('artifacts/registry_upload_http_entrypoint/systemd/' + unit)):
         raise RuntimeError('formula resume guarded service fragment is not canonical')
+    if unit == OBSERVER_UNIT:
+        if props.get('FragmentPath') != str(directory / unit) or props.get('DropInPaths') != '':
+            raise RuntimeError('formula resume observer loaded fragment differs')
+        _observer_directory(app)
     if _hash(_bytes(app / ADMISSION_SOURCE, 16 * 1024 * 1024)) in JOURNALED_GUARD_SOURCES[ADMISSION_SOURCE]:
         sources = {**sources, **JOURNALED_GUARD_SOURCES}
     verified_hashes = {}
@@ -775,6 +796,8 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
             raise RuntimeError('formula resume guarded service post-journal unit proof changed')
     if reset_terminal is not None and reset_reader() != reset_terminal:
         raise RuntimeError('formula resume guarded service reset terminal readback changed')
+    if unit == OBSERVER_UNIT:
+        _observer_directory(app)
     current.clear(); current.update(fresh)
     return dict(unit=unit, original_pair=['static', 'failed'], observed_pair=['static', 'inactive'],
         original_service_pair_restored=False, operation_id=plan['operation_id'],

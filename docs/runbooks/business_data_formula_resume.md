@@ -242,6 +242,17 @@ both health phases, body failure versus guard skip, all three units, independent
 multiunit provenance and earlier-invocation drift. The bounded native journal and
 post-journal idle/configuration checks remain mandatory for every unit.
 
+The same bounded recovery includes the scheduled Change Registry observer in
+installed base `7fd8f49b955d99e613bc2ce64d46cfadc7a0b322`. Its canonical unit
+uses a relative script path and explicit runtime. The loaded fragment must be
+canonical without drop-ins and the live working directory must equal the
+installed app both before and after the journal check. The pinned default guard
+denies admission before argument parsing, environment loading or a scan.
+Only the scheduled systemd invocation with the exact environment file argument,
+source hashes and four native events ending in a successful maintenance skip
+qualifies. Neither an activation scan nor a scan result qualifies. All existing
+owner, timer, barrier, terminal, invocation and fresh readback proofs apply.
+
 Use a full isolated verified candidate tree whose exact base equals the actual
 installed runtime SHA. Its ONLY differences are these four reviewed paths:
 `packages/application/business_data_formula_resume.py`,
