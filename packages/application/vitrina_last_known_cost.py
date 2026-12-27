@@ -102,6 +102,7 @@ def bind_closed_costs(plan, book, days, *, connection=None):
         period = periods.get(day)
         display = book["presentations"].get(day)
         binding = meta.get("fbs_accounting_bindings", {}).get(day)
+        capital = sources.get(day, {}).get("own_product_capital")
         if period or display or binding:
             if (not period or period.get("reason") or not display or display.get("pending_documents")
                     or not binding or binding.get("source") != INVENTORY_SOURCE
@@ -112,7 +113,6 @@ def bind_closed_costs(plan, book, days, *, connection=None):
                 continue
             # A historical book refresh can invalidate the previous intake
             # binding without changing the shipment. Recheck it before pricing.
-            capital = sources.get(day, {}).get("own_product_capital")
             if capital and capital.get("binding") != binding:
                 if connection is None or not capital.get("binding") or not capital.get("fresh"):
                     continue
@@ -142,7 +142,20 @@ def bind_closed_costs(plan, book, days, *, connection=None):
             if quote:
                 quotes[nm] = quote
         if quotes:
-            pinned[day] = {"binding": binding, "items": quotes}
+            selection = {"binding": binding, "items": quotes}
+            # An operator's archived column may have no daily source receipts.
+            # Check the same intake proof before using an older quote. Carry
+            # only the price evidence, never invent a warehouse observation.
+            if binding and capital is None and connection is not None:
+                try:
+                    checked = bound_capital(connection, day, {"requested_nm_ids": []}, binding, book)
+                except (KeyError, ValueError, TypeError, ArithmeticError):
+                    continue
+                if not checked.get("fresh"):
+                    continue
+                if checked.get("preliminary"):
+                    selection["intake"] = {k: checked[k] for k in ("binding", "fresh", "preliminary")}
+            pinned[day] = selection
     if rebound:
         meta = {**meta, "day_sources_v1": sources}
     if pinned or "daily_closed_costs" in meta:
