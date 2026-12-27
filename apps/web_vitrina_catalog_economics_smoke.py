@@ -226,6 +226,7 @@ def revised_intake_cost():
         conn.row_factory = sqlite3.Row
         book, _ = inventory.saved_book(end=today, basis=[
             ('A', 101, 1000, '100'), ('B', 101, 1000, '200'), ('A', 102, 1000, '200'), ('B', 102, 1000, '200')])
+        exact = deepcopy(book)
         link.intake_balance(conn, book)
         conn.execute('PRAGMA query_only=ON')
         wb = book['wb_days'][day]
@@ -263,6 +264,27 @@ def revised_intake_cost():
         for saved in (plan, fresh, archived):
             info = saved.metadata['server_cell_presentation']['SKU:101|proxy_profit_4_rub'][day]
             assert 'intake_cost' in info['evidence'] and Decimal(info['management_value']) == 331, info
+        # A failed funnel retry must upgrade an intake quote to exact, but
+        # cannot use a preliminary quote to displace an accepted exact price.
+        from dataclasses import asdict
+        from packages.application.day_publication_retention import FUNNEL, reprice_retained
+        from packages.application.day_publication_protection import preserve_ready
+        from packages.application.ready_publication import ExpectedReady
+        resolved = publication.materialize_exact_dates(manual, book=exact, version=fingerprint(exact),
+            runtime_dir=None, target=target, dates=[day], now=now, connection=conn)
+        for old, incoming, selected in ((archived, resolved, exact), (resolved, archived, new)):
+            previous = asdict(old)
+            previous['metadata']['day_sources_v1'] = {day: {FUNNEL: dict(
+                source_key=FUNNEL, column_date=day, source_as_of_date=day, version='baseline',
+                source_observed_at=today + 'T11:00:00Z', fresh=True, response_complete=True)}}
+            encoded = json.dumps(previous)
+            retry = deepcopy(incoming)
+            next(r for r in retry.sheets[0].rows if r[1] == 'SKU:101|orderCount')[2] = ''
+            saved = preserve_ready(conn, ExpectedReady('b', day, encoded), retry, sealed_only=True)
+            result = reprice_retained(saved, conn, selected, encoded)
+            info = result.metadata['server_cell_presentation']['SKU:101|proxy_profit_4_rub'][day]
+            assert 'intake_cost' not in info['evidence'] and Decimal(info['management_value']) == 299, info
+            assert Decimal(info['evidence']['operands']['cost']) == 160
 
 
 def main():

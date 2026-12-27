@@ -198,7 +198,8 @@ def reprice_retained(plan, conn, book, previous_json):
     bound = bind_closed_costs(plan, book, {day}, connection=conn)
     total = 'TOTAL|total_proxy_profit_4_rub'
     old = meta.get('server_cell_presentation', {}).get(total, {}).get(day, {}).get('evidence', {})
-    if not (bound.metadata.get('daily_closed_costs', {}).get(day) or old.get('closed_cost_dates')):
+    if not (bound.metadata.get('daily_closed_costs', {}).get(day) or old.get('closed_cost_dates')
+            or old.get('preliminary_scope') or old.get('missing_scope')):
         return plan
     original = data_sheet(json.loads(previous_json))
     previous_index = original['header'].index(day)
@@ -220,9 +221,16 @@ def reprice_retained(plan, conn, book, previous_json):
         return plan
     final = revised['metadata']
     coverage = final['catalog_economics_coverage'][day]['4']
-    # Do not demote a previously priced SKU to an older estimate on retry.
-    for scope in coverage.get('closed_cost_dates', {}):
-        if _number(before.get(scope + '|proxy_profit_4_rub')) and scope not in old.get('closed_cost_dates', {}):
+    # A previously priced SKU may move from quote to intake to exact, never
+    # in reverse. An older reporting day is also a loss of price evidence.
+    for scope in coverage['eligible_scope']:
+        if not _number(before.get(scope + '|proxy_profit_4_rub')):
+            continue
+        was = old.get('closed_cost_dates', {}).get(scope)
+        now = coverage.get('closed_cost_dates', {}).get(scope)
+        if now and (not was or now < was):
+            return plan
+        if scope in coverage.get('preliminary_scope', ()) and not was and scope not in old.get('preliminary_scope', ()):
             return plan
     final.setdefault(_REPRICED, {})[day] = _signature(day, after)
     return replace(plan, metadata=final, sheets=[
