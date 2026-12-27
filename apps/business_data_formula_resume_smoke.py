@@ -84,6 +84,9 @@ class FormulaResumeTests(unittest.TestCase):
                 path.write_bytes((ROOT / relative).read_bytes())
             native_read = formula._buyer_native_read
             def read_native(command):
+                if command == ['/usr/bin/systemctl', 'show', formula.OBSERVER_UNIT,
+                               '--property=WorkingDirectory', '--no-pager']:
+                    return ('WorkingDirectory=' + str(getattr(self, 'observer_workdir', self.app)) + '\n').encode()
                 if (len(command) == 5 and command[:2] == ['/usr/bin/systemctl', 'show']
                         and command[2] in {formula.BUYER_UNIT, *formula.GUARDED_SERVICE_SPECS}
                         and command[3:] == ['--property=InvocationID', '--no-pager']):
@@ -317,6 +320,10 @@ class FormulaResumeTests(unittest.TestCase):
         props = self.systemd.states[unit]['properties']
         original = props['ExecStart']
         with self.known_journals(events):
+            self.observer_workdir = self.root
+            with self.assertRaisesRegex(RuntimeError, 'working directory'):
+                formula._observe(self.runtime, plan, **self.options)
+            self.observer_workdir = self.app
             for old, new in (('scheduled', 'activation'), ('/opt/wb-ai/.env', '/other/.env'),
                              ('apps/change_registry_observer.py', str(self.app / args[0]))):
                 props['ExecStart'] = original.replace(old, new)

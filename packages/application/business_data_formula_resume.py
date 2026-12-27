@@ -586,6 +586,14 @@ def _service_invocation(unit):
     return result.decode().strip().split('=', 1)[1]
 
 
+def _observer_directory(app):
+    raw = _buyer_native_read(['/usr/bin/systemctl', 'show', OBSERVER_UNIT,
+                              '--property=WorkingDirectory', '--no-pager'])
+    expected = ('WorkingDirectory=' + str(app)).encode()
+    if raw not in (expected, expected + b'\n'):
+        raise RuntimeError('formula resume observer working directory differs')
+
+
 def _buyer_reset_terminal():
     return _service_reset_terminal(BUYER_UNIT)
 
@@ -672,6 +680,10 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
     app, directory = Path(plan['app_dir']), Path(plan['unit_directory'])
     if _bytes(directory / unit) != _bytes(app / ('artifacts/registry_upload_http_entrypoint/systemd/' + unit)):
         raise RuntimeError('formula resume guarded service fragment is not canonical')
+    if unit == OBSERVER_UNIT:
+        if props.get('FragmentPath') != str(directory / unit) or props.get('DropInPaths') != '':
+            raise RuntimeError('formula resume observer loaded fragment differs')
+        _observer_directory(app)
     if _hash(_bytes(app / ADMISSION_SOURCE, 16 * 1024 * 1024)) in JOURNALED_GUARD_SOURCES[ADMISSION_SOURCE]:
         sources = {**sources, **JOURNALED_GUARD_SOURCES}
     verified_hashes = {}
@@ -784,6 +796,8 @@ def _guarded_service_completion(runtime, plan, old, current, systemd, activity_r
             raise RuntimeError('formula resume guarded service post-journal unit proof changed')
     if reset_terminal is not None and reset_reader() != reset_terminal:
         raise RuntimeError('formula resume guarded service reset terminal readback changed')
+    if unit == OBSERVER_UNIT:
+        _observer_directory(app)
     current.clear(); current.update(fresh)
     return dict(unit=unit, original_pair=['static', 'failed'], observed_pair=['static', 'inactive'],
         original_service_pair_restored=False, operation_id=plan['operation_id'],
