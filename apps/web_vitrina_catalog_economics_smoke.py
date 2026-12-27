@@ -179,9 +179,13 @@ def retained_cost(old, candidate, book, day, today):
             conn.execute(f'INSERT INTO {TABLE} VALUES(?,?,?)', ('bundle', day, json.dumps(asdict(revised))))
             issues, reports = retention.ready_evidence(SimpleNamespace(db_path=''), day, ('bundle', day))
 
+    group = 'GROUP:clean|total_proxy_profit_4_rub'
     def unit(payload):
         data = values(payload)
-        return dict(date=day, accepted_ready_available=True, members=list(data),
+        data[group] = data[profit] if data[profit] != '' else ''
+        data['GROUP:clean|proxy_margin_4_pct_total'] = data['SKU:1|proxy_margin_4_pct']
+        data['GROUP:clean|proxy_margin_per_unit_rub_total'] = data['SKU:1|proxy_margin_per_unit_rub']
+        return dict(date=day, accepted_ready_available=True, members=list(data), dated_group_ids={'1': 'group:clean'},
                     cells={key: [value] for key, value in data.items()})
 
     previous = unit(asdict(old))
@@ -194,10 +198,18 @@ def retained_cost(old, candidate, book, day, today):
 
     assert protect(unit(asdict(revised))) == 1188
     assert protect(unit(asdict(revised)), {}) == 1152
-    for key in (order, 'SKU:2|ads_sum', profit, total):
+    for key in (order, 'SKU:2|ads_sum', profit, total, group,
+                'GROUP:clean|proxy_margin_4_pct_total', 'GROUP:clean|proxy_margin_per_unit_rub_total'):
         damaged = unit(asdict(revised))
         damaged['cells'][key][0] += 1
         assert protect(damaged) == 1152
+    for value in ('', 9999):
+        damaged = unit(asdict(revised))
+        damaged['cells'][group][0] = value
+        assert protect(damaged) == 1152
+    changed = unit(asdict(revised))
+    changed['dated_group_ids']['1'] = 'group:other'
+    assert protect(changed) == 1152
     # Exact replacement with no remaining estimate refreshes the signature.
     exact = bind_closed_costs(revised, None, {day})
     price = 'SKU:1|our_wb_unit_cost_rub'

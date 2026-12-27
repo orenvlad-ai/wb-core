@@ -2,7 +2,7 @@
   "candidate_root": "/mnt/wb-core-extra100/web-vitrina-history",
   "mount": "/mnt/wb-core-extra100 /dev/disk/by-uuid/9fcfe929-827e-4f81-b2ef-186fd794e671 ext4   rw,nosuid,nodev,noexec,noatime",
   "reserve_bytes": 10871635968,
-  "formula_epoch": "wbc0069k16-reviewed-native-v1:319a92e49f809ccc1b3fc1475c5ab1296bb9c56b14ca1dc3ee9ad870d0ee9fe2",
+  "formula_epoch": "wbc0069k16-reviewed-native-v1:01ad4517f5ebf1d85ec442991ea11ae31cdf5ad4d7037fd71b05168cf208fa72",
   "formula_code_hashes": {
     "packages/application/web_vitrina_history_compiler.py": "fad2d39521941275943ec5ffe3ff8df041561539d1033d4f099e5e7bd5132dab",
     "packages/application/sheet_vitrina_v1_web_vitrina.py": "647cda5fca14f31614e4cf695fe6c06a6ef048fca9a742703054fe34ebb809d1",
@@ -11,7 +11,7 @@
     "packages/application/inventory_planning_read_model.py": "a8e62e664131f3c256226aa2693b0099689af07e9a4ba7f43638b234ac20c067",
     "packages/application/canonical_wb_cost_resolver.py": "b968498c8a56cf820554d1c94f510c6806cab53ffe15ae53f4642da9827641b5",
     "packages/application/inventory_cost_blend.py": "e86949aef6462ca2244d8d6772d0f733dcaf781d2d1a1c5ac942854687c88218",
-    "packages/application/vitrina_economics.py": "380458e4c03204098c14548f6f0e5bf3c68474fb08a8ac2082969cb96f03bb87",
+    "packages/application/vitrina_economics.py": "5e3c34735a9fc7902ae1b9bff253b7cb5bcc1ef2e0e3989f2703d63e3781fe45",
     "packages/application/web_vitrina_management_history.py": "d7030ecc59c6c2395e729b6ce934034fa8c7f198e7f181b7e748412fa557c707",
     "packages/application/ff_pool_fbs_lifecycle.py": "7bad6f5719158311e7fa5f85e57e422d79d26b6bfa0804ae9ad6dd9f597fb5f9",
     "packages/application/sheet_vitrina_v1_buyout_percent.py": "df494b2244f777a5a5ee353b68ca3192e97b1bd16dd68660cbad84e48554ce5a",
@@ -101,7 +101,7 @@
     "packages/application/metric_directory.py": "de5767315e2f8f8f828ca73e94ef26bf0fd7258cef7248146d8d0dc256c4b4fe",
     "packages/application/metric_directory_catalog.py": "533a4f7bdb6431f5dca7781116d7d22fc843f2b66491682d501f225050997fe6",
     "packages/domain/finance_daily_report.py": "2a06ff2dd5ba05f9eb2bd3259a8ecf885ceef8852dc068d7f9979836b15cb321",
-    "packages/application/day_publication_retention.py": "0bd28ce50c82ef72dd06cf463572e792d8c07aa2d16599c070f9d7b57f668199",
+    "packages/application/day_publication_retention.py": "a299c5abe1fc21b3225fa83fa03a1a9502bb145a22638fb992bf2ce8fd356515",
     "packages/application/sheet_vitrina_v1_weighted_seller_price.py": "75963171442fbca3c78bedf2503a4e01abd2189e13e5a2370e39f23705b8228b",
     "packages/application/day_publication_projection.py": "b76fb10fd9f3d7eb49bd6fba2b33b3d522f83a8ea5c6349a4dc26f0a7f8ddfde",
     "packages/application/warehouse_wb_receipt_cost.py": "5bcd5f545182c69ce648e3e8a06c1d1a364ac2525a300900cd80e12dbce64f47",
@@ -395,7 +395,7 @@
   },
   "retained_proxy_cost_transition": {
     "from": "wbc0069k16-reviewed-native-v1:8cc61dedab9915ff9c15fa58a8f045ad31de1f8e78205d917f329a6439c90b4e",
-    "to": "wbc0069k16-reviewed-native-v1:319a92e49f809ccc1b3fc1475c5ab1296bb9c56b14ca1dc3ee9ad870d0ee9fe2",
+    "to": "wbc0069k16-reviewed-native-v1:01ad4517f5ebf1d85ec442991ea11ae31cdf5ad4d7037fd71b05168cf208fa72",
     "previous_hashes": {
       "packages/application/vitrina_economics.py": "6ea28078532f530425e39569ea345e0dc27fdbbb930ba095f422186fdb10f6c7",
       "packages/application/vitrina_last_known_cost.py": "59378ae89e8911a00806158c0d81cdaab263b43be0cac6b0491114408a93074d",

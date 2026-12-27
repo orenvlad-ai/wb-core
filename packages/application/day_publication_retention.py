@@ -174,8 +174,10 @@ def _proxy_values(rows, *, inputs):
         or not inputs and rid.startswith('TOTAL|') and rid.partition('|')[2] in PROXY_TOTALS)}
 
 
-def _signature(day, values):
-    return digest(canonical([day, _proxy_values(values, inputs=True), _proxy_values(values, inputs=False)]))
+def _signature(day, values, buyout_rate):
+    rate = float(buyout_rate)
+    return dict(rate=rate, digest=digest(canonical(
+        [day, rate, _proxy_values(values, inputs=True), _proxy_values(values, inputs=False)])))
 
 
 def reprice_retained(plan, conn, book, previous_json):
@@ -232,21 +234,52 @@ def reprice_retained(plan, conn, book, previous_json):
             return plan
         if scope in coverage.get('preliminary_scope', ()) and not was and scope not in old.get('preliminary_scope', ()):
             return plan
-    final.setdefault(_REPRICED, {})[day] = _signature(day, after)
+    final.setdefault(_REPRICED, {})[day] = _signature(day, after, parameters[1].buyout_rate)
     return replace(plan, metadata=final, sheets=[
         replace(s, rows=sheet['rows'], row_count=len(sheet['rows'])) if s.sheet_name == 'DATA_VITRINA'
         else s for s in plan.sheets])
 
 
+def _priced_groups(before, after, groups, rate):
+    """Groups are compiled from the verified SKU rows and do not exist in Ready."""
+    keys = {k for k in before.keys() | after.keys() if k.startswith('GROUP:') and _field(k) in _PROXY}
+    if not keys:
+        return True
+    if not groups or any(_number(before.get(k)) and not _number(after.get(k)) for k in keys):
+        return False
+    for prefix in {k.partition('|')[0] for k in keys}:
+        members = ['SKU:' + nm + '|' for nm, group in groups.items()
+                   if group == 'group:' + prefix[6:] and _number(after.get('SKU:' + nm + '|proxy_profit_4_rub'))]
+        if any(not _number(after.get(s + key)) for s in members for key in _INPUTS):
+            return False
+        profit = sum(after[s + 'proxy_profit_4_rub'] for s in members) if members else None
+        revenue = sum(after[s + 'orderSum'] for s in members) * rate
+        quantity = sum(after[s + 'orderCount'] for s in members) * rate
+        expected = (profit, profit / revenue if revenue else None, profit / quantity if quantity else None)
+        for metric, value in zip(PROXY_TOTALS, expected):
+            key = prefix + '|' + metric
+            if key not in keys:
+                continue
+            actual = after.get(key)
+            if value is None:
+                if actual not in (None, ''):
+                    return False
+            elif not _number(actual) or not math.isclose(actual, value, rel_tol=1e-12, abs_tol=1e-8):
+                return False
+    return True
+
+
 def _same_priced_inputs(previous, unit, proof):
     """Even a genuine Ready witness cannot license changed or swapped inputs."""
-    if not proof or previous.get('dated_group_ids') != unit.get('dated_group_ids'):
+    if (not isinstance(proof, dict) or not _number(proof.get('rate')) or proof['rate'] <= 0
+            or previous.get('dated_group_ids') != unit.get('dated_group_ids')):
         return False
     before, after = ({k: obj['cells'][k][0] for k in obj['members']} for obj in (previous, unit))
     raw = _proxy_values(before, inputs=True)
     return (bool(raw) and raw == _proxy_values(after, inputs=True)
             and _proxy_values(before, inputs=False).keys() <= _proxy_values(after, inputs=False).keys()
-            and proof == _signature(unit['date'], after))
+            and proof == _signature(unit['date'], after, proof['rate'])
+            and _priced_groups(before, after, unit.get('dated_group_ids'), proof['rate']))
 
 
 def _ads_evidence(conn, day, key, marker):

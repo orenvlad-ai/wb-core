@@ -228,8 +228,8 @@ def project_catalog_economics(plan, *, day, parameters, emit_row_ids=None):
     # price. Refresh the existing projection proof on the same retained day.
     from packages.application.day_publication_retention import _REPRICED, _signature
     pricing = working['metadata'].get(_REPRICED, {})
-    if day in pricing:
-        pricing[day] = _signature(day, {key: row[index] for key, row in rows.items()})
+    if day in pricing and p4:
+        pricing[day] = _signature(day, {key: row[index] for key, row in rows.items()}, p4.buyout_rate)
     return working
 
 
