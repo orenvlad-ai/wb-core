@@ -1,0 +1,26 @@
+name: Manual request for 1804
+
+on:
+  push:
+    branches:
+      - codex/wbc0332-1804-main-preview
+      - codex/wbc0332-1804-main-apply-*
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # A skipped job can leave a successful workflow. Explicitly fail any
+      # event other than the owner's first creation of a request ref.
+      - name: Validate manual request only
+        env:
+          ALLOWED: >-
+            ${{ github.event_name == 'push' &&
+                github.repository == 'orenvlad-ai/wb-core' && github.repository_id == '1201929580' &&
+                github.actor == 'orenvlad-ai' && github.actor_id == '237411244' &&
+                github.triggering_actor == 'orenvlad-ai' && github.run_attempt == '1' &&
+                github.event.created == true && github.event.deleted == false && github.event.forced == false }}
+        run: test "$ALLOWED" = true
