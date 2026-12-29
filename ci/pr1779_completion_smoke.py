@@ -1,4 +1,4 @@
-"""Offline acceptance for the exact installed PR 1779 and its retained owner."""
+"""Offline acceptance for the installed releases after a startup timeout and their retained owners."""
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -14,7 +14,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci import post_merge_release_recovery as recovery
-from ci import pr1779_completion as case
+if __name__ == '__main__' and sys.argv[1:] == ['--pr1804']:
+    sys.argv.pop()
+    from ci import pr1804_completion as case
+    FILE_COUNT, COMMAND_COUNT, FORMULA_COUNT = 15, 221, 105
+else:
+    from ci import pr1779_completion as case
+    FILE_COUNT, COMMAND_COUNT, FORMULA_COUNT = 51, 289, 100
 
 
 class Comments:
@@ -22,11 +28,11 @@ class Comments:
         self.rows = []
 
     def get(self, path):
-        assert path == '/issues/1779/comments?per_page=100&page=1'
+        assert path == f'/issues/{case.PR}/comments?per_page=100&page=1'
         return deepcopy(self.rows)
 
     def post(self, path, payload):
-        assert path == '/issues/1779/comments'
+        assert path == f'/issues/{case.PR}/comments'
         self.rows.append(dict(payload, user={'id': 41898282, 'login': 'github-actions[bot]'},
                               performed_via_github_app={'slug': 'github-actions'}))
 
@@ -157,7 +163,7 @@ class AttemptProofTests(unittest.TestCase):
         gate_run = dict(name=release.WORKFLOW_NAME, path=release.WORKFLOW_PATH, event='pull_request', run_attempt=1,
                         head_sha=head, status='completed', conclusion='success')
         self.plan = dict(pull_request=case.PR, base_sha=parent, head_sha=head, release_kind='live_runtime',
-                         plan_sha256=case.GATE_PLAN, changed_paths=list(case.CHANGED), commands=[['test']] * 289)
+                         plan_sha256=case.GATE_PLAN, changed_paths=list(case.CHANGED), commands=[['test']] * COMMAND_COUNT)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(release, 'collect_plan', return_value=(gate_run, self.plan)))
@@ -202,8 +208,8 @@ class AttemptProofTests(unittest.TestCase):
                     self.assertRaisesRegex(recovery.RecoveryError, 'job-stages'):
                 case.evidence(self.client)
 
-    def test_all_51_files_and_289_commands_required(self):
-        self.assertEqual(len(set(case.CHANGED)), 51)
+    def test_all_files_and_commands_required(self):
+        self.assertEqual(len(set(case.CHANGED)), FILE_COUNT)
         self.assertTrue(set(case.CHANGED).issubset(case.FILES))
         for key, value in [('commands', self.plan['commands'][:-1]), ('changed_paths', list(case.CHANGED[:-1])),
                            ('changed_paths', list(case.CHANGED) + ['apps/unexpected.py']), ('plan_sha256', '0' * 64)]:
@@ -214,7 +220,7 @@ class AttemptProofTests(unittest.TestCase):
 class ExactCompletionTests(unittest.TestCase):
     def test_contract_and_sources_bound_to_installed_merge(self):
         # Simulate the immutable git blobs, independently of the Gate checkout depth.
-        hashes = {'packages/file%d.py' % n: recovery.digest(b'formula') for n in range(100)}
+        hashes = {'packages/file%d.py' % n: recovery.digest(b'formula') for n in range(FORMULA_COUNT)}
         epoch = 'wbc0069k16-reviewed-native-v1:' + recovery.digest(recovery.canonical_bytes(hashes))
         contract = dict(formula_epoch=epoch, formula_code_hashes=hashes)
         blobs = {case.CONTRACT: recovery.canonical_bytes(contract)}
