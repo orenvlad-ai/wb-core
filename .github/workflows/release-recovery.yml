@@ -1,14 +1,6 @@
 name: Post-merge Release Recovery
 
 on:
-  # Temporary manual requests for 1804. Only trusted main can handle a
-  # request at the identical commit. Never read code or artifacts from a ref.
-  workflow_run:
-    workflows: [Manual request for 1804]
-    types: [completed]
-    branches:
-      - codex/wbc0332-1804-main-preview
-      - codex/wbc0332-1804-main-apply-*
   workflow_dispatch:
     inputs:
       release_run_id:
@@ -37,52 +29,7 @@ permissions:
   pull-requests: write
 
 jobs:
-  request_1804:
-    if: >-
-      github.event_name == 'workflow_run' && github.ref == 'refs/heads/main' &&
-      github.repository == 'orenvlad-ai/wb-core' && github.repository_id == '1201929580' &&
-      github.actor == 'orenvlad-ai' && github.actor_id == '237411244' &&
-      github.triggering_actor == 'orenvlad-ai' && github.run_attempt == '1' &&
-      github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.path == '.github/workflows/request-1804.yml' &&
-      github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.actor.id == 237411244 &&
-      github.event.workflow_run.head_repository.id == 1201929580 && github.event.workflow_run.head_sha == github.sha
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      mode: ${{ steps.request.outputs.mode }}
-      fingerprint: ${{ steps.request.outputs.fingerprint }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: main
-          fetch-depth: 2
-          persist-credentials: false
-      - id: request
-        shell: bash
-        env:
-          REQUEST_BRANCH: ${{ github.event.workflow_run.head_branch }}
-        run: |
-          set -eu
-          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
-          test "$(git show -s --format=%P HEAD)" = "f7dc25ede03e5b5f55fd212630378e31c9071186"
-          if [[ "$REQUEST_BRANCH" == codex/wbc0332-1804-main-preview ]]; then
-            echo 'mode=preview' >> "$GITHUB_OUTPUT"
-          elif [[ "$REQUEST_BRANCH" =~ ^codex/wbc0332-1804-main-apply-([0-9a-f]{64})$ ]]; then
-            printf 'mode=apply\nfingerprint=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-          else
-            exit 1
-          fi
-
   recover:
-    needs: request_1804
-    if: >-
-      !cancelled() && (
-        (github.event_name == 'workflow_dispatch' && needs.request_1804.result == 'skipped') ||
-        (github.event_name == 'workflow_run' && github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
-         github.triggering_actor == 'orenvlad-ai' && needs.request_1804.result == 'success'))
     name: Proven post-merge deploy-tail recovery
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -98,10 +45,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Reject main drift after admission
-        if: github.event_name == 'workflow_run'
-        run: test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
-
       - name: Install command-construction dependencies
         run: >-
           python3 -m pip install --disable-pip-version-check
@@ -113,9 +56,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WB_CORE_DEPLOY_SSH_KEY: ${{ secrets.WB_CORE_DEPLOY_SSH_KEY }}
           WB_CORE_DEPLOY_KNOWN_HOSTS: ${{ secrets.WB_CORE_DEPLOY_KNOWN_HOSTS }}
-          RECOVERY_MODE: ${{ needs.request_1804.outputs.mode || inputs.mode }}
-          RELEASE_RUN_ID: ${{ github.event_name == 'workflow_run' && '52543065964' || inputs.release_run_id }}
-          PREVIEW_FINGERPRINT: ${{ needs.request_1804.outputs.fingerprint || inputs.preview_fingerprint }}
+          RECOVERY_MODE: ${{ inputs.mode }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          PREVIEW_FINGERPRINT: ${{ inputs.preview_fingerprint }}
         run: |
           set -eu
           args=(
@@ -142,7 +85,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-recovery-${{ github.event_name == 'workflow_run' && '52543065964' || inputs.release_run_id }}-${{ github.run_id }}
+          name: release-recovery-${{ inputs.release_run_id }}-${{ github.run_id }}
           path: ${{ runner.temp }}/recovery-receipt.json
           if-no-files-found: warn
           retention-days: 90
