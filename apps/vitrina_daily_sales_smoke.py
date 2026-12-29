@@ -343,6 +343,46 @@ class DailySalesTests(unittest.TestCase):
         for key in sales.METRICS:
             self.assertFalse(_source_key_for_metric_key(key))
 
+    def test_cycle_checks_expiring_day_once_without_exposing_it_in_finance(self):
+        first = closed_daily_dates(NOW)[0]
+        archive = first - timedelta(days=1)
+        previous = str(archive)
+        self.block._store_complete_raw(archive, [sale(103, 17, 1, day=archive)], "fixture")
+        self.block._store_complete_raw(DAY, example(), "fixture")
+        for day in (archive, DAY):
+            self.block.project_pointer(day)
+        expected = self.block.build_daily_payload()["days"]
+        self.assertEqual([r["day"] for r in expected], [STAMP])
+        with sales.publication_scope():
+            payload = self.block.build_daily_payload(_cycle_first=str(first))
+            self.assertEqual(payload["days"], expected)
+            inherited = json.loads(json.dumps(sales.current_admission()))
+            self.assertTrue(inherited[previous])
+        with sales.publication_scope(inherited), patch.object(
+                self.block, "_pin_active_cost", side_effect=AssertionError("duplicate valuation")):
+            facts = sales.load_days(self.block, [previous, STAMP])
+            self.assertEqual(facts[previous]["status"], "accepted")
+            self.assertEqual(facts[STAMP]["status"], "accepted")
+        # A new report invalidates the previous allocation. The archive is
+        # stale even without an inherited admission and needs no new book.
+        tomorrow = DAY + timedelta(days=1)
+        self.block._store_complete_raw(tomorrow, example(tomorrow), "new")
+        self.block.project_pointer(DAY)
+        with sales.publication_scope(inherited), patch.object(
+                self.block, "_pin_active_cost", wraps=self.block._pin_active_cost) as pin:
+            self.assertEqual(sales.load_days(self.block, [previous])[previous]["status"], "stale")
+            pin.assert_not_called()
+            facts = sales.load_days(self.block, [previous, STAMP])
+            pin.assert_called_once()
+            self.assertEqual(facts[previous]["status"], "stale")
+            self.assertEqual(facts[STAMP]["status"], "accepted")
+        with sales.publication_scope():
+            self.block.build_daily_payload(_cycle_first=str(first))
+            self.assertEqual(sales.current_admission()[previous], "")
+            self.assertEqual(sales.load_days(self.block, [previous])[previous]["status"], "stale")
+        with self.assertRaisesRegex(ValueError, "invalid cycle daily range"):
+            self.block.build_daily_payload(_cycle_first=str(first - timedelta(days=2)))
+
     def test_cycle_reuses_admitted_proof_only_for_same_revision(self):
         self.project(example())
         with sales.publication_scope():

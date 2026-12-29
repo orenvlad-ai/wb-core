@@ -774,9 +774,9 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         return {"status": "completed_with_errors" if failed else "ok",
                 "recovered": recovered, "days": results}
 
-    def _repair_visible_stale(self, *, legacy_sales=None) -> list[dict[str, Any]]:
+    def _repair_visible_stale(self, *, legacy_sales=None, _cycle_first=None) -> list[dict[str, Any]]:
         stale_days = [date.fromisoformat(item["day"])
-                      for item in self.build_daily_payload(_legacy_sales=legacy_sales)["days"]
+                      for item in self.build_daily_payload(_legacy_sales=legacy_sales, _cycle_first=_cycle_first)["days"]
                       if item["status"] == "stale_projection"]
         if not stale_days:
             return []
@@ -833,20 +833,20 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             writer.commit()
 
     @_finance_heavy_method
-    def repair_visible_projections(self) -> dict[str, Any]:
+    def repair_visible_projections(self, *, _cycle_first=None) -> dict[str, Any]:
         """Admitted source-free visible14 repair, followed by truthful readback."""
         legacy_sales = []
-        repaired = self._repair_visible_stale(legacy_sales=legacy_sales)
+        repaired = self._repair_visible_stale(legacy_sales=legacy_sales, _cycle_first=_cycle_first)
         if legacy_sales and not self.shared_cost_is_candidate:
             try:
                 self._repair_legacy_sales(legacy_sales)
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 pass  # Optional only. The mandatory proof below still applies.
-        payload = self.build_daily_payload()
+        payload = self.build_daily_payload(_cycle_first=_cycle_first)
         bad = {'stale_projection', 'source_advanced', 'projection_error', 'no_raw_pointer'}
         failed = any(item.get('status') in bad for item in repaired + payload['days'])
-        with closing(self._connect_daily_read()) as conn:
-            first = closed_daily_dates(self.now_factory())[0].isoformat()
+        with closing(self._connect_daily_read(pin_cost=False)) as conn:
+            first = _cycle_first or closed_daily_dates(self.now_factory())[0].isoformat()
             unresolved = conn.execute(f'''SELECT count(*) FROM {self._raw_pointer_table(conn)} p
                 LEFT JOIN wb_finance_daily_sync s ON s.seller_id=p.seller_id AND s.report_day=p.report_day
                 WHERE p.seller_id=? AND p.report_day>=? AND
@@ -856,7 +856,8 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
         return {'status': 'failed' if failed else 'ok', 'repaired': repaired,
                 'days': payload['days'], 'generated_at': payload['generated_at']}
 
-    def build_daily_payload(self, *, report_read: bool = False, _legacy_sales=None) -> dict[str, Any]:
+    def build_daily_payload(self, *, report_read: bool = False, _legacy_sales=None,
+                            _cycle_first: str | None = None) -> dict[str, Any]:
         """Light read-only payload; never fetch or recalculate on HTTP GET."""
 
         from packages.application import management_tax
@@ -870,12 +871,32 @@ class WbFinanceDailyBlock(WbFinanceWeeklyBlock):
             # presentation adds the dated tax and after-tax totals.
             schedule = management_tax.calendar(reader) if report_read else None
             displayed = closed_daily_dates(self.now_factory())
+            if _cycle_first is not None:
+                # A cycle may span one Moscow midnight. Keep the SQL range
+                # open above so a new report still invalidates the proof.
+                shift = (displayed[0] - date.fromisoformat(_cycle_first)).days
+                if report_read or shift not in (0, 1):
+                    raise ValueError("invalid cycle daily range")
+                displayed = [day - timedelta(days=shift) for day in displayed]
             rows = self.projection_rows(reader, since=displayed[0].isoformat())
             dependency_hash = self._allocation_dependency_hash(reader, self.now_factory().date())
             snapshot = CanonicalChannelCostSnapshot.from_connection(reader) if rows else None
             checks = [self.projection_current(reader, row, dependency_hash, snapshot) for row in rows]
             if not report_read:
-                remember_admission(self, rows, checks, before)
+                # History may still own the date that just left visible14.
+                # Check it with this same pinned book, never include it in
+                # Finance's payload, repair targets or required daily proof.
+                extra, extra_checks = [], []
+                if before and _cycle_first and rows:
+                    try:
+                        previous = (displayed[0] - timedelta(days=1)).isoformat()
+                        extra = self.projection_rows(reader, dates=[previous])
+                        extra_checks = [self.projection_current(reader, row, dependency_hash, snapshot)
+                                        for row in extra]
+                    except Exception:
+                        # Optional only. History will perform its own check.
+                        extra, extra_checks = [], []
+                remember_admission(self, rows + extra, checks + extra_checks, before)
             reader.rollback()
         days = []
         for row, admitted in zip(rows, checks, strict=True):

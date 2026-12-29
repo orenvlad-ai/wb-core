@@ -763,6 +763,56 @@ with open(sys.argv[1],'rb') as stream:
 
 
 class SourceAndAdmissionTests(unittest.TestCase):
+    def test_moscow_midnight_rechecks_same_finance_window_and_rejects_real_changes(self):
+        from packages.application.sheet_vitrina_v1_cycle import (
+            CycleDateRollover, finance_raw_proof)
+        clock = [datetime(2026, 12, 28, 20, 58, tzinfo=timezone.utc)]
+        first = date(2026, 12, 14)
+        with TemporaryDirectory() as temp:
+            block = WbFinanceDailyBlock(Path(temp), now_factory=lambda: clock[0])
+            block.ensure_schema()
+            _seed_canonical_cost(block.db_path)
+            block._store_complete_raw(first, _rows(first), 'fixture')
+            block.project_pointer(first)
+            with closing(sqlite3.connect(block.db_path)) as conn, conn:
+                conn.execute('CREATE TABLE sheet_vitrina_v1_warehouse_functional_active(slot,version_id)')
+                conn.execute("INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,'active')")
+            entry = SimpleNamespace(runtime=SimpleNamespace(runtime_dir=Path(temp), db_path=block.db_path),
+                wb_finance_daily_block=block, wb_finance_weekly_block=block, now_factory=block.now_factory)
+            proof = Entry._cycle_daily_projection(entry)
+            self.assertEqual(proof.versions['daily_projection_first'], first.isoformat())
+            material = dict(proof.versions, functional_version='active', fbs_book='bound')
+            stock = dict(generation_id='stock', generation_digest='digest')
+            fbs = dict(fbs_generation='stock', fbs_digest='digest', fbs_business_date='2026-12-29')
+            with patch.object(block, '_pin_active_cost', side_effect=AssertionError('raw proof loaded prices')):
+                finance = finance_raw_proof(entry)
+            clock[0] += timedelta(minutes=5)
+            self.assertEqual(block.build_daily_payload()['days'], [])
+            check = Entry._cycle_validate_predecessors
+            with (patch('packages.application.official_fbs_stock_read.read_complete_official_fbs_stock',
+                        return_value=stock),
+                  patch('packages.application.fbs_accounting_runtime.load', return_value=(None, 'bound'))):
+                with patch.object(block, '_pin_active_cost', wraps=block._pin_active_cost) as pin:
+                    check(entry, finance, fbs, material)
+                    pin.assert_called_once()
+                for changed in (dict(fbs_book='other'), dict(functional_version='other')):
+                    with self.assertRaisesRegex(CycleStageFailure, 'cycle_material_version_changed'):
+                        check(entry, finance, fbs, {**material, **changed})
+                with closing(sqlite3.connect(block.db_path)) as conn, conn:
+                    conn.execute("UPDATE wb_finance_daily_aggregates SET metrics_json='{}'")
+                with self.assertRaisesRegex(CycleStageFailure, 'cycle_material_version_changed'):
+                    check(entry, finance, fbs, material)
+                block.project_pointer(first)
+                block._record_failure(date(2026, 12, 28), 'waiting', 'new report')
+                with self.assertRaisesRegex(CycleStageFailure, 'cycle_material_version_changed'):
+                    check(entry, finance, fbs, material)
+                clock[0] += timedelta(days=1)
+                with self.assertRaises(CycleDateRollover):
+                    check(entry, finance, fbs, material)
+                block._store_complete_raw(date(2026, 12, 28), _rows(date(2026, 12, 28)), 'new')
+                with self.assertRaisesRegex(CycleStageFailure, 'cycle_finance_source_changed'):
+                    check(entry, finance, fbs, material)
+
     def test_daily_provisional_waiting_and_retained_failure_are_truthful_dated_proofs(self):
         day=date(2026,9,28)
         for retained in (False,True):

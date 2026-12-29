@@ -127,7 +127,8 @@ class HistoryTests(unittest.TestCase):
         self.vector = self.base["consumed"]
         self.config = self.run_fixture.config
         contract = json.loads(self.config.runtime_contract.read_text())
-        self.assertEqual(self.config.formula_epoch, contract["retained_proxy_cost_transition"]["to"])
+        self.assertEqual(self.config.formula_epoch, contract["cycle_daily_proof_transition"]["to"])
+        self.assertEqual(contract["cycle_daily_proof_transition"]["from"], contract["retained_proxy_cost_transition"]["to"])
         self.assertEqual(contract["retained_proxy_cost_transition"]["from"], contract["cycle_resources_transition"]["to"])
         self.assertEqual(contract["cycle_resources_transition"]["from"], contract["closed_cost_estimates_transition"]["to"])
         self.assertEqual(contract["closed_cost_estimates_transition"]["from"], contract["reviewed_quote_scope_transition"]["to"])

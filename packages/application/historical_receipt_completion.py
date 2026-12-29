@@ -269,7 +269,7 @@ def _predecessors(runtime,request,cycle):
     source=finance_raw_proof(SimpleNamespace(runtime=runtime,wb_finance_daily_block=block,wb_finance_weekly_block=block))
     versions=cycle['final_versions'];expected=cycle['stages'][2]['versions']
     require(all(source[key]==expected[key] for key in source),'tail_finance_predecessor_changed')
-    days=block.build_daily_payload()['days']
+    days=block.build_daily_payload(_cycle_first=versions.get('daily_projection_first'))['days']
     require(ready.digest(canonical(days))==versions['daily_projection_digest'],'tail_daily_projection_changed')
     with ready.readonly(runtime.db_path) as conn:
         active=conn.execute('SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active WHERE slot=1').fetchone()

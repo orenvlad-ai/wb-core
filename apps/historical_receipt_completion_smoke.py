@@ -148,8 +148,13 @@ class TailGuardTests(unittest.TestCase):
         source={'daily_raw':'daily','weekly_raw':'weekly'}
         cycle=dict(final_versions=dict(functional_version='functional',fbs_book='book',daily_projection_digest=ready.digest(tail.canonical([]))),
             stages=[{}, {}, {'versions':source}, {}, {}, {}, {'versions':dict(closed_receipt_digest=ready.digest(tail.canonical(None)),closed_backfill_dates='[]')},{'versions':saved}])
-        with patch('packages.application.wb_finance_daily.WbFinanceDailyBlock',return_value=SimpleNamespace(build_daily_payload=lambda:{'days':[]})),patch('packages.application.sheet_vitrina_v1_cycle.finance_raw_proof',return_value=source),patch.object(accounting,'load',return_value=({},'book')),patch.object(ready,'publication_status',return_value=dict(state='complete',after_digest=ready.digest(expected.plan_json))),patch('packages.application.sheet_vitrina_v1_closed_backlog.ClosedBacklog.status',return_value=None):
+        payload = Mock(return_value={'days': []})
+        with patch('packages.application.wb_finance_daily.WbFinanceDailyBlock',return_value=SimpleNamespace(build_daily_payload=payload)),patch('packages.application.sheet_vitrina_v1_cycle.finance_raw_proof',return_value=source),patch.object(accounting,'load',return_value=({},'book')),patch.object(ready,'publication_status',return_value=dict(state='complete',after_digest=ready.digest(expected.plan_json))),patch('packages.application.sheet_vitrina_v1_closed_backlog.ClosedBacklog.status',return_value=None):
             self.assertEqual(tail._predecessors(runtime,{'seller_id':'seller'},cycle)['final_ready'],saved)
+            payload.assert_called_once_with(_cycle_first=None)
+            cycle['final_versions']['daily_projection_first'] = '2026-10-20'
+            self.assertEqual(tail._predecessors(runtime,{'seller_id':'seller'},cycle)['final_ready'],saved)
+            payload.assert_called_with(_cycle_first='2026-10-20')
             with self.assertRaisesRegex(ValueError,'tail_ready_predecessor_changed'):
                 tail._predecessors(runtime,{'seller_id':'seller'},{**cycle,'stages':[*cycle['stages'][:7],{'versions':{**saved,'snapshot_id':'different'}}]})
         runtime.load_current_state.assert_not_called();runtime.load_sheet_vitrina_ready_snapshot.assert_not_called()
