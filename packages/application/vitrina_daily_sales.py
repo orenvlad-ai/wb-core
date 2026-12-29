@@ -333,10 +333,17 @@ def load_days(block, dates):
                 return result
             from packages.application.canonical_wb_cost_resolver import CanonicalChannelCostSnapshot
             dependency = snapshot = None
-            if any(r["report_day"] not in admission and r["pointer_batch"] for r in rows):
-                block._pin_active_cost()
+            unchecked = [r for r in rows if r["report_day"] not in admission and r["pointer_batch"]]
+            if unchecked:
                 dependency = block._allocation_dependency_hash(reader, date.fromisoformat(days[0]))
-                snapshot = CanonicalChannelCostSnapshot.from_connection(reader)
+                # An expired day often binds yesterday's allocation universe.
+                # projection_current rejects that before touching valuation.
+                # Any potentially current row still requires full revalidation.
+                if any(r["allocation_dependency_hash"] == dependency for r in unchecked):
+                    from packages.procedure_journal import span
+                    with span("history_inputs", "daily_valuation"):
+                        block._pin_active_cost()
+                        snapshot = CanonicalChannelCostSnapshot.from_connection(reader)
             for row in rows:
                 try:
                     result[row["report_day"]] = _admit(block, reader, row, dependency, snapshot, admission)

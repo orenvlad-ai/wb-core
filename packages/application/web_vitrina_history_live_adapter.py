@@ -359,6 +359,23 @@ def _ready_dependency(epoch, contract):
     pricing = contract.get("retained_proxy_cost_transition", {})
     if not isinstance(pricing, dict):
         return epoch
+    # Cycle proof scope and reuse only. No change to a stored READY formula.
+    daily = contract.get("cycle_daily_proof_transition", {})
+    if not isinstance(daily, dict):
+        return epoch
+    if revision == daily.get("to"):
+        prior = daily.get("previous_hashes")
+        expected = {"packages/application/" + name + ".py" for name in (
+            "historical_receipt_completion", "vitrina_daily_sales", "wb_finance_daily",
+            "web_vitrina_history_live_adapter")}
+        if (set(daily) != {"from", "to", "previous_hashes"} or not isinstance(prior, dict)
+                or set(prior) != expected or not hashes.keys() >= expected
+                or any(not isinstance(value, str) or value == hashes[key] for key, value in prior.items())):
+            return epoch
+        hashes = {**hashes, **prior}
+        revision = prefix + digest(hashes)
+        if revision != daily["from"] or revision != pricing.get("to"):
+            return epoch
     if revision == pricing.get("to"):
         prior = pricing.get("previous_hashes")
         expected = {"packages/application/" + name + ".py" for name in (
@@ -1433,8 +1450,10 @@ def update_live_history(*, adapter: LiveNativeAdapter, runtime, store: HistorySt
     writable_days = store.rolling_scope(vector, business_day, backfill_dates or []) if rolling14 else set(adapter.days)
     if rolling14:
         from packages.application.vitrina_daily_sales_history import prepare_writer
-        store.daily_sales_writer = prepare_writer(runtime, adapter.now, old,
-                                                  writable_days, rolling_status["dirty_dates"], store=store)
+        from packages.procedure_journal import span
+        with span("history_inputs", "daily_sales"):
+            store.daily_sales_writer = prepare_writer(runtime, adapter.now, old,
+                                                      writable_days, rolling_status["dirty_dates"], store=store)
         if begin_phase is not None:
             deadline_monotonic = begin_phase("catalog")
     if old:

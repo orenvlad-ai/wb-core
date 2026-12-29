@@ -141,11 +141,11 @@ def _daily_image(ingress, prepared):
             'unknown_reasons': prepared['unknown']}
 
 
-def _prepare_aggregates(block, reader, previous):
+def _prepare_aggregates(block, reader, previous, *, first=None):
     from packages.application.canonical_wb_cost_resolver import CanonicalChannelCostSnapshot
 
-    original = previous.build_daily_payload()['days']
-    current = block.build_daily_payload()['days']
+    original = previous.build_daily_payload(_cycle_first=first)['days']
+    current = block.build_daily_payload(_cycle_first=first)['days']
     _require([row['day'] for row in current] == [row['day'] for row in original], 'daily_scope_changed')
     # Release each SELECT's read lock in rollback-journal mode. The same
     # connections' data versions fence the whole preparation.
@@ -227,7 +227,8 @@ def prepare_supplier_material(entry, receipt, supplier):
                 tokens = _versions(reader)
                 # Recover both sides from accepted raw reports on an already-applied retry.
                 previous = _old_reader(block, before, now)
-                original, updates, expected, prepare_ms = _prepare_aggregates(block, reader, previous)
+                first = bounds.get('daily_projection_first')
+                original, updates, expected, prepare_ms = _prepare_aggregates(block, reader, previous, first=first)
                 entry._cycle_validate_predecessors(finance, fbs, {**bounds, 'fbs_book': after},
                                                    daily_days=original)
                 del previous, original
@@ -240,7 +241,7 @@ def prepare_supplier_material(entry, receipt, supplier):
                 writer_ms = _commit_aggregates(block, generation, updates, verify_sources,
                                                 entry.now_factory, receipt['business_date'])
                 _require(generation == block.store_registry.load() and _edge(ledger, source, before)
-                         and digest(canonical(block.build_daily_payload()['days'])) == expected,
+                         and digest(canonical(block.build_daily_payload(_cycle_first=first)['days'])) == expected,
                          'daily_repair_readback_changed')
         _require(supplier.validate_sources_readonly(now=entry.now_factory()) == supplier_sources,
                  'supplier_sources_changed')

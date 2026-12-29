@@ -521,7 +521,9 @@ class CycleReceiptStore:
 
 def finance_raw_proof(entrypoint):
     daily = entrypoint.wb_finance_daily_block
-    with closing(daily._connect_daily_read()) as conn:
+    # Only batch identities are read here. The projection pass independently
+    # pins and verifies the complete valuation before admitting any amount.
+    with closing(daily._connect_daily_read(pin_cost=False)) as conn:
         conn.execute('BEGIN')
         table = daily._raw_pointer_table(conn)
         rows = [dict(row) for row in conn.execute(f'SELECT report_day,batch_id,content_hash,row_count FROM {table} WHERE seller_id=? ORDER BY report_day DESC LIMIT 14', (daily.seller_id,))]
@@ -547,7 +549,7 @@ def daily_report_proof(block, *, attempts=(), payload=None):
     latest = {item['report_day']: item for item in attempts}
     days = sorted(set(visible) | set(latest))
     proofs, warnings = [], []
-    with closing(block._connect_daily_read()) as conn:
+    with closing(block._connect_daily_read(pin_cost=False)) as conn:
         conn.execute('BEGIN')
         pointers = block._raw_pointer_table(conn)
         batches = pointers.removesuffix('wb_finance_daily_pointers') + 'wb_finance_daily_batches'

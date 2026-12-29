@@ -3419,16 +3419,20 @@ class RegistryUploadHttpEntrypoint:
         with _worker_lock(self.runtime.runtime_dir) as acquired:
             if not acquired:
                 raise CycleStageFailure('daily_projection_busy')
-            result = self.wb_finance_daily_block.repair_visible_projections()
+            # The Moscow reporting day can change inside one business day.
+            # Pin only the lower bound, never the data or the business clock.
+            from packages.application.wb_finance_daily import closed_daily_dates
+            displayed = closed_daily_dates(self.now_factory())
+            first = displayed[0].isoformat()
+            result = self.wb_finance_daily_block.repair_visible_projections(_cycle_first=first)
             if result['status'] != 'ok':
                 raise CycleStageFailure('daily_projection_not_current')
             days = result['days']
-            from packages.application.wb_finance_daily import closed_daily_dates
             known = {item['day'] for item in days}
             missing = [{'source_key': 'canonical_finance_daily', 'date': day.isoformat(), 'policy': 'official_missing', 'status': 'missing', 'accepted': False}
-                for day in closed_daily_dates(self.now_factory()) if day.isoformat() not in known]
+                for day in displayed if day.isoformat() not in known]
             proof = daily_report_proof(self.wb_finance_daily_block, payload=result)
-            return StageProof({'daily_projection_digest': digest(canonical(days)),
+            return StageProof({'daily_projection_first': first, 'daily_projection_digest': digest(canonical(days)),
                 'daily_projection_report_proofs': proof.versions['daily_report_proofs']}, proof.warnings + tuple(missing))
 
     def _cycle_validate_predecessors(self, finance, fbs, material, *, daily_days=None):
@@ -3452,7 +3456,8 @@ class RegistryUploadHttpEntrypoint:
         with readonly(self.runtime.db_path) as conn:
             active = conn.execute('SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active WHERE slot=1').fetchone()
         _, version = load(self.runtime.runtime_dir)
-        days = self.wb_finance_daily_block.build_daily_payload()['days'] if daily_days is None else daily_days
+        days = self.wb_finance_daily_block.build_daily_payload(
+            _cycle_first=material.get('daily_projection_first'))['days'] if daily_days is None else daily_days
         if (not active or active[0] != material['functional_version'] or version != material['fbs_book']
                 or digest(canonical(days)) != material['daily_projection_digest']):
             raise CycleStageFailure('cycle_material_version_changed')
