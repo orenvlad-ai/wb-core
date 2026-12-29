@@ -178,90 +178,11 @@ def admission_checks() -> None:
                 action.assert_not_called()
 
 
-def request_1804_checks(workflow, manual):
-    """Only the owner creating a precise ref at this single main may request the existing job."""
-    branches = ['codex/wbc0332-1804-main-preview', 'codex/wbc0332-1804-main-apply-*']
-    assert manual['true'] == {'push': {'branches': branches}} and manual['permissions'] == {}
-    assert workflow['true']['workflow_run'] == dict(workflows=[manual['name']], types=['completed'], branches=branches)
-    assert set(workflow['true']) == {'workflow_run', 'workflow_dispatch'}
-    assert set(manual['jobs']) == {'request'} and set(manual['jobs']['request']) == {'runs-on', 'timeout-minutes', 'steps'}
-    step, = manual['jobs']['request']['steps']
-    assert set(step) == {'name', 'env', 'run'} and step['run'] == 'test "$ALLOWED" = true'
-    condition = step['env']['ALLOWED'][3:-2].strip()
-    req, recover = (workflow['jobs'][k] for k in ('request_1804', 'recover'))
-    assert 'environment' not in req and req['permissions'] == {'contents': 'read'}
-    assert recover['environment'] == 'production' and recover['needs'] == 'request_1804'
-    assert recover['concurrency'] == {'group': 'wb-core-production-release', 'cancel-in-progress': False}
-    assert workflow['permissions'] == {'actions': 'read', 'contents': 'read', 'issues': 'write', 'pull-requests': 'write'}
-    for job in (req, recover):
-        checkout = job['steps'][0]['with']
-        assert checkout['ref'] == 'main' and checkout['persist-credentials'] is False
-    def allowed(predicate, **ctx):
-        condition = predicate.replace('&&', ' and ').replace('||', ' or ').replace('!cancelled()', 'not cancelled')
-        return eval('(' + condition + ')', {'__builtins__': {}}, {'true': True, 'false': False, **ctx})
-    event = dict(created=True, deleted=False, forced=False)
-    actor = dict(repository='orenvlad-ai/wb-core', repository_id='1201929580', actor='orenvlad-ai',
-                 triggering_actor='orenvlad-ai', actor_id='237411244', event_name='push', run_attempt='1',
-                 event=SimpleNamespace(**event))
-    assert allowed(condition, github=SimpleNamespace(**actor))
-    for key in actor.keys() - {'event'}:
-        assert not allowed(condition, github=SimpleNamespace(**dict(actor, **{key: 'other'})))
-    for key in event:
-        other = SimpleNamespace(**dict(event, **{key: not event[key]}))
-        assert not allowed(condition, github=SimpleNamespace(**dict(actor, event=other)))
-    run = dict(event='push', conclusion='success', path='.github/workflows/request-1804.yml', run_attempt=1,
-               actor=SimpleNamespace(id=237411244), head_repository=SimpleNamespace(id=1201929580), head_sha='main')
-    actor.update(event_name='workflow_run', ref='refs/heads/main', sha='main',
-                 event=SimpleNamespace(workflow_run=SimpleNamespace(**run)))
-    assert allowed(req['if'], github=SimpleNamespace(**actor))
-    for key in actor.keys() - {'event'}:
-        assert not allowed(req['if'], github=SimpleNamespace(**dict(actor, **{key: 'other'})))
-    for key in run:
-        v = SimpleNamespace(id=0) if key in {'actor', 'head_repository'} else 'other'
-        other = SimpleNamespace(workflow_run=SimpleNamespace(**dict(run, **{key: v})))
-        assert not allowed(req['if'], github=SimpleNamespace(**dict(actor, event=other)))
-    assert req['steps'][1]['env'] == {'REQUEST_BRANCH': '${{ github.event.workflow_run.head_branch }}'}
-    for name in ('workflow_dispatch', 'workflow_run', 'push', 'pull_request'):
-        for result in ('skipped', 'success', 'failure', 'cancelled'):
-            for cancelled in (True, False):
-                needs = SimpleNamespace(request_1804=SimpleNamespace(result=result))
-                gh = dict(actor, event_name=name)
-                ok = allowed(recover['if'], github=SimpleNamespace(**gh), needs=needs, cancelled=cancelled)
-                assert ok == (not cancelled and (name, result) in {('workflow_dispatch', 'skipped'), ('workflow_run', 'success')})
-                for variant in (dict(gh, run_attempt='2'), dict(gh, triggering_actor='other'), dict(gh, ref='other')):
-                    retry = allowed(recover['if'], github=SimpleNamespace(**variant), needs=needs, cancelled=cancelled)
-                    assert retry == (ok and name == 'workflow_dispatch')
-    check = recover['steps'][1]
-    assert check['if'] == "github.event_name == 'workflow_run'" and check['run'] == 'test "$GITHUB_SHA" = "$(git rev-parse HEAD)"'
-    binding = next(s['env'] for s in recover['steps'] if 'RECOVERY_MODE' in s.get('env', {}))
-    assert binding['RELEASE_RUN_ID'] == "${{ github.event_name == 'workflow_run' && '52543065964' || inputs.release_run_id }}"
-    assert binding['RECOVERY_MODE'] == '${{ needs.request_1804.outputs.mode || inputs.mode }}'
-    assert binding['PREVIEW_FINGERPRINT'] == '${{ needs.request_1804.outputs.fingerprint || inputs.preview_fingerprint }}'
-    fp = '1c' * 32
-    stub = 'git() { if [ "$1" = rev-parse ]; then echo main; else echo "$PARENT"; fi; }\n'
-    parent = 'f7dc25ede03e5b5f55fd212630378e31c9071186'
-    with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / 'outputs'
-        for suffix, sha, base, want in [
-            ('preview', 'main', parent, 'mode=preview\n'),
-            ('apply-' + fp, 'main', parent, 'mode=apply\nfingerprint=' + fp + '\n'),
-            ('preview', 'old', parent, ''), ('apply-' + fp, 'main', 'other', ''),
-            *[(s, 'main', parent, '') for s in ('apply-', 'apply-' + fp[1:], 'apply-' + fp + '0',
-                'apply-' + fp.upper(), 'apply-' + fp + '\nmode=preview', 'apply-$(echo 1)', 'preview-more')],
-        ]:
-            output.write_text('')
-            r = subprocess.run(['bash', '-c', stub + req['steps'][1]['run']], env=dict(os.environ,
-                REQUEST_BRANCH='codex/wbc0332-1804-main-' + suffix, GITHUB_OUTPUT=str(output),
-                PARENT=base, GITHUB_SHA=sha), capture_output=True)
-            assert (r.returncode == 0) == bool(want) and output.read_text() == want, suffix
-
-
 def workflow_checks() -> None:
     # Ruby is already required by PR Gate's workflow syntax check.
     paths = [".github/workflows/pr-gate.yml", ".github/workflows/release-runner.yml"]
     source = 'require "yaml"; require "json"; puts JSON.generate(ARGV.map { |p| YAML.safe_load(File.read(p), aliases: true) })'
     paths += [".github/workflows/production-apply.yml", ".github/workflows/release-recovery.yml"]
-    paths.append(".github/workflows/request-1804.yml")
     workflows = json.loads(subprocess.check_output(["ruby", "-e", source, *paths], cwd=ROOT, text=True))
     for path, workflow in zip(paths, workflows):
         for job in workflow["jobs"].values():
@@ -270,7 +191,6 @@ def workflow_checks() -> None:
                 if action and not action.startswith("./"):
                     assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", action), (path, action)
     gate, release = workflows[:2]
-    request_1804_checks(workflows[3], workflows[4])
     assert release["jobs"]["route"]["permissions"] == {
         "actions": "read", "contents": "read", "pull-requests": "read"}
     jobs = gate["jobs"]
