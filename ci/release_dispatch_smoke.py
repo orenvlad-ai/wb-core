@@ -207,8 +207,12 @@ def request_1804_checks(workflow):
         for result in ('skipped', 'success', 'failure', 'cancelled'):
             for cancelled in (True, False):
                 needs = SimpleNamespace(request_1804=SimpleNamespace(result=result))
-                ok = allowed(recover['if'], github=SimpleNamespace(event_name=name), needs=needs, cancelled=cancelled)
+                gh = dict(actor, event_name=name)
+                ok = allowed(recover['if'], github=SimpleNamespace(**gh), needs=needs, cancelled=cancelled)
                 assert ok == (not cancelled and (name, result) in {('workflow_dispatch', 'skipped'), ('push', 'success')})
+                for variant in (dict(gh, run_attempt='2'), dict(gh, triggering_actor='other')):
+                    retry = allowed(recover['if'], github=SimpleNamespace(**variant), needs=needs, cancelled=cancelled)
+                    assert retry == (ok and name == 'workflow_dispatch')
     check = recover['steps'][1]
     assert check['if'] == "github.event_name == 'push'" and check['run'] == 'test "$GITHUB_SHA" = "$(git rev-parse HEAD)"'
     binding = next(s['env'] for s in recover['steps'] if 'RECOVERY_MODE' in s.get('env', {}))
