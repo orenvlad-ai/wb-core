@@ -1469,13 +1469,14 @@ class WarehouseRecoveryPolicySmoke(unittest.TestCase):
         op = self._unopened_hourly()
         run = self.registry.reconcile_failed_hourly_precheckpoint_locks
         for root in self.registry.recovery_roots:
-            file = root / "domain-checkpoints" / (op + ".sqlite3.tmp-journal")
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.touch()
-            with self.assertRaises(RecoveryPolicyError):
-                run(current_active_version_id="v1")
-            self.assertTrue(file.is_file())
-            file.unlink()
+            for name in (op + ".sqlite3.tmp-journal", "." + op + ".sqlite3.manifest.json.abc.tmp"):
+                file = root / "domain-checkpoints" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+                with self.assertRaises(RecoveryPolicyError):
+                    run(current_active_version_id="v1")
+                self.assertTrue(file.is_file())
+                file.unlink()
         with patch.object(os, "statvfs", return_value=SimpleNamespace(f_files=25600, f_favail=2)):
             with self.assertRaisesRegex(RecoveryPolicyError, "inode shortage"):
                 run(current_active_version_id="v1")

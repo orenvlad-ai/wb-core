@@ -2790,7 +2790,7 @@ class WarehouseRecoveryRegistry:
                 return False
             try:
                 with os.scandir(folder) as entries:
-                    if any(entry.name.startswith(op) for entry in entries):
+                    if any(entry.name.startswith((op, "." + op)) for entry in entries):
                         return False
             except FileNotFoundError:
                 if folder == self.checkpoint_root:
@@ -2801,7 +2801,7 @@ class WarehouseRecoveryRegistry:
             "sheet_vitrina_v1_recovery_capacity_reservations WHERE operation_id=?", (op,),
         ))
         return (len(reservations) == 1 and reservations[0][0] in ("active", "expired")
-                and reservations[0][1] == f"dev:{self.checkpoint_root.stat().st_dev}"
+                and reservations[0][1] == _filesystem_id(self.checkpoint_root)
                 and reservations[0][2] == operation["planned_bytes"] > 0
                 and reservations[0][3] is None)
 
