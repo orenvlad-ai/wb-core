@@ -1410,6 +1410,97 @@ class WarehouseRecoveryPolicySmoke(unittest.TestCase):
         )
         self.assertEqual(self.registry.scan_orphans()["status"], "clean")
 
+    def _unopened_hourly(self):
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn:
+            conn.executescript("""
+                ALTER TABLE sheet_vitrina_v1_warehouse_functional_versions ADD COLUMN plan_fingerprint TEXT;
+                CREATE TABLE sheet_vitrina_v1_warehouse_functional_active(slot INTEGER PRIMARY KEY, version_id TEXT);
+                INSERT INTO sheet_vitrina_v1_warehouse_functional_active VALUES(1,'v1');
+            """)
+        plan = "sha256:" + "a" * 64
+        # Real SQLite CANTOPEN, with no target file ever created.
+        connect = sqlite3.connect
+        def fail_open(file, *args, **kwargs):
+            if isinstance(file, Path) and file.name.endswith(".sqlite3.tmp"):
+                return connect(file.parent / "absent" / file.name)
+            return connect(file, *args, **kwargs)
+        with patch.object(sqlite3, "connect", side_effect=fail_open), self.assertRaisesRegex(
+                sqlite3.OperationalError, "unable to open database file"):
+            self.registry.prepare_t2(
+                mutation_kind="hourly_warehouse_sync", plan_fingerprint=plan,
+                scope={"base_active_version_id": "v1", "effective_date": "2026-12-31"},
+                source_digest="sha256:" + "b" * 64, non_target_digest="",
+                source_watermarks={"functional_version_id": "v1"})
+        operation, = self.registry.list_operations()
+        return operation["operation_id"]
+
+    def test_no_inodes_creates_no_protected_operation(self):
+        with patch.object(os, "statvfs", return_value=SimpleNamespace(f_files=25600, f_favail=0)):
+            with self.assertRaisesRegex(RecoveryPolicyError, "inode shortage"):
+                self.registry.prepare_t2(
+                    mutation_kind="hourly_warehouse_sync", plan_fingerprint="sha256:" + "c" * 64,
+                    scope={}, source_digest="sha256:source", non_target_digest="", source_watermarks={})
+        self.assertEqual(self.registry.list_operations(), [])
+
+    def test_open_failure_reconciliation_retains_evidence_and_allows_fresh_checkpoint(self):
+        op = self._unopened_hourly()
+        run = self.registry.reconcile_failed_hourly_precheckpoint_locks
+        self.assertEqual(run(current_active_version_id="v1")["released_operation_ids"], [op])
+        self.assertEqual(run(current_active_version_id="v1")["released_operation_ids"], [])
+        old = self.registry.get_operation(op)
+        self.assertEqual((old["last_error"], old["state_version"], old["lifecycle"]),
+                         ("unable to open database file", 5, "released"))
+        with closing(sqlite3.connect(self.runtime.db_path)) as conn:
+            rows = conn.execute("SELECT to_state, detail_json FROM sheet_vitrina_v1_recovery_transitions "
+                                "WHERE operation_id=? ORDER BY transition_id", (op,)).fetchall()
+            self.assertEqual([r[0] for r in rows], ["planned","reserved","writing","failed_recoverable","released"])
+            self.assertEqual(json.loads(rows[-1][1])["contract"], "hourly_t2_unopened_checkpoint_reconciliation_v1")
+            self.assertEqual(conn.execute("SELECT state FROM sheet_vitrina_v1_recovery_capacity_reservations "
+                                          "WHERE operation_id=?", (op,)).fetchall(), [("released",)])
+            self.assertEqual(conn.execute("SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active").fetchall(),
+                             [("v1",)])
+        candidate = self.registry.prepare_t2(
+            mutation_kind="hourly_warehouse_sync", plan_fingerprint=old["plan_fingerprint"], scope=old["scope"],
+            source_digest=old["source_digest"], non_target_digest="", source_watermarks={"functional_version_id": "v1"})
+        self.assertEqual(candidate["operation_id"], op + "_g2")
+        self.assertEqual(candidate["lifecycle"], "verified")
+
+    def test_open_failure_protects_sidecars_and_registry_drift(self):
+        op = self._unopened_hourly()
+        run = self.registry.reconcile_failed_hourly_precheckpoint_locks
+        for root in self.registry.recovery_roots:
+            file = root / "domain-checkpoints" / (op + ".sqlite3.tmp-journal")
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+            with self.assertRaises(RecoveryPolicyError):
+                run(current_active_version_id="v1")
+            self.assertTrue(file.is_file())
+            file.unlink()
+        with patch.object(os, "statvfs", return_value=SimpleNamespace(f_files=25600, f_favail=2)):
+            with self.assertRaisesRegex(RecoveryPolicyError, "inode shortage"):
+                run(current_active_version_id="v1")
+        for sql in [
+            "UPDATE sheet_vitrina_v1_warehouse_functional_active SET version_id='v2'",
+            "UPDATE sheet_vitrina_v1_recovery_operations SET actual_bytes=1",
+            "UPDATE sheet_vitrina_v1_recovery_capacity_reservations SET state='consumed'",
+            "DELETE FROM sheet_vitrina_v1_recovery_transitions WHERE state_version=2",
+            "UPDATE sheet_vitrina_v1_warehouse_functional_versions SET plan_fingerprint='sha256:" + "a"*64 + "'",
+        ]:
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.runtime.db_path)) as conn:
+                snapshot = sqlite3.connect(":memory:")
+                conn.backup(snapshot)
+                try:
+                    conn.execute(sql)
+                    conn.commit()
+                    try:
+                        self.assertEqual(run(current_active_version_id="v1")["released_operation_ids"], [])
+                    except RecoveryPolicyError:
+                        pass
+                    self.assertEqual(self.registry.get_operation(op)["lifecycle"], "failed_recoverable")
+                finally:
+                    snapshot.backup(conn)
+                    snapshot.close()
+
     def test_hourly_precheckpoint_lock_reconciliation_is_exact_and_evidence_preserving(
         self,
     ) -> None:

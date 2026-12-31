@@ -39,6 +39,7 @@ RECOVERY_DIRNAME = "warehouse-recovery"
 CHECKPOINT_DIRNAME = "domain-checkpoints"
 MANIFEST_SUFFIX = ".manifest.json"
 TEMP_SUFFIX = ".tmp"
+_CANTOPEN = "unable to open database file"
 SANITATION_AUDIT_DIRNAME = "storage-recovery-sanitation"
 SANITATION_CONTRACT_NAME = "storage_recovery_sanitation_v1"
 T2_RETENTION_MIN_COUNT = 2
@@ -859,6 +860,8 @@ class WarehouseRecoveryRegistry:
         )
         if selection.tier is not RecoveryTier.T2:
             raise RecoveryPolicyError("prepare_t2 requires a T2 operation")
+        if mutation_kind == "hourly_warehouse_sync":
+            self._check_hourly_inodes()
         self.ensure_schema()
         operation_id = self._resolve_operation_id(
             mutation_kind=mutation_kind,
@@ -2732,12 +2735,82 @@ class WarehouseRecoveryRegistry:
             "removed_paths": removed_paths,
         }
 
+    def _check_hourly_inodes(self) -> None:
+        # A byte reservation does not cover a file, journal, manifest and
+        # temporary entries. Refuse before creating a protected operation.
+        directory = self.checkpoint_root
+        while not directory.exists():
+            if directory.is_symlink() or directory == directory.parent:
+                raise RecoveryPolicyError("unavailable checkpoint directory")
+            directory = directory.parent
+        space = os.statvfs(directory)
+        if space.f_files and space.f_favail < 8:
+            raise RecoveryPolicyError("hourly warehouse checkpoint inode shortage")
+
+    def _unopened_hourly_checkpoint(
+        self, conn: sqlite3.Connection, operation: Mapping[str, Any], active: str,
+    ) -> bool:
+        """Extra CANTOPEN proof, inside the original writer lock and registry CAS."""
+        op = operation["operation_id"]
+        plan = operation["plan_fingerprint"]
+        if (not re.fullmatch(r"sha256:[0-9a-f]{64}", plan)
+                or op != _operation_id("hourly_warehouse_sync", plan)
+                or operation["state_version"] != 4):
+            return False
+        row = conn.execute(
+            "SELECT plan_fingerprint,closure_kind,state_version,source_digest,planned_bytes "
+            "FROM sheet_vitrina_v1_recovery_operations WHERE operation_id=?", (op,),
+        ).fetchone()
+        if not row or tuple(row) != (plan, "warehouse_domain", 4, operation["source_digest"], operation["planned_bytes"]):
+            return False
+        chain = list(conn.execute(
+            "SELECT from_state,to_state,state_version,detail_json FROM sheet_vitrina_v1_recovery_transitions "
+            "WHERE operation_id=? ORDER BY transition_id", (op,),
+        ))
+        if ([tuple(r[:3]) for r in chain] != [
+                ("", "planned", 1), ("planned", "reserved", 2),
+                ("reserved", "writing", 3), ("writing", "failed_recoverable", 4)]
+                or _json_object(chain[-1][3]).get("last_error") != _CANTOPEN):
+            return False
+        current = conn.execute(
+            "SELECT version_id FROM sheet_vitrina_v1_warehouse_functional_active WHERE slot=1"
+        ).fetchone()
+        candidate = conn.execute(
+            "SELECT 1 FROM sheet_vitrina_v1_warehouse_functional_versions "
+            "WHERE version_id=? OR plan_fingerprint=? LIMIT 1", ("whfv_" + plan[7:31], plan),
+        ).fetchone()
+        if not current or current[0] != active or candidate:
+            return False
+        # Unlike the lock case, not even an empty header or a temporary
+        # sidecar is permissible. Directory read errors must remain fatal.
+        self._assert_recovery_placement()
+        for root in self.recovery_roots:
+            folder = root / CHECKPOINT_DIRNAME
+            if root.is_symlink() or folder.is_symlink():
+                return False
+            try:
+                with os.scandir(folder) as entries:
+                    if any(entry.name.startswith(op) for entry in entries):
+                        return False
+            except FileNotFoundError:
+                if folder == self.checkpoint_root:
+                    return False
+        self._check_hourly_inodes()
+        reservations = list(conn.execute(
+            "SELECT state,filesystem_id,required_bytes,consumed_at FROM "
+            "sheet_vitrina_v1_recovery_capacity_reservations WHERE operation_id=?", (op,),
+        ))
+        return (len(reservations) == 1 and reservations[0][0] in ("active", "expired")
+                and reservations[0][1] == f"dev:{self.checkpoint_root.stat().st_dev}"
+                and reservations[0][2] == operation["planned_bytes"] > 0
+                and reservations[0][3] is None)
+
     def reconcile_failed_hourly_precheckpoint_locks(
         self,
         *,
         current_active_version_id: str,
     ) -> dict[str, Any]:
-        """Release exact hourly T2 lock failures before any checkpoint existed.
+        """Release proven hourly T2 lock or file-open failures before a checkpoint.
 
         This is deliberately narrower than an ordinary T2 resume.  It preserves
         the failed operation and its error/transition evidence, and may only
@@ -2748,6 +2821,8 @@ class WarehouseRecoveryRegistry:
         trace is an unregistered ``.sqlite3.tmp`` containing only the empty
         recovery metadata schema created before the source read failed; it is
         preserved in place and bound into the terminal transition evidence.
+        A file-open failure instead requires a pristine first attempt with
+        no owned files whatsoever, including in the legacy location.
         """
 
         active_version_id = str(current_active_version_id or "").strip()
@@ -2797,7 +2872,8 @@ class WarehouseRecoveryRegistry:
                 reasons.append("unexpected_next_action")
             if str(operation.get("writer_state") or "") != "failed":
                 reasons.append("writer_state_not_failed")
-            if str(operation.get("last_error") or "").strip().lower() not in {
+            unopened = operation.get("last_error") == _CANTOPEN
+            if not unopened and str(operation.get("last_error") or "").strip().lower() not in {
                 "database is locked",
                 "database table is locked",
             }:
@@ -2825,7 +2901,7 @@ class WarehouseRecoveryRegistry:
             precheckpoint_trace: dict[str, Any] | None = None
             if present_owned_paths:
                 if (
-                    len(present_owned_paths) == 1
+                    not unopened and len(present_owned_paths) == 1
                     and present_owned_paths[0] in temporary_paths
                 ):
                     try:
@@ -2908,14 +2984,17 @@ class WarehouseRecoveryRegistry:
                         and str(row["next_action"])
                         == "resume_or_quarantine_domain_checkpoint"
                         and str(row["writer_state"]) == "failed"
-                        and str(row["last_error"] or "").strip().lower()
-                        in {"database is locked", "database table is locked"}
+                        and (row["last_error"] == _CANTOPEN if unopened else
+                             str(row["last_error"] or "").strip().lower()
+                             in {"database is locked", "database table is locked"})
                         and failed_from is not None
                         and str(failed_from[0]) == RecoveryState.WRITING.value
                         and artifact_count == 0
                         and undo_count == 0
                         and unsafe_reservation_count == 0
                         and locked_precheckpoint_trace == precheckpoint_trace
+                        and (not unopened or self._unopened_hourly_checkpoint(
+                            conn, operation, active_version_id))
                     )
                     if not exact:
                         raise RecoveryPolicyError(
@@ -2963,7 +3042,8 @@ class WarehouseRecoveryRegistry:
                             _json(
                                 {
                                     "contract": (
-                                        "hourly_t2_precheckpoint_lock_reconciliation_v1"
+                                        "hourly_t2_unopened_checkpoint_reconciliation_v1" if unopened
+                                        else "hourly_t2_precheckpoint_lock_reconciliation_v1"
                                     ),
                                     "next_action": "none",
                                     "active_version_id": active_version_id,
