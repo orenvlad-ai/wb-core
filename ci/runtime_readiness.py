@@ -7,9 +7,10 @@ from apps import github_release_runner as runner
 from ci.loopback_listener_proof import owned_loopback_listener, remote_source
 
 
-# Cold starts can take over two minutes. Only the listener wait gets
-# this budget. The full runtime readback still runs with its own timeouts.
-STARTUP_WAIT_SECONDS = 180
+# On a cold start the same registry PID can still be starting after three
+# minutes (#1804, first confirmed login at +304s). Bound only the listener
+# wait. Service failure, identity changes and the full readback remain strict.
+STARTUP_WAIT_SECONDS = 480
 
 
 def _wait(expected, runtime, operation, seconds):
