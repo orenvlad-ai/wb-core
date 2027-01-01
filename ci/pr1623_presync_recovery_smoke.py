@@ -366,6 +366,36 @@ class Pr1811StorageRefusalTests(Pr1635StorageRefusalTests):
     RUN = 53211290872
     PR = 1811
 
+    def fixture(self, stack):
+        preview = super().fixture(stack)
+        def trusted_comments(path):
+            return [dict(body=body, user={'id': 41898282, 'login': 'github-actions[bot]'},
+                         performed_via_github_app={'slug': 'github-actions'}) for body in self.client.values]
+        self.client.get = trusted_comments
+        return preview
+
+    def test_untrusted_release_markers_refused(self):
+        for marker in (r._claim_marker('op'), r._receipt_marker('op')):
+            with self.assertRaisesRegex(r.RecoveryError, 'pr1811-untrusted-release-marker'):
+                r._matching_comments(CommentsClient([marker + '\n```json\n{}\n```']), self.PR, marker)
+
+    def test_late_identical_or_uncertain_claim_never_authorizes_deploy(self):
+        for race in (True, False):
+            with ExitStack() as stack:
+                preview = self.fixture(stack)
+                original = r._publish_once
+                def publish(client, pr, marker, payload, **kwargs):
+                    if race:
+                        original(client, pr, marker, payload)
+                    else:
+                        client.ambiguous_post = True
+                    original(client, pr, marker, payload, **kwargs)
+                with patch.object(r, '_publish_once', side_effect=publish), \
+                        self.assertRaisesRegex(r.RecoveryError, 'already-present|comment-ambiguous'):
+                    c.run(self.client, self.target, 'apply', preview['preview_fingerprint'], release_run_id=self.RUN)
+                self.deploy.assert_not_called()
+                self.finish.assert_not_called()
+
     def test_exact_refusal_on_backup_before_owner_start(self):
         case = c._profile(self.RUN)
         self.assertEqual(case['ROLE'], 'backup')

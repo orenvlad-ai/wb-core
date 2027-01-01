@@ -369,7 +369,10 @@ def run(client, target, command, expected_fingerprint, *, release_run_id=RUN):
     claim = dict(schema=r.RECOVERY_SCHEMA, state='claimed', operation_id=operation,
         source=original, preview_fingerprint=expected_fingerprint,
         finance_acceptance=preview['prestate']['finance_pilot'])
-    r._publish_once(client, case['PROFILE']['pull_request'], r._claim_marker(operation), claim)
+    if release_run_id == 53211290872:
+        r._publish_once(client, case['PROFILE']['pull_request'], r._claim_marker(operation), claim, require_new=True)
+    else:
+        r._publish_once(client, case['PROFILE']['pull_request'], r._claim_marker(operation), claim)
     try:
         # Recheck the entire stable preview after durable claim and immediately
         # before the only deploy. Capacity is rechecked by the canonical adapter.
