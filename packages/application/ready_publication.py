@@ -347,11 +347,22 @@ def ensure_material_revisions(conn) -> None:
     if "sheet_vitrina_v1_warehouse_unmatched_doprinato" in existing:
         conn.execute("CREATE INDEX IF NOT EXISTS warehouse_unmatched_by_version ON "
                      "sheet_vitrina_v1_warehouse_unmatched_doprinato(version_id,unmatched_id)")
+        # initial_dispatches checks the entire past for a single SKU across
+        # versions and warehouses. A missing match must not require a full scan.
+        columns = {row[1] for row in conn.execute(
+            "PRAGMA table_info(sheet_vitrina_v1_warehouse_unmatched_doprinato)")}
+        if {"nm_id", "created_at"} <= columns:
+            conn.execute("CREATE INDEX IF NOT EXISTS warehouse_unmatched_by_nm_created ON "
+                         "sheet_vitrina_v1_warehouse_unmatched_doprinato(nm_id,created_at)")
     for table in (*MATERIAL_TABLES, *INVENTORY_PREPARATION_TABLES):
         if table not in existing:
             continue
         conn.execute(f"INSERT OR IGNORE INTO {REVISIONS} VALUES(?,0)", (table,))
         columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+        if (table == "sheet_vitrina_v1_wb_fbs_stock_snapshot_rows"
+                and {"nm_id", "run_id", "amount"}.issubset(columns)):
+            conn.execute("CREATE INDEX IF NOT EXISTS wb_fbs_nonzero_by_nm_run ON "
+                         "sheet_vitrina_v1_wb_fbs_stock_snapshot_rows(nm_id,run_id) WHERE amount<>0")
         different = " OR ".join(f'old."{column}" IS NOT new."{column}"' for column in columns)
         for event in ("INSERT", "UPDATE", "DELETE"):
             trigger = "ready_input_" + table + "_" + event.lower()
