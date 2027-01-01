@@ -4,7 +4,7 @@
 Only disposable databases are used. Child processes stop at explicit barriers,
 not timing guesses; no production API, refresh or business document is sent.
 """
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -149,7 +149,6 @@ def committed_child(channel, root):
 
 class SupplierQueryIndexTests(unittest.TestCase):
     def test_existing_and_late_warehouse_sources_keep_their_ordered_pins(self):
-        from contextlib import closing
         table = "sheet_vitrina_v1_warehouse_unmatched_doprinato"
         query = f"SELECT * FROM {table} WHERE version_id=? ORDER BY unmatched_id"
         requests = [(query, (version,)) for version in ("one", "two", "empty")]
@@ -178,6 +177,57 @@ class SupplierQueryIndexTests(unittest.TestCase):
                     publication.check_queries(conn, expected)
                 conn.rollback()
             publication.check_queries(conn, expected)
+
+
+class IntakeEvidenceIndexTests(unittest.TestCase):
+    def test_dated_absence_checks_keep_exact_cutoffs_and_use_indexed_lookups(self):
+        prefix = "sheet_vitrina_v1_"
+        unmatched = prefix + "warehouse_unmatched_doprinato"
+        rows = prefix + "wb_fbs_stock_snapshot_rows"
+        runs = prefix + "wb_fbs_stock_snapshot_runs"
+        queries = {
+            "warehouse_unmatched_by_nm_created":
+                f"SELECT 1 FROM {unmatched} WHERE nm_id=? AND created_at<=? LIMIT 1",
+            "wb_fbs_nonzero_by_nm_run":
+                f"SELECT 1 FROM {rows} b JOIN {runs} r USING(run_id) "
+                "WHERE b.nm_id=? AND r.snapshot_at<=? AND b.amount<>0 LIMIT 1",
+        }
+        with closing(sqlite3.connect(":memory:")) as conn:
+            publication.ensure_material_revisions(conn)
+            conn.executescript(f"""
+                CREATE TABLE {unmatched}(unmatched_id TEXT PRIMARY KEY, version_id TEXT,
+                                         nm_id INTEGER, created_at TEXT);
+                CREATE TABLE {runs}(run_id TEXT PRIMARY KEY, snapshot_at TEXT);
+                CREATE TABLE {rows}(run_id TEXT, seller_warehouse_id INTEGER, nm_id INTEGER, amount INTEGER);
+                CREATE INDEX by_warehouse ON {rows}(seller_warehouse_id,nm_id,run_id);
+                INSERT INTO {unmatched} VALUES ('x','v1',1,'2026-12-01'), ('y','v2',2,'2026-12-03');
+                INSERT INTO {runs} VALUES ('a','2026-12-01'), ('b','2026-12-03');
+                INSERT INTO {rows} VALUES ('a',10,1,1), ('a',10,2,0), ('b',20,2,5), ('b',20,3,0);
+            """)
+
+            def check_results():
+                for sql in queries.values():
+                    for nm, day, found in ((1, 1, True), (2, 2, False), (2, 3, True),
+                                           (3, 4, False), (4, 4, False)):
+                        result = conn.execute(sql, (nm, f"2026-12-{day:02d}")).fetchone()
+                        self.assertEqual(bool(result), found)
+
+            check_results()
+            conn.execute("BEGIN")
+            publication.ensure_material_revisions(conn)
+            conn.rollback()
+            for index in queries:
+                self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (index,)).fetchone())
+            publication.ensure_material_revisions(conn)
+            publication.ensure_material_revisions(conn)
+            check_results()
+            for index, sql in queries.items():
+                plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, (2, "2026-12-02"))]
+                self.assertTrue(any("SEARCH" in step and index in step for step in plan), plan)
+            conn.execute(f"INSERT INTO {rows} VALUES ('a',30,3,2)")
+            conn.execute(f"INSERT INTO {unmatched} VALUES ('z','v3',3,'2026-12-02')")
+            for sql in queries.values():
+                self.assertTrue(conn.execute(sql, (3, "2026-12-02")).fetchone())
 
 
 class PublicationTests(unittest.TestCase):
