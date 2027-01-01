@@ -522,7 +522,7 @@ def _matching_comments(client: release.GitHub, pr: int, marker: str) -> list[dic
     for item in values:
         parsed = _comment_payload(str(item.get("body") or ""), marker)
         if parsed is not None:
-            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725, 1726, 1730, 1733, 1746, 1748, 1751, 1779, 1804} and (item.get('user', {}).get('id') != 41898282
+            if pr in {1692, 1697, 1699, 1701, 1716, 1719, 1722, 1724, 1725, 1726, 1730, 1733, 1746, 1748, 1751, 1779, 1804, 1811} and (item.get('user', {}).get('id') != 41898282
                     or item.get('user', {}).get('login') != 'github-actions[bot]'
                     or (item.get('performed_via_github_app') or {}).get('slug') != 'github-actions'):
                 raise RecoveryError(f'pr{pr}-untrusted-release-marker')
@@ -677,7 +677,7 @@ def _prove_failed_stage(
         return prove_job(raw_log, gate_run_id, job_name)
     if nested := nested_cleaner_evidence(release_run_id):
         return nested.prove_job(raw_log, gate_run_id, job_name)
-    if release_run_id in {45470334066, 45514713724, 45797154129, 46407514675, 46611740739, 46873618315, 47056466695, 47289240476}:
+    if release_run_id in {45470334066, 45514713724, 45797154129, 46407514675, 46611740739, 46873618315, 47056466695, 47289240476, 53211290872}:
         from ci.pr1623_presync_recovery import prove_failure
         return prove_failure(raw_log, gate_run_id, job_name, release_run_id=release_run_id)
     if cleaner_completion_case(case, release_run_id):
@@ -913,6 +913,8 @@ def collect_evidence(client: release.GitHub, release_run_id: int) -> dict[str, A
         workers.require(deployed_job.get('id') == workers.JOB, 'original-job-id')
     if release_run_id == PR1692_RUN and deployed_job.get('id') != 147841081138:
         raise RecoveryError('pr1692-original-job-id')
+    if release_run_id == 53211290872 and deployed_job.get('id') != 164780602062:
+        raise RecoveryError('pr1811-original-job-id')
     failed_steps = [
         step
         for step in (deployed_job.get("steps") or [])
@@ -2773,7 +2775,7 @@ def main() -> int:
         if args.release_run_id == 39568090548:
             from ci.pr1483_preparation_continuation import run
             result = run(client, target, args.command, args.preview_fingerprint)
-        elif args.release_run_id in {45470334066, 45514713724, 45797154129, 46407514675, 46611740739, 46873618315, 47056466695, 47289240476}:
+        elif args.release_run_id in {45470334066, 45514713724, 45797154129, 46407514675, 46611740739, 46873618315, 47056466695, 47289240476, 53211290872}:
             from ci.pr1623_presync_recovery import run
             result = run(client, target, args.command, args.preview_fingerprint, release_run_id=args.release_run_id)
         elif args.release_run_id == 45473903471:

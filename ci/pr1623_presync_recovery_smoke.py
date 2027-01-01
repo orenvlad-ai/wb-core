@@ -362,6 +362,87 @@ class Pr1665StorageRefusalTests(Pr1635StorageRefusalTests):
                             case['PROFILE']['gate_run_id'], 'job', release_run_id=self.RUN)
 
 
+class Pr1811StorageRefusalTests(Pr1635StorageRefusalTests):
+    RUN = 53211290872
+    PR = 1811
+
+    def fixture(self, stack):
+        preview = super().fixture(stack)
+        def trusted_comments(path):
+            return [dict(body=body, user={'id': 41898282, 'login': 'github-actions[bot]'},
+                         performed_via_github_app={'slug': 'github-actions'}) for body in self.client.values]
+        self.client.get = trusted_comments
+        return preview
+
+    def test_untrusted_release_markers_refused(self):
+        for marker in (r._claim_marker('op'), r._receipt_marker('op')):
+            with self.assertRaisesRegex(r.RecoveryError, 'pr1811-untrusted-release-marker'):
+                r._matching_comments(CommentsClient([marker + '\n```json\n{}\n```']), self.PR, marker)
+
+    def test_late_identical_or_uncertain_claim_never_authorizes_deploy(self):
+        for race in (True, False):
+            with ExitStack() as stack:
+                preview = self.fixture(stack)
+                original = r._publish_once
+                def publish(client, pr, marker, payload, **kwargs):
+                    if race:
+                        original(client, pr, marker, payload)
+                    else:
+                        client.ambiguous_post = True
+                    original(client, pr, marker, payload, **kwargs)
+                with patch.object(r, '_publish_once', side_effect=publish), \
+                        self.assertRaisesRegex(r.RecoveryError, 'already-present|comment-ambiguous'):
+                    c.run(self.client, self.target, 'apply', preview['preview_fingerprint'], release_run_id=self.RUN)
+                self.deploy.assert_not_called()
+                self.finish.assert_not_called()
+
+    def test_exact_refusal_on_backup_before_owner_start(self):
+        case = c._profile(self.RUN)
+        self.assertEqual(case['ROLE'], 'backup')
+        self.assertNotIn('SOURCE_CHANGES', case)
+        with self.assertRaises(r.RecoveryError):
+            c.prove_failure(failure_log(self.RUN).replace(b'line 1230', b'line 1209'),
+                            case['PROFILE']['gate_run_id'], 'job', release_run_id=self.RUN)
+
+    def test_canonical_checkout_and_environment_bind_original_merge(self):
+        profile = c._profile(self.RUN)['PROFILE']
+        def git(args):
+            if args[0] == 'clone':
+                checkout = Path(args[-1])
+                (checkout / '.git').mkdir(parents=True)
+                target = checkout / c.TARGET_RELATIVE
+                target.parent.mkdir(parents=True)
+                target.write_text('{"target_id":"exact"}')
+            return SimpleNamespace(stdout=profile['merge_sha'])
+        for fail in (False, True):
+            calls = []
+            def wait(*args):
+                calls.append(('wait', args))
+                if fail:
+                    raise TimeoutError()
+            with patch.object(r, '_git', side_effect=git), \
+                    patch.object(subprocess, 'run', side_effect=lambda *a, **kw: calls.append(('deploy', a, kw))), \
+                    patch('ci.runtime_readiness.wait_for_startup', side_effect=wait), \
+                    patch.object(r.release, 'runtime_readback', side_effect=lambda *a: calls.append(('read', a))):
+                if fail:
+                    with self.assertRaises(TimeoutError):
+                        c.canonical_deploy(release_run_id=self.RUN)
+                else:
+                    c.canonical_deploy(release_run_id=self.RUN)
+            self.assertEqual([v[0] for v in calls], ['deploy', 'wait'] + ([] if fail else ['read']))
+            _, args, kw = calls[0]
+            self.assertEqual(args[0][1:], ['apps/registry_upload_http_entrypoint_hosted_runtime.py', 'deploy'])
+            self.assertEqual(kw['env']['WB_CORE_RELEASE_OPERATION_ID'], profile['operation_id'])
+            self.assertEqual(kw['env']['WB_CORE_RELEASE_PR'], '1811')
+            self.assertEqual(kw['env']['WB_CORE_RELEASE_HEAD'], profile['head_sha'])
+            self.assertEqual(kw['env']['WB_CORE_RELEASE_DEFER_DEPLOY_OWNER_FINISH'], 'true')
+            self.assertEqual(kw['env']['WB_CORE_HOSTED_RUNTIME_TARGET_FILE'], str(kw['cwd'] / c.TARGET_RELATIVE))
+            expected = ({'target_id': 'exact'}, profile['merge_sha'])
+            self.assertEqual(calls[1][1], (*expected, profile['operation_id']))
+            if not fail:
+                self.assertEqual(calls[2][1], expected)
+
+
 class Pr1679StorageRefusalTests(Pr1665StorageRefusalTests):
     RUN = 47289240476
     PR = 1679

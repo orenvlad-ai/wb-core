@@ -45,6 +45,19 @@ def require(condition, reason):
 # Closed immutable receipts only. They share the same proven unentered stage,
 # canonical deploy, owner/CAS guards and one durable recovery claim.
 PRESYNC_PROFILES = {
+    53211290872: dict(RUN=53211290872,
+        PREVIOUS='a845a6fa911869210acad65685d29a61cc2e6fc5',
+        PROFILE=dict(pull_request=1811, gate_run_id=53210487524,
+            base_sha='a845a6fa911869210acad65685d29a61cc2e6fc5',
+            head_sha='743625785acb324a1d150218f75a49d7bd527d06',
+            merge_sha='8d773b1b046a5a18af7a2a6b19b7b45f9340fe20',
+            operation_id='release-v3-fd9fa0c70added1b6df45761bb5ee839'),
+        WINDOW='wbc0332-1811-53170426749',
+        BASELINE='sha256:80a855e6a1bdd1e57e935daa62fe378fb886ed754961deff5bba7cf3d806a42c',
+        OWNER='sha256:673ec2ebc190c47aa07d829c6956f75ad3b450864974d806bae204cac3142f44',
+        CASE='pr1811-proven-unentered-presync',
+        PLAN='c0208b46865dea1b202a8fd19170f76c01443725b6601269fb6e2f31c5b072a3',
+        AVAILABLE=67968827392, RESERVE=68121808896, ROLE='backup', ADAPTER_LINE=1230),
     47289240476: dict(RUN=47289240476,
         PREVIOUS='4128edf47bce07397e7e4a284e5176b6476b7ba2',
         PROFILE=dict(pull_request=1679, gate_run_id=47287435674,
@@ -299,6 +312,13 @@ def canonical_deploy(*, release_run_id=RUN):
             WB_CORE_HOSTED_RUNTIME_TARGET_FILE=str(checkout / TARGET_RELATIVE))
         subprocess.run([sys.executable, 'apps/registry_upload_http_entrypoint_hosted_runtime.py', 'deploy'],
             cwd=checkout, env=env, check=True)
+        if release_run_id == 53211290872:
+            # Match the original runner's bounded cold-start and complete readback
+            # before the existing Finance proof and owner finish.
+            from ci.runtime_readiness import wait_for_startup
+            target = json.loads((checkout / TARGET_RELATIVE).read_bytes())
+            wait_for_startup(target, case['PROFILE']['merge_sha'], case['PROFILE']['operation_id'])
+            r.release.runtime_readback(target, case['PROFILE']['merge_sha'])
 
 
 def run(client, target, command, expected_fingerprint, *, release_run_id=RUN):
@@ -349,7 +369,10 @@ def run(client, target, command, expected_fingerprint, *, release_run_id=RUN):
     claim = dict(schema=r.RECOVERY_SCHEMA, state='claimed', operation_id=operation,
         source=original, preview_fingerprint=expected_fingerprint,
         finance_acceptance=preview['prestate']['finance_pilot'])
-    r._publish_once(client, case['PROFILE']['pull_request'], r._claim_marker(operation), claim)
+    if release_run_id == 53211290872:
+        r._publish_once(client, case['PROFILE']['pull_request'], r._claim_marker(operation), claim, require_new=True)
+    else:
+        r._publish_once(client, case['PROFILE']['pull_request'], r._claim_marker(operation), claim)
     try:
         # Recheck the entire stable preview after durable claim and immediately
         # before the only deploy. Capacity is rechecked by the canonical adapter.
